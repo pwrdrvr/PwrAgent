@@ -3,7 +3,7 @@ import {
   hasInlineReasoningBodyText,
   summarizeReasoningPreview,
 } from "@pwragent/shared/codex-protocol-items";
-import { aggregateToolAccounting } from "@pwragent/shared/thread-tool-display";
+import { aggregateToolAccounting, inlineThreadToolKind } from "@pwragent/shared/thread-tool-display";
 import {
   anchorTurnUsageEntries,
   buildTurnUsageActivityEntryFromLine,
@@ -216,7 +216,7 @@ function isDeferredActivityInlineCard(
   return entry.details.some((detail) => detail.command?.subAgent
     || (entry.details.length === 1
       && detail.label.trim().toLowerCase() === entry.summary.trim().toLowerCase()
-      && /(?:^|[/.]|__)(?:read_thread|send_message_to_thread|watch_thread_pull_request)$/i.test(detail.command?.rawCommand?.trim() ?? "")));
+      && inlineThreadToolKind(detail.command?.rawCommand) !== undefined));
 }
 
 function isDeferrableAcpActivity(

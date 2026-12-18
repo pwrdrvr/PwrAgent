@@ -1,3 +1,4 @@
+import { CompactTurnSteerDeferred } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
 import { acpTurnError } from "./acp-turn-error.js";
 import { GrokSessionPrompts, GrokTurnTargetChanged, isGrokWakeFailure, isGrokWakePrompt } from "./grok-native-turn.js";
 import { ThreadTurnQueueDispatchBusy } from "@pwragent/owner-core/thread-turn-queue";
@@ -2327,16 +2328,16 @@ export class AcpAgentClient {
         `expected active turn id \`${params.expectedTurnId}\` but found \`${activeTurn.turnId}\``,
       );
     }
-    if (activeTurn.pendingSteerHandoff) {
-      throw new Error("Another Antigravity steering request is already in flight");
-    }
     const session = this.options.store.getSession(this.options.backendId, params.sessionId);
     const isCompactCommand = isAcpCompactPromptBlocks(
       params.content,
       session?.availableCommands,
     );
-    if (params.rejectIfCompacting && activeTurn.isCompactCommand && !isCompactCommand) {
-      throw new Error("The Antigravity turn is compacting and cannot accept steering");
+    if (params.rejectIfCompacting && this.isSessionCompacting(params.sessionId) && !isCompactCommand) {
+      throw new CompactTurnSteerDeferred("The Antigravity turn is compacting and cannot accept steering");
+    }
+    if (activeTurn.pendingSteerHandoff) {
+      throw new Error("Another Antigravity steering request is already in flight");
     }
     const compactUsage: AcpCompactPromptUsage | undefined = isCompactCommand
       ? { followsOrdinaryPrompt: !activeTurn.isCompactCommand }

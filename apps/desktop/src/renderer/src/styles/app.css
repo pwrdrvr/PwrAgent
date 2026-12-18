@@ -14227,6 +14227,18 @@ button.stack-display__thread,
   z-index: 145;
 }
 
+.transcript-message__inline-code[aria-description] code {
+  text-decoration: underline dotted var(--text-muted);
+  text-underline-offset: 3px;
+}
+
+.file-link-context-menu__notice {
+  max-width: 260px;
+  padding: 6px 10px;
+  white-space: normal;
+  color: var(--text-muted);
+}
+
 .file-link-context-menu {
   min-width: 210px;
 }
@@ -34261,6 +34273,23 @@ button.stack-display__thread,
   overflow-wrap: anywhere;
 }
 
+/* AI Providers > Embeddings: the llama-server command in Local setup. */
+.settings-embeddings__command {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
 .network-proxy__preview {
   margin: 0;
   padding: 10px 12px;
@@ -41769,7 +41798,56 @@ ul.transcript-message__list > li::marker {
   display: none;
 }
 
+.markdown-save-result {
+  display: grid;
+  max-width: min(300px, 65vw);
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.markdown-save-result [role="status"] {
+  overflow: hidden;
+  padding: 4px 8px;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.markdown-save-result--header {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 2;
+  width: max-content;
+  padding: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+  box-shadow: var(--shadow-popover);
+}
+
+.markdown-save-result--header button {
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.markdown-save-result--header button:is(:hover, :focus-visible) {
+  background: var(--bg-panel-hover);
+}
+
+.markdown-save-result--header button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
 .file-viewer-header__actions {
+  position: relative;
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -47303,6 +47381,15 @@ div.composer-error-row__toggle {
   gap: 8px;
   color: var(--text-muted);
   font-size: 12px;
+}
+
+/* A queued receipt's place and blocker, on its own line under the header so
+   the receiving thread's chip keeps its width. Indented with the body. */
+.transcript-thread-tool__queue {
+  margin: 2px 0 0 18px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 .transcript-thread-tool__body {

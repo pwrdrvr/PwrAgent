@@ -8,13 +8,14 @@ import {
   formatApiKeyDateInput,
   type ApiKeyFeatureId,
   type ApiKeyProvider,
+  type ApiKeyRecord,
   type DesktopApiKeySnapshotEntry,
 } from "@pwragent/shared/api-keys";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import { Select, type SelectOption } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { AddApiKeyDialog } from "./AddApiKeyDialog";
-import { SettingsField } from "./SettingsLayout";
+import { SettingsField, type SettingsSearchProps } from "./SettingsLayout";
 import "./api-keys-settings.css";
 
 const VALUE_NONE = "";
@@ -62,13 +63,24 @@ export type ApiKeyPickerProps = {
   endpointUrl?: string;
   /** Preferred provider for `+ Add <Provider> key…`. */
   preferredProvider?: ApiKeyProvider;
+  /**
+   * Narrows the feature's compatible providers: only keys from these are
+   * offered, and only these can be added.
+   */
+  providers?: readonly ApiKeyProvider[];
+  /**
+   * A feature's own rule for which keys it can use, on top of feature and
+   * origin eligibility. A key failing it is neither offered, nor shown as
+   * selected, nor listed to enable, nor selected after it is added.
+   */
+  keyMatches?: (key: Pick<ApiKeyRecord, "provider" | "allowedFeatures" | "baseUrl">) => boolean;
   /** Render picker controls directly without a surrounding `SettingsField`. */
   inline?: boolean;
   /** Defer binding in `config.toml` until a parent draft form saves (selecting the new key in draft only). */
   deferBind?: boolean;
   /** Optional warning shown under the picker (e.g. origin-change unbind notice). */
   notice?: string;
-};
+} & SettingsSearchProps;
 
 /**
  * Feature-side API key picker replacing raw write-only `<SecretField />` inputs.
@@ -81,14 +93,21 @@ export function ApiKeyPicker(props: ApiKeyPickerProps) {
     () => props.snapshot.apiKeys?.keys ?? [],
     [props.snapshot.apiKeys?.keys],
   );
+  const narrowedProviders = props.providers;
   const allowedProviders = useMemo(
-    () => compatibleProvidersForFeature(props.feature),
-    [props.feature],
+    () => compatibleProvidersForFeature(props.feature).filter(
+      (provider) => !narrowedProviders || narrowedProviders.includes(provider),
+    ),
+    [narrowedProviders, props.feature],
   );
+  const keyMatches = props.keyMatches;
+  const featureDefaultProvider = API_KEY_FEATURE_META[props.feature].defaultProvider;
   const defaultProvider: ApiKeyProvider =
     props.preferredProvider && allowedProviders.includes(props.preferredProvider)
       ? props.preferredProvider
-      : API_KEY_FEATURE_META[props.feature].defaultProvider;
+      : allowedProviders.includes(featureDefaultProvider)
+        ? featureDefaultProvider
+        : allowedProviders[0] ?? featureDefaultProvider;
   const providerLabel = API_KEY_PROVIDER_META[defaultProvider].label;
   const featureMeta = API_KEY_FEATURE_META[props.feature];
 
@@ -101,15 +120,22 @@ export function ApiKeyPicker(props: ApiKeyPickerProps) {
     const eligible: DesktopApiKeySnapshotEntry[] = [];
     const disabledForFeature: DesktopApiKeySnapshotEntry[] = [];
     for (const entry of keys) {
+      if (!allowedProviders.includes(entry.provider)) continue;
       const check = evaluateApiKeyEligibility(entry, props.feature, props.endpointUrl);
       if (check.eligible) {
-        eligible.push(entry);
-      } else if (check.compatible && !check.enabled && !check.originMismatch) {
+        if (!keyMatches || keyMatches(entry)) eligible.push(entry);
+      } else if (
+        check.compatible
+        && !check.enabled
+        && !check.originMismatch
+        // Listed to enable only when enabling would make it usable here.
+        && (!keyMatches || keyMatches({ ...entry, allowedFeatures: [...entry.allowedFeatures, props.feature] }))
+      ) {
         disabledForFeature.push(entry);
       }
     }
     return { eligibleKeys: eligible, disabledForFeatureKeys: disabledForFeature };
-  }, [keys, props.endpointUrl, props.feature]);
+  }, [allowedProviders, keyMatches, keys, props.endpointUrl, props.feature]);
 
   const selectedEntry = useMemo(
     () => (props.selectedKeyId ? eligibleKeys.find((entry) => entry.id === props.selectedKeyId) : undefined),
@@ -424,7 +450,9 @@ export function ApiKeyPicker(props: ApiKeyPickerProps) {
             props.onApplySnapshot?.(nextSnapshot);
             if (
               createdKey
+              && allowedProviders.includes(createdKey.provider)
               && evaluateApiKeyEligibility(createdKey, props.feature, props.endpointUrl).eligible
+              && (!keyMatches || keyMatches(createdKey))
             ) {
               void props.onSelectKeyId(createdKey.id);
             }

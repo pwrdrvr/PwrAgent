@@ -70,6 +70,7 @@ function isFeatureCurrentlyUnbound(
       return !snapshot.research?.mathos?.apiKeyId && !legacy?.researchMathos;
     case "research_harness_model":
       return !snapshot.research?.harness?.apiKeyId && !snapshot.research?.harness?.apiKeyEnv;
+    case "embeddings": // Key selection happens in the Embeddings form.
     case "claude_turn":
     case "agent_environment":
     case "codex_model_provider":
@@ -637,11 +638,13 @@ export function AddApiKeyDialog(props: {
                       ? `Will select for ${props.bindTarget?.label ?? meta.label}`
                       : isDeferredTarget
                         ? "Will select in this form (applied on Save)"
-                        : unbound
-                          ? "Will auto-select (currently unset)"
-                          : meta.singleton
-                            ? "Available to pick (keeps current key)"
-                            : "Available to pick for matching providers";
+                        : feature === "embeddings"
+                          ? "Available to pick in Embeddings"
+                          : unbound
+                            ? "Will auto-select (currently unset)"
+                            : meta.singleton
+                              ? "Available to pick (keeps current key)"
+                              : "Available to pick for matching providers";
                   return (
                     <li key={feature} className="api-key-features__item">
                       <input

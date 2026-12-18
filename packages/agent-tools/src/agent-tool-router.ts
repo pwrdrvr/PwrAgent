@@ -177,6 +177,7 @@ export class AgentToolRouter {
     reportMcpProgress?: AgentToolCallContext["reportMcpProgress"];
     scriptProject?: string;
     recheckScriptAccess?: AgentToolCallContext["recheckScriptAccess"];
+    source?: AgentToolCallContext["source"];
   }): Promise<AgentMcpToolCallResponse> {
     const definition = this.findMcpDefinition(params.namespace, params.tool);
     if (!definition) {
@@ -194,6 +195,7 @@ export class AgentToolRouter {
       callId: params.callId,
       turnId: params.turnId,
       transport: "mcp",
+      ...(params.source ? { source: params.source } : {}),
       signal: params.signal,
       responseFlushed: params.responseFlushed,
       ...(params.scriptProject !== undefined ? { scriptProject: params.scriptProject } : {}),

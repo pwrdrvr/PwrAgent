@@ -356,6 +356,9 @@ describe("federated thread message service", () => {
       turnId: "thread-turn:queued-1",
       queueStatus: "queued",
       queueEntryId: "thread-turn:queued-1",
+      position: 2,
+      sendPosition: 1,
+      queueBlocker: "review_auto_fix",
     });
     const handler = createFederatedThreadMessageHandler({
       runtime: () => runtime,
@@ -365,6 +368,9 @@ describe("federated thread message service", () => {
       turnId: "thread-turn:queued-1",
       queueStatus: "queued",
       queueEntryId: "thread-turn:queued-1",
+      position: 2,
+      sendPosition: 1,
+      queueBlocker: "review_auto_fix",
     });
   });
 
@@ -693,6 +699,30 @@ describe("federated thread message service", () => {
     });
     expect(backends.get("pwr_owner")?.steerTurn).not.toHaveBeenCalled();
     expect(backends.get("pwr_owner")?.startTurn).not.toHaveBeenCalled();
+
+    const queued = {
+      turnId: "thread-turn:waiting", disposition: "queued" as const,
+      queueEntryId: "thread-turn:waiting", position: 3, sendPosition: 2, queueBlocker: "earlier_turn" as const,
+    };
+    backends.get("pwr_owner")?.controlActiveTurn.mockResolvedValueOnce({
+      ok: true, backend: "codex", threadId: request.threadId, requestId: "pending", ...queued,
+    });
+    await expect(handler({
+      operation: "steer", backend: "codex", threadId: request.threadId, requestId: "pending", input,
+    })).resolves.toMatchObject(queued);
+
+    // Older owners put the pending key in turnId alone. A real turn ID
+    // must never be advertised as a replacement handle.
+    for (const disposition of ["steered", "queued"] as const) {
+      const requestId = `legacy-${disposition}`;
+      const turnId = `owner-${disposition}`;
+      backends.get("pwr_owner")?.controlActiveTurn.mockResolvedValueOnce({
+        ok: true, backend: "codex", threadId: request.threadId, requestId, turnId, disposition,
+      });
+      const receipt = await handler({ operation: "steer", backend: "codex", threadId: request.threadId, requestId, input });
+      expect(receipt).toMatchObject({ disposition, turnId });
+      expect(receipt?.queueEntryId).toBe(disposition === "queued" ? turnId : undefined);
+    }
 
     backends.get("pwr_owner")?.controlActiveTurn.mockResolvedValueOnce({
       ok: false,

@@ -1,3 +1,5 @@
+import { resolveEmbeddingSettings } from "../embeddings/embedding-config";
+import type { EmbeddingSettings } from "@pwragent/shared/embeddings";
 import {
   BOUNDED_COMMAND_HELPER_MODES,
   TOKEN_MISER_GATE_PROVIDERS,
@@ -521,6 +523,7 @@ export type DesktopSettingsConfig = {
     providerAutomationPolicies?: ProviderAutomationPolicyTable;
     decisionModels?: DesktopDecisionModelSettings;
     openaiDecisions?: DesktopOpenAIDecisionsSettings;
+    embeddings?: EmbeddingSettings;
     audioTranscriptionEnabled?: boolean;
     audioTranscriptionProvider?: DesktopAudioTranscriptionProvider;
     audioTranscriptionApiKeyId?: string;
@@ -2901,6 +2904,7 @@ function normalizeDesktopConfig(
   const codexAppServerRecycle = tables["models.codex.app_server_recycle"];
   const decision = tables["models.decision"];
   const openaiDecisions = tables["models.openai_decisions"];
+  const embeddings = readEmbeddingsTable(tables["models.embeddings"]);
   const acpAgentsAntigravity = tables["acp_agents.antigravity"];
   const acpAgentsAntigravityAttestation = readAntigravityApiBillingAttestation(
     tables["acp_agents.antigravity.api_billing_attestation"],
@@ -3480,6 +3484,7 @@ function normalizeDesktopConfig(
         localApiKeyId: readString(decision?.local_api_key_id),
         jevApiKeyId: readString(decision?.jev_api_key_id),
       }),
+      ...(embeddings ? { embeddings } : {}),
       openaiDecisions: normalizeOpenAIDecisionsSettings({
         enabled: readBoolean(openaiDecisions?.enabled),
         organizationId: readString(openaiDecisions?.organization_id),
@@ -4119,6 +4124,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
   const usageAccountNames = config.models?.usageAccountNames;
   const decisionModels = config.models?.decisionModels;
   const openaiDecisions = config.models?.openaiDecisions;
+  const embeddings = config.models?.embeddings;
   const audioTranscriptionEnabled = config.models?.audioTranscriptionEnabled;
   const audioTranscriptionProvider = config.models?.audioTranscriptionProvider;
   const audioTranscriptionApiKeyId = config.models?.audioTranscriptionApiKeyId;
@@ -4149,6 +4155,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     || (usageAccountNames && Object.keys(usageAccountNames).length > 0)
     || decisionModels
     || openaiDecisions
+    || embeddings
     || audioTranscriptionEnabled !== undefined
     || audioTranscriptionProvider !== undefined
     || audioTranscriptionApiKeyId !== undefined
@@ -4165,6 +4172,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
       ...(hasProviderAutomationPolicies ? { providerAutomationPolicies } : {}),
       ...(decisionModels ? { decisionModels } : {}),
       ...(openaiDecisions ? { openaiDecisions } : {}),
+      ...(embeddings ? { embeddings } : {}),
       ...(audioTranscriptionEnabled !== undefined ? { audioTranscriptionEnabled } : {}),
       ...(audioTranscriptionProvider !== undefined ? { audioTranscriptionProvider } : {}),
       ...(audioTranscriptionApiKeyId !== undefined ? { audioTranscriptionApiKeyId } : {}),
@@ -4956,6 +4964,26 @@ function appendDecisionAndOpenAIModelPatchEdits(
       else edits.push({ op: "set", path: ["models", "decision", key], value });
     }
   }
+  if (modelsPatch.embeddings !== undefined) {
+    const input = modelsPatch.embeddings;
+    const normalized = resolveEmbeddingSettings(input);
+    if (!normalized && input?.provider !== "off") throw new Error("Invalid embedding provider settings.");
+    const keys: [string, TomlEditScalar | undefined][] = [
+      ["provider", normalized?.provider ?? "off"],
+      ["model", normalized?.model],
+      ["dimensions", normalized ? input.dimensions : undefined],
+      ["endpoint", normalized?.provider === "local" || normalized?.provider === "custom" ? normalized.endpoint : undefined],
+      ["api_key_id", normalized?.apiKeyId],
+      ["query_prefix", normalized?.queryPrefix],
+      ["document_prefix", normalized?.documentPrefix],
+      ["config_version", normalized?.configVersion],
+      ["mcp_access", normalized?.mcpAccess],
+    ];
+    for (const [key, value] of keys) {
+      if (value === undefined) edits.push({ op: "delete", path: ["models", "embeddings", key] });
+      else edits.push({ op: "set", path: ["models", "embeddings", key], value });
+    }
+  }
   if (modelsPatch.openaiDecisions !== undefined) {
     // `[models.openai_decisions]`: new keys with no legacy shape. Dashboard
     // ids and optional named key id only; raw API keys live in the secret store.
@@ -5276,6 +5304,28 @@ function readClaudeModelSettings(
 
 function readBoolean(value: TomlScalar | undefined): boolean | undefined {
   return typeof value === "boolean" ? value : undefined;
+}
+
+function readEmbeddingsTable(table?: Record<string, TomlScalar>): EmbeddingSettings | undefined {
+  const provider = table?.provider;
+  if (provider === "off") return { provider };
+  if (provider !== "openai" && provider !== "openrouter" && provider !== "custom" && provider !== "local") {
+    return undefined;
+  }
+  const access = table?.mcp_access;
+  const dimensions = readNumber(table?.dimensions);
+  const resolved = resolveEmbeddingSettings({
+    provider,
+    model: readString(table?.model),
+    dimensions,
+    endpoint: readString(table?.endpoint),
+    apiKeyId: readString(table?.api_key_id),
+    configVersion: readString(table?.config_version),
+    queryPrefix: typeof table?.query_prefix === "string" ? table.query_prefix : undefined,
+    documentPrefix: typeof table?.document_prefix === "string" ? table.document_prefix : undefined,
+    mcpAccess: access === "local" || access === "openai" ? access : "off",
+  });
+  return resolved ? { ...resolved, dimensions } : undefined;
 }
 
 function readString(value: TomlScalar | undefined): string | undefined {

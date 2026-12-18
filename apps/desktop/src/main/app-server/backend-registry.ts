@@ -6,6 +6,7 @@ import {
 import { scriptGatewayAvailable, scriptRequestAllowed, type ScriptPolicy } from "../scripts/script-access";
 import { ScriptToolError } from "@pwragent/shared/script-tools";
 import type { ScriptSdkHandler } from "../agent-tools/pwragent-script-sdk-tool";
+import { EMBEDDINGS_EMBED_TOOL } from "@pwragent/shared/embeddings";
 import type { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
 import type { WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
@@ -114,6 +115,7 @@ import {
 import {
   findAdvertisedAcpCompactCommand,
   formatAcpCompactCommandPrompt,
+  isAcpCompactPromptBlocks,
   isAcpCompactTurnInput,
 } from "../acp/acp-compact";
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
@@ -285,7 +287,7 @@ import {
   toTranscriptImageProtocolUrl,
 } from "../transcript-images";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
-import { isGoalActivationEntry, ThreadGoalControl, type ThreadGoalAdmissionGuard, type ThreadGoalGate } from "./thread-goal-control";
+import { ThreadGoalControl, type ThreadGoalAdmissionGuard, type ThreadGoalGate } from "./thread-goal-control";
 import type { ThreadGoalRequest, ThreadGoalState } from "@pwragent/shared/contracts/thread-goal";
 import { AcpSessionTransferBusyError, type AcpMcpRegistrationSource, type AcpMcpServerRegistration } from "../acp/acp-client";
 import {
@@ -429,6 +431,7 @@ import {
   type ControlActiveTurnRequest,
   type ControlActiveTurnResponse,
   type ControlActiveTurnErrorCode,
+  type QueueReceipt,
   type ForkThreadResponse,
   type LatestCodexConfigWarningResponse,
   type ListCodexMcpServersRequest,
@@ -839,6 +842,7 @@ import {
   CodexEnvironmentStartupError,
 } from "./codex-environment-runtime";
 import {
+  isGoalActivationEntry,
   isSteerableAgentTraffic,
   ThreadTurnQueue,
   ThreadTurnQueueDispatchBusy,
@@ -1248,6 +1252,17 @@ type IdleSubmission = {
   /** Final synchronous check after every member has prepared for dispatch. */
   stillCurrent?: () => boolean;
 };
+
+function queuedMessageReceipt(receipt: QueueReceipt) {
+  return {
+    queueStatus: "queued" as const,
+    queueEntryId: receipt.queueEntryId,
+    ...(receipt.position === undefined ? {} : { position: receipt.position }),
+    ...(receipt.sendPosition === undefined ? {} : { sendPosition: receipt.sendPosition }),
+    ...(receipt.queueBlocker ? { queueBlocker: receipt.queueBlocker } : {}),
+    guidance: "Queued for delivery. To revise this message, use send_message_to_thread with its queueEntryId as replaceQueueEntryId and a complete prompt. Recover your local pending IDs with get_thread_status on the target. A stale ID fails without adding a message.",
+  };
+}
 
 /** What `submitTurnIfIdle` returns when a wake may join a running turn. */
 type JoinedSubmissionResult =
@@ -1701,6 +1716,7 @@ export class DesktopBackendRegistry {
   assignedAgents?: DesktopAssignedAgents;
   workflowHandler?: WorkflowHandler;
   scriptHandler?: ScriptHandler;
+  private readEmbeddingAgentTool?: () => import("../agent-tools/agent-tool-definition").AgentToolDefinition | undefined;
   private openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
   private factoryHandler?: PwrAgentFactoryHandler;
   private researchHandler?: ResearchAgentHandler;
@@ -3022,6 +3038,7 @@ export class DesktopBackendRegistry {
       get workflowHandler() { return current().workflowHandler; },
       get scriptHandler() { return current().scriptHandler; },
       get scriptSdk() { return current().scriptSdk; },
+      get embeddingAgentTool() { return current().readEmbeddingAgentTool?.(); },
       get openAIDecisionsHandler() { return current().openAIDecisionsHandler; },
       get factoryHandler() { return current().factoryHandler; },
       get checkoutHandler() { return current().checkoutHandler; },
@@ -3774,6 +3791,12 @@ export class DesktopBackendRegistry {
     });
   }
 
+  setEmbeddingAgentTool(
+    read: () => import("../agent-tools/agent-tool-definition").AgentToolDefinition | undefined,
+  ): void {
+    this.readEmbeddingAgentTool = read;
+  }
+
   // Installed by the owner once the profile state database is open.
   setPwrAgentOpenAIDecisionsHandler(
     handler: PwrAgentOpenAIDecisionsHandler | null | undefined,
@@ -4474,6 +4497,15 @@ export class DesktopBackendRegistry {
   }
 
   async publishLocalEvent(event: AgentEvent): Promise<void> {
+    // A refused compact handoff leaves the original Antigravity turn running.
+    // There may be no turn end to wake a steer queued during the handoff.
+    if (event.backend === "acp:antigravity" && event.federationTarget?.scope !== "remote"
+      && event.notification.method === "thread/autoCompaction/updated") {
+      const { threadId, phase } = event.notification.params;
+      if (phase !== "steering" && phase !== "starting" && phase !== "compacting") {
+        this.threadTurnQueue.scheduleThreadDrain({ backend: event.backend, threadId });
+      }
+    }
     if (event.notification.method === "directory/threadsCollapsed/updated"
       && event.federationTarget?.scope !== "remote") {
       const params = readRecord(event.notification.params);
@@ -11993,6 +12025,7 @@ export class DesktopBackendRegistry {
       fileOutlineTool: this.fileOutlineTool,
       terminalOutputHandler: this.terminalOutputHandler,
       routingTools: this.routingTools,
+      embeddingAgentTool: this.readEmbeddingAgentTool?.(),
       openAIDecisionsHandler: this.openAIDecisionsHandler,
       factoryHandler: this.factoryHandler,
       researchHandler: this.advertisedResearchHandler,
@@ -13150,6 +13183,10 @@ export class DesktopBackendRegistry {
         : this.threadTurnQueue.submit(prepared, { onAdmission, queueIndex }));
       if ((turnInputSource === "desktop" || turnInputSource === "federation") && entry.messageOrigin === undefined) {
         await this.unsnoozeThreadAndAncestorsOnOperatorReply(entry.backend, entry.threadId);
+      }
+      if (result.status === "queued" && entry.messageOrigin?.kind === "agent") {
+        const { position, sendPosition, queueBlocker } = this.threadTurnQueue.queueReceipt(result.entry, result.position);
+        return { ...result, position: position ?? result.position, sendPosition, queueBlocker };
       }
       return result;
     });
@@ -14549,14 +14586,26 @@ export class DesktopBackendRegistry {
       sandbox: entry.sandbox,
       messageOrigin: request.messageOrigin,
     });
-    const updated = await this.threadTurnQueue.replaceQueuedAgentInput(request.queueEntryId, input, sender, request.messageOrigin);
+    const updated = await this.threadTurnQueue.replaceQueuedAgentInput(
+      request.queueEntryId, input, sender, request.messageOrigin,
+      (replacement) => {
+        const saved = this.durableRestartContinuations.get(entry.id);
+        if (saved?.kind !== "queued" || !this.restartContinuationStore) return;
+        // Old checkpoints without a position sort by creation time.
+        const next = storedRestartQueuedEntry(replacement, saved.queued?.position);
+        if (saved.queued?.position === undefined) next.createdAt = saved.createdAt;
+        this.restartContinuationStore.replaceQueued(this.runtimeInstanceId, entry.id, next);
+        this.durableRestartContinuations.delete(entry.id);
+        this.durableRestartContinuations.set(next.id, next);
+      },
+    );
     if (!updated) throw new Error("The sender's queued message is no longer waiting.");
     return {
       backend: updated.backend,
       threadId: updated.threadId,
       turnId: updated.id,
       queueStatus: "queued",
-      queueEntryId: updated.id,
+      ...this.threadTurnQueue.queueReceipt(updated),
     };
   }
 
@@ -17021,6 +17070,7 @@ export class DesktopBackendRegistry {
             requestId: request.requestId,
             turnId: queued.entry.id,
             disposition: "queued",
+            ...this.threadTurnQueue.queueReceipt(queued.entry, queued.status === "queued" ? queued.position : undefined),
           };
         }
         const steered = await this.steerTurn(
@@ -18241,7 +18291,8 @@ export class DesktopBackendRegistry {
     return await this.threadSteerSubmission.submit(params, messageOrigin);
   }
 
-  private isCodexSteerTargetCompacting(request: SteerTurnRequest): boolean {
+  private isSteerTargetCompacting(request: SteerTurnRequest): boolean {
+    if (request.backend !== "codex" && request.backend !== "claude" && request.backend !== "acp:antigravity") return false;
     if (!this.isActiveTurnCompacting(request)) return false;
     // A different turn's compact must take the stale-target fallback.
     this.assertExpectedSteerTurn(request);
@@ -18257,7 +18308,7 @@ export class DesktopBackendRegistry {
       await this.assertThreadNotLocked(request.backend, request.threadId);
     },
     isRestartGateClosed: () => this.isRestartGateClosed(),
-    isCodexCompacting: (request) => this.isCodexSteerTargetCompacting(request),
+    isSteerTargetCompacting: (request) => this.isSteerTargetCompacting(request),
     isQueueDispatch: (request) => this.threadTurnQueue.isAdmittedEntry(request.requestId),
     recordCompactTurn: (request) => {
       this.assertExpectedSteerTurn(request);
@@ -18268,11 +18319,12 @@ export class DesktopBackendRegistry {
       && this.acpBackend.quotaHeldUntil(request.backend, request.threadId) !== undefined,
     isReviewAutoFixActive: (request) => this.threadTurnQueue.hasActiveReviewAutoFix(request)
       && this.getActiveTurnForThread(request)?.turnId === request.expectedTurnId,
-    queue: async (params, messageOrigin, origin) => {
+    queue: async (params, messageOrigin, origin, compact) => {
       // Recovery belongs only to the compacted assignment, never a later turn.
       if (messageOrigin?.systemReason === "compaction-recovery") throw new CompactionRecoveryRevoked();
       // Only take composer settings. The steer owns its input and origin.
-      const settings = params.backend === "codex" ? params.fallback?.turn : undefined;
+      const deferStart = compact || params.backend === "codex";
+      const settings = deferStart ? params.fallback?.turn : undefined;
       const queued = await this.admitThreadAttachments(
         { backend: params.backend, threadId: params.threadId, input: params.input },
         (input, onAdmission) => this.threadTurnQueue.submitSteer({
@@ -18281,6 +18333,8 @@ export class DesktopBackendRegistry {
           input,
           messageOrigin,
           origin,
+          ...(compact && params.backend === "claude" && params.delivery === "now"
+            ? { interruptTurnId: params.expectedTurnId } : {}),
           ...(settings ? {
             executionMode: settings.executionMode,
             collaborationMode: settings.collaborationMode,
@@ -18289,7 +18343,7 @@ export class DesktopBackendRegistry {
             serviceTier: settings.serviceTier,
             fastMode: settings.fastMode,
           } : {}),
-        }, { onAdmission, deferStart: params.backend === "codex" }),
+        }, { onAdmission, deferStart }),
       );
       return queued.entry;
     },
@@ -18307,7 +18361,7 @@ export class DesktopBackendRegistry {
       ...params,
       input,
       messageOrigin,
-      ...(this.threadTurnQueue.isAdmittedEntry(params.requestId) ? { rejectIfCompacting: true } : {}),
+      rejectIfCompacting: true,
     }),
     retainClaude: async (params, messageId, messageOrigin) => {
       await this.persistThreadMessageOrigin({ backend: "claude", threadId: params.threadId,
@@ -18353,7 +18407,12 @@ export class DesktopBackendRegistry {
             threadId: params.threadId,
             expectedTurnId: params.expectedTurnId,
           });
-          const rejectIfCompacting = this.threadTurnQueue.isAdmittedEntry(params.requestId);
+          // The monitor can claim this turn during prompt preparation or lock acquisition.
+          if (acpBackend === "acp:antigravity" && messageOrigin?.systemReason !== "auto-compaction"
+            && this.isSteerTargetCompacting(params)) {
+            throw new CompactTurnSteerDeferred();
+          }
+          const rejectIfCompacting = acpBackend === "acp:antigravity" || this.threadTurnQueue.isAdmittedEntry(params.requestId);
           return await this.acpBackend.steerSession({
             backend: acpBackend,
             content: promptPayload.promptContent,
@@ -18366,6 +18425,15 @@ export class DesktopBackendRegistry {
             ...(promptPayload.parts.length > 0 ? { parts: promptPayload.parts } : {}),
             sessionId: params.threadId,
             text,
+          }).catch((error: unknown) => {
+            // A rejected manual replacement leaves the original turn running
+            // without a monitor transition or terminal to wake deferred steers.
+            if (acpBackend === "acp:antigravity" && messageOrigin?.systemReason !== "auto-compaction"
+              && isAcpCompactPromptBlocks(promptPayload.promptContent,
+                this.acpBackend.getSession(acpBackend, params.threadId)?.availableCommands)) {
+              this.threadTurnQueue.scheduleThreadDrain(params);
+            }
+            throw error;
           });
         },
       ),
@@ -18409,7 +18477,7 @@ export class DesktopBackendRegistry {
           throw new Error("Selected backend does not support turn/steer");
         }
         const checkCompaction = () => {
-          if (this.isCodexSteerTargetCompacting(params)) throw new CompactTurnSteerDeferred();
+          if (this.isSteerTargetCompacting(params)) throw new CompactTurnSteerDeferred();
         };
         if (messageOrigin?.systemReason !== "compaction-recovery") checkCompaction();
         return await client.steerTurn({
@@ -18972,9 +19040,7 @@ export class DesktopBackendRegistry {
     let position = 0;
     for (const entry of this.threadTurnQueue.iterateQueuedEntries(ref)) {
       if (isGoalActivationEntry(entry.id)) continue;
-      const concurrencyWait =
-        this.providerConcurrencyScheduler?.waitStateForEntry(entry.id)
-        ?? entry.concurrencyWait;
+      const concurrencyWait = this.providerConcurrencyScheduler?.waitStateForEntry(entry.id);
       yield {
         queueEntryId: entry.id,
         origin: entry.origin,
@@ -19017,9 +19083,7 @@ export class DesktopBackendRegistry {
       if (isGoalActivationEntry(entry.id)) continue;
       const threadKey = buildThreadIdentityKey(entry.backend, entry.threadId);
       const queue = snapshot[threadKey] ?? [];
-      const concurrencyWait =
-        this.providerConcurrencyScheduler?.waitStateForEntry(entry.id)
-        ?? entry.concurrencyWait;
+      const concurrencyWait = this.providerConcurrencyScheduler?.waitStateForEntry(entry.id);
       queue.push({
         queueEntryId: entry.id,
         origin: entry.origin,
@@ -22141,6 +22205,7 @@ export class DesktopBackendRegistry {
         fileOutlineTool: this.fileOutlineTool,
         terminalOutputHandler: this.terminalOutputHandler,
         routingTools: this.routingTools,
+        embeddingAgentTool: this.readEmbeddingAgentTool?.(),
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,
         researchHandler: this.advertisedResearchHandler,
@@ -26133,6 +26198,7 @@ export class DesktopBackendRegistry {
   }
 
   private publishNativeVoiceToolCall(call: NativeVoiceToolCall): void {
+    if (call.tool === EMBEDDINGS_EMBED_TOOL) return;
     for (const listener of this.nativeVoiceToolListeners) {
       try { listener(call); } catch (error) {
         backendRegistryLog.warn("voice tool-call listener failed", { error: String(error) });
@@ -26375,6 +26441,7 @@ export class DesktopBackendRegistry {
         fileOutlineTool: this.fileOutlineTool,
         terminalOutputHandler: this.terminalOutputHandler,
         routingTools: this.routingTools,
+        embeddingAgentTool: this.readEmbeddingAgentTool?.(),
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,
         researchHandler: this.advertisedResearchHandler,
@@ -27728,15 +27795,7 @@ export class DesktopBackendRegistry {
       };
       let targetTitle: string | undefined;
       let targetInstanceId: string | undefined;
-      let turn: {
-        backend: AppServerBackendKind;
-        threadId: string;
-        turnId: string;
-        turnError?: ThreadTurnError;
-        queueStatus?: "queued";
-        queueEntryId?: string;
-        position?: number;
-      };
+      let turn: StartTurnResponse;
       let localResolutionError: unknown;
       let localThread: AppServerThreadSummary | undefined;
       const remoteRequest = {
@@ -27889,6 +27948,8 @@ export class DesktopBackendRegistry {
                   queueStatus: "queued",
                   queueEntryId: submitted.entry.id,
                   position: submitted.position,
+                  sendPosition: submitted.sendPosition,
+                  queueBlocker: submitted.queueBlocker,
                 };
           }
           targetTitle = localThread.title;
@@ -27955,13 +28016,9 @@ export class DesktopBackendRegistry {
           ...(targetInstanceId ? { instanceId: targetInstanceId } : {}),
           turnId: turn.turnId,
           ...(turnError ? { turnError } : {}),
+          disposition: turn.queueStatus === "queued" ? "queued" : "started",
           ...(turn.queueStatus === "queued"
-            ? {
-                queueStatus: turn.queueStatus,
-                queueEntryId: turn.queueEntryId,
-                guidance: "Pending guidance is grouped across senders and prefers steering. Replace your own contribution with replaceQueueEntryId and your complete consolidated prompt; other senders' contributions are preserved.",
-                ...(turn.position === undefined ? {} : { position: turn.position }),
-              }
+            ? queuedMessageReceipt(turn)
             : {}),
           promptPreview: truncateThreadInspectionText(prompt, 240),
           threadUrl: buildThreadUrl(threadLinkRef),
@@ -28179,12 +28236,8 @@ export class DesktopBackendRegistry {
         turnId: fallback.turnId,
         disposition: fallback.queueStatus === "queued" ? "queued" : "started",
         fallbackReason: controlled.error.code,
-        ...(fallback.queueEntryId
-          ? { queueEntryId: fallback.queueEntryId }
-          : {}),
-        ...(fallback.position === undefined
-          ? {}
-          : { position: fallback.position }),
+        ...(fallback.turnError ? { turnError: fallback.turnError } : {}),
+        ...(fallback.queueStatus === "queued" ? queuedMessageReceipt(fallback) : {}),
         promptPreview: fallback.promptPreview,
         threadUrl: fallback.threadUrl,
         threadLink: fallback.threadLink,
@@ -28261,13 +28314,7 @@ export class DesktopBackendRegistry {
     try {
       let targetInstanceId: string | undefined;
       let result:
-        | {
-            backend: AppServerBackendKind;
-            threadId: string;
-            turnId: string;
-            disposition: "interrupted" | "queued" | "steered";
-            idempotentReplay?: boolean;
-          }
+        | Omit<Extract<ControlActiveTurnResponse, { ok: true }>, "ok" | "requestId">
         | undefined;
       // Match send and inspection routing: resolve through our provider
       // before consulting remembered federation ownership.
@@ -28389,15 +28436,7 @@ export class DesktopBackendRegistry {
               },
             );
           }
-          result = {
-            backend: controlled.backend,
-            threadId: controlled.threadId,
-            turnId: controlled.turnId,
-            disposition: controlled.disposition,
-            ...(controlled.idempotentReplay
-              ? { idempotentReplay: true }
-              : {}),
-          };
+          result = controlled;
         } else if (includeRemote && this.federatedThreadControlHandler) {
           const discovered = await this.federatedThreadControlHandler({
             ...remoteRequest,
@@ -28450,8 +28489,10 @@ export class DesktopBackendRegistry {
             ok: true,
             data: {
               ...base,
-              disposition:
-                result.disposition === "queued" ? "queued" : "steered",
+              disposition: result.disposition === "queued" ? "queued" : "steered",
+              ...(result.disposition === "queued" ? queuedMessageReceipt(result) : {}),
+              threadUrl: buildThreadUrl(base),
+              threadLink: buildThreadMarkdownLink({ ...base, title: localThread?.title }),
               promptPreview: truncateThreadInspectionText(request.args.prompt, 240),
             },
           };

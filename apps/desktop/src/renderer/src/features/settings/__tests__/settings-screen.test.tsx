@@ -10963,6 +10963,7 @@ describe("SettingsScreen", () => {
       "TypeSafe Jev",
       "OpenAI Decisions",
       "Audio transcription",
+      "Embeddings",
       "API Keys",
     ]);
     const geminiButton = within(nav).getByRole("button", {

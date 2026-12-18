@@ -40,11 +40,21 @@ export function comparePinnedThreads<T extends PinSortableThread>(
 
   // A tie can survive a migration or a mount from another owner. Activity
   // must never reorder pins; use the stable thread identity to break the tie.
+  return compareThreadIdentity(left, right);
+}
+
+function compareOrdinal(left: string, right: string): number {
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
+export function compareThreadIdentity(left: PinSortableThread, right: PinSortableThread): number {
   const leftTarget = left.federation?.ref.target;
   const rightTarget = right.federation?.ref.target;
-  return left.id.localeCompare(right.id)
-    || (left.source ?? "").localeCompare(right.source ?? "")
-    || (leftTarget?.scope === "remote" ? leftTarget.instanceId : "").localeCompare(
+  return compareOrdinal(left.id, right.id)
+    || compareOrdinal(left.source ?? "", right.source ?? "")
+    || compareOrdinal(
+      leftTarget?.scope === "remote" ? leftTarget.instanceId : "",
       rightTarget?.scope === "remote" ? rightTarget.instanceId : "",
     );
 }

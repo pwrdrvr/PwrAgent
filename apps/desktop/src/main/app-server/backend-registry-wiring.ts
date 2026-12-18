@@ -1503,6 +1503,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               threadTodoHandler: ports.threadTodoHandler,
               fileOutlineTool: ports.fileOutlineTool,
               terminalOutputHandler: ports.terminalOutputHandler,
+              embeddingAgentTool: ports.embeddingAgentTool,
               openAIDecisionsHandler: ports.openAIDecisionsHandler,
               factoryHandler: ports.factoryHandler,
               researchHandler: context.backend === "codex" ? ports.advertisedResearchHandler : ports.mcpResearchHandler,
@@ -1566,6 +1567,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     },
   };
   const claudeBackend = new ClaudeBackend({
+    onCompactionReleased: (threadId) => threadTurnQueue.scheduleThreadDrain({ backend: "claude", threadId }),
     routedKeyRevision: (id) => {
       const key = routing?.vault?.readApiKeyRecords().find((record) => record.id === id);
       return key && `${key.updatedAt}:${key.valueSha256Prefix}`;
@@ -2162,6 +2164,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             expectedTurnId: active.turnId,
             requestId: delivery.id,
             input: delivery.input,
+            ...(delivery.backend === "claude" && delivery.interruptTurnId === active.turnId
+              ? { delivery: "now" as const } : {}),
           }, delivery.messageOrigin);
           return { backend: result.backend, threadId: result.threadId, turnId: result.turnId };
         } catch (error) {

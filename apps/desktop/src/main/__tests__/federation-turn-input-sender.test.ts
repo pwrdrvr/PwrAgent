@@ -49,6 +49,21 @@ describe("federated turn input sender", () => {
     ]);
   });
 
+  it("accepts remote-window input without enrolling its machine for handoff mounts", async () => {
+    const { router, handlers } = captureHandlers();
+    const onTurnInputAccepted = vi.fn();
+    const response = { ...thread, turnId: "u1", disposition: "queued", queueEntryId: "q1" };
+    const accept = vi.fn(async () => response);
+    registerFederationBackendHandlers({ router, backend: { startTurn: accept, steerTurn: accept } as unknown as FederationBackendOperations,
+      onTurnInputAccepted });
+    for (const method of [FEDERATION_BACKEND_METHODS.startTurn, FEDERATION_BACKEND_METHODS.steerTurn]) {
+      await expect(handlers.get(method)!({ sourceInstanceId: "m4",
+        params: { ...thread, input: [], mountCreatedThreads: false } })).resolves.toBe(response);
+    }
+    expect(accept).toHaveBeenCalledTimes(2);
+    expect(onTurnInputAccepted).not.toHaveBeenCalled();
+  });
+
   it("returns the owner's response even when recording the sender throws", async () => {
     const { router, handlers } = captureHandlers();
     const response = { ...thread, turnId: "u1" };

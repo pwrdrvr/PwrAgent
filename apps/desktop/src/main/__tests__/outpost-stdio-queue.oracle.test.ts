@@ -17,7 +17,7 @@ import { OUTPOST_VIEWER_CAPABILITIES, startOutpostDaemon, type OutpostDaemon } f
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 
-const SUBSCRIBER_CAPABILITIES = [...OUTPOST_VIEWER_CAPABILITIES, "event_subscriptions" as const];
+const PROVIDER_REFRESH_CAPABILITIES = [...OUTPOST_VIEWER_CAPABILITIES, "event_subscriptions" as const];
 
 async function readBackendsWithSettledCodex(owner: OutpostDaemon, providerId: string, signal: AbortSignal): Promise<ListBackendsResponse> {
   // Admission needs only Codex and its catalog. The startup refresh event
@@ -57,50 +57,51 @@ describe.skipIf(process.platform === "win32")("the E2E Outpost's real Codex prot
 
   it("shows contained drafts only to an authorized mounted viewer and starts once on operator dispatch", async ({ signal }) => {
     const outpost = await startOutpostDaemon({ packageRoot: directory, fixturePreload: preload,
-      capabilities: SUBSCRIBER_CAPABILITIES, env: { PWRAGENT_OUTPOST_FEDERATION_ROLE: "contained" } });
+      capabilities: [...OUTPOST_VIEWER_CAPABILITIES, "event_subscriptions"],
+      env: { PWRAGENT_OUTPOST_FEDERATION_ROLE: "contained" }, signal });
     const { client, rpc, workspace } = outpost;
     const target = { scope: "remote" as const, instanceId: outpost.ownerInstanceId };
     const methods = FEDERATION_THREAD_TODO_METHODS;
     try {
-      outpost.subscribe(["transcript"]);
       const { threadId } = await client.startThread({ backend: "codex", cwd: workspace });
       const ref = { backend: "codex" as const, threadId };
       const calls = () => fs.readFileSync(path.join(outpost.env.PWRAGENT_TEST_DATA!, "calls.jsonl"), "utf8")
         .trim().split("\n").map((line) => JSON.parse(line));
       const starts = () => calls().filter((call) => call.method === "thread/start" && !call.params.ephemeral);
-      const submit = (args: unknown) => {
-        const text = "tool " + JSON.stringify({ operation: "add_todo", args, awaitAdmission: true });
-        return client.startTurn({ ...ref, delivery: "new_turn", input: [{ type: "text", text }] });
-      };
-      const draft = async (receipt: Awaited<ReturnType<typeof submit>>) => {
-        // A queued response carries the queue entry ID in turnId. Only the
-        // matching start event identifies the provider turn the fixture holds.
-        const { notification } = await outpost.waitForEvent("thread/turnQueue/updated", event =>
-          event.backend === ref.backend && event.notification.method === "thread/turnQueue/updated"
-          && event.notification.params.threadId === threadId
-          && event.notification.params.queueEntryId === receipt.queueEntryId
-          && event.notification.params.status === "started", signal);
-        if (notification.method !== "thread/turnQueue/updated" || !notification.params.turnId) {
-          throw new Error("Queue start did not identify the provider turn");
-        }
-        const { turnId } = notification.params;
-        if (receipt.queueStatus === "started") expect(turnId).toBe(receipt.turnId);
-        const responses = () => calls().filter((call) => String(call.id).startsWith("fixture-tool-"));
-        const count = responses().length;
+      outpost.subscribe(["transcript"]);
+      const responses = () => calls().filter((call) => String(call.id).startsWith("fixture-tool-"));
+      const submitDraft = (args: unknown) => client.startTurn({
+        ...ref, input: [{ type: "text", text: "tool " + JSON.stringify({ operation: "add_todo", args, awaitAdmission: true }) }],
+      });
+      const waitForQueueEntry = (queueEntryId: string, status: "started" | "terminal") =>
+        outpost.waitForEvent("thread/turnQueue/updated", ({ backend, notification }) =>
+          backend === ref.backend && notification.method === "thread/turnQueue/updated"
+          && notification.params.threadId === threadId && notification.params.queueEntryId === queueEntryId
+          && notification.params.status === status, signal);
+      const finishDraft = async (queueEntryId: string, turnId: string) => {
         expect((await client.resolveThreadAdmissionState(ref)).activeTurn?.turnId).toBe(turnId);
+        const count = responses().length;
         fs.writeFileSync(path.join(outpost.env.PWRAGENT_TEST_DATA!, turnId + ".admitted"), "ready");
-        await vi.waitFor(() => expect(responses()[count]).toBeDefined(), { timeout: 3000 });
+        const { notification } = await waitForQueueEntry(queueEntryId, "terminal");
+        expect(notification.params).toMatchObject({ turnId, terminalStatus: "turn/completed" });
         const result = responses()[count].result;
         expect(result.success, JSON.stringify(result.contentItems)).toBe(true);
       };
       const action = { type: "start_thread", prompt: "Review the documentation" };
-      // Hold the first tool call so the second submission always takes the queued path.
-      const checklist = await submit({ title: "Checklist", items: ["Read", "Verify"] });
-      const proposal = await submit({ title: "Proposal", action });
-      expect(proposal.queueStatus).toBe("queued");
-      await draft(checklist);
-      await draft(proposal);
-      await vi.waitFor(async () => expect((await client.resolveThreadAdmissionState(ref)).activeTurn).toBeFalsy());
+      const first = await submitDraft({ title: "Checklist", items: ["Read", "Verify"] });
+      expect(first.queueStatus).toBe("started");
+      // Submit while the first fixture tool call is still gated. A queued
+      // start returns a queue entry ID until the owner dispatches that entry.
+      const second = await submitDraft({ title: "Proposal", action });
+      expect(second.queueStatus).toBe("queued");
+      expect(second.turnId).toBe(second.queueEntryId);
+      await finishDraft(first.queueEntryId!, first.turnId);
+      const { notification } = await waitForQueueEntry(second.queueEntryId!, "started");
+      if (notification.method !== "thread/turnQueue/updated" || !notification.params.turnId) {
+        throw new Error("Queue dispatch did not identify the provider turn");
+      }
+      expect(notification.params.turnId).not.toBe(second.turnId);
+      await finishDraft(second.queueEntryId!, notification.params.turnId);
       const viewer = new ThreadTodoViewHub({
         local: { snapshot: async () => ({ epoch: "viewer", revision: 0, todos: [] }) },
         remote: {
@@ -333,7 +334,7 @@ base_url = "http://127.0.0.1:${address.port}/v1"
 models = ["proxy-model"]
 `);
     starting = startOutpostDaemon({ profileRoot: root, packageRoot: directory, fixturePreload: preload,
-      capabilities: SUBSCRIBER_CAPABILITIES,
+      capabilities: PROVIDER_REFRESH_CAPABILITIES,
       env: { PWRAGENT_OUTPOST_OPENAI_PROVIDER: "off" } });
     const owner = await starting;
     signal.throwIfAborted();
