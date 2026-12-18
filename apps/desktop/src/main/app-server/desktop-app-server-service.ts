@@ -5273,6 +5273,7 @@ class DesktopAppServerService {
       return remote ? factoryDeliveryPolicyBranch(effectivePolicies.get(projectKey)?.source, remote) : undefined;
     };
 
+    let observation: Awaited<ReturnType<typeof discoverFactoryLaunchThreads>> | undefined;
     return await collectFactoryLocalItems(
       {
         listThreads: async () => {
@@ -5287,11 +5288,12 @@ class DesktopAppServerService {
               const oid = effectivePolicies.get(key)?.source.commitOid;
               if (branch && oid) bases.set(key, { branch, oid });
             }
-            return discoverFactoryLaunchThreads(withGit.filter((thread) => {
+            observation = await discoverFactoryLaunchThreads(withGit.filter((thread) => {
               if (!threadHasOpenPr(thread)) return true;
               const running = workflowRunStore.get(thread.source, thread.id)?.running;
               return running?.stepId === "open_pr" && Boolean(running.claim);
             }), bases);
+            return observation.candidates;
           }
           if (!options?.includeLegacyFederatedPeerIds || options.includeLegacyFederatedPeerIds.size === 0) {
             return withGit;
@@ -5332,6 +5334,7 @@ class DesktopAppServerService {
         localBaseRef: (projectKey) => localBases.get(projectKey),
         readDeliveryBaseBranch: deliveryBase,
         readDeliveryRemoteName: (_cwd, projectKey) => deliveryRemotes.get(projectKey),
+        readLaunchBase: options?.launch ? async (...args) => observation?.readLaunchBase(...args) : undefined,
         readLandingWarning: (projectKey, baseRef) => {
           const existing = landingWarnings.get(projectKey);
           if (existing) return existing;

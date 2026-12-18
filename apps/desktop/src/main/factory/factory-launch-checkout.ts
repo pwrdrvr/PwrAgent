@@ -28,7 +28,7 @@ async function probe(git: ThreadGitRunner, cwd: string, base: LaunchBase) {
     baseBranch: base.branch, baseTipCommit: base.oid, baseAheadCommitCount: ahead,
     baseBehindCommitCount: behind, isBehindBase: Boolean(behind),
   };
-  return { branch, state };
+  return { branch, state, oid, baseTipCommit: base.oid, baseAheadCommitCount: ahead, baseBehindCommitCount: behind };
 }
 
 /** The navigation cache may be cold after restart, or describe a different linked checkout. */
@@ -36,7 +36,7 @@ export async function discoverFactoryLaunchThreads(
   threads: readonly FactoryOwnershipThreadSummary[],
   bases: ReadonlyMap<string, LaunchBase>,
   git: ThreadGitRunner = localDeliveryGit,
-): Promise<NavigationThreadSummary[]> {
+) {
   const byPath = new Map<string, ReturnType<typeof probe>>();
   const candidates: NavigationThreadSummary[] = [];
   let index = 0;
@@ -68,7 +68,15 @@ export async function discoverFactoryLaunchThreads(
     }
   };
   await Promise.all(Array.from({ length: Math.min(4, threads.length) }, worker));
-  return candidates;
+  return {
+    candidates,
+    async readLaunchBase(cwd: string, projectKey: string, baseBranch: string, headOid: string) {
+      const sample = await byPath.get(`${projectKey}\0${normalize(cwd)}`);
+      if (!sample || sample.oid !== headOid || sample.state.baseBranch !== baseBranch) return;
+      const { baseTipCommit, baseAheadCommitCount, baseBehindCommitCount } = sample;
+      return { baseTipCommit, baseAheadCommitCount, baseBehindCommitCount };
+    },
+  };
 }
 
 export async function confirmFactoryLaunchCheckout(
