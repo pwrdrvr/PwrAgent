@@ -275,18 +275,22 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     }
   }
 
-  function changes(viewer: string, target: ChangeTarget, signal: AbortSignal) {
+  function changes(viewer: string, target: ChangeTarget, signal: AbortSignal, explicit = true) {
     type Marker = SubscriptionChange[keyof SubscriptionChange];
     const log = new ReplayLog<Marker, null>(null, () => null, 64);
     const visible = (event: Marker) => !("thread" in event) || !event.thread
       || ((target.topic === "operator" || target.topic === "notifications")
         && authorized(viewer, { ...target, thread: event.thread }));
-    return install<Marker, Marker>(viewer, target, signal, log, event => {
+    const registered = install<Marker, Marker>(viewer, target, signal, log, event => {
       if (!visible(event)) return;
       // Validate before committing a cursor, including while disconnected.
       encodeValue<Marker>(subscriptionChanges[target.topic], event);
       log.append(event);
     }, visible);
+    // An explicitly registered source stays pinned until its owner closes it.
+    const feed = feeds.get(key(viewer, target))!;
+    feed.capture = { lifetime: signal, users: explicit ? 1 : 0, opened: explicit, cursor: registered.cursor };
+    return registered;
   }
 
   // Keep idle logs across the gap between Lane 2 and SUB_OPEN. A read or
@@ -314,19 +318,18 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         if (!idle) throw new CommandError(E.ERR_OVERLOADED_BUSY);
         idle.close();
       }
-      const log = changes(viewer, target, lifetime);
+      changes(viewer, target, lifetime, false);
       feed = feeds.get(id)!;
-      feed.capture = { lifetime, users: 0, opened: false, cursor: log.cursor };
-      captures.set(viewer, group);
     }
     const handle = feed.capture;
     if (!handle) throw new CommandError(E.ERR_CONFLICT);
     group.delete(id);
     group.set(id, feed);
+    captures.set(viewer, group);
     handle.users++;
     const snapshot = handle.cursor();
     try {
-      const typedState = await read();
+      const typedState = structuredClone(await read());
       signal.throwIfAborted();
       lifetime.throwIfAborted();
       if (!authorized(viewer, target)) {

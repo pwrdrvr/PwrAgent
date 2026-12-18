@@ -881,3 +881,18 @@ it.each(["operator", "notifications", "factory", "checkout"] as const)(
     expect((await open(next.snapshot)).types()).toEqual([SUB_RESET]);
     publisher.dispose();
   });
+
+it("uses the already registered change log and isolates the returned snapshot from later mutations", async () => {
+  const { publisher, signal } = fixture();
+  const feed = publisher.operator("a", signal);
+  publisher.operatorChanged("a", "requests");
+  const rows = ["one"];
+  const captured = await publisher.capture("a", { topic: "operator", scope: { owner: "owner" } },
+    signal, signal, async () => rows);
+  expect(captured.snapshot).toEqual(feed.cursor());
+  rows.push("two");
+  publisher.operatorChanged("a", "questions");
+  expect(captured.typedState).toEqual(["one"]);
+  expect(captured.snapshot.seq).toBe(1n);
+  publisher.dispose();
+});
