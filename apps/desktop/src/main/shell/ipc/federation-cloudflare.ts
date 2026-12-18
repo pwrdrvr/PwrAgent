@@ -281,7 +281,7 @@ export function registerCloudflareSetupIpc(): void {
         case "audit": {
           const before = (await setup.status()).accessVerification?.missing ?? [];
           logFailedChecks("audit", await setup.audit());
-          const message = phoneVerificationMessage(before, (await setup.status()).accessVerification?.missing);
+          const message = phoneVerificationMessage(before, (await setup.status()).accessVerification);
           if (message) return describe(message);
           break;
         }

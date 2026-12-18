@@ -152,7 +152,7 @@ const platforms = ["telegram", "discord", "mattermost", "slack", "feishu", "line
 const cloudflareScenario = params.get("cloudflare");
 const olderDetail = "The saved gateway is missing the Access application audience and Access team domain. "
   + "The tunnel and computer federation keep working without them; iPhone pairing needs them to check each phone’s Cloudflare sign-in. "
-  + "Refresh them on this computer by connecting the Cloudflare account API token in step 2 under Cloudflare Access and running Audit Cloudflare settings in step 5. "
+  + "Refresh them on this computer: connect the Cloudflare account in step 2, then run Audit Cloudflare settings in step 5. "
   + "Nothing in Cloudflare changes and nothing is re-paired.";
 const mismatchDetail = "A paired iPhone signed in through Cloudflare but closed before the Connect session role exchange this computer requires."
   + " That usually means its PwrAgent build does not match this one. Install matching PwrAgent builds on this computer and the iPhone; the gateway and pairing need no changes.";

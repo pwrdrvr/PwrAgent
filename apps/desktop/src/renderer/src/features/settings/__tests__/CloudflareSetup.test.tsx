@@ -326,6 +326,19 @@ describe("Cloudflare setup flow", () => {
     expect(screen.getByRole("radio", { name: /Sign in with an identity/ })).toBeDisabled();
   });
 
+  it("names the reconnect when Cloudflare refused the team-domain read", async () => {
+    const refused: CloudflareSetupStatus = { ...connected, gate: "oauth", tunnelId: "tunnel",
+      hostname: "federation.example.com", phase: "Published", gatewayEnabled: true, gatewayListening: true,
+      gatewayConnection: { state: "connected", connector: "pwragent" },
+      accessVerification: { missing: ["team-domain"], teamDomainRead: "refused" } };
+    render(<CloudflareSetup api={{ configureFederationCloudflare: vi.fn(async () => refused) } as DesktopApi}
+      listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+    const phone = await screen.findByLabelText("iPhone pairing");
+    expect(phone).toHaveTextContent("Cloudflare refused this connection’s read of the Access organization.");
+    expect(phone).toHaveTextContent("Access: Organizations, Identity Providers, and Groups Read");
+    expect(phone).not.toHaveTextContent("Cloudflare account connected in step 2.");
+  });
+
   it("shows no iPhone refresh once the gateway has its Access values", async () => {
     const call = vi.fn(async () => ({ ...connected, connected: false, gate: "oauth" as const, tunnelId: "tunnel",
       hostname: "federation.example.com", phase: "Published", accessVerification: { missing: [] } }));

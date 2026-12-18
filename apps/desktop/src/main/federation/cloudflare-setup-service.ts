@@ -1,5 +1,6 @@
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import type {
+  AccessTeamDomainReadFailure,
   CloudflareSecurityCheck,
   CloudflareSetupStatus,
 } from "@pwragent/shared/contracts/federation-cloudflare";
@@ -28,7 +29,7 @@ import { DNS_PUBLICATION_DELAY_MS, isUnresolvedHost, pendingDnsCheck, unresolved
 import { createCloudflareCa, issueCloudflareClient, type CloudflareCertificate } from "./cloudflare-certificates";
 import { normalizeCloudflareTeamDomain } from "@pwragent/federation/cloudflare-access-jwt";
 import type { CloudflareOriginProbes } from "./cloudflare-origin-probes";
-import { missingAccessVerification } from "./connect-readiness";
+import { missingAccessVerification, teamDomainReadRepair } from "./connect-readiness";
 import { validateCloudflareBoundary, type CloudflareProbeCredentials } from "./cloudflare-security-validation";
 
 /**
@@ -170,6 +171,28 @@ function sessionLengthCheck(sessionDuration: string | undefined): CloudflareSecu
   };
 }
 
+/**
+ * Whether a phone's Cloudflare sign-in can be checked, and the one repair that
+ * applies. A refused read names the permission; a failed one is temporary.
+ */
+function accessAssertionCheck(
+  live: string | undefined, saved: string | undefined, hasAudience: boolean, read: AccessTeamDomainReadFailure | undefined,
+): CloudflareSecurityCheck {
+  const label = "Access assertion verification";
+  if (live && live !== saved) {
+    return { label, passed: false, detail: "The Access team domain changed. Restore the saved team domain before using this gateway." };
+  }
+  if (!live) {
+    // Only an outage clears on its own; a refusal or a missing organization needs the operator.
+    const transient = read !== "refused" && read !== "no-organization";
+    return { label, passed: false, ...(transient ? { transient } : {}), detail: teamDomainReadRepair[read ?? "unavailable"] };
+  }
+  if (!hasAudience) {
+    return { label, passed: false, detail: "Cloudflare returned no audience for the Access application. Audit again; if this repeats, check that the token can read Access applications." };
+  }
+  return { label, passed: true, detail: "Phones' Cloudflare sign-in is checked against this account's Access team domain and the application audience." };
+}
+
 type ActiveZone = {
   id: string;
   name: string;
@@ -208,6 +231,9 @@ export class CloudflareSetupService {
   // The wait protects DNS across processes. The obligation to run the
   // first live checks belongs to this setup session, across Settings mounts.
   private pendingAdmission?: { dnsId: string; deadline: number };
+  // Why the last audit could not read the team domain, with the authorization
+  // it used: another account connection has not been tried and says nothing.
+  private teamDomainRead?: { api: CloudflareApi; failure: AccessTeamDomainReadFailure };
   constructor(private readonly deps: CloudflareSetupDependencies) {}
 
   // Changing the administration grant or editing a policy invalidates a pass.
@@ -240,7 +266,7 @@ export class CloudflareSetupService {
       })),
       gate: state ? cloudflareSetupGate(state) : undefined,
       accessVerification: state && cloudflareSetupGate(state) === "oauth"
-        ? { missing: missingAccessVerification(state) } : undefined,
+        ? this.accessVerification(state) : undefined,
       accountName: this.accountName,
       accountId: state?.accountId ?? this.scope?.accountId,
       zoneId: state?.zoneId ?? this.scope?.zoneId,
@@ -458,6 +484,35 @@ export class CloudflareSetupService {
   private async teamDomain(accountId: string) {
     const org = await this.apiClient().request<{ auth_domain?: string }>(`/accounts/${accountId}/access/organizations`);
     return normalizeCloudflareTeamDomain(org.auth_domain);
+  }
+
+  /**
+   * The audit's read. Provisioning stays possible without the team domain, so
+   * a failure becomes a reason rather than an error; Cloudflare's text and the
+   * account are not kept. An expired authorization still fails the audit.
+   */
+  private async auditTeamDomain(accountId: string): Promise<string | undefined> {
+    const api = this.apiClient();
+    let failure: AccessTeamDomainReadFailure;
+    try {
+      const domain = await this.teamDomain(accountId);
+      if (domain) {
+        this.teamDomainRead = undefined;
+        return domain;
+      }
+      failure = "no-organization";
+    } catch (error) {
+      if (error instanceof CloudflareApiError && error.status === 401) throw error;
+      failure = error instanceof CloudflareApiError && error.status === 403 ? "refused" : "unavailable";
+    }
+    this.teamDomainRead = { api, failure };
+    return undefined;
+  }
+
+  private accessVerification(state: CloudflareSetupState): NonNullable<CloudflareSetupStatus["accessVerification"]> {
+    const missing = missingAccessVerification(state);
+    const read = missing.includes("team-domain") && this.teamDomainRead?.api === this.api ? this.teamDomainRead?.failure : undefined;
+    return read ? { missing, teamDomainRead: read } : { missing };
   }
 
   private async confirmTeamDomain(accountId: string, saved?: string, reviewed?: string) {
@@ -731,7 +786,7 @@ export class CloudflareSetupService {
         ? api.list<{ id: string; type: string; content: string; proxied: boolean }>(`/zones/${state.zoneId}/dns_records?name=${state.hostname}`)
         : Promise.resolve(undefined),
       gate === "oauth" || !state.teamDomain
-        ? this.teamDomain(state.accountId).catch(() => undefined)
+        ? this.auditTeamDomain(state.accountId)
         : state.teamDomain,
     ]);
     let metadataUpdated = false;
@@ -752,13 +807,7 @@ export class CloudflareSetupService {
     const checks: CloudflareSecurityCheck[] = [
       { label: "Dedicated Access application", passed: apps.length === 1 && apps[0].id === state.applicationId && isDedicatedApplication(app, state.hostname), detail: "Exact hostname, with no competing account or zone application." },
       ...(gate === "oauth" ? [
-        {
-          label: "Access assertion verification",
-          passed: Boolean(teamDomain && teamDomain === state.teamDomain && app.aud?.trim()),
-          detail: teamDomain && teamDomain !== state.teamDomain
-            ? "The Access team domain changed. Restore the saved team domain before using this gateway."
-            : "The gateway needs the Access organization domain and application audience. Check Access Organizations Read permission.",
-        },
+        accessAssertionCheck(teamDomain, state.teamDomain, Boolean(app.aud?.trim()), this.teamDomainRead?.failure),
         { label: "Managed OAuth sign-in", passed: isExpectedOAuthConfiguration(app.oauth_configuration), detail: "Clients are offered sign-in, and sign-in redirects are limited to 127.0.0.1 on the signing-in machine." },
         // Exactly two policies: anything else — a bypass, an Everyone rule, a
         // second allow list — is an alternative way in that this setup did not make.

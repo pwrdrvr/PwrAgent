@@ -1,5 +1,5 @@
 import type {
-  CloudflareFederationGate, ConnectGatewayReadiness, ConnectVerificationField,
+  AccessTeamDomainReadFailure, CloudflareFederationGate, ConnectGatewayReadiness, ConnectVerificationField,
 } from "@pwragent/shared/contracts/federation-cloudflare";
 
 /** The saved setup fields Connect reads, by shape, so this module stays free of the setup service. */
@@ -71,7 +71,7 @@ export function connectReadinessDetail(readiness: ConnectGatewayReadiness): stri
     case "verification-metadata":
       return `The saved gateway is missing the ${readiness.missing.map(field => fieldNames[field]).join(" and ")}. `
         + "The tunnel and computer federation keep working without them; iPhone pairing needs them to check each phone’s Cloudflare sign-in. "
-        + "Refresh them on this computer by connecting the Cloudflare account API token in step 2 under Cloudflare Access and running Audit Cloudflare settings in step 5. "
+        + "Refresh them on this computer: connect the Cloudflare account in step 2, then run Audit Cloudflare settings in step 5. "
         + "Nothing in Cloudflare changes and nothing is re-paired.";
     case "access-changed":
       return "The Access application changed. Unlink your phones and pair again.";
@@ -93,16 +93,28 @@ export function connectReadinessDetail(readiness: ConnectGatewayReadiness): stri
 export const connectCompatibilityDetail = "A paired iPhone signed in through Cloudflare but closed before the Connect session role exchange this computer requires."
   + " That usually means its PwrAgent build does not match this one. Install matching PwrAgent builds on this computer and the iPhone; the gateway and pairing need no changes.";
 
+/** The repair for a team-domain read the last audit could not complete; it names no value. */
+export const teamDomainReadRepair: Record<AccessTeamDomainReadFailure, string> = {
+  refused: "Cloudflare refused to read the Access organization. Sign in with Cloudflare in step 2, which grants that read,"
+    + " or add Access: Organizations, Identity Providers, and Groups Read to the account token, then audit again.",
+  "no-organization": "This Cloudflare account has no Zero Trust organization, so it has no Access team domain. Create one in Cloudflare Zero Trust, then audit again.",
+  unavailable: "Cloudflare did not return the Access organization. This is usually temporary; audit again.",
+};
+
 /**
  * What an audit did for iPhone pairing on a sign-in gateway. Silent when
  * nothing was missing: the checks list already reports the audit.
  */
-export function phoneVerificationMessage(before: readonly ConnectVerificationField[], after: readonly ConnectVerificationField[] | undefined): string | undefined {
+export function phoneVerificationMessage(
+  before: readonly ConnectVerificationField[],
+  after: { missing: readonly ConnectVerificationField[]; teamDomainRead?: AccessTeamDomainReadFailure } | undefined,
+): string | undefined {
   if (!after) return undefined;
   const names = (fields: readonly ConnectVerificationField[]) => fields.map(field => fieldNames[field]).join(" and ");
-  if (after.length) {
-    return `Cloudflare did not return the ${names(after)}, so iPhone pairing stays unavailable. `
-      + "The gateway and computer federation are unaffected. Run the audit again; if this repeats, check that the token can read Access organizations and applications.";
+  if (after.missing.length) {
+    return `Cloudflare did not return the ${names(after.missing)}, so iPhone pairing stays unavailable. The gateway and computer federation are unaffected. `
+      + (after.teamDomainRead ? teamDomainReadRepair[after.teamDomainRead]
+        : "Run the audit again; if this repeats, check that the token can read Access applications.");
   }
   return before.length
     ? `Saved the ${names(before)} from Cloudflare. Choose Use protected gateway under PwrAgent Connect; nothing needs to be re-paired.`

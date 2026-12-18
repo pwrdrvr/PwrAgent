@@ -159,6 +159,13 @@ export type CloudflareSecurityCheck = {
 export type ConnectVerificationField = "audience" | "team-domain";
 
 /**
+ * Why the last audit could not read the Access team domain: Cloudflare refused
+ * the token (401/403), answered without a Zero Trust organization, or could not
+ * be read (another status or no answer). Carries no status text or body.
+ */
+export type AccessTeamDomainReadFailure = "refused" | "no-organization" | "unavailable";
+
+/**
  * Why PwrAgent Connect could not use this computer's gateway for phones. It
  * names what is wrong, never a credential, so the UI can say what still works
  * and where to repair it.
@@ -196,7 +203,7 @@ export type CloudflareSetupStatus = {
    * For a sign-in gateway: the saved Access values phones need that this
    * setup lacks. Computer federation does not use them.
    */
-  accessVerification?: { missing: ConnectVerificationField[] };
+  accessVerification?: { missing: ConnectVerificationField[]; teamDomainRead?: AccessTeamDomainReadFailure };
   connected: boolean;
   gatewayPlan?: { hostname: string; emails: string[]; teamDomain: string; reviewKey: string; resources: string[] };
   gatewayProgress?: string[];
