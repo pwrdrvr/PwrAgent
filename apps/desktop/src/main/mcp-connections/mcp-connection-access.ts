@@ -83,11 +83,11 @@ function workspace(value: unknown): McpConnectionAccessWorkspace | undefined {
   if (present(entry.platform) && typeof entry.platform !== "boolean") return undefined;
   if (present(entry.production) && typeof entry.production !== "boolean") return undefined;
   if (!Array.isArray(entry.permissions)) return undefined;
-  const permissions: string[] = [];
+  const permissions = new Set<string>();
   for (const permission of entry.permissions) {
     const cleaned = text(permission);
     if (!cleaned) return undefined;
-    if (!permissions.includes(cleaned)) permissions.push(cleaned);
+    permissions.add(cleaned);
   }
   const role = text(entry.role);
   return {
@@ -96,7 +96,7 @@ function workspace(value: unknown): McpConnectionAccessWorkspace | undefined {
     ...(role ? { role } : {}),
     ...(entry.platform === true ? { platform: true as const } : {}),
     ...(entry.production === true ? { production: true as const } : {}),
-    permissions,
+    permissions: [...permissions],
   };
 }
 
