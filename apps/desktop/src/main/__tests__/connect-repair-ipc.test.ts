@@ -16,7 +16,9 @@ vi.mock("electron", () => ({
   },
 }));
 vi.mock("../federation/federation-runtime", () => ({}));
-vi.mock("../settings/desktop-settings-singleton", () => ({}));
+vi.mock("../settings/desktop-settings-singleton", () => ({
+  getDesktopSettingsService: () => ({ readFederationConfig: () => ({ cloudflareGatewayEnabled: true }) }),
+}));
 vi.mock("../federation/connect-service", () => ({
   getManagedConnect: () => ({ run: ipc.run, status: { linked: true, state: "failed" } }),
 }));
@@ -108,4 +110,17 @@ it("repairs a disconnected saved gateway with browser authorization and checks C
   expect(repaired).toBe(true);
   expect(ipc.run).toHaveBeenCalledExactlyOnceWith({ action: "connect-retry" });
   expect(result).not.toHaveProperty("connectRepair");
+});
+
+it("does not link or restart Connect when repair recovered the metadata but gateway checks still fail", async () => {
+  vi.spyOn(CloudflareSetupService.prototype, "status")
+    .mockResolvedValueOnce(status({ accessVerification: missing }))
+    .mockResolvedValue(status({ accessVerification: { missing: [] } }));
+  vi.spyOn(CloudflareSetupService.prototype, "audit").mockResolvedValue([]);
+  vi.spyOn(CloudflareSetupService.prototype, "requirePhonePairingAllowed").mockImplementation(() => {
+    throw new Error("Gateway checks failed.");
+  });
+  registerCloudflareSetupIpc();
+  await expect(invoke({ action: "connect-repair" })).rejects.toThrow("Gateway checks failed.");
+  expect(ipc.run).not.toHaveBeenCalled();
 });
