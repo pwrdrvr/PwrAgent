@@ -2844,16 +2844,17 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   writeKeybindings?: (
     request: KeybindingWriteRequest,
   ) => Promise<KeybindingsSnapshot>;
-  /**
-   * Saved prompts for the composer's `/` picker: the operator's own, from
-   * `~/.pwragent/prompts/`, and the project's `.agents/prompts/`.
-   */
+  /** Scoped workflow prompts, previews and revision history. */
   factoryPrompt?: (
     request: import("@pwragent/shared/prompt-template").PromptCommand,
   ) => Promise<import("@pwragent/shared/prompt-template").PromptCommandResult>;
   factoryRouting?: (
     request: import("@pwragent/shared/turn-routing").FactoryRoutingRequest,
   ) => Promise<import("@pwragent/shared/turn-routing").FactoryRoutingResult>;
+  /**
+   * Saved prompts for the composer's `/` picker: the operator's own, from
+   * `~/.pwragent/prompts/`, and the project's `.agents/prompts/`.
+   */
   listSavedPrompts?: (
     request: SavedPromptsListRequest,
   ) => Promise<SavedPromptsListResult>;

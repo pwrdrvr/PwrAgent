@@ -60,3 +60,33 @@ it("shows the owner winner and digest, keeps a conflicted draft and gates restor
     action: "delete", args: { name, scope: "global", expectedVersion: "original", reason: "Reset" },
   })));
 });
+
+it("retains the edited body while adopting the latest version for the next save", async () => {
+  const saved: PromptDefinition = { name: "review", scope: "global", version: "original", body: "Saved", source: "personal" };
+  let latest = saved;
+  const command = vi.fn(async ({ action }: PromptCommand): Promise<PromptCommandResult> => {
+    if (action === "list") return { prompts: [latest], unreadable: 0 };
+    if (action === "get") return latest;
+    if (action === "history") return { history: [] };
+    if (action === "upsert" && latest === saved) {
+      latest = { ...saved, version: "newer", body: "Remote" };
+      throw new Error("Prompt changed.");
+    }
+    if (action === "upsert") return latest;
+    throw new Error("Unexpected command");
+  });
+  render(<PromptLibrary command={command} listAgents={undefined} onChange={vi.fn()} copy={vi.fn()} />);
+  const body = await screen.findByLabelText("Template source");
+  fireEvent.change(body, { target: { value: "Local" } });
+  const submit = () => {
+    fireEvent.change(screen.getByLabelText("Reason for change"), { target: { value: "Retain draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save global override" }));
+  };
+  submit();
+  fireEvent.click(await screen.findByRole("button", { name: "Keep edits on latest version" }));
+  expect(screen.getByLabelText("Template source")).toHaveValue("Local");
+  submit();
+  await waitFor(() => expect(command).toHaveBeenCalledWith(expect.objectContaining({
+    action: "upsert", args: expect.objectContaining({ body: "Local", expectedVersion: "newer" }),
+  })));
+});

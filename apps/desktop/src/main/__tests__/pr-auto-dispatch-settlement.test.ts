@@ -8,7 +8,6 @@ import { StateDb } from "../state/state-db";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import { buildPullRequestStatusKey, buildThreadIdentityKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
-import { WorkflowService } from "../workflows/workflow-service";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";

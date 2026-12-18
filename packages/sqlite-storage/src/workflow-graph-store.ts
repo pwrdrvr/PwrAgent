@@ -80,7 +80,7 @@ export type WorkflowEntry = WorkflowTaskDetail & {
   seq: number;
   result?: string;
   receipt?: WorkflowAccounting;
-  evidence?: { prompts?: unknown[]; routes?: unknown[] };
+  evidence?: Pick<WorkflowStep, "prompts" | "routes">;
   fingerprint?: string;
   project?: string;
 };

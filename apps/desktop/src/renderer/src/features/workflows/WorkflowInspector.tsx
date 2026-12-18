@@ -89,10 +89,17 @@ export function WorkflowInspector({ graph, steps = [], editNode, current, jump, 
   const selected = nodes[index ?? positions.get(current ?? "") ?? 0] ?? nodes[0]!;
   const found = query && nodes.find(row => row.node.id.toLowerCase().includes(query.toLowerCase())
     || row.node.alias?.toLowerCase().includes(query.toLowerCase()));
+  // The browser keys the inspector by run. Loading another snapshot of
+  // that run must leave keyboard focus on the control the user chose.
+  const focused = useRef(false);
+  const lastJump = useRef<typeof jump>(undefined);
   useEffect(() => {
+    if (jump ? lastJump.current === jump : focused.current) return;
     const id = jump?.node ?? (focusCurrent ? current : undefined);
     const i = id && positions.get(id);
     if (typeof i !== "number") return;
+    focused.current = true;
+    lastJump.current = jump;
     setIndex(i);
     canvas.current?.querySelector<HTMLButtonElement>('[data-node-index="' + i + '"]')?.focus();
   }, [jump, focusCurrent, current, positions]);
@@ -141,9 +148,9 @@ export function WorkflowInspector({ graph, steps = [], editNode, current, jump, 
       {query && (found ? <button type="button" onClick={() => focus(found.index)}>Go to {found.node.id}</button>
         : <span role="status">No matching step</span>)}
       {current && positions.has(current) && <button type="button" onClick={() => focus(positions.get(current)!)}>Current step</button>}
-      <span>→ Solid transition</span>
-      {edges.some(route => route.back) && <span>⇢ Dashed loop · limit {graph.limits.maxIterations}</span>}
-      {steps.length > 0 && <strong>◆ Executed on this page</strong>}
+      <span><span aria-hidden="true">→ </span>Solid transition</span>
+      {edges.some(route => route.back) && <span><span aria-hidden="true">⇢ </span>Dashed loop · limit {graph.limits.maxIterations}</span>}
+      {steps.length > 0 && <strong><span aria-hidden="true">◆ </span>Executed on this page · steps {steps.at(-1)!.seq}–{steps[0]!.seq}</strong>}
       <span>↑ ↓ Navigate · Home / End · → Follow route · / Find{current && " · J Current"}</span>
       {!outline && <><button type="button" onClick={() => setZoom(Math.max(.6, zoom - .2))} aria-label="Zoom out">−</button>
       <button type="button" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>

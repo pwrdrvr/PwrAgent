@@ -262,7 +262,7 @@ export class ScriptService {
         throw new ScriptToolError("CAPABILITY_DENIED");
       }
       let handoff;
-      if (name === "handoff_task") {
+      if (name === "handoff_task" || name === "workflow_task_start") {
         if (args.selection !== undefined) {
           parseFactorySelection(args.selection, args);
           handoff = route(args, "handoff");

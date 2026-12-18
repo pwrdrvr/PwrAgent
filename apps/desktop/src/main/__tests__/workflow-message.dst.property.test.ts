@@ -23,6 +23,7 @@ it("rechecks policy at admission even when an overlap arrives during an authoriz
       let afterRevocation = 0;
       const store = {
         recover: () => [],
+        pendingTasks: () => [],
         read: () => {
           reads++;
           return { triggers: Array(overlaps).fill(rule), values: {} };

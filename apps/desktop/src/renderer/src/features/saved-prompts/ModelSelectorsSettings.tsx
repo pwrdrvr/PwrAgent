@@ -144,10 +144,11 @@ export function ModelSelectorsSettings(props: {
 
       {rules ? <SelectorDryRun factoryRouting={factoryRouting} groups={groups} options={options} /> : null}
 
-      {recent.length > 0 ? (
+      {rules ? (
         <SettingsSection title="Recent routing decisions" sectionId="model-selectors-history"
           description="Dispatch decisions on this owner, newest first. A selected model does not confirm that its turn finished.">
           <div className="model-selectors__result--section">
+            {!recent.length && <p>No routing decisions recorded on this owner.</p>}
             {recent.map(({ decision, sequence, threadId, createdAt }) => (
               <details key={sequence}>
                 <summary>{decision.auditReason === "rejected" ? "Blocked" : describeTarget(decision.effective)}
@@ -637,8 +638,18 @@ function GroupEditor({ members, options, disabled, onChange }: {
   onChange: (members: FactoryModel[]) => void;
 }) {
   const [announcement, announce] = useState("");
-  const nextKey = useRef(members.length);
   const [keys, setKeys] = useState(() => members.map((_, index) => index));
+  const nextKey = useRef(members.length);
+  const add = useRef<HTMLButtonElement>(null);
+  const remove = useRef(new Map<number, HTMLButtonElement>());
+  const focusAfterRemoval = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    const index = focusAfterRemoval.current;
+    if (index === undefined) return;
+    focusAfterRemoval.current = undefined;
+    const key = keys[Math.min(index, keys.length - 1)]!;
+    (keys.length === 1 ? add.current : remove.current.get(key))?.focus();
+  }, [keys]);
   const next = options.find(option => !members.some(member =>
     member.backend === option.backend && member.model === option.model)) ?? options[0];
   return (
@@ -714,7 +725,12 @@ function GroupEditor({ members, options, disabled, onChange }: {
                 disabled={disabled || position === members.length} onClick={() => move(index + 1)}>↓</button>
               <button type="button" className="button button--secondary" aria-label={`Remove ${member.model}`}
                 disabled={disabled || members.length === 1}
+                ref={button => {
+                  if (button) remove.current.set(keys[index]!, button);
+                  else remove.current.delete(keys[index]!);
+                }}
                 onClick={() => {
+                  focusAfterRemoval.current = index;
                   setKeys(keys.filter((_, i) => i !== index));
                   onChange(members.filter((_, i) => i !== index));
                 }}>Remove</button>
@@ -723,7 +739,7 @@ function GroupEditor({ members, options, disabled, onChange }: {
         );
       })}
       <div className="model-selectors__dry-run-actions">
-        <button type="button" className="button button--secondary" disabled={disabled || !next || members.length >= 16}
+        <button ref={add} type="button" className="button button--secondary" disabled={disabled || !next || members.length >= 16}
           onClick={() => {
             setKeys([...keys, nextKey.current++]);
             onChange([...members, { backend: next.backend, model: next.model }]);

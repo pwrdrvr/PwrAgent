@@ -377,7 +377,7 @@ export class WorkflowService {
         return this.tasks.inspect(actor, args.taskId, operation === "workflow_task_cancel");
       case "workflow_task_start":
         workflowCheck(caller.turnId, "stable caller turn");
-        return this.tasks.start(actor, args, caller.signal);
+        return this.tasks.start(actor, args, caller.signal, caller.scriptRouting);
       case "workflow_runs": {
         const history = this.store.runs(actor, id, args.slug === undefined ? undefined : workflowKey(args.slug),
           savingsRequest({ days: 7, baseline: args.baseline ?? "regular" }).baseline,

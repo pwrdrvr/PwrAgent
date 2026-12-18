@@ -1,3 +1,4 @@
+import { workflowJournal } from "./helpers/workflow-journal";
 import { promptReceipt } from "../saved-prompts/prompt-template-service";
 import type { PromptReceipt } from "@pwragent/shared/prompt-template";
 import { ProviderConcurrencyScheduler, type ProviderConcurrencyWaitEntry } from "@pwragent/owner-core/provider-concurrency-scheduler";
@@ -35,7 +36,9 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
   const files: unknown[] = [];
   const exits: string[] = [];
   const admissions: string[] = [];
-  const store: TurnStore = {
+  const { claimTask, transitionTask } = workflowJournal().store;
+  const store: TurnStore & Pick<WorkflowGraphStore, "claimTask" | "transitionTask"> = {
+    claimTask, transitionTask,
     setup: {
       read: (_actor, _slug, version) => ({
         version, revision: 1, history: [{ version, revision: 1, at: 0, action: "reset" }],
@@ -54,7 +57,11 @@ async function replay(jobs: Job[], concurrency: number, scheduler?: fc.Scheduler
     get: () => graph,
     write: (data) => String(files.push(data) - 1),
     read: (key) => files[Number(key)],
-    save(run: WorkflowRun) {
+    save(run: WorkflowRun, ...steps) {
+      for (const step of steps) if (step.status === "succeeded") {
+        expect(step.prompts?.map(prompt => prompt.itemIndex).sort((a, b) => a! - b!))
+          .toEqual(jobs.map((_, index) => index));
+      }
       run.revision++;
       if (run.status !== "running") exits.push(run.exit ?? run.status);
     },

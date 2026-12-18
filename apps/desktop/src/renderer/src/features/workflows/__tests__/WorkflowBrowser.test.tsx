@@ -106,7 +106,11 @@ function fixture(options: {
           steps: [{ slug: stock.slug, node: "approve", seq: 1, started: 1, version: 1, recovered: 1,
             status: "succeeded", port: "approved", inputPreview: '{"approved":false}', outputPreview: "[redacted]",
             prompts: [{ selections: [{ key: "check", scope: "agent", version: "v3" }], digest: "digest-one", itemIndex: 0 }],
-            accounting: [{ measuredMicros: 20, estimatedMicros: 0, taskStatus: "running", taskId: "task-one" }] }],
+            routes: [{ original: { backend: "codex" }, effective: { backend: "codex", model: "fallback" },
+              trace: { itemIndex: 0, requested: {}, source: "caller", chosenIndex: 1, phase: "dispatch",
+                worker: { kind: "role", role: "reviewer" }, defaults: {}, skipped: [], hops: [1] },
+              matchedRuleIds: [], matchedRules: [], changed: true, auditReason: "fallback", diagnostics: [] }],
+            accounting: [{ measuredMicros: 20, estimatedMicros: 0, promptCacheSavedMicros: 7, taskStatus: "running", taskId: "task-one" }] }],
         };
         if (retried && !args.runId) throw new Error("Run list unavailable.");
         if (args.runId === "run-2") return {
@@ -541,6 +545,12 @@ it("opens the PR-selected run, reads earlier receipts and inspects a child witho
   expect(request).toHaveBeenCalledWith({ operation: "workflow_runs", actor: { backend: "codex", threadId: "agent-1" },
     args: { slug: stock.slug, runId: "run-1", baseline: "regular", beforeSeq: 101 } });
   expect(screen.getAllByText("check · agent · v3").length).toBeGreaterThan(0);
+  expect(screen.getAllByText(/Prompt cache savings.*[$]0.000007/)).toHaveLength(1);
+  const inspector = within(screen.getByRole("region", { name: "Node inspector" }));
+  fireEvent.click(inspector.getByText(/Step 1 · succeeded/));
+  fireEvent.click(inspector.getByText("Model route · item 1"));
+  expect(inspector.getByText("Why this model")).toBeTruthy();
+  expect(inspector.getByText(/Role reviewer/)).toBeTruthy();
   fireEvent.click(button("Open task"));
   await screen.findByText(/Run run-1 · approve v1/);
   fireEvent.click(button("Cancel task"));

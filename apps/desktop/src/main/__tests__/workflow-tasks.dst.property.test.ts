@@ -2,43 +2,12 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import type { WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
-import type { WorkflowEntry, WorkflowGraphStore } from "../storage/desktop-workflow-graph-storage";
+import { workflowJournal as journal } from "./helpers/workflow-journal";
 import { WorkflowTasks, WorkflowTurnFailed } from "../workflows/workflow-tasks";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 const actor: WorkflowActor = { backend: "codex", threadId: "author", turnId: "parent" };
 const task = { stepId: "review", timeoutMs: 1000, task: "Review fixture", waitForCompletion: false };
-
-function journal() {
-  const claims = new Map<string, WorkflowEntry>();
-  const byId = new Map<string, WorkflowEntry>();
-  let writes = 0;
-  let reads = 0;
-  const store = {
-    claimTask(entry: WorkflowEntry) {
-      reads++;
-      const key = JSON.stringify([entry.runId, entry.stepId, entry.iteration, entry.itemIndex]);
-      const prior = claims.get(key);
-      if (prior) return byId.get(prior.taskId)!;
-      claims.set(key, entry);
-      byId.set(entry.taskId, entry);
-      writes++;
-      return entry;
-    },
-    transitionTask(entry: WorkflowEntry, status: WorkflowEntry["status"], patch: Partial<WorkflowEntry>, commit?: () => void) {
-      const current = byId.get(entry.taskId)!;
-      if (current.status !== entry.status) return current;
-      const next = { ...entry, ...patch, status };
-      writes++;
-      byId.set(entry.taskId, next);
-      commit?.();
-      return next;
-    },
-    task(_: unknown, id: string) { reads++; return byId.get(id)!; },
-    write() { return "file"; },
-  };
-  return { store: store as unknown as WorkflowGraphStore, count: () => ({ writes, reads }) };
-}
 
 it("fences delayed completion and repeated starts against cancellation and expiry", async () => {
   await fc.assert(fc.asyncProperty(fc.scheduler(), fc.boolean(), fc.integer({ min: -50, max: 100 }),

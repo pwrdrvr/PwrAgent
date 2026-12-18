@@ -241,13 +241,11 @@ export type WorkflowReceipt = {
     seq: number; slug: string; version: number; node: string; status: string; started: number;
     inputPreview?: string; outputPreview?: string; answerStatus?: "valid" | "invalid";
     iteration?: number; deadline?: number; replayedFrom?: string;
-    prompts?: { selections: { key: string; scope: string; version: string }[]; digest: string; skipped?: boolean; itemIndex?: number }[];
-    routes?: { effective?: unknown; matchedRules?: unknown; trace?: unknown; itemIndex?: number }[];
+    prompts?: import("./prompt-template").PromptReceipt[];
     micros: number; port?: string; recovered?: number; inputShape?: string; outputShape?: string;
     routes?: import("./turn-routing").TurnRouteDecision[];
     accounting?: {
       taskId?: string; taskStatus?: string; itemIndex?: number; replayed?: boolean;
-      promptCacheSavedMicros?: number;
       turn?: { threadId: string; turnId: string };
       measuredMicros: number;
       promptCacheSavedMicros?: number;

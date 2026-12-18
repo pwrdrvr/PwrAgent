@@ -1,14 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import { canonicalJson } from "@pwragent/shared/openai-decisions";
-import { WorkflowTaskCancelled, WorkflowTaskTimeout, workflowStepId } from "@pwragent/owner-core/workflow-graph-engine";
+import { factoryAgent } from "@pwragent/shared/turn-routing";
+import { suppressedScript, WorkflowTaskCancelled, WorkflowTaskTimeout, workflowStepId } from "@pwragent/owner-core/workflow-graph-engine";
 import type {
-  WorkflowAccounting, WorkflowActor, WorkflowForgeContext, WorkflowPorts, WorkflowRequest, WorkflowStep,
+  WorkflowAccounting, WorkflowActor, WorkflowForgeContext, WorkflowPorts, WorkflowRequest,
 } from "@pwragent/owner-core/workflow-graph-engine";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { finalTurnOutputText } from "@pwragent/shared/turn-output";
 import { workflowCheck, workflowKey, workflowNumber, workflowObject, type WorkflowData } from "@pwragent/shared/workflow-graph";
 import type { WorkflowTaskDetail, WorkflowTaskStatus } from "@pwragent/shared/workflow-setup";
 import { getMainLogger } from "../log";
+import type { ScriptPolicy } from "../scripts/script-access";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { assistantOutputForTurn } from "../app-server/thread-transcript-helpers";
 import type { WorkflowEntry, WorkflowGraphStore } from "../storage/desktop-workflow-graph-storage";
@@ -251,7 +253,10 @@ export class WorkflowTasks {
         delete receipt.taskStatus;
         receipt.estimatedMicros = 0;
       }
-      const result = entry.detached && !skip ? undefined : this.store.write({ value });
+      // Keep owner suppression outside the guest-controlled value. Symbols
+      // disappear in JSON and a guest may itself return { suppressed: true }.
+      const result = entry.detached && !skip ? undefined
+        : this.store.write(value === suppressedScript ? { suppressed: true } : { value });
       finish("completed", { result, ...(skip ? { kind: "action" } : {}) });
     }).catch(error => {
       if (signal.aborted) return;
@@ -313,14 +318,15 @@ export class WorkflowTasks {
       if (entry.status === "timeout") throw new WorkflowTaskTimeout("timeout");
       throw new Error(entry.status === "unknown" ? "interrupted" : "step_failed");
     }
-    const value = workflowObject(this.store.read(entry.result)).value;
+    const payload = workflowObject(this.store.read(entry.result));
+    const value = payload.suppressed === true ? suppressedScript : payload.value;
     if (entry.kind !== "child" || !entry.turn) return value;
     return { ...workflowObject(value), taskId: entry.taskId, status: entry.status };
   }
 
   wrap(actor: WorkflowActor, forge: WorkflowForgeContext | undefined, action: WorkflowPorts["action"]): WorkflowPorts["action"] {
-    return async (node, args, signal, accepted, step, origin, spend, receipt) => {
-      if (!step.journaled) return action(node, args, signal, accepted, step, origin, spend, receipt);
+    return async (node, args, signal, accepted, step, origin, spend, receipt, reportRoute) => {
+      if (!step.journaled) return action(node, args, signal, accepted, step, origin, spend, receipt, reportRoute);
       const taskId = randomUUID();
       const child = node.type === "agent_turn";
       const entry: WorkflowEntry = {
@@ -328,7 +334,7 @@ export class WorkflowTasks {
         runId: origin.runId, stepId: workflowStepId(step, origin.slug),
         version: step.version, iteration: origin.iteration, itemIndex: origin.itemIndex,
         deadline: step.deadline, detached: child && node.waitForCompletion === false, project: forge?.project,
-        ...(child && node.target ? { assigned: true } : {}),
+        ...(child && (node.target || factoryAgent(node.selection?.worker)) ? { assigned: true } : {}),
       };
       // Each concurrent render owns its evidence. Never scan or persist the
       // growing sibling array on every completion.
@@ -339,20 +345,33 @@ export class WorkflowTasks {
           get: () => evidence[key], set: value => { evidence[key] = value; }, enumerable: true,
         });
       }
+      // Publish each item's evidence at admission, including the role
+      // prompt combined during prepare. On replay there is no new admission.
+      let prompts = 0;
+      let routes = 0;
+      const publish = () => {
+        while (evidence.prompts && prompts < evidence.prompts.length) {
+          (step.prompts ??= []).push(evidence.prompts[prompts++]!);
+        }
+        while (evidence.routes && routes < evidence.routes.length) {
+          (step.routes ??= []).push(evidence.routes[routes++]!);
+        }
+      };
       try {
         return await this.execute(entry, (abort, admit) =>
-          action(node, args, abort, admit, item, { ...origin, ...(child ? { taskId } : {}) }, spend, receipt),
-        accepted, signal, receipt, evidence);
+          action(node, args, abort, admit, item, { ...origin, ...(child ? { taskId } : {}) }, spend, receipt,
+            decision => reportRoute?.(decision, item)),
+        (turn, effective) => {
+          publish();
+          accepted(turn, effective);
+        }, signal, receipt, evidence);
       } finally {
-        const target: WorkflowStep & NonNullable<WorkflowEntry["evidence"]> = step;
-        for (const key of ["prompts", "routes"] as const) {
-          if (evidence[key]?.length) (target[key] ??= []).push(...evidence[key]!);
-        }
+        publish();
       }
     };
   }
 
-  async start(actor: WorkflowActor, args: WorkflowData, signal?: AbortSignal) {
+  async start(actor: WorkflowActor, args: WorkflowData, signal?: AbortSignal, scriptRouting?: ScriptPolicy["scriptRouting"]) {
     const { stepId, timeoutMs, waitForCompletion, ...task } = args;
     workflowCheck(waitForCompletion === undefined || typeof waitForCompletion === "boolean", "wait mode");
     workflowCheck(typeof task.task === "string" && task.task.trim(), "task description");
@@ -366,7 +385,8 @@ export class WorkflowTasks {
     return this.execute(entry, async (abort, admit, redirect) => {
       await this.check(entry);
       abort.throwIfAborted();
-      const result = workflowObject(await this.host.callScriptTool(actor, "handoff_task", task, abort));
+      const context = scriptRouting ? { ...actor, scriptRouting } : actor;
+      const result = workflowObject(await this.host.callScriptTool(context, "handoff_task", task, abort));
       if (result.redirectedToTodo === true) {
         const todo = result.todo && typeof result.todo === "object" ? workflowObject(result.todo) : {};
         redirect(typeof todo.id === "string" ? todo.id : undefined);

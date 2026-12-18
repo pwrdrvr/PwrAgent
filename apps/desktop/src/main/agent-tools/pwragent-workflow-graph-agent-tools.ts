@@ -1,3 +1,4 @@
+import { factoryAgent, factorySelectionSchema, parseFactorySelection } from "@pwragent/shared/turn-routing";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import {
   workflowObject, type WorkflowData,
@@ -67,6 +68,9 @@ const operations = {
   workflow_trigger: ["Start a bounded workflow as this Agent. Use slug dreaming with no input for reviewable optimization proposals, or schedule the dreaming script in Automations. Cost caps apply to reserved costs. Inspect workflow_runs for progress.", { slug, version, input: data,
     setupRevision: { type: "integer", minimum: 0, description: "Refuse if Agent setup changed after preview." } }, ["slug"]],
   workflow_task_start: ["Delegate once per stepId in this Agent turn. Wait through Continue After by default or set waitForCompletion false for a handle. A redirected_to_todo result has no worker. Use a new stepId for new work.", {
+    selection: factorySelectionSchema,
+    workspaceMode: { type: "string", enum: ["none"],
+      description: "Use none for an unassigned child without a workspace. Omit for the usual Git worktree or for an assigned worker." },
     stepId: slug, timeoutMs: { type: "integer", minimum: 1, maximum: 604800000 },
     waitForCompletion: { type: "boolean", default: true }, task: { type: "string", minLength: 1, maxLength: 16384 },
     title: { type: "string" }, backend: { type: "string" }, model: { type: "string" },
@@ -89,6 +93,12 @@ export function isWorkflowOperation(name: string): name is Operation {
 export function validateWorkflowRequest(name: Operation, args: WorkflowData) {
   workflowObject(args, Object.keys(operations[name][1]));
   for (const key of operations[name][2]) if (!Object.hasOwn(args, key)) throw new Error("Missing " + key);
+  if (name === "workflow_task_start") {
+    const selection = args.selection === undefined ? undefined : parseFactorySelection(args.selection, args);
+    if (args.workspaceMode !== undefined && (args.workspaceMode !== "none" || factoryAgent(selection?.worker))) {
+      throw new Error("Only unassigned tasks can opt out of a workspace.");
+    }
+  }
   if (name === "workflow_retry" && args.from !== undefined && args.from !== "entry" && args.from !== "failed_step") {
     throw new Error("Invalid workflow retry starting point");
   }

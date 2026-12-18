@@ -21,10 +21,10 @@ export function WorkflowConnectors({ connectors = [], unavailable, onOpenAgent, 
     {(unavailable || visible.length !== connectors.length) && <p>Couldn’t read all pinned scripts or child workflows. Check the pins and the Agent’s read access.</p>}
     {!!visible.length && <>
       <p>Connector calls require a live Agent turn. Automatic runs and desktop runs can’t call these tools.
-        The gateway checks the current role, selection, approval and tool definition on every call.</p>
+        The Agent needs permission and approval for the selected tool each time.</p>
       {visible.map(row => <div key={row.nodeIds[0]} className="wf-connector">
         <strong>{row.slug} v{row.version}</strong> · {row.nodeIds.join(", ")}
-        {!row.grants.length && <p>Missing schema grant. Publish a script revision with the tool’s fingerprint and update this pin.</p>}
+        {!row.grants.length && <p>Missing schema grant. Ask the Agent to review the tool and pin an updated script.</p>}
         {row.grants.map(grant => <details key={grant.connectionId + "/" + grant.toolName}>
           <summary><code>{grant.connectionId} · {grant.toolName}</code> · <span data-state={grant.state}>{labels[grant.state]}</span></summary>
           <small>Tool fingerprint</small>
@@ -40,9 +40,7 @@ export function WorkflowConnectors({ connectors = [], unavailable, onOpenAgent, 
       <details>
         <summary>Set up or revoke access</summary>
         <p>Select the connection in the Agent’s thread. Deselecting it blocks the connection across that thread’s workflows.</p>
-        <p>Ask the Agent to use <code>search_mcp_tools</code> to check the tool’s <code>scriptSchemaRevision</code>.
-          If it changed, review the definition before publishing a new script with <code>script_upsert</code>.
-          Set <code>connectorGrants</code> in its capabilities and pin the new revision in the workflow.</p>
+        <p>If the tool changes, review the new definition with the Agent before updating the script and its pin.</p>
       </details>
     </>}
   </section>;

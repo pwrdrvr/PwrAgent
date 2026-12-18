@@ -20579,6 +20579,7 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 }
 
 .model-selectors__order {
+  container-type: inline-size;
   display: grid;
   grid-column: 1 / -1;
   min-width: 0;
@@ -20601,10 +20602,6 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   gap: 8px;
   grid-column: 1 / -1;
   justify-content: flex-end;
-}
-
-.model-selectors__order {
-  container-type: inline-size;
 }
 
 @container (max-width: 400px) {

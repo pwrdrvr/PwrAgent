@@ -3777,7 +3777,7 @@ export class DesktopBackendRegistry {
   }
 
   async callScriptTool(
-    context: { backend: AppServerBackendKind; threadId: string; turnId: string },
+    context: { backend: AppServerBackendKind; threadId: string; turnId: string } & Pick<ScriptPolicy, "scriptRouting">,
     name: string,
     args: Record<string, unknown>,
     signal: AbortSignal,

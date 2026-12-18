@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "../../test/phase-probes";
+import { act, cleanup, fireEvent, render, screen } from "../../test/phase-probes";
 import { afterEach, expect, it, vi } from "vitest";
 import type { WorkflowPreview } from "@pwragent/shared/workflow-setup";
 import * as navigation from "../../lib/useNavigationQueryResource";
@@ -131,12 +131,21 @@ it("validates exactly the saved opt-in message rule and invalidates preview on e
   }} />);
   fireEvent.click(screen.getByText("Edit event rules"));
   fireEvent.click(screen.getByText("Add message rule"));
-  const enable = screen.getByLabelText("Enabled") as HTMLInputElement;
-  expect(enable.checked).toBe(false);
+  const enable = screen.getByRole("switch", { name: "Enable rule 1" });
+  expect(enable.getAttribute("aria-checked")).toBe("false");
+  fireEvent.change(screen.getByLabelText("Cooldown"), { target: { value: "1.25" } });
   fireEvent.click(enable);
   for (const [name, value] of [["Platform", "telegram"], ["Sender ID", "user"], ["Conversation ID", "room"]]) {
     fireEvent.change(screen.getByLabelText(name!), { target: { value } });
   }
+  const json = screen.getByLabelText("Event rules JSON") as HTMLTextAreaElement;
+  const valid = json.value;
+  fireEvent.change(json, { target: { value: valid.slice(0, -1) } });
+  expect(json.getAttribute("aria-invalid")).toBe("true");
+  const sender = screen.getByLabelText("Sender ID") as HTMLInputElement;
+  expect(sender.matches(":disabled")).toBe(true);
+  expect(sender.value).toBe("user");
+  fireEvent.change(json, { target: { value: valid } });
   const validate = screen.getByText("Validate rules");
   const submit = screen.getByText("Save event rules") as HTMLButtonElement;
   fireEvent.click(validate);
@@ -149,6 +158,28 @@ it("validates exactly the saved opt-in message rule and invalidates preview on e
   await screen.findByText("Add message rule");
   expect(save).toHaveBeenLastCalledWith({ action: "bind_events", revision: 2, triggers: [
     { kind: "inbound_message", enabled: true, platform: "telegram", actorId: "user", conversationId: "room",
-      prefix: "check", cooldownMs: 0, input: {} },
+      prefix: "check", cooldownMs: 1250, input: {} },
   ] });
+});
+
+it("only clears saved values after confirmation for the displayed revision", async () => {
+  const setup: WorkflowPreview = {
+    scope: "agent", revision: 2, version: 1, history: [], valid: true, missing: [],
+    schema: {}, values: {}, effective: {}, availability: { schedule: false, scriptPins: false, turn_completed: false },
+  };
+  const save = vi.fn(async () => setup);
+  const form = (revision: number) => <SetupForm setup={{ ...setup, revision }} save={save} busy={false} />;
+  const { rerender } = render(form(2));
+  fireEvent.click(screen.getByText("Reset setup and remove trigger"));
+  const reset = screen.getByText("Reset and remove trigger");
+  fireEvent.click(reset);
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(save).not.toHaveBeenCalled();
+  fireEvent.click(reset);
+  rerender(form(3));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(save).not.toHaveBeenCalled();
+  fireEvent.click(reset);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Confirm reset" })); });
+  expect(save).toHaveBeenCalledExactlyOnceWith({ action: "reset", revision: 3, values: {} });
 });

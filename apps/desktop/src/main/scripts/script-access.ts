@@ -65,7 +65,7 @@ export function scriptRequestAllowed(
     || (profile?.executionMode && (!scriptOperationAllowed(name, profile.executionMode)
       || checkAgentAccessRequest(profile.executionMode, args)))) return false;
   if (capabilities && !scriptDeclared(capabilities, name, args)) return false;
-  if (name === "handoff_task" && args.selection) {
+  if ((name === "handoff_task" || name === "workflow_task_start") && args.selection) {
     const worker = (args.selection as { worker?: { kind?: string } }).worker;
     if (worker && worker.kind !== "unassigned"
       && !scriptRequestAllowed(mode, "assigned_agent_dispatch", args, profile, servers, capabilities, role)) return false;

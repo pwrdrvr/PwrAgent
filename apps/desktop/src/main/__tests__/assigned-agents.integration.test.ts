@@ -138,6 +138,7 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
         { key: "work", scope: "global", version: work.version },
         { key: "guide", scope: "global", version: guide.version },
       ],
+      itemIndex: 0,
       digest: createHash("sha256").update("Plan 4 for manager\n\nImplement 4").digest("hex"),
     }]);
     expect.soft(startTurn.mock.calls[2]).toMatchObject([{

@@ -10,6 +10,7 @@ import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
 import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
 import { ScriptFileStore } from "../scripts/script-file-store";
 import { compileScript } from "../scripts/script-worker";
+import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
 import { ScriptService } from "../scripts/script-service";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
@@ -111,7 +112,7 @@ function fixture() {
         terminalStatus: success ? "turn/completed" : "turn/failed" },
     } } as AgentEvent);
   }
-  function open(crash = false) {
+  function open(crash = false, scripts: Partial<Pick<ScriptService, "workflow" | "supportsWorkflowPins">> = {}) {
     const db = StateDb.open(dbPath);
     const terminal = Promise.withResolvers<WorkflowRun>();
     const accepted = Promise.withResolvers<void>();
@@ -119,7 +120,8 @@ function fixture() {
       override save(run: WorkflowRun, ...steps: WorkflowStep[]) {
         const done = ["failed", "succeeded", "cancelled"].includes(run.status);
         if (done && crash) {
-          terminal.resolve(run);
+          // The engine rolls back its staged exit after a failed save.
+          terminal.resolve(structuredClone(run));
           throw new StaleWorkflowCheckpoint("Host lost before final checkpoint");
         }
         super.save(run, ...steps);
@@ -139,7 +141,7 @@ function fixture() {
         prs: [], turns: terminalState.value === "waiting" ? [] : [{
           id: turn.turnId, status: terminalState.value,
         }],
-      }), String, async () => undefined), () => false, url => url, store, {} as ScriptService);
+      }), String, async () => undefined), () => false, url => url, store, scripts as ScriptService);
     const router = resolveAgentToolCatalogs({ workflowHandler: service.handle }).find(c => c.id === "automation_inspection")!.router;
     return {
       db, store, service, accepted: accepted.promise, terminal: terminal.promise,
@@ -147,7 +149,7 @@ function fixture() {
       close() { service.stop(); db.close(); },
     };
   }
-  return { open, emit, host, dispatch, terminalState, cleanup: () => removeTempStateDbDir(tempDir) };
+  return { open, emit, host, dispatch, terminalState, tempDir, cleanup: () => removeTempStateDbDir(tempDir) };
 }
 
 it.each([true, false])("replays child terminal success=%s twice across lost final checkpoints", async success => {
@@ -284,7 +286,7 @@ it("keeps step costs attached to original item IDs when admission order reverses
   const calls: string[] = [];
   try {
     const first = graph.nodes[0]!;
-    if (first.type !== "agent_turn") throw new Error("fixture");
+    if (first.type !== "agent_turn" || first.template === undefined) throw new Error("fixture");
     const { id, timeoutMs, ...action } = first;
     owner.store.publish({ ...graph, inputs: { jobs: "array" }, nodes: [{
       id, timeoutMs, type: "foreach", items: "input.jobs", concurrency: 2, failure: "fail",
@@ -468,6 +470,74 @@ it("reuses an on-time result even if the next owner starts after the deadline", 
   }
 });
 
+it("replays a skipped template after a prompt edit without selecting a model or creating a child", async () => {
+  const f = fixture();
+  const prompts = new PromptTemplateService(f.tempDir);
+  const prepareSelection = vi.fn();
+  Object.assign(f.host, { promptTemplateOwner: async () => ({ service: prompts }), turnRouting: { prepareSelection } });
+  let owner = f.open(true);
+  try {
+    const original = await prompts.upsert({ name: "paused", body: "Do not send", mode: "skip" });
+    owner.store.publish({ ...graph, nodes: [{ id: "worker", type: "agent_turn", template: "paused",
+      selection: { worker: { kind: "unassigned" } }, answerSchema: { approved: "boolean" }, costUsd: 0.5, timeoutMs: 60000 }] });
+    await owner.call("workflow_trigger", { slug: graph.slug, input });
+    const run = await owner.terminal;
+    expect(run).toMatchObject({ status: "succeeded", micros: 0 });
+    owner.close();
+    await prompts.upsert({ name: "paused", body: "New instructions", mode: "render", expectedVersion: original.version });
+    owner = f.open();
+    owner.service.start();
+    expect(await owner.terminal).toMatchObject({ id: run.id, status: "succeeded", micros: 0 });
+    const step = owner.store.runs(actor, run.id).steps![0]!;
+    expect(step.prompts).toMatchObject([{ skipped: true, itemIndex: 0, selections: [{ version: original.version }] }]);
+    expect(step.accounting).toMatchObject([{ replayed: true, units: 0, measuredMicros: 0, estimatedMicros: 0 }]);
+    expect(step.accounting![0]).not.toHaveProperty("taskId");
+    expect(owner.store.savings().workflowReceipts(run.id)).toEqual([]);
+    expect(prepareSelection).not.toHaveBeenCalled();
+    expect(f.dispatch).not.toHaveBeenCalled();
+  } finally {
+    owner.close();
+    f.cleanup();
+  }
+});
+
+it.each([true, false])("replays owner suppression=%s without trusting a guest lookalike", async skipped => {
+  const f = fixture();
+  const workflow = vi.fn<ScriptService["workflow"]>(async (_actor, _slug, _args, _signal, _pin, report, _forge, prompt, route) => {
+    report?.({ measuredMicros: 0, estimatedMicros: 0, tokens: 0 });
+    prompt?.({ digest: "d".repeat(64), selections: [], skipped });
+    if (!skipped) route?.({
+      original: { backend: "codex" }, effective: { backend: "codex", model: "second" },
+      trace: { requested: {}, worker: { kind: "unassigned" }, source: "caller", defaults: {},
+        phase: "dispatch", chosenIndex: 1, skipped: [], hops: [1] },
+      matchedRuleIds: [], matchedRules: [], changed: true, auditReason: "fallback", diagnostics: [],
+    });
+    return { suppressed: true, skipped: true };
+  });
+  const scripts = { supportsWorkflowPins: true, workflow } as const;
+  let owner = f.open(true, scripts);
+  try {
+    owner.store.publish({ ...graph, nodes: [{ id: "worker", type: "script", slug: "infer", timeoutMs: 5000,
+      inference: "bounded", pin: { revision: "a".repeat(64) } }] });
+    await owner.call("workflow_trigger", { slug: graph.slug, input });
+    const original = await owner.terminal;
+    const expected = { status: "succeeded", exit: skipped ? "skipped" : "done", micros: skipped ? 0 : 100000 };
+    expect(original).toMatchObject(expected);
+    owner.close();
+    owner = f.open(false, scripts);
+    owner.service.start();
+    expect(await owner.terminal).toMatchObject({ ...expected, id: original.id });
+    const step = owner.store.runs(actor, original.id).steps![0]!;
+    expect(step.prompts).toEqual([{ digest: "d".repeat(64), selections: [], itemIndex: 0, skipped }]);
+    if (!skipped) expect(step.routes).toMatchObject([{ trace: { chosenIndex: 1, itemIndex: 0 } }]);
+    expect(workflow).toHaveBeenCalledOnce();
+    expect(f.dispatch).not.toHaveBeenCalled();
+  } finally {
+    owner.close();
+    f.cleanup();
+  }
+});
+
 it("records no spend on a bounded script rejected before admission", async () => {
   const f = fixture();
   const owner = f.open();
@@ -551,7 +621,7 @@ it("replays a timed-out collect batch as timeout without taking the partial edge
   let owner = f.open(true);
   try {
     const first = graph.nodes[0]!;
-    if (first.type !== "agent_turn") throw new Error("fixture");
+    if (first.type !== "agent_turn" || first.template === undefined) throw new Error("fixture");
     const { id, timeoutMs, ...action } = first;
     owner.store.publish({ ...graph, inputs: { jobs: "array" }, nodes: [
       { id, timeoutMs, type: "foreach", items: "input.jobs", concurrency: 1, failure: "collect",

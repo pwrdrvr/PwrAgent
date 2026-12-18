@@ -47,6 +47,7 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchIndexEntry[] = [
   {"kind":"section","label":"App","section":"keyboard","sectionSlug":"keyboard-app"},
   {"kind":"section","label":"Model selectors","section":"saved-prompts","sectionSlug":"model-selectors","description":"Rules choose the model and reasoning effort for workflow steps and script helpers. Unmatched requests keep their model. Script prompts without a model use a lightweight fallback. An invalid target stops the step."},
   {"kind":"section","label":"Dry run","section":"saved-prompts","sectionSlug":"model-selectors-dry-run","description":"Ask the router what a request would run on with today's rules. Nothing runs and nothing is saved."},
+  {"kind":"section","label":"Recent routing decisions","section":"saved-prompts","sectionSlug":"model-selectors-history","description":"Dispatch decisions on this owner, newest first. A selected model does not confirm that its turn finished."},
   {"kind":"section","label":"Stock prompts","section":"saved-prompts","sectionSlug":"saved-prompts-stock","description":"Customize a prompt for every project. Restore the stock version by deleting your override. Repository prompts cannot override these instructions."},
   {"kind":"section","label":"Workflow prompts","section":"saved-prompts","sectionSlug":"saved-prompts-stock","description":"Exact keys win before broader wildcards. At each key, runs check Agent, repository, then global overrides."},
   {"kind":"section","label":"Release channel","section":"updates","sectionSlug":"release-channel"},

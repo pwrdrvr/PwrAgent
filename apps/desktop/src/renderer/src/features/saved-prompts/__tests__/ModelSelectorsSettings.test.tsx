@@ -108,6 +108,19 @@ describe("Settings › Saved Prompts › Model selectors", () => {
     } });
   });
 
+  it("keeps focus in the group editor when a model is removed", async () => {
+    renderSelectors([]);
+    fireEvent.click(await screen.findByRole("button", { name: "Add rule to merge-low" }));
+    const dialog = screen.getByRole("dialog");
+    choose(dialog, "Route to", "Ordered group");
+    const add = within(dialog).getByRole("button", { name: "Add model" });
+    fireEvent.click(add);
+    const remove = within(dialog).getByRole("button", { name: "Remove gpt-5.5-mini" });
+    remove.focus();
+    fireEvent.click(remove);
+    expect(add).toHaveFocus();
+  });
+
   it("adds a rule to a merge selector that matches Forge workflows only", async () => {
     const { requests } = renderSelectors([]);
     const opener = await screen.findByRole("button", { name: "Add rule to merge-high" });

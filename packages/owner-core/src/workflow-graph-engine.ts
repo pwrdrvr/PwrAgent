@@ -146,7 +146,7 @@ export type WorkflowPorts = {
     accepted: (turn: WorkflowActor, effective?: WorkflowRequest["effective"]) => void, step: WorkflowStep, origin: WorkflowOrigin,
     reportSpend: (usage: { estimatedMicros: number; measuredMicros: number; promptCacheSavedMicros?: number; tokens: number }) => void,
     receipt: WorkflowAccounting,
-    reportRoute?: (decision: import("@pwragent/shared/turn-routing").TurnRouteDecision) => void,
+    reportRoute?: (decision: import("@pwragent/shared/turn-routing").TurnRouteDecision, item?: WorkflowStep) => void,
   ) => Promise<unknown>;
   gate: (node: Gate, signal: AbortSignal) => Promise<"ok" | "approved" | "rejected" | WorkflowData>;
   now: () => number;
@@ -256,11 +256,11 @@ async function dispatch(
     }, step, origin, usage => {
       Object.assign(receipt, usage);
       attach();
-    }, receipt, decision => {
+    }, receipt, (decision, item = step) => {
       if (signal.aborted) return;
       const route = structuredClone(decision);
       if (route.trace) route.trace.itemIndex = origin.itemIndex;
-      (step.routes ??= []).push(route);
+      (item.routes ??= []).push(route);
     });
   } catch (error) {
     // A host may reject an already priced response at its post-call budget gate.

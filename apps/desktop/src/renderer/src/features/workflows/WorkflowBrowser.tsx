@@ -40,7 +40,6 @@ function StepCost({ charge, request }: { charge: StepAccounting; request?: TaskR
       {" · Prompt cache savings "}{cacheSavings(charge.promptCacheSavedMicros)}
       {turn && " · Child " + turn.threadId + " / " + turn.turnId}</small>
     {charge.itemIndex !== undefined && <small>Item {charge.itemIndex + 1}</small>}
-    {charge.promptCacheSavedMicros !== undefined && <small>Prompt cache savings {money(charge.promptCacheSavedMicros)}</small>}
     {requested?.scriptRevision && <small>Script revision {requested.scriptRevision}</small>}
     {charge.taskId && <WorkflowTask charge={charge} request={request} />}
     {source && <small>{source}</small>}
@@ -81,7 +80,7 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   const agents = [...inventoryAgents];
   const linked = links?.find(row => buildThreadIdentityKey(row.actor.backend, row.actor.threadId) === actorKey);
   if (linked && !agents.some(option => option.value === actorKey)) {
-    agents.push({ label: linked.actor.backend + " · " + linked.actor.threadId.slice(-8), actor: linked.actor, value: actorKey });
+    agents.push({ label: "Agent · " + linked.actor.backend + " · " + linked.actor.threadId.slice(-8), actor: linked.actor, value: actorKey });
   }
   useEffect(() => {
     if (!prKey) return;
@@ -123,7 +122,8 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   if (prKey && !links && !linkError && !error) return <p role="status">Loading pull request runs…</p>;
   return <section className="wf" aria-label="Workflow browser">
     {prKey && <div className="wf-tools">
-      <strong>{prKey} · {workflowCount(links?.length ?? 0, "run")}</strong>
+      <span title={prKey}>{prKey.replace(/^.*\/([^/]+)#(\d+)$/, "#$2 · $1")} · {workflowCount(links?.length ?? 0, "run")}</span>
+      {draftEntry && <span>Save or discard edits to switch runs.</span>}
       {linkError && <span role="alert">Couldn’t load pull request runs. Refresh to try again.</span>}
       {links?.length ? <Select aria-label="Pull request workflow run" disabled={!!draftEntry}
         value={links.some(row => row.id === target?.runId) ? target?.runId ?? "" : ""} placeholder="Open a run"
@@ -376,8 +376,7 @@ function WorkflowView({
       }}>Pause v{setup.activeVersion}</button>
     </div>}
     {form && <div hidden={section !== "Setup"}>
-      {stockEvent(graph.slug) && <p>Forge events need an online owner. Each Agent can bind one automatic trigger to this
-        workflow. Advisory receipts wait for the next turn.</p>}
+      {stockEvent(graph.slug) && !form.setup.availability.forge && <p>Pull request events are unavailable on this owner.</p>}
       <SetupForm {...form} onOpenAgent={onOpenAgent} graph={graph} projects={projects} agentName={agentName} suggestedEvent={target.event}
         onOpenPrompts={onOpenPrompts} otherDraft={triggerDirty || copying || !!editing} onDirty={setSetupDirty} />
     </div>}
@@ -385,8 +384,6 @@ function WorkflowView({
       onDirty={setTriggerDirty} run={input => void control("workflow_trigger", { slug, version, input, setupRevision: form.setup.revision })} /></div>}
     {section === "Versions" && <>
       <h3>Compare with v{graph.version}</h3>
-      {graph.nodes.some(node => node.type === "script") && <p>Interrupted script publication can leave unreferenced files.
-        If a quarantine marker cannot be saved, only this owner process blocks that revision. Check storage before restarting.</p>}
       <div className="wf-tools">{versions.map(v => <button key={v} type="button"
         aria-pressed={previous?.version === v} onClick={() => {
           setPrevious(undefined);
@@ -415,8 +412,12 @@ function WorkflowView({
       </div>}
       {run && <p>{run.source ?? "Unknown source"} · v{run.version} · Setup {run.setupRevision ?? "unavailable"} · {run.status}
         {" · "}{run.node} · {workflowCount(run.count, "step")}
-        {run.exit && " · " + run.exit} {run.error} {run.retryOf && " · Retry of " + run.retryOf}
+        {run.exit && " · " + run.exit}{run.retryOf && " · Retry of " + run.retryOf}
         {run.retryFrom && (run.retryFrom === "entry" ? " · From entry" : " · From failed step")}</p>}
+      {run?.error && run.error !== "maxIterations" && <p role="alert">{run.error}</p>}
+      {run?.source === "inbound_message" && ["failed", "cancelled"].includes(run.status) && <p>
+        A new matching message starts a new run. You can’t retry the original message.
+      </p>}
       {run?.completion && <><h3>Completion</h3><pre>{run.completion}</pre></>}
       {proposal && <><h3>Proposal</h3><pre>{proposal}</pre></>}
       {run?.activeChild && <p>Running sub-workflow · {run.activeChild.slug} v{run.activeChild.version} · {run.activeChild.node}</p>}
@@ -428,28 +429,25 @@ function WorkflowView({
       {run && spend && <p>
         Measured spend · {spend.estimated && !spend.measured ? "unpriced" : money(spend.measured)}
         {" · Prompt cache savings · "}{cacheSavings(spend.promptCacheSavedMicros)}
-        {" · Estimated spend · "}{money(spend.estimated)}
+        {" · Estimated spend · "}{money(spend.estimated)} · Child costs included once
       </p>}
       {run && !spend && <p>No spend receipts available.</p>}
-      {run && <p>Cost cap usage · {money(run.micros)}. Admission uses estimates. Managed conflict runs update this amount
-        as priced decisions return. The final invoice can differ.</p>}
+      {run && <p title="The cap uses estimates. Managed conflict runs update them as prices arrive.">Cost cap usage · {money(run.micros)}</p>}
       {section === "Savings" && run && spend && <>
         <h3>{money(spend.saved)} modeled savings</h3>
-        <p>Only modeled savings change with the baseline. Spend already reflects reported cache discounts.
-          Verify classifier savings against live usage.</p>
+        <p>Only modeled savings change with the baseline. Spend already reflects reported cache discounts.</p>
       </>}
       {section === "Runs" && run && pinned && receipt && <>
         {run.version !== version && <p>This run stays on v{run.version}. The latest definition is v{version}.</p>}
-        {run.error === "maxIterations" && <p>Iteration limit reached. No further loop steps started.</p>}
-        {spend && <p>Run total · {money(spend.measured)} measured · {money(spend.estimated)} estimated. Child costs are included once.</p>}
-        <WorkflowInspector graph={pinned} steps={receipt.steps} current={run.activeChild ? run.rootNode : run.node} jump={jump}
+        {run.error === "maxIterations" && <p role="alert">Iteration limit reached. Check the loop and its limit in Definition before retrying.</p>}
+        <WorkflowInspector key={run.id} graph={pinned} steps={receipt.steps} current={run.activeChild ? run.rootNode : run.node} jump={jump}
           focusCurrent={target.runId === run.id && !pages.length} />
         <div className="wf-tools">
           <h3>Step receipts</h3>
-          {receipt.beforeSeq && <button type="button" onClick={() => { setJump(undefined); setPages([...pages, receipt.beforeSeq!]); }}>Earlier steps</button>}
+          {receipt.beforeSeq !== undefined && <button type="button" onClick={() => { setJump(undefined); setPages([...pages, receipt.beforeSeq!]); }}>Earlier steps</button>}
           {pages.length > 0 && <button type="button" onClick={() => { setJump(undefined); setPages(pages.slice(0, -1)); }}>Later steps</button>}
         </div>
-        <p>Only recorded flags and counters are shown. Free text is redacted. Costs exclude unpriced usage.</p>
+        {!!receipt.steps?.length && <small>Step text is redacted. Unpriced usage is excluded.</small>}
         {[...(receipt.steps ?? [])].reverse().map(step => <details key={step.seq} className="wf-step">
           <summary>
           <strong>#{step.seq} {step.slug} / {step.node} · {step.status} {step.port && "→ " + step.port}</strong>

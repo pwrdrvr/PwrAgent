@@ -45,7 +45,9 @@ function fixture(grants?: Set<string>, selected?: string[]) {
   const observed = Promise.withResolvers<void>();
   const complete = Promise.withResolvers<void>();
   function open() {
-    const turn = { ...actor, turnId: "turn-" + ++generation };
+    // Reopen the caller's original turn for handoff replay. Connector probes
+    // require a new live turn and session on each owner restart.
+    const turn = selected ? { ...actor, turnId: "turn-" + ++generation } : actor;
     const db = StateDb.open(dbPath);
     const probe = selected && openProbe(tempDir, selected);
     const host = Object.create(DesktopBackendRegistry.prototype) as DesktopBackendRegistry;
@@ -66,7 +68,6 @@ function fixture(grants?: Set<string>, selected?: string[]) {
         { type: "message", role: "assistant", turn: { id: "answer", status: "completed" }, text: "reviewed" },
         { type: "message", role: "assistant", turn: { id: "unrelated", status: "completed" }, text: "other" },
       ] } }),
-      onEvent: () => () => {},
       readCausalMessagingContext: async () => ({}),
       overlayStore: { getThreadOverlayState: async () => ({ agent: { name: "Author" }, mcpConnectionIds: selected }) },
       scriptMcpServers: async () => selected?.map(connectionId => ({ name: connectionId, connectionId })),
@@ -447,6 +448,28 @@ it("executes a pinned script through the stdio gateway across restart and counts
     expect(await desktop.desktop({ actor, operation: "workflow_setup", args })).toEqual(preview);
   });
   expectSqliteWriteBudget({ scenario: "workflow-connector-read", note: "Inspect pinned grants from MCP and desktop", writes });
+});
+
+it("keeps owner routing context on a selected QuickJS task and rejects mixed selectors before handoff", async () => {
+  const { call, publish, handoff } = fixture();
+  const tools = ["workflow_task_start"];
+  const selection = { worker: { kind: "unassigned" },
+    model: { kind: "group", members: [{ backend: "codex", model: "primary" }, { backend: "codex", model: "second" }] } };
+  const source = `export default async function(ctx) {
+    return ctx.tools.workflow_task_start({ ...ctx.input, task: "Review", waitForCompletion: false, timeoutMs: 60000 });
+  }`;
+  const pin = await publish(source, { tools });
+  const run = (input: object) => call("script_run", { slug, ...pin, input });
+  expect(await run({ stepId: "mixed", selection, model: "override" })).toMatchObject({ status: "failed" });
+  expect(handoff).not.toHaveBeenCalled();
+  expect(await run({ stepId: "selected", selection })).toMatchObject({ status: "succeeded", result: { status: "running" } });
+  expect(handoff).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    args: { task: "Review", selection },
+    scriptRouting: expect.objectContaining({
+      context: expect.objectContaining({ callerKind: "script", stepKind: "handoff", backend: "codex" }),
+      report: expect.any(Function),
+    }),
+  }));
 });
 
 it("discovers durable tools and delegates once across two QuickJS callers in one turn", async () => {

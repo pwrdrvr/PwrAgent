@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
@@ -98,7 +99,7 @@ async function fixture(sourceModel?: string) {
     method: "turn/started", params: { threadId: "parent", turnId: "turn", turn: { id: "turn" } },
   } });
   await factoryRouting(routing, { action: "upsert", rule, expectedVersion: 0 });
-  return { host, call, server, client, store, routing, graphs, finished, tempDir, models, prompt,
+  return { host, call, server, client, store, routing, graphs, workflows, finished, tempDir, models, prompt,
     offer: (from: number) => { offered = models.slice(from); } };
 }
 
@@ -134,6 +135,49 @@ it("rechecks an ordered profile through the QuickJS guest, MCP handoff and actua
   store.delete(rule.id);
   expect(store.recent()[0]).toMatchObject({ effective: { model: "second" }, selection: { callerKind: "script" } });
   expect(JSON.stringify(store.recent())).not.toContain("PRIVATE TASK");
+});
+
+it("keeps selection provenance through a durable QuickJS handoff and reuses its exact task", async () => {
+  const { host, call, client, server, offer } = await fixture();
+  Object.assign(host, { agentToolMcpServer: server });
+  const slug = "delegate-once";
+  const capabilities = { tools: ["workflow_task_start"] };
+  const { revision } = await call("script_upsert", { slug, scope: "agent", capabilities,
+    source: `export default async function(ctx) {
+      return ctx.tools.workflow_task_start({ stepId: "check", selection: ctx.input.selection,
+        workspaceMode: "none", task: "Review", waitForCompletion: false, timeoutMs: 60000 });
+    }` });
+  const run = () => call("script_run", { slug, scope: "agent", revision, input: { selection } });
+  offer(1);
+  const first = await run();
+  expect(first).toMatchObject({ status: "succeeded", result: { taskId: expect.any(String), status: "running" },
+    routes: [{ trace: { chosenIndex: 2, phase: "dispatch" }, matchedRules: [{ id: "plan", version: 1 }],
+      selection: { callerKind: "script", stepKind: "handoff", provenance: "desktop" } }] });
+  offer(0);
+  const { taskId } = first.result as { taskId: string };
+  expect(await run()).toMatchObject({ status: "succeeded", result: { taskId } });
+  expect(client.startTurnCalls.map(call => call.model)).toEqual(["second"]);
+  await call("workflow_task_cancel", { taskId });
+});
+
+it("refuses task workspace overrides and role dispatch without a separate grant before launching", async () => {
+  const { host, call, client, server } = await fixture();
+  Object.assign(host, { agentToolMcpServer: server });
+  const slug = "delegate-denied";
+  await call("script_upsert", { slug, scope: "agent", capabilities: { tools: ["workflow_task_start"] },
+    source: `export default async function(ctx) {
+      try {
+        return await ctx.tools.workflow_task_start({ stepId: "blocked", ...ctx.input,
+          task: "Review", waitForCompletion: false, timeoutMs: 60000 });
+      } catch (error) {
+        return { code: error.code };
+      }
+    }` });
+  const run = (input: unknown) => call("script_run", { slug, scope: "agent", input });
+  const assigned = { worker: { kind: "role", role: "reviewer" } };
+  expect(await run({ selection: assigned })).toMatchObject({ result: { code: "CAPABILITY_DENIED" } });
+  expect(await run({ selection, workspaceMode: "project_local" })).toMatchObject({ result: { code: "VALIDATION_ERROR" } });
+  expect(client.startTurnCalls).toHaveLength(0);
 });
 
 it.each([1, 2])("rechecks workflow admission with %i models removed, never charging a blocked turn", async removed => {
@@ -248,6 +292,66 @@ const singleton = {
 } as const;
 const reviewer = { kind: "role", role: "reviewer" } as const;
 
+it("journals the B role, model and combined prompt for a Forge event with same-name A and B workers", async () => {
+  const { host, client, graphs, workflows, tempDir } = await fixture();
+  const a = path.join(tempDir, "one", "repo");
+  const b = path.join(tempDir, "two", "repo");
+  const store = host.assignedAgents!.store;
+  const configure = async (projectPath: string, label: string, defaultModel: string) => {
+    const role = store.upsert({ ...singleton, scope: "project", projectKey: "directory:" + projectPath,
+      defaultModel, instructionsTemplateId: "guide", toolAllowlist: [] });
+    const service = new PromptTemplateService(tempDir, { projectPath });
+    const task = await service.upsert({ scope: "repository", name: "work", body: "Task " + label });
+    const guide = await service.upsert({ scope: "repository", name: "guide", body: "Guide " + label });
+    return { role, task, guide };
+  };
+  const first = await configure(a, "A", "first");
+  const second = await configure(b, "B", "second");
+  const workerA = { backend: actor.backend, threadId: "worker-a" };
+  store.bind(first.role, workerA);
+  Object.assign(host, {
+    resolveThreadFileAccessRoots: async () => [a, b],
+    resolveThreadWorkspaceCwd: async (_: string, id: string) => id === actor.threadId || id === workerA.threadId ? a : b,
+    promptTemplateOwner: async ({ scriptProject = a }) => ({
+      service: new PromptTemplateService(tempDir, { projectPath: scriptProject }),
+    }),
+  });
+  const start = host.startAssignedTurn.bind(host);
+  const assigned = vi.spyOn(host, "startAssignedTurn").mockImplementation(async (...args) => {
+    const turn = await start(...args);
+    if (turn !== "busy") await host.publishLocalEvent({ backend: actor.backend, notification: {
+      method: "turn/completed", params: { threadId: args[0].threadId, turnId: turn.turnId,
+        turn: { id: turn.turnId, status: "completed", output: [] } },
+    } });
+    return turn;
+  });
+  const graph = graphs.publish({
+    id: "scope", slug: "scope", version: 1, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
+    nodes: [{ type: "agent_turn", id: "step", template: "work", selection: { worker: reviewer }, timeoutMs: 5000, costUsd: 1 }],
+    edges: [{ from: "step", port: "ok", exit: "done" }],
+  });
+  const forge = { owner: actor, event: "ci-failure", project: b, prKey: "github.com/example/repo#1",
+    repository: { host: "github.com", owner: "example", repo: "repo", provider: "github" } } as const;
+  const engine = workflows["engine"](actor, forge);
+  const run = await engine.drive(engine.create(graph, {}, actor, {}, { source: "forge", forge }));
+  expect(run.status).toBe("succeeded");
+  expect(client.lastStartThreadParams).toMatchObject({ cwd: b, model: "second" });
+  expect(client.startTurnCalls).toMatchObject([{ model: "second", input: [{ text: "Guide B\n\nTask B" }] }]);
+  expect(store.get(singleton.slug, first.role.projectKey)?.activeSingletonThreadRef).toEqual(workerA);
+  expect(assigned.mock.calls[0]?.[0].routing).toMatchObject({ projectKey: "directory:" + b, provenance: "forge" });
+  const detail = graphs.runs(actor, run.id);
+  // The owner sees the exact directory. Receipts deliberately omit local paths.
+  expect(detail.steps?.[0]?.routes?.[0]?.selection).not.toHaveProperty("projectKey");
+  expect(detail.steps?.[0]).toMatchObject({
+    prompts: [{ itemIndex: 0, digest: createHash("sha256").update("Guide B\n\nTask B").digest("hex"),
+      selections: [{ key: "work", version: second.task.version }, { key: "guide", version: second.guide.version }] }],
+    routes: [{ selection: { provenance: "forge" }, effective: { model: "second" },
+      trace: { phase: "dispatch", worker: reviewer, itemIndex: 0 } }],
+    accounting: [{ taskId: expect.any(String), taskStatus: "completed" }],
+  });
+  expect(JSON.stringify(detail)).not.toContain("Guide B");
+});
+
 it("releases the singleton queue ticket without launching if the caller cancels before admission", async () => {
   const { host, client } = await fixture();
   const store = host.assignedAgents!.store;
@@ -288,8 +392,14 @@ it("looks up Forge worker instructions in the selected project", async () => {
   const { host } = await fixture();
   host.assignedAgents!.store.upsert({ ...singleton, instructionsTemplateId: "work" });
   const lookup = vi.spyOn(host, "promptTemplateOwner").mockRejectedValue(new Error("Stop after lookup"));
+  const roots = vi.spyOn(host, "resolveThreadFileAccessRoots");
+  const scope = { forgeProject: "/B", origin: { runId: "r", slug: "g", nodeId: "n" }, accepted: () => {} };
   await expect(host.assignedAgents!.dispatch(actor, singleton.slug, "Review", {}, "workflow", undefined, undefined,
-    undefined, { forgeProject: "/B", origin: { runId: "r", slug: "g", nodeId: "n" }, accepted: () => {} }))
+    undefined, scope)).rejects.toThrow("Forge project outside");
+  expect(lookup).not.toHaveBeenCalled();
+  roots.mockResolvedValue(["/A", "/B"]);
+  await expect(host.assignedAgents!.dispatch(actor, singleton.slug, "Review", {}, "workflow", undefined, undefined,
+    undefined, scope))
     .rejects.toThrow("Stop after lookup");
   expect(lookup).toHaveBeenCalledWith(expect.objectContaining({ scriptProject: "/B" }), true);
 });

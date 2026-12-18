@@ -1,17 +1,14 @@
 import { useState } from "react";
 import type { WorkflowNode } from "@pwragent/shared/workflow-graph";
-import type { WorkflowReceipt } from "@pwragent/shared/workflow-setup";
+import type { WorkflowReceipt, WorkflowTaskDetail } from "@pwragent/shared/workflow-setup";
+import { RouteDecisionView } from "../saved-prompts/ModelSelectorsSettings";
 
 type Step = NonNullable<WorkflowReceipt["steps"]>[number];
 type Charge = NonNullable<Step["accounting"]>[number];
-type TaskDetail = {
-  taskId: string; status: string; runId: string; stepId: string; iteration: number; itemIndex: number; version: number;
-  deadline: number; turn?: { threadId: string; turnId: string }; todoId?: string;
-};
 export type TaskRequest = (operation: "workflow_task_get" | "workflow_task_cancel", taskId: string) => Promise<unknown>;
 
 export function WorkflowTask({ charge, request }: { charge: Charge; request?: TaskRequest }) {
-  const [task, setTask] = useState<TaskDetail>();
+  const [task, setTask] = useState<WorkflowTaskDetail>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   if (!charge.taskId) return null;
@@ -21,7 +18,7 @@ export function WorkflowTask({ charge, request }: { charge: Charge; request?: Ta
     if (!request) return;
     setBusy(true);
     try {
-      const detail = await request(cancel ? "workflow_task_cancel" : "workflow_task_get", charge.taskId!) as TaskDetail;
+      const detail = await request(cancel ? "workflow_task_cancel" : "workflow_task_get", charge.taskId!) as WorkflowTaskDetail;
       if (detail.taskId !== charge.taskId) throw new Error("Task mismatch");
       setTask(detail);
       setError("");
@@ -63,8 +60,8 @@ export function WorkflowStepDetails({ step }: { step: Step }) {
       <small>Digest <code>{prompt.digest}</code></small>
     </div>)}
     {step.routes?.map((route, index) => <details key={index}>
-      <summary>Model route{route.itemIndex !== undefined && " · item " + (route.itemIndex + 1)}</summary>
-      <pre>{JSON.stringify({ effective: route.effective, rules: route.matchedRules, trace: route.trace }, null, 2)}</pre>
+      <summary>Model route{route.trace?.itemIndex !== undefined && " · item " + (route.trace.itemIndex + 1)}</summary>
+      <RouteDecisionView decision={route} />
     </details>)}
   </>;
 }

@@ -423,7 +423,7 @@ export function GitSettings(props: {
               !backgroundPrPolling.value
                 ? "Turn on background pull request status above before allowing automatic PR repairs."
                 : prAutoDispatchAllowed.value
-                  ? "Turn on Auto-fix PR on the thread and allow the event in Forge Automation. PR activity shows which workflow ran."
+                  ? "Turn on Auto-fix PR on the thread and allow the event in Forge Automation. Open Workflow runs in the pull request panel to see which workflow ran."
                   : "No workflow or repair turn starts for CI failures or merge conflicts while Auto-fix PR is off."
             }
             source={sourceBadge(prAutoDispatchAllowed)}

@@ -1,4 +1,6 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { useModalDialog } from "../../lib/useModalDialog";
 import { formatAutomationScheduleSummary } from "@pwragent/shared/contracts/automations";
 import type { WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import {
@@ -10,6 +12,7 @@ import { WorkflowConnectors } from "./WorkflowConnectors";
 import { ProjectPicker, type WorkflowProjects } from "./WorkflowProjects";
 import { forgeBinding, workflowInput } from "./workflow-draft";
 import { Select } from "../../components/Select";
+import { SettingsSwitch } from "../settings/SettingsSwitch";
 
 type FormProps = {
   onDirty?: (dirty: boolean) => void;
@@ -37,7 +40,8 @@ function PreviewValues({ preview }: { preview: WorkflowPreview }) {
   </>;
 }
 
-function Field({ field, value, change, disabled, multiline }: {
+function Field({ field, value, change, disabled, multiline, errorId }: {
+  errorId?: string;
   multiline?: boolean;
   disabled?: boolean;
   field: WorkflowField;
@@ -47,15 +51,17 @@ function Field({ field, value, change, disabled, multiline }: {
   const toggle = field.type === "boolean" && typeof field.default === "boolean";
   const options = field.type === "boolean" ? ["true", "false"] : field.choices;
   const numeric = field.type === "integer" || field.type === "number";
-  if (options) return <Select disabled={disabled} aria-label={field.label} value={String(value ?? "")}
+  if (options) return <Select disabled={disabled} aria-describedby={errorId} aria-label={field.label} value={String(value ?? "")}
     options={[{ label: toggle ? "Default (" + valueLabel(field.default) + ")" : "Use default", value: "" },
       ...options.map(v => ({ label: toggle ? valueLabel(v === "true") : v, value: v }))]}
     onChange={v => change(!v ? null : field.type === "boolean" ? v === "true" : v)} />;
   if (field.type === "string" && (multiline || String(field.default ?? "").includes("\n") || /per line/i.test(field.description ?? ""))) {
-    return <textarea disabled={disabled} aria-label={field.label} rows={4} maxLength={field.max ?? 4096}
+    return <textarea disabled={disabled} aria-label={field.label} aria-invalid={!!errorId} aria-describedby={errorId}
+      rows={4} maxLength={field.max ?? 4096}
       value={String(value ?? "")} onChange={event => change(event.target.value)} />;
   }
   return <input disabled={disabled} aria-label={field.label} type={numeric ? "number" : "text"}
+    aria-invalid={!!errorId} aria-describedby={errorId}
     min={numeric ? field.min : undefined} max={numeric ? field.max : undefined}
     step={field.type === "integer" ? 1 : "any"} maxLength={numeric ? undefined : field.type.endsWith("Ref") ? 80 : field.max ?? 4096}
     autoComplete={field.type.endsWith("Ref") ? "off" : undefined}
@@ -160,6 +166,12 @@ export function SetupForm({
     && connectorPreview.result.version === setup.version && connectorPreview.result.revision === setup.revision
     ? connectorPreview.result : setup;
   const available = setup.availability.forge;
+  const formId = useId();
+  const invalid = new Set(setup.legacy?.invalid.filter(key => !Object.hasOwn(changes, key)
+    && !(setup.priorForge && previous && Object.hasOwn(previous, key))));
+  const [resetRevision, setResetRevision] = useState<string>();
+  const confirmReset = resetRevision === current;
+  const resetDialog = useModalDialog({ open: confirmReset, onClose: () => setResetRevision(undefined) });
   const fixedInputs = Object.entries(graph?.inputs ?? {}).filter(([key]) => !workflowForgeInputType(key));
   const injected = Object.keys(graph?.inputs ?? {}).filter(key => workflowForgeInputType(key));
   const hasPrompts = Object.entries(setup.schema).some(([key, field]) => /prompt|template|selector|continuation/i.test(key + " " + field.label));
@@ -215,7 +227,9 @@ export function SetupForm({
       {(dirty || otherDraft) && <span>Save or discard edits before leaving.</span>}
     </div>}
     {!forge && !Object.keys(setup.schema).length && <p>No setup fields declared. Supply run inputs in Triggers.</p>}
+    {!!invalid.size && <p role="alert">Check the highlighted values from Git Settings ({invalid.size}).</p>}
     {Object.entries(setup.schema).map(([key, field]) => {
+      const errorId = invalid.has(key) ? formId + "-" + key : undefined;
       const edited = Object.hasOwn(changes, key);
       const inherited = setup.priorForge && previous && Object.hasOwn(previous, key);
       const effective = inherited ? previous[key] : setup.effective[key];
@@ -223,7 +237,7 @@ export function SetupForm({
       return <div key={key} className="wf-field">
         <div><strong>{field.label}</strong> {field.required && "· Required"}
           {!edited && !inherited && !setup.revision && Object.hasOwn(setup.values, key) && <small>From Git Settings</small>}
-          {!edited && !inherited && setup.legacy?.invalid.includes(key) && <p role="alert">
+          {errorId && <p id={errorId} className="settings-row__error">
             The value from Git Settings doesn’t fit this field. Edit it or select Reset to use the workflow default.
           </p>}
           {(field.min !== undefined || field.max !== undefined) && <small>
@@ -235,7 +249,7 @@ export function SetupForm({
           {field.type === "apiKeyRef" && <p>Enter the saved key’s ID only. Never enter the key itself.</p>}
         </div>
         <div>
-          <Field disabled={busy} multiline={key === "continuation" || String(effective ?? "").includes("\n")}
+          <Field disabled={busy} errorId={errorId} multiline={key === "continuation" || String(effective ?? "").includes("\n")}
             field={field} value={value} change={next => change(key, next)} />
           {value !== field.default && field.default !== undefined && <small>Default · {valueLabel(field.default)}</small>}
         </div>
@@ -284,9 +298,58 @@ export function SetupForm({
       onOpenAgent={onOpenAgent} busy={busy} dirty={dirty || !!otherDraft} />
     <details><summary>Reset setup and remove trigger</summary>
       <p>Clears saved values and stops this workflow from handling new events. Other matching workflows can still run.</p>
-      <button type="button" disabled={busy || stale} onClick={() => void submit("reset")}>Reset and remove trigger</button>
+      <button type="button" disabled={busy || stale} onClick={() => setResetRevision(current)}>Reset and remove trigger</button>
     </details>
+    {confirmReset && createPortal(<div className="settings-confirm-modal" role="presentation">
+      <div ref={resetDialog} role="dialog" aria-modal="true" aria-labelledby={formId} className="settings-confirm-dialog">
+        <h2 id={formId}>Reset setup for {agentName ?? "this Agent"}?</h2>
+        <p>This clears saved values ({Object.keys(setup.values).length}) and removes the triggers for
+          {" "}{graph?.slug ?? "this workflow"} v{setup.version}. Current runs keep their original settings.</p>
+        <div className="settings-confirm-dialog__actions">
+          <button type="button" className="button button--secondary" onClick={() => setResetRevision(undefined)}>Cancel</button>
+          <button type="button" className="button button--danger" disabled={busy || stale} onClick={() => {
+            setResetRevision(undefined);
+            void submit("reset");
+          }}>Confirm reset</button>
+        </div>
+      </div>
+    </div>, document.body)}
   </div>;
+}
+
+const cooldownUnits = { seconds: 1000, minutes: 60000, hours: 3600000 };
+
+function Cooldown({ value, change, disabled }: { value: number; change: (ms: number) => void; disabled: boolean }) {
+  const [unit, setUnit] = useState<keyof typeof cooldownUnits>("seconds");
+  const factor = cooldownUnits[unit];
+  const [draft, setDraft] = useState<string>();
+  const amount = draft !== undefined && Number(draft) * factor === value ? draft : String(value / factor);
+  return <div className="wf-tools">
+    <label>Cooldown
+      <input inputMode="decimal" value={amount} disabled={disabled} onChange={e => {
+        const text = e.target.value;
+        if (!/^\d*(?:\.\d{0,3})?$/.test(text)) return;
+        const next = Math.round(Number(text || 0) * factor);
+        if (!Number.isSafeInteger(next) || next > 604800000) return;
+        setDraft(text);
+        change(next);
+      }} onBlur={() => setDraft(undefined)} />
+    </label>
+    <Select aria-label="Cooldown unit" value={unit} disabled={disabled}
+      options={Object.keys(cooldownUnits).map(value => ({ label: value, value }))}
+      onChange={next => { setDraft(undefined); setUnit(next as keyof typeof cooldownUnits); }} />
+  </div>;
+}
+
+function eventRows(text: string): Record<string, unknown>[] | undefined {
+  try {
+    const parsed = JSON.parse(text);
+    if (Array.isArray(parsed) && parsed.length <= 16 && parsed.every(rule => rule && typeof rule === "object"
+      && ["turn_completed", "inbound_message"].includes(rule.kind))) return parsed;
+  } catch {
+    // An incomplete edit must not clear the last valid fields.
+  }
+  return undefined;
 }
 
 export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProps & {
@@ -306,17 +369,12 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
   const [error, setError] = useState("");
   const current = setup.version + ":" + setup.revision;
   const [draft, setDraft] = useState<string>();
-  const [events, setEvents] = useState<{ revision: number; text: string }>();
+  const [events, setEvents] = useState<{ revision: number; text: string; previous?: Record<string, unknown>[] }>();
+  const eventHint = useId();
   const [validated, setValidated] = useState<string>();
   const eventText = events?.text ?? JSON.stringify(setup.triggers ?? [], null, 2);
-  let rows: Record<string, unknown>[] = [];
-  try {
-    const parsed = JSON.parse(eventText);
-    if (Array.isArray(parsed) && parsed.length <= 16 && parsed.every(rule => rule && typeof rule === "object"
-      && ["turn_completed", "inbound_message"].includes(rule.kind))) rows = parsed;
-  } catch {
-    // Preserve incomplete JSON until the operator asks for validation.
-  }
+  const parsed = eventRows(eventText);
+  const rows = parsed ?? events?.previous ?? [];
   function writeEvents(rules: unknown[]) {
     setValidated(undefined);
     setEvents({ revision: events?.revision ?? setup.revision, text: JSON.stringify(rules, null, 2) });
@@ -407,8 +465,8 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
           options={[{ value: "interval", label: "Repeat every" }, { value: "advanced", label: "Advanced schedule" }]}
           onChange={v => { edit(); setAdvanced(v === "advanced"); }} />
         {!advanced && <>
-          <input type="number" min={1} max={8760} aria-label="Repeat interval" value={every}
-            onChange={e => { edit(); setEvery(e.target.value); }} />
+          <input inputMode="numeric" aria-label="Repeat interval" value={every}
+            onChange={e => { if (/^\d*$/.test(e.target.value)) { edit(); setEvery(e.target.value); } }} />
           <Select aria-label="Interval unit" value={unit} options={[
             { value: "minutes", label: "minutes" }, { value: "hours", label: "hours" },
           ]} onChange={v => { edit(); setUnit(v); }} />
@@ -431,19 +489,19 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
     </button>
     {!stockEvent(graph.slug) && graph.slug !== "dreaming" && <>
       <h3>Additional event rules · v{graph.version}</h3>
-      <p>Inbound messages · {availability.inbound_message ? "owner listening, provider delivery required" : "unavailable"}.
-        {" "}Requires enforced reply and thread orchestration permissions, exact channel and sender, and a graph of predicates or pinned scripts with no capabilities.</p>
+      <p>Inbound messages · {availability.inbound_message ? "Listening for authorized messages" : "Unavailable on this owner"}.
+        {" "}Choose a channel and sender. Message rules can only run conditions and pinned scripts without tool or data access.</p>
       <p>Up to 16 rules, in order. The first match sets inputs and cooldown. An event starts this workflow once per Agent.</p>
       {setup.triggers?.map((rule, i) => <small key={i}>
         {i + 1} · {rule.enabled ? "Enabled" : "Paused"} · {rule.kind === "turn_completed"
           ? "Local turn " + rule.turnId : [rule.platform, rule.conversationId, rule.actorId, rule.prefix].filter(Boolean).join(" / ")}
-        {" · "}{rule.cooldownMs ?? 0} ms cooldown
+        {" · "}{(rule.cooldownMs ?? 0) / 1000} s cooldown
       </small>)}
       <details open={!!events || undefined}>
         <summary>Edit event rules</summary>
         <p>Use an empty array to clear additional rules. Message inputs may declare text, platform, connectionId, conversationId, actorId and id as strings.</p>
         <div className="wf-tools">
-          {(["turn_completed", "inbound_message"] as const).map(kind => <button type="button" key={kind} disabled={busy || staleEvents}
+          {(["turn_completed", "inbound_message"] as const).map(kind => <button type="button" key={kind} disabled={busy || staleEvents || !parsed}
             onClick={() => {
               try {
                 const rules = JSON.parse(eventText);
@@ -466,32 +524,35 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
           function update(key: string, value: unknown) {
             writeEvents(rows.map((row, i) => i === index ? { ...row, [key]: value } : row));
           }
-          return <fieldset key={index} disabled={busy || staleEvents}>
+          const disabled = busy || staleEvents || !parsed;
+          return <fieldset key={index} disabled={disabled}>
             <legend>Rule {index + 1} · {rule.kind === "turn_completed" ? "Local turn completed" : "Inbound message"}</legend>
             {Object.entries(fields).map(([key, label]) => <label key={key} className="wf-field">{label}
               <input value={String(rule[key] ?? "")} onChange={event => update(key, event.target.value || undefined)} />
             </label>)}
-            <label className="wf-field">Cooldown (milliseconds)
-              <input type="number" min={0} max={604800000} value={String(rule.cooldownMs ?? 0)}
-                onChange={event => update("cooldownMs", Number(event.target.value))} /></label>
-            <label><input type="checkbox" checked={rule.enabled === true}
-              onChange={event => update("enabled", event.target.checked)} /> Enabled</label>
+            <Cooldown value={Number(rule.cooldownMs ?? 0)} disabled={disabled} change={ms => update("cooldownMs", ms)} />
+            <div className="wf-tools">Enabled
+              <SettingsSwitch label={"Enable rule " + (index + 1)} checked={rule.enabled === true} disabled={disabled}
+                onChange={enabled => update("enabled", enabled)} />
+            </div>
             <button type="button" onClick={() => writeEvents(rows.filter((_, i) => i !== index))}>Remove rule {index + 1}</button>
           </fieldset>;
         })}
         <p>Use the JSON below for fixed input values and rule order.</p>
-        <textarea aria-label="Event rules JSON" rows={10} disabled={busy} value={eventText} onChange={event => {
-          setValidated(undefined);
-          setEvents({ revision: events?.revision ?? setup.revision, text: event.target.value });
-        }} />
+        <textarea aria-label="Event rules JSON" rows={10} disabled={busy} value={eventText}
+          aria-invalid={!parsed} aria-describedby={parsed ? undefined : eventHint} onChange={event => {
+            setValidated(undefined);
+            setEvents({ revision: events?.revision ?? setup.revision, text: event.target.value, previous: rows });
+          }} />
+        {!parsed && <p role="alert" id={eventHint}>Enter an array of up to 16 completion or message rules. The fields show the last valid rules.</p>}
         {staleEvents && <p role="alert">Setup changed. Compare the saved rules above before keeping your edits.
           <button type="button" onClick={() => {
             setValidated(undefined);
-            setEvents({ revision: setup.revision, text: eventText });
+            setEvents({ revision: setup.revision, text: eventText, previous: rows });
           }}>Keep event edits</button></p>}
         {draft ? <p>Save or discard trigger edits before validating event rules.</p>
           : events && <p role="status">{validated === eventText ? "Rules validated." : "Validate rules before saving."}</p>}
-        <button type="button" disabled={busy || staleEvents || !events || !!draft} onClick={() => void submitEvents("preview")}>Validate rules</button>
+        <button type="button" disabled={busy || staleEvents || !events || !!draft || !parsed} onClick={() => void submitEvents("preview")}>Validate rules</button>
         <button type="button" disabled={!ready || staleEvents || !!draft || validated !== eventText}
           onClick={() => void submitEvents("bind_events")}>Save event rules</button>
         <button type="button" disabled={busy || !events} onClick={() => {

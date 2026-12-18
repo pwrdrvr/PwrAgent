@@ -6,6 +6,28 @@ import { WorkflowInspector, layoutWorkflow } from "./WorkflowInspector";
 
 afterEach(cleanup);
 
+it("focuses a linked run once and honors explicit jumps without stealing focus on refresh", () => {
+  const graph = validateWorkflowGraph({ id: "focus", slug: "focus", version: 1, inputs: { flag: "boolean" },
+    nodes: [{ id: "check", type: "match", op: "eq", path: "input.flag", value: true, timeoutMs: 1000 }],
+    edges: [{ from: "check", port: "true", exit: "yes" }, { from: "check", port: "false", exit: "no" }],
+    limits: { maxIterations: 2, maxStepsPerRun: 5 } });
+  const view = (jump?: { node: string }) => <><button>Refresh</button>
+    <WorkflowInspector graph={{ ...graph }} current="check" focusCurrent jump={jump} /></>;
+  const { container, rerender } = render(view());
+  const node = container.querySelector('[data-node-index="0"]');
+  expect(document.activeElement).toBe(node);
+  const refresh = screen.getByText("Refresh");
+  refresh.focus();
+  rerender(view());
+  expect(document.activeElement).toBe(refresh);
+  const jump = { node: "check" };
+  rerender(view(jump));
+  expect(document.activeElement).toBe(node);
+  refresh.focus();
+  rerender(view(jump));
+  expect(document.activeElement).toBe(refresh);
+});
+
 it("keeps every port selectable on a large branched graph with a self-loop and backward edges", () => {
   const nodes = Array.from({ length: 128 }, (_, i) => ({
     id: "stage-" + i, type: "match", op: "eq", path: "input.flag", value: true, timeoutMs: 1000,

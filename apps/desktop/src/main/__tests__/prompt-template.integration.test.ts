@@ -112,7 +112,7 @@ it("keeps the original rendered bytes across Desktop commands, MCP, QuickJS and 
   const original = await drive("render", { template: name, vars });
   expect(original.status).toBe("succeeded");
   expect(calls).toEqual([expected]);
-  expect(store.runs(actor, original.id).steps?.[0]?.prompts).toEqual([receipt]);
+  expect(store.runs(actor, original.id).steps?.[0]?.prompts).toEqual([{ ...receipt, itemIndex: 0 }]);
   await drive("literal", { prompt: name });
   expect(calls).toEqual([expected, name]);
   expect((await drive("missing", { template: name })).status).toBe("failed");
@@ -150,7 +150,7 @@ it("keeps the original rendered bytes across Desktop commands, MCP, QuickJS and 
   expect(writes.commits).toBe(0);
   db.close();
   db = StateDb.open(dbPath);
-  expect(graphs().runs(actor, original.id).steps?.[0]?.prompts).toEqual([receipt]);
+  expect(graphs().runs(actor, original.id).steps?.[0]?.prompts).toEqual([{ ...receipt, itemIndex: 0 }]);
   const stored = new ScriptStore(db).runs(scriptScope(project, "render"));
   expect(stored[0]?.prompts).toEqual([receipt]);
   expect(JSON.stringify(stored)).not.toContain(expected);
