@@ -10,6 +10,11 @@ type Step = NonNullable<WorkflowReceipt["steps"]>[number];
 type Charge = NonNullable<Step["accounting"]>[number];
 export type TaskRequest = (operation: "workflow_task_get" | "workflow_task_cancel", taskId: string) => Promise<unknown>;
 
+function matchesTask(task: WorkflowTaskDetail, id: string, recorded?: Charge["turn"]) {
+  return task.taskId === id && (!recorded || (task.turn?.threadId === recorded.threadId
+    && task.turn.turnId === recorded.turnId && (!recorded.backend || task.turn.backend === recorded.backend)));
+}
+
 export function TurnLink({ turn, taskId, request }: {
   turn: NonNullable<Charge["turn"]>; taskId?: string; request?: TaskRequest;
 }) {
@@ -18,13 +23,11 @@ export function TurnLink({ turn, taskId, request }: {
   return <>
     <Identity label="Child thread" value={backend ? backend + ":" + threadId : threadId} />
     <Identity label="Child turn" value={turnId}>
-      {backend && isAppServerBackendKind(backend) && threadId && turnId && nav?.openTurn && (!taskId || request)
+      {backend && isAppServerBackendKind(backend) && threadId && turnId && nav?.openTurn && taskId && request
         ? <ReceiptAction label="Open turn" resolve={async () => {
-          if (taskId) {
-            const refreshed = await request!("workflow_task_get", taskId) as WorkflowTaskDetail;
-            if (refreshed.taskId !== taskId || refreshed.turn?.backend !== backend
-              || refreshed.turn.threadId !== threadId || refreshed.turn.turnId !== turnId) throw new Error("Turn unavailable");
-          } else await nav.authorize();
+          // Headless workers without a workflow task may have been released.
+          const refreshed = await request("workflow_task_get", taskId) as WorkflowTaskDetail;
+          if (!matchesTask(refreshed, taskId, turn)) throw new Error("Turn unavailable");
           return () => nav.openTurn!({ backend, threadId, turnId });
         }} /> : <small>{!backend ? "Backend was not recorded." : "Turn navigation unavailable."}</small>}
     </Identity>
@@ -43,7 +46,7 @@ export function WorkflowTask({ charge, request }: { charge: Charge; request?: Ta
     setBusy(true);
     try {
       const detail = await request(cancel ? "workflow_task_cancel" : "workflow_task_get", charge.taskId!) as WorkflowTaskDetail;
-      if (detail.taskId !== charge.taskId) throw new Error("Task mismatch");
+      if (!matchesTask(detail, charge.taskId!, charge.turn ?? task?.turn)) throw new Error("Task mismatch");
       setTask(detail);
       setError("");
     } catch {

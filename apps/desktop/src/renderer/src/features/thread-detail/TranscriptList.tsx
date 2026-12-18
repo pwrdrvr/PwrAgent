@@ -1,3 +1,4 @@
+import type { VisibleTranscriptPagination } from "./useTranscriptWindow";
 import { TranscriptResourceProvider } from "../resources/transcript-resource-context";
 import {
   useCallback,
@@ -19,7 +20,6 @@ import type {
   AppServerThreadPlanEntry,
   AppServerTransientThreadMessageEntry,
   AppServerSkillSummary,
-  AppServerThreadReplayPagination,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   DesktopApplicationsSnapshot,
@@ -283,7 +283,7 @@ type TranscriptListProps = {
   /** First entry in the contiguous window when an earlier prompt is pinned. */
   prependAnchorId?: string;
   runningTurnUsageText?: string;
-  pagination?: AppServerThreadReplayPagination;
+  pagination?: VisibleTranscriptPagination;
   parentThreadId?: string;
   peerCapabilities?: readonly FederationCapability[];
   inspectionOnly?: boolean;
@@ -2020,13 +2020,15 @@ export function TranscriptList(props: TranscriptListProps) {
       turnLookup.current = { request: turnRequest, cursors: new Set() };
     }
     const { cursors } = turnLookup.current;
-    const cursor = props.pagination?.previousCursor;
+    const hidden = props.pagination?.localHiddenCount;
+    const cursor = hidden ? "local:" + hidden : props.pagination?.previousCursor && "server:" + props.pagination.previousCursor;
     if (!canLoadOlder || !cursor || cursors.size >= 5 || cursors.has(cursor)) {
       if (!olderPageRequestPendingRef.current) setTurnMiss(turnRequest);
       return;
     }
     if (requestOlderPage()) cursors.add(cursor);
   }, [turnRequest, linkedMessageId, loading, loadingMore, canLoadOlder, props.pagination?.previousCursor,
+    props.pagination?.localHiddenCount,
     requestOlderPage, olderPageRequestSettledKey]);
 
   useEffect(() => {

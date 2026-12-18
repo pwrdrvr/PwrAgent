@@ -1,11 +1,11 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { PromptCommandResult, PromptSelection } from "@pwragent/shared/prompt-template";
 import type { WorkflowDesktopRequest, WorkflowRunInfo, WorkflowTaskDetail } from "@pwragent/shared/workflow-setup";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { openExternalUrl } from "../../lib/open-external-url";
 import { PromptRevisionDetails } from "../saved-prompts/PromptRevisionDetails";
-import { openScriptWorkbench } from "../scripts/open-script-workbench";
+import { hasScriptWorkbench, openScriptWorkbench, subscribeScriptWorkbenchAvailability } from "../scripts/open-script-workbench";
 import { originLinks, type ReceiptStep } from "./receipt-links";
 
 type Actor = NonNullable<WorkflowDesktopRequest["actor"]>;
@@ -133,11 +133,13 @@ export function PromptLink({ selection }: { selection: PromptSelection }) {
 
 export function ScriptLink({ script }: { script: NonNullable<ReceiptStep["script"]> }) {
   const nav = useContext(ReceiptNavigation);
+  const available = useSyncExternalStore(subscribeScriptWorkbenchAvailability, hasScriptWorkbench);
   const { slug, scope, version, revision, sourceHash } = script;
   return <>
     <strong>{slug} · {scope ?? "Unknown scope"}{version && " · v" + version}</strong>
     <Identity label="Script revision" value={revision}>
-      {nav && version && scope ? <ReceiptAction label="Open in workbench" resolve={async () => {
+      {!available ? <small>Workbench unavailable in this window.</small>
+        : nav && /^[a-f0-9]{64}$/.test(revision) ? <ReceiptAction label="Open in workbench" resolve={async () => {
         await nav.authorize();
         return () => {
           if (!openScriptWorkbench({ scriptId: slug, version, scope, digest: revision, sourceHash, actor: nav.actor })) {

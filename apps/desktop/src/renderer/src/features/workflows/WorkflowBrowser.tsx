@@ -296,6 +296,16 @@ function WorkflowView({
 
   // A trigger or retry can return before the run list contains the new ID.
   const id = runId || runs[0]?.id;
+  // Refresh can advance the implicit latest run without going through selectRun.
+  // Clear the prior run's cursor before starting any reads for the new ID.
+  const [selectedId, setSelectedId] = useState(id);
+  if (selectedId !== id) {
+    setSelectedId(id);
+    setJump(undefined);
+    setPages([]);
+    setReveal(undefined);
+    setPage(undefined);
+  }
   useEffect(() => {
     let current = true;
     setPageError(false);
@@ -315,6 +325,7 @@ function WorkflowView({
 
   function openStep(seq: number) {
     if (paging || !Number.isSafeInteger(seq) || seq < 1 || seq > 10000) return;
+    setSection("Runs");
     if (!receipt?.steps?.some(step => step.seq === seq)) {
       // Start directly at the target. A child may have hundreds of pages
       // between it and the call site. No walking the graph or fetching gaps.
