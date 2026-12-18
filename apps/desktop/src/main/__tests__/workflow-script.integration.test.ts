@@ -1,5 +1,7 @@
 import { unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
 import type { ScriptCapabilities } from "@pwragent/shared/scripts";
@@ -55,6 +57,8 @@ function fixture(grants?: Set<string>, selected?: string[]) {
     });
     Object.assign(host, {
       agentToolMcpServer: server,
+      onEvent: () => () => {},
+      workflowApproval: async () => "approved",
       isFactoryBuilderCall: () => false,
       isLiveDynamicToolCall: (_backend: string, context: typeof actor) => context.turnId === turn.turnId,
       interruptTurn: interrupt,
@@ -100,7 +104,7 @@ function fixture(grants?: Set<string>, selected?: string[]) {
       await probe?.close();
       db.close();
     }
-    return { call, workflows, close, probe };
+    return { call, workflows, close, host, store, probe };
   }
 
   let owner = open();
@@ -111,7 +115,7 @@ function fixture(grants?: Set<string>, selected?: string[]) {
   });
   return {
     forge, projects, tempDir, probe: () => owner.probe!,
-    handoff, interrupt, observed, complete,
+    handoff, interrupt, observed, complete, current: () => owner,
     call: (name: string, args: Record<string, unknown>) => owner.call(name, args),
     async reopen() {
       await owner.close();
@@ -515,4 +519,91 @@ it("reuses the exact handoff across argument reordering but rejects a different 
   expect(await call("workflow_task_start", { ...args, title: "PR", task: "Review" })).toEqual(first);
   await expect(call("workflow_task_start", { ...args, task: "Cancel", title: "PR" })).rejects.toThrow();
   expect(handoff).toHaveBeenCalledOnce();
+});
+
+it("dispatches an exact no-capability message pin after reopen and denies a pin with a tool grant before execution", async () => {
+  const { call, publish, reopen, forge, discover } = fixture();
+  const safe = await publish("export default function(ctx) { return { ok: ctx.input.text === 'inspect fixture' }; }", {});
+  const denied = await publish("export default async function(ctx) { return ctx.tools.get_forge_status({ branch: 'main' }); }",
+    await discover());
+  const listen = async () => {
+    const owner = await reopen();
+    owner.start({ available: () => true, inboundEnabled: () => true, changed: () => {} });
+    return owner;
+  };
+  await listen();
+  const event = { platform: "telegram", actorId: "operator", conversationId: "room" };
+  for (const [name, pin] of [["safe", safe], ["denied", denied]] as const) {
+    const ref = { slug: name, version: 1 };
+    const graph: WorkflowGraph = {
+      ...ref, id: name, inputs: { text: "string" }, limits: { maxIterations: 1, maxStepsPerRun: 2 },
+      nodes: [
+        { id: "read", type: "script", slug, pin, alias: "result", args: { text: "$input.text" }, timeoutMs: 5000 },
+        { id: "check", type: "match", path: "aliases.result.ok", op: "eq", value: true, timeoutMs: 5000 },
+      ],
+      edges: [
+        { from: "read", port: "ok", to: "check" },
+        { from: "check", port: "true", exit: "verified" }, { from: "check", port: "false", exit: "unexpected" },
+      ],
+    };
+    await call("workflow_upsert", { graph });
+    await call("workflow_setup", { ...ref, action: "bind_events", revision: 0,
+      triggers: [{ ...event, kind: "inbound_message", input: {}, enabled: true }] });
+  }
+  const owner = await listen();
+  await owner.schedules.inbound({ ...event, text: "inspect fixture", id: "inbound" }, () => true);
+  await vi.waitFor(async () => {
+    expect(await call("workflow_runs", { slug: "safe" })).toMatchObject({ runs: [{ status: "succeeded", exit: "verified" }] });
+    expect(await call("workflow_runs", { slug: "denied" })).toMatchObject({ runs: [{ status: "failed" }] });
+  }, { timeout: 4000 });
+  expect(forge).not.toHaveBeenCalled();
+});
+
+it("runs the acceptance fixture with QuickJS and resumes the original version at elicitation", async () => {
+  const { call, current, reopen, forge } = fixture();
+  const file = fileURLToPath(new URL("../../../scripts/fixtures/workflow-review-loop.mjs", import.meta.url));
+  function payload(operation: string, revision = "") {
+    return JSON.parse(execFileSync(process.execPath, [file, operation, "review-loop", revision],
+      { encoding: "utf8" })) as Record<string, unknown>;
+  }
+  const pin = await call("script_upsert", payload("script"));
+  const definition = payload("graph", String(pin.revision));
+  await call("workflow_validate", definition);
+  // Validate the complete operator payload above. The paging test already
+  // drives 100 equivalent predicates. Keep one here for the two QuickJS runs.
+  const graph = definition.graph as WorkflowGraph;
+  const keep = (id: string) => !id.startsWith("check-") || id === "check-99";
+  graph.nodes = graph.nodes.filter(node => keep(node.id));
+  graph.edges = graph.edges.filter(edge => keep(edge.from)).map(edge =>
+    edge.to === "check-0" ? { ...edge, to: "check-99" } : edge);
+  Object.assign(graph.nodes.find(node => node.id === "continue")!, { delayMs: 1 });
+  await call("workflow_upsert", definition);
+  const paused = Promise.withResolvers<void>();
+  current().host.workflowApproval = async (_actor, _message, signal) => {
+    paused.resolve();
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+  };
+  const run = payload("run");
+  const original = await call("workflow_trigger", run);
+  await paused.promise;
+  expect(await call("workflow_runs", { runId: original.id })).toMatchObject({ runs: [{ status: "approval", version: 1 }] });
+  await call("workflow_patch_node", payload("patch", String(pin.revision)));
+  const owner = await reopen();
+  const { store } = current();
+  // Both test owners share a PID. Model the previous owner's exit only.
+  const recover = store.recover.bind(store);
+  vi.spyOn(store, "recover").mockImplementationOnce((_, report) => recover(() => false, report));
+  owner.start();
+  await vi.waitFor(async () => {
+    expect(await call("workflow_runs", { runId: original.id })).toMatchObject({
+      runs: [{ status: "succeeded", version: 1, exit: "verified" }],
+    });
+  }, { timeout: 4000 });
+  const forced = await call("workflow_trigger", run);
+  await vi.waitFor(async () => {
+    expect(await call("workflow_runs", { runId: forced.id })).toMatchObject({
+      runs: [{ status: "failed", version: 2, error: "maxIterations" }],
+    });
+  }, { timeout: 4000 });
+  expect(forge).not.toHaveBeenCalled();
 });

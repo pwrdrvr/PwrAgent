@@ -2,6 +2,7 @@ import type { WorkflowActor, WorkflowRun } from "@pwragent/owner-core/workflow-g
 import type {
   WorkflowBinding, WorkflowForgeBinding, WorkflowForgeEvent, WorkflowForgeMatch, WorkflowSetup,
 } from "@pwragent/shared/workflow-setup";
+import { workflowEventKey, type WorkflowEventRule } from "@pwragent/shared/workflow-setup";
 import type { StateDb } from "./state-db";
 
 export type WorkflowDelivery = {
@@ -19,6 +20,10 @@ export function workflowScope({ backend, threadId }: Pick<WorkflowActor, "backen
 // Only permanent retention cleanup retires a claim. Archiving or temporarily
 // losing Agent permissions cannot hand the project to another workflow.
 export function forgetWorkflowForgeBindings(state: StateDb, owners: WorkflowForgeMatch["actor"][]) {
+  const keys = JSON.stringify(owners.map(workflowScope));
+  if (state.raw.prepare("SELECT 1 FROM workflow_event_rules LIMIT 1").get()) {
+    state.raw.prepare("DELETE FROM workflow_event_rules WHERE scope IN (SELECT value FROM json_each(?))").run(keys);
+  }
   if (!state.raw.prepare("SELECT 1 FROM workflow_forge_bindings LIMIT 1").get()) return;
   state.raw.prepare("DELETE FROM workflow_forge_bindings WHERE scope IN (SELECT value FROM json_each(?))")
     .run(JSON.stringify(owners.map(workflowScope)));
@@ -61,6 +66,37 @@ export class WorkflowSetupStore {
     return this.state.raw.transaction(() => this.snapshot(actor, slug, version)).deferred();
   }
 
+  eventCandidates(selector: string, actor?: WorkflowActor) {
+    const sql = `SELECT r.scope, r.slug, r.revision, h.version, h.file FROM workflow_event_rules r
+      JOIN workflow_bindings b USING (scope, slug, revision)
+      JOIN workflow_setup_history h USING (scope, slug, revision)
+      WHERE r.selector = ?`;
+    return (actor ? this.state.raw.prepare(sql + " AND r.scope = ?").all(selector, workflowScope(actor))
+      : this.state.raw.prepare(sql).all(selector)) as {
+        scope: string; slug: string; version: number; revision: number; file: string;
+      }[];
+  }
+
+  // The last synchronous permission check, current revision, cooldown, event
+  // identity and first checkpoint share one writer lock across all owners.
+  admitEvent(row: { scope: string; slug: string; revision: number }, selector: string, rule: WorkflowEventRule,
+    fingerprint: string, now: number, create: () => WorkflowRun | undefined) {
+    const db = this.state.raw;
+    const { scope, slug, revision } = row;
+    return db.transaction(() => {
+      if (!db.prepare(`SELECT 1 FROM workflow_event_rules JOIN workflow_bindings USING (scope, slug, revision)
+        WHERE selector = ? AND scope = ? AND slug = ? AND revision = ?`).get(selector, scope, slug, revision)) return;
+      if (db.prepare(`SELECT 1 FROM workflow_event_claims
+        WHERE scope = ? AND slug = ? AND source = ? AND fingerprint = ?`).get(scope, slug, rule.kind, fingerprint)) return;
+      if (rule.cooldownMs && db.prepare(`SELECT 1 FROM workflow_event_claims
+        WHERE scope = ? AND slug = ? AND source = ? AND at > ? LIMIT 1`).get(scope, slug, rule.kind, now - rule.cooldownMs)) return;
+      const run = create();
+      if (run) db.prepare(`INSERT INTO workflow_event_claims(scope, slug, source, fingerprint, at)
+        VALUES (?, ?, ?, ?, ?)`).run(scope, slug, rule.kind, fingerprint, now);
+      return run;
+    }).immediate();
+  }
+
   private snapshot(actor: WorkflowActor, slug: string, version: number) {
     const scope = workflowScope(actor);
     const db = this.state.raw;
@@ -76,12 +112,14 @@ export class WorkflowSetupStore {
       } | undefined;
     const activeVersion = history[0]?.version;
     const active = activeVersion && activeVersion !== version
-      ? db.prepare(`SELECT b.next_at, b.turn_id, b.delivered, h.file, f.event FROM workflow_bindings b
+      ? db.prepare(`SELECT b.next_at, b.turn_id, b.delivered, h.file, f.event,
+            EXISTS (SELECT 1 FROM workflow_event_rules r WHERE r.scope = b.scope AND r.slug = b.slug
+              AND r.revision = b.revision) AS has_events FROM workflow_bindings b
           JOIN workflow_setup_history h USING (scope, slug, revision)
           LEFT JOIN workflow_forge_bindings f USING (scope, slug, revision)
           WHERE b.scope = ? AND b.slug = ?`)
         .get(scope, slug) as {
-          next_at: number | null; turn_id: string | null; delivered: number; file: string; event: string | null;
+          next_at: number | null; turn_id: string | null; delivered: number; file: string; event: string | null; has_events: number;
         } : undefined;
     // Old schedule and completion payloads are unnecessary for replacing them.
     // A paused Forge rule has no live claim, but can still seed an upgrade.
@@ -99,8 +137,9 @@ export class WorkflowSetupStore {
     const binding = saved?.binding?.kind === "forge" ? liveBinding(saved.binding, row?.event) : saved?.binding;
     return {
       history, activeVersion, ...(priorForge && { priorForge, priorForgeValues: prior?.values }),
-      priorBinding: !!active && (active.next_at !== null || active.turn_id !== null || !!active.event),
+      priorBinding: !!active && (!!active.has_events || active.next_at !== null || active.turn_id !== null || !!active.event),
       version, revision: history[0]?.revision ?? 0,
+      ...(row?.revision && saved?.triggers && { triggers: saved.triggers }),
       values: saved?.values ?? {}, binding: row?.revision ? binding : undefined,
       nextAt: row?.next_at ?? undefined, delivered: !!row?.delivered,
     };
@@ -164,7 +203,7 @@ export class WorkflowSetupStore {
         && row.filter === binding.scope && row.projects === JSON.stringify(binding.projects));
       if (previous) activatedAt = (this.files.read(previous.file) as StoredSetup).activatedAt ?? previous.since;
     }
-    const file = this.files.write({ values: setup.values, binding, activatedAt });
+    const file = this.files.write({ values: setup.values, binding, activatedAt, triggers: setup.triggers });
     const db = this.state.raw;
     try {
       db.transaction(() => {
@@ -191,6 +230,14 @@ export class WorkflowSetupStore {
             VALUES (?, ?, ?, ?, ?, ?)`).run(scope, slug, revision + 1, binding.event, binding.scope, JSON.stringify(binding.projects));
         } else if (current?.forgeRevision) {
           db.prepare("DELETE FROM workflow_forge_bindings WHERE scope = ? AND slug = ?").run(scope, slug);
+        }
+        if (db.prepare("SELECT 1 FROM workflow_event_rules WHERE scope = ? AND slug = ?").get(scope, slug)) {
+          db.prepare("DELETE FROM workflow_event_rules WHERE scope = ? AND slug = ?").run(scope, slug);
+        }
+        const selectors = new Set(setup.triggers?.filter(rule => rule.enabled).map(workflowEventKey));
+        for (const selector of selectors) {
+          db.prepare("INSERT INTO workflow_event_rules(selector, scope, slug, revision) VALUES (?, ?, ?, ?)")
+            .run(selector, scope, slug, revision + 1);
         }
         db.prepare(`INSERT INTO workflow_setup_history (scope, slug, revision, version, at, action, file)
           VALUES (?, ?, ?, ?, ?, ?, ?)`).run(scope, slug, revision + 1, version, now, action, file);

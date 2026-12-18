@@ -718,6 +718,7 @@ import {
 import { renderComposerPdfPreview } from "../pdf/composer-pdf-preview";
 import { getMainLogger } from "../log";
 import { buildMessagingBindingsByThreadKey } from "../messaging/messaging-bindings-snapshot";
+import { getRbacPolicyService } from "../messaging/rbac-policy-service";
 import { getDesktopAutomationService } from "../automations/desktop-automation-service";
 import { GitLabPrFetcher } from "../pr-status/gitlab-pr-fetcher";
 import { ForgePrFetcher, parseForgePrRefFromUrl as parsePrRefFromUrl, type ForgePrRef } from "../pr-status/forge-pr-fetcher";
@@ -4441,6 +4442,7 @@ class DesktopAppServerService {
       available: () => automations.getSchedulingStatus().state === "active",
       eventsEnabled: () => automations.workflowEventsEnabled(),
       legacyConflict: () => getDesktopConfigStore().read("git")?.mergeConflictWorkflow,
+      inboundEnabled: () => getRbacPolicyService().isEnforcing(),
       changed: () => automations.setWorkflowSchedules(schedules),
     });
     automations.setWorkflowSchedules(schedules);

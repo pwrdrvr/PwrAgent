@@ -26,6 +26,16 @@ export const WORKFLOW_GRAPH_SCHEMA = `
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS workflow_due ON workflow_bindings(next_at) WHERE next_at IS NOT NULL;
   CREATE INDEX IF NOT EXISTS workflow_events ON workflow_bindings(scope, turn_id) WHERE turn_id IS NOT NULL;
+  CREATE TABLE IF NOT EXISTS workflow_event_rules (
+    selector TEXT NOT NULL, scope TEXT NOT NULL, slug TEXT NOT NULL, revision INTEGER NOT NULL,
+    PRIMARY KEY (selector, scope, slug)
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS workflow_event_owner ON workflow_event_rules(scope, slug);
+  CREATE TABLE IF NOT EXISTS workflow_event_claims (
+    scope TEXT NOT NULL, slug TEXT NOT NULL, source TEXT NOT NULL, fingerprint TEXT NOT NULL, at INTEGER NOT NULL,
+    PRIMARY KEY (scope, slug, source, fingerprint)
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS workflow_event_recent ON workflow_event_claims(scope, slug, source, at);
   CREATE TABLE IF NOT EXISTS workflow_forge_bindings (
     scope TEXT NOT NULL, slug TEXT NOT NULL, revision INTEGER NOT NULL,
     event TEXT NOT NULL, filter TEXT NOT NULL, projects TEXT NOT NULL,
@@ -45,6 +55,8 @@ export const WORKFLOW_GRAPH_SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS workflow_graph_history ON workflow_graph_runs(scope, seq);
   CREATE INDEX IF NOT EXISTS workflow_graph_slug_history ON workflow_graph_runs(scope, json_extract(summary, '$.slug'), seq);
+  CREATE INDEX IF NOT EXISTS workflow_pr_runs ON workflow_graph_runs(json_extract(summary, '$.prKey'), seq)
+    WHERE json_extract(summary, '$.prKey') IS NOT NULL;
   CREATE INDEX IF NOT EXISTS workflow_graph_active ON workflow_graph_runs(active) WHERE active = 1;
   CREATE TABLE IF NOT EXISTS workflow_action_journal (
     task TEXT PRIMARY KEY, scope TEXT NOT NULL, identity TEXT NOT NULL,
@@ -344,7 +356,7 @@ export class WorkflowGraphStore implements WorkflowStore {
             // json_insert leaves an existing origin unchanged.
             db.prepare(`INSERT INTO workflow_graph_steps (run, seq, status, metadata)
               SELECT ?, seq, status, json_insert(metadata, '$.replayedFrom', run) FROM workflow_graph_steps
-              WHERE run = ? AND status = 'succeeded' ORDER BY seq DESC LIMIT 100`)
+              WHERE run = ? AND status = 'succeeded'`)
               .run(run.id, run.retryOf);
           }
           if (run.frames[0]?.slug === "dreaming") this.savings().claimDreaming(run.id, run.actor);
@@ -483,7 +495,20 @@ export class WorkflowGraphStore implements WorkflowStore {
     return runs;
   }
 
-  runs(actor: WorkflowActor, id?: string, slug?: string, baseline: SavingsRequest["baseline"] = "regular"): {
+  prRuns(prKey: string) {
+    const rows = this.state.raw.prepare(`SELECT scope, summary FROM workflow_graph_runs
+      WHERE json_extract(summary, '$.prKey') = ? ORDER BY seq DESC LIMIT 100`).all(prKey) as {
+        scope: string; summary: string;
+      }[];
+    return rows.map(row => {
+      const [backend, threadId] = JSON.parse(row.scope) as [WorkflowActor["backend"], string];
+      const { id, slug, version, status } = JSON.parse(row.summary) as WorkflowSummary;
+      return { actor: { backend, threadId }, id, slug, version, status };
+    });
+  }
+
+  runs(actor: WorkflowActor, id?: string, slug?: string, baseline: SavingsRequest["baseline"] = "regular", beforeSeq = 10001): {
+    beforeSeq?: number;
     runs: WorkflowSummary[]; steps?: WorkflowStep[]; spend?: ReturnType<typeof workflowSpend>;
   } {
     const db = this.state.raw;
@@ -496,23 +521,23 @@ export class WorkflowGraphStore implements WorkflowStore {
       return { runs: rows.map(row => JSON.parse(row.summary) as WorkflowSummary) };
     }
     // Another owner can finish the run between the summary and its receipts.
-    return db.transaction(() => this.runDetail(scope(actor), id, slug, baseline)).deferred();
+    return db.transaction(() => this.runDetail(scope(actor), id, slug, baseline, beforeSeq)).deferred();
   }
 
-  private runDetail(owner: string, id: string, slug: string | undefined, baseline: SavingsRequest["baseline"]) {
+  private runDetail(owner: string, id: string, slug: string | undefined, baseline: SavingsRequest["baseline"], beforeSeq: number) {
     const db = this.state.raw;
     const row = db.prepare("SELECT summary FROM workflow_graph_runs WHERE id = ? AND scope = ?")
       .get(id, owner) as { summary: string } | undefined;
     if (!row) return { runs: [] };
     const summary = JSON.parse(row.summary) as WorkflowSummary;
     if (slug !== undefined && summary.slug !== slug) return { runs: [] };
-    const rows = db.prepare("SELECT metadata, status FROM workflow_graph_steps WHERE run = ? ORDER BY seq DESC LIMIT 100")
-      .all(id) as { metadata: string; status: WorkflowStep["status"] }[];
-    const steps = rows.map(({ metadata, status }) => ({ ...(JSON.parse(metadata) as WorkflowStep), status }));
+    const rows = db.prepare("SELECT metadata, status FROM workflow_graph_steps WHERE run = ? AND seq < ? ORDER BY seq DESC LIMIT 101")
+      .all(id, beforeSeq) as { metadata: string; status: WorkflowStep["status"] }[];
+    const steps = rows.slice(0, 100).map(({ metadata, status }) => ({ ...(JSON.parse(metadata) as WorkflowStep), status }));
     const bySequence = new Map(steps.map(step => [step.seq, step]));
     const tasks = db.prepare(`SELECT metadata FROM workflow_action_journal WHERE run = ?
-      AND json_extract(metadata, '$.kind') = 'child' AND json_extract(metadata, '$.seq') >= ?`)
-      .all(id, steps.at(-1)?.seq ?? 0) as { metadata: string }[];
+      AND json_extract(metadata, '$.kind') = 'child' AND json_extract(metadata, '$.seq') >= ? AND json_extract(metadata, '$.seq') < ?`)
+      .all(id, steps.at(-1)?.seq ?? beforeSeq, beforeSeq) as { metadata: string }[];
     for (const row of tasks) {
       const child = JSON.parse(row.metadata) as WorkflowEntry;
       const step = bySequence.get(child.seq);
@@ -548,6 +573,6 @@ export class WorkflowGraphStore implements WorkflowStore {
     }
     // Some sibling receipts may not have arrived or may have expired.
     for (const step of steps) if (step.accounting) step.accounting = step.accounting.filter(Boolean);
-    return { runs: [summary], steps, spend: events.length ? workflowSpend(events, baseline) : undefined };
+    return { runs: [summary], steps, beforeSeq: rows.length > 100 ? steps.at(-1)?.seq : undefined, spend: events.length ? workflowSpend(events, baseline) : undefined };
   }
 }

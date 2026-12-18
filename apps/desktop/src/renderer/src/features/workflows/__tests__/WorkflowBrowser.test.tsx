@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import type { WorkflowGraph } from "@pwragent/shared/workflow-graph";
+import { patchWorkflowGraph, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import {
   effectiveSetup, type WorkflowDesktopRequest, type WorkflowPreview,
 } from "@pwragent/shared/workflow-setup";
@@ -36,7 +36,9 @@ function fixture(options: {
   custom?: { version: number; revision: number; event: "pr-review" | "ci-failure" };
   onOpenAgent?: () => void;
   runs?: boolean;
+  prKey?: string;
   refuseEntry?: boolean;
+  task?: "denied" | "unknown";
   unavailable?: boolean;
   project?: string;
   onOpenPrompts?: (section: string) => void;
@@ -77,14 +79,22 @@ function fixture(options: {
       }
       case "workflow_patch_node": {
         if (!graph || graph.slug === stock.slug) throw new Error("Built-in workflow.");
-        const patched = { ...graph, version: graph.version + 1, nodes: [args.node as WorkflowGraph["nodes"][number]] };
+        const patched = patchWorkflowGraph(graph, args);
         graphs.push(patched);
         return patched;
       }
       case "workflow_upsert":
         graphs.push(args.graph as WorkflowGraph);
         return args.graph;
+      case "workflow_pr_runs": return [{ slug: stock.slug, version: 1, id: "run-1", status: "failed", actor: { backend: "codex", threadId: "agent-1" } }];
       case "workflow_runs":
+        if (args.beforeSeq === 101) return {
+          runs: [{ id: "run-1", slug: stock.slug, version: 1, status: "failed", count: 200, micros: 0 }],
+          steps: [{ slug: stock.slug, node: "approve", seq: 1, started: 1, version: 1, recovered: 1,
+            status: "succeeded", port: "approved", inputPreview: '{"approved":false}', outputPreview: "[redacted]",
+            prompts: [{ selections: [{ key: "check", scope: "agent", version: "v3" }], digest: "digest-one", itemIndex: 0 }],
+            accounting: [{ measuredMicros: 20, estimatedMicros: 0, taskStatus: "running", taskId: "task-one" }] }],
+        };
         if (retried && !args.runId) throw new Error("Run list unavailable.");
         if (args.runId === "run-2") return {
           runs: [{ slug: stock.slug, version: 1, id: "run-2", status: "running", node: "approve", count: 1, micros: 0,
@@ -94,7 +104,7 @@ function fixture(options: {
         return {
           runs: [{ slug: stock.slug, version: 1, id: "run-1", status: "failed", failedStepRetry: !options.refuseEntry,
             node: "approve", count: 1, micros: 132000, completion: "Merge acknowledged" }],
-          proposal: "Prepare release notes",
+          proposal: "Prepare release notes", beforeSeq: 101,
           spend: { baseline: args.baseline, saved: 450000, measured: 12300, estimated: 21000, promptCacheSavedMicros: 9 },
           steps: [{ seq: 1, slug: stock.slug, version: 1, node: "approve", status: "failed", started: 1, micros: 0,
             accounting: [{
@@ -124,11 +134,17 @@ function fixture(options: {
         bySlug.set(slug, saved);
         return saved;
       }
-      default: throw new Error(operation);
+      default:
+        if (options.task === "denied") throw new Error("private message from owner");
+        if (String(operation).startsWith("workflow_task_")) return {
+          taskId: "task-one", status: options.task ?? (String(operation).endsWith("get") ? "running" : "cancelled"),
+          runId: "run-1", stepId: "approve", iteration: 1, itemIndex: 0, version: 1, deadline: 1000,
+        };
+        throw new Error(operation);
     }
   });
   const threads = [{ source: "codex", id: "agent-1", agent: { name: "Reviewer" } }] as NavigationThreadSummary[];
-  render(<WorkflowBrowser desktopApi={{} as DesktopApi} request={request} threads={threads} project={options.project}
+  render(<WorkflowBrowser desktopApi={{} as DesktopApi} request={request} threads={threads} prKey={options.prKey} project={options.project}
     onOpenPrompts={options.onOpenPrompts} onOpenAgent={options.onOpenAgent}
     directories={[{ kind: "directory", label: "Example", path: "/src/Example" },
       { kind: "unlinked", label: "Unlinked" },
@@ -307,10 +323,11 @@ it("keeps stock read-only and publishes the copy’s node and route together in 
   fireEvent.click(await screen.findByRole("button", { name: "v1" }));
   await screen.findByText("Node · approve · Changed");
   expect(screen.getByText("Route · approve / approved · Changed")).toBeTruthy();
-  const writes = request.mock.calls.filter(([req]) => req.operation === "workflow_upsert");
+  const writes = request.mock.calls.filter(([req]) => req.operation === "workflow_patch_node");
   expect(writes).toHaveLength(1);
-  expect(writes[0]![0].args.graph).toMatchObject({ id: "mine", slug: "mine", version: 2,
-    nodes: [{ timeoutMs: 4200 }], edges: [{ exit: "done" }, { exit: "stop" }] });
+  expect(writes[0]![0].args).toMatchObject({ slug: "mine", version: 1, changes: [
+    { id: "approve", node: { timeoutMs: 4200 }, edges: [{ exit: "done" }, { exit: "stop" }] },
+  ] });
   expect(stock.nodes[0]!.timeoutMs).toBe(1000);
 });
 
@@ -500,4 +517,40 @@ it("guards prompt and Agent links while another tab owns a draft", async () => {
   fireEvent.click(button("Discard edits"));
   fireEvent.click(button("Open saved prompts"));
   expect(onOpenPrompts).toHaveBeenCalledOnce();
+});
+
+it("opens the PR-selected run, reads earlier receipts and inspects a child without adding its spend again", async () => {
+  const request = fixture({ runs: true, prKey: "github.com/owner/repo#7" });
+  expect((await screen.findByLabelText("Pull request workflow run")).textContent).toContain("run-1");
+  fireEvent.click(await screen.findByRole("button", { name: "Earlier steps" }));
+  await screen.findByText(/1 recovered failure/);
+  expect(request).toHaveBeenCalledWith({ operation: "workflow_runs", actor: { backend: "codex", threadId: "agent-1" },
+    args: { slug: stock.slug, runId: "run-1", baseline: "regular", beforeSeq: 101 } });
+  expect(screen.getAllByText("check · agent · v3").length).toBeGreaterThan(0);
+  fireEvent.click(button("Open task"));
+  await screen.findByText(/Run run-1 · approve v1/);
+  fireEvent.click(button("Cancel task"));
+  await screen.findByText("Task task-one · cancelled");
+  fireEvent.click(button("Later steps"));
+  await screen.findByText("Prepare release notes");
+});
+
+it("keeps the last task status and suppresses owner exceptions on both actions", async () => {
+  fixture({ runs: true, prKey: "github.com/owner/repo#7", task: "denied" });
+  fireEvent.click(await screen.findByRole("button", { name: "Earlier steps" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Open task" }));
+  await screen.findByText(/Couldn’t read this task/);
+  fireEvent.click(button("Cancel task"));
+  await screen.findByText(/Couldn’t cancel this task/);
+  expect(screen.getByText("Task task-one · running")).toBeTruthy();
+  expect(document.body.textContent).not.toContain("private message from owner");
+});
+
+it("treats unknown task outcomes as terminal and never retries automatically", async () => {
+  const request = fixture({ runs: true, prKey: "github.com/owner/repo#7", task: "unknown" });
+  fireEvent.click(await screen.findByRole("button", { name: "Earlier steps" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Open task" }));
+  await screen.findByText("Task task-one · Unconfirmed outcome");
+  expect(screen.queryByRole("button", { name: "Cancel task" })).toBeNull();
+  expect(request.mock.calls.filter(([call]) => call.operation === "workflow_retry")).toHaveLength(0);
 });

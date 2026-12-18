@@ -580,3 +580,75 @@ it("claims a retried wait exactly once per owner, including after restart", asyn
   expect(await f.engine().drive(f.latest())).toMatchObject({ status: "succeeded" });
   expect(versions).toEqual([2, 1, 2]);
 });
+
+it("maps typed aliases after admission and validates only the answer inside the returned envelope", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.boolean(), fc.integer({ min: 0, max: 10 }),
+    fc.boolean(), async (scheduler, approved, count, malformed) => {
+      const review: WorkflowGraph = {
+        ...graph(leaf),
+        nodes: [
+          { ...leaf, alias: "evidence" },
+          { id: "review", type: "agent_turn", target: { agent: "reviewer" }, template: "review", costUsd: 1,
+            vars: { count: { $ref: "aliases.evidence.count", type: "number" } }, timeoutMs: 1000,
+            alias: "verdict", answerSchema: { approved: "boolean" } },
+          { ...leaf, id: "report", args: { approved: "$aliases.verdict.answer.approved", id: "$aliases.verdict.taskId" } },
+        ],
+        edges: [
+          { from: "work", port: "ok", to: "review" }, { from: "review", port: "ok", to: "report" },
+          { from: "report", port: "ok", exit: "done" },
+        ],
+      };
+      const calls: unknown[] = [];
+      const test = fixture([review], { action: async (action, args) => {
+        calls.push(args);
+        return scheduler.schedule(Promise.resolve(action.type === "agent_turn"
+          ? { taskId: "child", approved, text: JSON.stringify({ approved: malformed ? String(approved) : approved }) }
+          : { count }));
+      } });
+      let done = false;
+      const run = test.run().finally(() => { done = true; });
+      await drainSchedulerUntil(scheduler, () => done);
+      expect((await run).status).toBe(malformed ? "failed" : "succeeded");
+      expect(calls).toEqual([{}, { count }, ...malformed ? [] : [{ approved, id: "child" }]]);
+    }), { numRuns: dstRunCount(10) });
+});
+
+it("freezes typed setup references and never treats a worker's skipped field as the owner's skip envelope", async () => {
+  const def = graph({
+    id: "review", type: "agent_turn", template: "review", role: "review", backend: "codex",
+    model: "fixture", selector: "original", reasoningEffort: "low", timeoutMs: 1000, costUsd: 1,
+    setupBindings: { template: "promptName", selector: "route" }, answerSchema: { approved: "boolean" },
+  });
+  def.setup = {
+    promptName: { type: "string", label: "Prompt", format: "prompt", default: "custom.review" },
+    route: { type: "string", label: "Route", format: "selector", default: "other" },
+  };
+  const dispatched: unknown[] = [];
+  const attempt = (output: unknown) => fixture([def], {
+    action: async action => { dispatched.push(action); return output; },
+  }).run();
+  expect(await attempt({ skipped: true })).toMatchObject({ status: "succeeded" });
+  expect(await attempt({ text: '{"skipped":true}', taskId: "child" })).toMatchObject({ status: "failed" });
+  expect(dispatched).toMatchObject(Array(2).fill({ template: "custom.review", selector: "other" }));
+});
+
+it("fails before decision dispatch when a typed alias has the wrong runtime type", async () => {
+  const calls: string[] = [];
+  const def: WorkflowGraph = {
+    ...graph(leaf), nodes: [
+      { ...leaf, alias: "result" },
+      { id: "decision", type: "decision", timeoutMs: 1000, path: "answer", ports: ["yes"],
+        args: { name: "choose", input: { count: { $ref: "aliases.result.count", type: "number" } } } },
+    ],
+    edges: [{ from: leaf.id, port: "ok", to: "decision" }, { from: "decision", port: "yes", exit: "done" }],
+  };
+  const attempt = (count: unknown) => fixture([def], {
+    action: async (action, args) => {
+      calls.push(action.type);
+      return action.type === "decision" && (args.input as { count: unknown }).count === 0 ? { answer: "yes" } : { count };
+    },
+  }).run();
+  expect(await attempt(false)).toMatchObject({ status: "failed" });
+  expect(await attempt(0)).toMatchObject({ status: "succeeded" });
+  expect(calls).toEqual(["tool", "tool", "decision"]);
+});

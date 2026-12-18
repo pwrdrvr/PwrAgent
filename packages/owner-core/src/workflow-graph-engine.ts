@@ -3,11 +3,12 @@ import { setImmediate as yieldToOwner } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
-  checkWorkflowTool, workflowCheck, workflowKey, workflowObject,
+  checkWorkflowTool, isWorkflowReference, workflowAnswer, workflowTypedValue, workflowCheck, workflowKey, workflowObject,
   type WorkflowAction, type WorkflowData, type WorkflowGraph, type WorkflowNode,
 } from "@pwragent/shared/workflow-graph";
 
 import { effectiveSetup, type WorkflowTaskStatus } from "@pwragent/shared/workflow-setup";
+import { workflowStepPreview } from "./workflow-step-preview";
 import { decisionSpend } from "./automation-savings-ledger";
 
 export type WorkflowActor = { backend: AppServerBackendKind; threadId: string; turnId: string };
@@ -30,6 +31,9 @@ export type WorkflowStep = {
   undispatched?: true;
   recovered?: number;
   inputShape?: string;
+  inputPreview?: string;
+  outputPreview?: string;
+  answerStatus?: "valid" | "invalid";
   outputShape?: string;
   iteration?: number;
   journaled?: true;
@@ -82,7 +86,8 @@ export type WorkflowRun = {
   id: string;
   actor: WorkflowActor;
   forge?: WorkflowForgeContext;
-  source?: "forge" | "manual" | "schedule" | "turn_completed" | "retry";
+  prKey?: string;
+  source?: "forge" | "manual" | "schedule" | "inbound_message" | "turn_completed" | "retry";
   setupRevision?: number;
   retryOf?: string;
   retryFrom?: "entry" | "failed_step";
@@ -98,7 +103,7 @@ export type WorkflowRun = {
   exit?: string;
   error?: string;
 };
-export type WorkflowSummary = Pick<WorkflowRun, "id" | "source" | "setupRevision" | "retryOf" | "count" | "micros" | "status" | "exit" | "error" | "completion">
+export type WorkflowSummary = Pick<WorkflowRun, "id" | "prKey" | "source" | "setupRevision" | "retryOf" | "count" | "micros" | "status" | "exit" | "error" | "completion">
   & Pick<WorkflowRun, "retryFrom" | "failedStepRetry">
   & { slug: string; version: number; node: string; activeChild?: { slug: string; version: number; node: string } };
 
@@ -279,6 +284,17 @@ async function dispatch(
     return { port: "ok", value };
   }
   if (action.type !== "decision") {
+    if (action.type === "agent_turn" && action.answerSchema) {
+      const envelope = workflowObject(value);
+      if (envelope.skipped === true && Object.keys(envelope).length === 1) return { port: "ok", value };
+      try {
+        value = workflowAnswer(envelope, action.answerSchema);
+        step.answerStatus ??= "valid";
+      } catch (error) {
+        step.answerStatus = "invalid";
+        throw error;
+      }
+    }
     // Returning a handle is not a successful substitution. The journal
     // credits this exact admission when the worker actually succeeds.
     receipt.units = action.type === "agent_turn" && action.waitForCompletion === false ? 0 : 1;
@@ -332,7 +348,7 @@ export function workflowSummary(run: WorkflowRun): WorkflowSummary {
   const { slug, version } = run.frames[0]!;
   const leaf = run.frames.at(-1)!;
   return { id, slug, version, count, micros, status, exit, error, ...(run.completion ? { completion: run.completion } : {}),
-    source: run.source, setupRevision: run.setupRevision, retryOf: run.retryOf, retryFrom: run.retryFrom,
+    prKey: run.forge?.prKey ?? run.prKey, source: run.source, setupRevision: run.setupRevision, retryOf: run.retryOf, retryFrom: run.retryFrom,
     failedStepRetry: run.failedStepRetry, node: leaf.node,
     activeChild: run.frames.length > 1 ? { slug: leaf.slug, version: leaf.version, node: leaf.node } : undefined };
 }
@@ -341,6 +357,7 @@ export class WorkflowEngine {
   private readonly graphs = new Map<string, {
     graph: WorkflowGraph;
     requiresIncident: boolean;
+    aliases: Map<string, string>;
     nodes: Map<string, WorkflowNode>;
     edges: Map<string, WorkflowGraph["edges"][number]>;
   }>();
@@ -352,7 +369,7 @@ export class WorkflowEngine {
   constructor(private readonly store: WorkflowStore, private readonly ports: WorkflowPorts) {}
 
   create(graph: WorkflowGraph, input: WorkflowData, actor: WorkflowActor,
-    setup: WorkflowData = {}, receipt: Pick<WorkflowRun, "forge" | "source" | "setupRevision" | "retryOf"> = {}): WorkflowRun {
+    setup: WorkflowData = {}, receipt: Pick<WorkflowRun, "forge" | "prKey" | "source" | "setupRevision" | "retryOf"> = {}): WorkflowRun {
     const run: WorkflowRun = {
       id: randomUUID(), actor, ...receipt, revision: 0, frames: [frame(graph, input, this.store, setup)],
       count: 0, micros: 0, status: "running",
@@ -440,6 +457,7 @@ export class WorkflowEngine {
         return action.type === "tool" && (action.name.startsWith("merge_conflict_") || action.name === "merge_pull_request");
       });
       this.graphs.set(key, {
+        aliases: new Map(graph.nodes.flatMap(n => n.alias ? [[n.alias, n.id] as const] : [])),
         graph, requiresIncident, nodes: new Map(graph.nodes.map((n) => [n.id, n])),
         edges: new Map(graph.edges.map((edge) => [edge.from + ":" + edge.port, edge])),
       });
@@ -472,7 +490,9 @@ export class WorkflowEngine {
       const [scope, ...rest] = path.split(".");
       if (scope === "setup") return lookup(f.setup, rest);
       if (scope === "item") return lookup(item, rest);
-      const key = scope === "input" ? f.input : scope === "nodes" ? f.outputs[workflowKey(rest.shift())] : undefined;
+      const source = scope === "aliases" ? this.index(f).aliases.get(workflowKey(rest.shift()))
+        : scope === "nodes" ? workflowKey(rest.shift()) : undefined;
+      const key = scope === "input" ? f.input : source && Object.hasOwn(f.outputs, source) ? f.outputs[source] : undefined;
       workflowCheck(typeof key === "string", "reference");
       if (!cache.has(key)) cache.set(key, this.store.read(key));
       return lookup(cache.get(key), rest);
@@ -481,19 +501,31 @@ export class WorkflowEngine {
       if (typeof value === "string" && value.startsWith("$")) return resolve(value.slice(1), item);
       if (Array.isArray(value)) return value.map((v) => bind(v, item));
       if (value && typeof value === "object") {
+        if (isWorkflowReference(value)) return workflowTypedValue(resolve(value.$ref, item), value.type);
         return Object.fromEntries(Object.entries(value).map(([key, v]) => [key, bind(v, item)]));
       }
       return value;
     }
     const origin = { runId: run.id, slug: run.frames[0]!.slug, nodeId: node.id, version: f.version, iteration: 1 };
-    const build = (action: WorkflowAction, item?: unknown) =>
-      task(action, workflowObject(bind((action.type === "agent_turn" ? action.vars : action.args) ?? {}, item)), { ...origin, itemIndex: tasks.length });
+    const build = (action: WorkflowAction, item?: unknown) => {
+      if (action.type === "agent_turn" && action.setupBindings) {
+        const { template, selector } = action.setupBindings;
+        const field = (key: string) => {
+          const value = resolve("setup." + key);
+          workflowCheck(typeof value === "string", "missing setup binding");
+          return value;
+        };
+        if (template && action.template !== undefined) action = { ...action, template: field(template) };
+        if (selector && !action.target && !action.selection) action = { ...action, selector: field(selector) };
+      }
+      return task(action, workflowObject(bind((action.type === "agent_turn" ? action.vars : action.args) ?? {}, item)), { ...origin, itemIndex: tasks.length });
+    };
     const tasks: Task[] = [];
     switch (node.type) {
       case "foreach": {
         const items = resolve(node.items);
         workflowCheck(Array.isArray(items) && items.length <= 256, "fan-out size");
-        for (const [index, item] of items.entries()) tasks.push(build(node.action, item, index));
+        for (const item of items) tasks.push(build(node.action, item));
         break;
       }
       case "script": case "tool": case "decision": case "agent_turn":
@@ -509,6 +541,7 @@ export class WorkflowEngine {
     switch (node.type) {
       case "match": {
         const actual = resolve(node.path);
+        f.step!.inputPreview = workflowStepPreview(actual);
         // Only expose public scalar setup in a predicate receipt. Event
         // payloads, model answers and free text stay out of SQLite.
         f.step!.inputShape = node.path.startsWith("setup.") && (typeof actual === "number" || typeof actual === "boolean")
@@ -569,6 +602,7 @@ export class WorkflowEngine {
         : this.index(f).edges.get(f.node + ":" + result.port);
       workflowCheck(edge, "unwired result");
       step.port = result.port;
+      step.outputPreview = workflowStepPreview(result.value);
       step.outputShape = result.value === null ? "port " + result.port : shape(result.value);
       if (edge.to) {
         f.outputs = { ...f.outputs, [f.node]: this.store.write(result.value ?? null) };
@@ -640,6 +674,9 @@ export class WorkflowEngine {
             seq: run.count, slug: graph.slug, version: graph.version, node: f.node, started,
             deadline: Math.min(started + node.timeoutMs, run.frames.at(-2)?.step?.deadline ?? Infinity),
             status: run.status, micros,
+            inputPreview: prepared.tasks.length
+              ? workflowStepPreview(prepared.tasks.length === 1 ? prepared.tasks[0]!.args : prepared.tasks.slice(0, 5).map(t => t.args))
+              : undefined,
             inputShape: prepared.tasks.length === 1 ? shape(prepared.tasks[0]!.args)
               : node.type === "foreach" ? prepared.tasks.length + " items" : undefined,
           };

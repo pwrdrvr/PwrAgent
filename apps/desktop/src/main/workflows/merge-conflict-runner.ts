@@ -322,7 +322,7 @@ export async function resolveConflict(
     },
   });
   const run = engine.create(graph, match?.input ?? { prKey, headSha, baseRefName, baseSha }, actor, match?.values,
-    match ? { source: "forge", setupRevision: match.revision } : {});
+    match ? { source: "forge", setupRevision: match.revision, prKey } : { prKey });
   active.set(run.id, engine);
   try {
     const result = await engine.drive(run);

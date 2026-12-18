@@ -199,6 +199,10 @@ export class DesktopAutomationService {
     return !this.shuttingDown && !this.options.runtime?.disabled;
   }
 
+  onWorkflowMessage(event: import("@pwragent/shared/workflow-setup").WorkflowInbound, permitted: () => boolean) {
+    if (this.workflowEventsEnabled()) return this.workflows?.inbound?.(event, permitted);
+  }
+
   setWorkflowSchedules(workflows?: WorkflowSchedules) {
     if (this.shuttingDown) return;
     this.workflows = workflows;

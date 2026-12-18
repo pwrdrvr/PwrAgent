@@ -4,7 +4,7 @@ import type { WorkflowPreview } from "@pwragent/shared/workflow-setup";
 import * as navigation from "../../lib/useNavigationQueryResource";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { WorkflowBrowser } from "./WorkflowBrowser";
-import { SetupForm } from "./WorkflowForms";
+import { SetupForm, TriggerForm } from "./WorkflowForms";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
@@ -116,4 +116,39 @@ it("shows the exact saved connector pin without claiming approval or changing a 
   expect(screen.getByText("Blocked by role")).toBeTruthy();
   expect((screen.getByLabelText("Batch size") as HTMLInputElement).value).toBe("3");
   expect(save).not.toHaveBeenCalled();
+});
+
+it("validates exactly the saved opt-in message rule and invalidates preview on edit", async () => {
+  const setup: WorkflowPreview = {
+    scope: "agent", revision: 2, version: 1, history: [], valid: true, missing: [],
+    schema: {}, values: {}, effective: {},
+    availability: { schedule: false, scriptPins: true, turn_completed: true, inbound_message: true },
+  };
+  const save = vi.fn(async () => setup);
+  render(<TriggerForm setup={setup} save={save} busy={false} run={vi.fn()} graph={{
+    slug: "inspect", id: "inspect", version: 1, inputs: {}, nodes: [], edges: [],
+    limits: { maxStepsPerRun: 1, maxIterations: 1 },
+  }} />);
+  fireEvent.click(screen.getByText("Edit event rules"));
+  fireEvent.click(screen.getByText("Add message rule"));
+  const enable = screen.getByLabelText("Enabled") as HTMLInputElement;
+  expect(enable.checked).toBe(false);
+  fireEvent.click(enable);
+  for (const [name, value] of [["Platform", "telegram"], ["Sender ID", "user"], ["Conversation ID", "room"]]) {
+    fireEvent.change(screen.getByLabelText(name!), { target: { value } });
+  }
+  const validate = screen.getByText("Validate rules");
+  const submit = screen.getByText("Save event rules") as HTMLButtonElement;
+  fireEvent.click(validate);
+  await screen.findByText("Rules validated.");
+  fireEvent.change(screen.getByLabelText("Message prefix (optional)"), { target: { value: "check" } });
+  expect(submit.disabled).toBe(true);
+  fireEvent.click(validate);
+  await screen.findByText("Rules validated.");
+  fireEvent.click(submit);
+  await screen.findByText("Add message rule");
+  expect(save).toHaveBeenLastCalledWith({ action: "bind_events", revision: 2, triggers: [
+    { kind: "inbound_message", enabled: true, platform: "telegram", actorId: "user", conversationId: "room",
+      prefix: "check", cooldownMs: 0, input: {} },
+  ] });
 });

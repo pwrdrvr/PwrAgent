@@ -160,6 +160,9 @@ export type MessagingControllerOptions = {
    * implicitly Admin (exactly as before RBAC shipped).
    */
   rbacPolicy?: MessagingRbacPolicyProvider;
+  workflowInboundHandler?: (
+    event: import("@pwragent/shared/workflow-setup").WorkflowInbound, permitted: () => boolean,
+  ) => Promise<void> | undefined;
   automationInboundHandler?: (
     event: Extract<MessagingInboundEvent, { kind: "media" | "text" }>,
   ) => Promise<boolean>;
@@ -764,6 +767,21 @@ export class MessagingController {
       }
     }
 
+    if (event.kind === "text" && this.options.workflowInboundHandler && !event.observedOnly && !event.actor.isBot) {
+      const { channel, connectionId, conversation } = event.channel;
+      const permitted = () => {
+        const current = this.accessControl.resolveActorPermissions(event);
+        return !this.disposed && this.isChannelInScope(event.channel) && !!current?.permissions.has("message.reply")
+          && current.permissions.has("tools.thread_orchestration");
+      };
+      // A passive tap only. No adapter replies or changes to ordinary routing.
+      if (permitted()) {
+        void this.options.workflowInboundHandler({
+          platform: channel, connectionId, conversationId: conversation.id, actorId: event.actor.platformUserId,
+          id: event.id, text: event.text,
+        }, permitted)?.catch(() => this.logger.debug?.("workflow message not admitted"));
+      }
+    }
     if (event.kind === "media") {
       await this.inboundTurns.handleMedia(event);
       return;

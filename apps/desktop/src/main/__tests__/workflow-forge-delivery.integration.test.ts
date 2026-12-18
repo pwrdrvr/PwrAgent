@@ -76,6 +76,8 @@ it("shares one durable admission across live owners, a cold reopen, and an expli
         status: "succeeded", source: "forge", setupRevision: 1, exit: "done",
       }));
     });
+    expect(await first.owner.desktop({ operation: "workflow_pr_runs", args: { prKey: event.context.prKey } }))
+      .toMatchObject([{ id: first.store.forgeRun(key), slug: graph.slug, actor: { threadId: actor.threadId } }]);
     expectSqliteWriteBudget({ scenario: "workflow-forge-admission", note: "Admit once and complete one Forge script step", writes });
     expect(workflow).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ threadId: "author" }), "probe", {
       number: 8, head: "a".repeat(40), dry: false, limit: 0, project: "/b/repo",

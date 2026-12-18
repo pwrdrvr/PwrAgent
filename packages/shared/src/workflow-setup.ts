@@ -60,7 +60,27 @@ export type WorkflowBinding = { enabled: boolean; input: WorkflowValues } & (
   | { kind: "schedule"; schedule: AutomationScheduleDefinition }
   | { kind: "turn_completed"; turnId: string }
 );
+export type WorkflowInbound = {
+  platform: string;
+  connectionId?: string;
+  conversationId: string;
+  actorId: string;
+  text: string;
+  id: string;
+};
+
+export type WorkflowEventRule = { enabled: boolean; input: WorkflowValues; cooldownMs?: number } & (
+  | (Omit<WorkflowInbound, "text" | "id"> & { kind: "inbound_message"; prefix?: string })
+  | { kind: "turn_completed"; turnId: string }
+);
+
+export function workflowEventKey(rule: WorkflowEventRule) {
+  return JSON.stringify(rule.kind === "turn_completed" ? [rule.kind, rule.turnId]
+    : [rule.kind, rule.platform, rule.connectionId, rule.conversationId, rule.actorId]);
+}
+
 export type WorkflowSetup = {
+  triggers?: WorkflowEventRule[];
   version: number;
   revision: number;
   values: WorkflowValues;
@@ -92,6 +112,7 @@ export type WorkflowPreview = WorkflowSetup & {
   /** Uncommitted Git Settings import. Pass its revision back on the first save. */
   legacy?: { revision: string; invalid: string[] };
   availability: {
+    inbound_message?: boolean;
     schedule: boolean;
     turn_completed: boolean;
     scriptPins: boolean;
@@ -120,8 +141,7 @@ export type WorkflowTaskDetail = {
 };
 
 export type WorkflowDesktopRequest = {
-  operation: "workflow_list" | "workflow_get" | "workflow_setup" | "workflow_runs" | "workflow_trigger"
-    | "workflow_task_get" | "workflow_task_cancel"
+  operation: "workflow_task_get" | "workflow_task_cancel" | "workflow_pr_runs" | "workflow_list" | "workflow_get" | "workflow_setup" | "workflow_runs" | "workflow_trigger"
     | "workflow_cancel" | "workflow_retry" | "workflow_validate" | "workflow_versions"
     | "workflow_copy" | "workflow_upsert" | "workflow_patch_node";
   actor?: { backend: AppServerBackendKind; threadId: string };
@@ -205,20 +225,31 @@ export type WorkflowRunInfo = {
   activeChild?: { slug: string; version: number; node: string };
   failedStepRetry?: boolean;
 };
+export type WorkflowPrRun = Pick<WorkflowRunInfo, "id" | "slug" | "version" | "status">
+  & { actor: NonNullable<WorkflowDesktopRequest["actor"]> };
+
 export type WorkflowReceipt = {
+  beforeSeq?: number;
   proposal?: string;
   runs: WorkflowRunInfo[];
   spend?: { measured: number; promptCacheSavedMicros?: number; estimated: number; saved: number; baseline: string };
   steps?: {
     seq: number; slug: string; version: number; node: string; status: string; started: number;
+    inputPreview?: string; outputPreview?: string; answerStatus?: "valid" | "invalid";
+    iteration?: number; deadline?: number; replayedFrom?: string;
+    prompts?: { selections: { key: string; scope: string; version: string }[]; digest: string; skipped?: boolean; itemIndex?: number }[];
+    routes?: { effective?: unknown; matchedRules?: unknown; trace?: unknown; itemIndex?: number }[];
     micros: number; port?: string; recovered?: number; inputShape?: string; outputShape?: string;
     routes?: import("./turn-routing").TurnRouteDecision[];
     accounting?: {
+      taskId?: string; taskStatus?: string; itemIndex?: number; replayed?: boolean;
+      promptCacheSavedMicros?: number;
       turn?: { threadId: string; turnId: string };
       measuredMicros: number;
       promptCacheSavedMicros?: number;
       estimatedMicros: number;
       requested?: {
+        scriptRevision?: string;
         template?: string;
         selector?: string;
         backend?: string;

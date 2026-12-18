@@ -175,6 +175,36 @@ describe("DesktopMessagingRuntime", () => {
     expect(namedFactory).not.toHaveBeenCalled();
   });
 
+  it("only forwards text to workflows while RBAC is enforcing and rechecks a revoked role", async () => {
+    await prepareRuntimeStore();
+    const { getRbacPolicyService } = await import("../messaging/rbac-policy-service");
+    const { DesktopMessagingRuntime: Runtime } = await import("../messaging/messaging-runtime");
+    const policy = getRbacPolicyService();
+    const subject = { kind: "actor" as const, platform: "telegram" as const, actorId: "user-1" };
+    const adapter = createAdapter("telegram");
+    const check = vi.fn((_event: unknown, permitted: () => boolean) => { expect(permitted()).toBe(true); return undefined; });
+    const runtime = trackRuntime(new Runtime({
+      adapterFactory: () => [adapter], backendBridge: createBackendBridge(), workflowInboundHandler: check,
+      config: { inputDebounceMs: 0, telegram: { channel: "telegram", botToken: "synthetic-token",
+        authorizedActorIds: [{ id: "user-1", displayName: "" }] } },
+    }));
+    await runtime.start();
+    try {
+      policy.setEnforced(false);
+      await adapter.listener!(buildTextEvent("disabled"));
+      expect(check).not.toHaveBeenCalled();
+      policy.setEnforced(true, [{ subject, roleIds: ["admin"] }]);
+      await adapter.listener!({ ...buildTextEvent("enabled"), id: "active" });
+      expect(check).toHaveBeenCalledOnce();
+      const [event, permitted] = check.mock.calls[0]!;
+      expect(event).toMatchObject({ platform: "telegram", actorId: "user-1", id: "active", text: "enabled" });
+      policy.upsertAttachment({ subject, roleIds: [] });
+      expect(permitted()).toBe(false);
+    } finally {
+      policy.setEnforced(false);
+    }
+  });
+
   it("only admits observed messages for the verified running Telegram connection", async () => {
     await prepareRuntimeStore();
     const storage = await import("../storage/desktop-messaging-storage");

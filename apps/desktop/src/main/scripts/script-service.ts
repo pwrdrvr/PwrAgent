@@ -148,6 +148,7 @@ export class ScriptService {
     forge?: ForgeContext,
     reportPrompt?: (receipt: import("@pwragent/shared/prompt-template").PromptReceipt) => void,
     reportRoute?: (decision: TurnRouteDecision) => void,
+    capabilityFree = false,
   ) {
     const location = await this.location(actor);
     signal.throwIfAborted();
@@ -164,6 +165,8 @@ export class ScriptService {
     const root = forge ? location.roots.find(path => path === project) : location.root;
     const script = this.registry.get(slug, root, pin, location.access, true);
     const { agentPrompt, decisions, tools } = script.manifest.capabilities;
+    if (capabilityFree && (!pin?.revision || Object.values(script.manifest.capabilities).some(value =>
+      Array.isArray(value) ? value.length : !!value))) throw new Error("Message scripts must have no capabilities");
     tools?.forEach(checkWorkflowTool);
     if ((agentPrompt || decisions) && !reportSpend) throw new Error("Workflow scripts must be deterministic");
     // Carry the owner-observed digest through copies and retries independently

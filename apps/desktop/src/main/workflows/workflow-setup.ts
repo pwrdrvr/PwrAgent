@@ -6,6 +6,7 @@ import {
   type WorkflowBinding, type WorkflowPreview,
 } from "@pwragent/shared/workflow-setup";
 import { createHash } from "node:crypto";
+import { eventRules } from "./workflow-events";
 import { posix, win32 } from "node:path";
 import type { WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
 import type { WorkflowGraphStore } from "../storage/desktop-workflow-graph-storage";
@@ -179,7 +180,18 @@ export function configureWorkflow(
   const next = { ...saved, values: { ...saved.values } };
   const previewing = action === "preview" || action === "validate";
   const proposing = action === "bind" || (previewing && args.binding !== undefined);
-  if (action === "reset") {
+  const updatingEvents = action === "bind_events" || (previewing && args.triggers !== undefined);
+  if (action === "pause_all") {
+    workflowCheck(saved.activeVersion === version, "pause active version");
+    next.triggers = saved.triggers?.map(rule => ({ ...rule, enabled: false }));
+    if (next.binding) next.binding = { ...next.binding, enabled: false };
+    next.nextAt = undefined;
+  } else if (updatingEvents) {
+    workflowCheck(!proposing && !saved.priorBinding, "pause the previous trigger first");
+    checkWorkflowData(args.triggers ?? null);
+    next.triggers = eventRules(args.triggers, graph, availability);
+  } else if (action === "reset") {
+    next.triggers = undefined;
     next.values = {};
     next.binding = undefined;
     next.nextAt = undefined;
@@ -199,7 +211,7 @@ export function configureWorkflow(
   } else workflowCheck(previewing || action === "patch", "setup operation");
   // Legacy trigger binds consume the existing setup. A value-only request
   // and a Forge bind accept a patch, identically for previews and saves.
-  if (action !== "reset" && (!proposing || next.binding?.kind === "forge")) {
+  if (action !== "pause_all" && action !== "reset" && (!proposing || next.binding?.kind === "forge")) {
     // Publishing a successor never changes the live rule. An explicit upgrade
     // carries only still-declared keys and revalidates after applying the patch,
     // so an incompatible key can be replaced or cleared in the same request.
@@ -233,12 +245,15 @@ export function configureWorkflow(
     && schema.requireDatabaseMigrationCheck?.default === true && next.values.requireDatabaseMigrationCheck === undefined) {
     next.values.requireDatabaseMigrationCheck = true;
   }
+  const primary = next.binding;
+  workflowCheck(primary?.kind !== "turn_completed" || !primary.enabled || !next.triggers?.some(rule =>
+    rule.enabled && rule.kind === "turn_completed" && rule.turnId === primary.turnId), "duplicate primary turn trigger");
   const preview = describe(next);
   if (previewing) return preview;
   workflowCheck(action === "reset" || !preview.missing.length || (action === "bind" && !next.binding?.enabled),
     "missing required setup: " + preview.missing.join(", "));
-  const pause = action === "bind" && !next.binding?.enabled && saved.activeVersion === version;
-  store.setup.commit(actor, slug, next, pause ? "pause" : String(action), Date.now());
+  const pause = action === "pause_all" || action === "bind" && !next.binding?.enabled && saved.activeVersion === version;
+  store.setup.commit(actor, slug, next, pause ? "pause" : updatingEvents ? "patch" : String(action), Date.now());
   changed();
   return describe(store.setup.read(actor, slug, version));
 }

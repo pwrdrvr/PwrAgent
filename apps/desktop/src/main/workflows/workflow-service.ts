@@ -20,17 +20,19 @@ import { conflictControls } from "./merge-conflict-graph";
 import { resolveConflict } from "./merge-conflict-runner";
 import { draftRule } from "@pwragent/owner-core/dreaming-corrections";
 import { readAutomationSavings, readDreaming } from "../automation-savings/summary";
-import { randomUUID } from "node:crypto";
+import { eventInput, messageSource } from "./workflow-events";
+import { workflowEventKey, type WorkflowInbound, type WorkflowSetup } from "@pwragent/shared/workflow-setup";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   StaleWorkflowCheckpoint, WorkflowEngine, workflowSummary, suppressedScript, type WorkflowActor, type WorkflowRun,
 } from "@pwragent/owner-core/workflow-graph-engine";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import {
-  validateWorkflowGraph, workflowCheck, workflowKey, workflowNumber, workflowObject, type WorkflowData,
+  patchWorkflowGraph, validateWorkflowGraph, workflowCheck, workflowKey, workflowNumber, workflowObject, type WorkflowData,
 } from "@pwragent/shared/workflow-graph";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
-import { validateWorkflowRequest, type WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
+import { isWorkflowOperation, validateWorkflowRequest, type WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { readTurnStatus } from "../app-server/backend-registry-notifications";
 import { getMainLogger } from "../log";
@@ -50,6 +52,7 @@ import type { WorkflowObservation, WorkflowWait as Wait } from "./workflow-evide
 
 const log = getMainLogger("pwragent:workflows");
 type WorkflowScheduling = {
+  inboundEnabled?: () => boolean;
   available: () => boolean;
   eventsEnabled?: () => boolean;
   changed: () => void;
@@ -134,7 +137,11 @@ export class WorkflowService {
         || readTurnStatus(notification.params.turn) !== "completed") return;
       const { threadId, turnId } = notification.params;
       if (!threadId || !turnId) return;
-      for (const row of this.store.setup.event({ backend, threadId, turnId }, turnId)) {
+      const source = { backend, threadId, turnId };
+      const selector = workflowEventKey({ kind: "turn_completed", enabled: true, input: {}, turnId });
+      void this.dispatchEvents(selector, createHash("sha256").update(selector).digest("hex"), enabled, Date.now, source)
+        .catch(() => log.warn("Workflow event lookup failed"));
+      for (const row of this.store.setup.event(source, turnId)) {
         void this.deliver(row, Date.now, enabled).catch(() => {
           log.warn("Workflow completion binding was not admitted");
         });
@@ -146,7 +153,7 @@ export class WorkflowService {
       log.warn("Workflow checkpoint unavailable", { id, revision, pending });
       if (pending) this.pending.set(id, { revision, reason: "checkpoint_unavailable" });
     });
-    for (const run of runs) this.launch(run, this.engine(run.actor, run.forge));
+    for (const run of runs) this.launch(run, this.engine(run.actor, run.forge, run.source === "inbound_message"));
   }
 
   stop() {
@@ -228,7 +235,45 @@ export class WorkflowService {
     }
   }
 
+  private inboundEnabled() {
+    return !this.stopped && (this.scheduling?.eventsEnabled?.() ?? true) && !!this.scheduling?.inboundEnabled?.();
+  }
+
+  private async dispatchEvents(selector: string, fingerprint: string, enabled: () => boolean,
+    clock: () => number, source?: WorkflowActor, message?: WorkflowInbound) {
+    const rows = this.store.setup.eventCandidates(selector, source);
+    for (const row of rows) {
+      try {
+        if (!enabled()) return;
+        const saved = this.store.read(row.file) as WorkflowSetup;
+        // The first matching rule owns the input and cooldown. A broader
+        // overlap cannot bypass its cooldown or launch a second run.
+        const rule = saved.triggers?.find(candidate => candidate.enabled && workflowEventKey(candidate) === selector
+          && (candidate.kind !== "inbound_message" || message?.text.startsWith(candidate.prefix ?? "")));
+        if (!rule) continue;
+        const [backend, threadId] = JSON.parse(row.scope) as [WorkflowActor["backend"], string];
+        const actor = { backend, threadId, turnId: randomUUID() };
+        await this.authorize(actor);
+        const engine = this.engine(actor, undefined, !!message);
+        const run = this.store.setup.admitEvent(row, selector, rule, fingerprint, clock(), () => {
+          if (!enabled()) return;
+          const graph = this.store.get(row.slug, row.version);
+          return engine.create(graph, eventInput(graph, rule, message), actor, saved.values,
+            { source: rule.kind, setupRevision: row.revision });
+        });
+        if (run) this.launch(run, engine);
+      } catch {
+        log.warn("Workflow event not admitted");
+      }
+    }
+  }
+
   readonly schedules = {
+    inbound: async (event: WorkflowInbound, permitted: () => boolean, clock: () => number = Date.now) => {
+      const source = messageSource(event);
+      if (source) await this.dispatchEvents(source.selector, source.fingerprint,
+        () => this.inboundEnabled() && permitted(), clock, undefined, source.dynamic);
+    },
     next: () => this.stopped ? undefined : this.store.setup.next(),
     evaluate: (now: number, available: () => boolean, clock: () => number = () => now) => {
       const rows = this.store.setup.due(now);
@@ -268,7 +313,25 @@ export class WorkflowService {
 
   async desktop(request: WorkflowDesktopRequest) {
     const { actor, operation, args } = request;
-    workflowCheck(["workflow_list", "workflow_get", "workflow_setup", "workflow_runs", "workflow_trigger",
+    if (operation === "workflow_pr_runs") {
+      workflowCheck(!this.stopped && typeof args.prKey === "string" && args.prKey.length <= 2048, "PR key");
+      // Desktop-only jump list. Never trust graph inputs to establish a PR link.
+      // The full run read separately reauthorizes the selected Agent.
+      const runs = this.store.prRuns(args.prKey);
+      const access = new Map<string, boolean>();
+      for (const { actor } of runs) {
+        const key = JSON.stringify(actor);
+        if (access.has(key)) continue;
+        try {
+          await this.authorize({ ...actor, turnId: randomUUID() });
+          access.set(key, true);
+        } catch {
+          access.set(key, false);
+        }
+      }
+      return runs.filter(row => access.get(JSON.stringify(row.actor)));
+    }
+    workflowCheck(isWorkflowOperation(operation) && ["workflow_list", "workflow_get", "workflow_setup", "workflow_runs", "workflow_trigger",
       "workflow_task_get", "workflow_task_cancel", "workflow_cancel", "workflow_retry", "workflow_validate", "workflow_versions",
       "workflow_copy", "workflow_upsert", "workflow_patch_node"].includes(operation), "desktop operation");
     const publicRead = ["workflow_list", "workflow_get", "workflow_versions", "workflow_validate"].includes(operation);
@@ -313,7 +376,8 @@ export class WorkflowService {
         return this.tasks.start(actor, args, caller.signal);
       case "workflow_runs": {
         const history = this.store.runs(actor, id, args.slug === undefined ? undefined : workflowKey(args.slug),
-          savingsRequest({ days: 7, baseline: args.baseline ?? "regular" }).baseline);
+          savingsRequest({ days: 7, baseline: args.baseline ?? "regular" }).baseline,
+          args.beforeSeq === undefined ? undefined : workflowNumber(args.beforeSeq, 10_001));
         const summary = history.runs[0];
         if (!id || summary?.exit !== "proposed" || !summary.completion) return history;
         const key = this.store.load(actor, id).frames[0]?.outputs.plan;
@@ -323,6 +387,7 @@ export class WorkflowService {
       case "workflow_setup": {
         const graph = this.store.get(workflowKey(args.slug), workflowNumber(version));
         const preview = configureWorkflow(this.store, actor, args, {
+          inbound_message: this.inboundEnabled(),
           schedule: this.scheduling?.available() ?? false,
           forge: this.scheduling?.eventsEnabled?.() ?? true,
           turn_completed: !!this.unsubscribeEvents && (this.scheduling?.eventsEnabled?.() ?? true),
@@ -355,13 +420,9 @@ export class WorkflowService {
         return this.store.publish(validateWorkflowGraph(args.graph));
       case "workflow_patch_node": {
         const graph = this.store.get(workflowKey(args.slug), workflowNumber(version));
-        const node = workflowObject(args.node);
-        const index = graph.nodes.findIndex((n) => n.id === node.id);
-        workflowCheck(index >= 0, "patch target");
-        const nodes: unknown[] = [...graph.nodes];
-        nodes[index] = node;
-        checkWorkflowData(node);
-        return this.store.publish(validateWorkflowGraph({ ...graph, version: graph.version + 1, nodes }));
+        const next = patchWorkflowGraph(graph, args);
+        checkWorkflowData(next);
+        return this.store.publish(next);
       }
       case "workflow_cancel": {
         const run = this.store.load(actor, id);
@@ -374,6 +435,7 @@ export class WorkflowService {
         const run = this.store.load(actor, id);
         const from = args.from === undefined ? "entry" : args.from;
         workflowCheck(from === "entry" || from === "failed_step", "retry starting point");
+        workflowCheck(run.source !== "inbound_message", "message events cannot be replayed manually");
         workflowCheck(run.forge?.event !== "merge-conflict", "unsafe retry. Merge stages require a live Forge incident.");
         const engine = this.engine(actor, run.forge);
         return this.launch(engine.retry(run, actor, from), engine);
@@ -568,7 +630,7 @@ export class WorkflowService {
     }
   }
 
-  private engine(actor: WorkflowActor, forge?: WorkflowForgeContext) {
+  private engine(actor: WorkflowActor, forge?: WorkflowForgeContext, inbound = false) {
     return new WorkflowEngine(this.store, {
       completion: run => eventReceipt(run, this.store),
       now: Date.now,
@@ -599,6 +661,10 @@ export class WorkflowService {
         };
         switch (node.type) {
           case "script": {
+            if (inbound) {
+              workflowCheck(this.pinsAvailable && node.pin && !node.inference, "message script pin");
+              return this.scripts.workflow(actor, node.slug, args, signal, node.pin, undefined, undefined, undefined, undefined, true);
+            }
             workflowCheck(!node.pin || this.pinsAvailable, "script revision pinning unavailable");
             let input = args;
             if (node.slug === "dreaming-scan") {

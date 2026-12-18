@@ -1,3 +1,4 @@
+import { checkLabelContentNameMatch, checkNoNestedInteractive } from "../../test/ui-interaction-invariants";
 import { cleanup, fireEvent, render, screen } from "../../test/phase-probes";
 import { afterEach, expect, it } from "vitest";
 import { validateWorkflowGraph } from "@pwragent/shared/workflow-graph";
@@ -46,4 +47,59 @@ it("keeps every port selectable on a large branched graph with a self-loop and b
   expect(last.getAttribute("aria-pressed")).toBe("true");
   fireEvent.click(screen.getByRole("button", { name: "Outline" }));
   expect(screen.getByText("true → Exit finished")).toBeTruthy();
+});
+
+it("keeps one keyboard stop in each graph view and follows a recorded branch", () => {
+  const graph = validateWorkflowGraph({
+    id: "verify", slug: "verify", version: 1, inputs: { flag: "boolean" },
+    nodes: [
+      { id: "check", type: "match", op: "eq", path: "input.flag", value: true, timeoutMs: 1000 },
+      { id: "repair", alias: "fix", type: "tool", name: "repair", timeoutMs: 1000 },
+    ],
+    edges: [
+      { from: "check", port: "true", exit: "done" }, { from: "check", port: "false", to: "repair" },
+      { from: "repair", port: "ok", exit: "ready" },
+    ],
+    limits: { maxIterations: 1, maxStepsPerRun: 2 },
+  });
+  const { container } = render(<WorkflowInspector graph={graph} steps={[{
+    slug: graph.slug, version: 1, seq: 1, node: "check", port: "false", status: "succeeded", started: 1, micros: 0,
+  }]} />);
+  for (const mode of ["Graph", "Outline"]) {
+    fireEvent.click(screen.getByRole("button", { name: mode }));
+    const [start, end] = container.querySelectorAll<HTMLButtonElement>("[data-node-index]");
+    fireEvent.keyDown(end!, { key: "Home" });
+    expect(document.activeElement).toBe(start);
+    expect(container.querySelectorAll('[data-node-index][tabindex="0"]')).toHaveLength(1);
+    fireEvent.keyDown(start!, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(end);
+    fireEvent.keyDown(end!, { key: "/" });
+    const search = screen.getByLabelText("Find step");
+    expect(document.activeElement).toBe(search);
+    fireEvent.change(search, { target: { value: "fix" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(document.activeElement).toBe(end);
+    expect(checkNoNestedInteractive(container)).toEqual([]);
+    expect(checkLabelContentNameMatch(container)).toEqual([]);
+  }
+});
+
+it.each([32, 64, 128])("allocates separated routes in a linear sweep after sorting %i nested loops", count => {
+  const nodes = Array.from({ length: count }, (_, i) => ({
+    id: "stage-" + i, type: "match", op: "eq", path: "input.flag", value: true, timeoutMs: 1000,
+  }));
+  const edges = nodes.flatMap(({ id }, i) => [
+    { from: id, port: "true", ...(i === count - 1 ? { exit: "finished" } : { to: nodes[i + 1]!.id }) },
+    { from: id, port: "false", to: nodes[1]!.id },
+  ]);
+  const graph = validateWorkflowGraph({ id: "nested", slug: "nested", version: 1, nodes, edges,
+    inputs: { flag: "boolean" }, limits: { maxIterations: 2, maxStepsPerRun: 500 } });
+  const layout = layoutWorkflow(graph);
+  const endByLane = new Map<number, number>();
+  for (const { edge, lane, y, end } of layout.edges) {
+    if (!edge.to) continue;
+    expect(endByLane.get(lane) ?? -1).toBeLessThan(Math.min(y, end));
+    endByLane.set(lane, Math.max(y, end));
+  }
+  expect(layout.laneChecks).toBeLessThanOrEqual(2 * edges.length);
 });

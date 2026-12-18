@@ -6,7 +6,7 @@ import {
 } from "@pwragent/shared/workflow-setup";
 
 export type WorkflowEntry = Pick<WorkflowGraph, "id" | "slug" | "version"> & { builtin?: boolean };
-export type WorkflowTarget = { slug: string; action: "use" | "copy" | "inspect" | "triggers"; event?: WorkflowForgeEvent };
+export type WorkflowTarget = { runId?: string; slug: string; action: "use" | "copy" | "inspect" | "triggers"; event?: WorkflowForgeEvent };
 
 export const forgeLabels: Record<WorkflowForgeEvent, string> = {
   "merge-conflict": "Merge conflict",

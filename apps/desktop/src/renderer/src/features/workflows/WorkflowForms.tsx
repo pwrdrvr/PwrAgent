@@ -306,8 +306,40 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
   const [error, setError] = useState("");
   const current = setup.version + ":" + setup.revision;
   const [draft, setDraft] = useState<string>();
+  const [events, setEvents] = useState<{ revision: number; text: string }>();
+  const [validated, setValidated] = useState<string>();
+  const eventText = events?.text ?? JSON.stringify(setup.triggers ?? [], null, 2);
+  let rows: Record<string, unknown>[] = [];
+  try {
+    const parsed = JSON.parse(eventText);
+    if (Array.isArray(parsed) && parsed.length <= 16 && parsed.every(rule => rule && typeof rule === "object"
+      && ["turn_completed", "inbound_message"].includes(rule.kind))) rows = parsed;
+  } catch {
+    // Preserve incomplete JSON until the operator asks for validation.
+  }
+  function writeEvents(rules: unknown[]) {
+    setValidated(undefined);
+    setEvents({ revision: events?.revision ?? setup.revision, text: JSON.stringify(rules, null, 2) });
+    setError("");
+  }
   const stale = !!draft && current !== draft;
-  useEffect(() => onDirty?.(!!draft), [draft, onDirty]);
+  const staleEvents = !!events && setup.revision !== events.revision;
+  async function submitEvents(action: "preview" | "bind_events") {
+    try {
+      setError("");
+      const triggers = JSON.parse(eventText);
+      const result = await save({ action, revision: setup.revision, triggers });
+      if (!result) return;
+      if (action === "preview") setValidated(eventText);
+      else {
+        setEvents(undefined);
+        setValidated(undefined);
+      }
+    } catch {
+      setError("Check the event rules JSON.");
+    }
+  }
+  useEffect(() => onDirty?.(!!draft || !!events), [draft, events, onDirty]);
   const edit = () => setDraft(draft ?? current);
   useEffect(() => {
     if (draft) return;
@@ -344,6 +376,9 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
       setDraft(undefined);
       setError("");
     }}>Discard trigger edits</button>}
+    <p>Manual runs · available. Schedule · {availability.schedule ? "available" : "unavailable"}.
+      {" "}Local turn completion · {availability.turn_completed ? "available" : "unavailable"}.
+      {" "}Forge · {availability.forge ? "configure in Setup" : "unavailable"}.</p>
     <h3>Run inputs</h3>
     <p>Each manual run uses these inputs once. A saved trigger reuses them until replaced or paused.</p>
     {Object.entries(graph.inputs).map(([key, type]) => <div className="wf-field" key={key}>
@@ -386,10 +421,85 @@ export function TriggerForm({ setup, save, busy, graph, run, onDirty }: FormProp
     </> : <label>Turn ID · one successful completion in this Agent while the owner is online
       <input value={turnId} onChange={e => { edit(); setTurn(e.target.value); }} /></label>}
     {!availability[source] && <p>This trigger source is unavailable on this owner.</p>}
-    {availability.forge && <p>Configure pull request events in Setup.</p>}
+    {availability.forge && <p>{binding?.kind === "forge"
+      ? forgeLabels[binding.event] + (binding.enabled ? " · enabled" : " · paused") + " · v" + setup.version + ". "
+      : ""}Configure pull request events in Setup.</p>}
     {error && <p role="alert">{error}</p>}
-    <button type="button" disabled={!ready || !availability[source]} onClick={() => submit(false)}>
+    {events && <p>Save or discard event rule edits before changing the primary trigger.</p>}
+    <button type="button" disabled={!ready || !!events || !availability[source]} onClick={() => submit(false)}>
       {binding?.enabled ? "Replace trigger" : "Enable trigger"}
     </button>
+    {!stockEvent(graph.slug) && graph.slug !== "dreaming" && <>
+      <h3>Additional event rules · v{graph.version}</h3>
+      <p>Inbound messages · {availability.inbound_message ? "owner listening, provider delivery required" : "unavailable"}.
+        {" "}Requires enforced reply and thread orchestration permissions, exact channel and sender, and a graph of predicates or pinned scripts with no capabilities.</p>
+      <p>Up to 16 rules, in order. The first match sets inputs and cooldown. An event starts this workflow once per Agent.</p>
+      {setup.triggers?.map((rule, i) => <small key={i}>
+        {i + 1} · {rule.enabled ? "Enabled" : "Paused"} · {rule.kind === "turn_completed"
+          ? "Local turn " + rule.turnId : [rule.platform, rule.conversationId, rule.actorId, rule.prefix].filter(Boolean).join(" / ")}
+        {" · "}{rule.cooldownMs ?? 0} ms cooldown
+      </small>)}
+      <details open={!!events || undefined}>
+        <summary>Edit event rules</summary>
+        <p>Use an empty array to clear additional rules. Message inputs may declare text, platform, connectionId, conversationId, actorId and id as strings.</p>
+        <div className="wf-tools">
+          {(["turn_completed", "inbound_message"] as const).map(kind => <button type="button" key={kind} disabled={busy || staleEvents}
+            onClick={() => {
+              try {
+                const rules = JSON.parse(eventText);
+                if (!Array.isArray(rules)) throw new Error();
+                const fields = kind === "turn_completed" ? { turnId: "" }
+                  : { platform: "", conversationId: "", actorId: "" };
+                const rule = { kind, enabled: false, ...fields, input: {}, cooldownMs: 0 };
+                if (rules.length >= 16) return setError("Remove a rule before adding another.");
+                writeEvents([...rules, rule]);
+              } catch {
+                setError("Enter a JSON array of event rules.");
+              }
+            }}>{kind === "turn_completed" ? "Add completion rule" : "Add message rule"}</button>)}
+        </div>
+        {rows.map((rule, index) => {
+          const fields = rule.kind === "turn_completed" ? { turnId: "Turn ID" } : {
+            platform: "Platform", connectionId: "Connection ID (optional)", conversationId: "Conversation ID",
+            actorId: "Sender ID", prefix: "Message prefix (optional)",
+          };
+          function update(key: string, value: unknown) {
+            writeEvents(rows.map((row, i) => i === index ? { ...row, [key]: value } : row));
+          }
+          return <fieldset key={index} disabled={busy || staleEvents}>
+            <legend>Rule {index + 1} · {rule.kind === "turn_completed" ? "Local turn completed" : "Inbound message"}</legend>
+            {Object.entries(fields).map(([key, label]) => <label key={key} className="wf-field">{label}
+              <input value={String(rule[key] ?? "")} onChange={event => update(key, event.target.value || undefined)} />
+            </label>)}
+            <label className="wf-field">Cooldown (milliseconds)
+              <input type="number" min={0} max={604800000} value={String(rule.cooldownMs ?? 0)}
+                onChange={event => update("cooldownMs", Number(event.target.value))} /></label>
+            <label><input type="checkbox" checked={rule.enabled === true}
+              onChange={event => update("enabled", event.target.checked)} /> Enabled</label>
+            <button type="button" onClick={() => writeEvents(rows.filter((_, i) => i !== index))}>Remove rule {index + 1}</button>
+          </fieldset>;
+        })}
+        <p>Use the JSON below for fixed input values and rule order.</p>
+        <textarea aria-label="Event rules JSON" rows={10} disabled={busy} value={eventText} onChange={event => {
+          setValidated(undefined);
+          setEvents({ revision: events?.revision ?? setup.revision, text: event.target.value });
+        }} />
+        {staleEvents && <p role="alert">Setup changed. Compare the saved rules above before keeping your edits.
+          <button type="button" onClick={() => {
+            setValidated(undefined);
+            setEvents({ revision: setup.revision, text: eventText });
+          }}>Keep event edits</button></p>}
+        {draft ? <p>Save or discard trigger edits before validating event rules.</p>
+          : events && <p role="status">{validated === eventText ? "Rules validated." : "Validate rules before saving."}</p>}
+        <button type="button" disabled={busy || staleEvents || !events || !!draft} onClick={() => void submitEvents("preview")}>Validate rules</button>
+        <button type="button" disabled={!ready || staleEvents || !!draft || validated !== eventText}
+          onClick={() => void submitEvents("bind_events")}>Save event rules</button>
+        <button type="button" disabled={busy || !events} onClick={() => {
+          setEvents(undefined);
+          setValidated(undefined);
+          setError("");
+        }}>Discard event edits</button>
+      </details>
+    </> }
   </div>;
 }
