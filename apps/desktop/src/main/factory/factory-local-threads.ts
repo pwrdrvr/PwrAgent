@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { isNavigationThreadRunning, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerBackendKind, AppServerSkillSummary } from "@pwragent/shared/contracts/normalized-app-server";
+import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
@@ -52,6 +53,7 @@ import {
   type ThreadGitRunner,
 } from "../app-server/thread-git-actions";
 import { isAcceptableBranchName } from "../app-server/thread-git-action-rules";
+import { readFactoryDeliveryRemote } from "./factory-branch-evidence";
 import { localDeliveryGit, readLocalDeliveryGitSummary } from "./factory-local-delivery";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
 import type { GitHubRepoRef } from "../pr-status/git-remote";
@@ -224,6 +226,7 @@ export interface FactoryLocalItemsPorts {
   readContinuationRecord?: (backend: AppServerBackendKind, threadId: string) => FactoryThreadContinuationRecord | undefined;
   listOpenThreadTodos?: (identity: { backend: AppServerBackendKind; threadId: string }) => readonly ThreadTodo[];
   readRepoWorkflow?: (projectKey: string) => { name?: string; steps: FactoryWorkflowStep[] } | undefined;
+  readDeliveryRemoteName?: (cwd: string, projectKey: string) => Promise<string | undefined> | string | undefined;
   readDeliveryBaseBranch?: (projectKey: string) => string | undefined;
   localBaseRef?: (projectKey: string) => string | undefined;
   isLocalOnly?: (projectKey: string) => boolean;
@@ -630,6 +633,30 @@ export function projectFactoryRepoThreads(input: {
   return projected;
 }
 
+async function readLaunchBase(
+  ports: FactoryLocalItemsPorts, projectKey: string, cwd: string, baseBranch: string, head: string,
+): Promise<Partial<FactoryLocalGitSummary>> {
+  const git = ports.git ?? localDeliveryGit;
+  if (!isGitObjectId(head)) return {};
+  try {
+    const remote = ports.readDeliveryRemoteName ? await ports.readDeliveryRemoteName(cwd, projectKey)
+      : (await readFactoryDeliveryRemote(cwd))?.remoteName ?? "origin";
+    if (!remote) return {};
+    const prefix = `refs/remotes/${remote}/`;
+    const name = baseBranch.startsWith(prefix) ? baseBranch.slice(prefix.length)
+      : baseBranch.startsWith(remote + "/") ? baseBranch.slice(remote.length + 1) : baseBranch.replace(/^refs\/heads\//, "");
+    const baseTipCommit = (await git(cwd, ["rev-parse", "--verify", prefix + name])).trim();
+    if (!isGitObjectId(baseTipCommit)) return {};
+    const counts = (await git(cwd, ["rev-list", "--left-right", "--count", `${baseTipCommit}...${head}`])).trim();
+    if (!/^\d+\s+\d+$/.test(counts)) return {};
+    const [baseBehindCommitCount, baseAheadCommitCount] = counts.split(/\s+/).map(Number);
+    return { baseTipCommit, baseBehindCommitCount, baseAheadCommitCount, isBehindBase: baseBehindCommitCount > 0 };
+  } catch {
+    // A missing ref or failed inspection cannot fall back to a different editor base.
+    return {};
+  }
+}
+
 export async function collectFactoryLocalItems(
   ports: FactoryLocalItemsPorts,
   trackedProjectKeys: readonly string[],
@@ -690,6 +717,8 @@ export async function collectFactoryLocalItems(
       })
       : undefined;
 
+    const checkDeliveryBase = !isRemote && projectKey && library.assignments[projectKey]?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+      && ports.readDeliveryBaseBranch?.(projectKey) !== thread.gitWorkingState?.baseBranch;
     const eligible = isFactoryLocalThread(
       {
         projectKey,
@@ -699,7 +728,7 @@ export async function collectFactoryLocalItems(
         agentRunning,
         hasGitDirectory: Boolean(primaryDir),
         hasOpenPr,
-        hasPendingContinuation: Boolean(prelimContinuation || (!isRemote && ports.isLocalOnly?.(projectKey ?? ""))),
+        hasPendingContinuation: Boolean(prelimContinuation || checkDeliveryBase || (!isRemote && ports.isLocalOnly?.(projectKey ?? ""))),
         gitWorkingState: thread.gitWorkingState,
       },
       trackedSet,
@@ -792,6 +821,19 @@ export async function collectFactoryLocalItems(
       ...(gitState?.baseBehindCommitCount !== undefined ? { baseBehindCommitCount: gitState.baseBehindCommitCount } : {}),
       ...(gitState?.isBehindBase !== undefined ? { isBehindBase: gitState.isBehindBase } : {}),
     };
+    if (late && !isRemote) {
+      delete gitSummary.baseTipCommit;
+      delete gitSummary.baseAheadCommitCount;
+      delete gitSummary.baseBehindCommitCount;
+      delete gitSummary.isBehindBase;
+      if (headOid) {
+        const cwd = primaryDir.worktreePath ?? primaryDir.path;
+        const key = JSON.stringify([projectKey, cwd, baseBranch, headOid]);
+        const summary = localGitSummaries.get(key) ?? await readLaunchBase(ports, projectKey, cwd, baseBranch, headOid);
+        localGitSummaries.set(key, summary);
+        Object.assign(gitSummary, summary);
+      }
+    }
     if (localBase && headOid) {
       const cwd = primaryDir.worktreePath ?? primaryDir.path;
       const checkoutKey = `${cwd}\0${localBase}\0${headOid}`;
@@ -844,6 +886,8 @@ export async function collectFactoryLocalItems(
       })
       : undefined;
 
+    if (late && !isRemote && !agentRunning && !run?.running && !continuation
+      && gitSummary.dirtyFiles + gitSummary.untrackedFiles === 0 && gitSummary.baseAheadCommitCount === 0) continue;
     const { plan, badges } = deriveLocalPrePrPlan(
       {
         workflowId: effectiveWorkflow.workflowId,

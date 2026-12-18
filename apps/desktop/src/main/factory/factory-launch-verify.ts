@@ -8,7 +8,7 @@ import {
   type FactoryWorkflowCompletedStep,
 } from "@pwragent/shared/factory-workflow";
 import type { FactoryLaunchInput, FactoryLaunchResult } from "../factory-automatic-scheduler";
-import { factoryLaunchChecks, insideDirectory, type FactoryCheckPorts, type FactoryCheckTarget } from "./factory-launch-checks";
+import { FactoryCheckError, factoryLaunchChecks, insideDirectory, type FactoryCheckPorts, type FactoryCheckTarget } from "./factory-launch-checks";
 
 export interface FactoryRecoveryVerifyInput extends FactoryCheckTarget {
   claimId: string;
@@ -42,6 +42,7 @@ interface RecordBody {
   at: number;
   logs: CheckLog[];
   failure?: string;
+  diagnostic?: string;
 }
 
 function digest(value: string) {
@@ -62,7 +63,7 @@ function launchVerification(input: FactoryLaunchInput, claimId: string): Verific
     || !planDigest || policyKey !== item.policyKey || headOid !== item.headOid || baseOid !== item.git.baseTipCommit
     || run.threadId !== threadId || run.backend !== backend || item.agentRunning
     || item.review.open || item.review.status === "running" || run.failed) {
-    throw new Error("Wait for a settled PR Late review at the current head, base and policy.");
+    throw new FactoryCheckError("Wait for a settled PR Late review at the current head, base and policy.");
   }
   const required = new Set(["investigate", "review", "rebase"]);
   for (const planned of item.plan) {
@@ -72,13 +73,13 @@ function launchVerification(input: FactoryLaunchInput, claimId: string): Verific
   for (const entry of run.done) {
     if (!required.has(entry.stepId)) continue;
     if (entry.policyKey !== policyKey || entry.headOid !== headOid || entry.baseOid !== baseOid
-      || (entry.stepId === "review" && (entry.reviewedHeadOid !== headOid || !entry.reviewId))) {
-      throw new Error(`Stale PR Late ${entry.stepId} evidence. Re-run this step.`);
+      || (entry.stepId === "review" && (entry.reviewedHeadOid !== headOid || !entry.reviewId?.trim()))) {
+      throw new FactoryCheckError(`Stale PR Late ${entry.stepId} evidence. Re-run this step.`);
     }
     required.delete(entry.stepId);
     receipts.push([entry.stepId, entry.at, entry.reviewId, entry.turnId]);
   }
-  if (required.size) throw new Error("Missing PR Late evidence for " + [...required].join(", ") + ".");
+  if (required.size) throw new FactoryCheckError("Missing PR Late evidence for " + [...required].join(", ") + ".");
   return {
     ...input, claimId, reviewedHeadOid: headOid, launch: { backend, threadId, planDigest, receipts },
   };
@@ -92,7 +93,7 @@ async function signingKey(dir: string, create: boolean) {
     });
   }
   const key = await readFile(file);
-  if (key.length !== 32) throw new Error("Factory verification signing key is unavailable.");
+  if (key.length !== 32) throw new FactoryCheckError("Factory verification signing key is unavailable.");
   return key;
 }
 
@@ -101,10 +102,10 @@ function sign(body: RecordBody, key: Buffer) {
 }
 
 function completion(input: Verification, body: RecordBody, signature: string, args: string[][]): FactoryWorkflowCompletedStep {
-  if (body.failure) throw new Error(body.failure);
+  if (body.failure) throw new FactoryCheckError(body.failure);
   if (body.identity !== identity(input) || !args.length || body.logs.length !== args.length
     || !body.logs.every((log, i) => log.exitCode === 0 && log.command === ["pnpm", ...args[i]!].join(" "))) {
-    throw new Error("Stale or incomplete verification evidence. Run Verify again.");
+    throw new FactoryCheckError("Stale or incomplete verification evidence. Run Verify again.");
   }
   const verification: FactoryVerificationEvidence = {
     claimId: input.claimId,
@@ -118,21 +119,53 @@ function completion(input: Verification, body: RecordBody, signature: string, ar
   };
 }
 
+/** Each subprocess requires current authority. Re-read the Git and check
+ * inputs after every exit, including the last one, before issuing a proof. */
+export async function runFactoryChecks(
+  input: FactoryCheckTarget & { authorize: () => Promise<void> },
+  checks: FactoryCheckPorts,
+  record: (entry: CheckLog) => void,
+) {
+  const commands = await checks.inspect(input);
+  if (!commands.length) throw new FactoryCheckError("No trusted verification commands.");
+  for (const args of commands) {
+    await input.authorize();
+    const output = await checks.run(input.worktreePath, args);
+    const command = ["pnpm", ...args].join(" ");
+    record({
+      command, exitCode: output.exitCode, outputDigest: digest(JSON.stringify([output.stdout, output.stderr])),
+      stdout: output.stdout.slice(-32768), stderr: output.stderr.slice(-32768),
+    });
+    if (output.exitCode !== 0) throw new FactoryCheckError(command + " failed (exit " + output.exitCode + ").");
+    if (!isDeepStrictEqual(commands, await checks.inspect(input))) throw new FactoryCheckError("Verification policy changed.");
+  }
+  await input.authorize();
+  return commands;
+}
+
 export function createFactoryLaunchVerify(options: { evidenceDir: string; checks?: FactoryCheckPorts }) {
   const checks = options.checks ?? factoryLaunchChecks;
   const dir = path.join(options.evidenceDir, "verify");
 
   async function verify(input: Verification, existing?: FactoryWorkflowCompletedStep) {
+    try {
+      return await verifyClaim(input, existing);
+    } catch (error) {
+      if (error instanceof FactoryCheckError) throw error;
+      // Subprocess and filesystem messages may contain arbitrary output.
+      throw new FactoryCheckError("Cannot confirm verification. Check owner access and local evidence.", { cause: error });
+    }
+  }
+
+  async function verifyClaim(input: Verification, existing?: FactoryWorkflowCompletedStep) {
     if (!input.claimId || !input.policyKey || !input.projectKey || !input.headOid || input.reviewedHeadOid !== input.headOid) {
-      throw new Error("Missing verification identity or the checked head changed.");
+      throw new FactoryCheckError("Missing verification identity or the checked head changed.");
     }
     await input.authorize();
-    const commands = await checks.inspect(input);
-    if (!commands.length) throw new Error("No trusted verification commands.");
     const recover = Boolean(existing || input.resume);
     if (!recover) await mkdir(dir, { recursive: true, mode: 0o700 });
     if (insideDirectory(await realpath(input.worktreePath), await realpath(dir))) {
-      throw new Error("Factory evidence must be outside the candidate checkout.");
+      throw new FactoryCheckError("Factory evidence must be outside the candidate checkout.");
     }
     const key = await signingKey(dir, !recover);
     const claim = path.join(dir, digest(input.claimId));
@@ -145,37 +178,28 @@ export function createFactoryLaunchVerify(options: { evidenceDir: string; checks
       // A stopped owner may have started a command. A claim without a final
       // signed result needs a deliberate new attempt, never a blind replay.
       const raw = await readFile(file, "utf8").catch(() => {
-        throw new Error("Verification was interrupted or its receipt is missing. Start a new Verify attempt.");
+        throw new FactoryCheckError("Verification was interrupted or its receipt is missing. Start a new Verify attempt.");
       });
       const { body, signature } = JSON.parse(raw) as { body: RecordBody; signature: string };
-      if (sign(body, key) !== signature) throw new Error("The local verification signature is invalid.");
-      const result = completion(input, body, signature, commands);
+      if (sign(body, key) !== signature) throw new FactoryCheckError("The local verification signature is invalid.");
+      const result = completion(input, body, signature, await checks.inspect(input));
       if (existing && (!isDeepStrictEqual(result.verification, existing.verification)
         || existing.headOid !== result.headOid || existing.baseOid !== result.baseOid
         || existing.policyKey !== result.policyKey || existing.reviewedHeadOid !== result.reviewedHeadOid)) {
-        throw new Error("The verification receipt no longer matches this launch.");
+        throw new FactoryCheckError("The verification receipt no longer matches this launch.");
       }
       await input.authorize();
       return result;
     }
 
     const body: RecordBody = { identity: identity(input), at: Date.now(), logs: [] };
+    let commands: string[][] = [];
     try {
-      for (const [index, args] of commands.entries()) {
-        if (index && !isDeepStrictEqual(commands, await checks.inspect(input))) throw new Error("Verification policy changed.");
-        await input.authorize();
-        const output = await checks.run(input.worktreePath, args);
-        const command = ["pnpm", ...args].join(" ");
-        body.logs.push({
-          command, exitCode: output.exitCode, outputDigest: digest(JSON.stringify([output.stdout, output.stderr])),
-          stdout: output.stdout.slice(-32768), stderr: output.stderr.slice(-32768),
-        });
-        if (output.exitCode !== 0) throw new Error(`${command} failed (exit ${output.exitCode}). See verification ${path.basename(claim)}.`);
-      }
-      if (!isDeepStrictEqual(commands, await checks.inspect(input))) throw new Error("Verification policy changed.");
-      await input.authorize();
+      commands = await runFactoryChecks(input, checks, (log) => body.logs.push(log));
     } catch (error) {
-      body.failure = error instanceof Error && error.message || "Verification failed.";
+      body.failure = error instanceof FactoryCheckError ? error.message : "Verification could not finish.";
+      body.failure += " See verification " + path.basename(claim) + ".";
+      if (error instanceof Error) body.diagnostic = error.message.slice(-32768);
     }
     body.at = Date.now();
     const signature = sign(body, key);
@@ -188,17 +212,17 @@ export function createFactoryLaunchVerify(options: { evidenceDir: string; checks
   return {
     async advance(input: FactoryLaunchInput): Promise<FactoryLaunchResult> {
       try {
-        if (input.step.kind !== "verify") throw new Error("Verify is not the requested step.");
+        if (input.step.kind !== "verify") throw new FactoryCheckError("Verify is not the requested step.");
         const evidence = await verify(launchVerification(input, input.claimId));
         return { status: "completed", evidence, detail: "Passed " + evidence.verification!.commands.map((result) => result.command).join(", ") };
       } catch (error) {
-        return { status: "blocked", reason: error instanceof Error ? error.message : "Verification failed." };
+        return { status: "blocked", reason: error instanceof FactoryCheckError ? error.message : "Verification failed." };
       }
     },
     async validate(input: FactoryLaunchInput): Promise<void> {
       const receipts = input.item.run?.done.filter((entry) => entry.stepId === "verify") ?? [];
       const existing = receipts[0];
-      if (receipts.length !== 1 || !existing?.verification?.claimId) throw new Error("Missing or ambiguous verification receipt.");
+      if (receipts.length !== 1 || !existing?.verification?.claimId) throw new FactoryCheckError("Missing or ambiguous verification receipt.");
       await verify(launchVerification(input, existing.verification.claimId), existing);
     },
     verifyRecovery(input: FactoryRecoveryVerifyInput) {

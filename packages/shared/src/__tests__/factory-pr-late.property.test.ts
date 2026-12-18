@@ -3,6 +3,8 @@ import { expect, it } from "vitest";
 import {
   carryBadgesAcrossRebase,
   deriveLocalPrePrPlan,
+  disposeLocalThread,
+  partitionWorkflowStepsByPhase,
   factoryOpenPrAuthority,
   resolveEffectiveProjectWorkflow,
   type FactoryWorkflowCompletedStep,
@@ -22,7 +24,7 @@ const steps: FactoryWorkflowStep[] = ordered.map((kind) => ({
   id: kind === "prompt" ? "investigate" : kind, kind, label: kind, gate: "auto",
 }));
 const receipts: FactoryWorkflowCompletedStep[] = steps.slice(1, -1).map(({ id }, at) => ({
-  stepId: id, headOid, baseOid, policyKey, reviewedHeadOid: headOid, at,
+  stepId: id, headOid, baseOid, policyKey, reviewedHeadOid: headOid, reviewId: "review-1", at,
   verification: { claimId: "claim", commands: [{ command: "pnpm lint", exitCode: 0, outputDigest: "d".repeat(64) }], signature: "c".repeat(64) },
 }));
 
@@ -109,10 +111,10 @@ it("indexes completions once for many saved prompts", () => {
 it("preserves an operator prompt and extra checks without granting early draft or auto-commit", () => {
   const result = late([
     { ...steps[0]!, autoCommitIdleMin: 5 },
-    { ...steps[5]!, draft: true },
     { ...steps[1]!, text: "Custom", when: "logic", enabled: false },
     { ...steps[1]!, id: "more", gate: "pause" },
     { ...steps[2]!, fixRounds: 1 },
+    { ...steps[5]!, draft: true },
   ]).steps;
   expect(result.map((step) => step.id)).toEqual(["commit", "investigate", "more", "review", "rebase", "verify", "open_pr"]);
   expect(result[0]?.autoCommitIdleMin).toBeNull();
@@ -120,4 +122,54 @@ it("preserves an operator prompt and extra checks without granting early draft o
   expect(result[2]?.gate).toBe("pause");
   expect(result[3]?.fixRounds).toBe(1);
   expect(result[6]).toMatchObject({ draft: false, gate: "ask" });
+});
+
+it.each(["ask", "auto_draft", "auto_ready"] as const)("caps ready publication at the repository %s grant", (gate) => {
+  const effective = resolveEffectiveProjectWorkflow(project, {
+    assignments: { [project]: { workflowId: "pr-late", openPrAuthority: "auto_ready" } },
+    workflows: [], snippets: [],
+  }, { steps: [{ ...steps[5]!, gate }] });
+  expect(effective.steps.map((step) => step.kind)).toEqual(ordered);
+  expect(factoryOpenPrAuthority(effective.steps.at(-1))).toBe(gate === "auto_ready" ? "auto_ready" : "ask");
+});
+
+it("does not dispatch post-publication prompts during investigation", () => {
+  const saved = late([...steps, { ...steps[1]!, id: "notify", text: "Notify reviewers" }]);
+  const phases = partitionWorkflowStepsByPhase(saved.steps);
+  expect(phases.prePr.map((step) => step.kind)).toEqual(ordered);
+  expect(phases.postPr.map((step) => step.id)).toEqual(["notify"]);
+});
+
+const thread = {
+  headOid, agentRunning: false, git, review: { status: "none" as const, open: 0, rounds: 0 },
+  policyKey, workflowId: "pr-late",
+};
+
+it("keeps the owner-resolved investigation snippet bound to the plan", () => {
+  const resolved = steps.map((step) => step.id === "investigate" ? { ...step, text: "Resolved", snippetId: "s" } : step);
+  expect(deriveLocalPrePrPlan(thread, resolved).plan[1]?.step).toMatchObject({ text: "Resolved", snippetId: "s" });
+});
+
+it("stops at Review when the receipt lacks a review identity", () => {
+  expect(next(receipts.map((entry) => ({ ...entry, reviewId: undefined })))?.step.id).toBe("review");
+});
+
+it("does not reuse a PR proof for local delivery", () => {
+  const local = resolveEffectiveProjectWorkflow(project, { assignments: {}, workflows: [], snippets: [] }, undefined, true);
+  const { plan } = deriveLocalPrePrPlan({ ...thread, workflowId: local.workflowId }, local.steps, {
+    threadId: "t", backend: "codex", workflowId: "pr-late", done: receipts, resumedGates: [], updatedAt: 42,
+  });
+  expect(plan.find((entry) => entry.step.kind === "verify")?.status).toBe("current");
+});
+
+it("binds a clean Commit pause to the live base and policy without a commit receipt", () => {
+  const { plan } = deriveLocalPrePrPlan(thread, [{ ...steps[0]!, gate: "pause" }, ...steps.slice(1)]);
+  for (const identity of [{ baseOid, policyKey }, { baseOid: "old", policyKey }, { baseOid, policyKey: "old" }]) {
+    const result = disposeLocalThread({
+      plan, headOid, autopilotMode: "semi_auto", agentRunning: false,
+      run: { backend: "codex", threadId: "t", workflowId: "pr-late", done: [], updatedAt: 1,
+        resumedGates: [{ stepId: "commit", at: 1, headOid, ...identity }] },
+    });
+    expect(result.auto).toBe(identity.baseOid === baseOid && identity.policyKey === policyKey);
+  }
 });

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { statSync } from "node:fs";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -26,9 +27,12 @@ export interface FactoryCheckPorts {
   run: (cwd: string, args: string[]) => Promise<FactoryCheckOutput>;
 }
 
+/** These messages are metadata suitable for the workflow log. */
+export class FactoryCheckError extends Error {}
+
 const testFile = /(?:^|\/)[\w.-]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const safeTestPath = /^[\w][\w./-]*$/;
-const executionConfig = /(?:^|\/)(?:package\.json|pnpm-(?:workspace|lock)\.yaml|\.npmrc|\.?pnpmfile\.[cm]?js|\.yarnrc.*|\.env(?:\..+)?|(?:[\w.-]+\.)?(?:config|workspace)\.[\w.]+|tsconfig[\w.-]*\.json|scripts\/.*)$/i;
+const executionConfig = /(?:^|\/)(?:\.dependency-cruiser\.[cm]?js|\.oxlintrc\.[\w.]+|oxlint\.[\w.]+|package\.json|pnpm-(?:workspace|lock)\.yaml|\.npmrc|\.?pnpmfile\.[cm]?js|\.yarnrc.*|\.env(?:\..+)?|(?:[\w.-]+\.)?(?:config|workspace)\.[\w.]+|tsconfig[\w.-]*\.json|scripts\/.*)$/i;
 
 function selectsTest(file: string): boolean {
   return testFile.test(file) && safeTestPath.test(file) && !file.split("/").includes("..");
@@ -44,36 +48,43 @@ export function factoryLaunchCommands(
   const required = ["test", "lint", "typecheck", "lint:boundaries"];
   for (const name of [...required, ...("build" in scripts ? ["build"] : [])]) {
     const script = scripts[name];
-    if (typeof script !== "string" || !script.trim()) throw new Error(`Missing trusted pnpm ${name} script on the default branch.`);
+    if (typeof script !== "string" || !script.trim()) throw new FactoryCheckError(`Missing trusted pnpm ${name} script on the default branch.`);
   }
-  if (!changed.length) throw new Error("No changed paths to verify.");
+  if (!changed.length) throw new FactoryCheckError("No changed paths to verify.");
   if (changed.some((file) => executionConfig.test(file))) {
-    throw new Error("Verification configuration differs from the trusted base. Review the change before running it.");
+    throw new FactoryCheckError("Verification configuration differs from the trusted base. Review the change before running it.");
   }
   const requested = new Set<string>();
+  let full = false;
   for (const command of configured) {
     const [tool, script, ...args] = command.trim().split(/\s+/);
     if (tool !== "pnpm" || ![...required, "build"].includes(script)
       || !(script in scripts) || (args.length && script !== "test") || !args.every(selectsTest)) {
-      throw new Error("Unsupported verification command in the default-branch policy. Only the approved pnpm checks can run.");
+      throw new FactoryCheckError("Unsupported verification command in the default-branch policy. Only the approved pnpm checks can run.");
     }
+    if (script === "test" && !args.length) full = true;
     for (const arg of args) requested.add(arg);
   }
-  const byName = new Map<string, string[]>();
+  const inventory = new Set(tests);
+  const bySource = new Map<string, string[]>();
   for (const file of tests) {
     if (!selectsTest(file)) continue;
-    const stem = path.posix.basename(file).replace(/\.(?:test|spec)\.[^.]+$/, "");
-    const list = byName.get(stem) ?? [];
+    // Only colocated tests and the source directory's __tests__ belong
+    // to this path. An index.test.ts elsewhere cannot cover this index.ts.
+    const source = file.replace(/(?:^|\/)__tests__\/(?=[^/]+$)/, (part) => part.startsWith("/") ? "/" : "")
+      .replace(/\.(?:test|spec)\.[^.]+$/, "");
+    const list = bySource.get(source) ?? [];
     list.push(file);
-    byName.set(stem, list);
+    bySource.set(source, list);
   }
   // A single uncovered source, deletion, unsafe argument or overly large list
   // widens to the full suite. Never report a partial match as full coverage.
-  let full = configured.some((command) => command.trim() === "pnpm test");
+  if (requested.size > 64 || [...requested].some((test) => !inventory.has(test))) full = true;
   const selected = new Set(requested);
   for (const file of changed) {
-    const stem = path.posix.basename(file).replace(/\.[^.]+$/, "");
-    const matches = selectsTest(file) ? [file] : byName.get(stem);
+    const matches = testFile.test(file)
+      ? (selectsTest(file) && inventory.has(file) ? [file] : undefined)
+      : bySource.get(file.replace(/\.[cm]?[jt]sx?$/, ""));
     if (!matches?.length) {
       full = true;
       break;
@@ -107,12 +118,12 @@ async function verifySignatures(target: FactoryCheckTarget) {
       throw error;
     });
   if (signer && (!path.isAbsolute(signer) || insideDirectory(await realpath(cwd), await realpath(signer)))) {
-    throw new Error("Use a trusted SSH allowed-signers file outside the candidate checkout.");
+    throw new FactoryCheckError("Use a trusted SSH allowed-signers file outside the candidate checkout.");
   }
   const signatures = await localDeliveryGit(cwd, ["log", "--no-show-signature", "--format=%H %G?", `${baseOid}..${headOid}`, "--"]);
   const rows = signatures.split(/\r?\n/);
   if (!rows.includes(headOid + " G") || rows.some((line) => !line.endsWith(" G") || !isGitObjectId(line.slice(0, -2)))) {
-    throw new Error("Every local commit ahead of the base must have a trusted, valid signature.");
+    throw new FactoryCheckError("Every local commit ahead of the base must have a trusted, valid signature.");
   }
 }
 
@@ -120,7 +131,7 @@ async function inspect(target: FactoryCheckTarget): Promise<string[][]> {
   const { worktreePath: cwd, headOid, baseOid, branch, baseBranch } = target;
   const git = (...args: string[]) => localDeliveryGit(cwd, args);
   if (!isGitObjectId(headOid) || !isGitObjectId(baseOid) || headOid === baseOid) {
-    throw new Error("Verify requires distinct full head and base commit IDs.");
+    throw new FactoryCheckError("Verify requires distinct full head and base commit IDs.");
   }
   const remote = (await readFactoryDeliveryRemote(cwd))?.remoteName ?? "origin";
   const prefix = `refs/remotes/${remote}/`;
@@ -135,10 +146,10 @@ async function inspect(target: FactoryCheckTarget): Promise<string[][]> {
   const current = await git("rev-parse", "--symbolic-full-name", "HEAD");
   if (ref !== defaultRef || baseName === branch || current !== (branch ? "refs/heads/" + branch : "HEAD")
     || await git("rev-parse", "--verify", ref) !== baseOid || await git("rev-parse", "--verify", "HEAD") !== headOid) {
-    throw new Error("Branch, HEAD, or trusted default base changed. Refresh before verifying.");
+    throw new FactoryCheckError("Branch, HEAD, or trusted default base changed. Refresh before verifying.");
   }
   if (await git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")) {
-    throw new Error("Verification needs a clean worktree. Unfinished edits were left in place.");
+    throw new FactoryCheckError("Verification needs a clean worktree. Unfinished edits were left in place.");
   }
   await verifySignatures(target);
   const manifest = await git("show", baseOid + ":package.json");
@@ -146,25 +157,48 @@ async function inspect(target: FactoryCheckTarget): Promise<string[][]> {
   if (!(await lstat(file)).isFile() || (await readFile(file, "utf8")).trim() !== manifest
     || await git("ls-files", "--others", "--ignored", "--exclude-standard", "--",
       ".npmrc", "pnpm-workspace.yaml", ".pnpmfile.cjs", "pnpmfile.cjs", ".pnpmfile.mjs", "pnpmfile.mjs")) {
-    throw new Error("Working package configuration differs from the trusted default branch.");
+    throw new FactoryCheckError("Working package configuration differs from the trusted default branch.");
   }
   const policyPath = ".pwragent/FACTORY.md";
   const found = Boolean(await git("ls-tree", baseOid, "--", policyPath));
   const policy = parseFactoryPolicy(found ? await git("show", baseOid + ":" + policyPath) : undefined, {
     found, ref, commitOid: baseOid,
   });
-  if (policy.warnings.length) throw new Error("Resolve default-branch Factory policy warnings before verifying.");
+  if (policy.warnings.length) throw new FactoryCheckError("Resolve default-branch Factory policy warnings before verifying.");
   const changed = (await git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
     baseOid, headOid, "--")).split("\0").filter(Boolean);
   const tests = (await git("ls-files", "-z", "--", "*.test.*", "*.spec.*")).split("\0");
   return factoryLaunchCommands(JSON.parse(manifest).scripts ?? {}, changed, tests, policy.policy.verify.commands ?? []);
 }
 
+/** Never pass a .cmd file or command string to a shell. Resolve the
+ * corresponding Corepack/npm CLI on the owner's executable search path. */
+export function windowsPnpmInvocation(
+  searchPath: string, args: string[], exists: (file: string) => boolean,
+): { command: string; args: string[] } {
+  const { isAbsolute, join } = path.win32;
+  const dirs = searchPath.split(";").map((dir) => dir.replace(/^"|"$/g, "")).filter((dir) => isAbsolute(dir));
+  const node = dirs.map((dir) => join(dir, "node.exe")).find(exists);
+  for (const dir of dirs) {
+    const native = join(dir, "pnpm.exe");
+    if (exists(native)) return { command: native, args };
+    if (!node || !exists(join(dir, "pnpm.cmd"))) continue;
+    for (const entry of ["node_modules/pnpm/bin/pnpm.cjs", "node_modules/corepack/dist/pnpm.js", "../pnpm/bin/pnpm.cjs"]) {
+      const cli = join(dir, entry);
+      if (exists(cli)) return { command: node, args: [cli, ...args] };
+    }
+  }
+  throw new FactoryCheckError("Install pnpm or Corepack on the owner before verifying.");
+}
+
 const execute = promisify(execFile);
 async function run(cwd: string, args: string[]): Promise<FactoryCheckOutput> {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:GIT_|NODE_OPTIONS$|MBT_RUNS$)/i.test(key)));
   try {
-    const output = await execute("pnpm", args, {
+    const invocation = process.platform === "win32"
+      ? windowsPnpmInvocation(process.env.PATH ?? "", args, (file) => statSync(file, { throwIfNoEntry: false })?.isFile() === true)
+      : { command: "pnpm", args };
+    const output = await execute(invocation.command, invocation.args, {
       cwd, env, timeout: 30 * 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true, shell: false,
     });
     return { exitCode: 0, ...output };

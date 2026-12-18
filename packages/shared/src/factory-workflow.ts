@@ -259,6 +259,8 @@ export type FactoryPlannedStepStatus =
   | "pending";
 
 export interface FactoryPlannedStep {
+  /** Includes inferred checkpoints, which need no stored completion. */
+  pauseScope?: { baseOid: string; policyKey: string };
   step: FactoryWorkflowStep;
   phase: FactoryWorkflowStepPhase;
   status: FactoryPlannedStepStatus;
@@ -595,11 +597,12 @@ export function normalizeFactoryPrLateSteps(steps: readonly FactoryWorkflowStep[
   const template = BUILTIN_FACTORY_WORKFLOWS.find((workflow) => workflow.id === BUILTIN_PR_LATE_WORKFLOW_ID)!;
   const reserved = new Set(template.steps.map((step) => step.id));
   const saved = normalizeWorkflowSteps(steps.filter((step) => step.kind !== "land_local"));
-  const extra = saved.filter((step) => step.kind === "prompt" && !reserved.has(step.id));
+  const { prePr, postPr } = partitionWorkflowStepsByPhase(saved);
+  const extra = prePr.filter((step) => step.kind === "prompt" && !reserved.has(step.id));
   const result: FactoryWorkflowStep[] = [];
   for (const required of template.steps) {
     const custom = saved.find((step) => step.kind === required.kind
-      && (step.kind !== "prompt" || step.id === required.id));
+      && (step.kind !== "prompt" || (step.id === required.id && prePr.includes(step))));
     const step = { ...required };
     if (custom) {
       step.label = custom.label;
@@ -608,7 +611,9 @@ export function normalizeFactoryPrLateSteps(steps: readonly FactoryWorkflowStep[
       if (step.kind === "prompt") {
         if (custom.snippetId) {
           step.snippetId = custom.snippetId;
-          delete step.text;
+          // The owner binds the resolved text to this step before planning.
+          if (custom.text === undefined) delete step.text;
+          else step.text = custom.text;
         } else if (custom.text?.trim()) {
           step.text = custom.text;
         }
@@ -620,6 +625,18 @@ export function normalizeFactoryPrLateSteps(steps: readonly FactoryWorkflowStep[
     }
     result.push(step);
     if (step.kind === "prompt") result.push(...extra);
+  }
+  // Never move a prompt that acts on an existing PR into the launch pipeline.
+  const used = new Set(saved.map((step) => step.id));
+  for (const step of postPr) {
+    if (step.kind !== "prompt") continue;
+    let id = step.id;
+    if (reserved.has(id)) {
+      id = "post-" + id;
+      while (used.has(id)) id = "post-" + id;
+      used.add(id);
+    }
+    result.push({ ...step, id });
   }
   return result;
 }
@@ -809,7 +826,8 @@ export function resolveEffectiveProjectWorkflow(
     return late ? normalizeFactoryPrLateSteps(input)
       : normalizeWorkflowSteps(input.filter((step) => step.kind !== "land_local"));
   };
-  // A branch's repo file cannot replace the owner's PR Late gates or introduce executable prompts.
+  // A default-branch workflow may restrict PR Late publication. It cannot
+  // replace the mandatory steps or introduce executable prompts.
   if (!late && repoWorkflow && repoWorkflow.steps.length > 0) {
     const steps = byDeliveryMode(repoWorkflow.steps).map((step) => {
       if (step.kind !== "open_pr") return step;
@@ -826,9 +844,13 @@ export function resolveEffectiveProjectWorkflow(
       libraryChangedSinceOverride: false,
     };
   }
-  const steps = byDeliveryMode(profileSteps).map((step) => step.kind === "open_pr" && assignment?.openPrAuthority
-    ? withFactoryOpenPrAuthority(step, late && assignment.openPrAuthority === "auto_draft" ? "ask" : assignment.openPrAuthority)
-    : step);
+  const repoAllowsReady = !repoWorkflow?.steps.length
+    || factoryOpenPrAuthority(repoWorkflow.steps.find((step) => step.kind === "open_pr")) === "auto_ready";
+  const steps = byDeliveryMode(profileSteps).map((step) => {
+    if (step.kind !== "open_pr") return step;
+    if (late) return withFactoryOpenPrAuthority(step, ceiling === "auto_ready" && repoAllowsReady ? "auto_ready" : "ask");
+    return assignment?.openPrAuthority ? withFactoryOpenPrAuthority(step, assignment.openPrAuthority) : step;
+  });
 
   if (assignment?.override && assignment.override.steps.length > 0) {
     return {
@@ -977,12 +999,12 @@ function hasResumedGate(
   run: FactoryWorkflowRun | undefined,
   stepId: string,
   headOid: string | undefined,
+  scope?: FactoryPlannedStep["pauseScope"],
 ): boolean {
   const head = normalizedOid(headOid);
   if (!head || !run) return false;
-  const completion = findDoneRecord(run, stepId);
   return run.resumedGates.some((entry) => entry.stepId === stepId && normalizedOid(entry.headOid) === head
-    && (!completion?.policyKey || (entry.policyKey === completion.policyKey && entry.baseOid === completion.baseOid)));
+    && (scope ? entry.policyKey === scope.policyKey && entry.baseOid === scope.baseOid : !entry.policyKey));
 }
 
 /**
@@ -1036,13 +1058,14 @@ export function deriveLocalPrePrPlan(
       && doneRecord.policyKey === thread.policyKey && doneRecord.headOid === head
       && base && doneRecord.baseOid === base && !duplicate.has(step.id)
       && (!failureApplies || failed.stepId !== step.id)
-      && (step.kind !== "review" || (doneRecord.reviewedHeadOid === head
+      && (step.kind !== "review" || (doneRecord.reviewId?.trim() && doneRecord.reviewedHeadOid === head
         && thread.review.status !== "running" && thread.review.open === 0))
       && (step.kind !== "verify" || (doneRecord.reviewedHeadOid === head
         && proof?.claimId && proof.signature && proof.commands?.length
         && proof.commands.every((check) => check.exitCode === 0 && check.outputDigest)));
     const doneAtCurrentHead = Boolean(
-      doneRecord && head && normalizedOid(doneRecord.headOid) === head && clean && (!late || exact),
+      doneRecord && head && normalizedOid(doneRecord.headOid) === head && clean
+        && (late ? exact : !doneRecord.policyKey && !doneRecord.verification),
     );
     const badgeLabel = step.badge?.trim() || doneRecord?.badge?.trim();
     if (doneRecord && badgeLabel) {
@@ -1236,6 +1259,8 @@ export function deriveLocalPrePrPlan(
       ...(subLabel ? { subLabel } : {}),
       ...(blockedReason ? { blockedReason } : {}),
       ...(doneRecord && !doneAtCurrentHead ? { stale: true } : {}),
+      ...(late && status === "done" && step.gate === "pause" && base && thread.policyKey
+        ? { pauseScope: { baseOid: base, policyKey: thread.policyKey } } : {}),
       ...(badgeApplied ? { badgeApplied } : {}),
     });
 
@@ -1527,7 +1552,7 @@ export function disposeLocalThread(params: {
     && !isHeld
     && lastDoneBefore
     && lastDoneBefore.step.gate === "pause"
-    && !hasResumedGate(run, lastDoneBefore.step.id, headOid)
+    && !hasResumedGate(run, lastDoneBefore.step.id, headOid, lastDoneBefore.pauseScope)
   ) {
     return {
       lane: "needs_you",

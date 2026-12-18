@@ -618,3 +618,23 @@ it("indexes every thread workspace once for a fleet of distinct projects", () =>
   expect(projects.map((path) => lookup(`directory:${path}`).length)).toEqual(projects.map(() => 1));
   expect(visits).toBe(projects.length);
 });
+
+it("reads PR Late base and counts from the delivery ref despite a different editor merge base", async () => {
+  const git = vi.fn(async (_cwd: string, args: string[]) => {
+    if (args[0] === "rev-parse" && args.at(-1) === "refs/remotes/origin/main") return HEAD_B;
+    if (args[0] === "rev-list" && args.at(-1) === HEAD_B + "..." + HEAD_A) return "3\t4";
+    throw new Error("Unexpected Git read");
+  });
+  const thread = makeThread({ ahead: 1 });
+  thread.gitWorkingState = { ...thread.gitWorkingState!, baseBranch: "other" };
+  const items = await collectFactoryLocalItems({
+    listThreads: () => [thread, { ...thread, id: "t-2" }], hasActiveTurn: () => false, isLiveReviewRunning: () => false,
+    iterateThreadReviews: () => [], readWorkflowRun: () => undefined, readDeliveryBaseBranch: () => "main",
+    readWorkflowLibrary: () => ({ workflows: [], snippets: [], assignments: { [PROJECT_KEY]: { workflowId: "pr-late" } } }),
+    readProjectAutopilotMode: () => "semi_auto", projectLabel: () => "Fixture", readHeadOid: () => HEAD_A,
+    git, readDeliveryRemoteName: async () => "origin",
+  }, [PROJECT_KEY]);
+  expect(items).toHaveLength(2);
+  expect(items[0]?.git).toMatchObject({ baseTipCommit: HEAD_B, baseBehindCommitCount: 3, baseAheadCommitCount: 4 });
+  expect(git).toHaveBeenCalledTimes(2);
+});

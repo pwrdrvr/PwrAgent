@@ -118,3 +118,41 @@ it("fences concurrent claims and holds when the base moves during the final comm
   expect(results.map((entry) => entry.status)).toEqual(["blocked", "blocked"]);
   expect(checks.run).toHaveBeenCalledTimes(3);
 });
+
+it("widens when a same-named test belongs to an unrelated source directory", () => {
+  const tests = ["apps/desktop/src/main/__tests__/index.test.ts"];
+  expect(factoryLaunchCommands(scripts, ["packages/federation/src/pwf3/index.ts"], tests, [])[0]).toEqual(["test"]);
+  expect(factoryLaunchCommands(scripts, ["apps/desktop/src/main/index.ts"], tests, [])[0]).toEqual(["test", ...tests]);
+});
+
+it("blocks changed dependency boundary configuration", () => {
+  expect(() => factoryLaunchCommands(scripts, [".dependency-cruiser.cjs"], [], [])).toThrow("configuration");
+});
+
+it("widens if any changed test is absent from the current test inventory", () => {
+  expect(factoryLaunchCommands(scripts, ["deleted.test.ts", "a.test.ts"], ["a.test.ts"], [])[0]).toEqual(["test"]);
+});
+
+it("honors full-suite policy across whitespace variants", () => {
+  for (const command of ["pnpm  test", "pnpm\ttest"]) {
+    expect(factoryLaunchCommands(scripts, ["a.ts"], ["a.test.ts"], [command])[0]).toEqual(["test"]);
+  }
+});
+
+it("resolves the Windows pnpm shim to a trusted Node entry point without a shell", async () => {
+  const { windowsPnpmInvocation } = await import("../factory/factory-launch-checks");
+  const bin = "C:\\Program Files\\nodejs";
+  const cli = path.win32.join(bin, "node_modules", "corepack", "dist", "pnpm.js");
+  const files = new Set([bin + "\\pnpm.cmd", bin + "\\node.exe", cli]);
+  expect(windowsPnpmInvocation(bin, ["lint"], (name) => files.has(name)))
+    .toEqual({ command: bin + "\\node.exe", args: [cli, "lint"] });
+});
+
+it("does not send inspection stderr into the scheduler or SQLite on failure", async () => {
+  const { input, checks, open, file } = await fixture();
+  checks.inspect = async () => { throw new Error("Command failed: git show\nprivate fixture stderr"); };
+  const result = await open().advance(input);
+  expect(result.status).toBe("blocked");
+  expect(JSON.stringify(result)).not.toContain("private fixture");
+  expect(await readFile(file, "utf8")).toContain("private fixture stderr");
+});
