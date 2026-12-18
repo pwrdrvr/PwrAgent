@@ -29,11 +29,13 @@ export class WorkflowEventEndpoints {
   private origin?: string;
   private readonly routes = new Map<string, Route>();
   private readonly owners = new Map<string, Route>();
+  private readonly pairing = new Map<string, symbol>();
   private pending = 0;
 
   constructor(private readonly enabled: () => boolean, private readonly receive: Receive) {}
 
   stop() {
+    this.pairing.clear();
     this.owners.clear();
     this.routes.clear();
     this.origin = undefined;
@@ -55,6 +57,7 @@ export class WorkflowEventEndpoints {
     server.setTimeout(10000);
     this.server = server;
     this.opening = new Promise<void>((resolve, reject) => {
+      server.once("close", () => reject(new Error("Local event endpoint stopped")));
       server.on("error", () => {
         if (this.server === server) this.stop();
         reject(new Error("Could not start local event endpoint"));
@@ -73,15 +76,32 @@ export class WorkflowEventEndpoints {
     return this.opening;
   }
 
-  async configure(actor: WorkflowActor, action: unknown): Promise<WorkflowEventEndpoint> {
+  async configure(actor: WorkflowActor, action: unknown, authorize: () => Promise<void>): Promise<WorkflowEventEndpoint> {
     const scope = JSON.stringify([actor.backend, actor.threadId]);
-    if (action === "rotate") {
-      workflowCheck(this.enabled(), "event source unavailable");
+    if (action === "read") {
+      await authorize();
+      const route = this.owners.get(scope);
+      return route ? { enabled: true, url: this.origin + route.path } : { enabled: false };
+    }
+    if (action === "disable") {
+      // Revocation must still work after an Agent loses access. Fence even a
+      // first pairing that has not completed its permission check or bind.
+      this.pairing.delete(scope);
+      const route = this.owners.get(scope);
+      if (route) this.routes.delete(route.path);
+      this.owners.delete(scope);
+      if (!this.routes.size && !this.pairing.size) this.stop();
+      return { enabled: false };
+    }
+    workflowCheck(action === "rotate" && this.enabled(), "event endpoint unavailable");
+    workflowCheck(this.pairing.size < 64, "event pairing limit");
+    const token = Symbol();
+    this.pairing.set(scope, token);
+    try {
+      await authorize();
+      workflowCheck(this.pairing.get(scope) === token && this.enabled(), "event pairing cancelled");
       await this.listen();
-      if (!this.enabled() || !this.origin) {
-        if (!this.routes.size) this.stop();
-        throw new Error("Local event endpoint unavailable");
-      }
+      workflowCheck(this.pairing.get(scope) === token && this.enabled() && this.origin, "event pairing cancelled");
       workflowCheck(this.owners.has(scope) || this.routes.size < 64, "event endpoint limit");
       const old = this.owners.get(scope);
       if (old) this.routes.delete(old.path);
@@ -89,16 +109,10 @@ export class WorkflowEventEndpoints {
       this.owners.set(scope, route);
       this.routes.set(route.path, route);
       return { enabled: true, url: this.origin + route.path, signingKey: "whsec_" + route.key.toString("base64") };
+    } finally {
+      if (this.pairing.get(scope) === token) this.pairing.delete(scope);
+      if (!this.routes.size && !this.pairing.size) this.stop();
     }
-    const route = this.owners.get(scope);
-    if (action === "read") return route ? { enabled: true, url: this.origin + route.path } : { enabled: false };
-    workflowCheck(action === "disable", "event endpoint action");
-    if (route) {
-      this.routes.delete(route.path);
-      this.owners.delete(scope);
-      if (!this.routes.size) this.stop();
-    }
-    return { enabled: false };
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse) {

@@ -122,9 +122,10 @@ function jira(body: WorkflowData) {
   const assignment = changes.find(item => item.field === "assignee");
   const transition = changes.find(item => item.field === "status");
   const events = [];
-  if (assignment && (Object.hasOwn(assignment, "toString") && assignment["toString"] || assignment.to)) {
+  const assigned = assignment && Object.hasOwn(assignment, "toString") ? assignment["toString"] : assignment?.to;
+  if (assignment && assigned) {
     events.push({ eventName: "jira.issue.assigned", payload: {
-      ...base, action: "assigned", assigned_to: (Object.hasOwn(assignment, "toString") ? assignment["toString"] : undefined) ?? assignment.to,
+      ...base, action: "assigned", assigned_to: assigned,
       assigned_to_account_id: assignment.to, previous_assignee: assignment.fromString ?? assignment.from,
     } });
   }
@@ -147,24 +148,6 @@ function adapt(provider: unknown, body: WorkflowData): { eventName: string; payl
   }
 }
 
-function normalize(name: string, data: WorkflowData) {
-  if (name.startsWith("app.row.") || name === "swarm:task.updated") {
-    const task = name === "swarm:task.updated";
-    const key = task ? "taskId" : "id";
-    const rowId = data.rowId ?? data[key];
-    const op = name.split(".").at(-1);
-    workflowCheck((data.op === undefined || data.op === op) && (data[key] === undefined || data[key] === rowId),
-      "row identity");
-    const payload: WorkflowData = { ...data, rowId, op, [key]: rowId };
-    if (task) {
-      payload.status ??= record(payload.after).status;
-      payload.model = "swarm:task";
-    }
-    return Object.fromEntries(Object.entries(payload).filter(([k, v]) => v !== null || (k !== "before" && k !== "after")));
-  }
-  return data;
-}
-
 export function deliveries(raw: unknown, id: string): WorkflowEventDelivery[] {
   const envelope = workflowObject(raw, ["provider", "payload", "headers", "eventName"]);
   const { provider, eventName, headers } = envelope;
@@ -175,7 +158,7 @@ export function deliveries(raw: unknown, id: string): WorkflowEventDelivery[] {
     workflowCheck(typeof name === "string", "event name");
     const sample = eventSample({
       eventName: name, ...(headers !== undefined && { headers }),
-      payload: provider === undefined ? normalize(name, payload)
+      payload: provider === undefined ? payload
         : Object.fromEntries(Object.entries(payload).filter(([, value]) => value != null)),
     });
     const fingerprint = createHash("sha256").update(JSON.stringify([name, id])).digest("hex");

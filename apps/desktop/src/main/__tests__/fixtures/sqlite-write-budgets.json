@@ -10,6 +10,7 @@
   "workflow-read-backoff": {"commits": 5, "note": "Admit one failed read and persist its retry time", "observedWalBytes": 86520, "rowsChanged": 7, "statements": 7},
   "workflow-wait-ignored": {"commits": 0, "note": "Ignore foreign, malformed and replayed deliveries", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "workflow-wait-delivery": {"commits": 3, "note": "Consume a signed event once and validate its result", "observedWalBytes": 57680, "rowsChanged": 7, "statements": 7},
+  "workflow-catalog-preview": {"commits": 0, "note": "Desktop preview of an unsaved rule and sample", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "workflow-catalog-cooldown": {"commits": 0, "note": "Cooldown survives owner restart", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "workflow-catalog-run": {"commits": 3, "note": "Signed duplicate pair, one predicate run", "observedWalBytes": 61800, "rowsChanged": 6, "statements": 6},
   "workflow-catalog-setup": {"commits": 1, "note": "Bind two overlapping signed rules", "observedWalBytes": 16480, "rowsChanged": 3, "statements": 3},

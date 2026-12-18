@@ -74,6 +74,11 @@ it("pairs only on desktop, tests through MCP, claims once through loopback and k
     const preview = await app.call("workflow_setup", { ...bind, action: "preview", sample });
     expect(preview.structuredContent).toMatchObject({ revision: 0, eventTest: { matched: true, index: 0, inputs: ["issue"] } });
     expect(JSON.stringify(preview)).not.toContain('"id":42');
+    const { writes: dry } = await measureSqliteWrites(async () => {
+      const result = await app.owner.desktop({ operation: "workflow_setup", actor, args: { ...bind, action: "preview", sample } });
+      expect(result).toMatchObject({ revision: 0, eventTest: { matched: true, index: 0, inputs: ["issue"] } });
+    });
+    expectSqliteWriteBudget({ scenario: "workflow-catalog-preview", note: "Desktop preview of an unsaved rule and sample", writes: dry });
     const { writes: setup } = await measureSqliteWrites(async () => {
       expect((await app.call("workflow_setup", bind)).structuredContent).toMatchObject({ revision: 1 });
     });
@@ -132,5 +137,26 @@ it("pairs only on desktop, tests through MCP, claims once through loopback and k
     app.close();
     vi.unstubAllEnvs();
     removeTempStateDbDir(tempDir);
+  }
+});
+
+it("disable wins over a pairing request still awaiting the Agent permission check", async () => {
+  const pending = Promise.withResolvers<string>();
+  const host = {
+    resolveAgentCallerExecutionMode: () => pending.promise,
+    getThreadAgentMetadata: async () => ({}),
+  } as unknown as DesktopBackendRegistry;
+  const store = { pendingTasks: () => [], recover: () => [] } as unknown as WorkflowGraphStore;
+  const owner = new WorkflowService(host, async () => ({ state: "satisfied" }), () => false, String, store, {} as ScriptService);
+  owner.start({ available: () => true, changed: () => {} });
+  const command = (action: string) => owner.desktop({ operation: "workflow_event_endpoint", actor, args: { action } });
+  try {
+    const opening = command("rotate");
+    await command("disable");
+    pending.resolve("full-access");
+    await expect(opening).rejects.toThrow();
+    expect(await command("read")).toEqual({ enabled: false });
+  } finally {
+    owner.stop();
   }
 });

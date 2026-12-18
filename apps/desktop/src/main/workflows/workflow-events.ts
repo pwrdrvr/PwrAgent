@@ -3,7 +3,6 @@ import { workflowCheck, workflowNumber, workflowObject, workflowTypedValue, type
 import {
   workflowEventKey, workflowForgeStockEvents, type WorkflowEventRule, type WorkflowInbound, type WorkflowPreview,
 } from "@pwragent/shared/workflow-setup";
-
 import { checkCatalogRule } from "./workflow-event-match";
 
 const inboundFields = ["platform", "connectionId", "conversationId", "actorId", "text", "id"];

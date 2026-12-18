@@ -4,8 +4,24 @@ import type { WorkflowActor, WorkflowRun } from "@pwragent/owner-core/workflow-g
 import type {
   WorkflowBinding, WorkflowForgeBinding, WorkflowForgeEvent, WorkflowForgeMatch, WorkflowSetup,
 } from "@pwragent/shared/workflow-setup";
+import type { WorkflowCatalogRule } from "@pwragent/shared/workflow-event-catalog";
 import { workflowEventKey, type WorkflowEventRule } from "@pwragent/shared/workflow-setup";
 import type { StateDb } from "./state-db";
+
+function filterKey(rule: WorkflowCatalogRule) {
+  const alternatives = (value: unknown) => Array.isArray(value) ? [...new Set(value.map(canonicalJson))].sort() : [canonicalJson(value)];
+  const headers = Object.entries(rule.filter?.headers ?? {}).map(([key, value]) => [key.toLowerCase(), alternatives(value)]);
+  const body = Object.entries(rule.filter?.body ?? {}).map(([key, value]) => [key, alternatives(value)]);
+  const match = { ...rule.match };
+  for (const key of ["repo", "status", "assignee", "project", "label"] as const) {
+    if (match[key]) match[key] = match[key].trim().toLowerCase();
+  }
+  return canonicalJson({
+    ...match, changed: match.changed?.slice().sort(), schema: rule.schema,
+    filter: { headers: Object.fromEntries(headers), body: Object.fromEntries(body) },
+    headers: Object.fromEntries(Object.entries(rule.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])),
+  });
+}
 
 export type WorkflowDelivery = {
   scope: string;
@@ -92,11 +108,7 @@ export class WorkflowSetupStore {
         WHERE scope = ? AND slug = ? AND source = ? AND fingerprint = ?`).get(scope, slug, rule.kind, fingerprint)) return;
       // Reordering or editing inputs must not reset a filter's cooldown.
       // Keep source fingerprints workflow-wide even across overlapping filters.
-      const prefix = rule.kind === "event"
-        ? canonicalJson({
-          ...rule.match, changed: rule.match?.changed?.slice().sort(), schema: rule.schema,
-          headers: Object.fromEntries(Object.entries(rule.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])),
-        })
+      const prefix = rule.kind === "event" ? filterKey(rule)
         : rule.kind === "inbound_message" ? rule.prefix ?? "" : "";
       const ruleKey = createHash("sha256").update(JSON.stringify([selector, prefix])).digest();
       if (rule.cooldownMs && db.prepare(`SELECT 1 FROM workflow_event_claims

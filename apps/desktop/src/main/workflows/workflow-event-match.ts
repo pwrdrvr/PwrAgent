@@ -38,6 +38,31 @@ function headers(raw: unknown) {
   return result;
 }
 
+function checkFilter(raw: unknown) {
+  const filter = workflowObject(raw, ["body", "headers"]);
+  const metadata = fields(filter.headers);
+  const body = fields(filter.body);
+  workflowCheck(metadata.length || body.length, "empty delivery filter");
+  const names = new Set<string>();
+  for (const [key, expected] of metadata) {
+    const values = Array.isArray(expected) ? expected : [expected];
+    workflowCheck(values.length > 0 && values.length <= 32 && values.every(text)
+      && !names.has(key.toLowerCase()), "header alternatives");
+    headers({ [key]: values[0] });
+    names.add(key.toLowerCase());
+  }
+  for (const [path, expected] of body) {
+    const values = Array.isArray(expected) ? expected : [expected];
+    workflowCheck(validWorkflowEventPath(path) && values.length > 0 && values.length <= 32
+      && values.every(value => value === null || typeof value === "boolean" || Number.isFinite(value)
+        || typeof value === "string" && value.length <= 512), "body alternatives");
+  }
+}
+
+function accepts(actual: unknown, expected: unknown) {
+  return Array.isArray(expected) ? expected.includes(actual) : expected === actual;
+}
+
 function bounded(value: unknown, depth = 0) {
   workflowCheck(depth <= 12, "event depth");
   if (typeof value === "string") {
@@ -58,7 +83,7 @@ function bounded(value: unknown, depth = 0) {
 const types = ["string", "boolean", "number", "array", "object"];
 
 export function checkCatalogRule(rule: WorkflowData, graph: WorkflowGraph) {
-  workflowObject(rule, ["kind", "eventName", "enabled", "input", "cooldownMs", "mapping", "match", "schema", "headers"]);
+  workflowObject(rule, ["kind", "eventName", "enabled", "input", "cooldownMs", "mapping", "match", "schema", "headers", "filter"]);
   const { name, fields: catalog } = definition(rule.eventName);
   const custom = name === "webhook";
   const row = name.startsWith("app.row.");
@@ -79,6 +104,7 @@ export function checkCatalogRule(rule: WorkflowData, graph: WorkflowGraph) {
     }
   }
   headers(rule.headers);
+  if (rule.filter !== undefined) checkFilter(rule.filter);
   workflowCheck(custom || rule.schema === undefined, "schema only applies to webhooks");
   const schema = Object.fromEntries(fields(rule.schema));
   for (const [path, type] of Object.entries(schema)) {
@@ -101,10 +127,30 @@ export function checkCatalogRule(rule: WorkflowData, graph: WorkflowGraph) {
   bounded(rule);
 }
 
+function normalize(name: string, data: WorkflowData) {
+  if (name.startsWith("app.row.") || name === "swarm:task.updated") {
+    const task = name === "swarm:task.updated";
+    const key = task ? "taskId" : "id";
+    const rowId = data.rowId ?? data[key];
+    const op = name.split(".").at(-1);
+    workflowCheck((data.op === undefined || data.op === op) && (data[key] === undefined || data[key] === rowId),
+      "row identity");
+    const payload: WorkflowData = { ...data, rowId, op, [key]: rowId };
+    if (task) {
+      payload.status ??= payload.after && workflowObject(payload.after).status;
+      workflowCheck(!payload.after || workflowObject(payload.after).status === payload.status, "task status");
+      workflowCheck(payload.model === undefined || payload.model === "swarm:task", "task model");
+      payload.model = "swarm:task";
+    }
+    return Object.fromEntries(Object.entries(payload).filter(([k, v]) => v !== null || (k !== "before" && k !== "after")));
+  }
+  return data;
+}
+
 export function eventSample(raw: unknown): WorkflowEventSample {
   const sample = workflowObject(raw, ["eventName", "payload", "headers"]);
   const { name, fields, required } = definition(sample.eventName);
-  const payload = workflowObject(sample.payload, name === "webhook" ? undefined : Object.keys(fields));
+  const payload = normalize(name, workflowObject(sample.payload, name === "webhook" ? undefined : Object.keys(fields)));
   bounded(sample);
   workflowCheck(Buffer.byteLength(JSON.stringify(sample)) <= 65536, "event size");
   for (const key of required) workflowCheck(Object.hasOwn(payload, key), "missing event field " + key);
@@ -139,18 +185,25 @@ export function catalogMatches(rule: WorkflowCatalogRule, event: WorkflowEventSa
   for (const [key, value] of Object.entries(rule.headers ?? {})) {
     if (event.headers?.[key.toLowerCase()] !== value) return false;
   }
+  for (const [key, expected] of Object.entries(rule.filter?.headers ?? {})) {
+    if (!accepts(event.headers?.[key.toLowerCase()], expected)) return false;
+  }
+  for (const [path, expected] of Object.entries(rule.filter?.body ?? {})) {
+    if (!accepts(workflowEventValue(payload, path), expected)) return false;
+  }
   for (const [key, type] of Object.entries(rule.schema ?? {})) {
     const value = workflowEventValue(payload, key);
     if (value == null || (Array.isArray(value) ? "array" : typeof value) !== type) return false;
   }
-  for (const [key, value] of Object.entries(rule.match ?? {})) {
+  const match = rule.match;
+  for (const [key, value] of Object.entries(match ?? {})) {
     if (key === "where") {
-      if (!workflowEventWhere(payload, rule.match!.where!)) return false;
+      if (!workflowEventWhere(payload, match!.where!)) return false;
     } else if (key === "appId" || key === "model") {
       if (payload[key] !== value) return false;
     } else if (key === "changed") {
       const changed = new Set(payload.changed as string[] | undefined);
-      if (!rule.match!.changed!.some(column => changed.has(column))) return false;
+      if (!match!.changed!.some(column => changed.has(column))) return false;
     } else {
       const actual = candidates(payload, key);
       if (!Array.isArray(actual) || typeof value !== "string"

@@ -20,6 +20,10 @@ const trigger = {
   properties: {
     kind: { type: "string", enum: ["turn_completed", "inbound_message", "event"] },
     enabled: { type: "boolean" }, input: data, cooldownMs: { type: "integer", minimum: 0, maximum: 604800000 },
+    filter: { type: "object", additionalProperties: false, properties: {
+      body: { ...data, description: "JSON dot paths to exact scalars or lists of accepted scalars." },
+      headers: { ...data, description: "Signed header names to exact strings or lists of accepted strings." },
+    } },
     eventName, headers: strings, mapping: { type: "object", additionalProperties: { type: "string" } },
     schema: { type: "object", maxProperties: 32,
       additionalProperties: { type: "string", enum: ["string", "number", "boolean", "array", "object"] } },

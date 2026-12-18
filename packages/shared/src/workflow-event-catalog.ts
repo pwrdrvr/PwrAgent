@@ -1,6 +1,7 @@
 import { isSecretFieldName } from "./secret-field-names";
 
 export type WorkflowEventFields = Record<string, "string" | "boolean" | "number" | "array" | "object">;
+type Scalar = string | number | boolean | null;
 export type WorkflowCatalogRule = {
   kind: "event";
   eventName: string;
@@ -19,6 +20,10 @@ export type WorkflowCatalogRule = {
     where?: Record<string, unknown>;
   };
   headers?: Record<string, string>;
+  filter?: {
+    body?: Record<string, Scalar | Scalar[]>;
+    headers?: Record<string, string | string[]>;
+  };
   schema?: WorkflowEventFields;
   mapping?: Record<string, string>;
 };

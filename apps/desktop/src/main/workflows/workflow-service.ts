@@ -294,6 +294,7 @@ export class WorkflowService {
   private async dispatchEvents(selector: string, fingerprint: string, enabled: () => boolean,
     clock: () => number, source?: WorkflowActor, message?: WorkflowInbound, event?: WorkflowEventDelivery) {
     const rows = this.store.setup.eventCandidates(selector, source);
+    let failed = false;
     for (const row of rows) {
       try {
         if (!enabled()) return;
@@ -317,10 +318,11 @@ export class WorkflowService {
         });
         if (run) this.launch(run, engine);
       } catch {
-        if (event) throw new Error("Workflow event not admitted");
+        failed = true;
         log.warn("Workflow event not admitted");
       }
     }
+    if (event && failed) throw new Error("Workflow event not admitted");
   }
 
   readonly schedules = {
@@ -395,9 +397,7 @@ export class WorkflowService {
         && typeof actor.threadId === "string" && actor.threadId.trim(), "local Agent");
       workflowObject(args, ["action"]);
       const owner = { backend: actor.backend, threadId: actor.threadId, turnId: randomUUID() };
-      // Revocation must still work after an Agent loses access.
-      if (args.action !== "disable") await this.authorize(owner);
-      return this.endpoints.configure(owner, args.action);
+      return this.endpoints.configure(owner, args.action, () => this.authorize(owner));
     }
     if (operation === "workflow_pr_runs") {
       workflowCheck(!this.stopped && typeof args.prKey === "string" && args.prKey.length <= 2048, "PR key");
@@ -440,7 +440,9 @@ export class WorkflowService {
   readonly handle: WorkflowHandler = async (operation, args, caller) => {
     workflowCheck(!this.stopped, "owner stopped");
     // Retry a failed terminal write on demand if SQLite was also unavailable.
-    for (const id of this.pending.keys()) this.reconcile(id);
+    if (operation !== "workflow_setup" || !["read", "catalog", "validate", "preview"].includes(String(args.action))) {
+      for (const id of this.pending.keys()) this.reconcile(id);
+    }
     const actor = { backend: caller.backend, threadId: caller.threadId, turnId: caller.turnId ?? randomUUID() };
     const version = args.version === undefined ? undefined : workflowNumber(args.version);
     const id = args.runId as string;
