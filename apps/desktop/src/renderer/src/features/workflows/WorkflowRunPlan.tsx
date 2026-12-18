@@ -12,6 +12,9 @@ function StepPlan({ row }: { row: WorkflowRunPreview["rows"][number] }) {
       <small>Source <code>{script.sourceHash}</code></small>
     </>}
     {!!row.tools?.length && <p>Tools · {row.tools.join(", ")}</p>}
+    {row.service && <p>Service action · {row.service.action ?? "Resolved at run time"}
+      {row.service.objectVersion !== undefined && " · Writes object state v" + row.service.objectVersion}</p>}
+    {row.retry && <p>Up to {row.retry.maxAttempts} attempts · {row.retry.backoff} backoff · {row.retry.delayMs} ms initial delay</p>}
     {!!row.denied?.length && <p>Blocked by role · {row.denied.join(", ")}</p>}
     {row.tools?.includes("call_mcp_tool") && <p>Connector calls require a live Agent turn.</p>}
     {row.worker && <p>Worker · {row.worker}</p>}

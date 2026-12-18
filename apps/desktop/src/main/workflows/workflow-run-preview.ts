@@ -4,6 +4,7 @@ import type { WorkflowGraph, WorkflowAction } from "@pwragent/shared/workflow-gr
 import type { WorkflowRunPreview, WorkflowValues } from "@pwragent/shared/workflow-setup";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { ScriptService } from "../scripts/script-service";
+import { checkWorkflowCapabilities } from "../scripts/script-steps";
 
 type Row = WorkflowRunPreview["rows"][number];
 type ResolveScript = Awaited<ReturnType<ScriptService["previewResolver"]>>;
@@ -84,7 +85,7 @@ export async function previewWorkflowRun(
     ? field(value.slice(7)) : undefined;
   for (const node of graph.nodes) {
     const action = node.type === "foreach" ? node.action : node;
-    const row: Row = { node: node.id };
+    const row: Row = { node: node.id, retry: node.retry };
     const unavailable: string[] = [];
     if (action.type === "script") {
       const { slug, pin } = action;
@@ -102,6 +103,22 @@ export async function previewWorkflowRun(
       else {
         const { manifest, revision, scope } = script;
         row.script = { slug, scope, revision, pinned: !!pin, version: manifest.version, sourceHash: manifest.sourceHash };
+        try {
+          checkWorkflowCapabilities(manifest, !!pin?.revision, action.inference === "bounded");
+        } catch {
+          unavailable.push("Script capabilities");
+        }
+        if (manifest.services) {
+          const { actions, objectVersion } = manifest.services;
+          const name = action.args?.action;
+          const dynamic = typeof name === "string" && name.startsWith("$");
+          const method = actions.find(item => item.name === name && item.expose?.includes("workflow"));
+          row.service = { action: method?.name, objectVersion };
+          if (script.inactive) unavailable.push("Inactive service revision");
+          else if (!pin?.revision || (!method && !dynamic) || (objectVersion !== undefined) !== (action.args?.key !== undefined)) {
+            unavailable.push("Service action");
+          }
+        }
         row.tools = [...manifest.capabilities.tools ?? []];
         if (manifest.capabilities.decisions) row.tools.push("decisions_invoke");
         if (manifest.capabilities.scripts) row.tools.push("script_run");

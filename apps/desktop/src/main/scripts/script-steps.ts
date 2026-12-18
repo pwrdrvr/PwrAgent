@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { permitsScriptTool, type ScriptCaller } from "@pwragent/owner-core/script-runtime";
 import { parseOpenAIDecisionInputSchema, validateOpenAIDecisionInput } from "@pwragent/shared/openai-decisions";
-import type { ScriptCapabilities, ScriptData, ScriptRunRecord, ScriptStepReceipt, ScriptSteps } from "@pwragent/shared/scripts";
+import type { ScriptCapabilities, ScriptData, ScriptManifest, ScriptRunRecord, ScriptStepReceipt, ScriptSteps } from "@pwragent/shared/scripts";
+import { checkWorkflowTool } from "@pwragent/shared/workflow-graph";
 import type { ScriptJournal } from "../workflows/workflow-script-journal";
 import type { GuestOperation, ScriptOperation } from "./script-bridge";
 import { callError } from "./script-dispatch";
@@ -28,6 +29,17 @@ function object(value: unknown): ScriptData {
 
 export function taskOperation(name: unknown) {
   return name === "workflow_task_start" || name === "workflow_task_get" || name === "workflow_task_cancel";
+}
+
+export function checkWorkflowCapabilities(manifest: ScriptManifest, journaled: boolean, bounded: boolean) {
+  const { agentPrompt, decisions, tools } = manifest.capabilities;
+  for (const name of tools ?? []) {
+    // Service actions commit through their own migration and object session.
+    // They never receive the enclosing graph's labeled task journal.
+    if (!manifest.services && journaled && taskOperation(name) && (name !== "workflow_task_start" || bounded)) continue;
+    checkWorkflowTool(name);
+  }
+  if ((agentPrompt || decisions) && !bounded) throw new Error("Workflow scripts must be deterministic");
 }
 
 // Use the same bounded schema subset as script inputs. Treat model output as

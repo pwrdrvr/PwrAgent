@@ -157,6 +157,8 @@ export type WorkflowRunPreview = {
   rows: {
     node: string;
     script?: Required<ScriptPin> & { slug: string; pinned: boolean };
+    service?: { action?: string; objectVersion?: number };
+    retry?: import("./workflow-graph").WorkflowRetry;
     tools?: string[];
     denied?: string[];
     template?: string;

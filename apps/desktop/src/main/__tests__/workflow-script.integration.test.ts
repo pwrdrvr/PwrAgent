@@ -179,6 +179,32 @@ it.each([
   expect(name === "notify_operator" ? f.notice : f.comment).toHaveBeenCalledOnce();
 });
 
+it("does not lend the graph journal's task grant to a separately committed service action", async () => {
+  const f = fixture();
+  const schema = { type: "object", properties: {}, additionalProperties: false };
+  const published = await f.call("script_upsert", {
+    slug: "service", scope: "agent", capabilities: { tools: ["workflow_task_start"] },
+    services: { actions: [{ name: "delegate", inputSchema: schema, outputSchema: schema, expose: ["workflow"] }] },
+    source: `export default async function(ctx) {
+      await ctx.step.agentTask("dispatch", { task: "Test", waitForCompletion: false });
+      return { value: {} };
+    }`,
+  });
+  const ref = { slug: "invoke-method", version: 1 };
+  await f.call("workflow_upsert", { graph: {
+    ...ref, id: ref.slug, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
+    nodes: [{ id: "call", type: "script", slug: "service", pin: { scope: "agent", revision: published.revision },
+      inference: "bounded", args: { action: "delegate", args: {} }, timeoutMs: 5000 }],
+    edges: [{ from: "call", port: "ok", exit: "done" }],
+  } });
+  const { id } = await f.call("workflow_trigger", ref);
+  await vi.waitFor(() => expect(f.current().store.load(actor, String(id)).status).not.toBe("running"));
+  expect(f.handoff).not.toHaveBeenCalled();
+  expect(f.current().store.load(actor, String(id)).status).toBe("failed");
+  expect(await f.current().workflows.desktop({ actor, operation: "workflow_run_preview", args: { ...ref, setupRevision: 0 } }))
+    .toMatchObject({ rows: [{ unavailable: ["Script capabilities"] }] });
+});
+
 it("checks the labeled result before a keyed action and authorized notification and Forge dispatch", async () => {
   const f = fixture();
   const child = await f.call("script_upsert", {
@@ -222,7 +248,7 @@ it("checks the labeled result before a keyed action and authorized notification 
   const inspect = () => f.current().scripts.services(actor, { ...target, op: "inspect", key: "sample" });
   const preview = await service.desktop({ actor, operation: "workflow_run_preview", args: { ...ref, setupRevision: 0 } });
   expect(preview).toMatchObject({ rows: [
-    { script: { ...pin, pinned: true } }, { script: { ...target, pinned: true } },
+    { script: { ...pin, pinned: true } }, { script: { ...target, pinned: true }, service: { action: "count", objectVersion: 1 } },
     { tools: ["notify_operator"] }, { tools: ["add_issue_comment"] },
   ] });
   async function run(issue: number, status: string) {
@@ -241,6 +267,9 @@ it("checks the labeled result before a keyed action and authorized notification 
   expect(f.notice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ operation: "notify_operator" }));
   expect(f.comment).toHaveBeenCalledExactlyOnceWith("add_issue_comment", { number: 17, body: "Checked" },
     expect.objectContaining({ threadId: actor.threadId }));
+  await f.call("script_upsert", { slug: target.slug, scope: "agent", capabilities: {}, source: "export default function() { return {}; }" });
+  expect(await f.current().workflows.desktop({ actor, operation: "workflow_run_preview", args: { ...ref, setupRevision: 0 } }))
+    .toMatchObject({ rows: [{}, { unavailable: ["Inactive service revision"] }, {}, {}] });
 });
 
 it("runs the private pin with desktop setup after reopening and shares its cursor with the replacement", async () => {

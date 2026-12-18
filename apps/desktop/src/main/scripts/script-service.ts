@@ -3,7 +3,7 @@ import { ScriptServicesController, type ActionSession } from "./script-services"
 import { ModelStartRefused } from "@pwragent/owner-core/ordered-model-dispatch";
 import { withModelProviderSlot } from "../model-provider-slot";
 import { parseFactorySelection, parseTurnRouteContext, type TurnRouteDecision } from "@pwragent/shared/turn-routing";
-import { checkWorkflowTool, type WorkflowNode } from "@pwragent/shared/workflow-graph";
+import type { WorkflowNode } from "@pwragent/shared/workflow-graph";
 import type { WorkflowConnector } from "@pwragent/shared/workflow-setup";
 import { pinnedConnectors } from "./script-connectors";
 import { randomUUID } from "node:crypto";
@@ -33,7 +33,7 @@ import { CiReadCache, mergeCiVerdict } from "./ci-read-cache";
 import { builtinScripts } from "./builtin-scripts";
 import { compileScript } from "./script-worker";
 import type { ScriptJournal } from "../workflows/workflow-script-journal";
-import { taskOperation } from "./script-steps";
+import { checkWorkflowCapabilities } from "./script-steps";
 import { runScript, runScriptFixture } from "./script-runner";
 
 type Host = Pick<DesktopBackendRegistry, "assignedAgents" | "getThreadAgentMetadata" | "resolveThreadFileAccessRoots"
@@ -188,7 +188,8 @@ export class ScriptService {
     const { root, access } = await this.location(actor, "script_get");
     return (slug: string, pin?: ScriptPin) => {
       const { scope, revision, manifest } = this.registry.get(slug, root, pin, access, true);
-      return { scope, revision, manifest };
+      const inactive = !!manifest.services && this.registry.get(slug, root, { scope }, access).revision !== revision;
+      return { scope, revision, manifest, inactive };
     };
   }
 
@@ -222,18 +223,14 @@ export class ScriptService {
     // A Forge binding identifies an event. It cannot grant file access.
     const root = forge ? location.roots.find(path => path === project) : location.root;
     const script = this.registry.get(slug, root, pin, location.access, true);
-    const { agentPrompt, decisions, tools } = script.manifest.capabilities;
+    const { decisions, tools } = script.manifest.capabilities;
     if (capabilityFree && (!pin?.revision || Object.values(script.manifest.capabilities).some(value =>
       Array.isArray(value) ? value.length : !!value))) throw new Error("Message scripts must have no capabilities");
     const grants = journal?.recovering ? this.host.assignedAgents?.store.tools(actor) : undefined;
     if (grants && ((decisions && !grants.includes("decisions_invoke"))
       || (script.manifest.capabilities.scripts && !grants.includes("script_run"))
       || tools?.some(name => !grants.includes(name)))) throw new ScriptToolError("CAPABILITY_DENIED");
-    for (const name of tools ?? []) {
-      if (journal && taskOperation(name) && (name !== "workflow_task_start" || reportSpend)) continue;
-      checkWorkflowTool(name);
-    }
-    if ((agentPrompt || decisions) && !reportSpend) throw new Error("Workflow scripts must be deterministic");
+    checkWorkflowCapabilities(script.manifest, !!journal, !!reportSpend);
     if (script.manifest.services) {
       if (!pin?.revision || (script.scope !== "agent" && script.scope !== "profile")
         || capabilityFree || project !== location.project
