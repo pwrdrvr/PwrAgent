@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { once } from "node:events";
 import WebSocket from "ws";
+import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
 import { bindSocket, subprotocol } from "@pwragent/federation/pwf3-transport/ws-carrier";
@@ -388,6 +389,10 @@ it("keeps retrying a linked gateway through transient problems and says why", as
 it("notes a likely build mismatch only for a paired phone that broke the session role exchange", async () => {
   const attach = vi.spyOn(FederationGatewayWebSocketServer.prototype, "attachPhone");
   await prepare();
+  state.saved = {
+    host: randomUUID(), hostname, privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem,
+    gateway: { applicationId: "app", audience: "aud", team: setup.teamDomain }, devices: [{ key: "a", send: false }],
+  };
   const service = getManagedConnect();
   await service.run({ action: "connect-gateway" });
   const closed = (session: Pick<Session, "peer" | "peerRole" | "closeCode">) => {
@@ -415,11 +420,127 @@ it("notes a likely build mismatch only for a paired phone that broke the session
   closed({ peer: "device-a", peerRole: undefined, closeCode: violation });
   expect(service.status.compatibility).toBeDefined();
   const handle = attach.mock.calls[0][1].handle as (...args: unknown[]) => Promise<void>;
-  await handle({ streamId: 1, lane: 1, frameType: 0, flags: 0 }, new AbortController().signal, {}).catch(() => {});
+  await handle({ streamId: 1, lane: 1, frameType: 0, flags: 0 }, new AbortController().signal, { peer: "device-a" })
+    .catch(() => {});
   expect(service.status.compatibility).toBeUndefined();
   // Unlinking discards the evidence along with the link.
   closed({ peer: "device-a", peerRole: undefined, closeCode: violation });
   await service.run({ action: "connect-unlink" });
   expect(service.status).toMatchObject({ linked: false, state: "off" });
   expect(service.status.compatibility).toBeUndefined();
+});
+
+type Phone = "a" | "b";
+type PhoneStep =
+  | { kind: "close"; phone: Phone; outcome: "mismatch" | "dropped" | "compatible" }
+  | { kind: "request"; phone: Phone }
+  | { kind: "revoke"; phone: Phone }
+  | { kind: "setup-failure" }
+  | { kind: "repair" }
+  | { kind: "unlink" };
+
+const phone = fc.constantFrom<Phone>("a", "b");
+const phoneStep: fc.Arbitrary<PhoneStep> = fc.oneof(
+  fc.record({ kind: fc.constant("close" as const), phone,
+    outcome: fc.constantFrom("mismatch" as const, "dropped" as const, "compatible" as const) }),
+  fc.record({ kind: fc.constant("request" as const), phone }),
+  fc.record({ kind: fc.constant("revoke" as const), phone }),
+  fc.constant({ kind: "setup-failure" as const }),
+  fc.constant({ kind: "repair" as const }),
+  fc.constant({ kind: "unlink" as const }),
+);
+
+/**
+ * Replays phone sessions, revokes, setup failures and unlinks against the real
+ * service. The note is evidence about one phone: it shows while Connect is
+ * online and a phone still paired last broke the role exchange, and no other
+ * phone's session or request speaks for it.
+ */
+async function replayPhones(steps: PhoneStep[]) {
+  const attach = vi.spyOn(FederationGatewayWebSocketServer.prototype, "attachPhone");
+  const keys = { a: Buffer.alloc(32, 1).toString("base64url"), b: Buffer.alloc(32, 2).toString("base64url") };
+  state.saved = {
+    host: randomUUID(), hostname, privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem,
+    gateway: { applicationId: "app", audience: "aud", team: setup.teamDomain },
+    devices: [{ key: keys.a, send: false }, { key: keys.b, send: false }],
+  };
+  const model = { linked: true, online: true, paired: new Set<Phone>(["a", "b"]), mismatched: new Set<Phone>() };
+  const service = getManagedConnect();
+  try {
+    await service.run({ action: "restore" });
+    for (const [index, step] of steps.entries()) {
+      const options = attach.mock.lastCall?.[1];
+      if (step.kind === "close" || step.kind === "request") {
+        // Only a paired phone reaches an online Connect.
+        if (!model.online || !options || !model.paired.has(step.phone)) continue;
+        const peer = "device-" + keys[step.phone];
+        if (step.kind === "request") {
+          await options.handle({ streamId: 1, lane: 1, frameType: 0, flags: 0 } as never,
+            new AbortController().signal, { peer } as Session).catch(() => {});
+          model.mismatched.delete(step.phone);
+        } else {
+          options.closed?.({
+            peer, peerRole: step.outcome === "compatible" ? Pwf3PeerRole.client : undefined,
+            closeCode: step.outcome === "dropped" ? WireErrorCode.ERR_PEER_DISCONNECTED : WireErrorCode.ERR_PROTOCOL_VIOLATION,
+          } as Session);
+          if (step.outcome === "mismatch") model.mismatched.add(step.phone);
+          else if (step.outcome === "compatible") model.mismatched.delete(step.phone);
+        }
+      } else if (step.kind === "revoke") {
+        if (!model.online) continue;
+        await service.run({ action: "connect-revoke", key: keys[step.phone] });
+        model.paired.delete(step.phone);
+      } else if (step.kind === "setup-failure" || step.kind === "repair") {
+        if (!model.linked) continue;
+        state.secure.mockImplementation(() => {
+          if (step.kind === "setup-failure") throw new Error("No credential storage");
+        });
+        await service.run({ action: "connect-retry" });
+        model.online = step.kind === "repair";
+      } else {
+        await service.run({ action: "connect-unlink" });
+        model.linked = model.online = false;
+        model.paired.clear();
+        model.mismatched.clear();
+      }
+      const noted = model.online && [...model.mismatched].some(paired => model.paired.has(paired));
+      expect({ index, state: service.status.state, noted: service.status.compatibility !== undefined })
+        .toEqual({ index, state: model.online ? "online" : model.linked ? "failed" : "off", noted });
+    }
+  } finally {
+    await disposeManagedConnect();
+    attach.mockRestore();
+    state.secure.mockReset();
+    state.saved = undefined;
+  }
+}
+
+it("keeps one phone's mismatch while another paired phone connects", async () => {
+  await prepare();
+  await replayPhones([
+    { kind: "close", phone: "a", outcome: "mismatch" },
+    { kind: "close", phone: "b", outcome: "compatible" },
+    { kind: "request", phone: "b" },
+  ]);
+});
+
+it("drops the note with the phone that showed the mismatch", async () => {
+  await prepare();
+  await replayPhones([{ kind: "close", phone: "a", outcome: "mismatch" }, { kind: "revoke", phone: "a" }]);
+});
+
+it("never shows the note beside a setup failure without a readiness", async () => {
+  await prepare();
+  await replayPhones([
+    { kind: "close", phone: "a", outcome: "mismatch" },
+    { kind: "setup-failure" },
+    { kind: "repair" },
+  ]);
+});
+
+it("shows the mismatch note only for a paired phone's latest evidence while online", async () => {
+  await prepare();
+  await fc.assert(fc.asyncProperty(fc.array(phoneStep, { minLength: 1, maxLength: 12 }), replayPhones), {
+    numRuns: Number(process.env.MBT_RUNS ?? 5),
+  });
 });

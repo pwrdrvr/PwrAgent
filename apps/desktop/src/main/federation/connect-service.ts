@@ -112,13 +112,18 @@ class ManagedConnect {
   private failures = 0;
   private held = false;
   private stopped = false;
-  private mismatch?: number;
+  /** When each paired phone, by session peer id, last broke the role exchange. */
+  private readonly mismatches = new Map<string, number>();
 
   get status(): Status {
     const record = this.registration;
-    // A setup failure is never explained as a build mismatch.
-    const state: Status = this.mismatch === undefined || this.state.readiness ? this.state
-      : { ...this.state, compatibility: { observedAt: this.mismatch, detail: connectCompatibilityDetail } };
+    // The note sits beside an online status only, so no failure is explained
+    // as a build mismatch, and only a phone still paired counts.
+    const observed = this.state.state !== "online" ? [] : (record?.devices ?? [])
+      .flatMap(device => this.mismatches.get("device-" + device.key) ?? []);
+    const observedAt = observed.length ? Math.max(...observed) : undefined;
+    const state: Status = observedAt === undefined ? this.state
+      : { ...this.state, compatibility: { observedAt, detail: connectCompatibilityDetail } };
     if (!record) return state;
     const status = { ...state, hostname: record.hostname, devices: record.devices };
     const pending = this.pairing.current;
@@ -162,7 +167,7 @@ class ManagedConnect {
     this.cancel();
     await this.work;
     this.stop();
-    this.mismatch = undefined;
+    this.mismatches.clear();
     this.state = { linked: false, state: "off" };
   }
 
@@ -186,6 +191,7 @@ class ManagedConnect {
           || devices.length !== record.devices.length || devices.length >= 16) throw new Error("Pairing expired.");
         devices.push({ key: request.key, send: request.send });
       } else if (devices.length === record.devices.length) return;
+      else this.mismatches.delete("device-" + request.key);
       const updated = { ...record, devices };
       await saveConnectRegistration(updated);
       this.registration = updated;
@@ -210,7 +216,7 @@ class ManagedConnect {
         this.claim();
         await saveConnectRegistration(undefined);
         this.stop();
-        this.mismatch = undefined;
+        this.mismatches.clear();
         this.state = { linked: false, state: "off", detail: record?.gateway
           ? "Phone access removed. Your gateway is unchanged."
           : "Remove the unused DNS record for " + record?.hostname + " and tunnel pwragent-" + record?.host + " in Cloudflare." };
@@ -269,16 +275,22 @@ class ManagedConnect {
     this.publicKey = Buffer.from(identity.key).toString("base64url");
     const attached = target.gateway.attachPhone(record.hostname, {
       identity, origin: "null", signal,
-      // Requests arrive only after the session role exchange, so a phone
-      // making one is running a compatible build.
-      handle: (...args) => {
-        this.mismatch = undefined;
-        return reads.handle(...args);
+      // Requests arrive only after the session role exchange, so the phone
+      // making one is running a compatible build. It speaks for no other phone.
+      handle: (frame, abort, session) => {
+        if (session.peer !== undefined) this.mismatches.delete(session.peer);
+        return reads.handle(frame, abort, session);
       },
       closed: session => {
         reads.closed(session);
-        if (connectSessionShowsMismatch(session)) this.mismatch = Date.now();
-        else if (session.peerRole !== undefined) this.mismatch = undefined;
+        const peer = session.peer;
+        if (peer === undefined) return;
+        if (!connectSessionShowsMismatch(session)) {
+          if (session.peerRole !== undefined) this.mismatches.delete(peer);
+        } else if (this.registration?.devices.some(device => "device-" + device.key === peer)) {
+          // Only a paired phone is kept, so the map stays within the device limit.
+          this.mismatches.set(peer, Date.now());
+        }
       },
       local: {
         pairing: () => !!this.active?.() && !!this.pairing.current,
