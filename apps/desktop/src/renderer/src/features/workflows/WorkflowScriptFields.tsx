@@ -76,10 +76,14 @@ export function WorkflowScriptFields({ node, change, source }: {
       </div>
       <TextField label="Revision" hint="64-character digest" value={pin.revision} change={revision => patchPin({ revision })} />
       <TextField label="Source hash" value={pin.sourceHash ?? ""} change={v => patchPin({ sourceHash: v || undefined })} />
-      {pin.version !== undefined && <button type="button" disabled={!source || !node.slug || !Number.isSafeInteger(pin.version)
-        || pin.version < 1 || !/^[a-f0-9]{64}$/.test(pin.revision)} onClick={() =>
-        setUnavailable(!openScriptWorkbench({ scriptId: node.slug, version: pin.version!, digest: pin.revision,
-          actor: source?.actor, sourceHash: pin.sourceHash, scope: pin.scope }))}>Open pinned script</button>}
+      <button type="button" disabled={!source || !node.slug || !/^[a-f0-9]{64}$/.test(pin.revision)
+        || (pin.sourceHash !== undefined && !/^[a-f0-9]{64}$/.test(pin.sourceHash))
+        || (pin.version !== undefined && (!Number.isSafeInteger(pin.version) || pin.version < 1))}
+        onClick={() => setUnavailable(!openScriptWorkbench({
+          scriptId: node.slug, digest: pin.revision, actor: source?.actor, scope: pin.scope,
+          ...(pin.version !== undefined && { version: pin.version }),
+          ...(pin.sourceHash !== undefined && { sourceHash: pin.sourceHash }),
+        }))}>Open pinned script</button>
       {unavailable && <p role="alert">Scripts workbench unavailable in this window.</p>}
     </>}
     {model && <>

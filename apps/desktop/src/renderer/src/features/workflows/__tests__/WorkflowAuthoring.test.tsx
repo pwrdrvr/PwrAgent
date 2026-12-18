@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import { patchWorkflowGraph, validateWorkflowGraph, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
+import { patchWorkflowGraph, validateWorkflowGraph, workflowModelPin, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import type { WorkflowDesktopRequest } from "@pwragent/shared/workflow-setup";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { cleanup, fireEvent, render, screen } from "../../../test/phase-probes";
@@ -245,6 +245,29 @@ it("retains the draft and never transfers it to a replacement implicit Agent", a
   fireEvent.click(button("Save version"));
   await screen.findByRole("button", { name: "Edit graph" });
   expect(saved.at(-1)?.nodes[0]).toMatchObject({ delayMs: 333 });
+});
+
+it("opens a revision-only model pin without guessing a version or resolving a moving head", async () => {
+  const scriptWorkbench = vi.fn();
+  const open = vi.fn();
+  const unsubscribe = subscribeScriptWorkbench(open);
+  try {
+    const { inventory } = await start("Raw LLM", { scriptWorkbench } as unknown as DesktopApi);
+    fireEvent.click(button("Open pinned script"));
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open.mock.calls[0]![0]).toStrictEqual({
+      scriptId: "workflow-model", digest: workflowModelPin.revision,
+      scope: "builtin", actor: { backend: "codex", threadId: "a" },
+    });
+    expect(scriptWorkbench).not.toHaveBeenCalled();
+    change("Revision", "invalid");
+    expect(button("Open pinned script").matches(":disabled")).toBe(true);
+    change("Revision", workflowModelPin.revision);
+    inventory([{ ...agent, executionMode: "auto" }]);
+    expect(button("Open pinned script").matches(":disabled")).toBe(true);
+  } finally {
+    unsubscribe();
+  }
 });
 
 it("pins the selected script and passes its exact revision and actor to the workbench", async () => {
