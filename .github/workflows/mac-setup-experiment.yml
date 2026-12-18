@@ -14,13 +14,12 @@ jobs:
           repository: pwrdrvr/configure-nodejs
           ref: 9bb6e786801cf822d57b2298e02ccefd05e8ef0f
           persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          github-token: ${{ github.token }}
-          run-id: 50233395757
-          artifact-ids: 17199766185
-          merge-multiple: true
-          path: original
+      - name: Retrieve the first attempt directly by artifact ID
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/pwrdrvr/PwrAgent/actions/artifacts/17199766185/zip > report.zip
+          unzip report.zip retry/unit-first.json -d original
       - name: Prepare the pinned action and original retry input
         run: |
           mkdir input
