@@ -27,6 +27,10 @@ type Access = {
   registry: Pick<DesktopBackendRegistry, "resolveThread" | "readThreadTurnReplay" | "getThreadTranscriptImageRoots">;
   // In addition to the per-hop scope, capability and receiver checks in ResourceRpc.
   canRead(viewer: string, thread: ThreadKey, purpose: Download["purpose"]): boolean;
+  // Resolve only retained URLs belonging to this thread, through the owning
+  // media service. Never interpret a caller's URL as a filesystem path.
+  retainedMedia?(caller: string, thread: ThreadKey, selector: Extract<Download["selector"], { url: string }>):
+    ReturnType<NonNullable<Resources["download"]>>;
   inbox?: string;
 };
 
@@ -90,6 +94,12 @@ export function createDesktopResourceAdapter(options: Access): Resources {
       };
       check();
       if (purpose === "transcriptMedia") {
+        if ("url" in selector) {
+          if (!options.retainedMedia) fail(E.ERR_PROFILE_UNSUPPORTED);
+          const source = await options.retainedMedia(caller, key, selector);
+          check();
+          return source;
+        }
         if (!("turnId" in selector)) fail();
         const turn = await registry.readThreadTurnReplay({ ...key, turnId: selector.turnId });
         for (const entry of turn?.entries ?? []) {
@@ -153,7 +163,8 @@ export function desktopTransfers(client: Client, owner: string) {
     bytes: Uint8Array, signal?: AbortSignal) {
     signal?.throwIfAborted();
     if (bytes.length > maxBytes) fail(E.ERR_ITEM_TOO_LARGE);
-    if ((request.purpose === "threadFile" || request.purpose === "turnInput") && request.target.kind !== "thread") fail();
+    if (request.purpose === "threadFile" && request.target.kind !== "thread") fail();
+    if (request.purpose === "turnInput" && request.target.kind === "owner") fail();
     const name = request.purpose === "filePush" ? pushName(request.name) : sanitizeTurnAttachmentName(request.name);
     const { ref } = await client.prepare(owner, {
       ...request, name, direction: "upload", requestedLifetime: 600000n, digest: hash(bytes), length: BigInt(bytes.length),
@@ -195,6 +206,12 @@ export function desktopTransfers(client: Client, owner: string) {
   return {
     upload,
     download,
+    launchpadInput(projectKey: string, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal) {
+      return upload({ purpose: "turnInput", target: { kind: "project", projectKey }, name, mediaType }, bytes, signal);
+    },
+    transcriptUrl(thread: ThreadKey, selector: Extract<Download["selector"], { url: string }>, signal?: AbortSignal) {
+      return download({ purpose: "transcriptMedia", target: { kind: "thread", thread }, selector }, signal);
+    },
     filePush(name: string, bytes: Uint8Array, signal?: AbortSignal) {
       return upload({ purpose: "filePush", target: { kind: "owner", owner }, name, mediaType: "application/octet-stream" }, bytes, signal);
     },
@@ -217,7 +234,7 @@ export function desktopTransfers(client: Client, owner: string) {
 }
 
 function pushName(name: string) {
-  if (!name || Buffer.byteLength(name) > 180 || /[\\/:<>"|?*\x00-\x1f\x7f]/.test(name)
+  if (!name || Buffer.byteLength(name) > 180 || /[\\/:<>"|?*\p{Cc}]/u.test(name)
     || /^[. ]|[. ]$/.test(name) || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(name)) fail(E.ERR_INVALID_REQUEST);
   return name;
 }
@@ -283,6 +300,14 @@ export function desktopMessagingAttachment(resources: Pick<ResourceRpc, "redeemU
   };
 }
 
+export function desktopLaunchpadInput(resources: Pick<ResourceRpc, "redeemLaunchpad">, ingress: Ingress) {
+  return async ({ authenticatedOrigin: viewer }: { authenticatedOrigin: string }, projectKey: string, text: string,
+    refs: ResourceRef[]) => {
+    const attachments = resources.redeemLaunchpad(ingress(viewer) ?? fail(), viewer, projectKey, refs);
+    return turnItems({ type: "text", text }, attachments);
+  };
+}
+
 // Convert only after the owner has verified the whole batch. Keep binary
 // data on Lane 5 until this local AppServer boundary.
 export function desktopTurnInput(resources: Pick<ResourceRpc, "redeemTurn">, session: Ingress) {
@@ -291,15 +316,19 @@ export function desktopTurnInput(resources: Pick<ResourceRpc, "redeemTurn">, ses
     const link = session(authenticatedOrigin);
     if (!link) fail();
     const { prompt, attachments } = await resources.redeemTurn(link, authenticatedOrigin, target, refs, text);
-    const input: AppServerTurnInputItem[] = [prompt];
-    for (const { ref, bytes } of attachments) {
-      const mimeType = ref.mediaType.trim().toLowerCase();
-      if (MCP_RESOURCE_IMAGE_MIME_TYPES.has(mimeType)) {
-        input.push({ type: "image", name: ref.name, url: `data:${mimeType};base64,${bytes.toString("base64")}` });
-      } else {
-        input.push({ type: "file", name: ref.name, mimeType: ref.mediaType, data: bytes.toString("base64"), sizeBytes: bytes.length });
-      }
-    }
-    return input;
+    return turnItems(prompt, attachments);
   };
+}
+
+function turnItems(prompt: AppServerTurnInputItem, attachments: { ref: ResourceRef; bytes: Buffer }[]) {
+  const input: AppServerTurnInputItem[] = [prompt];
+  for (const { ref, bytes } of attachments) {
+    const mimeType = ref.mediaType.trim().toLowerCase();
+    if (MCP_RESOURCE_IMAGE_MIME_TYPES.has(mimeType)) {
+      input.push({ type: "image", name: ref.name, url: `data:${mimeType};base64,${bytes.toString("base64")}` });
+    } else {
+      input.push({ type: "file", name: ref.name, mimeType: ref.mediaType, data: bytes.toString("base64"), sizeBytes: bytes.length });
+    }
+  }
+  return input;
 }

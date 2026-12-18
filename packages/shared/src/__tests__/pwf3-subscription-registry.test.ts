@@ -3,8 +3,8 @@ import { WireErrorCode as E, type DetCbor } from "../contracts/pwf3";
 import {
   authorizePwf3Operation, CORE_NATIVE, getPwf3Operation, PeerRole, validatePwf3StreamItem,
 } from "../contracts/pwf3-registry";
-import { encodeValue, SchemaError } from "../contracts/pwf3-schema";
-import { changeVectors } from "../contracts/pwf3-vectors";
+import { decodeValue, encodeValue, SchemaError } from "../contracts/pwf3-schema";
+import { changeVectors, filePushVector, mediaSelectorVectors } from "../contracts/pwf3-vectors";
 
 const method = "events.subscribe";
 
@@ -62,4 +62,31 @@ it.each(changeVectors)("uses the exact $topic subscription scope and grants for 
     : topic === "checkout" ? { resource: { id: "r", name: "CPU" }, allocations: [] } : { items: [] };
   expect(() => encodeValue(result, { typedState })).toThrow();
   expect(encodeValue(result, { typedState, snapshot: { epoch: 7n, seq: 9n } })).toBeInstanceOf(Map);
+});
+
+it.each(mediaSelectorVectors)("distinguishes retained media and history even for identical strings", ({ selector, wire }) => {
+  const schema = getPwf3Operation("resource.prepare")!.requestSchema;
+  const request = { direction: "download", purpose: "transcriptMedia", selector,
+    target: { kind: "thread", thread: { backend: "codex", threadId: "t" } } };
+  const encoded = encodeValue(schema, request);
+  expect(encoded).toBeInstanceOf(Map);
+  if (!(encoded instanceof Map)) throw new Error("Expected a map");
+  expect(encoded.get(4)).toEqual(new Map<number, string>(wire));
+  expect(decodeValue(schema, encoded)).toEqual(request);
+});
+
+it("admits only filePush references with THREADS_CORE v2 and blob write", () => {
+  const method = "command.dispatch";
+  const schema = getPwf3Operation(method, "file.push")!.requestSchema;
+  const request = encodeValue(schema, filePushVector);
+  expect(decodeValue(schema, request)).toEqual(filePushVector);
+  const authorize = (version: number, mask: bigint) => authorizePwf3Operation(PeerRole.client,
+    { coreFeatureBits: CORE_NATIVE, profiles: new Map([[2, version]]) }, mask, method, request);
+  expect(authorize(2, 512n)).toBeUndefined();
+  expect(authorize(1, 512n)).toBe(E.ERR_PROFILE_UNSUPPORTED);
+  expect(authorize(2, 8191n ^ 512n)).toBe(E.ERR_SCOPE_DENIED);
+  for (const extra of [{ path: "/tmp" }, { purpose: "turnInput" }]) {
+    const ref = { ...filePushVector.typedInput.ref, ...extra };
+    expect(() => encodeValue(schema, { ...filePushVector, typedInput: { ref } })).toThrow();
+  }
 });

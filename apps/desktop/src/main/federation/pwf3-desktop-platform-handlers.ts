@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { basename, join, relative, sep } from "node:path";
 import { readCodexEnvironmentActionRuns } from "@pwragent/shared/codex-environment-action-runs";
+import { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
 import { CommandError, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { CallMcpAppToolRequest, ReadMcpAppRequest } from "@pwragent/shared/contracts/agent";
 import { mcpConnectionsForPeer, type McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import type { NavigationLaunchpadAgent } from "@pwragent/shared/contracts/navigation";
-import type { AppServerListSkillsResponse } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerListSkillsResponse, AppServerThreadMessageOrigin, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ListOperatorRequestsResponse } from "@pwragent/shared/contracts/operator-requests";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { commands, queries, ReplayCursor, ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
@@ -70,8 +71,15 @@ export interface DesktopPlatformServices extends DesktopServices {
     | "getQueuedTurnsForThread" | "updateQueuedTurnInput" | "cancelQueuedTurnWithDisposition"
     | "releaseQueuedTurnWithDisposition" | "moveQueuedTurn" | "setQueuedTurnPaused" | "stopSubAgent"
     | "setThreadCheckoutHibernation" | "stopCodexEnvironmentAction">;
+  workspacePage?(selector: Selector<"navigation.workspace">, caller: Read): Promise<QueryResult<"navigation.workspace">>;
+  launchpadConfig?(selector: Selector<"navigation.launchpad">, caller: Read): Promise<QueryResult<"navigation.launchpad">>;
+  searchMetadata?(selector: Selector<"search.metadata">, caller: Read): Promise<QueryResult<"search.metadata">>;
+  stampOrigin?(viewer: string, created: ThreadKey): void;
+  launchpadInput?(caller: Write, dirId: string, text: string, refs: NonNullable<Input<"launchpad.materialize">["resources"]>):
+    Promise<AppServerTurnInputItem[]>;
   filePush?(caller: Write, ref: Input<"file.push">["ref"]): Promise<Result<"file.push">>;
   files: {
+    resolve?(selector: Selector<"files.resolve">, caller: Read): Promise<QueryResult<"files.resolve">>;
     listSkills(thread: Thread, caller: Read): Promise<AppServerListSkillsResponse>;
     recent(thread: Thread, caller: Read): List<FileEntry>;
     browse(thread: Thread, path: string, caller: Read): List<FileEntry>;
@@ -90,6 +98,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     reload(caller: Write): Promise<boolean>;
   };
   workspace: {
+    status?(operationId: string, caller: Read): Promise<QueryResult<"launchpad.status">>;
     launchpad(dirId: string, caller: Read): Promise<{ command: string; path: string }>;
     remove: BranchChange<"directory.remove">;
     archive: BranchChange<"directory.archive">;
@@ -98,7 +107,9 @@ export interface DesktopPlatformServices extends DesktopServices {
     ensure(dirId: string, caller: Write): Promise<boolean>;
     attach: ThreadChange<"directory.attach">;
     detach: ThreadChange<"directory.detach">;
-    materialize: BranchChange<"launchpad.materialize">;
+    materialize(request: Omit<Input<"launchpad.materialize">, "resources" | "messageOrigin"> & {
+      dirId: string; messageOrigin?: AppServerThreadMessageOrigin; resolveInput?(): Promise<AppServerTurnInputItem[]>;
+    }, caller: Write): Promise<Thread | false>;
     manage: BranchChange<"launchpad.manage">;
     available(dirId: string, caller: Read): Promise<boolean>;
   };
@@ -175,7 +186,9 @@ export interface DesktopPlatformServices extends DesktopServices {
   };
   pty: DesktopServices["pty"] & {
     service: DesktopServices["pty"]["service"] & Pick<FederationPtyService, "snapshot">;
-    sessions(viewer: string): Iterable<Session>;
+    sessions(viewer: string, thread?: Thread): Iterable<Session>;
+    rename?: Change<{ sessionId: string } & Input<"pty.rename">>;
+    ack?: Change<{ sessionId: string } & Input<"pty.ack">>;
     state(viewer: string, session: string, lease: string): QueryResult<"pty.state">;
     open(input: Input<"pty.open">, caller: Write): Promise<Session>;
     detach: Change<{ sessionId: string } & Input<"pty.detach">>;
@@ -219,6 +232,9 @@ export interface DesktopPlatformServices extends DesktopServices {
     import(input: Input<"handoff.import">, caller: Write): Promise<Thread>;
   };
   messaging: {
+    originals?(selector: Selector<"messaging.originals">, caller: Read): Promise<QueryResult<"messaging.originals">>;
+    exportOriginal?(context: Selector<"messaging.originals">["context"], input: Input<"messaging.exportOriginal">,
+      caller: Write): Promise<Result<"messaging.exportOriginal">>;
     supportsPdf(destination: Destination, caller: Read): Promise<boolean>;
     destinations(caller: Read): List<Destination>;
     binding(destination: Destination, caller: Read): Promise<Status>;
@@ -408,20 +424,56 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
   function inbox(topic: "operator" | "notifications", scope: { owner: string }, c: Read) {
     return capture({ topic, scope }, c, async ports => {
       const { items } = await ports[topic](c);
+      if (items.length > 200) reject(E.ERR_ITEM_TOO_LARGE);
       return { items: items.filter(({ thread }) =>
         ports.publisher.visible(c.authenticatedOrigin, { topic, scope, thread })) };
     });
   }
   return {
+    async navigationWorkspace(s, c) {
+      const page = await d.workspacePage?.(s, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      if (page.threads.length + page.directories.length > (s.pageSize ?? 100)) reject(E.ERR_ITEM_TOO_LARGE);
+      if (page.unchanged && (page.revision !== s.completeBaselineRevision || page.threads.length || page.directories.length)) reject();
+      return page;
+    },
+    async launchpadStatus(s, c) {
+      const result = await d.workspace.status?.(s.operationId, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      if (result.operationId !== s.operationId) reject();
+      return result;
+    },
+    async navigationLaunchpad(s, c) {
+      const result = await d.launchpadConfig?.(s, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      if ((result.directoryKey && result.directoryKey !== s.directoryKey)
+        || (result.unchanged && s.knownRevision !== result.revision)) reject();
+      return result;
+    },
+    async searchMetadata(s, c) {
+      const result = await d.searchMetadata?.(s, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      if (result.threads.length > s.limit || result.threads.length > result.totalCount
+        || result.threads.some(item => s.backend && s.backend !== "all" && item.backend !== s.backend)) reject();
+      return result;
+    },
+    async filesResolve(s, c) {
+      const result = await files.resolve?.({ ...s, thread: local(s.thread) }, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+      const references = new Set(s.references);
+      if (result.files.some(file => !references.has(file.reference))) reject();
+      return result;
+    },
+    async messagingOriginals(s, c) {
+      local(s.context.thread);
+      return await messaging.originals?.(s, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
+    },
     operatorState: (s, c) => inbox("operator", s, c),
     notificationsState: (s, c) => inbox("notifications", s, c),
     factoryState: (scope, c) => capture({ topic: "factory", scope }, c, async ports => {
       const state = await ports.factory(scope.projectKey, c);
+      if (state.items.length > 200 || state.policies.length > 200 || state.prStates.length > 200) reject(E.ERR_ITEM_TOO_LARGE);
       if (state.items.some(item => item.projectKey !== scope.projectKey)) reject();
       return state;
     }),
     checkoutState: (scope, c) => capture({ topic: "checkout", scope }, c, async ports => {
       const state = await ports.checkout(scope.resourceId, c);
+      if (state.allocations.length > 200) reject(E.ERR_ITEM_TOO_LARGE);
       if (state.resource.id !== scope.resourceId) reject();
       return state;
     }),
@@ -502,7 +554,9 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       return result;
     },
     async ptyList(s, { authenticatedOrigin: viewer }) {
-      return page([...d.pty.sessions(viewer)].filter(item => d.pty.owns(viewer, item.sessionId, item.lease)), s);
+      const thread = s.thread && local(s.thread);
+      return page([...d.pty.sessions(viewer, thread)].filter(item => (!thread || (item.thread && same(thread, item.thread)))
+        && d.pty.owns(viewer, item.sessionId, item.lease)), s);
     },
     ptySnapshot: (s, c) => terminalSnapshot(d, c.authenticatedOrigin, s.sessionId, s.lease, s.lastOutputSeq),
     messagingPdf: async (s, c) => ({ enabled: await messaging.supportsPdf(s, c) }),
@@ -756,7 +810,21 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     launchpadEnsure: (t, _, c, w) => confirm(workspace.ensure(t.dirId, { ...c, ...w })),
     directoryAttach: (t, i, c, w) => confirm(workspace.attach({ ...local(t), ...i }, { ...c, ...w })),
     directoryDetach: (t, i, c, w) => confirm(workspace.detach({ ...local(t), ...i }, { ...c, ...w })),
-    launchpadMaterialize: (t, i, c, w) => confirm(workspace.materialize({ ...t, ...i }, { ...c, ...w })),
+    async launchpadMaterialize({ dirId }, { resources, messageOrigin, ...settings }, c, w) {
+      const caller = { ...c, ...w };
+      const resolve = d.launchpadInput?.bind(d);
+      if (!d.stampOrigin || (resources?.length && !resolve)) return failed;
+      // Register the operation before resolving its single-use attachments.
+      const created = await workspace.materialize({
+        ...settings, dirId,
+        ...(messageOrigin && { messageOrigin: authenticateMessageOrigin({ messageOrigin, sourceInstanceId: c.authenticatedOrigin }) }),
+        ...(resources?.length && resolve && { resolveInput: () => resolve(caller, dirId, settings.input ?? "", resources) }),
+      }, caller);
+      if (!created) return failed;
+      const result = local(created);
+      d.stampOrigin(c.authenticatedOrigin, result);
+      return { ...completed, result };
+    },
     launchpadManage: (t, i, c, w) => confirm(workspace.manage({ ...t, ...i }, { ...c, ...w })),
     filesRecord: (t, i, c, w) => confirm(d.files.record({ ...local(t), ...i }, { ...c, ...w })),
     gitDetach: (t, i, c, w) => confirm(git.detach({ ...local(t), ...i }, { ...c, ...w })),
@@ -783,9 +851,18 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     gitRecreate: (t, i, c, w) => confirm(git.recreate({ ...local(t), ...i }, { ...c, ...w })),
     gitMoveMain: (t, i, c, w) => confirm(git.moveMain({ ...local(t), ...i }, { ...c, ...w })),
     gitRemove: (t, i, c, w) => confirm(git.remove({ ...local(t), ...i }, { ...c, ...w })),
+    async ptyRename(t, i, c, w) {
+      if (!pty.rename || !pty.owns(c.authenticatedOrigin, t.sessionId, i.lease)) return failed;
+      return confirm(pty.rename({ ...t, ...i }, { ...c, ...w }));
+    },
+    async ptyAck(t, i, c, w) {
+      if (!pty.ack || !pty.owns(c.authenticatedOrigin, t.sessionId, i.lease, i.streamId)) return failed;
+      return confirm(pty.ack({ ...t, ...i }, { ...c, ...w }));
+    },
     async ptyOpen(_, i, c, w) {
+      if (i.thread) local(i.thread);
       const result = await pty.open(i, { ...c, ...w });
-      return pty.owns(c.authenticatedOrigin, result.sessionId, result.lease) ? { ...completed, result } : failed;
+      return pty.owns(c.authenticatedOrigin, result.sessionId, result.lease, i.streamId) ? { ...completed, result } : failed;
     },
     async ptyDetach(t, i, c, w) {
       if (!pty.owns(c.authenticatedOrigin, t.sessionId, i.lease, i.streamId)) return failed;
@@ -827,6 +904,13 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     handoffSend: (t, i, c, w) => confirm(d.handoff.send({ ...local(t), ...i }, { ...c, ...w })),
     handoffImport: async (_, i, c, w) => ({ ...completed, result: await d.handoff.import(i, { ...c, ...w }) }),
     messagingDeliver: (t, i, c, w) => confirm(d.messaging.deliver({ ...t, ...i }, { ...c, ...w })),
+    async messagingExportOriginal(t, i, c, w) {
+      local(t.thread);
+      if (!d.messaging.exportOriginal) return failed;
+      const result = await d.messaging.exportOriginal(t, i, { ...c, ...w });
+      if (result.attachmentId !== i.attachmentId) reject();
+      return { ...completed, result };
+    },
     async filePush(target, { ref }, c, w) {
       if (target.owner !== ref.owner || ref.purpose !== "filePush" || !(c.grants & 512n) || !d.filePush) return failed;
       const result = await d.filePush({ ...c, ...w }, ref);

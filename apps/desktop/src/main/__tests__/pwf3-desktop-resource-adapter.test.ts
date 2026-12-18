@@ -7,12 +7,12 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import { Pwf3CoreFeature, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { pushFederationFile } from "../federation/federation-file-push";
-import { desktopFilePush } from "../federation/pwf3-desktop-resource-adapter";
+import { createDesktopEventPublisher } from "../federation/pwf3-desktop-event-publisher";
 import type { Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import { bindApplication } from "../federation/pwf3-application";
 import type { DesktopDomainOptions } from "../federation/pwf3-desktop-domain-adapter";
 import {
-  createDesktopResourceAdapter, desktopHistoryMedia, desktopMessagingAttachment, desktopThreadFileInput, desktopTransfers, desktopTurnInput,
+  createDesktopResourceAdapter, desktopFilePush, desktopHistoryMedia, desktopLaunchpadInput, desktopMessagingAttachment, desktopThreadFileInput, desktopTransfers, desktopTurnInput,
 } from "../federation/pwf3-desktop-resource-adapter";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
 
@@ -34,17 +34,18 @@ async function endpoint(local: string, next: string) {
       publicKeyPem: pem,
     }),
   }, local, originRoot, [], pin => pin)!;
-  const grants = ["turn_input_blobs", "file_pull", "gateway_relay", "messaging_files", "file_push"];
+  const grants = ["thread_navigation", "thread_detail", "turn_input_blobs", "file_pull", "gateway_relay", "messaging_files", "file_push"];
   const permissions = { filePull: true, filePush: false };
   const revoked = new Set<string>();
   const replay = vi.fn();
+  const retainedMedia = vi.fn();
   const app = bindApplication(policy, carrier, {
     originRoot, full: () => true, capabilities: () => grants, directory: () => [],
     resourceCheckoutProtocol: () => undefined, connected() {}, disconnected() {},
     callbacks: () => ({ onEnvelope() {} }),
     permissions: () => permissions,
     resources: createDesktopResourceAdapter({
-      inbox, canRead: (viewer, thread) => viewer === "viewer" && thread.threadId === "t",
+      inbox, retainedMedia, canRead: (viewer, thread) => viewer === "viewer" && thread.threadId === "t",
       registry: {
         resolveThread: vi.fn().mockResolvedValue({ id: "t", source: "codex", linkedDirectories: [{ path: originRoot }] }),
         readThreadTurnReplay: replay, getThreadTranscriptImageRoots: async () => [originRoot],
@@ -53,7 +54,7 @@ async function endpoint(local: string, next: string) {
     routing: { local, next: () => next, source: () => grants, revoked: (peer: string) => revoked.has(peer) },
   } as unknown as Parameters<typeof bindApplication>[2]);
   onTestFinished(() => { app.dispose(); rmSync(originRoot, { recursive: true, force: true }); });
-  return { originRoot, permissions, revoked, replay, app, carrier, pem, identity: await carrier.keys.loadOrCreate(), grants, inbox };
+  return { originRoot, permissions, revoked, replay, retainedMedia, app, carrier, pem, identity: await carrier.keys.loadOrCreate(), grants, inbox };
 }
 type Endpoint = Awaited<ReturnType<typeof endpoint>>;
 
@@ -392,4 +393,49 @@ it.each([1, 3])("delivers one owner-selected file over %i hop(s) and binds the e
   await expect(deliver(viewer, revoked)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   expect(readdirSync(directory).sort()).toEqual(["item (1).bin", "item.bin"]);
   expect(onCompleted).toHaveBeenCalledTimes(2);
+});
+
+it.each([1, 2])("delivers transcript() without a gap across bindApplication over %i hop(s)", async hops => {
+  const { owner, viewer, links } = await topology(hops);
+  const publisher = createDesktopEventPublisher({
+    owner: "owner", server: owner.app.subscriptions, authorized: id => id === "viewer",
+  });
+  const feed = publisher.thread("viewer", target.thread, links.at(-1)!.server.signal);
+  const failed = vi.fn();
+  const read = vi.fn(async () => ({ cursor: feed.cursor(), state: null }));
+  const turns: unknown[] = [];
+  const subscription = viewer.app.subscriptions.create<null, unknown>({
+    owner: "owner", topic: "thread", scope: target.thread, failed, read,
+    apply(_, batch) { turns.push(...batch.events); return null; },
+  });
+  await subscription.resume();
+  const empty = { turnId: "empty", items: [] };
+  const update = { turnId: "live", items: [{ itemId: "i", content: "text", origin: "message", role: "assistant" as const, offset: 0 }] };
+  publisher.transcript("viewer", target.thread, empty);
+  publisher.transcript("viewer", target.thread, update);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(failed).not.toHaveBeenCalled();
+  expect(read).toHaveBeenCalledOnce();
+  expect(turns).toEqual([empty, update]);
+  subscription.suspend();
+  publisher.dispose();
+});
+
+it("claims launchpad attachments for the authenticated project and resolves retained transcript URLs", async () => {
+  const { owner, resources, links } = await topology(2);
+  const transfers = desktopTransfers(resources, "owner");
+  const claim = desktopLaunchpadInput(owner.app.resources, () => links.at(-1)!.server);
+  const viewer = { authenticatedOrigin: "viewer" };
+  const stage = () => transfers.launchpadInput("project", "a.bin", "application/octet-stream", data);
+  await expect(claim(viewer, "other", "", [await stage()])).rejects.toThrow();
+  const ref = await stage();
+  expect(await claim(viewer, "project", "read", [ref])).toEqual([
+    { type: "text", text: "read" },
+    { type: "file", name: "a.bin", mimeType: "application/octet-stream", data: data.toString("base64"), sizeBytes: data.length },
+  ]);
+  await expect(claim(viewer, "project", "again", [ref])).rejects.toThrow();
+  const selector = { kind: "image" as const, url: "pwragent-image://file/retained" };
+  owner.retainedMedia.mockResolvedValue({ name: "img", bytes: png, mediaType: "image/png" });
+  expect((await transfers.transcriptUrl(target.thread, selector)).bytes).toEqual(png);
+  expect(owner.retainedMedia).toHaveBeenCalledExactlyOnceWith("viewer", target.thread, selector);
 });

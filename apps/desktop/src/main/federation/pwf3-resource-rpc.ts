@@ -29,7 +29,8 @@ type Download = {
   direction: "download";
   purpose: "filePull" | "preview" | "transcriptMedia";
   target: Target;
-  selector: { path: string } | { turnId: string; itemId: string };
+  selector: { path: string } | { turnId: string; itemId: string }
+    | { url: string; kind: "image" | "audio" | "pdf" | "pdfCover" };
 };
 type Prepare = Download | (Pick<ResourceRef, "name" | "digest" | "mediaType" | "length"> & {
   direction: "upload";
@@ -410,7 +411,8 @@ export class ResourceRpc {
     const target = request.target;
     if ((target.kind === "owner" && target.owner !== owner)
       || (request.purpose === "filePush" && target.kind !== "owner")
-      || ((request.purpose === "threadFile" || request.purpose === "turnInput") && target.kind !== "thread")) fail();
+      || (request.purpose === "threadFile" && target.kind !== "thread")
+      || (request.purpose === "turnInput" && target.kind === "owner")) fail();
     const upload = request.direction === "upload";
     const size = upload ? Number(request.length) : maxBytes;
     if (size > maxBytes || (upload && !request.requestedLifetime)) fail(E.ERR_INVALID_REQUEST);
@@ -644,6 +646,29 @@ export class ResourceRpc {
       return bytes;
     } catch (error) {
       this.discardUploads(session, caller, [ref]);
+      throw error;
+    }
+  }
+
+  // A launchpad has no thread until the owner creates it. Claim the entire
+  // batch against its project, never against a guessed future thread ID.
+  redeemLaunchpad(session: Session, caller: string, projectKey: string, refs: ResourceRef[]) {
+    try {
+      if (!refs.length || refs.length > 8 || new Set(refs.map(r => r.transferId)).size !== refs.length) fail();
+      let remaining = maxBytes;
+      const batch = refs.map(ref => {
+        if ((remaining -= Number(ref.length)) < 0) fail(E.ERR_ITEM_TOO_LARGE);
+        const mime = ref.mediaType.trim().toLowerCase();
+        if (!mime || mime === THREAD_FILE_MIME || (!ref.length && MCP_RESOURCE_IMAGE_MIME_TYPES.has(mime))) fail();
+        return this.verifiedUpload(this.uploadReceipt(session, caller, { kind: "project", projectKey }, "turnInput", ref));
+      });
+      return batch.map(({ entry, bytes }) => {
+        entry.claim = "claimed";
+        this.discard(entry, "committed");
+        return { ref: entry.ref, bytes };
+      });
+    } catch (error) {
+      this.discardUploads(session, caller, refs);
       throw error;
     }
   }

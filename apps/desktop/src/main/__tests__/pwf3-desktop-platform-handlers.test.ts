@@ -32,8 +32,8 @@ it("partitions every registry tag exactly once across built-ins, platform servic
   ];
   const outpost = ["outpost.modelSync", "outpost.update", "outpost.shutdown"];
   const method = (tag: string) => tag.replace(/\.([a-z])/, (_, initial: string) => initial.toUpperCase());
-  expect(Object.keys(reads)).toHaveLength(57);
-  expect(Object.keys(writes)).toHaveLength(126);
+  expect(Object.keys(reads)).toHaveLength(63);
+  expect(Object.keys(writes)).toHaveLength(129);
   expect([...Object.keys(reads), ...builtin.map(method)].sort()).toEqual(Object.keys(queries).map(method).sort());
   expect([...Object.keys(writes), ...bound.map(method), ...outpost.map(method)].sort()).toEqual(Object.keys(commands).map(method).sort());
   for (const fn of [...Object.values(reads), ...Object.values(writes)]) expect(typeof fn).toBe("function");
@@ -297,4 +297,53 @@ it("projects the workflow elicitation message within the operator body budget", 
   const { items } = await reads.operatorRequests({ thread, filter: "pending" }, caller);
   expect(items[0]?.text).toMatch(/^Approve deployment\? 界+$/);
   expect(Buffer.byteLength(items[0]!.text)).toBeLessThanOrEqual(32768);
+});
+
+it("defers launchpad bytes until owner registration and stamps the resulting thread", async () => {
+  const stampOrigin = vi.fn();
+  const launchpadInput = vi.fn().mockResolvedValue([{ type: "text", text: "go" }]);
+  const materialize = vi.fn(async request => {
+    expect(launchpadInput).not.toHaveBeenCalled();
+    expect(request).not.toHaveProperty("resources");
+    expect(request.messageOrigin.sourceThread.instanceId).toBe("alice");
+    await request.resolveInput();
+    return thread;
+  });
+  const { writes } = handlers({ stampOrigin, launchpadInput, workspace: { materialize } });
+  const resources = [{ owner: "owner", transferId: "id", purpose: "turnInput" as const, digest: new Uint8Array(32),
+    length: 1n, lifetime: 10n, name: "file", mediaType: "text/plain" }];
+  await expect(writes.launchpadMaterialize({ dirId: "p" }, {
+    revision: version, resources, input: "go", messageOrigin: { kind: "agent", sourceThread: thread },
+  }, caller, work)).resolves.toMatchObject({ result: thread });
+  expect(launchpadInput).toHaveBeenCalledExactlyOnceWith({ ...caller, ...work }, "p", "go", resources);
+  expect(stampOrigin).toHaveBeenCalledExactlyOnceWith("alice", thread);
+});
+
+it("gates PTY acknowledgements and rename by viewer, session, lease and bound stream", async () => {
+  const ack = vi.fn(async () => true);
+  const rename = vi.fn(async () => true);
+  const owns = (viewer: string, session: string, lease: string, stream?: number) =>
+    viewer === "alice" && session === "s" && lease === "lease" && (stream === undefined || stream === 5);
+  const { writes } = handlers({ pty: { owns, ack, rename } });
+  const target = { sessionId: "s" };
+  const input = { lease: "lease", bytes: 128, streamId: 5 };
+  expect(await writes.ptyAck(target, { ...input, streamId: 6 }, caller, work)).toEqual(refused);
+  expect(await writes.ptyRename(target, { lease: "bad", name: "new" }, caller, work)).toEqual(refused);
+  expect(ack).not.toHaveBeenCalled();
+  expect(rename).not.toHaveBeenCalled();
+  await writes.ptyAck(target, input, caller, work);
+  expect(ack).toHaveBeenCalledExactlyOnceWith({ ...target, ...input }, { ...caller, ...work });
+});
+
+it("rejects foreign selectors in file, search and original-attachment results", async () => {
+  const { reads, writes } = handlers({
+    files: { resolve: async () => ({ files: [{ reference: "other" }] }) },
+    searchMetadata: async () => ({ threads: [{ backend: "claude" }], totalCount: 1, truncated: false }),
+    messaging: { exportOriginal: async () => ({ attachmentId: "other" }) },
+  });
+  const denied = { code: E.ERR_SCOPE_DENIED };
+  await expect(reads.filesResolve({ thread, references: ["requested"] }, caller)).rejects.toMatchObject(denied);
+  await expect(reads.searchMetadata({ backend: "codex", query: "x", limit: 1 }, caller)).rejects.toMatchObject(denied);
+  await expect(writes.messagingExportOriginal({ thread }, { attachmentId: "a", receiptId: "r" }, caller, work))
+    .rejects.toMatchObject(denied);
 });

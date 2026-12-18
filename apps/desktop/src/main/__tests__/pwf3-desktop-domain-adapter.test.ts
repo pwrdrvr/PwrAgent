@@ -100,8 +100,8 @@ it("rejects unavailable operations before admission and rechecks revocation afte
 it("denies every registered operation without its feature or grants", async () => {
   const open = profile();
   const denied = { code: E.ERR_SCOPE_DENIED };
-  expect(Object.keys(queries)).toHaveLength(73);
-  expect(Object.keys(commands)).toHaveLength(157);
+  expect(Object.keys(queries)).toHaveLength(79);
+  expect(Object.keys(commands)).toHaveLength(160);
   for (const grants of [8191n, 0n]) {
     const owner = open({ capabilities: () => grants ? [] : FEDERATION_CAPABILITIES });
     const caller = { ...context, grants };
@@ -184,7 +184,8 @@ const inventory: DesktopDomainOptions["inventory"] = async () => ({
 
 it("creates only in the requested viewer-visible checkout and never falls back to scratch", async () => {
   const startThread = vi.fn().mockResolvedValue(target);
-  const owner = profile()({ inventory, registry: { startThread } as unknown as Registry });
+  const stampOrigin = vi.fn();
+  const owner = profile()({ inventory, stampOrigin, registry: { startThread } as unknown as Registry });
   for (const projectKey of ["p", "missing"]) {
     const request: Dispatch = {
       ...lookup, tag: "thread.create", requestId: projectKey, target: { owner: lookup.owner },
@@ -193,6 +194,7 @@ it("creates only in the requested viewer-visible checkout and never falls back t
     request.payloadHash = await commandHash(request, encodeCbor);
     expect(await owner.dispatch(request, context)).toMatchObject({ outcome: projectKey === "p" ? "completed" : "failed" });
   }
+  expect(stampOrigin).toHaveBeenCalledExactlyOnceWith("viewer", target);
   expect(startThread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ directoryKey: "p", cwd: "/repo" }));
 });
 
@@ -675,4 +677,44 @@ it("binds file.push to blob-write admission and replays the completed delivery w
   expect(first).toMatchObject({ outcome: "completed", result });
   expect(await owner.dispatch(request, context)).toEqual(first);
   expect(filePush).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ authenticatedOrigin: "viewer", grants: 512n }), request.typedInput.ref);
+});
+
+it("rechecks execution overrides and stamps attributed submissions with the authenticated peer", async () => {
+  const submitTurn = vi.fn().mockResolvedValue({ status: "started", turnId: "turn" });
+  const allowExecutionOverrides = vi.fn(() => false);
+  const owner = profile()({ allowExecutionOverrides, registry: { submitTurn, onEvent: () => vi.fn() } as unknown as Registry });
+  const request = await start("queue");
+  if (request.tag !== "turn.start") throw new Error();
+  const sourceThread = { backend: "claude" as const, threadId: "source", turnId: "invoker" };
+  const overrides = { model: "model", executionMode: "default" as const, fastMode: false, reasoningEffort: "high" };
+  Object.assign(request.typedInput, overrides, { messageOrigin: { kind: "agent", sourceThread } });
+  request.payloadHash = await commandHash(request, encodeCbor);
+  await expect(owner.dispatch(request, context)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(submitTurn).not.toHaveBeenCalled();
+  allowExecutionOverrides.mockReturnValue(true);
+  await expect(owner.dispatch(request, context)).resolves.toMatchObject({ state: "dispatched" });
+  expect(submitTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    ...overrides, origin: "automation", messageOrigin: { kind: "agent", sourceThread: { ...sourceThread, instanceId: "viewer" } },
+  }), "agent");
+});
+
+it("stamps the fork before renaming and never accepts both fork boundaries", async () => {
+  const created = { backend: "codex", threadId: "child" };
+  const stampOrigin = vi.fn();
+  const forkThread = vi.fn().mockResolvedValue(created);
+  const renameThread = vi.fn();
+  const owner = profile()({ stampOrigin, inventory, registry: { forkThread, renameThread } as unknown as Registry });
+  const request: Dispatch = {
+    ...lookup, tag: "thread.fork", createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32),
+    typedInput: { projectKey: "p", beforeTurnId: "turn", deferGoalContinuation: false, title: "child" },
+  };
+  request.payloadHash = await commandHash(request, encodeCbor);
+  await owner.dispatch(request, context);
+  expect(forkThread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    sourceThreadId: target.threadId, beforeTurnId: "turn", directoryPath: "/repo", deferGoalContinuation: false,
+  }));
+  expect(stampOrigin).toHaveBeenCalledExactlyOnceWith("viewer", created);
+  expect(stampOrigin).toHaveBeenCalledBefore(renameThread);
+  request.typedInput.turnId = "turn";
+  await expect(commandHash(request, encodeCbor)).rejects.toThrow();
 });

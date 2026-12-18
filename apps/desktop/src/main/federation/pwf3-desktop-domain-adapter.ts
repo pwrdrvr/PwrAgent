@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { DURABLE_TURN_REQUEST_RETENTION_MS } from "@pwragent/shared/contracts/durable-turn-requests";
+import { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
+import { resolveTurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import { revision as wireRevision } from "@pwragent/federation/pwf3/cbor";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { projectWorkspaceGitSummary } from "@pwragent/owner-core/pwf3-domain-projections";
@@ -93,6 +95,12 @@ const queryBindings = {
   "notifications.state": ["notificationsState", "agent_notifications"],
   "factory.state": ["factoryState", "factory_federation_v2"],
   "checkout.state": ["checkoutState", "factory_federation_v2"],
+  "navigation.workspace": ["navigationWorkspace", "thread_navigation"],
+  "navigation.launchpad": ["navigationLaunchpad", "launchpad_metadata"],
+  "search.metadata": ["searchMetadata", "federated_search"],
+  "files.resolve": ["filesResolve", "file_pull"],
+  "messaging.originals": ["messagingOriginals", "messaging_original_attachments_v1"],
+  "launchpad.status": ["launchpadStatus", "launchpad_metadata"],
   "operator.requests": ["operatorRequests", "operator_requests"],
   "notifications.snapshot": ["notificationsSnapshot", "agent_notifications"],
   "research.snapshot": ["researchSnapshot", "thread_research"],
@@ -237,6 +245,9 @@ const commandBindings = {
   "handoff.import": ["handoffImport", "thread_handoff"],
   "messaging.deliver": ["messagingDeliver", "messaging_route"],
   "file.push": ["filePush", "file_push"],
+  "messaging.exportOriginal": ["messagingExportOriginal", "messaging_original_attachments_v1"],
+  "pty.rename": ["ptyRename", "remote_pty"],
+  "pty.ack": ["ptyAck", "remote_pty"],
   "messaging.upload": ["messagingUpload", "messaging_files"],
   "factory.step": ["factoryStep", "factory_federation_v2"],
   "factory.pr": ["factoryPr", "factory_federation_v2"],
@@ -316,6 +327,9 @@ export type DesktopDomainOptions = Policy & {
     service: Pick<FederationPtyService, "resize" | "close">;
     owns(viewer: string, session: string, lease: string, stream?: number): boolean;
   };
+  // The composition root owns the durable link-origin index.
+  stampOrigin?(viewer: string, created: ThreadKey): void;
+  allowExecutionOverrides?(context: OwnerContext, request: Dispatch): boolean;
   // Resolve only owner-verified, caller/target-bound references. An absent
   // resolver disables submissions with resources, never strips them.
   input?(context: OwnerContext, thread: ThreadKey, text: string, refs: ResourceRef[]): Promise<AppServerTurnInputItem[]>;
@@ -456,9 +470,14 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
 function registryWrites(registry: Registry, options: DesktopDomainOptions,
   update: DomainDispatcher["receipts"]["update"]): Partial<OwnerCommands> {
   const track = queueProgress(registry, update);
-  function source(context: OwnerContext) {
+  function source(context: OwnerContext, origin?: Parameters<typeof authenticateMessageOrigin>[0]["messageOrigin"]) {
+    if (origin) return resolveTurnInputSource({ messageOrigin: origin });
     return resolveDurableFederationCallerOrigin({ callerScope: context.callerNamespace }) === "federated_operator"
       ? "federation" : "automation";
+  }
+  function attribution(context: OwnerContext, origin: Parameters<typeof authenticateMessageOrigin>[0]["messageOrigin"]) {
+    const messageOrigin = authenticateMessageOrigin({ messageOrigin: origin, sourceInstanceId: context.authenticatedOrigin });
+    return { messageOrigin, turnInputSource: source(context, messageOrigin) };
   }
   async function input(context: OwnerContext, target: ThreadKey, message: { input: string; resources?: ResourceRef[] }) {
     if (!message.resources?.length) return [{ type: "text" as const, text: message.input }];
@@ -466,7 +485,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
     return options.input(context, target, message.input, message.resources);
   }
   return {
-    async threadCreate(_, { backend, projectKey, title, model }, context) {
+    async threadCreate(_, { backend, projectKey, title, ...settings }, context) {
       if (!isAppServerBackendKind(backend)) return failed;
       let cwd: string | undefined;
       if (projectKey !== undefined) {
@@ -476,16 +495,26 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
           || project.kind === "unlinked") return failed;
         cwd = project.path;
       }
-      const created = await registry.startThread({ backend, cwd, directoryKey: projectKey, model, rejectExecutionModePromotion: true });
+      if (!options.stampOrigin) return failed;
+      const created = await registry.startThread({ ...settings, backend, cwd, directoryKey: projectKey, rejectExecutionModePromotion: true });
       const result = { backend: created.backend, threadId: created.threadId };
+      options.stampOrigin(context.authenticatedOrigin, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
       return { ...completed, result };
     },
-    async threadFork(thread, { turnId, title }) {
+    async threadFork(thread, { turnId, title, projectKey, ...settings }, context) {
+      if (!options.stampOrigin) return failed;
+      const project = projectKey === undefined ? undefined : (await options.inventory?.(
+        context.authenticatedOrigin, new AbortController().signal,
+      ))?.index.directories.find(dir => dir.key === projectKey);
+      if (projectKey !== undefined && (!project?.path || !isAbsolute(project.path)
+        || project.localAvailability === "unconfigured" || project.kind === "unlinked")) return failed;
       const fork = await registry.forkThread({
+        ...settings, ...(project && { directoryKind: project.kind, directoryLabel: project.label, directoryPath: project.path }),
         backend: local(thread).backend, sourceThreadId: thread.threadId, lastTurnId: turnId,
       });
       const result = { backend: fork.backend, threadId: fork.threadId };
+      options.stampOrigin(context.authenticatedOrigin, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
       return { ...completed, result };
     },
@@ -533,12 +562,13 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
     async turnStart(thread, message, context, work) {
       const target = local(thread);
       const items = await input(context, target, message);
-      const turnInputSource = source(context);
+      const { queuePolicy, input: _text, resources: _refs, messageOrigin: claimed, ...settings } = message;
+      const { turnInputSource, messageOrigin } = attribution(context, claimed);
       const origin: "manual" | "automation" = turnInputSource === "federation" ? "manual" : "automation";
-      if (message.queuePolicy === "reject") {
+      if (queuePolicy === "reject") {
         // The idle path forwards the queue entry directly, unlike submitTurn
         // which translates queueEntryId and takes the source separately.
-        const entry = { ...target, input: items, origin, id: work.workId, turnInputSource };
+        const entry = { ...settings, ...target, messageOrigin, input: items, origin, id: work.workId, turnInputSource };
         const result = await track(work, target, false, () => registry.submitTurnIfIdle(entry));
         if (result.status === "busy") return failed;
         if (turnInputSource === "federation") {
@@ -547,7 +577,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         return { state: "dispatched", result: { turnId: result.turnId } };
       }
       const result = await track(work, target, false, () => registry.submitTurn({
-        ...target, input: items, origin, queueEntryId: work.workId,
+        ...settings, ...target, messageOrigin, input: items, origin, queueEntryId: work.workId,
       }, turnInputSource));
       return result.status === "queued" ? { state: "accepted" }
         : { state: "dispatched", result: { turnId: result.turnId } };
@@ -555,17 +585,20 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
     async turnQueue(thread, message, context, work) {
       const target = local(thread);
       const items = await input(context, target, message);
-      const turnInputSource = source(context);
+      const { input: _text, resources: _refs, messageOrigin: claimed, ...settings } = message;
+      const { turnInputSource, messageOrigin } = attribution(context, claimed);
       const result = await track(work, target, true, () => registry.submitTurn({
-        ...target, input: items, origin: turnInputSource === "federation" ? "manual" : "automation", queueEntryId: work.workId,
+        ...settings, ...target, messageOrigin, input: items, origin: turnInputSource === "federation" ? "manual" : "automation", queueEntryId: work.workId,
       }, turnInputSource));
       return { state: result.status === "queued" ? "accepted" : "dispatched", result: { queueEntryId: result.entry.id } };
     },
     async turnSteer(thread, message, context, work) {
       const target = local(thread);
+      const { turnInputSource, messageOrigin } = attribution(context, message.messageOrigin);
       const result = await registry.steerTurn({
+        ...(message.delivery && { delivery: message.delivery }),
         ...target, input: await input(context, target, message), expectedTurnId: message.expectedTurnId, requestId: work.workId,
-      }, undefined, "federation");
+      }, messageOrigin, turnInputSource);
       return { state: "dispatched", result: { turnId: result.turnId } };
     },
   };
@@ -735,9 +768,10 @@ function bindPty(pty: NonNullable<DesktopDomainOptions["pty"]>, writes: Partial<
     pty.service.resize(viewer, { sessionId, cols: columns, rows });
     return completed;
   };
-  writes.ptyClose = async ({ sessionId }, { lease }, { authenticatedOrigin: viewer }) => {
-    if (!pty.owns(viewer, sessionId, lease)) return failed;
-    pty.service.close(viewer, { sessionId });
+  writes.ptyClose = async ({ sessionId }, { lease, retainHistory, streamId }, { authenticatedOrigin: viewer }) => {
+    if (!pty.owns(viewer, sessionId, lease, streamId)) return failed;
+    pty.service.close(viewer, { sessionId, ...(retainHistory !== undefined && { retainHistory }),
+      ...(streamId !== undefined && { pwf3StreamId: streamId }) });
     return completed;
   };
 }
@@ -752,6 +786,13 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
     || !viewer || viewer === options.owner || (mask & ~context.grants)
     || ("owner" in target && target.owner !== options.owner)
     || !options.capabilities(viewer).includes(capability) || !options.authorize(context, request)) deny();
+  if ("typedInput" in request) {
+    const input = request.typedInput;
+    if (("executionMode" in input || "sandbox" in input || "approvalPolicy" in input
+      || ("launchpad" in input && input.launchpad && ("executionMode" in input.launchpad
+        || "sandbox" in input.launchpad || "approvalPolicy" in input.launchpad)))
+      && !options.allowExecutionOverrides?.(context, request)) deny();
+  }
 }
 
 function unsupported(): never {
@@ -891,6 +932,8 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
     override async dispatch(request: Dispatch, context: OwnerContext) {
       check(options, context, request);
       if (!writes[commandBindings[request.tag][0]]) unsupported();
+      if ((request.tag === "thread.create" || request.tag === "thread.fork" || request.tag === "launchpad.materialize")
+        && !options.stampOrigin) unsupported();
       if (request.tag === "file.push" && (request.typedInput.ref.owner !== options.owner
         || request.typedInput.ref.purpose !== "filePush")) deny();
       if (request.tag === "turn.steer" && request.typedInput.fallback !== "none" && !options.writes?.turnSteer) unsupported();

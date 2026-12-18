@@ -41,6 +41,15 @@ export const changeVectors = [
   { topic: "checkout", scope: { owner, resourceId: "r" }, event: { owner, resourceId: "r", kind: "status" },
     wire: [[1, owner], [2, "r"], [3, "status"]] },
 ] as const;
+// Additional Lane 2 layouts, separate from the immutable RFC examples.
+export const mediaSelectorVectors = [
+  { selector: { turnId: "u", itemId: "image" }, wire: [[1, "u"], [2, "image"]] },
+  { selector: { url: "u", kind: "image" }, wire: [[3, "u"], [4, "image"]] },
+] as const;
+export const filePushVector = {
+  tag: "file.push", owner, requestId: "push", target: { owner }, createdAtMs: 1n, payloadHash: zero,
+  typedInput: { ref: { ...metadata, owner, transferId: "f", purpose: "filePush", lifetime: 900n, digest: zero } },
+} as const satisfies Dispatch;
 const callerScope = "phone:device-k";
 const git = getPwf3Operation("events.subscribe", "git")!;
 const summary = {
