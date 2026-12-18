@@ -175,6 +175,22 @@ async function network(routed: boolean, queued = false) {
   return { backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
 }
 
+it.each([false, true])("pins the command payload at dispatch across hashing and replay (gateway %s)", async routed => {
+  const { backend, renameThread, legacy } = await network(routed);
+  const command = {
+    tag: "thread.rename" as const, target: { ...thread }, requestId: "edit", createdAtMs: BigInt(Date.now()),
+    typedInput: { title: "original" },
+  };
+  const retry = structuredClone(command);
+  const pending = backend.dispatchDesktop(command);
+  command.typedInput.title = "later";
+  const receipt = await pending;
+  expect(receipt.outcome).toBe("completed");
+  expect(await backend.dispatchDesktop(retry)).toEqual(receipt);
+  expect(renameThread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: "original" }));
+  expect(legacy).not.toHaveBeenCalled();
+});
+
 it("uses the 1.6.x project RPC on a standalone connection", async () => {
   const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "legacy", sendEnvelope: vi.fn() });
   const response = { action: "listRoots", roots: ["/repo"] };

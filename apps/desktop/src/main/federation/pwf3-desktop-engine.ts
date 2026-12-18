@@ -628,7 +628,10 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
       }, signal);
       if (result.outcome !== "completed") throw new Error("Attachment delivery was not confirmed.");
     },
-    async command(request: Dispatch, signal = AbortSignal.timeout(60000)) {
+    async command(input: Dispatch, signal = AbortSignal.timeout(60000)) {
+      // Hash, dispatch and recover the same payload even if the caller edits
+      // its nested command fields while the digest is pending.
+      const request = structuredClone(input);
       if (request.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
       const payloadHash = await commandHash(request, encodeCbor);
       const result = await domain.dispatch({ ...request, payloadHash }, 60000, signal);
