@@ -8,7 +8,7 @@ import {
 } from "@pwragent/shared/prompt-template";
 import { isSavedPromptName, toSavedPromptName, type SavedPrompt, type SavedPromptSaveRequest } from "@pwragent/shared/saved-prompts";
 import { promptContextTokens, type PromptContext } from "./prompt-context-tokens";
-import { promptHistory, promptVersion, rejectLink } from "./prompt-history";
+import { MissingPromptRevision, promptHistory, promptVersion, rejectLink } from "./prompt-history";
 import {
   deleteSavedPrompt, listSavedPrompts, parseSavedPromptSaveRequest,
   promptConflict, resolveSavedPromptsDirectory, saveSavedPrompt,
@@ -180,10 +180,10 @@ export class PromptTemplateService {
     };
   }
 
-  builtinRevision(name: string, version: string) {
+  builtinRevision(name: string, version?: string) {
     const prompt = factoryPrompt(name);
     const saved = prompt && builtin(prompt);
-    if (!saved || saved.name !== name || saved.version !== version) throw new Error("Unknown built-in revision.");
+    if (!saved || saved.name !== name || (version !== undefined && saved.version !== version)) throw new Error("Unknown built-in revision.");
     return saved;
   }
 
@@ -239,6 +239,23 @@ export class PromptTemplateService {
     await deleteSavedPrompt({ directory, request: { id: current.id, expectedVersion },
       change: { author: this.owner.author, reason } });
     return { deleted: name };
+  }
+
+  async revision(name: string, scope: PromptScope, version: string) {
+    const history = await this.history(name, scope);
+    try {
+      return await history.read(version);
+    } catch (error) {
+      if (!(error instanceof MissingPromptRevision) || scope !== "repository") throw error;
+      // Read-only checkout files never create personal history. A scoped
+      // lookup can prove the exact bytes are still available without a write.
+      const prompt = await this.get(name, this.context, scope);
+      if (prompt.name !== name || prompt.scope !== scope || prompt.source !== "repository"
+        || prompt.version !== version || prompt.updatedAt === undefined) throw error;
+      const { body, description, variables, mode } = prompt;
+      return { version, author: "Repository", reason: "Checked-in prompt", timestamp: prompt.updatedAt,
+        snapshot: { body, description, variables, mode } };
+    }
   }
 
   async history(name: string, scope: PromptScope) {

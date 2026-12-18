@@ -71,7 +71,8 @@ async function executePromptCommand(
   }
   checkPromptData(args);
   const { name, vars, version, scope: requested } = args;
-  if (action === "get" && requested === "builtin" && typeof name === "string" && typeof version === "string") {
+  if (action === "get" && requested === "builtin" && typeof name === "string"
+    && (version === undefined || typeof version === "string")) {
     return service.builtinRevision(name, version);
   }
   if (requested !== undefined && requested !== "global" && requested !== "repository" && requested !== "agent") {
@@ -110,7 +111,7 @@ async function executePromptCommand(
     case "get":
       if (version === undefined) return service.get(name, undefined, scope);
       if (!scope || typeof version !== "string") throw new Error("Expected scope and revision.");
-      return (await service.history(name, scope)).read(version);
+      return service.revision(name, scope, version);
     case "history":
       if (!scope || (args.before !== undefined && typeof args.before !== "string")) throw new Error("Expected scope and optional cursor.");
       return (await service.history(name, scope)).list(args.before);

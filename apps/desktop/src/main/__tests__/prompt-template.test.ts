@@ -183,6 +183,30 @@ it("converges on the same suffix when a different project owns the unsuffixed fi
   expect(await readFile(unrelated, "utf8")).toBe(original);
 });
 
+it("resolves an exact checkout revision only while the recorded content is present", async () => {
+  const name = "review";
+  const file = path.join(repo, ".agents/prompts/review.md");
+  await writeFile(file, "Checked in");
+  const receipt = (await service.resolve({ template: name })).receipt;
+  const args = { name, scope: "repository", version: receipt.selections[0]!.version };
+  expect((await call("get", args)).structuredContent)
+    .toMatchObject({ version: args.version, snapshot: { body: "Checked in" } });
+  await writeFile(file, "Different");
+  expect((await call("get", args)).isError).toBe(true);
+  expect((await call("get", { ...args, scope: "global" })).isError).toBe(true);
+});
+
+it("reads builtin scope with or without its exact revision even under a personal override", async () => {
+  const name = "merge-verify";
+  const args = { name, scope: "builtin" };
+  const stock = await service.get(name);
+  await call("upsert", { name, body: "Override", reason: "Edit", expectedVersion: "new" });
+  for (const target of [args, { ...args, version: stock.version }]) {
+    expect((await call("get", target)).structuredContent).toMatchObject({ ...args, version: stock.version, body: stock.body });
+  }
+  expect((await call("get", { ...args, version: "bad" })).isError).toBe(true);
+});
+
 it("uses the same stock, personal override and reset for tool and workflow rendering", async () => {
   const name = "merge-verify";
   await writeFile(path.join(repo, ".agents/prompts", name + ".md"), "repository injection");
