@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
+import { AGENT_NOTIFICATION_LIMITS_DEFAULT } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ScriptCapabilities } from "@pwragent/shared/scripts";
 import type { WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import type { WorkflowPin } from "@pwragent/shared/workflow-setup";
@@ -36,6 +37,12 @@ function fixture(grants?: Set<string>, selected?: string[]) {
   const forge = vi.fn<ForgeReadHandler>(async () => ({
     source: "cache", observations: [{ pr: { headSha: "abc" } }],
   }));
+  // Leave the actual catalog, schemas, authorization and dispatch in the path.
+  // Only the final notification and Forge transports are local recorders.
+  const notice = vi.fn(async () => ({ ok: true as const, data: {
+    notifications: { limits: AGENT_NOTIFICATION_LIMITS_DEFAULT, sentInLastDay: 1 },
+  } }));
+  const comment = vi.fn(async () => ({ number: 17 }));
 
   let generation = 0;
   const handoff = vi.fn(async () => ({ ok: true as const, data: {
@@ -89,6 +96,7 @@ function fixture(grants?: Set<string>, selected?: string[]) {
     host.scriptHandler = scripts.handle;
     const catalogs: ResolvedAgentToolCatalog[] = resolveAgentToolCatalogs({
       mcpGatewayTools: probe?.gateway,
+      threadInspectionHandler: notice, forgePrToolHandler: comment,
       threadOrchestrationHandler: handoff as unknown as Parameters<typeof resolveAgentToolCatalogs>[0]["threadOrchestrationHandler"],
       scriptHandler: scripts.handle, scriptSdk: host["scriptSdk"], workflowHandler: workflows.handle, forgeReadHandler: forge,
     });
@@ -105,7 +113,7 @@ function fixture(grants?: Set<string>, selected?: string[]) {
       await probe?.close();
       db.close();
     }
-    return { call, workflows, close, host, store, probe };
+    return { call, workflows, close, host, store, probe, scripts };
   }
 
   let owner = open();
@@ -115,7 +123,7 @@ function fixture(grants?: Set<string>, selected?: string[]) {
     removeTempStateDbDir(tempDir);
   });
   return {
-    forge, projects, tempDir, probe: () => owner.probe!,
+    forge, notice, comment, projects, tempDir, probe: () => owner.probe!,
     handoff, interrupt, observed, complete, current: () => owner,
     call: (name: string, args: Record<string, unknown>) => owner.call(name, args),
     async reopen() {
@@ -141,6 +149,70 @@ function fixture(grants?: Set<string>, selected?: string[]) {
     },
   };
 }
+
+it("checks the labeled result before a keyed action and authorized notification and Forge dispatch", async () => {
+  const f = fixture();
+  const child = await f.call("script_upsert", {
+    slug: "read-issue", scope: "agent", capabilities: {},
+    source: "export default function(ctx) { return { issue: ctx.input.issue }; }",
+  });
+  const pin = await f.publish(`export default async function(ctx) {
+    return ctx.step.swarmScript("read", {
+      slug: "read-issue", scope: "agent", revision: "${child.revision}", input: ctx.input
+    });
+  }`, { scripts: true });
+  const counter = await f.call("script_upsert", {
+    slug: "issue-counter", scope: "agent", capabilities: {},
+    source: `export default function(ctx) {
+      const n = (ctx.input.object.state.n ?? 0) + 1;
+      return { value: { n }, state: { n } };
+    }`,
+    services: { objectVersion: 1, actions: [{
+      name: "count", expose: ["workflow"],
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      outputSchema: { type: "object", properties: { n: { type: "integer" } }, required: ["n"] },
+    }] },
+  });
+  const target = { slug: "issue-counter", scope: "agent", revision: String(counter.revision) } as const;
+  const ref = { slug: "report-issue", version: 1 };
+  const nodes = [
+    { id: "read", type: "script", slug, pin, args: { issue: "$input.issue" } },
+    { id: "check", type: "validate", path: "nodes.read.issue", schema: { type: "integer", minimum: 1 } },
+    { id: "record", type: "script", slug: target.slug, pin: { scope: target.scope, revision: target.revision },
+      args: { action: "count", key: "sample", args: {} } },
+    { id: "notify", type: "tool", name: "notify_operator", args: { action: "send", title: "Issue", body: "Checked" } },
+    { id: "post", type: "tool", name: "add_issue_comment", args: { number: "$nodes.read.issue", body: "Checked" } },
+  ];
+  await f.call("workflow_upsert", { graph: {
+    ...ref, id: ref.slug, inputs: { issue: "number" }, limits: { maxStepsPerRun: 5, maxIterations: 1 },
+    nodes: nodes.map(node => ({ ...node, timeoutMs: 5000 })),
+    edges: nodes.map(({ id }, i) => ({ from: id, port: "ok", ...(nodes[i + 1] ? { to: nodes[i + 1]!.id } : { exit: "done" }) })),
+  } });
+  await f.publish("export default function() { return { issue: 70 }; }", {});
+  const service = await f.reopen();
+  const inspect = () => f.current().scripts.services(actor, { ...target, op: "inspect", key: "sample" });
+  const preview = await service.desktop({ actor, operation: "workflow_run_preview", args: { ...ref, setupRevision: 0 } });
+  expect(preview).toMatchObject({ rows: [
+    { script: { ...pin, pinned: true } }, { script: { ...target, pinned: true } },
+    { tools: ["notify_operator"] }, { tools: ["add_issue_comment"] },
+  ] });
+  async function run(issue: number, status: string) {
+    const { id } = await f.call("workflow_trigger", { ...ref, input: { issue } });
+    await vi.waitFor(() => expect(f.current().store.load(actor, String(id)).status).toBe(status), { timeout: 4000 });
+    return id;
+  }
+  await run(0, "failed");
+  expect(await inspect()).toEqual({ op: "inspect" });
+  expect(f.notice).not.toHaveBeenCalled();
+  expect(f.comment).not.toHaveBeenCalled();
+  const runId = await run(17, "succeeded");
+  await f.reopen();
+  expect(await f.call("workflow_runs", { runId })).toMatchObject({ runs: [{ status: "succeeded", exit: "done" }] });
+  expect(await inspect()).toMatchObject({ object: { version: 1, state: { n: 1 } } });
+  expect(f.notice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ operation: "notify_operator" }));
+  expect(f.comment).toHaveBeenCalledExactlyOnceWith("add_issue_comment", { number: 17, body: "Checked" },
+    expect.objectContaining({ threadId: actor.threadId }));
+});
 
 it("runs the private pin with desktop setup after reopening and shares its cursor with the replacement", async () => {
   const { call, discover, publish, reopen, forge } = fixture();

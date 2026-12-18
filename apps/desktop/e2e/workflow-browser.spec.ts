@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import type { WorkflowPin } from "@pwragent/shared/workflow-setup";
 import { StateDb } from "../src/main/state/state-db";
 import { SqliteOverlayStore } from "../src/main/storage/overlay-store-sqlite";
 import { expect, test } from "./fixtures/electron-test";
@@ -14,7 +15,7 @@ import type { workflowAgent } from "./fixtures/workflow-agent-driver";
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(new URL("../package.json", import.meta.url));
 const ref = { slug: "orchard-inspection", version: 1 };
-const graph = {
+const graph = (pin: WorkflowPin) => ({
   ...ref, id: ref.slug, inputs: { batches: "array" },
   setup: {
     crates: { type: "integer", label: "Crate limit", min: 0, max: 24, default: 3, required: true },
@@ -25,17 +26,22 @@ const graph = {
     { id: "sample", type: "foreach", items: "input.batches", concurrency: 1, failure: "collect",
       action: { type: "script", slug: "unavailable-sampler", args: { batch: "$item" } }, timeoutMs: 15000 },
     { id: "recover", type: "match", path: "setup.fruit", op: "eq", value: "apple", timeoutMs: 3000 },
+    { id: "report", type: "script", slug: "batch-report", pin, args: { count: "$setup.crates" }, timeoutMs: 15000 },
+    { id: "verify", type: "match", path: "nodes.report.total", op: "eq", value: 7, timeoutMs: 3000 },
   ],
   edges: [
     { from: "inspect", port: "false", exit: "not_selected" },
     { from: "inspect", port: "true", to: "sample" },
     { from: "sample", port: "ok", exit: "complete" },
     { from: "sample", port: "partial", to: "recover" },
-    { from: "recover", port: "true", exit: "manual_check" },
+    { from: "recover", port: "true", to: "report" },
     { from: "recover", port: "false", to: "sample" },
+    { from: "report", port: "ok", to: "verify" },
+    { from: "verify", port: "true", exit: "manual_check" },
+    { from: "verify", port: "false", exit: "wrong_revision" },
   ],
   limits: { maxIterations: 2, maxStepsPerRun: 12 },
-};
+});
 
 for (const theme of ["dark", "light"] as const) {
   test("Agent definition, desktop setup and workflow receipts in " + theme, async () => {
@@ -76,7 +82,17 @@ for (const theme of ["dark", "light"] as const) {
     try {
       const page = app.window;
       await page.getByRole("button", { name: "Open automations" }).first().click();
-      await call("workflow_upsert", { graph });
+      // The Agent edits a private script after pinning it. The native desktop
+      // must inspect and run the original version, including its labeled call.
+      const publish = (slug: string, source: string, nested = false) => call("script_upsert", {
+        scope: "agent", slug, source, capabilities: nested ? { scripts: true } : {},
+      }) as Promise<Required<WorkflowPin>>;
+      const inner = await publish("batch-count", "export default function(ctx) { return { total: ctx.input.count }; }");
+      const { scope, revision, sourceHash, version } = await publish("batch-report", `export default async function(ctx) {
+        return ctx.step.swarmScript("count", { scope: "agent", slug: "batch-count", revision: "${inner.revision}", input: ctx.input });
+      }`, true);
+      await call("workflow_upsert", { graph: graph({ scope, revision, sourceHash, version }) });
+      await publish("batch-report", "export default function() { return { total: 0 }; }");
       await page.getByRole("button", { name: "Workflows", exact: true }).click();
       const browser = page.getByRole("region", { name: "Workflow browser" });
       await browser.getByRole("combobox", { name: "Workflow definition" }).click();
@@ -91,7 +107,15 @@ for (const theme of ["dark", "light"] as const) {
       await expect(browser.getByText("Agent setup · revision 1")).toBeVisible();
       expect(await call("workflow_setup", { ...ref, action: "read" })).toMatchObject({ effective: { crates: 7 } });
       await button("Triggers").click();
-      await browser.getByLabel("batches", { exact: true }).fill("[1]");
+      await button("Preview manual run").click();
+      await expect(browser.getByText(revision, { exact: true })).toBeVisible();
+      await expect(browser.getByText(/batch-report · agent · v1 · Pinned/)).toBeVisible();
+      await button("Hide preview").click();
+      const batches = browser.getByRole("group", { name: "batches", exact: true });
+      await batches.getByRole("button", { name: "Add item", exact: true }).click();
+      await batches.getByRole("combobox", { name: "batches 1 type", exact: true }).click();
+      await page.getByRole("option", { name: "number", exact: true }).click();
+      await batches.getByRole("spinbutton", { name: "batches 1", exact: true }).fill("1");
       await button("Run now").click();
       await expect.poll(async () => (await call("workflow_runs", { slug: ref.slug }))?.runs)
         .toMatchObject([{ status: "succeeded", exit: "manual_check" }]);
