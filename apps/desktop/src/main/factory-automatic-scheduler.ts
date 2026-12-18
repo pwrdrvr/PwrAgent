@@ -14,6 +14,13 @@ import type {
   FactoryWorkflowStep,
 } from "@pwragent/shared/factory-workflow";
 
+export interface FactoryLaunchReservation {
+  kind: "turn" | "review";
+  turnId: string;
+  /** Captured by the registry. False on replacement or any competing work. */
+  ownsReservation: () => boolean;
+}
+
 export interface FactoryLaunchInput {
   item: FactoryLocalItem;
   backend: AppServerBackendKind;
@@ -36,6 +43,7 @@ export interface FactoryLaunchInput {
   resume: boolean;
   /** Check immediately before every effect. Rejects if this observation is stale. */
   authorize: () => Promise<void>;
+  authorizeReserved?: (reservation: FactoryLaunchReservation) => Promise<void>;
 }
 
 export type FactoryLaunchResult =
