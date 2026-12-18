@@ -189,6 +189,15 @@ export class ScriptStore implements ScriptStorePort {
     }).immediate();
   }
 
+  scriptSavings(runIds: string[]) {
+    // Only the already-authorized page. Indexed ID lookups avoid scanning the
+    // ledger, and never attribute an identically named script in another scope.
+    return this.state.raw.prepare(`SELECT s.at, s.kind, s.slug, s.run_id AS runId, s.units,
+      s.measured AS measuredMicros, s.estimated AS estimatedMicros
+      FROM json_each(?) AS ids JOIN automation_savings AS s ON s.id = 'script:' || ids.value
+      WHERE s.kind = 'script'`).all(JSON.stringify(runIds)) as import("@pwragent/owner-core/automation-savings-ledger").SavingsEvent[];
+  }
+
   runs(scope: string): ScriptRunRecord[] {
     const rows = this.state.raw.prepare("SELECT metadata FROM script_runs WHERE scope = ? ORDER BY seq DESC LIMIT 100")
       .all(scope) as { metadata: string }[];

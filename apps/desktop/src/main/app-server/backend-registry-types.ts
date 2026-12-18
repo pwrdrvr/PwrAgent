@@ -1346,6 +1346,7 @@ export type BackendRegistryMcpConnectionService =
       McpConnectionGatewayService,
       | "noteThreadHandover"
       | "threadHandoverAt"
+      | "listConnectionTools"
       | "peekThreadBridge"
       | "listConnections"
       | "setConnectionProjectToolApproval"

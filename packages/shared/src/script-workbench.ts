@@ -24,6 +24,7 @@ export type ScriptWorkbenchRequest = { actor: ScriptOwner } & (
   | { op: "get"; target: ScriptTarget }
   | { op: "history"; slug: string; scope: WritableScope; beforeVersion?: number }
   | { op: "runs"; target: ScriptPublication }
+  | { op: "connector"; connectionId: string }
   | { op: "sdk"; tool?: string }
   | { op: "validate"; draft: ScriptDraft }
   | { op: "test"; draft: ScriptDraft; input: ScriptData; fixtures: ScriptFixtures }
@@ -47,8 +48,12 @@ export type ScriptWorkbenchResponse =
   | { op: "list"; items: ScriptSummary[]; next?: string }
   | { op: "get"; item: ScriptSummary; source: string; quarantined: boolean; head: number }
   | { op: "history"; items: (ScriptSummary & { active: boolean })[]; next?: number }
-  | { op: "runs"; items: ScriptRunRecord[] }
-  | { op: "sdk"; access: ScriptAccessReport; definitions: string }
+  | { op: "runs"; items: (ScriptRunRecord & { savedMicros?: number })[] }
+  | { op: "connector"; grants: import("./scripts").ScriptConnectorGrant[] }
+  | {
+    op: "sdk"; access: ScriptAccessReport; definitions: string;
+    tool?: { usage: string; description: string; inputSchema: ScriptData; outputDescription: string };
+  }
   | { op: "validate"; sourceHash: string }
   | { op: "run" | "test"; record: ScriptRunRecord }
   | { op: "publish" | "copy" | "restore"; item: ScriptSummary }

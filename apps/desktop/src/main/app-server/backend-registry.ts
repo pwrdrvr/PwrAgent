@@ -3776,6 +3776,16 @@ export class DesktopBackendRegistry {
     return action === "accept" ? "approved" as const : "rejected" as const;
   }
 
+  async scriptConnectorTools(connectionId: string) {
+    const tools = await this.mcpConnectionService?.listConnectionTools?.({ connectionId });
+    if (!tools?.scriptPins || tools.connectionId !== connectionId) throw Error("Connector pins unavailable");
+    return tools.scriptPins;
+  }
+
+  async desktopScriptTools(actor: import("@pwragent/shared/script-workbench").ScriptOwner) {
+    return await this.agentToolMcpServer?.desktopScriptTools?.({ ...actor, turnId: randomUUID() }) ?? [];
+  }
+
   private get scriptSdk(): ScriptSdkHandler | undefined {
     const server = this.agentToolMcpServer;
     if (!this.scriptHandler || !server?.scriptCatalog) return undefined;

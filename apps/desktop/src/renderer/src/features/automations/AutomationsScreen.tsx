@@ -48,6 +48,7 @@ import {
 import { AutomationRunHistoryItem } from "./ThreadAutomationsPanel";
 import { useAutomationRuns, useAutomations } from "./useAutomations";
 import { useExpandedIds } from "./useExpandedIds";
+import { openScriptWorkbench } from "../scripts/open-script-workbench";
 import { WorkflowBrowser } from "../workflows/WorkflowBrowser";
 import { BrandLockup } from "../chrome/BrandLockup";
 
@@ -189,6 +190,9 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
           type="button"
           onClick={() => { closeEditor(); setWorkflows(true); }}
         >Workflows</button>}
+        {props.desktopApi?.scriptWorkbench && !readRendererFederationTarget() && <button
+          type="button" className="settings-nav__button" onClick={() => openScriptWorkbench()}
+        >Scripts</button>}
       </nav>
 
       <div className="automations-main">

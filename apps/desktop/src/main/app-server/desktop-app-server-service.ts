@@ -4413,6 +4413,11 @@ class DesktopAppServerService {
 
   private workflows?: WorkflowService;
 
+  scriptWorkbench(request: import("@pwragent/shared/script-workbench").ScriptWorkbenchRequest) {
+    if (!this.workflows) throw new Error("Scripts require an active profile.");
+    return this.workflows.scriptWorkbench(request);
+  }
+
   async workflow(request: import("@pwragent/shared/workflow-setup").WorkflowDesktopRequest) {
     if (!this.workflows) throw new Error("Workflows require an active profile.");
     if (request.operation === "workflow_forge_routing") {

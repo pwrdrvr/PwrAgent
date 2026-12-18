@@ -341,6 +341,11 @@ export class WorkflowService {
     if (run) this.launch(run, engine);
   }
 
+  scriptWorkbench(request: import("@pwragent/shared/script-workbench").ScriptWorkbenchRequest) {
+    workflowCheck(!this.stopped, "owner stopped");
+    return this.scripts.desktop(this.host, request);
+  }
+
   async desktop(request: WorkflowDesktopRequest) {
     const { actor, operation, args } = request;
     if (operation === "workflow_run_preview") {

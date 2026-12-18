@@ -381,6 +381,7 @@ import {
   useOperatorFocusPublisher,
 } from "./features/native-voice/DirectorVoice";
 import { useMainWindowDirectorVoice } from "./features/native-voice/useMainWindowDirectorVoice";
+import { ScriptWorkbenchHost } from "./features/scripts/ScriptWorkbenchHost";
 import { AutomationsScreen } from "./features/automations/AutomationsScreen";
 import { useAutomationSchedulingStatus } from "./features/automations/useAutomationSchedulingStatus";
 import {
@@ -5142,6 +5143,8 @@ function DesktopAppShell(props: {
               </Suspense>
             </SettingsSheet>
           ) : null}
+
+          {desktopApi?.scriptWorkbench && !readRendererFederationTarget() && <ScriptWorkbenchHost desktopApi={desktopApi} />}
 
           {mainView === "automations" ? (
             <div ref={layerRef} className="app-shell__settings-layer" tabIndex={-1}>

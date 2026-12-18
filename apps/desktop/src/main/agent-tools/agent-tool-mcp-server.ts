@@ -216,6 +216,7 @@ type JobMonitorCatalogListing = { scope: string; enabled?: boolean };
 
 export type AgentToolMcpServerLike = {
   callFromScript?: AgentToolMcpServer["callFromScript"];
+  desktopScriptTools?: AgentToolMcpServer["desktopScriptTools"];
   scriptCatalog?: AgentToolMcpServer["scriptCatalog"];
   registerClient(
     context: AgentToolMcpClientContext,
@@ -1169,6 +1170,18 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     return Boolean(this.options.authorizeToolCall && allowsClientTool(context, name)
       && await this.isToolAdvertised(name, context)
       && !await this.toolPermissionDenial(context, name, args, catalog.id));
+  }
+
+  // Desktop authoring has no live turn. Use only local definitions and
+  // advertisement policy here. Dispatch still checks each call independently.
+  async desktopScriptTools(context: ResolvedAgentToolMcpCallContext) {
+    const tools: AgentMcpTool[] = [];
+    for (const [name, binding] of await this.scriptOperations(context)) {
+      if (binding && scriptOperationSupported(name) && await this.isToolAdvertised(name, context)) {
+        tools.push(binding.tool);
+      }
+    }
+    return tools;
   }
 
   async scriptCatalog(context: ResolvedAgentToolMcpCallContext, names?: string[]) {

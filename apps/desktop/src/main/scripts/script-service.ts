@@ -31,6 +31,7 @@ import { FORGE_PR_READ_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
 import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
 import { CiReadCache, mergeCiVerdict } from "./ci-read-cache";
 import { builtinScripts } from "./builtin-scripts";
+import { scriptWorkbench } from "./script-workbench";
 import { compileScript } from "./script-worker";
 import type { ScriptJournal } from "../workflows/workflow-script-journal";
 import { checkWorkflowCapabilities } from "./script-steps";
@@ -137,7 +138,14 @@ export class ScriptService {
     }
     const author = buildThreadIdentityKey(backend, threadId);
     const canShare = !allowed && !checkAgentAccessRequest(mode, { executionMode: "full-access" });
-    return { roots, root, project: root ?? JSON.stringify([backend, threadId]), access: { author, canShare } };
+    return { roots, root, mode, project: root ?? JSON.stringify([backend, threadId]), access: { author, canShare } };
+  }
+
+  desktop(host: DesktopBackendRegistry, request: import("@pwragent/shared/script-workbench").ScriptWorkbenchRequest) {
+    return scriptWorkbench({
+      host, registry: this.registry, handle: this.handle, locate: (actor, operation) => this.location(actor, operation),
+      services: (actor, action) => this.services(actor, action),
+    }, request);
   }
 
   readonly handle: ScriptHandler = async (operation, args, context) => {

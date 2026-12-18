@@ -1241,6 +1241,8 @@ export type McpConnectionAccess =
   };
 
 export type ListMcpConnectionToolsResponse = {
+  /** Durable script pins. An older broker may supply only tool names. */
+  scriptPins?: { toolName: string; schemaRevision: string }[];
   connectionId: McpConnectionId;
   /** Tool names, in the order the server listed them. */
   tools: string[];

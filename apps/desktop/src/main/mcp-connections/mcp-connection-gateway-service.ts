@@ -3116,7 +3116,11 @@ export class McpConnectionGatewayService {
       const skillCount = await this.countMcpSkills(session.client, discovery);
       const serverName = mcpServerInfoDisplayName(session.client.getServerVersion?.());
       const access = await this.readConnectionAccess(connection, session.client, definitions, discovery.deadlineAt, readAccess);
+      const scriptIdentity = scriptConnectionIdentity(connection);
       const inventory: ListMcpConnectionToolsResponse = {
+        scriptPins: definitions.map(tool => ({
+          toolName: tool.name, schemaRevision: "script-v1:" + gatewayToolRevision(scriptIdentity, 0, tool),
+        })),
         connectionId: connection.id,
         tools,
         ...(skillCount ? { skillCount } : {}),
@@ -6224,10 +6228,7 @@ export class McpConnectionGatewayService {
     const consentEpoch = this.threadConsentEpochs.get(JSON.stringify([connection.id, owner.backend, owner.threadId]));
     // Pin the configured target. Selection, approval and session changes
     // are checked live and don't change which tool the author reviewed.
-    const scriptIdentity = createHash("sha256").update(JSON.stringify([
-      connection.id, connection.kind, connection.createdAt, connection.serverUrl, connection.authMode,
-      connection.stdio, connection.github, connection.headers, connection.oauthClient,
-    ])).digest("hex");
+    const scriptIdentity = scriptConnectionIdentity(connection);
     const tools: McpGatewayTool[] = [];
     const names = new Set<string>();
     const cursors = new Set<string>();
@@ -7244,4 +7245,11 @@ export function boundNativeBridgeInstructions(
   const lastSpace = slice.search(/\s+\S*$/u);
   const cut = lastSpace > Math.floor(budget * 0.6) ? slice.slice(0, lastSpace) : slice;
   return `${cut.trimEnd()}…`;
+}
+
+function scriptConnectionIdentity(connection: McpConnectionRecord) {
+  return createHash("sha256").update(JSON.stringify([
+    connection.id, connection.kind, connection.createdAt, connection.serverUrl, connection.authMode,
+    connection.stdio, connection.github, connection.headers, connection.oauthClient,
+  ])).digest("hex");
 }

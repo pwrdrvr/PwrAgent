@@ -26,6 +26,7 @@ export type ScriptStorePort = {
   read(scope: string, key: string): string | undefined;
   finish(scope: string, record: ScriptReceipt, changes: ReadonlyMap<string, string | null>, merge?: ScriptCursorMerge): void;
   runs(scope: string): ScriptRunRecord[];
+  scriptSavings?(runIds: string[]): import("./automation-savings-ledger").SavingsEvent[];
 };
 
 export type ScriptFiles = {
