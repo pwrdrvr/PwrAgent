@@ -265,6 +265,7 @@ export type WorkflowOriginReceipt = {
   prOwner?: NonNullable<WorkflowDesktopRequest["actor"]>;
   feedbackRevision?: string;
   forgeProvider?: "github" | "gitlab";
+  forgeHost?: string;
 };
 
 export type WorkflowStepLinks = {

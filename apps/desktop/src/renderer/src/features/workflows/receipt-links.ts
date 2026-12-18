@@ -20,8 +20,13 @@ export function originLinks(run: WorkflowRunInfo) {
   if (!match || match[2]!.split("/").some(part => part === "." || part === "..")) return;
   const provider = run.forgeProvider ?? (match[1] === "gitlab.com" ? "gitlab" : match[1] === "github.com" ? "github" : undefined);
   if (!provider || !match[1]!.split(".").every(part => part && !part.startsWith("-") && !part.endsWith("-"))) return;
+  // Status keys discard ports. Use the owner-admitted authority, and
+  // decline legacy self-hosted destinations without a recorded authority.
+  const host = run.forgeHost?.toLowerCase() ?? (match[1] === provider + ".com" ? match[1] : undefined);
+  const authority = /^([a-z\d.-]+)(?::([1-9]\d{0,4}))?$/.exec(host ?? "");
+  if (!authority || authority[1] !== match[1] || Number(authority[2]) > 65535) return;
   const gitlab = provider === "gitlab";
-  const root = "https://" + match[1] + "/" + match[2] + (gitlab ? "/-/" : "/");
+  const root = "https://" + host + "/" + match[2] + (gitlab ? "/-/" : "/");
   return {
     pr: root + (gitlab ? "merge_requests/" : "pull/") + match[3],
     head: run.headSha && /^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(run.headSha)

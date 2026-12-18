@@ -114,7 +114,7 @@ it("shares one durable admission across live owners, a cold reopen, and an expli
       expect(await second.owner.desktop({ operation: "workflow_receipt_check", actor, args })).toBe(true);
       expect(await second.owner.desktop({ operation: "workflow_receipt_check", actor: { ...actor, threadId: "other" }, args })).toBe(false);
       expect(await second.owner.desktop({ operation: "workflow_runs", actor, args })).toMatchObject({
-        runs: [{ prKey: event.context.prKey, headSha: event.pr.headSha, prOwner: event.context.owner }],
+        runs: [{ prKey: event.context.prKey, forgeHost: event.context.repository.host, headSha: event.pr.headSha, prOwner: event.context.owner }],
       });
       authorized = false;
       expect(await second.owner.desktop({ operation: "workflow_pr_runs", args: { prKey: event.context.prKey } })).toEqual([]);

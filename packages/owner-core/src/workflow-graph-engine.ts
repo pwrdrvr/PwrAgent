@@ -363,7 +363,7 @@ export function workflowSummary(run: WorkflowRun): WorkflowSummary {
   const { slug, version } = run.frames[0]!;
   const leaf = run.frames.at(-1)!;
   return { id, slug, version, count, micros, status, exit, error, ...(run.completion ? { completion: run.completion } : {}),
-    attempt: run.attempt, forgeProvider: run.forge?.repository.provider,
+    attempt: run.attempt, forgeProvider: run.forge?.repository.provider, forgeHost: run.forge?.repository.host,
     headSha: run.headSha, prOwner: run.prOwner, feedbackRevision: run.forge?.feedbackRevision,
     prKey: run.forge?.prKey ?? run.prKey, source: run.source, setupRevision: run.setupRevision, retryOf: run.retryOf, retryFrom: run.retryFrom,
     failedStepRetry: run.source === "event" ? undefined : run.failedStepRetry, node: leaf.node,
@@ -770,6 +770,7 @@ export class WorkflowEngine {
           throw new Error("interrupted");
         }
         const prepared = this.prepare(f, node, run);
+        let linkedParent: WorkflowStep | undefined;
         if (!f.step) {
           const start = f.trail.indexOf(node.id);
           if (start >= 0) {
@@ -798,7 +799,10 @@ export class WorkflowEngine {
             inputShape: prepared.tasks.length === 1 ? shape(prepared.tasks[0]!.args)
               : node.type === "foreach" ? prepared.tasks.length + " items" : undefined,
           };
-          if (parent) parent.childSeq ??= f.step.seq;
+          if (parent && parent.childSeq === undefined) {
+            parent.childSeq = f.step.seq;
+            linkedParent = parent;
+          }
           // Incident fencing above still forbids automatic replay. A delegated
           // action needs a handle and supervision even inside such a graph.
           if (this.ports.journaled && prepared.tasks.length
@@ -813,7 +817,9 @@ export class WorkflowEngine {
         // On a storage failure only a known new reservation may retain it.
         delete f.step.undispatched;
         try {
-          if (!this.freshGates.delete(f.step)) this.store.save(run, f.step);
+          // Persist both ends in the same reservation, including during a wait.
+          if (linkedParent) this.store.save(run, f.step, linkedParent);
+          else if (!this.freshGates.delete(f.step)) this.store.save(run, f.step);
         } catch (error) {
           if (undispatched) f.step.undispatched = true;
           throw error;

@@ -75,6 +75,14 @@ it("only builds canonical PR and immutable commit URLs", () => {
     pr: "https://gitlab.com/group/sub/repo/-/merge_requests/3",
     head: "https://gitlab.com/group/sub/repo/-/commit/" + run.headSha,
   });
+  const mr = { ...run, forgeProvider: "gitlab" as const, prKey: "git.example.com/team/repo#3" };
+  expect(originLinks({ ...mr, forgeHost: "git.example.com:8443" })).toEqual({
+    pr: "https://git.example.com:8443/team/repo/-/merge_requests/3",
+    head: "https://git.example.com:8443/team/repo/-/commit/" + run.headSha,
+  });
+  for (const forgeHost of [undefined, "git.example.com:0", "git.example.com:90000", "other", "git.example.com@evil.com"]) {
+    expect(originLinks({ ...mr, forgeHost })).toBeUndefined();
+  }
   expect(originLinks({ ...run, prKey: "github.com/org/repo#1", headSha: "../main" })?.head).toBeUndefined();
   expect(originLinks({ ...run, prKey: "github.com/../other#1" })).toBeUndefined();
 });

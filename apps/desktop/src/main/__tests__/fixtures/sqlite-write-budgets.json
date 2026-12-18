@@ -108,7 +108,7 @@
   "savings-dreaming": {"commits": 25, "note": "One eight-item batch, two scripts and three proposed cards at checkpoint boundaries", "observedWalBytes": 469680, "rowsChanged": 43, "statements": 45},
   "savings-routing": {"commits": 1, "note": "One accepted downshift, no streaming writes", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "savings-idle": {"commits": 0, "note": "Repeated profile summary reads", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
-  "workflow-nested": {"commits": 5, "note": "Enter child, finish CI and commit approval with parent exit", "observedWalBytes": 82400, "rowsChanged": 11, "statements": 11},
+  "workflow-nested": {"commits": 5, "note": "Enter child, finish CI and commit approval with parent exit", "observedWalBytes": 82400, "rowsChanged": 12, "statements": 12},
   "workflow-write-failure": {"commits": 1, "note": "Fence a failed checkpoint without writing a file", "observedWalBytes": 16480, "rowsChanged": 2, "statements": 2},
   "workflow-cancel": {"commits": 1, "note": "Cancel a waiting run and close its active steps", "observedWalBytes": 16480, "rowsChanged": 2, "statements": 2},
   "workflow-approve": {"commits": 2, "note": "Resume approval and commit the terminal outcome", "observedWalBytes": 28872, "rowsChanged": 4, "statements": 4},

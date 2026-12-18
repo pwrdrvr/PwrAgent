@@ -113,7 +113,11 @@ it("pins immutable versions and fences stale workers after SQLite reopen at each
     const nested = engine();
     const run = nested.create(parent, { private: "PRIVATE BODY" }, actor);
     await measure("workflow-nested", "Enter child, finish CI and commit approval with parent exit", async () => {
-      expect(await nested.drive(run)).toMatchObject({ status: "succeeded", exit: "delivered", count: 3 });
+      const driving = nested.drive(run);
+      const waiting = store.runs(actor, run.id);
+      expect(await driving).toMatchObject({ status: "succeeded", exit: "delivered", count: 3 });
+      expect(waiting.runs[0]).toMatchObject({ status: "waiting", activeChild: { seq: 2 } });
+      expect(waiting.steps).toMatchObject([{ seq: 2, parentSeq: 1 }, { seq: 1, childSeq: 2 }]);
     });
     // A returned frame is still addressable in both directions.
     expect(store.runs(actor, run.id).steps).toMatchObject([
