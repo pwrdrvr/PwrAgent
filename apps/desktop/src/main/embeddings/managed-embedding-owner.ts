@@ -21,6 +21,7 @@ export function createManagedEmbeddingOwner(ports: Ports) {
   let downloadedBytes = 0;
   let error: string | undefined;
   let disposed = false;
+  let resumeSelection = false;
   let completion: Promise<void> | undefined;
   let closing: Promise<void> | undefined;
   const selected = () => ports.readSelection()?.managedLocal === true;
@@ -36,6 +37,7 @@ export function createManagedEmbeddingOwner(ports: Ports) {
 
   function cancel() {
     if (!operation || operation.activating) return;
+    resumeSelection = false;
     phase = "cancelling";
     operation.abort.abort();
   }
@@ -96,7 +98,12 @@ export function createManagedEmbeddingOwner(ports: Ports) {
         phase = signal.aborted ? "idle" : "failed";
         error = signal.aborted ? undefined : "Local embedding setup failed. Retry the download or start.";
       } finally {
-        if (operation === run) operation = undefined;
+        if (operation === run) {
+          operation = undefined;
+          // A newer selection can arrive while the old child is still stopping.
+          if (resumeSelection && selected() && !disposed) begin(false);
+          resumeSelection = false;
+        }
       }
     })();
   }
@@ -108,7 +115,10 @@ export function createManagedEmbeddingOwner(ports: Ports) {
     cancel,
     reconcile: () => {
       if (disposed) return;
-      if (operation && !operation.activating && operation.selection !== readSelection()) cancel();
+      if (operation && !operation.activating && operation.selection !== readSelection()) {
+        cancel();
+        resumeSelection = true;
+      }
       if (!selected()) {
         stopServer();
         if (!operation) phase = "idle";

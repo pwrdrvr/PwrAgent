@@ -1,7 +1,8 @@
 import { EmbeddingError, type EmbeddingService } from "@pwragent/owner-core/embeddings";
 import { EMBEDDING_LIMITS, EMBEDDINGS_EMBED_TOOL } from "@pwragent/shared/embeddings";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
-import { embedFiles, MAX_EMBEDDING_FILE_INPUTS } from "../embeddings/embedding-files";
+import { MAX_EMBEDDING_FILE_INPUTS } from "../embeddings/embedding-documents";
+import { embedFiles } from "../embeddings/embedding-files";
 import { DecisionFileError, type DecisionFileAccess } from "../openai-decisions/decision-io-files";
 import { agentToolFailure, agentToolSuccess, type AgentToolCallContext, type AgentToolDefinition } from "./agent-tool-definition";
 
@@ -10,7 +11,7 @@ const MAX_TOOL_INPUTS = 4;
 export function embeddingAgentTool(
   service: EmbeddingService,
   hasFullAccess: (caller: AgentToolCallContext) => Promise<boolean>,
-  resolveFileAccess?: (caller: AgentToolCallContext) => Promise<DecisionFileAccess>,
+  resolveFileAccess?: (caller: AgentToolCallContext, fullAccess: boolean) => Promise<DecisionFileAccess | undefined>,
 ): AgentToolDefinition | undefined {
   const advertisedSpace = service.describe();
   if (!advertisedSpace) return undefined;
@@ -20,7 +21,7 @@ export function embeddingAgentTool(
     name: EMBEDDINGS_EMBED_TOOL,
     description: advertisedSpace.locality === "local"
       ? "Embed up to four texts inline with the local encoder. Returns vectors and their space ID."
-        + (fileMode ? " For larger batches in a Full Access agent turn, prepare inputsFile with a workspace script and pass a new outputFile. Only metadata returns inline." : "")
+        + (fileMode ? " For larger batches, prepare inputsFile with a workspace script and pass a new outputFile. Only metadata returns inline." : "")
       : "Embed explicit text using this owner's OpenAI account. Sends the supplied text to api.openai.com and incurs API charges.",
     deferLoading: true,
     inputSchema: {
@@ -30,8 +31,8 @@ export function embeddingAgentTool(
         inputs: { type: "array", items: { type: "string", minLength: 1, maxLength: EMBEDDING_LIMITS.maxInputBytes },
           minItems: 1, maxItems: MAX_TOOL_INPUTS },
         ...(fileMode ? {
-          inputsFile: { type: "string", description: `Absolute JSON array or JSONL path, up to ${MAX_EMBEDDING_FILE_INPUTS} strings, 8 MiB. Pre-chunk to the model limit and 4096 UTF-8 bytes including prefix. Use the workspace, scratch project or OS temp directory.` },
-          outputFile: { type: "string", description: "New absolute .json (metadata and ordered vectors) or .jsonl/.ndjson (index, spaceId, vector per row) in an allowed directory. Required with inputsFile." },
+          inputsFile: { type: "string", description: `Absolute JSON array or JSONL path, up to ${MAX_EMBEDDING_FILE_INPUTS} rows, 8 MiB. Use strings or, for documents, {"path":"notes.pdf"} relative to the manifest or absolute. UTF-8 and PDF text split automatically. Use workspace paths. Full Access permits outside absolute source paths and scratch/temp manifests.` },
+          outputFile: { type: "string", description: "New absolute .json (metadata and ordered vectors) or .jsonl/.ndjson (index, spaceId, vector per row) in an allowed directory. Document chunks include sourceIndex, chunkIndex and PDF page in rows or JSON sources. Required with inputsFile." },
         } : {}),
         expectedSpaceId: { type: "string", description: "Optional space ID from a previous call using the same provider." },
       },
@@ -51,9 +52,8 @@ export function embeddingAgentTool(
         return agentToolFailure({ code: "invalid_arguments", message: "Supply query or document and one input source." });
       }
       if (files) {
-        if (!fileMode || !resolveFileAccess || caller.source === "script" || !caller.threadId || !caller.turnId
-          || !await hasFullAccess(caller)) {
-          return agentToolFailure({ code: "forbidden", message: "Embedding files require a local provider and a Full Access agent turn." });
+        if (!fileMode || !resolveFileAccess || caller.source === "script" || !caller.threadId || !caller.turnId) {
+          return agentToolFailure({ code: "forbidden", message: "Embedding files require a local provider and an agent turn." });
         }
         if (inputs !== undefined || typeof inputsFile !== "string" || typeof outputFile !== "string") {
           return agentToolFailure({ code: "invalid_arguments", message: "Pass inputsFile and outputFile together, without inputs." });
@@ -62,8 +62,10 @@ export function embeddingAgentTool(
           return agentToolFailure({ code: "space_mismatch", message: "The selected embedding space has changed." });
         }
         try {
-          const access = await resolveFileAccess(caller);
-          return agentToolSuccess(await embedFiles({ service, space, purpose, inputsFile, outputFile, access, signal: caller.signal }));
+          const fullAccess = await hasFullAccess(caller);
+          const access = await resolveFileAccess(caller, fullAccess);
+          if (!access?.allowedRoots.length) return agentToolFailure({ code: "forbidden", message: "No accessible workspace." });
+          return agentToolSuccess(await embedFiles({ service, space, purpose, inputsFile, outputFile, access, fullAccess, signal: caller.signal }));
         } catch (error) {
           if (error instanceof EmbeddingError) return agentToolFailure({ code: error.code, message: error.message });
           return agentToolFailure({

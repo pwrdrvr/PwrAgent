@@ -106,6 +106,25 @@ describe("managed local encoder lifecycle", () => {
     await f.owner.dispose();
   });
 
+  it("restarts the last saved selection when a deselected startup settles late", async () => {
+    const f = fixture(managed);
+    const replacement = { ...f.server, closed: new AbortController().signal, stop: vi.fn(async () => {}) };
+    f.start.mockImplementationOnce(async () => f.readiness.promise).mockResolvedValue(replacement);
+    try {
+      f.owner.reconcile();
+      await vi.waitFor(() => expect(f.start).toHaveBeenCalledOnce());
+      f.select(manual);
+      f.select(managed);
+      f.readiness.resolve(f.server);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(f.server.stop).toHaveBeenCalledOnce();
+      expect(f.owner.connection()).toBe(replacement);
+      expect(f.install).not.toHaveBeenCalled();
+    } finally {
+      await f.owner.dispose();
+    }
+  });
+
   it("leaves an existing manual provider selected if installation fails", async () => {
     const f = fixture(manual);
     f.owner.enable();

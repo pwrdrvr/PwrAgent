@@ -640,11 +640,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   registry.setEmbeddingAgentTool(() => embeddingAgentTool(
     mcpEmbeddings,
     async (caller) => Boolean(caller.turnId) && await registry.resolveAgentCallerExecutionMode(caller) === "full-access",
-    async (caller) => ({
+    async (caller, fullAccess) => ({
       allowedRoots: [
         ...await registry.resolveThreadFileAccessRoots(caller.backend, caller.threadId),
-        ...resolveScratchProjectsRoots(),
-        tmpdir(),
+        ...(fullAccess ? [...resolveScratchProjectsRoots(), tmpdir()] : []),
       ],
       privateStorageRoots: [...registry.getLocalFilePrivateStorageRoots(), resolvePwragentRoot()],
     }),
