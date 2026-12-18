@@ -87,7 +87,7 @@ Call `workflow_trigger` with `{ slug, version, input }`. Omitting the version se
 
 | Node | Behavior and ports |
 | --- | --- |
-| script | Runs a registered BB-2 slug with args. Scripts declaring decisions or agent prompts are refused. Success and no-op use ok. |
+| script | Runs a registered BB-2 slug with args. A script declaring decisions or agent prompts requires a revision pin and `inference: "bounded"`. It can make at most one single-input decision or one no-tools prompt call. Success and no-op use ok. |
 | tool | Calls a named owner tool with args. The managed start_review action takes a base branch and queues behind active work. Supply prUrl, headSha and baseRefName together for a pinned PR review. An empty findings list requires an explicit correct verdict. Success uses ok. |
 | decision | Pass a registered decisionId or name and input or inputs in args. The result path selects one of the listed ports. For example, answers.0.choice selects a single classification and state selects a batch outcome. |
 | match | Compare path to a literal value with eq, ne, lt, lte, gt or gte. Ports are true and false. Missing fields fail the step. |
@@ -99,11 +99,41 @@ Call `workflow_trigger` with `{ slug, version, input }`. Omitting the version se
 
 ## Limits and recovery
 
-The engine counts each closing edge on the active path against maxIterations. The run step budget includes each fan-out item and child step. Parent deadlines bound child deadlines. A fan-out reserves its entire cost before dispatch. Cost is accounted in integer microdollars using $0.001 per decision input, the declared costUsd reservation per agent turn, and zero for other nodes. The optional maxCostUsd stops dispatch above this accounting budget. Provider charges can differ from reservations.
+The engine counts each closing edge on the active path against maxIterations. The run step budget includes each fan-out item and child step. Parent deadlines bound child deadlines. A fan-out reserves its entire cost before dispatch. Cost is accounted in integer microdollars using $0.001 per decision input, $0.10 per bounded script, the declared costUsd reservation per agent turn, and zero for other nodes. The optional maxCostUsd stops dispatch above this accounting budget. Provider charges can differ from reservations.
 
 Use `workflow_runs` for this thread's last 100 runs or pass a runId for its last 100 step summaries. Pass the runId to `workflow_cancel` to interrupt a live run. On restart, the owner reattaches waits and asks again for unresolved approvals with the original deadline. It fails an interrupted action whose effect is uncertain. `workflow_retry` starts at entry with the original graph version and inputs. Check earlier effects before retrying.
 
 Profile files under `workflow-graphs/` hold definitions, inputs, outputs and checkpoint data. SQLite holds version pointers, run summaries and step metadata. Superseded node outputs and child payloads are removed after the replacement checkpoint commits. If a checkpoint is unreadable, recovery marks that run failed and continues with other runs. Treat the files as private project data.
+
+## Forge starter checks
+
+The three advisory graphs are off until explicitly bound. Copying or manually running one does not enable automatic dispatch. In Automations → Workflows use Setup, or preview and then bind with `workflow_setup` on the selected Agent. For example, a binding for one linked project is `{kind: "forge", event: "ci-failure", scope: "only", projects: ["/work/example"], input: {}, enabled: true}`. Use the owner's absolute project path. A stock workflow has one primary automatic binding per Agent. Explicit project selections take precedence over the profile default. The owner must be online for local event delivery.
+
+| Workflow | Event | Scope of the stock result |
+| --- | --- | --- |
+| `pr-ci-failure` | `ci-failure` | Auto-fix PR must allow the incident. A matching workflow handles that head in place of the ordinary repair turn. A conflict takes priority. Classification reports risk and a possible base match, without rerunning jobs or publishing changes. |
+| `pr-review-screen` | `pr-review` | The owner identifies a feedback revision. The guest rereads the body, rejects edits, truncation and obvious instructions, and offers the remaining text as untrusted data to a choice classifier. Even a false safe verdict yields only a topic. It never grants permission, replies, pushes, or merges. |
+| `pr-merged-continuation` | `pr-merged` | A verified merge and nonblank continuation can produce one proposal of at most 800 UTF-8 bytes. The executing Agent can read it by run ID. This does not start the proposed work or disable separate continuation rules. |
+
+A successful advisory exit can leave one closed-vocabulary notice for the tracking thread's next turn. The correspondence journal delivers at most two per turn and 5,000 bytes over five minutes. Overflow stays pending. No notice starts a turn. Stale heads, withheld feedback, no-action exits and failed steps do not produce success notices. Inspect failures in Runs. Keep logs, review text and free-form proposals out of notices and the savings ledger.
+
+### Changing CI providers
+
+Copy `pr-ci-failure`, publish a scoped script with `script_upsert`, and use `workflow_patch_node` on the copy's `evidence` node. Preserve its ID and input arguments, change the script slug, and copy the exact `scope`, `version`, `revision` and `sourceHash` into its pin. Keep the remaining graph and classifier. Check the new graph version manually before binding it. A later publication alone cannot change a pinned run.
+
+The adapter takes `number` and `headSha`. Recheck the PR and return `{active: false}` for stale or irrelevant work. Otherwise return `{active: true, repository, branch, current, baseline}`. Each sample contains counts (`sampled`, `failed`) and a bounded `signatures` array of job, step and message summaries. Use only permitted reads in the QuickJS guest. A pin gives no tool access by itself.
+
+The stock adapter rechecks each head, failed checks and mutable job lists. It shares recent base listings and immutable job logs per owner process, executing Agent, project, repository and query for five minutes (128 entries, 128,000 bytes per retained result). Replacement adapters own their read policy. The stock classifier retains up to 24 verdicts for five minutes per Agent and project. It matches the repository, branch, failure signatures, baseline, rendered instructions, selector and Decisions availability. The owner serializes updates to that cursor before admitting a worker. A simultaneous cold miss on separate owner processes may still make separate calls. A workflow cache hit is independent of a provider prompt-cache hit. The stock receipt identifies reused verdicts. A reused verdict has no new classifier charge even though the cap check still counts the admission estimate.
+
+Interrupted publication can leave an unreferenced file. An unreferenced file does not update the registered pin. If a quarantine marker cannot be created, the current process blocks the revision in memory and reports the persistence failure. Repair storage and verify quarantine before restarting.
+
+### Reconciling a classifier run
+
+Compare `workflow_runs` for one run ID and `automation_savings_summary` for a fixed window with each baseline (`smol`, `regular`, `smart`, `ultra`). Run amounts are integer microdollars. Usage amounts are dollars. The admission estimate checks the cost cap before dispatch. Retained receipts distinguish measured token spend at the recorded price from outstanding estimated spend. A late completed-turn price replaces its estimate. For Decisions, `usage.estimatedCostUsd` is a price calculated from the reported usage. It is neither an invoice nor a pre-turn estimate. In a partial batch only the priced subtotal is measured. Each successful unpriced decision retains up to $0.001 of the original reservation. Failed and skipped inputs do not count as avoided turns. The cost cap still uses the full admission estimate.
+
+Prompt cache savings are the full input cost of reported cache reads minus their cached cost at the same rate. Cache writes stay in spend. Only priced observations contribute. Missing breakdowns or unknown rates give no discount evidence. Never add the discount to modeled savings or subtract it from spend a second time. Changing the baseline affects the value assigned to avoided turns. It cannot alter usage, prices, reservations or cache discounts.
+
+For a live check with an approved provider, use non-sensitive failing checks and a fresh evidence signature. Compare the charged step with the provider usage breakdown and check the other runs for reuse. Record only aggregate counts and prices. A cache miss can legitimately report zero. An unpriced helper or a previously cached verdict cannot prove a provider discount. The local HTTP fixture verifies accounting with controlled usage. Live classifier savings still require a separately authorized run.
 
 ## Starter prerequisites
 

@@ -8,6 +8,7 @@ import { StateDb } from "../state/state-db";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import { buildPullRequestStatusKey, buildThreadIdentityKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
+import { WorkflowService } from "../workflows/workflow-service";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -129,6 +130,52 @@ it("dispatches failing CI through the registered nested project without waking t
       message: expect.stringMatching(/CI workflow.*ci-copy.*silent-run/),
     }));
   } finally {
+    service["workflows"] = original;
+  }
+});
+
+it.each([false, true])("prefers an enabled Forge binding without a second Auto-fix turn (enabled: %s)", async enabled => {
+  const { service, registry, coordinator, store, identity, pr } = await autoFixFixture();
+  const project = "/selected";
+  const agent = { backend: "codex" as const, threadId: "triage" };
+  vi.spyOn(service as unknown as { workflowProject: () => string }, "workflowProject").mockReturnValue(project);
+  vi.spyOn(registry, "resolveAgentCallerExecutionMode").mockResolvedValue("full-access");
+  vi.spyOn(registry, "resolveThreadFileAccessRoots").mockResolvedValue([project]);
+  vi.spyOn(registry, "getThreadAgentMetadata").mockResolvedValue({
+    name: "Triage", instructionLineCount: 0, instructionsTooLong: false, updatedAt: 1,
+  });
+  const wake = vi.spyOn(registry, "submitTurnIfIdle").mockResolvedValue({ status: "busy" });
+  const read = vi.spyOn(registry, "callScriptTool").mockResolvedValue({
+    pullRequest: { head: { sha: "c".repeat(40) } },
+  });
+  const original = service["workflows"];
+  const workflows = new WorkflowService(registry, async () => { throw Error("No waits"); }, () => false, String);
+  service["workflows"] = workflows;
+  coordinator["options"].getCurrentPr = () => pr;
+  const slug = "pr-ci-failure";
+  try {
+    await workflows.desktop({ actor: agent, operation: "workflow_setup", args: {
+      slug, action: "bind", version: 1, revision: 0,
+      binding: { kind: "forge", event: "ci-failure", scope: "only", projects: [project], enabled, input: {} },
+    } });
+    await service["handlePrAutoDispatchSnapshots"]([pr], Date.now());
+    const pending = await store.getThreadPrAutoDispatchPending(identity);
+    await coordinator.sendPendingNow({ ...identity, fingerprint: pending!.pending.fingerprint });
+    // The head moved between the coordinator snapshot and the guest's
+    // fresh read. A stale exit never falls through into another repair.
+    const runs = () => workflows.desktop({ actor: agent, operation: "workflow_runs", args: { slug } });
+    if (enabled) {
+      await vi.waitFor(async () => expect(await runs()).toMatchObject({ runs: [{ status: "succeeded", exit: "stale" }] }));
+      expect(read).toHaveBeenCalledOnce();
+      expect(read.mock.calls[0]![0].threadId).toBe(agent.threadId);
+      expect(read.mock.calls[0]![1]).toBe("get_pull_request");
+    } else {
+      expect(await runs()).toMatchObject({ runs: [] });
+      expect(read).not.toHaveBeenCalled();
+    }
+    expect(wake).toHaveBeenCalledTimes(enabled ? 0 : 1);
+  } finally {
+    workflows.stop();
     service["workflows"] = original;
   }
 });

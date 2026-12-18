@@ -95,9 +95,10 @@ function fixture(options: {
           runs: [{ slug: stock.slug, version: 1, id: "run-1", status: "failed", failedStepRetry: !options.refuseEntry,
             node: "approve", count: 1, micros: 0, completion: "Merge acknowledged" }],
           proposal: "Prepare release notes",
+          spend: { baseline: args.baseline, saved: 450000, measured: 12300, estimated: 21000, promptCacheSavedMicros: 9 },
           steps: [{ seq: 1, slug: stock.slug, version: 1, node: "approve", status: "failed", started: 1, micros: 0,
             accounting: [{
-              measuredMicros: 12300, estimatedMicros: 20000,
+              measuredMicros: 12300, estimatedMicros: 20000, promptCacheSavedMicros: 9,
               requested: { template: "merge-verify", selector: "team-verify", backend: "codex", model: "initial",
                 reasoningEffort: "medium", effective: { backend: "claude", model: "routed", reasoningEffort: "high" } },
             }, { measuredMicros: 0, estimatedMicros: 1000 }] }],
@@ -356,7 +357,7 @@ it("displays the selected receipt and retries at a failed step only with owner e
   fireEvent.click(await screen.findByRole("button", { name: "Runs" }));
   await screen.findByText("Prepare release notes");
   expect(screen.getByText(/1 node · 2 edges · 1 iteration · 1 step$/)).toBeTruthy();
-  expect(screen.getByText(/approve · 1 step ·/)).toBeTruthy();
+  expect(screen.getByText(/approve · 1 step$/)).toBeTruthy();
   expect(screen.getByText("Merge acknowledged")).toBeTruthy();
   fireEvent.click(button("Retry approve"));
   expect(request).toHaveBeenCalledWith({ operation: "workflow_retry", actor: { backend: "codex", threadId: "agent-1" },
@@ -389,6 +390,17 @@ it("pairs requested and routed models with the cost on the accounted step only",
   expect(summary.textContent).toContain("Template merge-verify · Selector team-verify");
   expect(summary.textContent).toContain("Routed · claude / routed / high");
   expect(screen.getAllByText(/Requested ·/)).toHaveLength(1);
+});
+
+it("separates the measured run cost and cache discount from reservations and modeled savings", async () => {
+  fixture({ runs: true });
+  fireEvent.click(await screen.findByRole("button", { name: "Inspect" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Savings" }));
+  await screen.findByText("Prepare release notes");
+  expect(screen.getByText(/Measured spend.*\$0.0123/)).toBeTruthy();
+  expect(screen.getByText(/Prompt cache.*\$0.000009/)).toBeTruthy();
+  expect(screen.getByText(/Estimated.*\$0.0210/)).toBeTruthy();
+  expect(screen.getByText(/\$0.4500 modeled savings/)).toBeTruthy();
 });
 
 it("keeps a paused Forge upgrade paused with its prior inputs, scope and the new values", async () => {

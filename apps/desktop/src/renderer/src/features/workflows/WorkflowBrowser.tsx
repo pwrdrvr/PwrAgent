@@ -22,7 +22,8 @@ type StepAccounting = NonNullable<NonNullable<WorkflowReceipt["steps"]>[number][
 
 const sections = ["Definition", "Setup", "Triggers", "Runs", "Savings", "Versions"] as const;
 type Section = typeof sections[number];
-const money = (micros: number) => "$" + (micros / 1e6).toFixed(4);
+const money = (micros: number) => "$" + (micros / 1e6).toFixed(micros > 0 && micros < 100 ? 6 : 4);
+const cacheSavings = (micros?: number) => micros == null ? "unavailable" : money(micros);
 const message = (error: unknown) => error instanceof Error ? error.message : "Workflow request failed";
 
 function StepCost({ charge }: { charge: StepAccounting }) {
@@ -33,7 +34,9 @@ function StepCost({ charge }: { charge: StepAccounting }) {
     requested.template && "Template " + requested.template, requested.selector && "Selector " + requested.selector,
   ].filter(Boolean).join(" · ");
   return <div>
-    <small>Measured {money(charge.measuredMicros)} · Estimated {money(charge.estimatedMicros)}
+    <small>Measured {charge.estimatedMicros && !charge.measuredMicros ? "unpriced" : money(charge.measuredMicros)}
+      {" · Estimated "}{money(charge.estimatedMicros)}
+      {" · Prompt cache savings "}{cacheSavings(charge.promptCacheSavedMicros)}
       {turn && " · Child " + turn.threadId + " / " + turn.turnId}</small>
     {source && <small>{source}</small>}
     {model && <small>Requested · {model}</small>}
@@ -309,6 +312,8 @@ function WorkflowView({
       }}>Pause v{setup.activeVersion}</button>
     </div>}
     {form && <div hidden={section !== "Setup"}>
+      {stockEvent(graph.slug) && <p>Forge events need an online owner. Each Agent can bind one automatic trigger to this
+        workflow. Advisory receipts wait for the next turn.</p>}
       <SetupForm {...form} onOpenAgent={onOpenAgent} graph={graph} projects={projects} agentName={agentName} suggestedEvent={target.event}
         onOpenPrompts={onOpenPrompts} otherDraft={triggerDirty || copying || !!editing} onDirty={setSetupDirty} />
     </div>}
@@ -316,6 +321,8 @@ function WorkflowView({
       onDirty={setTriggerDirty} run={input => void control("workflow_trigger", { slug, version, input, setupRevision: form.setup.revision })} /></div>}
     {section === "Versions" && <>
       <h3>Compare with v{graph.version}</h3>
+      {graph.nodes.some(node => node.type === "script") && <p>Interrupted script publication can leave unreferenced files.
+        If a quarantine marker cannot be saved, only this owner process blocks that revision. Check storage before restarting.</p>}
       <div className="wf-tools">{versions.map(v => <button key={v} type="button"
         aria-pressed={previous?.version === v} onClick={() => {
           setPrevious(undefined);
@@ -334,7 +341,7 @@ function WorkflowView({
       {!id && <p>No runs for this Agent.</p>}
       {id && <div className="wf-tools"><Select aria-label="Workflow run" value={id} onChange={setRunId} options={options} />
         {section === "Savings" && <Select aria-label="Savings baseline" value={baseline} onChange={setBaseline}
-          options={savingsPresets.map(value => ({ label: value, value }))} />}
+          options={savingsPresets.map(value => ({ label: value[0]!.toUpperCase() + value.slice(1), value }))} />}
         {run && ["failed", "cancelled"].includes(run.status) && <button type="button" disabled={busy}
           onClick={() => void control("workflow_retry", { runId: id, from: run.failedStepRetry ? "failed_step" : "entry" })}>
           {run.failedStepRetry ? "Retry " + run.node : "Rerun from entry"}
@@ -343,7 +350,7 @@ function WorkflowView({
           onClick={() => void control("workflow_cancel", { runId: id })}>Cancel run</button>}
       </div>}
       {run && <p>{run.source ?? "Unknown source"} · v{run.version} · Setup {run.setupRevision ?? "unavailable"} · {run.status}
-        {" · "}{run.node} · {workflowCount(run.count, "step")} · {money(run.micros)} reserved
+        {" · "}{run.node} · {workflowCount(run.count, "step")}
         {run.exit && " · " + run.exit} {run.error} {run.retryOf && " · Retry of " + run.retryOf}
         {run.retryFrom && (run.retryFrom === "entry" ? " · From entry" : " · From failed step")}</p>}
       {run?.completion && <><h3>Completion</h3><pre>{run.completion}</pre></>}
@@ -354,15 +361,22 @@ function WorkflowView({
           : "Rerunning from entry may repeat earlier effects."}
         {" "}The pinned version is used. The owner can refuse an unsafe retry.
       </p>}
-      {section === "Savings" && run && (spend ? <>
-        <h3>{money(spend.saved)} estimated savings</h3>
-        <p>Measured {money(spend.measured)} · Estimated spend {money(spend.estimated)} · Reserved {money(run.micros)}</p>
-        <p>Based on the selected run’s retained ledger receipts. The baseline changes estimated savings only.</p>
-      </> : <p>No spend receipts available. Reserved {money(run.micros)}.</p>)}
+      {run && spend && <p>
+        Measured spend · {spend.estimated && !spend.measured ? "unpriced" : money(spend.measured)}
+        {" · Prompt cache savings · "}{cacheSavings(spend.promptCacheSavedMicros)}
+        {" · Estimated spend · "}{money(spend.estimated)}
+      </p>}
+      {run && !spend && <p>No spend receipts available.</p>}
+      {run && <p>Admission estimate · {money(run.micros)}. The cost cap uses this estimate. The final invoice can differ.</p>}
+      {section === "Savings" && run && spend && <>
+        <h3>{money(spend.saved)} modeled savings</h3>
+        <p>Only modeled savings change with the baseline. Spend already reflects reported cache discounts.
+          Verify classifier savings against live usage.</p>
+      </>}
       {section === "Runs" && run && pinned && receipt && <>
         <WorkflowInspector graph={pinned} steps={receipt.steps} />
         <h3>Step receipts · last 100</h3>
-        <p>Event values and free text are redacted. Costs exclude unpriced usage.</p>
+        <p>Event values and free text are redacted. Measured costs exclude unpriced usage.</p>
         {[...(receipt.steps ?? [])].reverse().map(step => <div key={step.seq} className="wf-step">
           <strong>#{step.seq} {step.slug} / {step.node} · {step.status} {step.port && "→ " + step.port}</strong>
           {!!step.recovered && <strong> · {step.recovered} recovered failure{step.recovered === 1 ? "" : "s"}</strong>}

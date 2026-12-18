@@ -63,7 +63,7 @@ export type ScriptRunRecord = {
   result?: unknown;
   error?: string;
   frontierCostMicros?: number;
-  decisionSpend?: { measuredMicros: number; estimatedMicros: number; tokens: number };
+  decisionSpend?: { measuredMicros: number; promptCacheSavedMicros?: number; estimatedMicros: number; tokens: number };
   workflow?: boolean;
 };
 

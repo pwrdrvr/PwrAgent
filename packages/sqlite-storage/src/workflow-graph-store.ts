@@ -391,7 +391,10 @@ export class WorkflowGraphStore implements WorkflowStore {
       const { backend, threadId, turnId, units, measuredMicros, estimatedMicros, tokens } = event;
       const accounting = step.accounting ??= [];
       const turn = backend && threadId && turnId ? { backend, threadId, turnId } : accounting[index]?.turn;
-      accounting[index] = { ...accounting[index], units, measuredMicros, estimatedMicros, tokens, turn };
+      accounting[index] = {
+        ...accounting[index], units, measuredMicros, estimatedMicros, tokens, turn,
+        promptCacheSavedMicros: event.promptCacheSavedMicros,
+      };
     }
     // Some sibling receipts may not have arrived or may have expired.
     for (const step of steps) if (step.accounting) step.accounting = step.accounting.filter(Boolean);

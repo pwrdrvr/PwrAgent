@@ -11,10 +11,11 @@ it("conserves micros, runs and shares across UTC buckets and ordered presets in 
   fc.assert(fc.property(fc.array(fc.record({
     age: fc.integer({ min: 0, max: 91 }), slug: fc.integer({ min: 0, max: 14 }),
     cost: fc.integer({ min: 0, max: 2_000_000 }),
+    cache: fc.option(fc.integer({ min: 0, max: 900_000 }), { nil: undefined }),
   }), { size: "max", maxLength: 42 }), fc.constantFrom(7, 30, 90), (input, days) => {
-    const events: SavingsEvent[] = input.map(({ age, slug, cost }, i) => ({
+    const events: SavingsEvent[] = input.map(({ age, slug, cost, cache }, i) => ({
       kind: "script", slug: String(slug), at: now - age * day, runId: String(i),
-      units: 1, measuredMicros: cost, estimatedMicros: 0,
+      units: 1, measuredMicros: cost, estimatedMicros: 0, promptCacheSavedMicros: cache,
     }));
     let previous = 0;
     for (const baseline of savingsPresets) {
@@ -30,6 +31,11 @@ it("conserves micros, runs and shares across UTC buckets and ordered presets in 
       const valid = input.filter(({ age }) => age < days);
       const expected = valid.reduce((sum, e) => sum + Math.max(0, micros(summary.assumption.usd.p50) - e.cost), 0);
       const { savedUsd, agentHours, daily, topScripts } = summary;
+      const priced = valid.flatMap(e => e.cache === undefined ? [] : [e.cache]);
+      const discount = priced.reduce((sum, value) => sum + value, 0);
+      expect(summary.promptCacheSavedUsd).toBe(priced.length ? discount / 1e6 : undefined);
+      expect(micros(summary.measuredUsd)).toBe(valid.reduce((sum, e) => sum + e.cost, 0));
+      expect(daily.reduce((sum, d) => sum + micros(d.promptCacheSavedUsd ?? 0), 0)).toBe(discount);
       expect(micros(savedUsd.p50)).toBe(expected);
       expect(savedUsd.p50).toBeGreaterThanOrEqual(previous);
       previous = savedUsd.p50;

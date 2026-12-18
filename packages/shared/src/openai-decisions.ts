@@ -903,6 +903,13 @@ export type OpenAIDecisionsPrice =
     }
   | { status: "unpriced"; reason: "insufficient-token-breakdown" };
 
+/** Price only observed cache reads, using the request's own context band.
+ * Cache writes are separate costs and never count as a cache hit. */
+export function decisionCacheSavingsMicros(usage: OpenAIDecisionsUsage, price: Extract<OpenAIDecisionsPrice, { status: "priced" }>) {
+  const rate = OPENAI_DECISIONS_RATES_MICROS_PER_MILLION.uncachedInput * (price.longContext ? 2 : 1);
+  return Math.max(0, costMicros(usage.cachedTokens, rate) - price.cachedInputCostMicros);
+}
+
 /**
  * Prices one measured Decisions response. `input_tokens` already includes
  * cached and cache-write tokens, so they are subtracted, never added. A

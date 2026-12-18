@@ -49,6 +49,8 @@ export function cursorProject(
 ): string {
   const { slug, capabilities } = manifest;
   const author = buildThreadIdentityKey(actor.backend, actor.threadId);
+  // CI verdicts are private to the Agent that obtained the evidence.
+  if (scope === "builtin" && slug === "pr-ci-classify") return JSON.stringify(["ci", project, author]);
   if (scope === "agent") return JSON.stringify(["agent", project, author]);
   if (scope === "repository") return repositoryProject(registry, project, slug);
   if (scope === "profile" && !registry.store.hasLegacyProfile(slug)) {

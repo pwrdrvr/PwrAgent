@@ -1,3 +1,4 @@
+import { listTokenUsagePricingRates } from "@pwragent/shared/token-usage-pricing";
 import { normalizeThreadReview, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { CorrectionOutcome } from "@pwragent/shared/dreaming-corrections";
@@ -31,7 +32,7 @@ export const AUTOMATION_SAVINGS_SCHEMA = `
   CREATE TABLE IF NOT EXISTS automation_savings (
     id TEXT NOT NULL UNIQUE, at INTEGER NOT NULL, kind TEXT NOT NULL, slug TEXT NOT NULL,
     run_id TEXT NOT NULL, units INTEGER NOT NULL, measured INTEGER NOT NULL,
-    estimated INTEGER NOT NULL, tokens INTEGER NOT NULL,
+    estimated INTEGER NOT NULL, tokens INTEGER NOT NULL, cache_saved INTEGER,
     backend TEXT, thread_id TEXT, turn_id TEXT, PRIMARY KEY(at, id)
   ) WITHOUT ROWID;
 `;
@@ -60,7 +61,10 @@ const savingsFields = `
     CASE WHEN s.kind = 'routing' AND l.usage_line_id IS NULL THEN 0 ELSE s.units END AS units,
     s.measured + COALESCE(l.total_cost_micros, 0) AS measuredMicros,
     CASE WHEN l.usage_line_id IS NULL THEN s.estimated ELSE 0 END AS estimatedMicros,
-    s.tokens + COALESCE(l.total_tokens, 0) AS tokens
+    s.tokens + COALESCE(l.total_tokens, 0) AS tokens,
+    s.cache_saved AS recordedCache, l.cached_input_tokens AS cacheReads,
+    l.cached_input_cost_micros AS cacheCost, l.pricing_rate_id AS rateId,
+    l.pricing_catalog_id AS catalogId, l.pricing_catalog_version AS catalogVersion
 `;
 const savingsSource = `
   FROM automation_savings s
@@ -75,6 +79,29 @@ export const savingsWindowSql = `${savingsFields} ${savingsSource}
   WHERE s.at BETWEEN ? AND ?
   ORDER BY s.at DESC, s.id DESC LIMIT ?
 `;
+
+// Use the exact rate that priced the completed line. Never reprice an
+// unknown or mixed-rate turn at today's default. No extra per-row queries.
+const rates = new Map(listTokenUsagePricingRates().map(rate => [rate.rateId, rate]));
+type CacheFields = {
+  recordedCache: number | null; cacheReads: number | null; cacheCost: number | null;
+  rateId: string | null; catalogId: string | null; catalogVersion: string | null;
+};
+
+export function savingsRows(rows: unknown[]): SavingsEvent[] {
+  return (rows as (SavingsEvent & CacheFields)[]).map(row => {
+    const { recordedCache, cacheReads, cacheCost, rateId, catalogId, catalogVersion, ...event } = row;
+    let discount = recordedCache;
+    const rate = rateId && rates.get(rateId);
+    if (rate && rate.catalogId === catalogId && rate.catalogVersion === catalogVersion
+      && cacheReads !== null && cacheReads >= 0 && cacheCost !== null && cacheCost >= 0) {
+      const full = Math.round(cacheReads * rate.inputMicrosPerMillion / 1e6);
+      discount = (discount ?? 0) + Math.max(0, full - cacheCost);
+    }
+    if (discount !== null) event.promptCacheSavedMicros = discount;
+    return event;
+  });
+}
 
 export const savingsSignalsSql = `
   WITH objects AS MATERIALIZED (
@@ -177,10 +204,10 @@ export class AutomationSavingsStore implements SavingsReader {
       e = { ...e, units: 0 };
     }
     this.state.raw.prepare(`INSERT INTO automation_savings
-      (id, at, kind, slug, run_id, units, measured, estimated, tokens, backend, thread_id, turn_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`)
+      (id, at, kind, slug, run_id, units, measured, estimated, tokens, backend, thread_id, turn_id, cache_saved)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`)
       .run(id, e.at, e.kind, e.slug, e.runId, e.units, e.measuredMicros, e.estimatedMicros,
-        e.tokens ?? 0, turn?.backend ?? null, turn?.threadId ?? null, turn?.turnId ?? null);
+        e.tokens ?? 0, turn?.backend ?? null, turn?.threadId ?? null, turn?.turnId ?? null, e.promptCacheSavedMicros ?? null);
   }
 
   // Admission owns the timestamp. A late terminal event may only promote
@@ -193,10 +220,10 @@ export class AutomationSavingsStore implements SavingsReader {
   // The unique receipt key bounds this lookup to a single run, including
   // nested steps, and uses the same late pricing as the profile report.
   workflowReceipts(runId: string) {
-    return this.state.raw.prepare(`${savingsFields}, s.backend, s.thread_id AS threadId, s.turn_id AS turnId
+    return savingsRows(this.state.raw.prepare(`${savingsFields}, s.backend, s.thread_id AS threadId, s.turn_id AS turnId
       ${savingsSource}
       WHERE s.id >= ? AND s.id < ? ORDER BY s.id LIMIT 10000`)
-      .all("workflow:" + runId + ":", "workflow:" + runId + ";") as WorkflowReceipt[];
+      .all("workflow:" + runId + ":", "workflow:" + runId + ";")) as WorkflowReceipt[];
   }
 
   scanSource() {
@@ -311,7 +338,7 @@ export class AutomationSavingsStore implements SavingsReader {
   }
 
   read(from: number, to: number, limit: number): SavingsEvent[] {
-    return this.state.raw.prepare(savingsWindowSql).all(from, to, limit) as SavingsEvent[];
+    return savingsRows(this.state.raw.prepare(savingsWindowSql).all(from, to, limit));
   }
 }
 

@@ -16,9 +16,9 @@ export const forgeLabels: Record<WorkflowForgeEvent, string> = {
 };
 const descriptions: Record<WorkflowForgeEvent, [string, string]> = {
   "merge-conflict": ["Resolve merge conflicts", "Auto-fix tries a rebase first. A verified push leaves a receipt. If resolution fails, the thread takes over."],
-  "ci-failure": ["Investigate failing CI", "Auto-fix routes failed checks here instead of starting a repair turn on the thread."],
-  "pr-review": ["Screen pull request reviews", "Sort incoming feedback and identify comments that need action."],
-  "pr-merged": ["Continue after merge", "Resume follow-up work when a pull request merges."],
+  "ci-failure": ["Investigate failing CI", "Compare failures with recent base builds. For nonconflicting PRs, Auto-fix PR uses the bound workflow instead of starting a repair turn."],
+  "pr-review": ["Screen pull request reviews", "Screen untrusted feedback by topic. Screening never authorizes a repair or a reply."],
+  "pr-merged": ["Continue after merge", "Draft a follow-up after a verified merge. The proposal runs no actions."],
 };
 
 export function stockEvent(slug: string) {

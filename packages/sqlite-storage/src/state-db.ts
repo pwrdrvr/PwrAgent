@@ -3384,6 +3384,9 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
       db.exec("ALTER TABLE factory_workflow_runs ADD COLUMN turn_ids_json TEXT NOT NULL DEFAULT '[]'");
     }
     db.exec(AUTOMATION_SAVINGS_SCHEMA);
+    if (!tableColumnExists(db, "automation_savings", "cache_saved")) {
+      db.exec("ALTER TABLE automation_savings ADD COLUMN cache_saved INTEGER");
+    }
     ensureResearchProjections(db);
     // Profiles that created the table before decisions could run on Jev or a
     // local model. Every row they hold ran on OpenAI.
@@ -5019,6 +5022,7 @@ function tableColumnExists(
     | "app_runtime_instances"
     | "assigned_waiters"
     | "task_handoffs"
+    | "automation_savings"
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
@@ -5136,6 +5140,7 @@ function readTableInfo(
     | "app_runtime_instances"
     | "assigned_waiters"
     | "task_handoffs"
+    | "automation_savings"
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
@@ -5171,6 +5176,8 @@ function readTableInfo(
       return db.prepare("PRAGMA table_info(app_runtime_instances)").all() as Array<{
         name: string;
       }>;
+    case "automation_savings":
+      return db.prepare("PRAGMA table_info(automation_savings)").all() as Array<{ name: string }>;
     case "automation_pruned_run_costs":
       return db.prepare("PRAGMA table_info(automation_pruned_run_costs)").all() as Array<{ name: string }>;
     case "automation_runs":

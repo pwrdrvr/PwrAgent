@@ -305,6 +305,7 @@ describe("invoke", () => {
         cachedTokens: 400,
         cacheWriteTokens: 100,
         regularUncachedTokens: 500,
+        promptCacheSavedMicros: 36,
         outputTokens: 7,
         reasoningTokens: 7,
         priceStatus: "estimated",

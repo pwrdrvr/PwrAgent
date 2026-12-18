@@ -35,6 +35,7 @@ import {
   openAIDecisionSafetyMaterial,
   parseOpenAIDecisionRegistration,
   priceOpenAIDecisionsUsage,
+  decisionCacheSavingsMicros,
   readOpenAIDecisionsUsage,
   type OpenAIDecisionInputSchema,
   type OpenAIDecisionQuestion,
@@ -2406,7 +2407,10 @@ export function buildOpenAIDecisionsUsageLine(params: {
 function usageSummary(usage: OpenAIDecisionsUsage | undefined, price: OpenAIDecisionsPrice) {
   return {
     ...(usage ?? {}),
-    ...(usage && price.status === "priced" ? { regularUncachedTokens: price.regularUncachedTokens } : {}),
+    ...(usage && price.status === "priced" ? {
+      regularUncachedTokens: price.regularUncachedTokens,
+      promptCacheSavedMicros: decisionCacheSavingsMicros(usage, price),
+    } : {}),
     priceStatus: price.status === "priced" ? "estimated" : "unavailable",
     ...(price.status === "priced"
       ? {

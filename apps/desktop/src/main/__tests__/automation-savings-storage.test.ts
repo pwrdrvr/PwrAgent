@@ -34,6 +34,17 @@ afterEach(() => {
   removeTempStateDbDir(tempDir);
 });
 
+it("preserves unknown cache discounts on a legacy ledger and distinguishes a priced zero after reopening", () => {
+  ledger.record("old", { ...event, at: now });
+  db.raw.exec("ALTER TABLE automation_savings DROP COLUMN cache_saved");
+  db.close();
+  db = StateDb.open(dbPath);
+  ledger = new AutomationSavingsStore(db);
+  expect(ledger.read(now, now, 1)[0]?.promptCacheSavedMicros).toBeUndefined();
+  ledger.record("new", { ...event, at: now + 1, promptCacheSavedMicros: 0 });
+  expect(ledger.read(now, now + 1, 2).map(row => row.promptCacheSavedMicros)).toEqual([0, undefined]);
+});
+
 it("reads just the preferred Dreaming schedule without hydrating unrelated automations or any run history", () => {
   const store = new AutomationStore(db);
   for (const [i, status] of (["enabled", "enabled", "paused", "deleted"] as const).entries()) {

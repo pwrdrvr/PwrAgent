@@ -144,7 +144,7 @@ export class ScriptService {
 
   async workflow(
     actor: Actor, slug: string, input: ScriptData, signal: AbortSignal, pin?: ScriptPin,
-    reportSpend?: (usage: { estimatedMicros: number; measuredMicros: number; tokens: number }) => void,
+    reportSpend?: ScriptCaller["reportSpend"],
     forge?: ForgeContext,
   ) {
     const location = await this.location(actor);
@@ -169,9 +169,10 @@ export class ScriptService {
     if (forge?.feedbackRevision && script.scope === "builtin" && slug === "pr-review-screen") {
       input = { ...input, feedbackRevision: forge.feedbackRevision };
     }
-    const result = await this.execute(script, project, actor, input, signal, {
-      workflow: true, pinned: !!pin?.revision, forge, reportSpend,
-    });
+    const execute = () => this.execute(script, project, actor, input, signal, { workflow: true, pinned: !!pin?.revision, forge, reportSpend });
+    const result = script.scope === "builtin" && slug === "pr-ci-classify"
+      ? await this.ciHistory.classify(cursorProject(this.registry, project, actor, script), signal, execute)
+      : await execute();
     if (!result.agentPromptCount && !result.decisionCallCount) {
       reportSpend?.({ measuredMicros: 0, tokens: 0, estimatedMicros: 0 });
     }
@@ -247,7 +248,7 @@ export class ScriptService {
       abort.throwIfAborted();
       // SelectedScript is a verified wrapper, not the original built-in object.
       const readThrough = script.scope === "builtin" && script.manifest.slug === "pr-ci-evidence"
-        ? this.ciHistory.reader(name, args) : undefined;
+        ? this.ciHistory.reader(name, args, JSON.stringify([project, actor.backend, actor.threadId])) : undefined;
       return this.host.callScriptTool(context, name, args, abort, {
         capabilities: script.manifest.capabilities, profile, readThrough,
         scriptProject: name.startsWith("prompt_template_") ? forge?.project : undefined,

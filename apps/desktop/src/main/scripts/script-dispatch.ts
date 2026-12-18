@@ -64,11 +64,16 @@ export function scriptDispatch(
     return caller.decision(request, signal).then((answer) => {
       signal.throwIfAborted();
       const spend = decisionSpend(answer, 1000 * (Array.isArray(request.inputs) ? request.inputs.length : 1));
-      const total = record.decisionSpend ??= { measuredMicros: 0, estimatedMicros: 0, tokens: 0 };
+      const total: NonNullable<ScriptRunRecord["decisionSpend"]> = record.decisionSpend ??= { measuredMicros: 0, estimatedMicros: 0, tokens: 0 };
       total.measuredMicros += spend.measuredMicros;
       total.estimatedMicros += spend.estimatedMicros;
       total.tokens += spend.tokens;
-      if (spend.estimatedMicros !== 1000 || spend.measuredMicros || spend.tokens) caller.reportSpend?.(spend);
+      if (spend.promptCacheSavedMicros !== undefined) {
+        total.promptCacheSavedMicros = (total.promptCacheSavedMicros ?? 0) + spend.promptCacheSavedMicros;
+      }
+      if (spend.estimatedMicros !== 1000 || spend.measuredMicros || spend.tokens || spend.promptCacheSavedMicros !== undefined) {
+        caller.reportSpend?.(spend);
+      }
       return answer;
     });
   }

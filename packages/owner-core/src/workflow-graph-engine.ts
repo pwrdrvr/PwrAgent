@@ -28,7 +28,7 @@ export type WorkflowStep = {
   recovered?: number;
   inputShape?: string;
   outputShape?: string;
-  accounting?: { units: number; measuredMicros: number; estimatedMicros: number; tokens: number; turn?: WorkflowActor; requested?: WorkflowRequest }[];
+  accounting?: { units: number; measuredMicros: number; promptCacheSavedMicros?: number; estimatedMicros: number; tokens: number; turn?: WorkflowActor; requested?: WorkflowRequest }[];
   seq: number;
   slug: string;
   version: number;
@@ -104,11 +104,11 @@ export type WorkflowPorts = {
   // Only the publishing host can attest that a terminal write is in flight.
   publicationStarted?: (node: WorkflowNode) => boolean;
   // A host-managed sequence may substitute one owner turn across many internal steps.
-  accounting?: (node: WorkflowAction) => { units: number; measuredMicros: number; estimatedMicros: number; tokens: number };
+  accounting?: (node: WorkflowAction) => { units: number; measuredMicros: number; promptCacheSavedMicros?: number; estimatedMicros: number; tokens: number };
   action: (
     node: WorkflowAction, args: WorkflowData, signal: AbortSignal,
     accepted: (turn: WorkflowActor, effective?: WorkflowRequest["effective"]) => void, step: Pick<WorkflowStep, "slug" | "node">, origin: WorkflowOrigin,
-    reportSpend: (usage: { estimatedMicros: number; measuredMicros: number; tokens: number }) => void,
+    reportSpend: (usage: { estimatedMicros: number; measuredMicros: number; promptCacheSavedMicros?: number; tokens: number }) => void,
   ) => Promise<unknown>;
   gate: (node: Gate, signal: AbortSignal) => Promise<"ok" | "approved" | "rejected" | WorkflowData>;
   now: () => number;

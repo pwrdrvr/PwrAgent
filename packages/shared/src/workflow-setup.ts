@@ -189,13 +189,14 @@ export type WorkflowRunInfo = {
 export type WorkflowReceipt = {
   proposal?: string;
   runs: WorkflowRunInfo[];
-  spend?: { measured: number; estimated: number; saved: number; baseline: string };
+  spend?: { measured: number; promptCacheSavedMicros?: number; estimated: number; saved: number; baseline: string };
   steps?: {
     seq: number; slug: string; version: number; node: string; status: string; started: number;
     micros: number; port?: string; recovered?: number; inputShape?: string; outputShape?: string;
     accounting?: {
       turn?: { threadId: string; turnId: string };
       measuredMicros: number;
+      promptCacheSavedMicros?: number;
       estimatedMicros: number;
       requested?: {
         template?: string;
