@@ -202,9 +202,15 @@ describe("Cloudflare setup flow", () => {
       checks: [{ label: "WebSocket upgrade without certificate", passed: false, detail: "The request reached the gateway." }] }));
     render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
       listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
-    await screen.findByText("FAIL");
+    // The card names what failed beside its "Check failed" chip, and the
+    // Verify stage under Advanced keeps the full evidence.
+    const failed = await screen.findByLabelText("Failed gateway checks");
+    expect(within(failed).getByText("FAIL")).toBeInTheDocument();
+    expect(within(failed).getByText("The request reached the gateway.")).toBeInTheDocument();
+    const evidence = screen.getByLabelText("Endpoint security results");
+    expect(within(evidence).getByText("FAIL")).toBeInTheDocument();
+    expect(within(evidence).getByText("The request reached the gateway.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Validate Endpoint Security" })).toBeDisabled();
-    expect(screen.getByText("The request reached the gateway.")).toBeInTheDocument();
   });
 
   it("names the product, discloses the plan requirement, and opens reference links", async () => {
@@ -1072,6 +1078,20 @@ it("offers the prefilled account template and accepts a single token when this b
     { action: "account-token-link", gate: "oauth" },
     { action: "connect", gate: "oauth", accountId: "", zoneId: "", token: "synthetic" },
   ]);
+});
+
+it("shows a reconnect error even when an earlier provisioning run left progress behind", async () => {
+  const call = async (request: CloudflareSetupRequest) => {
+    if (request.action === "authorize-account") throw new Error("Sign-in expired");
+    return { ...connected, connected: false, browserAuthorization: true, hostname: "saved.example.com",
+      gate: "oauth", phase: "Creating", gatewayProgress: ["Creating the gateway credential"] };
+  };
+  render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+    listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+  fireEvent.click(await screen.findByText("Resume setup"));
+  const dialog = within(await screen.findByRole("dialog"));
+  fireEvent.click(dialog.getByText("Sign in with Cloudflare"));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("Sign-in expired");
 });
 
 it("resumes a saved gateway after restart and keeps pairing locked when the policy audit stops publication", async () => {

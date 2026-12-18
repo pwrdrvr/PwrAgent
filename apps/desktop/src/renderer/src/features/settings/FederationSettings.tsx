@@ -1033,7 +1033,7 @@ export function FederationSettings(props: FederationSettingsProps) {
           form folded inside it for endpoints configured by hand. Two sibling
           sections both titled "Cloudflare" read as a duplicate. */}
       <CloudflareSetup
-        phones={enabled => <ConnectSetup api={props.desktopApi} enabled={enabled} pairRef={pairPhone} />}
+        phones={(enabled, checking) => <ConnectSetup api={props.desktopApi} enabled={enabled} checking={checking} pairRef={pairPhone} />}
         onPair={() => pairPhone.current?.()}
         api={props.desktopApi}
         // The saved listener, not the form's unsaved edits: Create writes

@@ -13,9 +13,10 @@ const states: Record<Status["state"], string> = {
   reconnecting: "Reconnecting", failed: "Unavailable",
 };
 
-export function ConnectSetup({ api, enabled = true, pairRef }: {
+export function ConnectSetup({ api, enabled = true, checking = false, pairRef }: {
   api?: DesktopApi;
   enabled?: boolean;
+  checking?: boolean;
   pairRef?: Ref<() => void>;
 }) {
   const configure = api?.configureFederationCloudflare;
@@ -78,7 +79,9 @@ export function ConnectSetup({ api, enabled = true, pairRef }: {
   const invite = enabled ? status?.invite : undefined;
   const candidate = invite?.candidate;
   const qr = useRef<HTMLDivElement>(null);
-  const qrNonce = candidate ? undefined : invite?.nonce;
+  // Rechecking an existing invite must not take focus back from Cancel.
+  const qrNonce = status?.invite?.candidate ? undefined : status?.invite?.nonce;
+  const checkingQr = checking && status?.invite && !status.invite.candidate;
   useEffect(() => {
     if (qrNonce) qr.current?.focus();
   }, [qrNonce]);
@@ -95,16 +98,20 @@ export function ConnectSetup({ api, enabled = true, pairRef }: {
         </div>
       </> : <>
         <p>End-to-end encrypted · {status.hostname}</p>
-        {status.devices?.map(({ key, send }) => <div key={key} className="settings-button-row">
-          <span>iPhone · {key.slice(0, 8)} · {send ? "Read and send" : "Read only"}</span>
-          {button("Revoke " + key.slice(0, 8), { action: "connect-revoke", key })}
-        </div>)}
-        {!enabled && status.invite && <p role="status">Pairing is paused until gateway checks pass.</p>}
-        {invite && !candidate && <>
+        {status.devices?.length ? <div className="connect-devices">
+          {status.devices.map(({ key, send }) => <div key={key} className="cloudflare-setup__client">
+            <span>iPhone · {key.slice(0, 8)} · {send ? "Read and send" : "Read only"}</span>
+            {button("Revoke " + key.slice(0, 8), { action: "connect-revoke", key })}
+          </div>)}
+        </div> : null}
+        {!enabled && status.invite && !checkingQr && <p role="status">Pairing is paused until gateway checks pass.</p>}
+        {(checkingQr || (invite && !candidate)) && <>
           <p>Scan with the iPhone Camera, then sign in through Cloudflare Access. This code expires in five minutes.</p>
-          <div tabIndex={-1} ref={qr}><QRCodeSVG title="Pair this computer with PwrAgent on iPhone" value={invite.url} size={216} marginSize={4} /></div>
+          {invite ? <div className="connect-qr" tabIndex={-1} ref={qr}><QRCodeSVG title="Pair this computer with PwrAgent on iPhone" value={invite.url} size={216} marginSize={4} /></div>
+            : <div className="connect-qr-paused" role="status">Pairing is paused while the gateway is checked.</div>}
           <div className="settings-button-row">
-            <button type="button" className="button button--secondary" onClick={() => {
+            <button type="button" className="button button--secondary" disabled={!invite} onClick={() => {
+              if (!invite) return;
               void navigator.clipboard.writeText(invite.url).catch(() => setError("Could not copy the link. Scan the code instead."));
             }}>Copy pairing link</button>
           </div>
@@ -133,6 +140,6 @@ export function ConnectSetup({ api, enabled = true, pairRef }: {
       </>}
       <SettingsPendingIndicator pending={!!busy} label={busy === "connect-gateway" ? "Checking Cloudflare Access…" : "Updating Connect…"} />
       {status?.detail && <p role="status">{status.detail}</p>}
-      {error && <p role="alert">{error}</p>}
+      {error && <p role="alert" className="cloudflare-setup__error">{error}</p>}
     </div>;
 }

@@ -16,7 +16,7 @@ import { SettingsField, SettingsPendingIndicator, SettingsSection, useFocusSetti
 
 type Props = {
   api?: DesktopApi;
-  phones?: (enabled: boolean) => ReactNode;
+  phones?: (enabled: boolean, checking: boolean) => ReactNode;
   onPair?: () => void;
   listenPort: string;
   listenHost?: string;
@@ -452,7 +452,7 @@ export function CloudflareSetup(props: Props) {
     return <>
       <button type="button" className={`button button--${primary ? "primary" : "secondary"}`} disabled={disabled || blocked}
         onClick={() => void run(request, progressText, stage)} aria-busy={pending || undefined}>{name}</button>
-      <SettingsPendingIndicator pending={pending} label={progressText} />
+      <SettingsPendingIndicator pending={pending && !(stage === "gateway" && request.action === "validate" && status?.checks?.length)} label={progressText} />
     </>;
   };
   // A new failure scrolls itself into view; the key remounts it per message,
@@ -546,7 +546,7 @@ export function CloudflareSetup(props: Props) {
 
   const importSteps = <div className="automation-funnel cloudflare-setup__funnel">
     <AutomationStage verb="Get" title="Setup file from the gateway">
-      <p>On the gateway, open Settings → Federation → Cloudflare Access and save a client setup file. Bring the <code>.pwrcf</code> file to this computer, and get its password from the person who made it.</p>
+      <p>On the gateway, open Settings → Federation → PwrAgent Connect → Add a computer or manage clients, and save a client setup file. Bring the <code>.pwrcf</code> file to this computer, and get its password from the person who made it.</p>
     </AutomationStage>
     <AutomationFlow caption="The file names the endpoint and carries a one-time enrollment invite" />
     <AutomationStage verb="Open" title="Connect with the file">
@@ -565,7 +565,7 @@ export function CloudflareSetup(props: Props) {
     description="Reach this computer from your iPhone and other computers through Cloudflare on your own domain." chip={chip} chipKind={chipKind}>
     <div className="cloudflare-setup">
       {guideHost && status && api?.configureFederationCloudflare && <ConnectGatewaySetup host={guideHost}
-        status={status} configure={api.configureFederationCloudflare} run={run} busy={busy} error={error?.message}
+        status={status} configure={api.configureFederationCloudflare} run={run} busy={busy} error={error}
         listener={`${listenHost}:${port}`} listenPort={livePort} reachable={listenerReachable} modeChange={modeChange}
         onClose={() => { setGuideHost(null); setError(undefined); setTab("gateway"); }}
         onComputer={() => {
@@ -588,7 +588,9 @@ export function CloudflareSetup(props: Props) {
           onClick={() => setTab("client")}>Use a setup file from another computer</button>}
       </div>}
       {error && !error.stage && !guide ? <p className="cloudflare-setup__error" role="alert">{error.message}</p> : null}
-      {tab === "client" && <button type="button" className="cloudflare-setup__link" onClick={() => setTab("gateway")}>Back to this gateway</button>}
+      {tab === "client" && <button type="button" className="cloudflare-setup__link" onClick={() => setTab("gateway")}>
+        {created ? "Back to this gateway" : "Back to gateway setup"}
+      </button>}
       <details className="cloudflare-setup__help">
         <summary>Gateway and client options</summary>
       <div className="settings-button-row" role="group" aria-label="Cloudflare setup role">
@@ -601,7 +603,8 @@ export function CloudflareSetup(props: Props) {
         {published ? <div className="cloudflare-setup__state connect-gateway">
           <strong>Gateway setup saved</strong>
           {status?.hostname && <SettingsCopyValue label="hostname" value={status.hostname} desktopApi={api} />}
-          <div className="settings-button-row">
+          <div className="settings-button-row connect-gateway__switch">
+            <span aria-hidden="true">Cloudflare Access</span>
             <button type="button" role="switch" aria-label="Cloudflare Access for this gateway" aria-checked={gatewayEnabled}
               className="button button--secondary" disabled={disabled}
               onClick={() => void run({ action: "set-gateway-enabled", enabled: !gatewayEnabled }, gatewayEnabled ? "Disabling Cloudflare Access…" : "Enabling Cloudflare Access…")}>
@@ -627,9 +630,19 @@ export function CloudflareSetup(props: Props) {
             {busy?.action === "authorize-account" && <button type="button" className="button button--secondary"
               onClick={() => void api?.configureFederationCloudflare?.({ action: "cancel-authorization" })}>Cancel sign-in</button>}
           </div>}
-          {connected && action("Check now", { action: "validate" }, "Checking Access and admission…", false, !!dnsCheckAfter || !gatewayEnabled || !status?.gatewayListening, "gateway")}
-          {status?.checks?.length ? <small>{status.checks.filter(check => check.passed).length} of {status.checks.length} checks passed</small> : null}
+          {status?.checks?.length ? <small className="connect-check-summary">
+            {busy?.action === "validate" ? <SettingsPendingIndicator pending label={busy.progress} />
+              : `${status.checks.filter(check => check.passed).length} of ${status.checks.length} checks passed`}
+          </small> : null}
+          {/* What failed, where the chip says "Check failed", not only under Advanced. */}
+          {failedChecks ? <div className="cloudflare-setup__checks" aria-label="Failed gateway checks">
+            {status?.checks?.filter(check => !check.passed).map(check => <div key={check.label} className="is-fail">
+              <span>{check.transient ? "WAIT" : "FAIL"}</span><div><strong>{check.label}</strong><p>{check.detail}</p></div>
+            </div>)}
+          </div> : null}
+          {/* Both checks share a row, so a run's ring lands beside them, not on a new line under the card's text. */}
           <div className="settings-button-row">
+            {connected && action("Check now", { action: "validate" }, "Checking Access and admission…", false, !!dnsCheckAfter || !gatewayEnabled || !status?.gatewayListening, "gateway")}
             {action("Check gateway status", { action: "status", refresh: true }, "Checking gateway…", false, !!dnsCheckAfter || !gatewayEnabled, "gateway")}
             {gatewayEnabled && !gatewayConnected && !status?.connectorRunning
               ? action("Start connector", { action: "start" }, "Checking for an existing tunnel, then starting connector…", false, !installed, "gateway") : null}
@@ -666,7 +679,7 @@ export function CloudflareSetup(props: Props) {
               ? <><strong>Incomplete.</strong> Still needed: {missing.join(", ")}. Save a draft to finish later; nothing is enabled until you create the endpoint.</>
               : <><strong>Ready.</strong> Everything needed to create the endpoint is in place.</>}
         </p> : null}
-        {props.phones?.(published && oauth && gatewayEnabled && !dnsCheckAfter && busy?.action !== "validate" && !failedChecks)}
+        {props.phones?.(published && oauth && gatewayEnabled && !dnsCheckAfter && busy?.action !== "validate" && !failedChecks, busy?.action === "validate")}
         <details ref={advanced} hidden={guide} className="cloudflare-setup__advanced" open={created && !published || undefined}>
           <summary>Advanced · authorization, connector, policies and removal</summary>
         <div className="automation-funnel cloudflare-setup__funnel">

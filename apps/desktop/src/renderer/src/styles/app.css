@@ -19627,7 +19627,8 @@ button.stack-display__thread,
   background: var(--bg-panel);
   overflow-wrap: anywhere;
 }
-.federation-reach > strong { display: block; padding: 14px 18px; }
+.federation-reach { font-size: 13px; }
+.federation-reach > strong { display: block; padding: 14px 18px; font-size: 14px; }
 .federation-reach__row {
   display: flex;
   flex-wrap: wrap;
@@ -19649,13 +19650,39 @@ button.stack-display__thread,
 .connect-grants { padding: 16px; line-height: 1.6; }
 ol.connect-grants { padding-left: 36px; margin: 0; }
 .connect-grants ul { padding-left: 18px; margin: 8px 0 0; color: var(--text-secondary); }
-/* Connect streams progress and then replaces it with checks. Keep the frame
-   anchored, including while there's no footer action. The shared frame caps
-   the height on short screens and scrolls just the body. */
-.guided-setup:has(.cloudflare-setup) { height: 640px; }
-.guided-setup:has(.cloudflare-setup) .guided-setup__footer { min-height: 56px; }
 .guided-setup__body .cloudflare-setup { padding: 0; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
-.guided-setup__body .cloudflare-setup > .settings-pending { white-space: normal; }
+/* A run's status sits between the footer's back actions and its primary
+   action, the one place on every step that is always on screen. */
+.guided-setup__footer .guided-setup__status {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  min-width: 0;
+}
+.guided-setup__footer .guided-setup__status .settings-pending { white-space: normal; line-height: 16px; }
+.connect-progress__error { display: block; margin-top: 4px; color: var(--danger-text); }
+.connect-zones {
+  display: grid;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+.connect-zones__row {
+  padding: 10px 14px;
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.connect-zones__row:first-child { border-top: 0; }
+.connect-zones__row:hover:not(:disabled) { background: var(--bg-panel-hover); }
+.connect-zones__row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.connect-zones__row:disabled { color: var(--text-muted); cursor: default; }
 .cloudflare-setup__advanced { padding: 12px 0; border-top: 1px solid var(--border-subtle); }
 .cloudflare-setup__advanced summary { font-weight: var(--font-weight-medium); cursor: pointer; }
 .cloudflare-setup__advanced[open] > summary { margin-bottom: 14px; }
@@ -19694,9 +19721,45 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 }
 
 .cloudflare-setup p { margin: 0; color: var(--text-secondary); line-height: 1.5; }
+/* Rows and fields nested in Connect content line up with its text. Their
+   Settings-card insets and separators indented buttons past the paragraph
+   above them and drew a rule between a field and its own heading. */
+.cloudflare-setup .settings-button-row { padding: 0; }
+.cloudflare-setup .settings-field { padding-inline: 0; }
+.cloudflare-setup .settings-field--stacked { padding: 0; border-top: 0; }
+/* A lone button or link in a stack keeps its own width. */
+.cloudflare-setup > button,
+.connect-gateway > button { justify-self: start; }
+/* The saved gateway: one block per fact or action, never touching. */
+.cloudflare-setup__state.connect-gateway {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  font-size: 13px;
+}
+.connect-gateway .cloudflare-setup__endpoint { justify-content: flex-start; padding: 0; border: 0; }
+.connect-gateway__switch { align-items: center; }
+.connect-gateway__switch > span { color: var(--text-secondary); }
+/* Linked iPhones read as one list; the stack's gap goes around it, not between rows. */
+.connect-devices { display: grid; }
+.connect-devices > .cloudflare-setup__client { padding-block: 8px; }
+/* The QR takes focus when it appears; its ring hugs the code, not the column. */
+.connect-qr { justify-self: start; line-height: 0; }
+.connect-qr-paused {
+  display: grid;
+  place-items: center;
+  width: 216px;
+  height: 216px;
+  padding: 16px;
+  text-align: center;
+  background: var(--bg-panel);
+}
+.connect-check-summary { display: flex; align-items: center; min-height: 18px; }
 .cloudflare-setup__intro { max-width: 76ch; font-size: 14px; }
 .cloudflare-setup__help { color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
 .cloudflare-setup__help summary { cursor: pointer; color: var(--text-primary); }
+.cloudflare-setup__help[open] > summary { margin-bottom: 10px; }
+.cloudflare-setup__help > :not(summary) + :not(summary) { margin-top: 10px; }
 .cloudflare-setup__account,
 .cloudflare-setup__endpoint,
 .cloudflare-setup__client { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-block: 12px; border-bottom: 1px solid var(--border-subtle); }
