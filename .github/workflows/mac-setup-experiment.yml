@@ -1,0 +1,169 @@
+name: macOS setup experiment
+on:
+  push:
+    branches: [experiment/macos-setup-50233395757]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  fixture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: pwrdrvr/configure-nodejs
+          ref: 9bb6e786801cf822d57b2298e02ccefd05e8ef0f
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50233395757
+          artifact-ids: 17199766185
+          merge-multiple: true
+          path: original
+      - name: Prepare the pinned action and original retry input
+        run: |
+          mkdir input
+          cp -R scripts action.yml original/retry/unit-first.json input/
+          # Keep the two paths identical except for store restore and save.
+          sed -i "/id: cache-dependencies$/,+1s/if: steps/if: env.STORE == 'hit' \&\& steps/; /id: save-dependencies$/,+1s/if: steps/if: false \&\& steps/" input/action.yml
+          grep 'if: env.STORE' input/action.yml
+      - uses: actions/upload-artifact@v7
+        with:
+          name: input
+          path: input
+  bench:
+    needs: fixture
+    runs-on: macos-26
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        variant: [hit, cold, xcode, spotlight, both, serial, cached]
+        repeat: [1, 2, 3, 4]
+    steps:
+      - name: Record runner
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          node -e 'const os = require("os"); console.log(JSON.stringify({model:os.cpus()[0].model,workers:os.availableParallelism(),release:os.release(),node:process.version}))' | tee "$RUNNER_TEMP/results/runner.json"
+      - name: Disable Spotlight
+        if: matrix.variant != 'spotlight' && matrix.variant != 'both'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: sudo mdutil -a -i off
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: matrix.variant != 'spotlight' && matrix.variant != 'both'
+        with:
+          persist-credentials: false
+      - parallel:
+          - name: Disable Spotlight
+            if: matrix.variant == 'spotlight' || matrix.variant == 'both'
+            continue-on-error: true
+            timeout-minutes: 2
+            run: sudo mdutil -a -i off
+          - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+            if: matrix.variant == 'spotlight' || matrix.variant == 'both'
+            with:
+              persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: input
+          path: .local/bench
+      - name: Install dependencies 1
+        if: matrix.variant != 'xcode' && matrix.variant != 'both'
+        uses: ./.local/bench
+        env:
+          STORE: ${{ (matrix.variant == 'hit' || matrix.variant == 'cached') && 'hit' || 'cold' }}
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+      - name: Select Xcode
+        if: matrix.variant != 'xcode' && matrix.variant != 'both'
+        id: selected
+        uses: ./.github/actions/select-xcode-for-actool
+      - parallel:
+          - name: Install dependencies 1
+            if: matrix.variant == 'xcode' || matrix.variant == 'both'
+            uses: ./.local/bench
+            env:
+              STORE: ${{ (matrix.variant == 'hit' || matrix.variant == 'cached') && 'hit' || 'cold' }}
+            with:
+              node-version: "^24.22.1"
+              cache-electron: "true"
+          - name: Select Xcode
+            if: matrix.variant == 'xcode' || matrix.variant == 'both'
+            id: concurrent
+            uses: ./.github/actions/select-xcode-for-actool
+      - name: Retry original failures 1
+        env:
+          DEVELOPER_DIR: ${{ steps.selected.outputs.developer-dir || steps.concurrent.outputs.developer-dir }}
+        run: |
+          test -x "$DEVELOPER_DIR/usr/bin/actool"
+          mkdir -p .local/ci/retry
+          cp .local/bench/unit-first.json .local/ci/retry/
+          pnpm exec node scripts/ci/run-retry-failures.mjs unit
+      - name: Verify runtime and inventory 1
+        if: always()
+        run: |
+          out="$RUNNER_TEMP/results/1"
+          mkdir -p "$out"
+          cp .local/ci/retry/unit-retry-*.json "$out/"
+          node -p 'process.version'
+          cd apps/desktop
+          ELECTRON_RUN_AS_NODE=1 "$(node -p 'require("electron")')" -p 'JSON.stringify(process.versions)' | tee "$out/runtime.json"
+          cd ../..
+          node - "$out" <<'JS'
+          const fs = require("fs");
+          const reports = [0,1].map(i => JSON.parse(fs.readFileSync(process.argv[2] + "/unit-retry-" + i + ".json")));
+          const rows = reports.flatMap(r => r.suites.flatMap(s => s.tests.map(t => [s.file,t.name,t.state,t.mode]))).sort();
+          const digest = require("crypto").createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+          console.log("Inventory",rows.length,digest,rows.filter(r => r[2] !== "skipped"));
+          if (reports.some(r => !r.complete || !r.shutdownComplete || r.unhandledErrors) || rows.filter(r => r[2] === "passed").length !== 2) process.exit(1);
+          JS
+      - name: Reset dependency trees and store for the reverse comparison
+        if: always() && (matrix.variant == 'hit' || matrix.variant == 'cold')
+        run: |
+          git clean -ffdx -q -e .local/
+          rm -f .local/ci/retry/unit-retry-*.json
+          test ! -e .pnpm-store && test ! -e node_modules && test ! -e .cache
+      - name: Install dependencies 2
+        if: always() && (matrix.variant == 'hit' || matrix.variant == 'cold')
+        uses: ./.local/bench
+        env:
+          STORE: ${{ matrix.variant == 'cold' && 'hit' || 'cold' }}
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+      - name: Retry original failures 2
+        if: always() && (matrix.variant == 'hit' || matrix.variant == 'cold')
+        env:
+          DEVELOPER_DIR: ${{ steps.selected.outputs.developer-dir || steps.concurrent.outputs.developer-dir }}
+        run: |
+          test -x "$DEVELOPER_DIR/usr/bin/actool"
+          mkdir -p .local/ci/retry
+          cp .local/bench/unit-first.json .local/ci/retry/
+          pnpm exec node scripts/ci/run-retry-failures.mjs unit
+      - name: Verify runtime and inventory 2
+        if: always() && (matrix.variant == 'hit' || matrix.variant == 'cold')
+        run: |
+          out="$RUNNER_TEMP/results/2"
+          mkdir -p "$out"
+          cp .local/ci/retry/unit-retry-*.json "$out/"
+          node -p 'process.version'
+          cd apps/desktop
+          ELECTRON_RUN_AS_NODE=1 "$(node -p 'require("electron")')" -p 'JSON.stringify(process.versions)' | tee "$out/runtime.json"
+          cd ../..
+          node - "$out" <<'JS'
+          const fs = require("fs");
+          const reports = [0,1].map(i => JSON.parse(fs.readFileSync(process.argv[2] + "/unit-retry-" + i + ".json")));
+          const rows = reports.flatMap(r => r.suites.flatMap(s => s.tests.map(t => [s.file,t.name,t.state,t.mode]))).sort();
+          const digest = require("crypto").createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+          console.log("Inventory",rows.length,digest,rows.filter(r => r[2] !== "skipped"));
+          if (reports.some(r => !r.complete || !r.shutdownComplete || r.unhandledErrors) || rows.filter(r => r[2] === "passed").length !== 2) process.exit(1);
+          JS
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: results-${{ matrix.variant }}-${{ matrix.repeat }}
+          path: ${{ runner.temp }}/results
