@@ -557,7 +557,7 @@ wait
 
 // A local executable stands in for the operator's migration verifier. The
 // graph, both resolver responses and the script are deliberately untrusted.
-it.skipIf(process.platform === "win32").each([true, false])("publishes a copy with pinned evidence iff the owner migration check passes (%s)", async passed => {
+it.skipIf(process.platform === "win32").each(["approved", "rejected", "lost admission"])("keeps pinned migration evidence independent of publication (%s)", async outcomeKind => {
   const { input, cwd, remote, worktrees } = await fixture(true, true);
   const { dbPath, tempDir } = createTempStateDb("copied-conflict-");
   const db = StateDb.open(dbPath);
@@ -567,7 +567,8 @@ it.skipIf(process.platform === "win32").each([true, false])("publishes a copy wi
 test "$(git rev-parse HEAD)" = "$1"
 test "$(git show "$1:shared")" = "merged shared"
 test "$(git show "$1:src/auth/key.ts")" = "merged key"
-printf '{"name":"database-migration","headSha":"%s","passed":${passed}}\\n' "$1"
+printf %s "$1" > "$0.candidate"
+printf '{"name":"database-migration","headSha":"%s","passed":${outcomeKind !== "rejected"}}\\n' "$1"
 `;
   const actor = { backend: "codex", threadId: "author" } as const;
   const owner = { backend: "claude", threadId: "owner" } as const;
@@ -655,14 +656,22 @@ printf '{"name":"database-migration","headSha":"%s","passed":${passed}}\\n' "$1"
     pr: { ...input, number: 1, url: "https://github.com/org/repo/pull/1", provider: "github.com", org: "org", repo: "repo",
       state: "failing", lifecycleState: "open", mergeState: "conflicting", checkState: "failing",
       reviewState: "ready_for_review", commitShas: [] },
-    canAdmit: async () => true,
+    canAdmit: async () => outcomeKind !== "lost admission" || !existsSync(checker + ".candidate"),
   };
   const commands = vi.spyOn(executable, "runGitCommand");
   onTestFinished(() => { commands.mockRestore(); });
   const legacy = structuredClone(DEFAULT_MERGE_CONFLICT_WORKFLOW);
   legacy.modelPlan.lowRisk = { backend: "codex", model: "unrelated-legacy-target" };
   const outcome = service.runConflict({ ...input, ...owner, prNumber: 1, canAdmit: event.canAdmit }, legacy, event);
-  if (!passed) {
+  if (outcomeKind === "lost admission") {
+    await expect(outcome).rejects.toThrow(/No verified push/);
+    expect(commands.mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
+    const candidate = await readFile(checker + ".candidate", "utf8");
+    expect(store.previousMigrationCheck(input.prKey, actor, slug)).toEqual({ status: "passed", candidate });
+    return;
+  }
+  if (outcomeKind === "rejected") {
     await expect(outcome).rejects.toThrow(/^Push blocked.*database-migration.*judge yes.*No verified push/);
     expect(commands.mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
     expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);

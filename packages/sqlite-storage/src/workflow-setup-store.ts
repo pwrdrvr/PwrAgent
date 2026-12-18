@@ -248,6 +248,9 @@ export class WorkflowSetupStore {
         for (const path of projects) index.except.add(path);
       }
     }
+    // Several candidate threads or projects can share a single default.
+    // Each immutable winning file is read at most once in this election.
+    const matches = new Map<ForgeRow, WorkflowForgeMatch | null>();
     return (event: WorkflowForgeEvent, project: string) => {
       const index = byEvent.get(event);
       const only = index?.only.get(project);
@@ -255,10 +258,13 @@ export class WorkflowSetupStore {
       const excluded = index?.except.has(project) ?? false;
       const fallback = excluded ? undefined : index?.defaults[0];
       const winner = only ?? fallback;
-      return {
-        match: winner && this.readForge(event, winner),
-        excluded, overridesDefault: !!only && !!fallback,
-      };
+      if (winner && !matches.has(winner)) {
+        matches.set(winner, null);
+        matches.set(winner, this.readForge(event, winner));
+      }
+      const match = winner && matches.get(winner);
+      if (match === null) throw new Error("Unreadable Forge binding");
+      return { match, excluded, overridesDefault: !!only && !!fallback };
     };
   }
 

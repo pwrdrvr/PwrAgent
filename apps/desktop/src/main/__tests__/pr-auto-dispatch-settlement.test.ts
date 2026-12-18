@@ -394,6 +394,73 @@ it("uses the real cross-Agent election, exact paths and the oldest eligible atta
   expect((await read())["pr-merged"]?.action).toBe("none");
 });
 
+it.each([false, true])("previews the dispatch winner for simultaneous incidents and skips unreadable competitors (older conflict binding %s)", async bound => {
+  const { service, registry, identity, store, prKey, pr } = await autoFixFixture();
+  const project = "/new/api";
+  const other = "/old/api";
+  const newer = { ...identity, threadId: "newer" };
+  const actor = { ...identity, threadId: "resolver" };
+  const olderActor = { ...identity, threadId: "older-resolver" };
+  const automation = getProjectForgeAutomationIndex();
+  vi.spyOn(automation, "directoryKeyForThread").mockImplementation(({ threadId }) =>
+    "directory:" + (threadId === identity.threadId ? other : project));
+  automation.set("directory:" + other, { ...DEFAULT_PROJECT_FORGE_AUTOMATION, autoFixMergeConflicts: false });
+  vi.spyOn(registry, "getCachedThreadSummary").mockImplementation(({ threadId }) => ({
+    ...codexThread({ id: threadId }), projectKey: project, source: "codex",
+  }));
+  const original = service["workflows"];
+  const workflows = new WorkflowService(registry, vi.fn(), () => false, String);
+  service["workflows"] = workflows;
+  onTestFinished(() => {
+    automation.set("directory:" + other, null);
+    workflows.stop();
+    service["workflows"] = original;
+  });
+  const conflict: PrSummary = {
+    ...pr, headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40), mergeState: "conflicting",
+  };
+  await store.setThreadPrAutoDispatchEnabled({ ...newer, enabled: true });
+  await store.syncThreadPrAutoDispatchCandidates({ ...newer, prKeys: [prKey], now: Date.now() + 100 });
+  service["setThreadPrAttachment"](buildThreadIdentityKey(newer.backend, newer.threadId), {
+    backend: newer.backend, primaryRepoKey: "github.com/fixture/project", prs: [conflict],
+  });
+  service["prStatusRegistry"].set(prKey, { pr: conflict, fetchedAt: 1 });
+  const bind = (agent: typeof actor, event: string, slug: string, projects: string[]) =>
+    workflows.desktop({ actor: agent, operation: "workflow_setup", args: { action: "bind", revision: 0, slug, version: 1,
+      binding: { kind: "forge", enabled: true, input: {}, event, scope: "only", projects } } });
+  for (const agent of [actor, olderActor]) {
+    await store.setThreadAgent({ ...agent, agent: { name: "Resolver" } });
+    await store.setThreadExecutionMode({ ...agent, executionMode: "full-access" });
+  }
+  await bind(actor, "merge-conflict", conflictGraph.slug, bound ? [project, other] : [project]);
+  await bind(actor, "pr-review", "pr-review-screen", [project]);
+  await bind(olderActor, "pr-review", "pr-review-screen", [other]);
+  const files = workflows["store"];
+  const read = files.read.bind(files);
+  const reads = vi.spyOn(files, "read");
+  expect(workflows.matchForge("pr-review", other)?.actor).toEqual(olderActor);
+  const damaged = reads.mock.calls[0]![0];
+  reads.mockImplementation(key => {
+    if (key === damaged) throw Error("private");
+    return read(key);
+  });
+  const winner = await service["getPrAutoDispatchWinner"](conflict, prKey);
+  expect(winner).toMatchObject(bound ? newer : identity);
+  const observe = vi.spyOn(workflows, "observeFeedback").mockResolvedValue(undefined);
+  service["observeWorkflowPr"](conflict, prKey, winner);
+  expect(observe.mock.calls[0]?.[0].match.actor).toEqual(actor);
+  reads.mockClear();
+  const summary = await service.workflow({ operation: "workflow_forge_routing", args: { project, prKey } }) as ForgeRoutingSummary;
+  const route = (event: string) => summary.routes.find(row => row.event === event);
+  expect.soft(route("merge-conflict")).toMatchObject(winner?.threadId === newer.threadId
+    ? { action: "workflow", thread: newer } : { action: "none" });
+  expect.soft(route("pr-review")).toMatchObject({ action: "workflow", workflow: { actor } });
+  // The selected project's two files are shared across the entire election.
+  // Only the older winner needs a third read for its damaged observer.
+  expect(reads).toHaveBeenCalledTimes(bound ? 2 : 3);
+  expect(observe).toHaveBeenCalledOnce();
+});
+
 it("checks the exact conflict binding and push prerequisites without invoking the checker or taking a lease", async () => {
   const { service, registry, identity, store, prKey, pr } = await autoFixFixture();
   const project = "/project";
@@ -407,7 +474,7 @@ it("checks the exact conflict binding and push prerequisites without invoking th
     service["workflows"] = original;
   });
   vi.spyOn(service as unknown as { workflowProject: () => string }, "workflowProject").mockReturnValue(project);
-  vi.spyOn(registry, "getCachedThreadSummary").mockImplementation(({ threadId }) => ({
+  const cached = vi.spyOn(registry, "getCachedThreadSummary").mockImplementation(({ threadId }) => ({
     ...codexThread({ id: threadId }), projectKey: project, source: "codex",
   }));
   const run = vi.spyOn(workflows, "runConflict");
@@ -433,6 +500,22 @@ it("checks the exact conflict binding and push prerequisites without invoking th
   expect(run).not.toHaveBeenCalled();
   expect(await store.getThreadPrAutoDispatchPending(identity)).toBeUndefined();
   expect(workflows["store"].prRuns(prKey)).toHaveLength(0);
+  cached.mockImplementation(({ threadId }) => threadId === actor.threadId ? undefined : {
+    ...codexThread({ id: threadId }), projectKey: project, source: "codex",
+  });
+  expect.soft(await read()).toMatchObject({ action: "unavailable" });
+  cached.mockImplementation(({ threadId }) => ({
+    ...codexThread({ id: threadId }), projectKey: threadId === actor.threadId ? "/other" : project, source: "codex",
+  }));
+  expect(await read()).toMatchObject({ action: "thread", reason: expect.stringMatching(/needs access/) });
+  service["ownerNavigationActive"] = true;
+  service["ownerNavigationDemandReady"] = false;
+  const empty = async () => await service.workflow({
+    operation: "workflow_forge_routing", args: { project: "/empty" },
+  }) as ForgeRoutingSummary;
+  expect.soft((await empty()).routes.map(row => row.action)).toEqual(Array(4).fill("unavailable"));
+  service["ownerNavigationDemandReady"] = true;
+  expect((await empty()).routes.map(row => row.action)).toEqual(Array(4).fill("none"));
   const damaged = vi.spyOn(workflows["store"], "read").mockImplementationOnce(() => { throw Error("private"); });
   expect(await read()).toMatchObject({ action: "unavailable" });
   damaged.mockRestore();

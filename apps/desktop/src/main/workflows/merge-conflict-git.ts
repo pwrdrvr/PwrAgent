@@ -35,6 +35,7 @@ export interface ConflictWorktree {
   push: (guard: {
     canAdmit: () => Promise<boolean>;
     signal: AbortSignal;
+    onMigrationApproved?: (candidate: string) => void;
     onPublishing?: () => void;
   }) => Promise<{ newHeadSha: string; localWorktreeSynced: boolean; migrationChecked?: boolean }>;
 }
@@ -251,7 +252,7 @@ export async function withConflictWorktree<T>(
           inspected = head;
           return range + "\n" + diff;
         },
-        push: async ({ canAdmit, signal, onPublishing }) => {
+        push: async ({ canAdmit, signal, onMigrationApproved, onPublishing }) => {
           const newHeadSha = await verifyHead(worktreePath, baseSha);
           if (newHeadSha !== inspected) throw new Error("The resolution has not been inspected at this commit.");
           if (input.requireDatabaseMigrationCheck) {
@@ -262,6 +263,7 @@ export async function withConflictWorktree<T>(
             if (await verifyHead(worktreePath, baseSha) !== newHeadSha) {
               throw new DatabaseMigrationError("changed");
             }
+            onMigrationApproved?.(newHeadSha);
           }
           await requireRemote(worktreePath, input, headSha);
           const ref = "refs/heads/" + branch;

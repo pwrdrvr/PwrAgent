@@ -69,6 +69,7 @@ function Answer({ project, desktopApi, revision, blocked, onLeave }: Props & { p
   const navigate = useContext(WorkflowNavigation);
   const [read] = useState(() => new WorkflowRead());
   const [selected, select] = useState<string>();
+  const [pullRequests, setPullRequests] = useState<string[]>([]);
   const [count, refresh] = useState(0);
   const [result, setResult] = useState<Summary | null>();
   const request = desktopApi.workflow;
@@ -77,7 +78,9 @@ function Answer({ project, desktopApi, revision, blocked, onLeave }: Props & { p
     setResult(undefined);
     void read.load(request({ operation: "workflow_forge_routing", args: { project, prKey: selected } }), value => {
       const summary = value as Summary;
-      setResult(summary?.project === project && (!selected || selected === summary.prKey) ? summary : null);
+      if (summary?.project !== project || (selected && selected !== summary.prKey)) return setResult(null);
+      setPullRequests(summary.pullRequests);
+      setResult(summary);
     }, () => setResult(null));
     return () => read.invalidate();
   }, [project, selected, request, navigate, read, count, revision]);
@@ -91,13 +94,13 @@ function Answer({ project, desktopApi, revision, blocked, onLeave }: Props & { p
           else refresh(n => n + 1);
         }}>Check again</button>
     </div>
+    {result !== null && pullRequests.length > 1 &&
+      <Select aria-label="Routing pull request" className="settings-select" value={selected ?? result?.prKey ?? pullRequests[0]}
+        options={pullRequests.map(value => ({ label: value, value }))} onChange={select} />}
     {result === undefined ? <span role="status">Checking saved settings…</span> : result === null
       ? <span role="alert">Routing unavailable. Check your access and the PR attachment.</span>
       : <>
-        {result.prKey && (result.pullRequests.length > 1
-          ? <Select aria-label="Routing pull request" className="settings-select" value={result.prKey}
-              options={result.pullRequests.map(value => ({ label: value, value }))} onChange={select} />
-          : <code>{result.prKey}</code>)}
+        {result.prKey && pullRequests.length === 1 && <code>{result.prKey}</code>}
         <span role="status">Polling {result.polling ? "on" : "off"} · Auto-fix {result.autoFix ? result.budgetPaused ? "paused" : "on" : "off"}
           {" · "}Workflow events {result.eventsEnabled ? "on" : "off"} · Project {result.paused ? "paused" : "active"}</span>
         {blocked && <span>Showing saved settings. Save or undo changes before opening setup.</span>}

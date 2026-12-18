@@ -278,9 +278,9 @@ export async function resolveConflict(
         next = "done";
         const { newHeadSha, localWorktreeSynced, migrationChecked } = await tree.push({
           canAdmit: input.canAdmit, signal,
+          onMigrationApproved: candidate => { run.migrationCheck = { status: "passed", candidate }; },
           onPublishing: () => { pushIssued = true; },
         });
-        if (migrationChecked) run.migrationCheck = { status: "passed", candidate: newHeadSha };
         receipt = "PR #" + input.prNumber + " rebased " + headSha.slice(0, 10) + " → " + newHeadSha.slice(0, 10)
           + " · " + (highestRisk ? highestRisk + " risk" : "clean rebase") + " · judge " + (highestRisk || attempts || Object.keys(scripts).length ? verdict : "not needed")
           + " · checks " + (checked ? "passed" : "skipped") + (migrationChecked ? " · database-migration passed" : "")

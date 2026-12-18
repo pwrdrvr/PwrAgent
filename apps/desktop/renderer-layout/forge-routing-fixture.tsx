@@ -23,12 +23,17 @@ const summary: Summary = {
     { event: "pr-merged", action: "unavailable" },
   ],
 };
-const desktopApi = { workflow: async () => summary } as unknown as DesktopApi;
+const next = Promise.withResolvers<void>();
+const desktopApi = { workflow: async ({ args }: { args: { prKey?: string } }) => {
+  if (!args.prKey) return summary;
+  await next.promise;
+  return { ...summary, prKey: args.prKey };
+} } as unknown as DesktopApi;
 const root = document.getElementById("root")!;
 createRoot(root).render(<WorkflowNavigation.Provider value={() => {}}>
   <ForgeRoutingSummary project={project} desktopApi={desktopApi} />
 </WorkflowNavigation.Provider>);
-Object.assign(window, { measureRoutes() {
+Object.assign(window, { finishRoutingRead: next.resolve, measureRoutes() {
   const surface = "Forge routing";
   return { bounds: checkNoHorizontalOverflow(root, { surface }), hits: checkInteractiveHitTests(root, { surface }) };
 } });

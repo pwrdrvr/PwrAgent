@@ -12699,9 +12699,7 @@ class DesktopAppServerService {
     // of a thread in a project that repairs it.
     const allowsRepair = (candidate: { backend: AppServerBackendKind; threadId: string }) => {
       const automation = this.threadForgeAutomation(candidate);
-      const kinds = pr.mergeState === "conflicting" && this.mergeConflictWorkflowEnabled(candidate)
-        ? ["merge-conflict" as const] : eventKinds;
-      return allowsForgeRepair(automation, pr, kinds);
+      return allowsForgeRepair(automation, pr, eventKinds, () => this.mergeConflictWorkflowEnabled(candidate));
     };
     const winner = await store.getPrAutoDispatchCandidateWinner({
       prKey,

@@ -4,6 +4,7 @@ import type { checkInteractiveHitTests, checkNoHorizontalOverflow } from "./ui-i
 
 declare global {
   interface Window {
+    finishRoutingRead(): void;
     measureRoutes(): {
       bounds: ReturnType<typeof checkNoHorizontalOverflow>;
       hits: ReturnType<typeof checkInteractiveHitTests>;
@@ -13,7 +14,16 @@ declare global {
 
 test("keyboard disclosure keeps the winning setup reachable in both themes", async ({ page }) => {
   await page.goto("/forge-routing.html");
+  const picker = page.getByRole("combobox", { name: "Routing pull request" });
+  await picker.press("End");
+  await page.keyboard.press("Enter");
+  await expect(page.getByText("Checking saved settings…")).toBeVisible();
+  await expect(picker).toBeFocused();
+  await page.evaluate(() => window.finishRoutingRead());
+  await expect(picker).toHaveAttribute("data-value", "github.com/example/project#72");
   const disclosure = page.locator(".forge-route summary").first();
+  await expect(disclosure).toBeVisible();
+  await expect(picker).toBeFocused();
   await disclosure.press("Enter");
   await expect(page.getByText(/previous check failed/)).toBeVisible();
   await page.keyboard.press("Tab");
