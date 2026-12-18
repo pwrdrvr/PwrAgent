@@ -168,6 +168,19 @@ function modelToolDefinitions(body: RequestBody): string {
   return JSON.stringify([body.tools, ...(body.input ?? []).filter(isToolInventory)]);
 }
 
+// 1.6.0 lists lazy tools in the system instruction and exposes a single
+// native dispatcher. A pooled session must see only its own registration.
+function antigravityLazyServer(body: RequestBody, scoped = true): string {
+  expect(modelToolDefinitions(body)).toContain('"name":"call_mcp_tool"');
+  const catalog = contentText(body.systemInstruction).split("<mcp_servers>")[1]?.split("</mcp_servers>")[0] ?? "";
+  const servers = [...catalog.matchAll(/^# (pwragent[^\n]*)$/gmu)].map((match) => match[1]!);
+  expect(servers).toEqual([scoped ? expect.stringMatching(/^pwragent-s-[0-9a-f]{16}$/u) : "pwragent"]);
+  const tools = catalog.split(`# ${servers[0]}\nLazy:\n`)[1]?.split("\n");
+  expect(tools).toContain("tool_search");
+  expect(tools).toContain("call_pwragent_tool");
+  return servers[0]!;
+}
+
 function expectCapabilityOrientation({ requests }: Capture, provider: BenchmarkCase) {
   const conversation = requests.filter(({ body }) => !isTitleRequest(body)
     && (provider !== antigravity || JSON.stringify(body.tools ?? []).includes("mcp_pwragent_tool_search")));
@@ -1535,6 +1548,7 @@ async function captureModelRequests(
         if (phase === "first" && provider === antigravity) {
           await registry.whenThreadTitleGenerationSettledForTests();
           expect(acpTransports).toHaveLength(frontCount);
+          for (const transport of acpTransports) expect(transport.antigravityPlain).toBe(Boolean(scopedAntigravity));
           await Promise.all(acpTransports.map((transport) => transport.close()));
         }
       }
@@ -1559,10 +1573,9 @@ async function captureModelRequests(
         endpoint.setReply((body) => {
           const last = body.contents?.at(-1);
           if (!JSON.stringify(last)?.includes(toolPrompt)) return undefined;
-          const tool = modelToolDefinitions(body).match(/"name":"(mcp_pwragent-s-[0-9a-f]+_tool_search)"/u)?.[1];
-          expect(tool).toBeDefined();
-          return { gemini: { functionCall: { name: tool!, args: {
-            query: "read_tool_guide", limit: 1, toolSummary: "Find tool guide",
+          const server = antigravityLazyServer(body);
+          return { gemini: { functionCall: { name: "call_mcp_tool", args: {
+            ServerName: server, ToolName: "tool_search", Arguments: { query: "read_tool_guide", limit: 1 },
           } } } };
         });
         const discovery = await turn(orchard.threadId, toolPrompt);
@@ -1571,15 +1584,21 @@ async function captureModelRequests(
           functionResponse?.response.output?.includes("read_tool_guide")))).toBe(true);
         await backend.syncSessionAdditionalDirectories(antigravity, orchard.threadId, [workspaceIsolation.workspaces.garden!]);
         const peerPrompt = "Reply OK from the original single-root workspace.";
-        await turn(orchard.threadId, "Reply OK from the thread with an extra root.");
+        const extraPrompt = "Reply OK from the thread with an extra root.";
+        const extra = firstProjectRequest(await turn(orchard.threadId, extraPrompt), extraPrompt);
+        antigravityLazyServer(extra, false);
+        expect(JSON.stringify(extra)).toContain("garden-instruction-marker");
         const peerRequest = firstProjectRequest(await turn(peer.threadId, peerPrompt), peerPrompt);
-        expect(JSON.stringify(peerRequest).includes("garden-instruction-marker")).toBe(false);
+        antigravityLazyServer(peerRequest);
+        expect(JSON.stringify(peerRequest)).not.toContain("garden-instruction-marker");
         await backend.syncSessionAdditionalDirectories(antigravity, orchard.threadId, []);
         const source = backend.getSession(antigravity, orchard.threadId)!;
         backend.upsertSession({ ...source, cwd: workspaceIsolation.workspaces.garden!, requiresAgentSessionRebind: true });
         const movedPrompt = "Reply OK from the destination workspace.";
         const moved = firstProjectRequest(await turn(orchard.threadId, movedPrompt), movedPrompt);
-        expect(JSON.stringify(moved).includes("garden-instruction-marker")).toBe(true);
+        antigravityLazyServer(moved, false);
+        expect(JSON.stringify(moved)).toContain("garden-instruction-marker");
+        expect(JSON.stringify(moved)).not.toContain("orchard-instruction-marker");
         expect(backend.getSession(antigravity, orchard.threadId)?.antigravityPrimaryCwd).toBe(workspaceIsolation.workspaces.garden);
 
         const archived = backend.getSession(antigravity, peer.threadId)!;
@@ -1590,7 +1609,9 @@ async function captureModelRequests(
         backend.upsertSession(restored);
         const restoredPrompt = "Reply OK after restoring the original workspace.";
         const restoredRequest = firstProjectRequest(await turn(peer.threadId, restoredPrompt), restoredPrompt);
-        expect(JSON.stringify(restoredRequest).includes("garden-instruction-marker")).toBe(false);
+        antigravityLazyServer(restoredRequest);
+        expect(JSON.stringify(restoredRequest)).toContain("orchard-instruction-marker");
+        expect(JSON.stringify(restoredRequest)).not.toContain("garden-instruction-marker");
       }
       return captures;
     }
@@ -2143,6 +2164,11 @@ const workspacePrompt = (workspace: string, phase: string) => `Reply OK. Fixture
 it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
   "keeps owner and sibling instructions and skills outside each model request", async () => {
     if (!codexExecutable || !antigravityExecutable) throw new Error("Set both pinned agent executable paths.");
+    const pinnedVersion = process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION;
+    if (pinnedVersion) {
+      const { stdout } = await promisify(execFile)(antigravityExecutable, ["--version"]);
+      expect(stdout.trim()).toBe(pinnedVersion);
+    }
     const fixture = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-rule-isolation-")));
     const names = ["owner", "orchard", "garden"] as const;
     const rows = [
@@ -2186,6 +2212,7 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
         });
         for (const [index, capture] of captures.entries()) {
           const phases = provider === antigravity ? ["first", "reload", "post-compact"] : ["first", "follow-up"];
+          const aliases = new Set<string>();
           for (const [workspace, cwd] of Object.entries(workspaces)) {
             const phase = phases[index]!;
             const first = firstProjectRequest(capture.requests, workspacePrompt(workspace, phase));
@@ -2200,11 +2227,13 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
               expect.soft(skill(name), `${provider} ${workspace} ${phase} skill scope: ${name}`).toBe(ownsWorkspace);
             }
             if (provider === antigravity) {
-              const dispatcher = process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION
-                ? /"name":"mcp_pwragent-s-[0-9a-f]+_call_pwragent_tool"/u
-                : /"name":"mcp_pwragent_call_pwragent_tool"/u;
-              const definitions = modelToolDefinitions(first);
-              expect.soft(dispatcher.test(definitions), `${workspace} ${phase} keeps the PwrAgent MCP namespace`).toBe(true);
+              if (process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION) {
+                const alias = antigravityLazyServer(first);
+                expect(aliases.has(alias), `${workspace} ${phase} has a private MCP registration`).toBe(false);
+                aliases.add(alias);
+              } else {
+                expect(modelToolDefinitions(first)).toContain('"name":"mcp_pwragent_call_pwragent_tool"');
+              }
             }
             const configuredCodex = (provider === "codex" || isCustomCodex(provider)) && workspace === "scratch";
             expect.soft(wire.includes(configuredInstructions), `${provider} configured developer instructions`).toBe(configuredCodex);
