@@ -328,7 +328,7 @@ export function buildTaskMonitorUsageSnapshot(params: {
   const { cost, tokenUsage } = usage;
   const summary = [
     `${formatTaskMonitorTokenCount(tokenUsage.uncachedInputTokens)} uncached in`,
-    `${formatTaskMonitorTokenCount(tokenUsage.cachedInputTokens)} cached`,
+    usage.cacheReadsMissing ? undefined : `${formatTaskMonitorTokenCount(tokenUsage.cachedInputTokens)} cached`,
     tokenUsage.reasoningOutputTokens > 0
       ? `${formatTaskMonitorTokenCount(tokenUsage.outputTokens)} out (${formatTaskMonitorTokenCount(
           tokenUsage.reasoningOutputTokens,
@@ -344,7 +344,7 @@ export function buildTaskMonitorUsageSnapshot(params: {
     ...(usage.model ? { model: usage.model } : {}),
     ...(usage.serviceTier ? { serviceTier: usage.serviceTier } : {}),
     summary,
-    tokenUsage,
+    tokenUsage: usage.cacheReadsMissing ? { ...tokenUsage, cachedInputTokens: undefined } : tokenUsage,
   };
 }
 
@@ -359,7 +359,7 @@ export function buildTaskMonitorUsageTotals(params: {
   providerCostUsd?: number;
   serviceTier?: string;
   tokenUsage: unknown;
-}): TaskMonitorUsageTotals | undefined {
+}): (TaskMonitorUsageTotals & { cacheReadsMissing?: true }) | undefined {
   const tokens = normalizeTaskMonitorTokenUsage(params.tokenUsage);
   if (!tokens) {
     return undefined;
@@ -398,6 +398,7 @@ export function buildTaskMonitorUsageTotals(params: {
     ...(params.fastMode !== undefined ? { fastMode: params.fastMode } : {}),
     ...(params.model ? { model: params.model } : {}),
     ...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
+    ...(tokens.cachedInputTokens === undefined ? { cacheReadsMissing: true as const } : {}),
     tokenUsage: {
       ...(tokens.cacheWriteInputTokens !== undefined
         ? { cacheWriteInputTokens }
@@ -1339,6 +1340,7 @@ export function buildTaskMonitorUsageLine(params: {
     cacheWriteInputTokens,
     cachedInputCostMicros: cost?.cachedInputCostMicros ?? 0,
     cachedInputTokens,
+    ...(tokenUsage.cachedInputTokens === cachedInputTokens ? { cacheReadsReported: true } : {}),
     createdAt: Date.now(),
     ...(cumulativeCacheWriteInputTokens !== undefined
       ? { cumulativeCacheWriteInputTokens }
@@ -2180,6 +2182,7 @@ export function buildLiveThreadUsageLine(params: {
     cacheWriteInputTokens,
     cachedInputCostMicros: cost?.cachedInputCostMicros ?? 0,
     cachedInputTokens,
+    ...(tokens.cachedInputTokens === cachedInputTokens ? { cacheReadsReported: true } : {}),
     ...(typeof params.completedAt === "number" ? { completedAt: params.completedAt } : {}),
     createdAt,
     currency: cost?.currency ?? "USD",

@@ -1,3 +1,4 @@
+import { factoryAgent, factorySelectionSchema, parseFactorySelection } from "@pwragent/shared/turn-routing";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import {
   workflowObject, type WorkflowData,
@@ -13,7 +14,7 @@ const runId = { type: "string", pattern: "^[a-f0-9-]{36}$" };
 const data = { type: "object", additionalProperties: true };
 const node = {
   ...data, required: ["id", "type", "timeoutMs"],
-  description: "script, tool, decision, match, foreach, wait, approval, sub_workflow or agent_turn. For assigned roles use target.agent with template, vars and costUsd instead of inline model settings. Use $setup.key, $input.key, $nodes.id.key and $item in args. Optional script pin {revision,scope?,version?,sourceHash?} uses script_get SHA-256 revision. Check workflow_setup availability first. Inspect a starter with workflow_get.",
+  description: "script, tool, decision, match, foreach, wait, approval, sub_workflow or agent_turn. For agent_turn use a literal prompt or template with optional vars, costUsd and a selection (worker, role or unassigned and concrete model, profile or ordered group). Legacy target.agent and inline model fields cannot be combined with selection. Use routing_rule_test to preview. Set waitForCompletion:false to return a taskId. Use $setup.key, $input.key, $nodes.id.key and $item in args. Declare node.alias and use $aliases.name.key or typed $aliases.name.key:number in args or vars. agent_turn.setupBindings {template:'promptKey',selector:'selectorKey'} can override template and selector from required or defaulted setup fields with prompt and selector formats. agent_turn.answerSchema maps required answer keys to string/boolean/number/object/array. Read $aliases.name.answer.key. Only reference $aliases.name.taskId when workflow_setup reports availability.tasks. Optional script pin {revision,scope?,version?,sourceHash?} uses script_get SHA-256 revision. Check workflow_setup availability first. Inspect a starter with workflow_get.",
 };
 const graph = {
   type: "object", additionalProperties: false, required: ["id", "slug", "version", "inputs", "nodes", "edges", "limits"],
@@ -44,19 +45,40 @@ const operations = {
     slug, version, newSlug: slug, newId: slug,
   }, ["slug", "version", "newSlug", "newId"]],
   workflow_versions: ["List published graph version numbers, newest first.", { slug }, ["slug"]],
-  workflow_setup: ["Read schema, revision, trigger availability and effective Agent setup. Supply revision from read for other actions. Preview and validate never write. Patch values by key (null clears), reset clears setup and binding. Bind one trigger with {kind:'schedule',schedule:{kind:'interval',every:5,unit:'minutes'},enabled:true,input:{}} or {kind:'turn_completed',turnId,enabled,input} for one local completion. Disable with enabled:false. Use only opaque references, never credentials. "
+  workflow_setup: ["Read schema, revision, trigger availability and effective Agent setup. Supply revision from read for other actions. Preview and validate never write. Patch values by key (null clears), reset clears setup and binding. Bind a primary trigger with {kind:'schedule',schedule:{kind:'interval',every:5,unit:'minutes'},enabled:true,input:{}} or {kind:'turn_completed',turnId,enabled,input} for one local completion. Disable with enabled:false. Use only opaque references, never credentials. "
+    + "Use pause_all to pause the primary and additional rules together. Use bind_events with triggers to replace up to 16 additional rules on the same version. Example {kind:'inbound_message',platform:'slack',conversationId:'C',actorId:'U',prefix:'inspect ',enabled:true,input:{},cooldownMs:60000}. Optional connectionId, exact source, first matching prefix wins. Requires enforced message.reply and tools.thread_orchestration. Text events inject declared text, id, platform, conversationId, connectionId and actorId as strings. Only predicates or pinned scripts without capabilities. Additional turn_completed rules require turnId. Check availability and preview with triggers first. "
     + "Preview then bind {kind:'forge',enabled:true,event:'pr-review',scope:'only',projects:['/repo'],input:{}} as a Full Access Agent. Events: merge-conflict, ci-failure, pr-review, pr-merged. Use exact project paths. One profile default per event (all with [] or except with paths). Only overrides it for listed projects. Forge supplies declared number, prKey, url, headSha, baseRefName, baseSha, project, branch, kind, commentId and continuation inputs. Provide remaining inputs. Bind latestVersion with values to replace priorForge. Stock graphs bind directly, use workflow_copy to edit. "
+    + "For imported Git settings, pass preview.legacy.revision as legacyRevision when binding. Replace or reset invalid keys before preview. "
     + "The linked Agent needs the corresponding prompt and routing tool grants. Inspect prompts with prompt_template_list, prompt_template_get and prompt_template_preview. Use routing_rule_list for rules and stockSelectors, then routing_rule_test to preview routing.", {
-    slug, version, action: { type: "string", enum: ["read", "preview", "validate", "patch", "reset", "bind"] },
-    revision: { type: "integer", minimum: 0 }, values: data, binding: data,
+    slug, version, action: { type: "string", enum: ["read", "preview", "validate", "patch", "reset", "bind", "bind_events", "pause_all"] },
+    revision: { type: "integer", minimum: 0 }, legacyRevision: { type: "string" }, values: data, binding: data, triggers: { type: "array", maxItems: 16, items: data },
   }, ["slug", "version", "action"]],
-  workflow_patch_node: ["Replace an existing node by ID against the specified version and publish its successor.", { slug, version, node }, ["slug", "version", "node"]],
+  workflow_patch_node: ["Publish one successor against the latest version. Supply node to replace by ID, or changes for an atomic structural edit. Each ID appears once. Replace with node, append with insert, delete with remove:true. Edges replace that ID's outgoing ports. Reroute incoming edges in the same edit.", {
+    slug, version, node, changes: { type: "array", minItems: 1, maxItems: 256, items: {
+      type: "object", required: ["id"], additionalProperties: false, properties: {
+        id: slug, node, insert: node, remove: { type: "boolean" },
+        edges: { type: "array", items: { type: "object", required: ["port"], additionalProperties: false,
+          properties: { port: slug, to: slug, exit: slug } } },
+      },
+    } },
+  }, ["slug", "version"]],
   workflow_get: ["Read a graph version, default latest.", { slug, version }, ["slug"]],
   workflow_list: ["List available graphs and their latest versions.", {}, []],
   workflow_validate: ["Check a graph without executing or publishing it. The first node is the entry. Wire each port to one node or named exit.", { graph }, ["graph"]],
   workflow_trigger: ["Start a bounded workflow as this Agent. Use slug dreaming with no input for reviewable optimization proposals, or schedule the dreaming script in Automations. Cost caps apply to reserved costs. Inspect workflow_runs for progress.", { slug, version, input: data,
     setupRevision: { type: "integer", minimum: 0, description: "Refuse if Agent setup changed after preview." } }, ["slug"]],
-  workflow_runs: ["List this thread's recent runs. Include runId for the last 100 step checkpoints. Filter by slug.", { runId, slug,
+  workflow_task_start: ["Delegate once per stepId in this Agent turn. Wait through Continue After by default or set waitForCompletion false for a handle. A redirected_to_todo result has no worker. Use a new stepId for new work.", {
+    selection: factorySelectionSchema,
+    workspaceMode: { type: "string", enum: ["none"],
+      description: "Use none for an unassigned child without a workspace. Omit for the usual Git worktree or for an assigned worker." },
+    stepId: slug, timeoutMs: { type: "integer", minimum: 1, maximum: 604800000 },
+    waitForCompletion: { type: "boolean", default: true }, task: { type: "string", minLength: 1, maxLength: 16384 },
+    title: { type: "string" }, backend: { type: "string" }, model: { type: "string" },
+    reasoningEffort: { type: "string" }, serviceTier: { type: "string" },
+  }, ["stepId", "timeoutMs", "task"]],
+  workflow_task_get: ["Read a delegated task's current status, deadline and child turn by taskId. Does not fetch assignments.", { taskId: runId }, ["taskId"]],
+  workflow_task_cancel: ["Cancel this Agent's task by taskId and request interruption of its exact turn. Terminal tasks are unchanged.", { taskId: runId }, ["taskId"]],
+  workflow_runs: ["List this thread's recent runs. Include runId for up to 100 step checkpoints. Pass the returned beforeSeq with runId for earlier steps. Spend always covers the run. Filter by slug.", { runId, slug, beforeSeq: version,
     baseline: { type: "string", enum: ["smol", "regular", "smart", "ultra"] } }, []],
   workflow_cancel: ["Cancel this thread's active workflow and abort pending work.", { runId }, ["runId"]],
   workflow_retry: ["Start a new attempt using the pinned version and inputs. Default entry reruns a failed or cancelled run from the beginning and may repeat earlier effects. Use failed_step only when workflow_runs shows failedStepRetry. Unsafe effects can prevent retry.", {
@@ -64,9 +86,19 @@ const operations = {
   }, ["runId"]],
 } as const;
 
+export function isWorkflowOperation(name: string): name is Operation {
+  return Object.hasOwn(operations, name);
+}
+
 export function validateWorkflowRequest(name: Operation, args: WorkflowData) {
   workflowObject(args, Object.keys(operations[name][1]));
   for (const key of operations[name][2]) if (!Object.hasOwn(args, key)) throw new Error("Missing " + key);
+  if (name === "workflow_task_start") {
+    const selection = args.selection === undefined ? undefined : parseFactorySelection(args.selection, args);
+    if (args.workspaceMode !== undefined && (args.workspaceMode !== "none" || factoryAgent(selection?.worker))) {
+      throw new Error("Only unassigned tasks can opt out of a workspace.");
+    }
+  }
   if (name === "workflow_retry" && args.from !== undefined && args.from !== "entry" && args.from !== "failed_step") {
     throw new Error("Invalid workflow retry starting point");
   }
@@ -77,7 +109,7 @@ export function validateWorkflowRequest(name: Operation, args: WorkflowData) {
 
 type Operation = keyof typeof operations;
 const readOnly = new Set<Operation>([
-  "automation_savings_summary", "workflow_list", "workflow_get", "workflow_versions", "workflow_validate", "workflow_runs",
+  "automation_savings_summary", "workflow_list", "workflow_get", "workflow_versions", "workflow_validate", "workflow_runs", "workflow_task_get",
 ]);
 
 export function workflowRequiresFullAccess(name: string) {

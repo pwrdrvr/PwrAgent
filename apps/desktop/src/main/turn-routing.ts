@@ -1,3 +1,4 @@
+import { groupRule, resolveFactorySelection, type SelectionPlan, type WorkerDefaults } from "./factory-selection";
 import { canonicalServiceTier } from "@pwragent/shared/model-option-selections";
 import {
   explainTurnRoute, isRoutingDownshift, indexTurnRules, matchingTurnRules, resolveTurnRoute, turnRouteDestination, type TurnRoutingStorage,
@@ -7,7 +8,7 @@ import type { BackendLaunchpadOptions } from "@pwragent/shared/contracts/backend
 import type { AppServerBackendKind, AppServerThreadMessageOrigin } from "@pwragent/shared/contracts/normalized-app-server";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import {
-  parseTurnRouteContext, type TurnRouteContext, type TurnRouteTags, type TurnRouteTarget, type StoredTurnRoutingRule,
+  parseFactorySelection, parseTurnRouteContext, type FactorySelection, type TurnRouteContext, type TurnRouteTags, type TurnRouteTarget, type StoredTurnRoutingRule,
 } from "@pwragent/shared/turn-routing";
 import { hasAcpStructuredHelper } from "./app-server/acp-structured-generation";
 import { evaluateDesktopProviderAutomationPolicy } from "./settings/provider-automation-policy-service";
@@ -56,6 +57,67 @@ export class TurnRoutingService {
     private readonly fastAllowed: () => boolean,
   ) {}
 
+  workerDefaults?: WorkerDefaults;
+  private readonly plans = new WeakMap<TurnRouteTags, SelectionPlan>();
+
+  private resolvePlan(plan: SelectionPlan, phase: "preview" | "dispatch", rules = this.storage.list(), pinned?: AppServerBackendKind) {
+    return resolveFactorySelection(plan, phase, rules, {
+      catalog: this.catalog, fastAllowed: this.fastAllowed, workerDefaults: this.workerDefaults,
+      eligibleKey: (backend, id) => !!this.vault?.readApiKeyRecords().some(key => key.id === id && eligible(key, backend, false)),
+    }, pinned);
+  }
+
+  hasSelection(tags?: TurnRouteTags) {
+    return !!tags && this.plans.has(tags);
+  }
+
+  async prepareSelection(tags: TurnRouteTags, context: TurnRouteContext, selection: FactorySelection,
+    report?: SelectionPlan["report"], pinned?: AppServerBackendKind) {
+    const plan = { context: parseTurnRouteContext(context), selection: parseFactorySelection(selection), report };
+    const decision = await this.resolvePlan(plan, "preview", undefined, pinned);
+    if (decision.diagnostics.length) {
+      report?.(decision);
+      throw new Error(decision.diagnostics.join(" "));
+    }
+    this.plans.set(tags, plan);
+    return decision.effective;
+  }
+
+  groupSelection(context: TurnRouteContext): FactorySelection | undefined {
+    if (context.selector && groupRule(this.matches(context))) {
+      return { model: { kind: "profile", name: context.selector } };
+    }
+  }
+
+  // Environment preparation and singleton waits can invalidate a preview.
+  // Recheck before validating a provisional model as a thread override.
+  // A live thread also fixes the provider for the final routing pass.
+  async refreshSelection(tags: TurnRouteTags, backend: AppServerBackendKind, threadId: string,
+    thread?: { providerId?: string; projectKey?: string }): Promise<Model | undefined> {
+    const plan = this.plans.get(tags);
+    if (!plan) return;
+    if (thread) {
+      plan.binding = { backend, providerId: thread.providerId ?? null };
+      if (thread.projectKey && !plan.context.projectKey) plan.context.projectKey = thread.projectKey;
+    }
+    const decision = await this.resolvePlan(plan, "dispatch", undefined, backend);
+    if (decision.diagnostics.length) {
+      plan.report?.(structuredClone(decision));
+      this.storage.record(decision, threadId);
+      throw new Error(decision.diagnostics.join(" "));
+    }
+    const { model, reasoningEffort, serviceTier } = decision.effective;
+    return { model, reasoningEffort, serviceTier, fastMode: decision.effective.fastMode };
+  }
+
+  async admitSelection(plan: SelectionPlan, threadId: string, pinned?: AppServerBackendKind) {
+    const decision = await this.resolvePlan(plan, "dispatch", undefined, pinned);
+    plan.report?.(structuredClone(decision));
+    this.storage.record(decision, threadId);
+    if (decision.diagnostics.length) throw new Error(decision.diagnostics.join(" "));
+    return decision;
+  }
+
   private index?: { rules: readonly StoredTurnRoutingRule[]; match: ReturnType<typeof indexTurnRules> };
 
   private matches(context: TurnRouteContext, rules = this.storage.list()) {
@@ -84,9 +146,14 @@ export class TurnRoutingService {
     }
   }
 
-  async handoff(tags: TurnRouteTags, backend: AppServerBackendKind, settings: Model, selections?: Model) {
+  async handoff(tags: TurnRouteTags, backend: AppServerBackendKind, settings: Model, selections?: Model, report?: SelectionPlan["report"]) {
     const raw = { backend, ...tags, model: settings.model, reasoningEffort: settings.reasoningEffort, serviceTier: settings.serviceTier };
     const rules = this.matches(raw);
+    if (groupRule(rules)) {
+      if (selections && Object.keys(selections).length) throw new Error("Conflicting model selections.");
+      const context = parseTurnRouteContext(Object.fromEntries(Object.entries(raw).filter(([, v]) => v !== undefined)));
+      return this.prepareSelection(tags, context, { model: { kind: "profile", name: tags.selector! } }, report);
+    }
     if (selections && Object.keys(selections).length) {
       this.requiredHandoffSettings.set(tags, {
         backend, model: settings.model,
@@ -106,7 +173,10 @@ export class TurnRoutingService {
     return decision.effective;
   }
 
-  async test(context: TurnRouteContext, rules = this.storage.list(), allowBackendChange = false) {
+  async test(context: TurnRouteContext, rules = this.storage.list(), allowBackendChange = false, selection?: FactorySelection) {
+    if (selection || groupRule(this.matches(context, rules))) {
+      return this.resolvePlan({ context, selection: selection ?? {} }, "preview", rules, allowBackendChange ? undefined : context.backend);
+    }
     const decision = await this.evaluate(context, this.matches(context, rules), allowBackendChange);
     return { ...decision, selection: explainTurnRoute(context, rules, decision) };
   }
@@ -166,6 +236,22 @@ export class TurnRoutingService {
   }
 
   async route(params: Dispatch, settings: Model, projectKey?: string, request = params): Promise<Model> {
+    const plan = params.routing && this.plans.get(params.routing);
+    if (plan) {
+      const context = { ...plan.context };
+      if (projectKey && !context.projectKey) context.projectKey = projectKey;
+      const decision = await this.admitSelection({ ...plan, context }, params.threadId, params.backend);
+      if (context.callerKind !== "workflow" && decision.matchedRuleIds.length && isRoutingDownshift(decision)) {
+        this.downshifts.set(request, decision.matchedRuleIds[0]!);
+      }
+      const target = decision.effective;
+      return {
+        ...settings,
+        model: target.model, reasoningEffort: target.reasoningEffort, serviceTier: target.serviceTier,
+        fastMode: target.fastMode,
+        ...(target.apiKeyId ? { routedApiKeyId: target.apiKeyId } : {}),
+      };
+    }
     const rules = this.storage.list();
     const source = params.routing && this.cleanHandoffs.get(params.routing);
     if (!source && !rules.length) return settings;
@@ -186,6 +272,7 @@ export class TurnRoutingService {
     const matches = this.matches(original, rules);
     if (!source && !matches.length) return settings;
     const context = parseTurnRouteContext(Object.fromEntries(Object.entries(original).filter(([, value]) => value !== undefined)));
+    if (groupRule(matches)) throw new Error("Selector changed during admission. Retry with the current group.");
     const result = await this.evaluate(context, matches, Boolean(source));
     if (source && result.effective.backend !== params.backend) throw new Error("Handoff routing changed during admission.");
     this.storage.record(result, params.threadId);
@@ -203,10 +290,10 @@ export class TurnRoutingService {
     };
   }
 
-  preview(context: TurnRouteContext, candidate?: StoredTurnRoutingRule, snapshot = this.storage.list()) {
+  preview(context: TurnRouteContext, candidate?: StoredTurnRoutingRule, snapshot = this.storage.list(), selection?: FactorySelection) {
     const rules = snapshot.filter(({ id }) => id !== candidate?.id);
     if (candidate) rules.push(candidate);
     return this.test(context, rules, context.callerKind === "handoff" || context.callerKind === "script"
-      || (context.callerKind === "workflow" && Boolean(context.selector)));
+      || (context.callerKind === "workflow" && Boolean(context.selector || selection)), selection);
   }
 }

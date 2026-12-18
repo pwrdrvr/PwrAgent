@@ -1,3 +1,5 @@
+import { checkPromptData, promptReceipt, PromptSkipped } from "../saved-prompts/prompt-template-service";
+import type { PromptReceipt } from "@pwragent/shared/prompt-template";
 import { decisionSpend } from "@pwragent/owner-core/automation-savings-ledger";
 import { scriptObject } from "@pwragent/owner-core/script-registry";
 import {
@@ -49,6 +51,12 @@ export function scriptDispatch(
   capabilities: ScriptCapabilities, caller: ScriptCaller, cursor: ScriptCursor,
   record: ScriptRunRecord, signal: AbortSignal, deadline: number,
 ) {
+  let promptReserved = false;
+  function recordText(text: string) {
+    const receipt = promptReceipt(text);
+    if (record.prompts?.at(-1)?.digest !== receipt.digest) (record.prompts ??= []).push(receipt);
+  }
+
   function kv(method: "get" | "set" | "delete" | "digest", args: ScriptData) {
     if (capabilities.kv !== true) denied();
     return cursor.call(method, args);
@@ -58,17 +66,22 @@ export function scriptDispatch(
     if (capabilities.decisions !== true || record.decisionCallCount >= 8) denied();
     const request = validate(decode);
     // Reserve before crossing an async boundary, including calls that later reject.
-    if (caller.workflow && (record.agentPromptCount || record.decisionCallCount || request.inputs !== undefined)) denied();
+    if (caller.workflow && (promptReserved || record.agentPromptCount || record.decisionCallCount || request.inputs !== undefined)) denied();
     record.decisionCallCount++;
     caller.reportSpend?.({ estimatedMicros: 1000, measuredMicros: 0, tokens: 0 });
     return caller.decision(request, signal).then((answer) => {
       signal.throwIfAborted();
       const spend = decisionSpend(answer, 1000 * (Array.isArray(request.inputs) ? request.inputs.length : 1));
-      const total = record.decisionSpend ??= { measuredMicros: 0, estimatedMicros: 0, tokens: 0 };
+      const total: NonNullable<ScriptRunRecord["decisionSpend"]> = record.decisionSpend ??= { measuredMicros: 0, estimatedMicros: 0, tokens: 0 };
       total.measuredMicros += spend.measuredMicros;
       total.estimatedMicros += spend.estimatedMicros;
       total.tokens += spend.tokens;
-      if (spend.estimatedMicros !== 1000 || spend.measuredMicros || spend.tokens) caller.reportSpend?.(spend);
+      if (spend.promptCacheSavedMicros !== undefined) {
+        total.promptCacheSavedMicros = (total.promptCacheSavedMicros ?? 0) + spend.promptCacheSavedMicros;
+      }
+      if (spend.estimatedMicros !== 1000 || spend.measuredMicros || spend.tokens || spend.promptCacheSavedMicros !== undefined) {
+        caller.reportSpend?.(spend);
+      }
       return answer;
     });
   }
@@ -77,6 +90,15 @@ export function scriptDispatch(
     signal.throwIfAborted();
     const args = validate(() => scriptObject(payload));
     switch (op) {
+      case "scripts.run": {
+        if (!capabilities.scripts || !caller.nested) denied();
+        if (typeof args.slug !== "string" || typeof args.revision !== "string" || !/^[a-f0-9]{64}$/.test(args.revision)
+          || Object.keys(args).some(key => !["slug", "revision", "version", "sourceHash", "scope", "input"].includes(key))) {
+          throw Object.assign(Error(), { code: "VALIDATION_ERROR" });
+        }
+        record.toolCallCount++;
+        return caller.nested(args, record.runId, signal);
+      }
       case "tools.call": {
         const { name } = args;
         if (typeof name !== "string" || !name) throw Object.assign(Error(), { code: "VALIDATION_ERROR" });
@@ -84,7 +106,18 @@ export function scriptDispatch(
         if (!permitsScriptTool(name, capabilities.tools, caller.toolAllowlist)) denied();
         const input = validate(() => scriptObject(args.args));
         record.toolCallCount++;
-        return caller.tool(name, input, signal);
+        const result = caller.tool(name, input, signal);
+        if (name === "prompt_template_render") return result.then(value => {
+          signal.throwIfAborted();
+          // Read only the dedicated owner's result, never guest metadata.
+          const receipt = (value as { receipt?: PromptReceipt })?.receipt;
+          checkPromptData(value);
+          if (receipt) (record.prompts ??= []).push(receipt);
+          if (receipt?.skipped) throw new PromptSkipped();
+          return value;
+        });
+        if (name === "handoff_task" && typeof input.task === "string") recordText(input.task);
+        return result;
       }
       case "kv.get": return kv("get", args);
       case "kv.set": return kv("set", args);
@@ -102,12 +135,19 @@ export function scriptDispatch(
       case "decisions.invokeBatch": return decision(() => decisionArgs("invokeBatch", args));
       case "decisions.classify": return decision(() => classification(args));
       case "agent.prompt": {
-        if (capabilities.agentPrompt !== true || record.agentPromptCount >= 1 || (caller.workflow && record.decisionCallCount)) denied();
+        if (capabilities.agentPrompt !== true || promptReserved || record.agentPromptCount >= 1 || (caller.workflow && record.decisionCallCount)) denied();
         const spec = validate(() => scriptPrompt(args));
         const remainingMs = Math.floor(deadline - performance.now());
         if (remainingMs <= 0) throw Error("Script deadline exceeded");
-        record.agentPromptCount++;
-        caller.reportSpend?.({ estimatedMicros: 100_000, measuredMicros: 0, tokens: 0 });
+        promptReserved = true;
+        const admit = () => {
+          signal.throwIfAborted();
+          recordText(spec.prompt);
+          record.agentPromptCount++;
+          caller.reportSpend?.({ estimatedMicros: 100_000, measuredMicros: 0, tokens: 0 });
+        };
+        if (caller.deferPromptAdmission) return caller.prompt(spec, signal, remainingMs, admit);
+        admit();
         return caller.prompt(spec, signal, remainingMs);
       }
       default: {

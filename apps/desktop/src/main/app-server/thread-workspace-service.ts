@@ -18,6 +18,7 @@ import {
   buildRedirectTodoDedupeKey,
 } from "./provider-automation-todo-redirect";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
+import { factoryAgent, parseFactorySelection, type TurnRouteDecision } from "@pwragent/shared/turn-routing";
 import { canonicalServiceTier, resolveModelOptions } from "@pwragent/shared/model-option-selections";
 import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { resolveModelOptionReference } from "@pwragent/shared/codex-model-providers";
@@ -240,6 +241,10 @@ export interface ThreadWorkspaceServiceHost extends Pick<RegistryHostPorts,
   readonly threadDependencyToolHandler?: RegistryHandlers["threadDependencyToolHandler"];
   readonly threadTodoHandler?: RegistryHandlers["threadTodoHandler"];
   readonly turnRouting?: import("../turn-routing").TurnRoutingService;
+  readonly currentTurnInputSource?: (context: {
+    backend: AppServerBackendKind; threadId: string; turnId?: string;
+  }) => string;
+  readonly assignedAgents?: import("../assigned-agents/desktop-assigned-agents").DesktopAssignedAgents;
   readonly threadStarts: ThreadTurnStartLifecycle;
   readonly threadTurnQueue: ThreadTurnQueue;
   readonly worktreeArchiveService: WorktreeArchiveService;
@@ -2909,7 +2914,57 @@ export class ThreadWorkspaceService {
     const handoffRefusal = this.handoffProjectRefusal(request);
     if (handoffRefusal) return threadOrchestrationFailure(PROJECT_PAUSED_ERROR_CODE, handoffRefusal);
     let backend = request.args.backend ?? sourceBackend;
-    const routing = { callerKind: "handoff", stepKind: "subagent" };
+    const script = request.scriptRouting;
+    const routing = script ? { callerKind: "script", stepKind: "handoff", provenance: script.provenance }
+      : { callerKind: "handoff", stepKind: "subagent" };
+    let route: TurnRouteDecision | undefined;
+    const report = (decision: TurnRouteDecision) => {
+      route = decision;
+      script?.report(decision);
+    };
+    let selection;
+    try {
+      selection = request.args.selection === undefined ? undefined : parseFactorySelection(request.args.selection, request.args);
+    } catch {
+      return threadOrchestrationFailure("invalid_arguments", "Invalid or conflicting handoff selection.");
+    }
+    const agent = factoryAgent(selection?.worker);
+    if (agent && selection) {
+      const assigned = this.host().assignedAgents;
+      const grants = assigned?.store.tools(request.context);
+      if (!assigned || (grants && !grants.includes("assigned_agent_dispatch"))) {
+        return threadOrchestrationFailure("forbidden", "Assigned worker unavailable.");
+      }
+      if (!request.args.task.trim() || Object.keys(request.args).some(key => !["selection", "task", "title"].includes(key))) {
+        return threadOrchestrationFailure("invalid_arguments", "Assigned handoffs accept selection, task and title only.");
+      }
+      // Assigned roles own their lifetime and workspace. Return their handle
+      // after lineage admission, without waiting for a singleton to finish.
+      const admitted = Promise.withResolvers<PwrAgentThreadOrchestrationResponse>();
+      const pending = new AbortController();
+      const cancel = () => pending.abort(request.signal?.reason);
+      const detach = () => request.signal?.removeEventListener("abort", cancel);
+      request.signal?.addEventListener("abort", cancel, { once: true });
+      try {
+        request.signal?.throwIfAborted();
+        void assigned.dispatch(request.context, agent, request.args.task, {}, "assigned_agent", pending.signal, request.args.title,
+          undefined, undefined, selection, report, script, child => {
+            detach();
+            onCreated?.(child);
+            admitted.resolve({ ok: true, data: {
+              assigned: true, backend: child.backend, threadId: child.threadId, turnId: child.turnId, route,
+            } });
+          }).catch(admitted.reject);
+        return await admitted.promise;
+      } catch {
+        return threadOrchestrationFailure("invalid_arguments", "Assigned worker admission failed.");
+      } finally {
+        detach();
+      }
+    }
+    if (selection && request.args.seedMode === "fork") {
+      return threadOrchestrationFailure("invalid_arguments", "Factory selections require a clean handoff.");
+    }
     if (!isAppServerBackendKind(backend)) {
       return threadOrchestrationFailure(
         "invalid_arguments",
@@ -2964,41 +3019,56 @@ export class ThreadWorkspaceService {
 
     let handoffModelSettings: ModelSettings;
     try {
-      const selections = resolveModelOptions(
-        backend,
-        requestedModel ? findOfferedModelOption(availableModels, request.args.model) : undefined,
-        request.args,
-        catalog,
-      );
-      const explicit = { ...request.args, ...selections };
-      // Inherited effort and speed are preferences for the source model.
-      // Adapt them to the destination before layering on explicit arguments,
-      // which must pass admission without silent correction.
-      const inherited = await this.host().resolveModelSettings(backend, {
-        ...(backend === sourceBackend ? sourceOverlay : {}),
-        model: request.args.model ?? (backend === sourceBackend ? sourceOverlay.model : undefined),
-      }, "agent-handoff");
-      handoffModelSettings = await this.host().admitNewThreadModelSettings(backend, {
-        model: explicit.model ?? inherited.model,
-        reasoningEffort: explicit.reasoningEffort ?? inherited.reasoningEffort,
-        serviceTier: explicit.serviceTier ?? (selections.fastMode === undefined ? inherited.serviceTier : undefined),
-        fastMode: explicit.fastMode ?? (selections.serviceTier === undefined ? inherited.fastMode : undefined),
-      });
-      if ((request.args.seedMode ?? "clean") === "clean" || Object.keys(selections).length) {
-        const target = await this.host().turnRouting?.handoff(routing, backend, handoffModelSettings, selections);
-        if (target) {
-          backend = target.backend;
-          handoffModelSettings = await this.host().admitNewThreadModelSettings(backend, {
-            model: target.model, reasoningEffort: target.reasoningEffort, serviceTier: target.serviceTier,
-          });
+      if (selection) {
+        const service = this.host().turnRouting;
+        if (!service) throw Error("Turn routing unavailable.");
+        const selected = await service.prepareSelection(routing, script?.context ?? {
+          ...routing, backend, provenance: script?.provenance ?? this.host().currentTurnInputSource?.(request.context) ?? "unknown",
+          ...(script?.projectKey ? { projectKey: script.projectKey } : {}),
+          ...(sourceOverlay.model ? { model: sourceOverlay.model } : {}),
+          ...(sourceOverlay.reasoningEffort ? { reasoningEffort: sourceOverlay.reasoningEffort } : {}),
+        }, selection, report);
+        backend = selected.backend;
+        handoffModelSettings = await this.host().admitNewThreadModelSettings(backend, {
+          model: selected.model, reasoningEffort: selected.reasoningEffort, serviceTier: selected.serviceTier,
+        });
+      } else {
+        const selections = resolveModelOptions(
+          backend,
+          requestedModel ? findOfferedModelOption(availableModels, request.args.model) : undefined,
+          request.args,
+          catalog,
+        );
+        const explicit = { ...request.args, ...selections };
+        // Inherited effort and speed are preferences for the source model.
+        // Adapt them to the destination before layering on explicit arguments,
+        // which must pass admission without silent correction.
+        const inherited = await this.host().resolveModelSettings(backend, {
+          ...(backend === sourceBackend ? sourceOverlay : {}),
+          model: request.args.model ?? (backend === sourceBackend ? sourceOverlay.model : undefined),
+        }, "agent-handoff");
+        handoffModelSettings = await this.host().admitNewThreadModelSettings(backend, {
+          model: explicit.model ?? inherited.model,
+          reasoningEffort: explicit.reasoningEffort ?? inherited.reasoningEffort,
+          serviceTier: explicit.serviceTier ?? (selections.fastMode === undefined ? inherited.serviceTier : undefined),
+          fastMode: explicit.fastMode ?? (selections.serviceTier === undefined ? inherited.fastMode : undefined),
+        });
+        if ((request.args.seedMode ?? "clean") === "clean" || Object.keys(selections).length) {
+          const target = await this.host().turnRouting?.handoff(routing, backend, handoffModelSettings, selections);
+          if (target) {
+            backend = target.backend;
+            handoffModelSettings = await this.host().admitNewThreadModelSettings(backend, {
+              model: target.model, reasoningEffort: target.reasoningEffort, serviceTier: target.serviceTier,
+            });
+          }
         }
-      }
-      for (const key of Object.keys(selections) as (keyof typeof selections)[]) {
-        const honored = key === "serviceTier"
-          ? canonicalServiceTier(handoffModelSettings.serviceTier) === canonicalServiceTier(selections.serviceTier)
-          : handoffModelSettings[key] === selections[key];
-        if (!honored) {
-          throw new Error(`The destination could not honor modelOptions.${key}.`);
+        for (const key of Object.keys(selections) as (keyof typeof selections)[]) {
+          const honored = key === "serviceTier"
+            ? canonicalServiceTier(handoffModelSettings.serviceTier) === canonicalServiceTier(selections.serviceTier)
+            : handoffModelSettings[key] === selections[key];
+          if (!honored) {
+            throw new Error(`The destination could not honor modelOptions.${key}.`);
+          }
         }
       }
     } catch (error) {
@@ -3480,6 +3550,9 @@ export class ThreadWorkspaceService {
           message:
             "Starting the child thread and preparing its runtime. Do not retry this handoff.",
         });
+        const refreshed = await this.host().turnRouting?.refreshSelection?.(routing, backend, sourceThreadId);
+        if (refreshed) Object.assign(inheritedSettings, refreshed);
+        request.signal?.throwIfAborted();
         const started = await this.host().startThread({
           backend,
           executionMode,
@@ -3654,6 +3727,12 @@ export class ThreadWorkspaceService {
         approvalPolicy: inheritedSettings.approvalPolicy,
         sandbox: inheritedSettings.sandbox,
       });
+      if (route?.trace) {
+        const { model, reasoningEffort, serviceTier } = route.effective;
+        Object.assign(inheritedSettings, {
+          model, reasoningEffort, serviceTier, fastMode: route.effective.fastMode,
+        });
+      }
       pending.batch = undefined; // The accepted turn owns its inbox paths.
       turnId = turn.turnId;
       turnError = turn.turnError;
@@ -3770,6 +3849,7 @@ export class ThreadWorkspaceService {
         threadId,
         turnId,
         handoffId,
+        ...(route ? { route } : {}),
         title,
         threadUrl: buildThreadUrl({ backend, threadId }),
         threadLink: buildThreadMarkdownLink({ backend, threadId, title }),

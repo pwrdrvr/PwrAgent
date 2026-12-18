@@ -10,6 +10,7 @@ import {
   type EmbeddingSettings,
 } from "@pwragent/shared/embeddings";
 import { isValidApiKeyId, type ApiKeyRecord } from "@pwragent/shared/api-keys";
+import { MANAGED_EMBEDDING_MODEL, MANAGED_EMBEDDING_REVISION } from "./managed-embedding-manifest";
 
 export type ActiveEmbeddingSettings = EmbeddingSettings & {
   provider: Exclude<EmbeddingSettings["provider"], "off">;
@@ -22,6 +23,16 @@ export type ActiveEmbeddingSettings = EmbeddingSettings & {
 export function resolveEmbeddingSettings(settings?: EmbeddingSettings): ActiveEmbeddingSettings | null {
   if (!settings || settings.provider === "off") return null;
   const { provider, queryPrefix, documentPrefix } = settings;
+  if (provider === "local" && settings.managedLocal === true) {
+    const model = MANAGED_EMBEDDING_MODEL;
+    return {
+      provider, managedLocal: true, model: model.id, dimensions: model.dimensions,
+      // Used only as a normalized configuration placeholder. Dispatch
+      // requires the owner process and substitutes its authenticated address.
+      endpoint: "http://127.0.0.1:1/v1", configVersion: MANAGED_EMBEDDING_REVISION,
+      queryPrefix: model.queryPrefix, mcpAccess: settings.mcpAccess === "local" ? "local" : "off",
+    };
+  }
   if (provider !== "openai" && provider !== "openrouter" && provider !== "custom" && provider !== "local") {
     return null;
   }
@@ -63,7 +74,7 @@ export function embeddingSpaceForSettings(settings: ActiveEmbeddingSettings) {
     queryPrefix: settings.queryPrefix ?? "",
     documentPrefix: settings.documentPrefix ?? "",
     locality: provider === "local" ? "local" : "external",
-  }, endpoint);
+  }, settings.managedLocal ? "managed-local" : endpoint);
 }
 
 export function embeddingConfigurationId(

@@ -7830,14 +7830,14 @@ function isRequestUserInputNotification(
 }
 
 /**
- * The cards a thread keeps when its turn ends. A Codex worker's request
- * waits on the worker, which can outlive the turn of the thread its card is
- * shown on; every other card belonged to that turn.
+ * A Codex worker or workflow can outlive the turn displaying its card.
+ * Its owner resolves or withdraws the request independently.
  */
-function pendingCardsAfterTurnEnd(session: Pick<ThreadSessionEntry, "pendingRequest" | "pendingUserInput">): Pick<
+function pendingCardsAfterTurnEnd(session: Pick<ThreadSessionEntry, "pendingRequest" | "pendingUserInput" | "pendingMcpInteraction">): Pick<
   ThreadSessionEntry,
-  "pendingRequest" | "pendingUserInput" | "pendingStatusText"
+  "pendingRequest" | "pendingUserInput" | "pendingMcpInteraction" | "pendingStatusText"
 > {
+  const pendingMcpInteraction = session.pendingMcpInteraction?.workflowApproval ? session.pendingMcpInteraction : undefined;
   const pendingRequest = session.pendingRequest && pendingRequestWaitsOnCodexWorker(session.pendingRequest.params.subAgent)
     ? session.pendingRequest
     : undefined;
@@ -7847,7 +7847,9 @@ function pendingCardsAfterTurnEnd(session: Pick<ThreadSessionEntry, "pendingRequ
   return {
     pendingRequest,
     pendingUserInput,
-    pendingStatusText: pendingRequest ? "Waiting for approval" : pendingUserInput ? "Waiting for input" : undefined,
+    pendingMcpInteraction,
+    pendingStatusText: pendingRequest ? "Waiting for approval" : pendingUserInput ? "Waiting for input"
+      : pendingMcpInteraction ? "Waiting for MCP approval" : undefined,
   };
 }
 
@@ -8645,6 +8647,7 @@ export function useThreadSessionState(params: {
             hydratedPendingRequest && isMcpElicitationNotification(hydratedPendingRequest)
               ? createMcpElicitationState(hydratedPendingRequest, current.pendingMcpInteraction)
               : undefined;
+          const workflowApproval = hydratedPendingMcpInteraction?.workflowApproval === true;
           const hydratedApprovalRequest =
             hydratedPendingRequest && isApprovalRequestNotification(hydratedPendingRequest)
               ? hydratedPendingRequest
@@ -8718,7 +8721,7 @@ export function useThreadSessionState(params: {
             responseThreadInactive
             && thinkingReasons.length > 0
             && !current.pendingReviewSubmissions
-            && !hydratedPendingInteraction
+            && (!hydratedPendingInteraction || (workflowApproval && Boolean(current.activeTurnId)))
             && !ownUpdateStillSettling
             && !reviewUpdateStillSettling
             && !responseHasInProgressTurn(
@@ -8928,7 +8931,8 @@ export function useThreadSessionState(params: {
               ? undefined
               : current.browserCompletionDrafts,
             ...transitionHydratedInteractions(current, {
-              clearThinking: shouldClearStaleThinking,
+              // A missed provider completion clears the turn, not a live owner gate.
+              clearThinking: shouldClearStaleThinking && !workflowApproval,
               clearInteraction: shouldClearStaleInteraction,
               backendReportedActive,
               hydrated: hydratedPendingInteraction ? {
@@ -11077,7 +11081,6 @@ export function useThreadSessionState(params: {
             staleThinkingRecheckAt: undefined,
             completionHydrationRetries: 0,
             pendingAssistantMessage: undefined,
-            pendingMcpInteraction: undefined,
             ...(completedTurn ? {
               recentlyCompletedTurnUsage: {
                 accumulator: pendingUsage?.accumulator,
@@ -11460,7 +11463,6 @@ export function useThreadSessionState(params: {
             needsHydrationAfterCompletion: false,
             pendingAssistantMessage: undefined,
             browserCompletionDrafts,
-            pendingMcpInteraction: undefined,
             pendingUsageByTurn,
             recentlyCompletedTurnUsage: undefined,
             ...pendingCardsAfterTurnEnd(sessionWithRootTurn),
@@ -11514,7 +11516,7 @@ export function useThreadSessionState(params: {
               lastTouchedAt: nextLastTouchedAt,
               pendingAssistantMessage: undefined,
               browserCompletionDrafts: undefined,
-              pendingStatusText: undefined,
+              pendingStatusText: current.pendingMcpInteraction?.workflowApproval ? "Waiting for MCP approval" : undefined,
             };
           }
         }

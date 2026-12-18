@@ -7,6 +7,7 @@ import { getMainLogger } from "../log";
 import { computeWorktreePath } from "../app-server/git-directory-service";
 import { runGitCommand } from "../app-server/git-executable";
 import { addManagedWorktree, removeManagedWorktree } from "../app-server/managed-worktree";
+import { checkDatabaseMigration, DatabaseMigrationError } from "./database-migration-check";
 
 export interface ConflictWorktreeInput {
   cwd: string;
@@ -16,6 +17,7 @@ export interface ConflictWorktreeInput {
   baseRefName: string;
   baseSha: string;
   isIdle: () => boolean;
+  requireDatabaseMigrationCheck?: boolean;
 }
 
 export interface ConflictTelemetry {
@@ -34,7 +36,7 @@ export interface ConflictWorktree {
     canAdmit: () => Promise<boolean>;
     signal: AbortSignal;
     onPublishing?: () => void;
-  }) => Promise<{ newHeadSha: string; localWorktreeSynced: boolean }>;
+  }) => Promise<{ newHeadSha: string; localWorktreeSynced: boolean; migrationChecked?: boolean }>;
 }
 
 const gitEnv = () => ({
@@ -205,6 +207,8 @@ export async function withConflictWorktree<T>(
   const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-conflict-"));
   const ownerGit = (args: string[]) => git(cwd, ...args);
   let verified = false;
+  let checking: Promise<void> | undefined;
+  let retainCheckout = false;
   function cleanupFailure(stage: string, error: unknown) {
     if (!verified) throw error;
     getMainLogger("pwragent:workflows").warn("Verified rebase needs checkout cleanup", {
@@ -250,6 +254,15 @@ export async function withConflictWorktree<T>(
         push: async ({ canAdmit, signal, onPublishing }) => {
           const newHeadSha = await verifyHead(worktreePath, baseSha);
           if (newHeadSha !== inspected) throw new Error("The resolution has not been inspected at this commit.");
+          if (input.requireDatabaseMigrationCheck) {
+            signal.throwIfAborted();
+            checking = checkDatabaseMigration(worktreePath, newHeadSha, baseSha, signal);
+            await checking;
+            signal.throwIfAborted();
+            if (await verifyHead(worktreePath, baseSha) !== newHeadSha) {
+              throw new DatabaseMigrationError("changed");
+            }
+          }
           await requireRemote(worktreePath, input, headSha);
           const ref = "refs/heads/" + branch;
           // Pin the exact inspected object even if HEAD moves during the remote probe.
@@ -268,14 +281,23 @@ export async function withConflictWorktree<T>(
           await requireRemote(worktreePath, input, newHeadSha, false);
           verified = true;
           const localWorktreeSynced = await syncOwner(input, newHeadSha).catch(() => false);
-          return { newHeadSha, localWorktreeSynced };
+          return { newHeadSha, localWorktreeSynced, migrationChecked: input.requireDatabaseMigrationCheck };
         },
       });
     } finally {
-      await removeManagedWorktree({ worktreePath, git: ownerGit, force: true })
-        .catch(error => cleanupFailure("worktree", error));
+      // The engine can return on cancellation or step expiry while the
+      // verifier's process group is still draining in this checkout.
+      await checking?.catch(error => {
+        retainCheckout = error instanceof DatabaseMigrationError && error.reason === "cleanup";
+      });
+      if (retainCheckout) {
+        getMainLogger("pwragent:workflows").warn("Migration checker shutdown unconfirmed", { root, prKey: input.prKey });
+      } else {
+        await removeManagedWorktree({ worktreePath, git: ownerGit, force: true })
+          .catch(error => cleanupFailure("worktree", error));
+      }
     }
   } finally {
-    await rm(root, { recursive: true, force: true }).catch(error => cleanupFailure("directory", error));
+    if (!retainCheckout) await rm(root, { recursive: true, force: true }).catch(error => cleanupFailure("directory", error));
   }
 }

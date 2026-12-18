@@ -15,7 +15,7 @@ import {
 import "./usage-savings.css";
 
 const currency = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
-const dollars = (amount: number) => amount > 0 && amount < 0.01 ? "$" + amount.toFixed(4) : currency.format(amount);
+const dollars = (amount: number) => amount > 0 && amount < 0.01 ? "$" + amount.toFixed(amount < 0.0001 ? 6 : 4) : currency.format(amount);
 const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
 const hours = (amount: number) => amount.toLocaleString("en-US", { maximumFractionDigits: 1 }) + " h";
 const dateLabel = (day: SavingsDay) => new Date(day.date).toLocaleDateString("en-US", {
@@ -103,7 +103,8 @@ function SavedChart({ daily }: { daily: SavingsDay[] }) {
   const peak = Math.max(...daily.map((d) => d.savedUsd));
   const parts = [
     ["Modeled savings", day.savedUsd], ["Avoided turns worth", day.substitutedUsd],
-    ["LLM spend", day.llmUsd], ["Measured spend", day.measuredUsd],
+    ["Measured spend", day.measuredUsd], ["Estimated spend", day.estimatedUsd ?? day.llmUsd - day.measuredUsd],
+    ...(day.promptCacheSavedUsd != null ? [["Prompt cache", day.promptCacheSavedUsd] as const] : []),
   ] as const;
   return <section className="savings-chart" aria-labelledby={headingId}>
     <div className="savings-line"><h3 id={headingId}>Modeled savings per day</h3><span>UTC</span></div>
@@ -469,7 +470,7 @@ function SavingsReport({ data, dreaming, update, desktopApi }: {
   const explainId = useId();
   const [explain, setExplain] = useState(false);
   const { savedUsd, agentHours, assumption, multiplier, measuredUsd, estimatedUsd, daily, calibration } = data;
-  const spend = measuredUsd + estimatedUsd;
+  const cache = data.promptCacheSavedUsd;
   const turnCost = turnCostNames[data.baseline];
   return <div className="savings-report">
     <div className="savings-line">
@@ -484,22 +485,30 @@ function SavingsReport({ data, dreaming, update, desktopApi }: {
         The range uses {dollars(assumption.usd.low)} to {dollars(assumption.usd.high)}.</dd>
         {calibration && <dd>For reference, priced turns on this profile have a median of
           {" " + dollars(calibration.medianUsd)} across {count(calibration.samples, "turn")}.</dd>}</div>
-      <div><dt>Automation cost</dt><dd>LLM spend includes {dollars(measuredUsd)} measured and {dollars(estimatedUsd)} estimated
-        for usage awaiting pricing.{data.dreamingCostUsd ? " Dreaming’s own " + dollars(data.dreamingCostUsd)
-          + " counts as cost, never as savings." : ""}</dd></div>
-      <div className="savings-explain__sum"><dt>Modeled savings</dt><dd>Savings are modeled, not billed: each entry counts
-        the value of avoided turns minus spend, with a minimum of zero.
-        Routing rules saved {dollars(data.routingSavedUsd)} of the total. Shares are within each table.</dd></div>
+      <div><dt>Measured usage</dt><dd>Spend uses recorded token prices. The prompt cache discount compares reported cache reads
+        with the same tokens at full price. Spend already includes that discount. Missing prices are excluded.</dd></div>
+      <div><dt>Estimated spend</dt><dd>Work without a reported price uses an admission estimate.
+        The final invoice can differ.</dd></div>
+      <div className="savings-explain__sum"><dt>Modeled savings</dt><dd>The model subtracts measured and estimated spend from
+        the value of avoided turns, with a minimum of zero per entry. A baseline change affects modeled savings only.
+        Validate classifier savings with a live run and provider usage.
+        Routing accounts for {dollars(data.routingSavedUsd)} of modeled savings. Shares are within each table.
+        {data.dreamingCostUsd ? " Dreaming’s own " + dollars(data.dreamingCostUsd) + " counts as cost, never as savings." : ""}
+      </dd></div>
     </dl>}
     <dl className="savings-kpis">
-      <div><dt>Modeled savings ({data.days}d)</dt><dd>{dollars(savedUsd.p50)}</dd>
+      <div><dt>Measured spend</dt><dd>{!measuredUsd && estimatedUsd ? "Unpriced" : dollars(measuredUsd)}</dd>
+        <dd>Reported usage at recorded rates</dd></div>
+      <div><dt>Prompt cache savings</dt><dd>{cache == null ? "Unavailable" : dollars(cache)}</dd>
+        <dd>Discount included in measured spend</dd></div>
+      <div><dt>Estimated spend</dt><dd>{dollars(estimatedUsd)}</dd>
+        <dd>Admission estimates for unpriced work</dd></div>
+      <div className="savings-modeled"><dt>Modeled savings ({data.days}d)</dt><dd>{dollars(savedUsd.p50)}</dd>
         <dd>Range {dollars(savedUsd.low)} – {dollars(savedUsd.high)}</dd></div>
-      <div><dt>Modeled Agent-hours</dt><dd>{hours(agentHours.p50)}</dd><dd>Range {hours(agentHours.low)} – {hours(agentHours.high)}</dd>
+      <div className="savings-modeled"><dt>Modeled Agent-hours</dt><dd>{hours(agentHours.p50)}</dd><dd>Range {hours(agentHours.low)} – {hours(agentHours.high)}</dd>
         <dd>{assumption.minutes.p50} min per avoided turn</dd></div>
-      <div><dt>Self-optimization</dt><dd>{multiplier === null ? "—" : multiplier.toFixed(1) + "×"}</dd>
-        <dd>Modeled savings ÷ automation cost</dd></div>
-      <div><dt>Automation cost</dt><dd>{dollars(spend)}</dd>
-        <dd>{estimatedUsd > 0 ? dollars(measuredUsd) + " measured · " + dollars(estimatedUsd) + " estimated" : "All measured"}</dd>
+      <div className="savings-modeled"><dt>Self-optimization</dt><dd>{multiplier === null ? "—" : multiplier.toFixed(1) + "×"}</dd>
+        <dd>Modeled savings ÷ automation cost</dd>
         {data.dreamingCostUsd ? <dd>Includes {dollars(data.dreamingCostUsd)} Dreaming</dd> : null}</div>
     </dl>
     {dreaming && <DreamingSection dreaming={dreaming} update={update} desktopApi={desktopApi} />}
@@ -543,7 +552,7 @@ export function UsageSavingsView({ desktopApi, lens }: { desktopApi?: DesktopApi
     </p>}
     {error ? <p role="alert" className="usage-error">Couldn’t read savings. Refresh to try again.</p>
       : !data ? <p className="usage-empty" role="status">Reading savings…</p>
-      : data.substitutions || data.measuredUsd || data.estimatedUsd
+      : data.substitutions || data.measuredUsd || data.estimatedUsd || data.promptCacheSavedUsd
         ? <SavingsReport data={data} dreaming={dreaming} update={setDreaming} desktopApi={desktopApi} />
         : <SavingsStart dreaming={dreaming} update={setDreaming} desktopApi={desktopApi} />}
   </div>;

@@ -32,7 +32,7 @@ import {
   assertProviderDiscoveryPermit,
   type ProviderDiscoveryPermit,
 } from "../provider-discovery-permit";
-import { readGithubEnterpriseHostsSetting, type DesktopSettingsConfig } from "../desktop-config";
+import { readGithubEnterpriseHostsSetting, type DesktopConfigWriteGuard, type DesktopSettingsConfig } from "../desktop-config";
 import { writeAntigravitySelection } from "../../acp/antigravity-runtime-retention";
 import {
   parseRawConfigText,
@@ -279,20 +279,22 @@ export class DesktopConfigStore {
   async write<K extends keyof ConfigDomainMap>(
     patch: DesktopSettingsConfigPatch,
     returnDomains: readonly K[],
+    guard?: DesktopConfigWriteGuard,
   ): Promise<ConfigUpdateResult<K>> {
     const antigravityPath = patch.acpAgents?.antigravity?.cliPath;
-    const write = () => this.writePatch(patch, returnDomains);
+    const write = () => this.writePatch(patch, returnDomains, guard);
     return antigravityPath === undefined ? write() : await writeAntigravitySelection(this.options.configPath, antigravityPath, write);
   }
 
   private writePatch<K extends keyof ConfigDomainMap>(
     patch: DesktopSettingsConfigPatch,
     returnDomains: readonly K[],
+    guard?: DesktopConfigWriteGuard,
   ): ConfigUpdateResult<K> {
     const previous = this.snapshot;
     let written: ReturnType<typeof writeRawConfigPatch>;
     try {
-      written = writeRawConfigPatch(this.options.configPath, patch, this.options.appVersion);
+      written = writeRawConfigPatch(this.options.configPath, patch, this.options.appVersion, guard);
     } catch (error) {
       if (error instanceof Error && error.message === GITHUB_ENTERPRISE_HOSTS_CONFLICT) {
         this.reloadFromDisk("watch");

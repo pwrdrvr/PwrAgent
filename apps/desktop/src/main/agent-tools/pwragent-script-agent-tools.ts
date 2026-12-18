@@ -1,5 +1,6 @@
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import type { ScriptData } from "@pwragent/shared/scripts";
+import { SCRIPT_SCHEMA_REVISION_PATTERN } from "@pwragent/shared/script-tools";
 import { agentToolFailure, agentToolSuccess, type AgentToolCallContext, type AgentToolDefinition } from "./agent-tool-definition";
 import { redactSecretStringValue } from "../util/redact-mcp-tool-args";
 
@@ -16,6 +17,19 @@ const definition = {
     type: "object", additionalProperties: false,
     properties: {
       tools: { type: "array", items: { type: "string" } },
+      connectorGrants: {
+        type: "array", maxItems: 64,
+        description: "Pin each connected tool using scriptSchemaRevision from search_mcp_tools as schemaRevision here and in the call. Also declare call_mcp_tool and mcp__<connectionId>__<toolName> in tools.",
+        items: {
+          type: "object", additionalProperties: false, required: ["connectionId", "toolName", "schemaRevision"],
+          properties: {
+            connectionId: { type: "string", minLength: 1, maxLength: 256 },
+            toolName: { type: "string", minLength: 1, maxLength: 256 },
+            schemaRevision: { type: "string", pattern: SCRIPT_SCHEMA_REVISION_PATTERN.source },
+          },
+        },
+      },
+      scripts: { type: "boolean", description: "Run a pinned nested script within this script's capabilities." },
       kv: { type: "boolean" }, decisions: { type: "boolean" }, agentPrompt: { type: "boolean" },
     },
   },

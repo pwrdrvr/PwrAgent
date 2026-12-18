@@ -34,9 +34,9 @@ function fixture(decisions: OpenAIDecisionsService) {
   }, context.signal));
   const invoke = vi.spyOn(decisions, "invoke");
   const prompts = new PromptTemplateService("fixture");
-  vi.spyOn(prompts, "get").mockResolvedValue({
-    id: "personal:fixture/Work.md", name: "Work", body: "Work {{count}}", source: "personal", filePath: "fixture/Work.md",
-  });
+  vi.spyOn(prompts, "list").mockResolvedValue({ errors: undefined, prompts: [{ scope: "global", version: "a".repeat(64),
+    id: "personal:fixture/Work.md", name: "work", body: "Work {{count}}", source: "personal", filePath: "fixture/Work.md",
+  }] });
   const routing = new TurnRoutingService({
     list: () => [], get: vi.fn(), delete: vi.fn(), upsert: vi.fn(), record: vi.fn(),
   }, undefined, async () => undefined, () => false);
@@ -121,7 +121,7 @@ it("uses the registered routers for discovery, decisions, rendering, routing and
     const adhoc = await ctx.decisions.classify({
       definition: { question: { type: "predicate", instructions: "Ready?" } }, inputs: [state]
     });
-    const rendered = await ctx.tools.call("prompt_template_preview", { name: "Work", vars: { count: 0 } });
+    const rendered = await ctx.tools.call("prompt_template_preview", { name: "work", vars: { count: 0 } });
     const route = await ctx.tools.routing_rule_test({ context: { backend: "codex" } });
     const answer = await ctx.agent.prompt({ prompt: rendered.text, maxTokens: 64 });
     const handle = await ctx.tools.handoff_task({ task: answer });

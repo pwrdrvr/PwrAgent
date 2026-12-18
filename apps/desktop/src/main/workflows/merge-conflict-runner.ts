@@ -1,4 +1,4 @@
-import type { PromptValues } from "@pwragent/shared/prompt-template";
+import type { PromptReceipt, PromptValues } from "@pwragent/shared/prompt-template";
 import { parseTurnRouteContext } from "@pwragent/shared/turn-routing";
 import { isSavedPromptName } from "@pwragent/shared/saved-prompts";
 import { scriptRevision } from "@pwragent/owner-core/script-registry";
@@ -14,6 +14,7 @@ import type { MergeConflictWorkflowSettings as Settings, MergeConflictWorkflowMo
 import { workflowCheck, workflowObject, type WorkflowData } from "@pwragent/shared/workflow-graph";
 import type { MergeConflictDispatch } from "../pr-status/pr-auto-dispatch";
 import type { ConflictWorktree, ConflictTelemetry } from "./merge-conflict-git";
+import { DatabaseMigrationError } from "./database-migration-check";
 
 export type ConflictMatch = {
   version: number;
@@ -27,7 +28,7 @@ type Stage = "preflight" | "classify" | "resolve" | "inspect" | "judge" | "polic
 type Tier = "lowRisk" | "highRisk" | "testRunner";
 type Accept = Parameters<WorkflowPorts["action"]>[3];
 export type ConflictPorts = {
-  render: (name: string, vars: PromptValues) => Promise<string>;
+  render: (name: string, vars: PromptValues, record?: (receipt: PromptReceipt) => void) => Promise<string>;
   ready: () => Promise<boolean>;
   model: (tier: Tier) => Promise<Model>;
   invoke: (args: WorkflowData, signal: AbortSignal) => Promise<unknown>;
@@ -198,7 +199,7 @@ export async function resolveConflict(
     const render = async (vars: PromptValues) => {
       const template = args.template;
       workflowCheck(typeof template === "string" && isSavedPromptName(template), "prompt template name");
-      const body = await ports.render(template, vars);
+      const body = await ports.render(template, vars, receipt => (step.prompts ??= []).push(receipt));
       requested = { template, renderedSha256: createHash("sha256").update(body).digest("hex") };
       return body;
     };
@@ -274,14 +275,15 @@ export async function resolveConflict(
       }
       case "push": {
         next = "done";
-        const { newHeadSha, localWorktreeSynced } = await tree.push({
+        const { newHeadSha, localWorktreeSynced, migrationChecked } = await tree.push({
           canAdmit: input.canAdmit, signal,
           onPublishing: () => { pushIssued = true; },
         });
         receipt = "PR #" + input.prNumber + " rebased " + headSha.slice(0, 10) + " → " + newHeadSha.slice(0, 10)
           + " · " + (highestRisk ? highestRisk + " risk" : "clean rebase") + " · judge " + (highestRisk || attempts || Object.keys(scripts).length ? verdict : "not needed")
-          + " · checks " + (checked ? "passed" : "skipped") + " · localWorktreeSynced: " + localWorktreeSynced
-          + " · estimated savings $" + Math.max(0, 0.5 - spent / 1e6).toFixed(2) + " (regular baseline)";
+          + " · checks " + (checked ? "passed" : "skipped") + (migrationChecked ? " · database-migration passed" : "")
+          + " · localWorktreeSynced: " + localWorktreeSynced
+          + (match ? " · " + graph.slug + " · " + origin.runId : "");
         run.completion = receipt;
         try {
           ports.notice(origin.runId, receipt);
@@ -313,13 +315,14 @@ export async function resolveConflict(
         return await action(...args);
       } catch (error) {
         const message = error instanceof Error ? error.message : "";
-        failure = args[4].node + (message.startsWith("Invalid workflow ") ? " " + message : " failed");
+        failure = error instanceof DatabaseMigrationError ? error.message
+          : args[4].node + (message.startsWith("Invalid workflow ") ? " " + message : " failed");
         throw error;
       }
     },
   });
   const run = engine.create(graph, match?.input ?? { prKey, headSha, baseRefName, baseSha }, actor, match?.values,
-    match ? { source: "forge", setupRevision: match.revision } : {});
+    match ? { source: "forge", setupRevision: match.revision, prKey } : { prKey });
   active.set(run.id, engine);
   try {
     const result = await engine.drive(run);

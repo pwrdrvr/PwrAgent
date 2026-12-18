@@ -65,6 +65,35 @@ export function createEmbeddingSpace(
   });
 }
 
+function prefixedInput(text: string, prefix: string) {
+  if (typeof text !== "string" || text.length > EMBEDDING_LIMITS.maxInputBytes || !text.trim()) {
+    throw new EmbeddingError("invalid_input");
+  }
+  const input = prefix + text;
+  const bytes = Buffer.byteLength(input, "utf8");
+  if (bytes > EMBEDDING_LIMITS.maxInputBytes) throw new EmbeddingError("invalid_input");
+  return { input, bytes };
+}
+
+/** Validate the whole job before dispatch. The service adds the prefix exactly once at inference. */
+export function embeddingBatches(texts: readonly string[], prefix: string): string[][] {
+  const batches: string[][] = [];
+  let batch: string[] = [];
+  let batchBytes = 0;
+  for (const text of texts) {
+    const { bytes } = prefixedInput(text, prefix);
+    if (batch.length === EMBEDDING_LIMITS.maxInputs || batchBytes + bytes > EMBEDDING_LIMITS.maxBatchBytes) {
+      batches.push(batch);
+      batch = [];
+      batchBytes = 0;
+    }
+    batch.push(text);
+    batchBytes += bytes;
+  }
+  if (batch.length) batches.push(batch);
+  return batches;
+}
+
 function prepareInputs(request: EmbeddingRequest, space: EmbeddingSpace): string[] {
   if ((request.purpose !== "query" && request.purpose !== "document")
     || !Array.isArray(request.inputs)
@@ -75,13 +104,9 @@ function prepareInputs(request: EmbeddingRequest, space: EmbeddingSpace): string
   let batchBytes = 0;
   const inputs: string[] = [];
   for (const text of request.inputs) {
-    if (typeof text !== "string" || text.length > EMBEDDING_LIMITS.maxInputBytes || !text.trim()) {
-      throw new EmbeddingError("invalid_input");
-    }
-    const input = prefix + text;
-    const bytes = Buffer.byteLength(input, "utf8");
+    const { input, bytes } = prefixedInput(text, prefix);
     batchBytes += bytes;
-    if (bytes > EMBEDDING_LIMITS.maxInputBytes || batchBytes > EMBEDDING_LIMITS.maxBatchBytes) {
+    if (batchBytes > EMBEDDING_LIMITS.maxBatchBytes) {
       throw new EmbeddingError("invalid_input");
     }
     inputs.push(input);

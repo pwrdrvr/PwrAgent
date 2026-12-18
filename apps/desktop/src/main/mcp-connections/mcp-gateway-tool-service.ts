@@ -445,6 +445,11 @@ export class McpGatewayToolService {
       onSignInRequired: this.signInElicitation(args.connectionId, context, signal),
     }) as McpGatewayTool[];
     const tool = tools.find((entry) => entry.toolName === args.toolName);
+    // Only an authorized script may present a manifest pin. Approval and the
+    // owner's final catalog check always use the current session revision.
+    if (context.recheckScriptAccess && tool?.scriptSchemaRevision && tool.scriptSchemaRevision === revision) {
+      revision = tool.schemaRevision;
+    }
     // A script cannot adopt a different identity or revision across sign-in.
     if (context.recheckScriptAccess && (tool?.connectionId !== args.connectionId
       || tool.schemaRevision !== revision || tools.filter(t => t.toolName === args.toolName).length !== 1)) {
@@ -476,8 +481,8 @@ export class McpGatewayToolService {
       if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
       throw new Error("The MCP tool invocation was not approved.");
     }
-    await context.recheckScriptAccess?.();
     await this.requireSelected(args.connectionId, context, signal);
+    await context.recheckScriptAccess?.();
     if (this.options.toolAllowed?.(tool, context) === false) {
       if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
       throw new Error("This MCP tool is no longer permitted for the calling thread.");

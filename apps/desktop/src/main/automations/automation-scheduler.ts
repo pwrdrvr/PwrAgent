@@ -31,6 +31,7 @@ import type { AutomationRecord, AutomationStorage } from "@pwragent/owner-core/a
 const automationSchedulerLog = getMainLogger("pwragent:automation-scheduler");
 
 export type WorkflowSchedules = {
+  inbound?(event: import("@pwragent/shared/workflow-setup").WorkflowInbound, permitted: () => boolean): Promise<void>;
   next(): number | undefined;
   evaluate(now: number, available: () => boolean, clock: () => number): Promise<void> | undefined;
 };

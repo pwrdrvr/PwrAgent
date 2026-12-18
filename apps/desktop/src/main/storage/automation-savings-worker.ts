@@ -2,7 +2,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import Database from "better-sqlite3";
 import { automationSavings, type SavingsEvent } from "@pwragent/owner-core/automation-savings-ledger";
 import { savingsPresets, type SavingsRequest } from "@pwragent/shared/automation-savings";
-import { dreamingSample, savingsWindowSql } from "@pwragent/sqlite-storage/automation-savings-store";
+import { dreamingSample, savingsRows, savingsWindowSql } from "@pwragent/sqlite-storage/automation-savings-store";
 
 const { dbPath, now, days } = workerData as { dbPath: string; now: number; days: SavingsRequest["days"] };
 
@@ -15,8 +15,8 @@ const reader = {
     if (rows) return rows;
     const db = new Database(dbPath, { readonly: true, timeout: 250 });
     try {
-      db.transaction(() => {
-        rows = db.prepare(savingsWindowSql).all(from, to, limit) as SavingsEvent[];
+      const snapshot = db.transaction(() => {
+        const events = db.prepare(savingsWindowSql).all(from, to, limit);
         // A local reference, separate from the operator-selected scenario.
         // Bound the completed turns before resolving pending live lines.
         const sample = db.prepare(`
@@ -36,8 +36,10 @@ const reader = {
           calibration = { samples: sample.length,
             medianUsd: (sample[middle]! + sample[Math.floor((sample.length - 1) / 2)]!) / 2e6 };
         }
+        return events;
       })();
-      return rows!;
+      rows = savingsRows(snapshot);
+      return rows;
     } finally {
       db.close();
     }

@@ -16,12 +16,13 @@ const leaf = { id: "work", type: "tool", name: "test", timeoutMs: 1000 } as cons
 
 function fixture(
   graphs: WorkflowGraph[], overrides: Partial<WorkflowPorts> = {}, beforeCommit?: (run: WorkflowRun) => void,
+  admitTurn: WorkflowStore["admitTurn"] = () => {},
 ) {
   const files: unknown[] = [];
   const saves: WorkflowRun["status"][] = [];
   let checkpoint: WorkflowRun;
   const store: WorkflowStore = {
-    admitTurn() {},
+    admitTurn,
     write(value) { return String(files.push(value) - 1); },
     read(key) { return files[Number(key)]; },
     get(slug) { return graphs.find((g) => g.slug === slug)!; },
@@ -240,7 +241,7 @@ it("attributes nested turns to the shared root run, including its first step", a
   const origins: unknown[] = [];
   const f = fixture([parent, child], { action: async (_node, _args, _signal, _accepted, _step, origin) => origins.push(origin) });
   expect(await f.run()).toMatchObject({ status: "succeeded" });
-  expect(origins).toEqual([{ runId: f.latest().id, slug: parent.slug, nodeId: "review" }]);
+  expect(origins).toEqual([{ runId: f.latest().id, slug: parent.slug, nodeId: "review", version: 1, iteration: 1, itemIndex: 0 }]);
 });
 
 it("charges nested steps to the parent and stops before any unaffordable fan-out", async () => {
@@ -389,7 +390,7 @@ it("replays a returned child result after a failed unwind commit without startin
     }
   });
   const failed = await f.run();
-  expect(failed).toMatchObject({ status: "failed", failedStepRetry: true, activeChild: { slug: "g2", version: 1, node: "work" } });
+  expect(failed).toMatchObject({ status: "failed", rootNode: "child", failedStepRetry: true, activeChild: { slug: "g2", version: 1, node: "work" } });
   const engine = f.engine();
   expect(() => engine.retry(f.latest(), actor, "entry")).toThrow(/unsafe/i);
   engine.retry(f.latest(), actor, "failed_step");
@@ -579,4 +580,93 @@ it("claims a retried wait exactly once per owner, including after restart", asyn
   await running;
   expect(await f.engine().drive(f.latest())).toMatchObject({ status: "succeeded" });
   expect(versions).toEqual([2, 1, 2]);
+});
+
+it("maps typed aliases after admission and validates only the answer inside the returned envelope", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.boolean(), fc.integer({ min: 0, max: 10 }),
+    fc.boolean(), async (scheduler, approved, count, malformed) => {
+      const review: WorkflowGraph = {
+        ...graph(leaf),
+        nodes: [
+          { ...leaf, alias: "evidence" },
+          { id: "review", type: "agent_turn", target: { agent: "reviewer" }, template: "review", costUsd: 1,
+            vars: { count: "$aliases.evidence.count:number" }, timeoutMs: 1000,
+            alias: "verdict", answerSchema: { approved: "boolean" } },
+          { ...leaf, id: "report", args: { approved: "$aliases.verdict.answer.approved", id: "$aliases.verdict.taskId" } },
+        ],
+        edges: [
+          { from: "work", port: "ok", to: "review" }, { from: "review", port: "ok", to: "report" },
+          { from: "report", port: "ok", exit: "done" },
+        ],
+      };
+      const calls: unknown[] = [];
+      const test = fixture([review], { action: async (action, args, _signal, accepted) => {
+        calls.push(args);
+        if (action.type === "agent_turn") accepted(actor);
+        return scheduler.schedule(Promise.resolve(action.type === "agent_turn"
+          ? { turnId: actor.turnId, approved, text: JSON.stringify({ approved: malformed ? String(approved) : approved }) }
+          : { count }));
+      } }, undefined, (_run, step, index) => {
+        // Task identity is assigned at owner admission, never by the model.
+        Object.assign(step.accounting![index]!, { taskId: "child" });
+      });
+      let done = false;
+      const run = test.run().finally(() => { done = true; });
+      await drainSchedulerUntil(scheduler, () => done);
+      expect((await run).status).toBe(malformed ? "failed" : "succeeded");
+      expect(calls).toEqual([{}, { count }, ...malformed ? [] : [{ approved, id: "child" }]]);
+    }), {
+      numRuns: dstRunCount(10),
+      // Admission succeeded but the worker payload contained only turnId and text.
+      examples: [[fc.schedulerFor([1, 2, 3]), false, 0, false]],
+    });
+});
+
+it("freezes typed setup references and never treats a worker's skipped field as the owner's skip envelope", async () => {
+  const def = graph({
+    id: "review", type: "agent_turn", template: "review", role: "review", backend: "codex",
+    model: "fixture", selector: "original", reasoningEffort: "low", timeoutMs: 1000, costUsd: 1,
+    setupBindings: { template: "promptName", selector: "route" }, answerSchema: { approved: "boolean" },
+  });
+  def.setup = {
+    promptName: { type: "string", label: "Prompt", format: "prompt", default: "custom.review" },
+    route: { type: "string", label: "Route", format: "selector", default: "other" },
+  };
+  const dispatched: unknown[] = [];
+  const attempt = (output: unknown) => fixture([def], {
+    action: async action => { dispatched.push(action); return output; },
+  }).run();
+  expect(await attempt({ skipped: true })).toMatchObject({ status: "succeeded" });
+  expect(await attempt({ text: '{"skipped":true}', taskId: "child" })).toMatchObject({ status: "failed" });
+  expect(dispatched).toMatchObject(Array(2).fill({ template: "custom.review", selector: "other" }));
+});
+
+it("fails before decision dispatch when a typed alias has the wrong runtime type", async () => {
+  const calls: string[] = [];
+  const def: WorkflowGraph = {
+    ...graph(leaf), nodes: [
+      { ...leaf, alias: "result" },
+      { id: "decision", type: "decision", timeoutMs: 1000, path: "answer", ports: ["yes"],
+        args: { name: "choose", input: { count: "$aliases.result.count:number" } } },
+    ],
+    edges: [{ from: leaf.id, port: "ok", to: "decision" }, { from: "decision", port: "yes", exit: "done" }],
+  };
+  const attempt = (count: unknown) => fixture([def], {
+    action: async (action, args) => {
+      calls.push(action.type);
+      return action.type === "decision" && (args.input as { count: unknown }).count === 0 ? { answer: "yes" } : { count };
+    },
+  }).run();
+  expect(await attempt(false)).toMatchObject({ status: "failed" });
+  expect(await attempt(0)).toMatchObject({ status: "succeeded" });
+  expect(calls).toEqual(["tool", "tool", "decision"]);
+});
+
+it("preserves literal JSON Schema references when a graph is revalidated and executed", async () => {
+  const args = { schema: { $ref: "input.json", type: "object" }, nested: [{ $ref: "nodes.work", type: "string" }] };
+  const definition = graph({ ...leaf, args });
+  const calls: unknown[] = [];
+  const f = fixture([definition], { action: async (_, input) => { calls.push(input); return {}; } });
+  expect((await f.run()).status).toBe("succeeded");
+  expect(calls).toEqual([args]);
 });

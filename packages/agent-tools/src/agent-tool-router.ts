@@ -176,6 +176,7 @@ export class AgentToolRouter {
     reportProgress?: (message: string) => void;
     reportMcpProgress?: AgentToolCallContext["reportMcpProgress"];
     scriptProject?: string;
+    scriptRouting?: AgentToolCallContext["scriptRouting"];
     recheckScriptAccess?: AgentToolCallContext["recheckScriptAccess"];
     source?: AgentToolCallContext["source"];
   }): Promise<AgentMcpToolCallResponse> {
@@ -198,6 +199,7 @@ export class AgentToolRouter {
       ...(params.source ? { source: params.source } : {}),
       signal: params.signal,
       responseFlushed: params.responseFlushed,
+      ...(params.scriptRouting ? { scriptRouting: params.scriptRouting } : {}),
       ...(params.scriptProject !== undefined ? { scriptProject: params.scriptProject } : {}),
       ...(params.recheckScriptAccess ? { recheckScriptAccess: params.recheckScriptAccess } : {}),
       ...(params.reportMcpProgress ? { reportMcpProgress: params.reportMcpProgress } : {}),

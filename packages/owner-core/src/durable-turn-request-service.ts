@@ -92,8 +92,9 @@ export class DurableTurnRequestService {
     maxTotal?: number;
   }) {}
 
-  async submit(scope: string, submission: SubmitDurableTurnRequest): Promise<DurableTurnReceipt> {
-    return this.submitOperation(scope, submission, "startTurn") as Promise<DurableTurnReceipt>;
+  async submit(scope: string, submission: SubmitDurableTurnRequest, nativePayloadHash?: string): Promise<DurableTurnReceipt> {
+    if (nativePayloadHash !== undefined && !/^[0-9a-f]{64}$/.test(nativePayloadHash)) this.fail("request_invalid");
+    return this.submitOperation(scope, submission, "startTurn", nativePayloadHash) as Promise<DurableTurnReceipt>;
   }
 
   async submitSteer(scope: string, submission: SubmitDurableSteerRequest): Promise<DurableSteerReceipt> {
@@ -105,6 +106,7 @@ export class DurableTurnRequestService {
     scope: string,
     submission: SubmitDurableTurnRequest | SubmitDurableSteerRequest,
     operation: "startTurn" | "steerTurn",
+    nativePayloadHash?: string,
   ): Promise<Receipt> {
     this.validateScope(scope);
     if (!submission || typeof submission !== "object") this.fail("request_invalid");
@@ -189,6 +191,7 @@ export class DurableTurnRequestService {
       if (total >= (this.options.maxTotal ?? 4096) || caller >= (this.options.maxPerCaller ?? 1024)) this.fail("request_quota_exceeded");
       const receipt: Receipt = {
         version: 1, id: clientRequest.id, payloadHash: clientRequest.payloadHash,
+        ...(nativePayloadHash && { nativePayloadHash }),
         ownerInstanceId: this.options.ownerInstanceId, backend: request.backend, threadId: request.threadId,
         queueEntryId: this.options.queueEntryId?.(scope, clientRequest.id) ?? `durable-${operation === "steerTurn" ? "steer" : "turn"}:${createHash("sha256").update(JSON.stringify([scope, clientRequest.id])).digest("hex")}`,
         state: "accepted", acceptedAt: admitNow, updatedAt: admitNow, expiresAt,

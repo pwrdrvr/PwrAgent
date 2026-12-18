@@ -42,6 +42,8 @@ export function ProgressStrip(props: {
   /** The phase message, or the byte meter when `lineIsMeter`. */
   line: string | undefined;
   lineIsMeter?: boolean;
+  /** Id for the status line, so a button can name it as its description. */
+  lineId?: string;
   /** Every other message this card can show, held invisibly so the status
    *  line never grows. The byte meter's line is always held. */
   reservedLines: readonly string[];
@@ -70,7 +72,10 @@ export function ProgressStrip(props: {
           the meter and the percent would otherwise be announced at every
           report and bury the phase changes the eyebrow announces. */}
       <div className="progress-strip__status" aria-live="off">
-        <p className={props.lineIsMeter ? "progress-strip__meter" : "progress-strip__message"}>
+        <p
+          className={props.lineIsMeter ? "progress-strip__meter" : "progress-strip__message"}
+          id={props.lineId}
+        >
           {props.line ?? " "}
         </p>
         {props.reservedLines

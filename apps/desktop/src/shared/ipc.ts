@@ -1011,6 +1011,7 @@ export const MESSAGING_SAVE_TELEGRAM_CONNECTION_CHANNEL = "messaging:save-telegr
 export const SETTINGS_READ_FULL_ACCESS_POLICY_CHANNEL =
   "settings:read-full-access-policy";
 export const SETTINGS_WRITE_CONFIG_CHANNEL = "settings:write-config";
+export const SETTINGS_MANAGED_EMBEDDINGS_CHANNEL = "settings:managed-embeddings";
 export const SETTINGS_REPLACE_SECRET_CHANNEL = "settings:replace-secret";
 export const SETTINGS_CLEAR_SECRET_CHANNEL = "settings:clear-secret";
 export const SETTINGS_API_KEY_CREATE_CHANNEL = "settings:api-key-create";
@@ -1260,6 +1261,7 @@ export const KEYBINDINGS_CHANGED_CHANNEL = "keybindings:changed";
 // Saved prompts (see @pwragent/shared/saved-prompts). `list` reads the
 // operator's prompts for a project plus the project's `.agents/prompts`;
 // `save` writes one of the operator's own.
+export const FACTORY_PROMPT_CHANNEL = "factory:prompt";
 export const FACTORY_ROUTING_CHANNEL = "factory:routing";
 export const SAVED_PROMPTS_LIST_CHANNEL = "saved-prompts:list";
 export const SAVED_PROMPTS_SAVE_CHANNEL = "saved-prompts:save";
