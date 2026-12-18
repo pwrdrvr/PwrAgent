@@ -198,6 +198,7 @@ describe("auto-compaction rules", () => {
       cacheTtlMs: CLAUDE_SUBSCRIPTION_CACHE_TTL_MS,
       leadMs: CLAUDE_IDLE_COMPACTION_LEAD_MS,
       minTokens: DEFAULT_IDLE_COMPACTION_MIN_TOKENS,
+      rule: rules.find((rule) => rule.provider === "claude"),
     });
     expect(resolveIdleAutoCompactionPolicy({
       rules,
@@ -208,6 +209,7 @@ describe("auto-compaction rules", () => {
       cacheTtlMs: CLAUDE_API_CACHE_TTL_MS,
       leadMs: CLAUDE_IDLE_COMPACTION_LEAD_MS,
       minTokens: DEFAULT_IDLE_COMPACTION_MIN_TOKENS,
+      rule: rules.find((rule) => rule.provider === "claude"),
     });
     // Without knowing the auth tier and with no explicit TTL override, do not guess.
     expect(resolveIdleAutoCompactionPolicy({
@@ -283,6 +285,7 @@ describe("auto-compaction rules", () => {
         const matched = matchAutoCompactionRule(rules, { backend, model });
         expect(matched?.enabled).toBe(true);
         expect(matched?.idleBeforeCacheExpiry).toBe(true);
+        expect(policy.rule).toBe(matched);
       },
     ));
   });

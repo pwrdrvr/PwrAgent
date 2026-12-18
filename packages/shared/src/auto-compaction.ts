@@ -487,6 +487,10 @@ function resolveKnownPromptCacheTtlMs(params: {
         : undefined;
 }
 
+export type ResolvedIdleAutoCompactionPolicy = IdleAutoCompactionPolicy & {
+  rule: EffectiveAutoCompactionRule;
+};
+
 /**
  * Resolves the prompt-cache-aware idle compaction policy for one thread, or
  * undefined when the matching rule does not enable it, the cache TTL cannot
@@ -497,7 +501,7 @@ export function resolveIdleAutoCompactionPolicy(params: {
   backend: string;
   model?: string;
   promptCacheTier?: ClaudePromptCacheTier;
-}): IdleAutoCompactionPolicy | undefined {
+}): ResolvedIdleAutoCompactionPolicy | undefined {
   const rule = matchAutoCompactionRule(params.rules, params);
   if (!rule?.enabled || !rule.idleBeforeCacheExpiry) return undefined;
   const cacheTtlMs = resolveKnownPromptCacheTtlMs({
@@ -510,7 +514,7 @@ export function resolveIdleAutoCompactionPolicy(params: {
   const leadMs = (rule.idleLeadMinutes ?? CLAUDE_IDLE_COMPACTION_LEAD_MINUTES) * 60_000;
   if (!Number.isFinite(leadMs) || leadMs <= 0 || leadMs >= cacheTtlMs) return undefined;
   const minTokens = rule.idleMinTokens ?? DEFAULT_IDLE_COMPACTION_MIN_TOKENS;
-  return { cacheTtlMs, leadMs, minTokens };
+  return { cacheTtlMs, leadMs, minTokens, rule };
 }
 
 /**

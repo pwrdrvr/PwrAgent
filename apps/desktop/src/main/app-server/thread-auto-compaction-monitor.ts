@@ -11,7 +11,7 @@ import {
   type ClaudePromptCacheTier,
   type DesktopAutoCompactionRule,
   type EffectiveAutoCompactionRule,
-  type IdleAutoCompactionPolicy,
+  type ResolvedIdleAutoCompactionPolicy,
 } from "@pwragent/shared/auto-compaction";
 import type { AgentEvent, SteerTurnResponse } from "@pwragent/shared/contracts/agent";
 import { isAcpBackendId } from "@pwragent/shared/contracts/navigation";
@@ -101,7 +101,7 @@ type ThreadEntry = {
   threadId: string;
   state: AutoCompactionState;
   threshold?: AutoCompactionThreshold;
-  idlePolicy?: IdleAutoCompactionPolicy;
+  idlePolicy?: ResolvedIdleAutoCompactionPolicy;
   lastModel?: string;
   /** Remembered from the last support lookup so hot-path events avoid async support I/O. */
   reportsFillOnNextTurn?: boolean;
@@ -510,7 +510,7 @@ export class ThreadAutoCompactionMonitor {
   private async refreshIdlePolicy(
     entry: ThreadEntry,
     options: { rules?: readonly EffectiveAutoCompactionRule[]; model?: string } = {},
-  ): Promise<IdleAutoCompactionPolicy | undefined> {
+  ): Promise<ResolvedIdleAutoCompactionPolicy | undefined> {
     const rules = options.rules ?? this.resolveRules();
     if (!this.cachedIdleBackends.has(AUTO_COMPACTION_ALL) && !this.cachedIdleBackends.has(entry.backend)) {
       entry.idlePolicy = undefined;
@@ -654,7 +654,10 @@ export class ThreadAutoCompactionMonitor {
     // a compact. Never cancel the continuation of an already accepted request.
     if (step.command.kind !== "start-continuation") {
       const current = matchAutoCompactionRule(this.resolveRules(), { backend: entry.backend, model: entry.lastModel });
-      const planned = entry.threshold?.rule;
+      // The idle timer can resolve the model after a fill had no threshold.
+      const planned = step.command.kind === "start-compact" && step.command.reason === "idle-cache-expiry"
+        ? entry.idlePolicy?.rule
+        : entry.threshold?.rule;
       if (!current?.enabled || !planned || !sameAutoCompactionRules([planned], [current])) {
         entry.threshold = undefined;
         entry.idlePolicy = undefined;

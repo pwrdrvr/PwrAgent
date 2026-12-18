@@ -1421,6 +1421,40 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
     });
   });
 
+  it.each([true, false])("rechecks the idle rule when the model first resolves at turn end (retained=%s)", async (retained) => {
+    const world = fakeRegistry();
+    world.registry.resolveAutoCompactionModel.mockResolvedValueOnce(undefined);
+    let rules = [proactiveGemini];
+    let now = 5_000;
+    const timers: Array<() => void> = [];
+    const monitor = createRegistryAutoCompactionMonitor({
+      registry: world.registry,
+      resolveSavedRules: () => rules,
+      log: { info: vi.fn(), warn: vi.fn() },
+      now: () => now,
+      setTimer: (callback) => timers.push(callback),
+      clearTimer: () => undefined,
+    });
+    monitor.start();
+    onTestFinished(() => monitor.dispose());
+    world.turnStarted("work");
+    world.fill(180_000);
+    await monitor.idle();
+    world.turnCompleted("work");
+    await monitor.idle();
+    expect(timers).toHaveLength(1);
+    expect(world.registry.startAutoCompaction).not.toHaveBeenCalled();
+
+    // A settings change during publication must still veto the idle request.
+    if (!retained) world.registry.publishLocalEvent.mockImplementationOnce(async () => { rules = []; });
+    now += 3 * 60_000;
+    timers[0]!();
+    await monitor.idle();
+    expect(rules).toHaveLength(retained ? 1 : 0);
+    expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(retained ? 1 : 0);
+    expect(monitor.stateFor(world.backend, "thread-1")?.phase).toBe(retained ? "compacting" : "armed");
+  });
+
   it("schedules opted-in Antigravity Gemini idle compaction at 3m before the 5m prompt-cache cliff when >= 150k tokens", async () => {
     const MINUTE = 60_000;
     let now = 5_000;
