@@ -561,6 +561,7 @@ export function CloudflareSetup(props: Props) {
   </div>;
 
   return <SettingsSection sectionId="connect" eyebrow="Remote access · Cloudflare" title="PwrAgent Connect"
+    searchKeywords={["Choose your Cloudflare domain", "Gateway hostname"]}
     description="Reach this computer from your iPhone and other computers through Cloudflare on your own domain." chip={chip} chipKind={chipKind}>
     <div className="cloudflare-setup">
       {guideHost && status && api?.configureFederationCloudflare && <ConnectGatewaySetup host={guideHost}
