@@ -737,3 +737,19 @@ it.skipIf(process.platform === "win32")("denies missing, failed, stale and cance
   expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
   expect(await git(cwd, "rev-parse", "HEAD")).toBe(input.headSha);
 });
+
+it("PR Late never publishes when the exact detached candidate fails mandatory local checks", async () => {
+  const { cwd, remote, input } = await fixture(false);
+  await withConflictWorktree(input, async tree => {
+    await tree.inspect();
+    const verify = vi.fn(async (path: string, oid: string) => {
+      expect(path).toBe(tree.cwd);
+      expect(await git(path, "rev-parse", "HEAD")).toBe(oid);
+      throw new Error("lint failed");
+    });
+    await expect(tree.push({ ...allowed, verify })).rejects.toThrow("lint failed");
+    expect(verify).toHaveBeenCalledOnce();
+    expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
+    expect(await git(cwd, "rev-parse", "HEAD")).toBe(input.headSha);
+  });
+});

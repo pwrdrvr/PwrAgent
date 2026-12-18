@@ -613,6 +613,7 @@ export class WorkflowService {
       const { match } = event;
       const graph = this.store.get(match.slug, match.version);
       if (!graph.nodes.some(n => n.type === "tool" && n.name.startsWith("merge_conflict_"))) {
+        workflowCheck(!input.recovery, "PR Late requires a conflict resolver with verified publication");
         const result = await this.dispatchForge(event);
         return result ? "Merge conflict workflow · " + match.slug + " · " + result.id : null;
       }
@@ -633,7 +634,7 @@ export class WorkflowService {
     }
     workflowCheck(settings.enabled && !this.stopped && await input.canAdmit(), "incident admission");
     const unavailable = new Map<string, string[]>();
-    return withConflictWorktree({ ...input, requireDatabaseMigrationCheck }, tree => resolveConflict(this.store, actor, input, tree, settings, {
+    return withConflictWorktree({ ...input, requireDatabaseMigrationCheck, signRebase: Boolean(input.recovery) }, tree => resolveConflict(this.store, actor, input, tree, settings, {
       render: async (name, vars, record) => {
         const { service } = await this.host.promptTemplateOwner({
           ...actor, transport: "mcp", ...(event ? { scriptProject: event.context.project } : {}),
@@ -670,6 +671,11 @@ export class WorkflowService {
         const skipped = unavailable.get(model.backend + "/" + model.model);
         const automationRunId = randomUUID();
         return withConflictWorkerSlot(this.host, target.backend, automationRunId, signal, async bindProviderSlot => {
+          if (input.recovery) {
+            workflowCheck(target.model && (role !== "high-risk-resolver" || !isLightweightHelperModel(target.model)),
+              "attested resolver model");
+            await input.recovery.admitTurn(target.model, target.backend);
+          }
           workflowCheck(await input.canAdmit(), "worker admission");
           signal.throwIfAborted();
           const result = await this.terminal(automationRunId, signal, "worker", async () => {

@@ -110,6 +110,11 @@ export type MergeConflictDispatch = Identity & {
   baseSha: string;
   canAdmit: () => Promise<boolean>;
   isIdle: () => boolean;
+  recovery?: {
+    decide(definition: Record<string, unknown>, input: unknown, signal: AbortSignal): Promise<{ answers: unknown }>;
+    admitTurn(model: string, backend: AppServerBackendKind): Promise<void>;
+    verify(path: string, candidate: string): Promise<void>;
+  };
 };
 
 type MergeConflictWorkflow = {

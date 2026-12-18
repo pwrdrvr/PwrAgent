@@ -1244,6 +1244,7 @@ class CompactionRecoveryRevoked extends Error {
 }
 
 type IdleSubmission = {
+  model?: string;
   routing?: ThreadTurnQueueEntry["routing"];
   backend: AppServerBackendKind;
   threadId: string;

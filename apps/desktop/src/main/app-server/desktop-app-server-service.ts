@@ -4,6 +4,10 @@ import { observeWorkflowCondition } from "../workflows/workflow-evidence";
 import type { WorkflowForgeEvent } from "@pwragent/shared/workflow-setup";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { WorkflowService } from "../workflows/workflow-service";
+import { createFactoryLaunchRecovery, type FactoryRecoveryOwnerPorts } from "../factory-launch-recovery";
+import { createRecoveryCi } from "../factory-recovery-ci";
+import { recoveryWorktree } from "../factory-recovery-owner";
+import { createFactoryRecoveryStorage } from "../storage/factory-recovery-storage";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import { allowsForgeRepair, forgeObserverOrder, forgeProviderBlock, readForgeRouting } from "./forge-routing";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
@@ -12875,7 +12879,19 @@ class DesktopAppServerService {
       const threadKeys = winner
         ? [buildThreadIdentityKey(winner.backend, winner.threadId)]
         : [];
-      const outcomes = threadKeys.length > 0
+      const recovery = this.launchRecovery;
+      const receipt = recovery && pr.headSha && !isTerminalPullRequest(pr) ? recovery.receipt(pr) : undefined;
+      const covered = Boolean(receipt || (!watchOnly && this.hasRecoveryAttachment(prKey)));
+      if (receipt && recovery && this.backgroundPrPollingEnabled) {
+        const owner = parseThreadUrl(receipt.threadRef);
+        if (owner?.backend && owner.threadId && this.recoveryProject({ backend: owner.backend, threadId: owner.threadId }) === receipt.projectKey) {
+          void recovery.observe({
+            backend: owner.backend, threadId: owner.threadId, pr, projectKey: receipt.projectKey,
+            threadRef: receipt.threadRef, canAdmit: async () => false,
+          }).catch(() => appServerLog.warn("Could not reconcile PR Late recovery", { prKey }));
+        }
+      }
+      const outcomes = threadKeys.length > 0 && (!receipt || !getPrAutoDispatchEventKinds(pr).length)
         ? await coordinator.handleStatusSnapshot({
             pr,
             threadKeys,
@@ -12929,6 +12945,15 @@ class DesktopAppServerService {
               : [],
           ),
         );
+        // A repeated failure can arrive after the Auto-fix lease was consumed,
+        // or during startup before its pending row has been restored.
+        if (covered) {
+          for (const key of watchThreadKeys ?? []) failureCoveredThreadKeys.add(key);
+          if (receipt) {
+            const owner = parseThreadUrl(receipt.threadRef);
+            if (owner?.backend && owner.threadId) failureCoveredThreadKeys.add(buildThreadIdentityKey(owner.backend, owner.threadId));
+          }
+        }
         const dispatched = await this.getPrStatusWatchCoordinator()
           .handleStatusSnapshot(pr, prObservedAt, failureCoveredThreadKeys);
         if (dispatched > 0) {
@@ -15885,6 +15910,76 @@ class DesktopAppServerService {
     }
   }
 
+  private launchRecovery?: ReturnType<typeof createFactoryLaunchRecovery>;
+
+  installFactoryLaunchRecovery(ports: FactoryRecoveryOwnerPorts) {
+    const registry = getDesktopBackendRegistry();
+    const engine = createFactoryLaunchRecovery({
+      ...ports, ...recoveryWorktree(registry),
+      store: createFactoryRecoveryStorage(),
+      ci: createRecoveryCi(this.getForgeCiClient()),
+      now: Date.now,
+      readAutomation: async (projectKey, threadRef) => {
+        const current = await ports.readAutomation(projectKey, threadRef);
+        if (this.launchRecovery !== engine || !getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
+          || !hasFactoryAutomaticWorkflowGrant(projectKey, getExistingDesktopConfigStore()?.read("factory"))) return;
+        return current;
+      },
+      conflict: input => this.runMergeConflictWorkflow(input),
+      report: ({ backend, threadId, pr }, receipt) => {
+        const url = receipt.runId ? pr.url.replace(/\/pull\/\d+.*$/, "/actions/runs/" + receipt.runId) : pr.failedCheckUrl;
+        const counts = receipt.counters;
+        this.prActivity.record({
+          category: "repair", source: "Auto-fix", prKeys: [getPrStatusKey(pr)],
+          threadKeys: [buildThreadIdentityKey(backend, threadId)],
+          tone: receipt.phase === "held" ? "warning" : "ok",
+          message: ["PR Late", receipt.detail, url, receipt.baseRunId && "base run " + receipt.baseRunId,
+            receipt.jobIds?.length && "jobs " + receipt.jobIds.join(", "), ...receipt.models,
+            "retries " + counts.failedJobRetries + ", turns " + counts.repairTurns + ", pushes " + counts.pushes
+              + ", reserved $" + counts.reservedUsd + (counts.estimatedUsd === undefined ? "" : ", estimated $" + counts.estimatedUsd),
+          ].filter(Boolean).join(" · "),
+        });
+      },
+    });
+    this.launchRecovery = engine;
+    return () => { if (this.launchRecovery === engine) this.launchRecovery = undefined; };
+  }
+
+  private recoveryProject(owner: ForgeDelivery["context"]["owner"]) {
+    const project = this.threadForgeDirectoryKey(owner);
+    const assignment = project && getExistingDesktopConfigStore()?.read("factory")?.workflowLibrary?.assignments[project];
+    return assignment && (assignment.workflowId === "pr-late" || "automation" in assignment) ? project : undefined;
+  }
+
+  private recoveryRoute(owner: ForgeDelivery["context"]["owner"], pr: PrSummary) {
+    const recovery = this.launchRecovery;
+    const projectKey = this.recoveryProject(owner);
+    const receipt = recovery?.receipt(pr);
+    const prKey = getPrStatusKey(pr);
+    if (!projectKey && !receipt && !this.hasRecoveryAttachment(prKey)) return;
+    return async (canAdmit: () => Promise<boolean>) => {
+      if (receipt) return "PR Late already claimed this head.";
+      if (!recovery || !projectKey) return "PR Late held. Confirm Factory owner and Auto-fix attachment.";
+      const event = {
+        backend: owner.backend, threadId: owner.threadId, projectKey, threadRef: buildThreadUrl(owner), pr,
+        canAdmit: async () => await canAdmit() && this.recoveryProject(owner) === projectKey
+          && !getDesktopBackendRegistry().resolvePausedThreadProject(owner)
+          && this.prStatusRegistry.get(prKey)?.pr.baseSha === pr.baseSha
+          && this.prStatusRegistry.get(prKey)?.pr.baseRefName === pr.baseRefName,
+      };
+      const result = await recovery.handle(event);
+      return "PR Late recovery · " + result.phase;
+    };
+  }
+
+  private hasRecoveryAttachment(prKey: string) {
+    for (const key of this.primaryPrThreadsByKey.get(prKey) ?? []) {
+      const owner = parseThreadIdentityKey(key);
+      if (owner && this.recoveryProject(owner)) return true;
+    }
+    return false;
+  }
+
   private getPrAutoDispatchCoordinator(): PrAutoDispatchCoordinator {
     if (!this.prAutoDispatchCoordinator) {
       const registry = getDesktopBackendRegistry();
@@ -15905,6 +16000,7 @@ class DesktopAppServerService {
           return winner?.backend === thread.backend && winner.threadId === thread.threadId;
         },
         getBudgetConfig: () => this.prAutoDispatchBudgetConfig,
+        recovery: (owner, pr) => this.recoveryRoute(owner, pr),
         ciWorkflow: (thread, pr) => {
           const workflows = this.workflows;
           if (!workflows) return;
