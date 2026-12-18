@@ -30,8 +30,20 @@ function toForwardSlashes(value: string): string {
   return value.replace(/\\/g, "/");
 }
 
+function execFixtureGit(
+  args: string[],
+  options?: { env?: NodeJS.ProcessEnv; input?: string },
+): string {
+  // Expected probe failures stay in the exception, including Git's stderr and exit status.
+  return execFileSync("git", args, {
+    ...options,
+    encoding: "utf8",
+    stdio: "pipe",
+  }).trim();
+}
+
 function runGit(cwd: string, args: string[]): string {
-  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+  return execFixtureGit(["-C", cwd, ...args]);
 }
 
 async function runGitAsync(cwd: string, args: string[]): Promise<string> {
@@ -40,18 +52,12 @@ async function runGitAsync(cwd: string, args: string[]): Promise<string> {
 
 async function createFixtureRepo(): Promise<string> {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), "pwragent-git-directory-service-"));
-  execFileSync("git", ["init", rootDir], { stdio: "ignore" });
-  execFileSync("git", ["-C", rootDir, "checkout", "-B", "main"], { stdio: "ignore" });
-  execFileSync("git", ["-C", rootDir, "config", "user.name", "PwrAgent Tests"], {
-    stdio: "ignore",
-  });
-  execFileSync("git", ["-C", rootDir, "config", "user.email", "pwragent-tests@example.invalid"], {
-    stdio: "ignore",
-  });
-  execFileSync("git", ["-C", rootDir, "commit", "--allow-empty", "-m", "Seed fixture repo"], {
-    stdio: "ignore",
-  });
-  execFileSync("git", ["-C", rootDir, "branch", "release"], { stdio: "ignore" });
+  execFixtureGit(["init", rootDir]);
+  runGit(rootDir, ["checkout", "-B", "main"]);
+  runGit(rootDir, ["config", "user.name", "PwrAgent Tests"]);
+  runGit(rootDir, ["config", "user.email", "pwragent-tests@example.invalid"]);
+  runGit(rootDir, ["commit", "--allow-empty", "-m", "Seed fixture repo"]);
+  runGit(rootDir, ["branch", "release"]);
   return rootDir;
 }
 
@@ -175,7 +181,7 @@ describe("GitDirectoryService", () => {
   it("falls back to local mode when a worktree launchpad targets an unborn git HEAD", async () => {
     const repoDir = await mkdtemp(path.join(os.tmpdir(), "pwragent-unborn-git-directory-"));
     cleanupPaths.push(repoDir);
-    execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "ignore" });
+    execFixtureGit(["init", "-b", "main", repoDir]);
     const service = new GitDirectoryService();
 
     await expect(
@@ -196,10 +202,8 @@ describe("GitDirectoryService", () => {
     cleanupPaths.push(rootDir);
     const repoDir = path.join(rootDir, "repo");
     const remoteDir = path.join(rootDir, "origin.git");
-    execFileSync("git", ["init", "--bare", "-b", "main", remoteDir], {
-      stdio: "ignore",
-    });
-    execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "ignore" });
+    execFixtureGit(["init", "--bare", "-b", "main", remoteDir]);
+    execFixtureGit(["init", "-b", "main", repoDir]);
     runGit(repoDir, ["remote", "add", "origin", remoteDir]);
     runGit(repoDir, ["config", "branch.main.remote", "origin"]);
     runGit(repoDir, ["config", "branch.main.merge", "refs/heads/main"]);
@@ -219,18 +223,10 @@ describe("GitDirectoryService", () => {
   it("keeps an unborn HEAD local-only when commits exist only under local refs", async () => {
     const repoDir = await mkdtemp(path.join(os.tmpdir(), "pwragent-unborn-local-ref-"));
     cleanupPaths.push(repoDir);
-    execFileSync("git", ["init", "-b", "seed", repoDir], { stdio: "ignore" });
-    execFileSync("git", ["-C", repoDir, "config", "user.name", "PwrAgent Tests"], {
-      stdio: "ignore",
-    });
-    execFileSync(
-      "git",
-      ["-C", repoDir, "config", "user.email", "pwragent-tests@example.invalid"],
-      { stdio: "ignore" },
-    );
-    execFileSync("git", ["-C", repoDir, "commit", "--allow-empty", "-m", "Seed ref"], {
-      stdio: "ignore",
-    });
+    execFixtureGit(["init", "-b", "seed", repoDir]);
+    runGit(repoDir, ["config", "user.name", "PwrAgent Tests"]);
+    runGit(repoDir, ["config", "user.email", "pwragent-tests@example.invalid"]);
+    runGit(repoDir, ["commit", "--allow-empty", "-m", "Seed ref"]);
     runGit(repoDir, ["checkout", "--orphan", "main"]);
 
     await expect(inspectGitWorkspace(repoDir)).resolves.toEqual({
@@ -246,7 +242,7 @@ describe("GitDirectoryService", () => {
     const remoteDir = await createFixtureRepo();
     const repoDir = await mkdtemp(path.join(os.tmpdir(), "pwragent-unborn-remote-base-"));
     cleanupPaths.push(remoteDir, repoDir);
-    execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "ignore" });
+    execFixtureGit(["init", "-b", "main", repoDir]);
     runGit(repoDir, ["remote", "add", "origin", remoteDir]);
     runGit(repoDir, ["fetch", "origin", "main:refs/remotes/origin/main"]);
     const originRevision = runGit(repoDir, ["rev-parse", "origin/main^{commit}"]);
@@ -287,36 +283,26 @@ describe("GitDirectoryService", () => {
     cleanupPaths.push(rootDir);
     const remoteDir = path.join(rootDir, "origin");
     const repoDir = path.join(rootDir, "repo");
-    execFileSync("git", ["init", "-b", "main", remoteDir], { stdio: "ignore" });
+    execFixtureGit(["init", "-b", "main", remoteDir]);
     runGit(remoteDir, ["config", "user.name", "PwrAgent Tests"]);
     runGit(remoteDir, ["config", "user.email", "pwragent-tests@example.invalid"]);
-    execFileSync(
-      "git",
-      ["-C", remoteDir, "commit", "--allow-empty", "-m", "Main base"],
-      {
-        env: {
-          ...process.env,
-          GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z",
-          GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z",
-        },
-        stdio: "ignore",
+    execFixtureGit(["-C", remoteDir, "commit", "--allow-empty", "-m", "Main base"], {
+      env: {
+        ...process.env,
+        GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z",
+        GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z",
       },
-    );
+    });
     runGit(remoteDir, ["checkout", "-b", "feature"]);
-    execFileSync(
-      "git",
-      ["-C", remoteDir, "commit", "--allow-empty", "-m", "Newer feature"],
-      {
-        env: {
-          ...process.env,
-          GIT_AUTHOR_DATE: "2020-01-02T00:00:00Z",
-          GIT_COMMITTER_DATE: "2020-01-02T00:00:00Z",
-        },
-        stdio: "ignore",
+    execFixtureGit(["-C", remoteDir, "commit", "--allow-empty", "-m", "Newer feature"], {
+      env: {
+        ...process.env,
+        GIT_AUTHOR_DATE: "2020-01-02T00:00:00Z",
+        GIT_COMMITTER_DATE: "2020-01-02T00:00:00Z",
       },
-    );
+    });
     runGit(remoteDir, ["checkout", "main"]);
-    execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "ignore" });
+    execFixtureGit(["init", "-b", "main", repoDir]);
     runGit(repoDir, ["remote", "add", "origin", remoteDir]);
     runGit(repoDir, ["fetch", "origin"]);
     runGit(repoDir, ["remote", "set-head", "origin", "main"]);
@@ -374,10 +360,8 @@ describe("GitDirectoryService", () => {
     cleanupPaths.push(rootDir);
     const repoDir = path.join(rootDir, "repo");
     const remoteDir = path.join(rootDir, "origin.git");
-    execFileSync("git", ["init", "--bare", "-b", "main", remoteDir], {
-      stdio: "ignore",
-    });
-    execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "ignore" });
+    execFixtureGit(["init", "--bare", "-b", "main", remoteDir]);
+    execFixtureGit(["init", "-b", "main", repoDir]);
     runGit(repoDir, ["config", "user.name", "PwrAgent Tests"]);
     runGit(repoDir, ["config", "user.email", "pwragent-tests@example.invalid"]);
     runGit(repoDir, ["remote", "add", "origin", remoteDir]);
@@ -442,9 +426,7 @@ describe("GitDirectoryService", () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "pwragent-bare-inspection-"));
     cleanupPaths.push(rootDir);
     const bareDir = path.join(rootDir, "empty.git");
-    execFileSync("git", ["init", "--bare", "-b", "main", bareDir], {
-      stdio: "ignore",
-    });
+    execFixtureGit(["init", "--bare", "-b", "main", bareDir]);
 
     await expect(inspectGitWorkspace(bareDir)).resolves.toEqual({
       kind: "bare",
@@ -495,7 +477,7 @@ describe("GitDirectoryService", () => {
   it("reports unborn git directories without surfacing raw HEAD errors", async () => {
     const repoDir = await mkdtemp(path.join(os.tmpdir(), "pwragent-unborn-status-"));
     cleanupPaths.push(repoDir);
-    execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "ignore" });
+    execFixtureGit(["init", "-b", "main", repoDir]);
     const service = new GitDirectoryService();
 
     await expect(service.readDirectoryStatus({ path: repoDir })).resolves.toMatchObject({
@@ -565,13 +547,12 @@ describe("GitDirectoryService", () => {
     cleanupPaths.push(repoDir);
     runGit(repoDir, ["branch", "older"]);
     runGit(repoDir, ["checkout", "-B", "recent"]);
-    execFileSync("git", ["-C", repoDir, "commit", "--allow-empty", "-m", "Recent branch"], {
+    execFixtureGit(["-C", repoDir, "commit", "--allow-empty", "-m", "Recent branch"], {
       env: {
         ...process.env,
         GIT_AUTHOR_DATE: "2030-01-01T00:00:00Z",
         GIT_COMMITTER_DATE: "2030-01-01T00:00:00Z",
       },
-      stdio: "ignore",
     });
     runGit(repoDir, ["checkout", "main"]);
     const occupiedPath = path.join(repoDir, ".worktrees", "release");
@@ -634,10 +615,7 @@ describe("GitDirectoryService", () => {
         "",
       ].join("\n");
     }).join("");
-    execFileSync("git", ["-C", repoDir, "fast-import", "--quiet"], {
-      input: commits,
-      stdio: ["pipe", "ignore", "pipe"],
-    });
+    execFixtureGit(["-C", repoDir, "fast-import", "--quiet"], { input: commits });
     const service = new GitDirectoryService();
 
     const status = await service.readDirectoryStatus({ path: repoDir });
@@ -653,7 +631,7 @@ describe("GitDirectoryService", () => {
   it("reports remote-tracking refs as worktree base branch candidates", async () => {
     const remoteDir = await mkdtemp(path.join(os.tmpdir(), "pwragent-remote-"));
     cleanupPaths.push(remoteDir);
-    execFileSync("git", ["init", "--bare", remoteDir], { stdio: "ignore" });
+    execFixtureGit(["init", "--bare", remoteDir]);
     const repoDir = await createFixtureRepo();
     cleanupPaths.push(repoDir);
     runGit(repoDir, ["remote", "add", "origin", remoteDir]);
@@ -689,9 +667,7 @@ describe("GitDirectoryService", () => {
       if (args[0] === "for-each-ref") {
         forEachRefCalls += 1;
       }
-      return execFileSync("git", ["-C", cwd, ...args], {
-        encoding: "utf8",
-      }).trim();
+      return runGit(cwd, args);
     };
     const service = new GitDirectoryService({
       cacheTtlMs: 60_000,
@@ -722,9 +698,7 @@ describe("GitDirectoryService", () => {
         failBaseRefScan = false;
         throw new Error("simulated branch inventory failure");
       }
-      return execFileSync("git", ["-C", cwd, ...args], {
-        encoding: "utf8",
-      }).trim();
+      return runGit(cwd, args);
     };
     const service = new GitDirectoryService({
       cacheTtlMs: 0,
@@ -847,18 +821,10 @@ describe("GitDirectoryService", () => {
     cleanupPaths.push(repoDir);
     const mainRevision = runGit(repoDir, ["rev-parse", "main"]);
     runGit(repoDir, ["checkout", "release"]);
-    execFileSync(
-      "git",
-      ["-C", repoDir, "commit", "--allow-empty", "-m", "Release branch"],
-      { stdio: "ignore" },
-    );
+    runGit(repoDir, ["commit", "--allow-empty", "-m", "Release branch"]);
     const releaseRevision = runGit(repoDir, ["rev-parse", "release"]);
     runGit(repoDir, ["checkout", "-B", "feature-with-pr"]);
-    execFileSync(
-      "git",
-      ["-C", repoDir, "commit", "--allow-empty", "-m", "Feature PR branch"],
-      { stdio: "ignore" },
-    );
+    runGit(repoDir, ["commit", "--allow-empty", "-m", "Feature PR branch"]);
     const featureRevision = runGit(repoDir, ["rev-parse", "HEAD"]);
     const sourceWorktree = path.join(
       await mkdtemp(path.join(os.tmpdir(), "pwragent-source-detached-worktree-")),
@@ -906,11 +872,7 @@ describe("GitDirectoryService", () => {
     );
     cleanupPaths.push(path.dirname(sourceWorktree));
     runGit(repoDir, ["worktree", "add", "-b", "feat/parent-work", sourceWorktree, "main"]);
-    execFileSync(
-      "git",
-      ["-C", sourceWorktree, "commit", "--allow-empty", "-m", "Parent feature work"],
-      { stdio: "ignore" },
-    );
+    runGit(sourceWorktree, ["commit", "--allow-empty", "-m", "Parent feature work"]);
     const featureRevision = runGit(sourceWorktree, ["rev-parse", "HEAD"]);
     const service = new GitDirectoryService({
       resolveWorktreeStorage: () => "in-repo",
@@ -1083,7 +1045,10 @@ describe("GitDirectoryService", () => {
       runGit(checkout, ["add", "conflict.txt"]);
       runGit(checkout, ["commit", "-m", "Add conflict file"]);
     }
-    expect(() => runGit(source, ["rebase", "main"])).toThrow();
+    expect(() => runGit(source, ["rebase", "main"])).toThrow(expect.objectContaining({
+      status: 1,
+      stderr: expect.stringContaining("Add conflict file"),
+    }));
     expect(runGit(source, ["branch", "--show-current"])).toBe("");
     const before = runGit(repoDir, ["worktree", "list", "--porcelain"]);
     const service = new GitDirectoryService({ resolveWorktreeStorage: () => "in-repo" });
@@ -1177,10 +1142,7 @@ describe("GitDirectoryService", () => {
         if (args[0] === "worktree" && args[1] === "add") {
           throw new Error("simulated worktree add failure");
         }
-        return execFileSync("git", ["-C", cwd, ...args], {
-          encoding: "utf8",
-          env: { ...process.env, ...env },
-        }).trim();
+        return execFixtureGit(["-C", cwd, ...args], { env: { ...process.env, ...env } });
       },
     );
     const service = new GitDirectoryService({
