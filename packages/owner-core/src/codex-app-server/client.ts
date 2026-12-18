@@ -9247,7 +9247,7 @@ export class CodexAppServerClient {
       },
       onUnexpectedExit: (exit) => this.handleUnexpectedExit(exit),
     });
-    const refusals = new CodexStartRefusals();
+    const refusals = new CodexStartRefusals(extractRequestMetadata);
     const diagnosticsObserver = createCodexObserverWithConfigReadRedaction(options.connectionObserver);
     const observer: JsonRpcObserver = {
       onMessage: (event) => {

@@ -16,8 +16,10 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { assistantOutputForTurn } from "../app-server/thread-transcript-helpers";
 import type { WorkflowEntry, WorkflowGraphStore } from "../storage/desktop-workflow-graph-storage";
 
+type Submitting = (pending: boolean) => void;
+type TaskAction = (...args: [...Parameters<WorkflowPorts["action"]>, journal?: ScriptJournal, submitting?: Submitting]) => ReturnType<WorkflowPorts["action"]>;
 type Start = (signal: AbortSignal, accepted: (turn: WorkflowActor, effective?: WorkflowRequest["effective"]) => void,
-  redirect: (todoId?: string) => void, entry: WorkflowEntry) => Promise<unknown>;
+  redirect: (todoId?: string) => void, entry: WorkflowEntry, submitting: Submitting) => Promise<unknown>;
 type Active = { stop: AbortController; result: Promise<WorkflowEntry>; handle: Promise<WorkflowEntry> };
 
 function detail(entry: WorkflowEntry): WorkflowTaskDetail {
@@ -195,6 +197,9 @@ export class WorkflowTasks {
     this.active.set(entry.taskId, active);
     const signal = stop.signal;
     const reservation = receipt?.estimatedMicros;
+    // Abort can settle the journal synchronously, before the provider
+    // responds and the route has a terminal failure classification.
+    let submitting = false;
     const abort = () => stop.abort(parent?.reason);
     const timer = setTimeout(() => stop.abort("timeout"), Math.max(0, entry.deadline - this.now()));
     timer.unref();
@@ -206,7 +211,7 @@ export class WorkflowTasks {
       try {
         if (signal.reason !== "shutdown") {
           // Keep the reservation if an attempted start may have reached the provider.
-          if (receipt && entry.kind === "child" && !entry.turn
+          if (receipt && entry.kind === "child" && !entry.turn && !(signal.aborted && submitting)
             && evidence?.routes?.at(-1)?.trace?.stopped !== "unconfirmed") receipt.estimatedMicros = 0;
           entry = this.transition(entry, status, { ...patch, receipt, evidence }, () => {
             transitioned = true;
@@ -268,7 +273,7 @@ export class WorkflowTasks {
     const redirect = (todoId?: string) => finish("redirected_to_todo", { redirectedToTodo: true, todoId });
     void Promise.resolve().then(() => {
       signal.throwIfAborted();
-      return start ? start(signal, admit, redirect, entry) : this.resume(entry, signal);
+      return start ? start(signal, admit, redirect, entry, pending => { submitting = pending; }) : this.resume(entry, signal);
     }).then(value => {
       if (signal.aborted || ended(entry.status)) return;
       if (this.now() >= entry.deadline) return stop.abort("timeout");
@@ -359,9 +364,7 @@ export class WorkflowTasks {
     return { ...workflowObject(value), taskId: entry.taskId, status: entry.status };
   }
 
-  wrap(actor: WorkflowActor, forge: WorkflowForgeContext | undefined, action: (
-    ...args: [...Parameters<WorkflowPorts["action"]>, journal?: ScriptJournal]
-  ) => Promise<unknown>): WorkflowPorts["action"] {
+  wrap(actor: WorkflowActor, forge: WorkflowForgeContext | undefined, action: TaskAction): WorkflowPorts["action"] {
     return async (node, args, signal, accepted, step, origin, spend, receipt, reportRoute) => {
       if (!step.journaled) return action(node, args, signal, accepted, step, origin, spend, receipt, reportRoute);
       const taskId = randomUUID();
@@ -396,7 +399,7 @@ export class WorkflowTasks {
         }
       };
       try {
-        return await this.execute(entry, (abort, admit, _redirect, current) =>
+        return await this.execute(entry, (abort, admit, _redirect, current, submitting) =>
           action(node, args, abort, admit, item, { ...origin, ...(child ? { taskId } : {}) }, spend, receipt,
             decision => reportRoute?.(decision, item),
             node.type === "script" && node.pin?.revision
@@ -405,7 +408,7 @@ export class WorkflowTasks {
                   const key = this.admissionKey(actor, "s-" + id);
                   this.scriptAdmissions.set(key, { listener, parent: current, labelId: id });
                   return () => this.scriptAdmissions.delete(key);
-                }, id => this.resumeScriptTask(actor, id, abort)) : undefined),
+                }, id => this.resumeScriptTask(actor, id, abort)) : undefined, submitting),
         (turn, effective) => {
           publish();
           accepted(turn, effective);

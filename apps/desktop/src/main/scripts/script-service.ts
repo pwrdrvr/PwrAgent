@@ -39,7 +39,7 @@ import { runScript, runScriptFixture } from "./script-runner";
 type Host = Pick<DesktopBackendRegistry, "assignedAgents" | "getThreadAgentMetadata" | "resolveThreadFileAccessRoots"
   | "currentTurnInputSource" | "turnRouting" | "isResearchDecisionsReady"
   | "resolveAgentCallerExecutionMode" | "callScriptTool" | "generateStructuredObject" | "generateScriptAcpAnswer">
-  & Partial<Pick<DesktopBackendRegistry, "getProviderConcurrencyScheduler" | "onProviderConcurrencyAdmitted">>;
+  & Partial<Pick<DesktopBackendRegistry, "getProviderConcurrencyScheduler" | "onProviderConcurrencyAdmitted" | "getActiveTurnForThread">>;
 type Actor = AutomationAgentAssignment & { turnId?: string };
 
 type ForgeContext = {
@@ -83,6 +83,7 @@ const controllers = new WeakMap<Host, ScriptServicesController>();
 
 export class ScriptService {
   private readonly ciHistory = new CiReadCache();
+  private readonly borrowedPrompts = new Map<string, Promise<void>>();
   readonly supportsWorkflowPins = true;
 
   constructor(
@@ -461,6 +462,13 @@ export class ScriptService {
 
         const tags = { callerKind: "script", stepKind: "prompt" };
         const { backend } = await routing.prepareSelection(tags, request, selection, report);
+        // A synchronous tool call holds the caller open. Borrow only the
+        // matching active turn's slot, and leave release to that turn.
+        const callerKey = buildThreadIdentityKey(backend, actor.threadId);
+        const callerSlot = () => !workflow && !!actor.turnId && actor.backend === backend
+          && this.host.getActiveTurnForThread?.(actor)?.turnId === actor.turnId
+          && this.host.getProviderConcurrencyScheduler?.().isThreadInFlight(backend, callerKey);
+        const borrowed = callerSlot();
         const run = () => routing.startSelected(tags, actor.threadId, abort, async () => {
           const location = await this.location(actor);
           abort.throwIfAborted();
@@ -471,8 +479,22 @@ export class ScriptService {
           if (!current.manifest.capabilities.agentPrompt) throw new ScriptToolError("CAPABILITY_DENIED");
           const selected = await routing.route({ backend, threadId: actor.threadId, routing: tags }, {});
           if (selected.routedApiKeyId || selected.serviceTier || !selected.model) throw Error("Unsupported prompt route");
+          if (borrowed && !callerSlot()) throw new ScriptToolError("CAPABILITY_DENIED");
           return call({ backend, ...selected });
         });
+        if (borrowed) {
+          // Concurrent tool calls on one turn share a single reservation.
+          const previous = this.borrowedPrompts.get(callerKey);
+          const done = Promise.withResolvers<void>();
+          this.borrowedPrompts.set(callerKey, done.promise);
+          try {
+            await previous;
+            return await run();
+          } finally {
+            if (this.borrowedPrompts.get(callerKey) === done.promise) this.borrowedPrompts.delete(callerKey);
+            done.resolve();
+          }
+        }
         if (!this.host.getProviderConcurrencyScheduler || !this.host.onProviderConcurrencyAdmitted) {
           throw Error("Prompt capacity unavailable");
         }

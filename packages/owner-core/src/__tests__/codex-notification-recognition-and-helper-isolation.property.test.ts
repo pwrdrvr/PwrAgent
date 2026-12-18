@@ -903,8 +903,13 @@ describe("Codex notification recognition and helper-thread isolation", () => {
   });
 });
 
-it.each(["overload", "activity", "unrelated"] as const)(
-  "requires matched ingress evidence for an exact helper retry (%s)", async scenario => {
+const activityIds = [
+  ...["threadId", "thread_id", "conversationId", "conversation_id"].map(key => ({ [key]: "helper" })),
+  ...["thread", "session"].flatMap(name => ["id", "threadId", "thread_id", "conversationId"]
+    .map(key => ({ [name]: { [key]: "helper" } }))),
+];
+it.each(["overload", "unrelated", ...activityIds])(
+  "requires matched ingress evidence for an exact helper retry (%j)", async scenario => {
     const fake = createFakeCodexClient(method => {
       switch (method) {
         case "model/list": return { data: [{ id: "gpt-5.4-mini", supportedReasoningEfforts: [{ reasoningEffort: "low" }] }] };
@@ -912,8 +917,8 @@ it.each(["overload", "activity", "unrelated"] as const)(
         case "thread/start": return { thread: { id: "helper", cwd: "/tmp/helper" }, instructionSources: [] };
         case "mcpServerStatus/list": return { data: [], nextCursor: null };
         case "turn/start":
-          if (scenario === "activity") {
-            fake.emitServerMessage({ method: "turn/started", params: { threadId: "helper", turn: { id: "accepted" } } });
+          if (typeof scenario === "object") {
+            fake.emitServerMessage({ method: "turn/started", params: { ...scenario, turn: { id: "accepted" } } });
           }
           throw Object.assign(Error("Server overloaded; retry later."), { code: scenario === "unrelated" ? -32603 : -32001 });
         default: return {};

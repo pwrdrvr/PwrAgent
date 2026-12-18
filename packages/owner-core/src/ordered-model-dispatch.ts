@@ -1,5 +1,6 @@
 import { ThreadTurnQueueDispatchDeferred } from "./thread-turn-queue";
 import { randomUUID } from "node:crypto";
+import { canonicalServiceTier } from "@pwragent/shared/model-option-selections";
 import type { FactoryModel, ModelFailure, ModelRefusal, TurnRouteDecision } from "@pwragent/shared/turn-routing";
 
 // Only provider adapters can attest a refusal before work started. Never
@@ -10,8 +11,12 @@ export class ModelStartRefused extends Error {
   }
 }
 
+// A competing turn prevents submission on this worker. It does not
+// authorize either another fallback or a new worker.
+export class ModelWorkerBusy extends Error {}
+
 function identity(target: FactoryModel) {
-  return JSON.stringify([target.backend, target.model, target.reasoningEffort, target.serviceTier, target.fastMode]);
+  return JSON.stringify([target.backend, target.model, target.reasoningEffort, canonicalServiceTier(target.serviceTier), target.fastMode]);
 }
 
 /** One live owner admission. Never restore replay authority from a receipt. */
@@ -40,6 +45,11 @@ export class OrderedModelDispatch {
     this.signal?.throwIfAborted();
     const trace = decision.trace;
     if (!trace || (!this.candidates && !trace.candidates)) return;
+    // Inspection and redelivery expose the last decision. Carry the earlier
+    // exclusions forward without revisiting them in the current catalog.
+    if (this.previous?.trace?.skipped.length) {
+      trace.skipped = [...this.previous.trace.skipped, ...trace.skipped];
+    }
     this.previous = undefined;
     trace.dispatchId = this.id;
     if (this.failures.length) trace.failures = [...this.failures];
@@ -77,6 +87,10 @@ export class OrderedModelDispatch {
               stop({ ...this.previous, trace: { ...this.previous.trace, failures: [...this.failures],
                 stopped: signal?.aborted ? "cancelled" : "blocked" } });
             }
+            throw error;
+          }
+          if (error instanceof ModelWorkerBusy && !signal?.aborted) {
+            stop({ ...decision, trace: { ...trace, stopped: "blocked" } });
             throw error;
           }
           const { backend, model, reasoningEffort, serviceTier, fastMode } = decision.effective;

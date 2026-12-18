@@ -3,6 +3,7 @@ import {
 } from "@pwragent/shared/turn-routing";
 import { promptReceipt } from "../saved-prompts/prompt-template-service";
 import { setTimeout as sleep } from "node:timers/promises";
+import { ModelWorkerBusy } from "@pwragent/owner-core/ordered-model-dispatch";
 import { AssignedAgentService } from "@pwragent/owner-core/assigned-agent-service";
 import type { WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
 import { taskPhase, type AgentDefinition, type TaskActor, type TaskEdge, type TaskThread } from "@pwragent/shared/assigned-agents";
@@ -25,6 +26,7 @@ type WorkflowDispatch = {
   // Only the owner can supply the project selected by a Forge binding.
   forgeProject?: string;
   recheck?: () => void;
+  submitting?: (pending: boolean) => void;
   prompt?: PromptReceipt;
 };
 
@@ -271,6 +273,7 @@ export class DesktopAssignedAgents {
           const turn = selection && this.host.turnRouting
             ? await this.host.turnRouting.startSelected(routing, ref.threadId, signal, async retry => {
               if (retry) {
+                workflow?.submitting?.(false);
                 await routeOwner?.recheck?.();
                 workflow?.recheck?.();
                 await authorizeRole(agent);
@@ -282,7 +285,15 @@ export class DesktopAssignedAgents {
                 }
                 signal.throwIfAborted();
               }
-              return start();
+              workflow?.submitting?.(true);
+              const result = await start();
+              if (result === "busy") {
+                workflow?.submitting?.(false);
+                // Ordinary busy handling can replace the worker and plan.
+                // After a refusal that would repeat an attempted model.
+                if (retry) throw new ModelWorkerBusy("Assigned worker became busy during fallback.");
+              }
+              return result;
             })
             : await start();
           if (turn === "busy") return turn;

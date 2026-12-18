@@ -54,7 +54,10 @@ it("refuses cross-harness resumption and revisiting a rejected model after catal
     }
   });
   expect(calls).toEqual(["m1", "m3"]);
-  expect(receipts.at(-1)?.trace?.skipped).toMatchObject([{ index: 2, reason: "Backend is pinned to this worker." }]);
+  expect(receipts[0]?.trace?.skipped).toMatchObject([{ index: 0 }]);
+  expect(receipts.at(-1)?.trace?.skipped).toMatchObject([
+    { index: 0, target: { model: "m0" } }, { index: 2, reason: "Backend is pinned to this worker." },
+  ]);
 });
 
 it("stops at cancellation, uncertain work or acceptance under scheduled refusals", async () => {

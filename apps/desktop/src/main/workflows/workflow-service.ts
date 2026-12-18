@@ -624,13 +624,13 @@ export class WorkflowService {
         const target = await this.host.turnRouting?.handoff(routing, model.backend, model) ?? model;
         const skipped = unavailable.get(model.backend + "/" + model.model);
         const automationRunId = randomUUID();
-        return withConflictWorkerSlot(this.host, target.backend, automationRunId, signal, async () => {
+        return withConflictWorkerSlot(this.host, target.backend, automationRunId, signal, async bindProviderSlot => {
           workflowCheck(await input.canAdmit(), "worker admission");
           signal.throwIfAborted();
           const result = await this.terminal(automationRunId, signal, "worker", async () => {
             const turn = await this.host.startAutomationHeadlessTurn({
               ...target, agentBackend: backend, agentThreadId: threadId, cwd: tree.cwd, input: [{ type: "text", text: prompt }],
-              automationRunId, automationName: "Merge conflict " + role, suppressBindingBroadcast: true,
+              automationRunId, bindProviderSlot, automationName: "Merge conflict " + role, suppressBindingBroadcast: true,
               routing,
             });
             const child = { backend: turn.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
@@ -719,7 +719,7 @@ export class WorkflowService {
         return this.wait(actor, node, signal);
       },
       journaled: true,
-      action: this.tasks.wrap(actor, forge, async (node, args, signal, accepted, step, origin, reportSpend, _receipt, reportRoute, journal) => {
+      action: this.tasks.wrap(actor, forge, async (node, args, signal, accepted, step, origin, reportSpend, _receipt, reportRoute, journal, submitting) => {
         await this.authorize(actor, args);
         signal.throwIfAborted();
         let latest: PromptReceipt | undefined;
@@ -818,7 +818,7 @@ export class WorkflowService {
                 workflowCheck(assigned, "assigned agent service");
                 const receipt = latest;
                 return await assigned.dispatch(actor, agent, prompt, vars, "workflow", signal, node.template, undefined,
-                  { origin, accepted, recheck, forgeProject: forge?.project, prompt: receipt }, node.selection, reportRoute);
+                  { origin, accepted, recheck, submitting, forgeProject: forge?.project, prompt: receipt }, node.selection, reportRoute);
               }
             } catch (error) {
               if (error instanceof PromptSkipped) return { skipped: true };
@@ -858,13 +858,13 @@ export class WorkflowService {
             };
             let child: WorkflowActor | undefined;
             const startedAt = Date.now();
-            const execute = () => this.terminal(automationRunId, signal, forge ? "worker" : "step", async () => {
+            const execute = (bindProviderSlot?: (threadId: string) => void) => this.terminal(automationRunId, signal, forge ? "worker" : "step", async () => {
               const turn = await this.host.startAutomationHeadlessTurn({
                 backend: model.backend, agentBackend: actor.backend, agentThreadId: actor.threadId, cwd,
                 input: [{ type: "text", text: prompt }], model: model.model, reasoningEffort: model.reasoningEffort, serviceTier: model.serviceTier,
-                automationRunId, automationName: "Workflow " + (node.role ?? step.node), suppressBindingBroadcast: true,
+                automationRunId, bindProviderSlot, automationName: "Workflow " + (node.role ?? step.node), suppressBindingBroadcast: true,
                 ...(origin.taskId ? { persistWorkflowTurn: true } : {}),
-                ...(selected ? { workflowAdmission: { signal, authorize } } : {}),
+                ...(selected ? { workflowAdmission: { signal, authorize, submitting } } : {}),
                 routing,
               });
               const target = { backend: model.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
@@ -888,10 +888,10 @@ export class WorkflowService {
             });
             try {
               const output = forge || selected
-                ? await withConflictWorkerSlot(this.host, model.backend, automationRunId, signal, async () => {
+                ? await withConflictWorkerSlot(this.host, model.backend, automationRunId, signal, async bind => {
                   // The same slot and step reservation cover at most one accepted turn.
                   await authorize();
-                  return execute();
+                  return execute(bind);
                 })
                 : await execute();
               if (child) assigned?.store.finish(child, "completed");

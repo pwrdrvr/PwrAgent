@@ -11,6 +11,8 @@ export class CodexStartRefusals {
   private readonly byId = new Map<JsonRpcId, Pending>();
   private readonly byThread = new Map<string, Pending>();
 
+  constructor(private readonly metadata: (params: unknown) => { threadId?: string }) {}
+
   observe({ direction, envelope, diagnostics }: JsonRpcObserverEvent) {
     const { id, method, error } = envelope;
     if (direction === "outbound") {
@@ -26,8 +28,7 @@ export class CodexStartRefusals {
           && error.message === "Server overloaded; retry later." && !("data" in error);
       }
     } else if (method && this.byThread.size) {
-      const params = envelope.params as { threadId?: string; thread_id?: string } | undefined;
-      const threadId = params?.threadId ?? params?.thread_id;
+      const { threadId } = this.metadata(envelope.params);
       const pending = threadId && this.byThread.get(threadId);
       if (pending) pending.activity = true;
     }

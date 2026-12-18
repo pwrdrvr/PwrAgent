@@ -113,7 +113,8 @@ export class HeadlessAutomationTurns {
     suppressBindingBroadcast?: boolean;
     /** The workflow journal must be able to read this exact turn after a restart. */
     persistWorkflowTurn?: true;
-    workflowAdmission?: { signal: AbortSignal; authorize: () => Promise<void> };
+    bindProviderSlot?: (threadId: string) => void;
+    workflowAdmission?: { signal: AbortSignal; authorize: () => Promise<void>; submitting?: (pending: boolean) => void };
   }): Promise<{
     backend: AppServerBackendKind;
     headlessThreadId: string;
@@ -269,6 +270,7 @@ export class HeadlessAutomationTurns {
       const start = async (retry: boolean) => {
         const admission = params.workflowAdmission;
         if (retry && admission && params.routing && this.routing) {
+          admission.submitting?.(false);
           // Keep the same thread, checkout, registrations and provider. A
           // terminal observed during start contradicts an ingress refusal.
           if (record.pendingTerminalNotification) throw Error("Unconfirmed workflow turn");
@@ -285,6 +287,8 @@ export class HeadlessAutomationTurns {
         return this.host().threadStarts.admit({ backend: params.backend, threadId: headlessThread.threadId }, async () => {
           admission?.signal.throwIfAborted();
           if (retry && record.pendingTerminalNotification) throw Error("Unconfirmed workflow turn");
+          params.bindProviderSlot?.(headlessThread.threadId);
+          admission?.submitting?.(true);
           return !client
             ? await this.claude!.startTurn({ threadId: headlessThread.threadId, input, executionMode, ...modelSettings, strictMcpConfig: true })
             : await client.startTurn({
