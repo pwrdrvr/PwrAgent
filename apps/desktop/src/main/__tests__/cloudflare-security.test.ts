@@ -60,6 +60,7 @@ describe("Cloudflare admission proof", () => {
       },
     });
     expect(shapes).toEqual([false, false, true, true]);
+    expect(checks.map(check => check.id)).toEqual(["https-auth", "https-anon", "wss-auth", "wss-anon"]);
     expect(checks.every((check) => check.passed)).toBe(true);
   });
 
@@ -164,6 +165,7 @@ describe("Cloudflare service-token admission proof", () => {
       },
     });
     expect(shapes).toEqual([false, false, true, true]);
+    expect(checks.map(check => check.id)).toEqual(["https-auth", "https-anon", "wss-auth", "wss-anon"]);
     expect(checks.every((check) => check.passed)).toBe(true);
     // A result reading "without certificate" here would describe a test that
     // never ran — nothing in this flow presents a certificate.

@@ -10,11 +10,13 @@ function harness(gate: Gate = "service-token", emails: string[] = ["Operator@Exa
   let stored: CloudflareSetupState | undefined;
   const calls: Array<{ method: string; path: string; body: Record<string, unknown> }> = [];
   const resources = new Map<string, Record<string, unknown>>();
+  resources.set(`/accounts/${"a".repeat(32)}/access/organizations`, { auth_domain: "team.cloudflareaccess.com" });
   let tamper = false;
   // A status to answer instead of the fake's own result, once per entry.
   const failures: Array<{ method: string; path: RegExp; status: number }> = [];
+  let enabled = true;
   let listening: number | undefined = 47830;
-  const api = new CloudflareApi("token", async (url, options) => {
+  const api = () => new CloudflareApi("token", async (url, options) => {
     const parsed = new URL(String(url));
     const path = parsed.pathname.replace("/client/v4", "");
     const method = options?.method ?? "GET";
@@ -26,7 +28,11 @@ function harness(gate: Gate = "service-token", emails: string[] = ["Operator@Exa
       return new Response(JSON.stringify({ success: false, errors: [{ code: status, message: "fake refusal" }] }), { status });
     }
     let result: unknown;
-    if (path === `/zones/${"b".repeat(32)}`) result = { name: "example.com", status: "active", account: { id: "a".repeat(32) } };
+    if (path === "/zones") {
+      const start = (Number(parsed.searchParams.get("page")) - 1) * 50;
+      result = [...resources.values()].filter(entry => entry.status === "active").slice(start, start + 50);
+    }
+    else if (path === `/zones/${"b".repeat(32)}`) result = { id: "b".repeat(32), name: "example.com", status: "active", account: { id: "a".repeat(32) } };
     else if (method === "POST") {
       const id = `resource-${resources.size}`;
       result = { id, ...body, ...(path.endsWith("/certificates") ? { expires_on: "2036-01-01" } : {}), ...(path.endsWith("/cfd_tunnel") ? { token: "connector-secret" } : {}),
@@ -34,7 +40,7 @@ function harness(gate: Gate = "service-token", emails: string[] = ["Operator@Exa
         ...(path.endsWith("/service_tokens") ? { client_id: `${id}.access`, client_secret: `secret-${id}`, expires_at: "2036-01-01T00:00:00Z" } : {}),
         // Cloudflare mirrors `domain` into both of these on every self-hosted
         // app. A fake that omits them passes an audit the real API fails.
-        ...(path.endsWith("/access/apps") ? { destinations: [{ type: "public", uri: body.domain }], self_hosted_domains: [body.domain] } : {}) };
+        ...(path.endsWith("/access/apps") ? { aud: "fixture-aud", destinations: [{ type: "public", uri: body.domain }], self_hosted_domains: [body.domain] } : {}) };
       resources.set(`${path}/${id}`, result as Record<string, unknown>);
     } else if (method === "DELETE") {
       resources.delete(path);
@@ -61,9 +67,10 @@ function harness(gate: Gate = "service-token", emails: string[] = ["Operator@Exa
     load: async () => stored ? structuredClone(stored) : undefined,
     save: async (state) => { stored = structuredClone(state); },
     clear: async () => { stored = undefined; },
-    api: () => api,
+    api,
     verifyListener,
     listeningPort: () => listening,
+    gatewayEnabled: () => enabled,
     connectorInstalled: async () => true,
     connectorRunning: () => false,
     startConnector,
@@ -73,6 +80,7 @@ function harness(gate: Gate = "service-token", emails: string[] = ["Operator@Exa
     revokeEnrollment,
   });
   return { service, calls, resources, publishUrl, unpublishUrl, startConnector, stopConnector, verifyListener, revokeEnrollment, gate,
+    disable: () => { enabled = false; },
     tamper: () => { tamper = true; }, state: () => stored,
     fail: (method: string, path: RegExp, status: number) => { failures.push({ method, path, status }); },
     listenOn: (port: number | undefined) => { listening = port; },
@@ -80,6 +88,186 @@ function harness(gate: Gate = "service-token", emails: string[] = ["Operator@Exa
     provision: () => service.provision("federation.example.com", 47830, gate, gate === "oauth" ? emails : undefined),
   };
 }
+
+describe("gateway authorization", () => {
+  const zone = { id: "b".repeat(32), name: "example.com", status: "active", account: { id: "a".repeat(32), name: "Example" } };
+  const token = "synthetic-token".repeat(3);
+
+  it("discovers one active zone without IDs and reuses the saved scope on reconnect", async () => {
+    const h = harness("oauth");
+    h.resources.set("zone", zone);
+    await h.service.connect(token, "", "", "oauth");
+    expect(await h.service.status()).toMatchObject({ connected: true, zoneName: zone.name });
+    expect(h.calls.every(call => call.method === "GET")).toBe(true);
+    await h.provision();
+    h.service.disconnect();
+    await h.service.connect(token, "", "", "oauth");
+    expect(h.calls.filter(call => call.path === "/zones")).toHaveLength(1);
+    expect(JSON.stringify([await h.service.status(), h.state()])).not.toContain(token);
+  });
+
+  it.each([1, 2])("drops both pending choices and active grants on cancellation during discovery (%i zones)", async count => {
+    const h = harness("oauth");
+    h.resources.set("zone", zone);
+    if (count === 2) h.resources.set("other", { ...zone, id: "c".repeat(32), name: "other.example" });
+    const controller = new AbortController();
+    const discovery = h.service.connect(token, "", "", "oauth", controller.signal);
+    await Promise.resolve();
+    controller.abort();
+    await expect(discovery).rejects.toThrow(/cancelled/);
+    const status = await h.service.status();
+    expect(status.connected).toBe(false);
+    expect(status.zones).toBeUndefined();
+  });
+
+  it("never guesses between zones or accepts choices from an earlier authorization", async () => {
+    const h = harness("oauth");
+    h.resources.set("zone", zone);
+    h.resources.set("other", { ...zone, id: "c".repeat(32), name: "other.example" });
+    await h.service.connect(token, "", "", "oauth");
+    const choices = (await h.service.status()).zones!;
+    expect(choices).toHaveLength(2);
+    expect(h.calls.map(call => call.path)).toEqual(["/zones"]);
+    await expect(h.provision()).rejects.toThrow();
+    await h.service.connect(token, "", "", "oauth");
+    await expect(h.service.selectZone(choices[0].key)).rejects.toThrow();
+    await h.service.selectZone((await h.service.status()).zones![0].key);
+    expect(await h.service.status()).toMatchObject({ connected: true, zoneName: zone.name });
+    expect(h.calls.every(call => call.method === "GET")).toBe(true);
+  });
+
+  it.each([51, 101, 201])("discovers %i zones with one read per page and probes only the selected account", async count => {
+    const h = harness("oauth");
+    for (let i = 1; i < count; i++) {
+      h.resources.set(String(i), { ...zone, id: i.toString(16).padStart(32, "0"), name: i + ".example" });
+    }
+    h.resources.set("last", zone);
+    await h.service.connect(token, "", "", "oauth");
+    const choices = (await h.service.status()).zones!;
+    expect(choices).toHaveLength(count);
+    expect(h.calls).toHaveLength(Math.ceil(count / 50));
+    await h.service.selectZone(choices[count - 1].key);
+    expect(h.calls.filter(call => call.path.endsWith("/access/apps"))).toHaveLength(2);
+    expect(h.calls).toHaveLength(Math.ceil(count / 50) + 6);
+  });
+
+  it("rechecks domain access during review after discovery", async () => {
+    const h = harness("oauth");
+    await h.connect();
+    h.fail("GET", /zones\/[b]{32}$/, 403);
+    await expect(h.service.planGateway("federation.example.com", ["me@example.com"])).rejects.toThrow();
+    expect(h.calls.every(call => call.method === "GET")).toBe(true);
+  });
+
+  it("drops an expired administration grant without disturbing the gateway", async () => {
+    const h = harness("oauth");
+    await h.connect();
+    await h.provision();
+    const published = h.state();
+    h.fail("GET", /access\/apps$/, 401);
+    await expect(h.service.audit()).rejects.toThrow();
+    expect((await h.service.status()).connected).toBe(false);
+    expect(h.state()).toEqual(published);
+    expect(h.stopConnector).not.toHaveBeenCalled();
+  });
+
+  it("reviews a saved partial setup without changing the allowlist or minting another validator", async () => {
+    const h = harness("oauth");
+    await h.connect();
+    h.fail("POST", /dns_records$/, 403);
+    await expect(h.provision()).rejects.toThrow();
+    h.service.disconnect();
+    await h.service.connect(token, "", "", "oauth");
+    const start = h.calls.length;
+    const plan = await h.service.planGateway("federation.example.com", ["other@example.com"]);
+    expect(plan.emails).toEqual(["operator@example.com"]);
+    expect(h.calls.slice(start).every(call => call.method === "GET")).toBe(true);
+    await h.provision();
+    expect(h.calls.slice(start).filter(call => call.method === "POST").map(call => call.path))
+      .toEqual([`/zones/${zone.id}/dns_records`]);
+    await expect(h.service.planGateway(plan.hostname, plan.emails)).rejects.toThrow();
+  });
+
+  it("refuses to resume a gateway under a different Access issuer, including changes after review", async () => {
+    const h = harness("oauth");
+    await h.connect();
+    h.fail("POST", /dns_records$/, 403);
+    await expect(h.provision()).rejects.toThrow();
+    const plan = await h.service.planGateway("federation.example.com", ["operator@example.com"]);
+    const start = h.calls.length;
+    h.resources.set(`/accounts/${zone.account.id}/access/organizations`, { auth_domain: "other.cloudflareaccess.com" });
+    await expect(h.service.planGateway(plan.hostname, plan.emails)).rejects.toThrow(/team domain changed/);
+    await expect(h.provision()).rejects.toThrow(/team domain changed/);
+    expect(h.calls.slice(start).every(call => call.method === "GET")).toBe(true);
+    expect(h.state()?.teamDomain).toBe(plan.teamDomain);
+    expect(h.state()?.dnsId).toBeUndefined();
+  });
+
+  it("fails the live audit when the saved team no longer matches without silently trusting a different issuer", async () => {
+    const h = harness("oauth");
+    await h.connect();
+    await h.provision();
+    h.resources.set(`/accounts/${zone.account.id}/access/organizations`, { auth_domain: "other.cloudflareaccess.com" });
+    expect(await h.service.audit()).toContainEqual(expect.objectContaining({
+      label: "Access assertion verification", passed: false,
+    }));
+    expect(h.state()?.teamDomain).toBe("team.cloudflareaccess.com");
+  });
+
+  it("rechecks the reviewed team before creating any resource for a new gateway", async () => {
+    const h = harness("oauth");
+    await h.connect();
+    const plan = await h.service.planGateway("federation.example.com", ["operator@example.com"]);
+    h.resources.set(`/accounts/${zone.account.id}/access/organizations`, { auth_domain: "other.cloudflareaccess.com" });
+    await expect(h.service.provision(plan.hostname, 47830, "oauth", plan.emails, undefined, plan.teamDomain))
+      .rejects.toThrow(/team domain changed/);
+    expect(h.calls.every(call => call.method === "GET")).toBe(true);
+  });
+
+  it("blocks phone pairing when checks fail or Cloudflare Access is disabled", async () => {
+    const h = harness("oauth");
+    await h.connect();
+    await h.provision();
+    h.service.requirePhonePairingAllowed();
+    h.disable();
+    expect(() => h.service.requirePhonePairingAllowed()).toThrow(/disabled/);
+    const other = harness("oauth");
+    await other.connect();
+    await other.provision();
+    other.tamper();
+    await other.service.audit();
+    expect(() => other.service.requirePhonePairingAllowed()).toThrow(/checks failed/);
+  });
+
+  it("blocks provisioning if the gateway was disabled after review", async () => {
+    const h = harness("oauth");
+    await h.connect();
+    await h.service.planGateway("federation.example.com", ["operator@example.com"]);
+    h.disable();
+    await expect(h.provision()).rejects.toThrow(/disabled/);
+    expect(h.calls.every(call => call.method === "GET")).toBe(true);
+    expect(h.state()).toBeUndefined();
+  });
+
+  it("only reads during review and refuses a competing path added after review", async () => {
+    const h = harness("oauth");
+    await h.connect();
+    const plan = await h.service.planGateway("federation.example.com", ["Operator@Example.com"]);
+    expect(plan).toMatchObject({ emails: ["operator@example.com"], teamDomain: "team.cloudflareaccess.com" });
+    expect(h.state()).toBeUndefined();
+    h.resources.set(`/zones/${zone.id}/access/apps/other`, { id: "other", domain: plan.hostname + "/v3/fed/lite" });
+    await expect(h.provision()).rejects.toThrow(/already covers/);
+    expect(h.calls.every(call => call.method === "GET")).toBe(true);
+  });
+
+  it("does not publish sign-in DNS without an issuer and audience for the gateway", async () => {
+    const h = harness("oauth");
+    h.resources.set(`/accounts/${zone.account.id}/access/organizations`, {});
+    await h.connect();
+    await expect(h.provision()).rejects.toThrow();
+    expect(h.calls.some(call => call.method === "POST" && call.path.endsWith("/dns_records"))).toBe(false);
+  });
+});
 
 it("reports missing verification metadata until an authenticated audit backfills it", async () => {
   const h = harness("oauth");
@@ -640,6 +828,14 @@ describe("Cloudflare API failure reporting", () => {
     const api = respond(403, { success: false, errors: [{ code: 10000, message: "Authentication error" }] });
     await expect(api.request(`/accounts/${account}/cfd_tunnel`, "POST", {}))
       .rejects.toThrow(/^(?!.*Zero Trust plan).*Authentication error/s);
+  });
+
+  it("omits an echoed long authorization grant before truncating diagnostics", async () => {
+    const grant = "synthetic-secret-".repeat(24);
+    const api = new CloudflareApi(grant, async () => Response.json({
+      success: false, errors: [{ message: "Rejected " + grant }],
+    }, { status: 403 }));
+    await expect(api.list("/zones?status=active")).rejects.toThrow(/^(?!.*synthetic-secret)/s);
   });
 
   it("never reflects the bearer token back into a message", async () => {

@@ -76,6 +76,11 @@ export type CloudflareSetupRequest =
   | { action: "status"; refresh?: boolean }
   /** The form's IDs, when entered, scope the token template to them. */
   | { action: "token-link"; accountId?: string; zoneId?: string }
+  | { action: "account-token-link"; gate: CloudflareFederationGate }
+  | { action: "authorize-account" | "cancel-authorization" }
+  | { action: "select-zone"; key: string }
+  | { action: "plan-gateway"; hostname: string; emails: string[] }
+  | { action: "gateway-progress" }
   | { action: "install-link" }
   | { action: "open-link"; link: CloudflareSetupLink }
   | { action: "save-draft"; draft: CloudflareSetupDraft }
@@ -93,6 +98,8 @@ export type CloudflareSetupRequest =
       hostname: string;
       listenPort: number;
       gate?: CloudflareFederationGate;
+      /** Guided setup must still be targeting the issuer shown during review. */
+      reviewedTeamDomain?: string;
       /** Required for the `oauth` gate: who may sign in. */
       emails?: string[];
     }
@@ -138,6 +145,8 @@ export type CloudflareClientConnection = {
 };
 
 export type CloudflareSecurityCheck = {
+  id?: "dns" | "https-auth" | "https-anon" | "wss-auth" | "wss-anon" | "signin";
+  transient?: boolean;
   label: string;
   passed: boolean;
   detail: string;
@@ -153,6 +162,12 @@ export type CloudflareSetupStatus = {
     invite?: { url: string; nonce: string; expires: number; candidate?: { key: string; code: string } };
   };
   connected: boolean;
+  gatewayPlan?: { hostname: string; emails: string[]; teamDomain: string; resources: string[] };
+  gatewayProgress?: string[];
+  accountName?: string;
+  admissionVerified?: boolean;
+  browserAuthorization?: boolean;
+  zones?: { key: string; name: string; account: string }[];
   gatewayEnabled?: boolean;
   gatewayConnection?: {
     state: "disabled" | "unconfigured" | "listener-unavailable" | "connected" | "unreachable";

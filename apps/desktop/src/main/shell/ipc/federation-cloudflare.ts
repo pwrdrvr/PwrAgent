@@ -16,9 +16,10 @@ import {
 } from "../../federation/cloudflare-setup-storage";
 import { cloudflareConnector } from "../../federation/cloudflare-connector";
 import { getManagedConnect } from "../../federation/connect-service";
-import { CLOUDFLARE_LINKS, cloudflareTokenTemplateUrl, resolveCloudflareLink } from "../../federation/cloudflare-links";
+import { CLOUDFLARE_LINKS, cloudflareAccountTokenUrl, cloudflareTokenTemplateUrl, resolveCloudflareLink } from "../../federation/cloudflare-links";
 import { compareCloudflaredVersions, createCloudflaredReleaseCheck } from "../../federation/cloudflared-release";
 import { getCloudflareAccessSignIn } from "../../federation/cloudflare-access-sign-in";
+import { authorizeCloudflareAccount, setupClientId } from "../../federation/cloudflare-account-oauth";
 import { CloudflareSignInCancelledError } from "../../federation/cloudflare-access-oauth";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import { getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
@@ -53,6 +54,8 @@ const setup = new CloudflareSetupService({
 
 const log = getMainLogger("pwragent:federation-cloudflare");
 let busy = false;
+let authorization: AbortController | undefined;
+let gatewayProgress: string[] = [];
 
 /** The pane shows each failed check; the log keeps why, for a report after the fact. */
 function logFailedChecks(run: string, checks: CloudflareSetupStatus["checks"]): void {
@@ -106,7 +109,8 @@ async function describe(message?: string, options: { refreshConnector?: boolean 
   const gatewayConnection = await getDesktopFederationRuntime().cloudflareGatewayStatus(options.refreshConnector);
   return {
     ...status, connectorVersion, connectorUpdate, connectorHealth, gatewayListening, gatewayEnabled, gatewayConnection,
-    draft, signIn, clientConnection, signInPending,
+    draft, signIn, clientConnection, signInPending, gatewayProgress,
+    browserAuthorization: Boolean(setupClientId),
     ...(message ? { message } : {}),
   };
 }
@@ -140,6 +144,13 @@ export function registerCloudflareSetupIpc(): void {
   ipcMain.handle(FEDERATION_CLOUDFLARE_SETUP_CHANNEL, async (_event, request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
     if (!request || typeof request !== "object") throw new Error("Invalid Cloudflare setup request.");
     if (request.action === "status") return describe(undefined, { refreshConnector: request.refresh === true });
+    if (request.action === "gateway-progress") {
+      return { connected: false, connectorRunning: false, connectorInstalled: false, clients: [], gatewayProgress };
+    }
+    if (request.action === "cancel-authorization") {
+      authorization?.abort();
+      return describe();
+    }
     if (request.action === "connect-status") return connectStatus();
     // Outside the latch: it exists to release a sign-in that holds it.
     if (request.action === "cancel-sign-in") {
@@ -180,8 +191,29 @@ export function registerCloudflareSetupIpc(): void {
         case "connect-dismiss":
         case "connect-approve":
         case "connect-revoke":
+          if (request.action === "connect-pair" || request.action === "connect-approve") setup.requirePhonePairingAllowed();
           await getManagedConnect().run(request);
           return connectStatus();
+        case "authorize-account": {
+          authorization = new AbortController();
+          try {
+            const token = await authorizeCloudflareAccount(openExternal, authorization.signal);
+            await setup.connect(token, "", "", "oauth", authorization.signal);
+          } finally {
+            authorization = undefined;
+          }
+          break;
+        }
+        case "account-token-link":
+          await openExternal(cloudflareAccountTokenUrl(request.gate === "mtls"));
+          break;
+        case "select-zone":
+          await setup.selectZone(request.key);
+          break;
+        case "plan-gateway": {
+          const gatewayPlan = await setup.planGateway(request.hostname, request.emails);
+          return { ...await describe(), gatewayPlan };
+        }
         case "token-link": {
           const current = await loadCloudflareSetup().catch(() => undefined);
           const draft = await loadCloudflareSetupDraft().catch(() => undefined);
@@ -200,10 +232,12 @@ export function registerCloudflareSetupIpc(): void {
         case "connect": await setup.connect(request.token, request.accountId, request.zoneId, request.gate); break;
         case "disconnect": setup.disconnect(); break;
         case "provision":
+          gatewayProgress = [];
           // The renderer has saved the listener config; wait for runtime ownership
           // instead of racing the asynchronous settings-change subscription.
           await getDesktopFederationRuntime().restart();
-          await setup.provision(request.hostname, request.listenPort, request.gate, request.emails);
+          await setup.provision(request.hostname, request.listenPort, request.gate, request.emails,
+            step => { gatewayProgress.push(step); }, request.reviewedTeamDomain);
           // The setup record now holds everything the draft did.
           await saveCloudflareSetupDraft({});
           break;
@@ -392,5 +426,6 @@ export function registerCloudflareSetupIpc(): void {
 }
 
 export function disposeCloudflareSetupIpc(): void {
+  authorization?.abort();
   ipcMain.removeHandler(FEDERATION_CLOUDFLARE_SETUP_CHANNEL);
 }
