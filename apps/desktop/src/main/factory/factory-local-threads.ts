@@ -226,6 +226,13 @@ export interface FactoryLocalItemsPorts {
   readContinuationRecord?: (backend: AppServerBackendKind, threadId: string) => FactoryThreadContinuationRecord | undefined;
   listOpenThreadTodos?: (identity: { backend: AppServerBackendKind; threadId: string }) => readonly ThreadTodo[];
   readRepoWorkflow?: (projectKey: string) => { name?: string; steps: FactoryWorkflowStep[] } | undefined;
+  /** Reuse the owner scheduler's observation for this exact checkout, base and head.
+   * Missing evidence is a hold, never permission to use the editor's merge base. */
+  readLaunchBase?: (cwd: string, projectKey: string, baseBranch: string, headOid: string) => Promise<{
+    baseTipCommit: string;
+    baseAheadCommitCount: number;
+    baseBehindCommitCount: number;
+  } | undefined>;
   readDeliveryRemoteName?: (cwd: string, projectKey: string) => Promise<string | undefined> | string | undefined;
   readDeliveryBaseBranch?: (projectKey: string) => string | undefined;
   localBaseRef?: (projectKey: string) => string | undefined;

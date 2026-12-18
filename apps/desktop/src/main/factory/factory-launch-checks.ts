@@ -14,6 +14,7 @@ export interface FactoryCheckTarget {
   branch?: string;
   baseBranch: string;
   baseOid: string;
+  signal?: AbortSignal;
 }
 
 export interface FactoryCheckOutput {
@@ -24,7 +25,7 @@ export interface FactoryCheckOutput {
 
 export interface FactoryCheckPorts {
   inspect: (target: FactoryCheckTarget) => Promise<string[][]>;
-  run: (cwd: string, args: string[]) => Promise<FactoryCheckOutput>;
+  run: (cwd: string, args: string[], signal?: AbortSignal) => Promise<FactoryCheckOutput>;
 }
 
 /** These messages are metadata suitable for the workflow log. */
