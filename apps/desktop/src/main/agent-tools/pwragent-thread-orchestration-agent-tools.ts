@@ -1,6 +1,7 @@
 import { readThreadFiles, threadFilesSchema } from "./thread-file-arguments";
 import { isModelOptionSelections } from "@pwragent/shared/model-option-selections";
 import { modelOptionsSchema } from "./model-options-schema";
+import type { QueueReceipt } from "@pwragent/shared/contracts/agent";
 import type {
   AppServerThreadMessageOrigin,
   AppServerTurnInputItem,
@@ -88,13 +89,12 @@ export type PwrAgentFederatedThreadMessageRequest = {
   sandbox?: string;
 };
 
-export type PwrAgentFederatedThreadMessageResult = {
+export type PwrAgentFederatedThreadMessageResult = QueueReceipt & {
   turnError?: import("@pwragent/shared/turn-error").ThreadTurnError;
   backend: SendMessageToThreadToolArgs["backend"];
   threadId: SendMessageToThreadToolArgs["threadId"];
   turnId: string;
   queueStatus?: "queued";
-  queueEntryId?: string;
   title?: string;
   instanceId: string;
   instanceLabel: string;
@@ -116,7 +116,7 @@ export type PwrAgentFederatedThreadControlRequest = {
   messageOrigin?: AppServerThreadMessageOrigin;
 };
 
-export type PwrAgentFederatedThreadControlResult = {
+export type PwrAgentFederatedThreadControlResult = QueueReceipt & {
   backend: StopThreadToolArgs["backend"];
   threadId: StopThreadToolArgs["threadId"];
   turnId: string;
@@ -236,9 +236,9 @@ function descriptionForOperation(
     case "move_thread_workspace":
       return "Move the current thread workspace after this turn ends. Use direction=to-project with targetPath to adopt an existing Git checkout or worktree, including one managed by another agent. Files and branches stay in place, and adopted worktrees are preserved on thread archive. Default Access requires confirmation for an untrusted destination. Omit direction to create an isolated new worktree from the current checkout or worktree. Dirty non-ignored changes move with the thread. A previous worktree this thread owns is archived with a checkpoint. Pass baseRef, such as origin/main, to start fresh instead. A fresh move takes no changes and leaves the old workspace untouched. Archiving a Codex thread later removes an old worktree it owns. Pass sourcePath if that source is unclear. Do not create a child thread. After success, stop work and end the turn. PwrAgent updates cwd, reconnects ACP when necessary, and starts a continuation. Check pendingWorkspaceMoves only after the turn.";
     case "send_message_to_thread":
-      return "Prefer steer_thread. A turnError means the accepted turn already failed. Pending messages are delivered together with separate sender, time and queue entries. Use delivery=new_turn for a distinct turn. Replace your own pending entry with replaceQueueEntryId and a complete prompt. Dispatch prevents replacement. Find targets with search_threads. Return threadLink verbatim.";
+      return "Prefer steer_thread. A turnError means the accepted turn already failed. Pending messages are delivered together with separate sender, time and queue entries. Use delivery=new_turn for a distinct turn. Use get_thread_status on the local target for thread.pendingMessages. Replace one of yours with replaceQueueEntryId and a complete prompt before dispatch. Find targets with search_threads. Return threadLink verbatim.";
     case "steer_thread":
-      return "Message another unarchived thread at the next tool boundary, or starts one turn if idle. Pending messages are delivered together with sender and time. Reuse requestId only for identical retries. Use stop_thread to interrupt.";
+      return "Request delivery at another unarchived thread's next tool boundary. This starts one turn if idle. Compatible pending messages are delivered together with sender and time. A queued result awaits delivery, possibly behind Auto-fix or earlier tasks. Replace that queueEntryId via send_message_to_thread. Reuse requestId only for identical retries. Use stop_thread to interrupt.";
     case "stop_thread":
       return "Stop the active turn on another PwrAgent thread immediately. Use this only for an urgent interruption. This tool interrupts the backend and does not queue text. The owner rejects a stale expectedTurnId. Pass instanceId when known. Set includeRemote=false for local resolution. Reuse requestId only to retry the same stop. This thread cannot stop itself.";
     case "start_review":

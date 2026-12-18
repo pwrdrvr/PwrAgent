@@ -340,14 +340,24 @@ export type ContinueThreadEnvironmentStartupResponse = Pick<
   "backend" | "threadId" | "turnId" | "scheduledAction" | "turnStartFailure"
 >;
 
-export type StartTurnResponse = {
+/** Admission snapshot. Position is one-based, including paused rows. */
+export type QueueReceipt = {
+  queueEntryId?: string;
+  /** One-based FIFO slot, including paused entries. */
+  position?: number;
+  /** Composer place when paused or hidden predecessors make it differ from the FIFO slot. */
+  sendPosition?: number;
+  queueBlocker?: "review_auto_fix" | "earlier_turn" | "active_turn" | "held" | "paused"
+    | "provider_capacity" | "dispatch_in_flight" | "dispatch_suspended";
+};
+
+export type StartTurnResponse = QueueReceipt & {
   /** Accepted, but failed before dispatch returned. */
   turnError?: import("../turn-error").ThreadTurnError;
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
   turnId: string;
   queueStatus?: "started" | "queued";
-  queueEntryId?: string;
   /** Owner-clock creation time for ordering queue state against snapshots. */
   queueEntryCreatedAt?: number;
 };
@@ -582,7 +592,7 @@ export type ControlActiveTurnErrorCode =
   | "provider_automation_restricted";
 
 export type ControlActiveTurnResponse =
-  | {
+  | (QueueReceipt & {
       ok: true;
       backend: AppServerBackendKind;
       threadId: ThreadIdentifier;
@@ -590,7 +600,7 @@ export type ControlActiveTurnResponse =
       turnId: string;
       disposition: "interrupted" | "queued" | "steered";
       idempotentReplay?: boolean;
-    }
+    })
   | {
       ok: false;
       backend: AppServerBackendKind;

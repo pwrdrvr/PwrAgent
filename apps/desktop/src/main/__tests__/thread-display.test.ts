@@ -163,6 +163,26 @@ it("defers completed provider activity bodies only for a viewer that can resolve
   expect(projectedEdits).toMatchObject({ detailsRef: { entryId: activity.id }, details: [{ command: { output: undefined } }, { fileDiff }] });
 });
 
+it.each(["send_message_to_thread", "steer_thread"])("keeps the live %s receipt intact on deferred replay", (tool) => {
+  const data = snapshot(0);
+  const command = {
+    rawCommand: `pwragent/${tool}`,
+    displayCommand: JSON.stringify({ threadId: "worker", prompt: "Check each task. ".repeat(200) }),
+    output: JSON.stringify({ threadId: "worker", disposition: "queued", position: 2, queueBlocker: "review_auto_fix" }),
+  };
+  data.replay.entries = [{
+    type: "activity", id: "activity-receipt", summary: tool, status: "completed", itemIds: ["call"],
+    turn: { id: "turn", status: "completed" },
+    details: [{ id: "call", kind: "command", label: tool, status: "completed", command }],
+  }];
+  const project = (deferActivityDetails: boolean) => projectThreadDisplay(data, {
+    threadId: "fixture", display: { resource: "transcript", deferActivityDetails },
+  }).replay.entries[0];
+  const live = project(false);
+  expect(live).toMatchObject({ details: [{ command }] });
+  expect(project(true)).toEqual(live);
+});
+
 it("bounds collapsed failure diagnostics and references only omitted bodies", () => {
   const data = snapshot(0);
   const failure = (output: string, displayCommand = "test") => ({

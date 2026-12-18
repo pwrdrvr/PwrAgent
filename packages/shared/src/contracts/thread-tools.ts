@@ -1031,6 +1031,13 @@ export type ThreadStatusInspectionSummary = ThreadInspectionSummary & {
   status?: AppServerThreadStatus;
   queuedExecutionMode?: ThreadExecutionMode;
   queuedExecutionModeAt?: number;
+  /** Only this calling thread's replaceable messages in the local owner's FIFO. */
+  pendingMessages?: Array<import("./agent").QueueReceipt & {
+    queueEntryId: string;
+    position: number;
+    createdAt: number;
+    promptPreview: string;
+  }>;
   pendingHandoffs?: PendingThreadHandoffSummary[];
   pendingWorkspaceMoves?: PendingThreadWorkspaceMoveSummary[];
   /** Requests the operator has yet to answer. `message` only on the asker's own thread. */

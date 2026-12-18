@@ -10,7 +10,7 @@ import type {
   ThreadExecutionMode,
   ThreadIdentifier,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { AppServerCollaborationModeRequest } from "@pwragent/shared/contracts/agent";
+import type { AppServerCollaborationModeRequest, QueueReceipt } from "@pwragent/shared/contracts/agent";
 import type { ProjectHeldWakeupSource } from "@pwragent/shared/project-forge-automation";
 import type { ProviderConcurrencyWaitState } from "@pwragent/shared/provider-automation-policy";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
@@ -38,6 +38,8 @@ export type ThreadTurnQueueEntry = {
   turnInputSource?: TurnInputSource;
   messageOrigin?: AppServerThreadMessageOrigin;
   delivery?: "queued-steer";
+  /** An operator edit leaves attribution intact but retires the sender's edit rights. */
+  operatorEdited?: true;
   agentMessages?: QueuedAgentMessage[];
   agentMessageOrigins?: AppServerThreadMessageOrigin[];
   input: AppServerTurnInputItem[];
@@ -111,7 +113,7 @@ type QueuedAgentMessage = {
   input: AppServerTurnInputItem[];
   origin?: AppServerThreadMessageOrigin;
   receivedAt: number;
-  /** The sender's handle survives peer edits only while this contribution waits. */
+  /** Legacy checkpoint metadata. A shared batch cannot be replaced by one sender. */
   replacementHandle?: string;
 };
 
@@ -129,6 +131,8 @@ export type ThreadTurnQueueSubmissionResult =
     }
   | {
       status: "queued";
+      sendPosition?: number;
+      queueBlocker?: QueueReceipt["queueBlocker"];
       entry: ThreadTurnQueueEntry;
       position: number;
     };
@@ -579,6 +583,21 @@ function combineQueuedDelivery(members: readonly ThreadTurnQueueEntry[]): Thread
   };
 }
 
+// Goal activations occupy a FIFO slot but appear only on the goal, never in the composer.
+const GOAL_ACTIVATION_PREFIX = "codex-goal:";
+
+export function createGoalActivationEntryId(): string {
+  return `${GOAL_ACTIVATION_PREFIX}${randomUUID()}`;
+}
+
+export function isGoalActivationEntry(entryId?: string): boolean {
+  return entryId?.startsWith(GOAL_ACTIVATION_PREFIX) === true;
+}
+
+function skipsComposerPosition(entry: ThreadTurnQueueEntry): boolean {
+  return Boolean(entry.paused) || isGoalActivationEntry(entry.id);
+}
+
 /** Whether the FIFO holds an entry that dispatch would start. */
 function hasWaitingEntry(queue: readonly ThreadTurnQueueEntry[]): boolean {
   return queue.some((entry) => !entry.paused);
@@ -592,6 +611,20 @@ function nextWaitingIndex(queue: readonly ThreadTurnQueueEntry[]): number {
 class ThreadTurnFifo {
   readonly entries: ThreadTurnQueueEntry[] = [];
   private readonly idCounts = new Map<string, number>();
+  private skippedCount = 0;
+
+  /** Tail admissions need no scan of the messages ahead of them. */
+  skippedBefore(index: number): number {
+    if (!this.skippedCount || index === this.entries.length - 1) return this.skippedCount;
+    let count = 0;
+    for (let i = 0; i < index; i++) if (skipsComposerPosition(this.entries[i]!)) count++;
+    return count;
+  }
+
+  updatePause(index: number, entry: ThreadTurnQueueEntry): void {
+    this.skippedCount += Number(skipsComposerPosition(entry)) - Number(skipsComposerPosition(this.entries[index]!));
+    this.entries[index] = entry;
+  }
 
   has(id: string): boolean {
     return this.idCounts.has(id);
@@ -599,12 +632,14 @@ class ThreadTurnFifo {
 
   insert(entry: ThreadTurnQueueEntry, index = this.entries.length): void {
     this.entries.splice(index, 0, entry);
+    if (skipsComposerPosition(entry)) this.skippedCount++;
     this.idCounts.set(entry.id, (this.idCounts.get(entry.id) ?? 0) + 1);
   }
 
   remove(index: number, count: number): ThreadTurnQueueEntry[] {
     const removed = this.entries.splice(index, count);
     for (const entry of removed) {
+      if (skipsComposerPosition(entry)) this.skippedCount--;
       const remaining = this.idCounts.get(entry.id)! - 1;
       if (remaining === 0) this.idCounts.delete(entry.id);
       else this.idCounts.set(entry.id, remaining);
@@ -1209,6 +1244,87 @@ export class ThreadTurnQueue {
     });
   }
 
+  /** A monitor that needs a new reservation must start a delivery of its own. */
+  private firstDeliverySize(queue: readonly ThreadTurnQueueEntry[], index: number): number {
+    const window = queue.slice(index, index + COMBINED_DELIVERY_MAX_MESSAGES);
+    const plannedSize = planQueuedDeliveries(window, { maxGroups: 1 })[0]?.entryIds.length ?? 1;
+    const needsSlot = this.options.needsFreshDispatchSlot;
+    if (needsSlot && plannedSize > 1) {
+      for (let i = 0; i < plannedSize; i++) {
+        if (needsSlot(window[i]!)) return Math.max(1, i);
+      }
+    }
+    return plannedSize;
+  }
+
+  /** Project the same first delivery as startNext. All sender rows share
+   * its gates, even when an operator task separates two agent messages. */
+  private queueBlockers(queue: readonly ThreadTurnQueueEntry[]) {
+    const first = nextWaitingIndex(queue);
+    const head = queue[first];
+    const gate = (): QueueReceipt["queueBlocker"] => {
+      if (!head) return undefined;
+      if (head.manualReleaseRequired) return "held";
+      if (this.hasActiveReviewAutoFix(head)) return "review_auto_fix";
+      if (this.isDispatchSuspended(head) || this.isDispatchHeld(head)) return "dispatch_suspended";
+      if (this.hasDispatchInFlight(head)) return "dispatch_in_flight";
+      const scheduler = this.options.providerConcurrency;
+      if (scheduler ? scheduler.waitStateForEntry(head.id) : head.concurrencyWait) return "provider_capacity";
+      if ((this.runningEntries.has(this.keyFor(head)) || this.options.hasActiveTurn?.(head))
+        && !(head.delivery === "queued-steer" && this.options.canSteerThread?.(head))) return "active_turn";
+      return undefined;
+    };
+    const blocker = gate();
+    const count = head ? this.firstDeliverySize(queue, first) : 0;
+    return (entry: ThreadTurnQueueEntry, index: number): QueueReceipt["queueBlocker"] => {
+      if (entry.paused) return "paused";
+      if (entry.manualReleaseRequired) return "held";
+      if (index >= first + count && (!blocker || blocker === "active_turn" || blocker === "provider_capacity")) {
+        return "earlier_turn";
+      }
+      return blocker;
+    };
+  }
+
+  queueReceipt(entry: ThreadTurnQueueEntry, admittedPosition?: number): QueueReceipt {
+    const fifo = this.queuedEntries.get(this.keyFor(entry));
+    if (!fifo) return { queueEntryId: entry.id };
+    const queue = fifo.entries;
+    const index = admittedPosition && queue[admittedPosition - 1]?.id === entry.id
+      ? admittedPosition - 1
+      : queue.findIndex(row => row.id === entry.id);
+    const current = queue[index];
+    if (!current) return { queueEntryId: entry.id };
+    const queueBlocker = this.queueBlockers(queue)(current, index);
+    const skipped = skipsComposerPosition(current) ? 0 : fifo.skippedBefore(index);
+    return {
+      queueEntryId: entry.id, position: index + 1,
+      ...(skipped ? { sendPosition: index + 1 - skipped } : {}),
+      ...(queueBlocker ? { queueBlocker } : {}),
+    };
+  }
+
+  /** Recovery is keyed by the sending thread, never its transient turn or tool call. */
+  pendingAgentMessages(
+    target: Pick<ThreadTurnQueueEntry, "backend" | "threadId">,
+    sender: NonNullable<AppServerThreadMessageOrigin["sourceThread"]>,
+  ) {
+    const queue = this.queuedEntries.get(this.keyFor(target))?.entries ?? [];
+    const blockerFor = this.queueBlockers(queue);
+    let skipped = 0;
+    return queue.flatMap((entry, index) => {
+      if (skipsComposerPosition(entry)) skipped++;
+      if (entry.messageOrigin?.kind !== "agent" || !sentBy(entry.messageOrigin.sourceThread, sender)
+        || entry.messageOrigin.operatorApproved || entry.operatorEdited || entry.agentMessageOrigins || entry.agentMessages) return [];
+      const queueBlocker = blockerFor(entry, index);
+      return [{
+        entry, position: index + 1,
+        ...(skipped && !entry.paused ? { sendPosition: index + 1 - skipped } : {}),
+        ...(queueBlocker ? { queueBlocker } : {}),
+      }];
+    });
+  }
+
   hasQueuedEntry(params: { backend: AppServerBackendKind; threadId: ThreadIdentifier; queueEntryId: string }): boolean {
     return this.queuedEntries.get(this.keyFor(params))?.has(params.queueEntryId) ?? false;
   }
@@ -1249,8 +1365,9 @@ export class ThreadTurnQueue {
     return this.admissions.size > 0 || this.steerPreflights.size > 0 || this.runningEntries.size > 0;
   }
 
-  cancelEntry(entryId: string, reason?: string, options?: { retainQueueHold?: boolean }): ThreadTurnQueueEntry | undefined {
+  cancelEntry(entryId: string, reason?: string, options?: { retainQueueHold?: boolean; replacementId?: string }): ThreadTurnQueueEntry | undefined {
     for (const [key, fifo] of this.queuedEntries) {
+      if (!fifo.has(entryId)) continue;
       const queue = fifo.entries;
       const index = queue.findIndex((entry) => entry.id === entryId);
       if (index === -1) continue;
@@ -1258,7 +1375,8 @@ export class ThreadTurnQueue {
       const hadQueueHold = this.heldQueues.has(key);
       const [entry] = fifo.remove(index, 1);
       this.heldAdmissionReasons.delete(entryId);
-      this.options.providerConcurrency?.cancelWait(entryId);
+      if (options?.replacementId) this.options.providerConcurrency?.replaceWait(entryId, options.replacementId);
+      else this.options.providerConcurrency?.cancelWait(entryId);
       if (queue.length === 0) this.queuedEntries.delete(key);
       if (!options?.retainQueueHold) this.dropSpentHold(key);
       const droppedHold = hadQueueHold && !this.heldQueues.has(key);
@@ -1347,7 +1465,9 @@ export class ThreadTurnQueue {
     return await this.withDispatchSuspended(found.entry, () => {
       // The suspension waited for earlier edits; any of them can have
       // started or cancelled this entry.
-      const queue = this.queuedEntries.get(found.key)?.entries ?? [];
+      const fifo = this.queuedEntries.get(found.key);
+      if (!fifo) return { disposition: "not_found", entryId };
+      const queue = fifo.entries;
       const index = queue.findIndex((entry) => entry.id === entryId);
       const entry = queue[index];
       if (!entry) return { disposition: "not_found", entryId };
@@ -1378,7 +1498,7 @@ export class ThreadTurnQueue {
           ? this.heldByQueue(found.key, { ...released, pauseRevision })
           : { ...rest, pauseRevision };
       const next = this.holdForQuota(found.key, updated);
-      queue[index] = next;
+      fifo.updatePause(index, next);
       return { disposition: "updated", entryId, entry: next };
     });
   }
@@ -1430,6 +1550,7 @@ export class ThreadTurnQueue {
             },
           },
         } : {}),
+        ...(!sourceTurn && current.messageOrigin?.kind === "agent" ? { operatorEdited: true as const } : {}),
         // An operator edit replaces the complete batch. Do not subsequently
         // rebuild it from stale per-sender input when another message arrives.
         ...(current.agentMessages ? { agentMessages: undefined } : {}),
@@ -1445,34 +1566,53 @@ export class ThreadTurnQueue {
     input: AppServerTurnInputItem[],
     sender: NonNullable<AppServerThreadMessageOrigin["sourceThread"]>,
     origin?: AppServerThreadMessageOrigin,
+    beforeRetire?: (replacement: ThreadTurnQueueEntry) => void,
   ): Promise<ThreadTurnQueueEntry | undefined> {
-    const found = this.findQueuedEntry(entryId, sender);
+    const found = this.findQueuedEntry(entryId);
     if (!found) return undefined;
     return await this.withDispatchSuspended(found.entry, async () => {
       this.assertAdmission();
-      const current = this.findQueuedEntry(entryId, sender);
+      const current = this.findQueuedEntry(entryId);
       // A batch restored from an older build's restart save (#2530) reads
       // and dispatches as it was, but no sender edits it: its id covers
       // other senders' input (#3568).
-      if (!current || this.closed || current.entry.agentMessageOrigins) return undefined;
+      if (!current || this.closed || current.entry.agentMessageOrigins || current.entry.agentMessages
+        || current.entry.operatorEdited) return undefined;
       const entry = current.entry;
       if (entry.messageOrigin?.kind !== "agent" || !sentBy(entry.messageOrigin.sourceThread, sender)) return undefined;
       // The operator approved the text they saw. A replacement can neither
       // take that approval nor add it.
-      if (origin && Boolean(origin.operatorApproved) !== Boolean(entry.messageOrigin.operatorApproved)) return undefined;
+      if (Boolean(origin?.operatorApproved) !== Boolean(entry.messageOrigin.operatorApproved)) return undefined;
+      if (origin && (origin.kind !== "agent" || !sentBy(origin.sourceThread, sender))) return undefined;
       const { id: _oldId, createdAt: _oldCreatedAt, title: _staleTitle, ...rest } = entry;
       const replacement = {
         ...rest,
         id: `thread-turn:${randomUUID()}`,
+        createdAt: this.now(),
         input: structuredClone(input),
         messageOrigin: structuredClone(origin ?? entry.messageOrigin),
       };
+      // Transfer an existing checkpoint before retiring its identity. A
+      // storage failure leaves the original waiting and retryable.
+      beforeRetire?.(replacement);
       // Retire the immutable acceptance before admitting changed input. Keep
       // the FIFO's independent holds through this synchronous empty boundary.
-      this.cancelEntry(entry.id, "Replaced before dispatch", { retainQueueHold: true });
-      if (this.closed) { this.dropSpentHold(current.key); return undefined; }
-      const result = await this.submit(replacement, { queueIndex: current.position - 1 });
-      return result.entry;
+      // Cancellation observers may synchronously retire earlier rows. Count
+      // surviving predecessors so later work cannot jump the replacement.
+      const before = this.queuedEntries.get(current.key)!.entries.slice(0, current.position - 1);
+      try {
+        this.cancelEntry(entry.id, "Replaced before dispatch", { retainQueueHold: true, replacementId: replacement.id });
+        if (this.closed) { this.dropSpentHold(current.key); return undefined; }
+        const fifo = this.queuedEntries.get(current.key);
+        const queueIndex = before.filter(row => fifo?.has(row.id)).length;
+        const result = await this.submit(replacement, { queueIndex });
+        return result.entry;
+      } finally {
+        // A synchronous shutdown can interrupt the handoff between IDs.
+        if (!this.queuedEntries.get(current.key)?.has(replacement.id)) {
+          this.options.providerConcurrency?.cancelWait(replacement.id);
+        }
+      }
     });
   }
 
@@ -2005,13 +2145,7 @@ export class ThreadTurnQueue {
     // The head and the agent messages waiting right behind it that can share
     // its delivery. The head starts its own group: everything before it is
     // paused, and a paused row ends a run.
-    const window = queue.slice(index, index + COMBINED_DELIVERY_MAX_MESSAGES);
-    const plannedSize = planQueuedDeliveries(window, { maxGroups: 1 })[0]?.entryIds.length ?? 1;
-    const freshSlotIndex = this.options.needsFreshDispatchSlot
-      ? window.slice(0, plannedSize).findIndex(this.options.needsFreshDispatchSlot)
-      : -1;
-    const size = freshSlotIndex < 0 ? plannedSize : Math.max(1, freshSlotIndex);
-    const removed = fifo.remove(index, size);
+    const removed = fifo.remove(index, this.firstDeliverySize(queue, index));
     for (const entry of removed) {
       this.options.providerConcurrency?.cancelWait(entry.id);
     }
@@ -2414,20 +2548,15 @@ export class ThreadTurnQueue {
     return fifo;
   }
 
-  private findQueuedEntry(entryId: string, sender?: NonNullable<AppServerThreadMessageOrigin["sourceThread"]>): {
+  private findQueuedEntry(entryId: string): {
     entry: ThreadTurnQueueEntry;
     key: string;
     position: number;
   } | undefined {
     for (const [key, fifo] of this.queuedEntries) {
-      // A sender can also name a replacement handle inside a queued message.
-      if (!sender && !fifo.has(entryId)) continue;
+      if (!fifo.has(entryId)) continue;
       const queue = fifo.entries;
-      const index = queue.findIndex((entry) => entry.id === entryId || (sender && entry.agentMessages?.some(message => {
-        const source = message.origin?.sourceThread;
-        return message.replacementHandle === entryId && source?.backend === sender.backend
-          && source.threadId === sender.threadId && source.instanceId === sender.instanceId;
-      })));
+      const index = queue.findIndex((entry) => entry.id === entryId);
       const entry = queue[index];
       if (index >= 0 && entry) {
         return { entry, key, position: index + 1 };

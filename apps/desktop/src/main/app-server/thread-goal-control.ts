@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import {
   validateThreadGoalObjective,
   type ThreadGoalRequest,
@@ -6,7 +5,12 @@ import {
   type ThreadGoalView,
 } from "@pwragent/shared/contracts/thread-goal";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
-import { ThreadTurnQueueDispatchCancelled, type ThreadTurnQueueReleaseResult } from "@pwragent/owner-core/thread-turn-queue";
+import {
+  createGoalActivationEntryId,
+  isGoalActivationEntry,
+  ThreadTurnQueueDispatchCancelled,
+  type ThreadTurnQueueReleaseResult,
+} from "@pwragent/owner-core/thread-turn-queue";
 
 export type ThreadGoalGate = "message" | "lock" | "stop" | "hibernate" | "drift" | "turn-control";
 
@@ -14,12 +18,6 @@ export type ThreadGoalAdmissionGuard<T> = {
   canAdmit: () => boolean | Promise<boolean>;
   refused: T;
 };
-
-const ACTIVATION_PREFIX = "codex-goal:";
-
-export function isGoalActivationEntry(entryId?: string): boolean {
-  return entryId?.startsWith(ACTIVATION_PREFIX) === true;
-}
 
 type GoalControl = {
   goal?: ThreadGoalView | null;
@@ -196,7 +194,7 @@ export class ThreadGoalControl {
             control.goal = null;
           }
           control.goal = await this.ports.set(threadId, "paused", action === "set" ? objective : undefined);
-          activation = { entryId: `${ACTIVATION_PREFIX}${randomUUID()}`, queued: false, clearOnCancel };
+          activation = { entryId: createGoalActivationEntryId(), queued: false, clearOnCancel };
           control.activation = activation;
           return this.state(control);
         } catch (error) {
