@@ -802,7 +802,7 @@ jobs:
       - name: Verify the unit slice completed
         id: unit-completion
         if: steps.unit-tests.outcome == 'success'
-        run: node scripts/ci/run-retry-failures.mjs unit-verify
+        run: node scripts/ci/run-retry-failures.mjs unit-verify linux-${{ matrix.lane }}
 
       - name: Retry failed unit tests
         id: unit-retry
@@ -811,7 +811,17 @@ jobs:
           # Keep the same accounting on the retry so a budget mismatch still fails.
           PWRAGENT_DEV_SQLITE_WRITE_METRICS: ${{ github.event_name == 'pull_request' && '1' || '' }}
           PWRAGENT_DEV_SQLITE_WRITE_METRICS_FILE: ${{ github.event_name == 'pull_request' && format('{0}/.local/ci/sqlite-writes/retry.jsonl', github.workspace) || '' }}
-        run: pnpm exec node scripts/ci/run-retry-failures.mjs unit
+        run: pnpm exec node scripts/ci/run-retry-failures.mjs unit linux-${{ matrix.lane }}
+
+      - name: Publish unit lane result
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-replay-linux-${{ matrix.lane }}
+          path: .local/ci/retry/linux-${{ matrix.lane }}.json
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
       - name: Record retry slice
         if: ${{ !cancelled() && always() }}
@@ -875,6 +885,35 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  replay-linux:
+    needs: [test, pr-test-impact-plan]
+    if: ${{ !cancelled() && needs.test.result == 'success' }}
+    uses: ./.github/workflows/unit-replay.yml
+    with:
+      platform: linux
+      lanes: >-
+        {"linux":${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_linux_lanes || '[1,2,3,4,5,6]' }}}
+
+  replay-macos:
+    needs: [test-macos, pr-test-impact-plan]
+    if: ${{ !cancelled() && needs.test-macos.result == 'success' }}
+    uses: ./.github/workflows/unit-replay.yml
+    with:
+      platform: macos
+      lanes: >-
+        {"macos":${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_macos_lanes || '[1,2,3,4,5,6]' }}}
+
+  replay-windows:
+    needs: [windows-desktop-main, windows-renderer-packages, pr-test-impact-plan]
+    if: >-
+      ${{ !cancelled() && (needs.windows-desktop-main.result == 'success' || needs.windows-renderer-packages.result == 'success') }}
+    uses: ./.github/workflows/unit-replay.yml
+    with:
+      platform: windows
+      lanes: >-
+        {"windows-main":${{ needs.windows-desktop-main.result == 'success' && (needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_windows_main_lanes || '[1,2,3,4]') || '[]' }},
+         "windows-renderer":${{ needs.windows-renderer-packages.result == 'success' && (needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_windows_renderer_lanes || '[1,2]') || '[]' }}}
+
   test-result:
     # Preserve the required `Test` status-check context while the work runs
     # as matrix lanes. `always()` is required so a failed lane reaches this
@@ -883,7 +922,8 @@ jobs:
     # in the step below rather than gating entry to the job.
     name: Test
     runs-on: ubuntu-latest
-    needs: [changes, pr-test-impact-plan, test, renderer-layout, ios]
+    needs: [changes, pr-test-impact-plan, test, renderer-layout, ios, test-macos, windows-desktop-main,
+            windows-renderer-packages, replay-linux, replay-macos, replay-windows]
     if: >-
       always() &&
       (needs.changes.outputs.code_impacting == 'true' || needs.changes.outputs.ios == 'true')
@@ -895,8 +935,19 @@ jobs:
           IOS_RESULT: ${{ needs.ios.result }}
           WORKSPACE_REQUIRED: ${{ needs.changes.outputs.code_impacting }}
           LAYOUT_RESULT: ${{ needs.renderer-layout.result }}
+          FULL_PLATFORMS: ${{ needs.changes.outputs.full_platforms }}
+          MACOS_NATIVE: ${{ needs.changes.outputs.macos_native }}
+          UNIT_MACOS_LANES: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_macos_lanes || '' }}
+          UNIT_WINDOWS_MAIN_LANES: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_windows_main_lanes || '' }}
+          UNIT_WINDOWS_RENDERER_LANES: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_windows_renderer_lanes || '' }}
           UNIT_LINUX_LANES: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_linux_lanes || '' }}
           TEST_RESULT: ${{ needs.test.result }}
+          LINUX_REPLAY: ${{ needs.replay-linux.result }}
+          MACOS_RESULT: ${{ needs.test-macos.result }}
+          MACOS_REPLAY: ${{ needs.replay-macos.result }}
+          WINDOWS_MAIN: ${{ needs.windows-desktop-main.result }}
+          WINDOWS_RENDERER: ${{ needs.windows-renderer-packages.result }}
+          WINDOWS_REPLAY: ${{ needs.replay-windows.result }}
         run: |
           set -euo pipefail
           if [[ "$IOS_REQUIRED" == "true" && "$IOS_RESULT" != "success" ]]; then
@@ -909,6 +960,40 @@ jobs:
           fi
           # Mirror results into the summary so the checks page names the failure.
           status=0
+          # A failed dependency can skip both a selected matrix and its replay.
+          # Only an explicit empty plan excuses a skip on an enabled platform.
+          require_selected() {
+            local group=$1 lanes=$2 result=$3
+            if [[ "$lanes" != "[]" && "$result" == "skipped" ]]; then
+              echo "::error::Selected $group unit shards were skipped."
+              status=1
+            fi
+          }
+          require_selected windows-main "$UNIT_WINDOWS_MAIN_LANES" "$WINDOWS_MAIN"
+          if [[ "$FULL_PLATFORMS" == "true" ]]; then
+            require_selected windows-renderer "$UNIT_WINDOWS_RENDERER_LANES" "$WINDOWS_RENDERER"
+          fi
+          if [[ "$FULL_PLATFORMS" == "true" || "$MACOS_NATIVE" == "true" ]]; then
+            require_selected macOS "$UNIT_MACOS_LANES" "$MACOS_RESULT"
+          fi
+          require_replay() {
+            local platform=$1 replay=$2 expected=skipped
+            shift 2
+            for result in "$@"; do
+              case "$result" in
+                success) expected=success ;;
+                skipped) ;;
+                *) echo "::error::$platform unit shards did not succeed ($result)."; status=1 ;;
+              esac
+            done
+            if [[ "$replay" != "$expected" ]]; then
+              echo "::error::$platform unit replay was $replay, expected $expected."
+              status=1
+            fi
+          }
+          require_replay Linux "$LINUX_REPLAY" "$TEST_RESULT"
+          require_replay macOS "$MACOS_REPLAY" "$MACOS_RESULT"
+          require_replay Windows "$WINDOWS_REPLAY" "$WINDOWS_MAIN" "$WINDOWS_RENDERER"
           if [[ "$LAYOUT_RESULT" == "success" ]]; then
             echo "- PASS \`Renderer layout (Chromium)\` shards" >> "$GITHUB_STEP_SUMMARY"
           else
@@ -1048,7 +1133,7 @@ jobs:
       - name: Verify the unit slice completed
         id: unit-completion
         if: steps.unit-tests.outcome == 'success'
-        run: node scripts/ci/run-retry-failures.mjs unit-verify
+        run: node scripts/ci/run-retry-failures.mjs unit-verify windows-main-${{ matrix.lane }}
 
       - name: Retry failed unit tests
         id: unit-retry
@@ -1059,7 +1144,17 @@ jobs:
           PWRAGENT_GIT_BUNDLE_HANDOFF_TRACE_DIR: ${{ github.workspace }}/.local/ci/git-bundle-handoff/retry
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: pnpm exec node scripts/ci/run-retry-failures.mjs unit
+        run: pnpm exec node scripts/ci/run-retry-failures.mjs unit windows-main-${{ matrix.lane }}
+
+      - name: Publish unit lane result
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-replay-windows-main-${{ matrix.lane }}
+          path: .local/ci/retry/windows-main-${{ matrix.lane }}.json
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
       - name: Record retry slice
         if: ${{ !cancelled() && always() }}
@@ -1148,12 +1243,22 @@ jobs:
       - name: Verify the unit slice completed
         id: unit-completion
         if: steps.unit-tests.outcome == 'success'
-        run: node scripts/ci/run-retry-failures.mjs unit-verify
+        run: node scripts/ci/run-retry-failures.mjs unit-verify windows-renderer-${{ matrix.lane }}
 
       - name: Retry failed unit tests
         id: unit-retry
         if: steps.unit-tests.outcome == 'failure'
-        run: pnpm exec node scripts/ci/run-retry-failures.mjs unit
+        run: pnpm exec node scripts/ci/run-retry-failures.mjs unit windows-renderer-${{ matrix.lane }}
+
+      - name: Publish unit lane result
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-replay-windows-renderer-${{ matrix.lane }}
+          path: .local/ci/retry/windows-renderer-${{ matrix.lane }}.json
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
       - name: Record retry slice
         if: ${{ !cancelled() && always() }}
@@ -1809,7 +1914,7 @@ jobs:
       - name: Verify the unit slice completed
         id: unit-completion
         if: steps.unit-tests.outcome == 'success'
-        run: node scripts/ci/run-retry-failures.mjs unit-verify
+        run: node scripts/ci/run-retry-failures.mjs unit-verify macos-${{ matrix.lane }}
 
       - name: Retry failed unit tests
         id: unit-retry
@@ -1818,7 +1923,17 @@ jobs:
           DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
           PWRAGENT_REQUIRE_ACTOOL: "1"
           PWRAGENT_GIT_BUNDLE_HANDOFF_TRACE_DIR: ${{ github.workspace }}/.local/ci/git-bundle-handoff/retry
-        run: pnpm exec node scripts/ci/run-retry-failures.mjs unit
+        run: pnpm exec node scripts/ci/run-retry-failures.mjs unit macos-${{ matrix.lane }}
+
+      - name: Publish unit lane result
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-replay-macos-${{ matrix.lane }}
+          path: .local/ci/retry/macos-${{ matrix.lane }}.json
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
       - name: Record retry slice
         if: ${{ !cancelled() && always() }}
