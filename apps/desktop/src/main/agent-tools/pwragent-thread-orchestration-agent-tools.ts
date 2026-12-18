@@ -238,7 +238,7 @@ function descriptionForOperation(
     case "send_message_to_thread":
       return "Prefer steer_thread. A turnError means the accepted turn already failed. Pending messages are delivered together with separate sender, time and queue entries. Use delivery=new_turn for a distinct turn. Use get_thread_status on the local target for thread.pendingMessages. Replace one of yours with replaceQueueEntryId and a complete prompt before dispatch. Find targets with search_threads. Return threadLink verbatim.";
     case "steer_thread":
-      return "Request guidance delivery to another thread. A queued result awaits delivery, including behind Auto-fix and earlier tasks. Replace that queueEntryId via send_message_to_thread. An idle target starts a turn. Reuse requestId only for identical retries. Use stop_thread to interrupt.";
+      return "Request delivery at another unarchived thread's next tool boundary. This starts one turn if idle. Compatible pending messages are delivered together with sender and time. A queued result awaits delivery, possibly behind Auto-fix or earlier tasks. Replace that queueEntryId via send_message_to_thread. Reuse requestId only for identical retries. Use stop_thread to interrupt.";
     case "stop_thread":
       return "Stop the active turn on another PwrAgent thread immediately. Use this only for an urgent interruption. This tool interrupts the backend and does not queue text. The owner rejects a stale expectedTurnId. Pass instanceId when known. Set includeRemote=false for local resolution. Reuse requestId only to retry the same stop. This thread cannot stop itself.";
     case "start_review":
