@@ -1,3 +1,4 @@
+import { writeDiagnostic } from "./fixtures/diagnostic-pipes";
 import { afterEach, describe, expect, inject, it, vi } from "vitest";
 import { chmod, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
@@ -319,12 +320,14 @@ describe("verified HTTP MCP over local IPC", () => {
     // A child can exit before Node delivers its last stderr bytes.
     child.exitCode = 1;
     child.emit("exit", child.exitCode);
-    child.stderr.end("MCP IPC: fixture verification failed\n");
+    const reason = writeDiagnostic(child.stderr, "MCP IPC: fixture verification failed é雪🚧");
+    const suffix = ".".repeat(1024);
+    child.stderr.end(suffix);
     // A readiness byte already in the pipe cannot revive the exited child.
     child.stdout.end(Buffer.from([1]));
     await new Promise<void>((resolve) => setImmediate(resolve));
     child.emit("close", child.exitCode);
-    expect(await outcome).toMatchObject({ message: "MCP IPC: fixture verification failed" });
+    expect(await outcome).toMatchObject({ message: (reason + suffix).slice(0, 1024) });
     expect(f.requests).toHaveLength(0);
   });
 

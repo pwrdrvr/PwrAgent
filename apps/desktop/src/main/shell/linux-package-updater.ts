@@ -192,8 +192,7 @@ export async function runElevatedPackageCommand(options: {
   options.onPhase(phase === "authorizing" ? { phase } : { phase: "installing" });
   let output = "";
   const splitters = { stdout: new OutputLineSplitter(), stderr: new OutputLineSplitter() };
-  const onChunk = (stream: "stdout" | "stderr", chunk: Buffer | string): void => {
-    const text = chunk.toString();
+  const onChunk = (stream: "stdout" | "stderr", text: string): void => {
     output = (output + text).slice(-OUTPUT_TAIL_BYTES);
     for (const line of splitters[stream].push(text)) {
       if (!line.trim()) continue;
@@ -227,8 +226,8 @@ export async function runElevatedPackageCommand(options: {
       settled = true;
       resolve(result);
     };
-    child.stdout?.on("data", (chunk: Buffer | string) => onChunk("stdout", chunk));
-    child.stderr?.on("data", (chunk: Buffer | string) => onChunk("stderr", chunk));
+    child.stdout?.setEncoding("utf8").on("data", (text: string) => onChunk("stdout", text));
+    child.stderr?.setEncoding("utf8").on("data", (text: string) => onChunk("stderr", text));
     child.once("error", (error) => {
       settle({ ok: false, message: describeSpawnFailure(spawnSpec, error) });
     });

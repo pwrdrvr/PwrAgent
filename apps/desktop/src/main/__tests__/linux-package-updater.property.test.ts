@@ -1,3 +1,4 @@
+import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
 import fc from "fast-check";
 import { DownloadedUpdateHelper } from "electron-updater/out/DownloadedUpdateHelper";
@@ -59,7 +60,7 @@ it.each([
 ])("stops and remains retryable after $name", async ({ code, stderr, error, message }) => {
   let outcome: Outcome = { code, stderr, error };
   const spawn = vi.fn((_file: string, _args: string[], _options: object) => {
-    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
     const { code: exitCode, stderr: diagnostic, error: launchError } = outcome;
     setImmediate(() => {
       if (launchError) {
