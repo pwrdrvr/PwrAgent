@@ -858,7 +858,7 @@ async function readNavigationQueryIndex(
           && navigationQueryEventRequiresRefresh(event.notification.method, event.notification.params))
         || (params.viewer && viewerEvent)) {
         navigationChanged = true;
-        reads.invalidate(key);
+        reads.invalidate(key, signal);
       }
     });
     // The pool owns this listener through its bounded completed reuse window.
