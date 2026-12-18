@@ -348,9 +348,23 @@ Use `agent_memory` with `{"scope":"project","action":"recall","query":"release s
 to search one authorized scope. The owner ranks index lines and notes with
 BM25, exact identifiers, recency, consultation frequency and pinned status.
 Read the full note with `read_note`. Dispatch and default search run offline.
-Only explicit search accepts an owner-injected local embedding service.
-The owner pins one space ID for the query and its bounded candidate batch,
-discards vectors after ranking and keeps lexical matches on failure.
+
+Selecting **Local** under Settings → AI Providers → Embeddings enables
+semantic ranking for task dispatch and explicit shared memory searches.
+Memory uses the owner service independently of the embedding tool grant.
+Off and hosted configurations stay lexical. The owner never sends memory
+to a hosted embedding provider. The private thread index is unchanged.
+
+Each search compares a query vector with the eligible notes in one scope.
+The owner encodes up to 16 documents per batch, using at most 2 KiB per
+note including the document prefix. A search has one 1.5 second embedding
+deadline. An unavailable encoder or a changed embedding space leaves the
+lexical results intact. Completed batches are reusable on the next search.
+The derived file `memory/vectors.json` contains document vectors keyed by
+scope, exact embedding space and a digest of the encoded input. It contains
+no query or note text. Treat this file as private. The owner ignores
+unmatched entries and rebuilds missing vectors on demand. Removing it
+does not affect Markdown, revisions, consolidation or undo.
 
 The optional usage section stores counts and last timestamps for note reads
 and selected excerpts. It contains no query text. Listing and previewing

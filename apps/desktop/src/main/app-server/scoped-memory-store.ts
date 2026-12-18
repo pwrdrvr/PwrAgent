@@ -8,7 +8,8 @@ import {
 import {
   consolidateMemory, protectedMemory, sanitizeMemory, type MemorySnapshot,
 } from "@pwragent/owner-core/memory-consolidation";
-import { recallMemory, type MemoryEmbeddingPort } from "@pwragent/owner-core/memory-recall";
+import { recallMemory, type MemoryDispatch, type MemoryEmbeddingPort } from "@pwragent/owner-core/memory-recall";
+import { memoryVectorIndex } from "./memory-vector-index";
 import { resolveActiveProfilePath } from "../profile";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { AgentMemoryError, directoryExists, parseMemoryArgs, readDocument, writeDocument } from "./agent-memory-store";
@@ -192,9 +193,13 @@ export class ScopedMemoryStore {
   constructor(
     private readonly root = resolveActiveProfilePath("state"),
     private readonly assertOwner: () => void = () => {},
-    private readonly embeddings?: MemoryEmbeddingPort,
+    private embeddings?: MemoryEmbeddingPort,
     private readonly ownsFeedback: () => boolean = () => true,
   ) {}
+
+  setEmbeddings(embeddings: MemoryEmbeddingPort) {
+    this.embeddings = embeddings;
+  }
 
   private async flush(key: string) {
     await locks.run(key, async () => {
@@ -242,7 +247,9 @@ export class ScopedMemoryStore {
     await this.flushAll();
   }
 
-  async access(target: Target, input: unknown, authorize: () => Promise<void>, operator = false, startup = false): Promise<AgentMemoryResult> {
+  async access(
+    target: Target, input: unknown, authorize: () => Promise<void>, operator = false, startup: boolean | MemoryDispatch = false,
+  ): Promise<AgentMemoryResult> {
     const args = operation(input);
     if (target.scope !== "role" && target.scope !== "project") invalid("Invalid memory scope.");
     const parts = [target.scope + "s", memorySegment(target.key), "memory"];
@@ -302,8 +309,12 @@ export class ScopedMemoryStore {
       };
       if (args.action === "list") return { noteIds: snapshot.notes.map((n) => n.id).sort() };
       if (args.action === "recall") {
-        const { content, hits } = await recallMemory(snapshot, args.query, Date.now(), startup, this.embeddings);
-        if (!startup) await authorize();
+        const vectors = directory && this.embeddings ? memoryVectorIndex(directory, async () => {
+          await authorize();
+          return await memoryDirectory(this.root, parts, false) === directory && this.ownsFeedback();
+        }) : undefined;
+        const { content, hits } = await recallMemory(snapshot, args.query, Date.now(), startup, this.embeddings, vectors);
+        if (!startup || this.embeddings) await authorize();
         record(hits, "recall");
         return document(key, "recall", content);
       }

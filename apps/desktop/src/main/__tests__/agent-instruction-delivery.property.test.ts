@@ -1,3 +1,6 @@
+import type { IncomingMessage } from "node:http";
+import { Readable } from "node:stream";
+import { createEmbeddingRuntime } from "../embeddings/embedding-runtime";
 import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
 import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { AssignedMemory } from "../assigned-agents/assigned-memory";
@@ -873,6 +876,29 @@ describe("the ACP instruction block", () => {
   });
 });
 
+function installLocalEncoder(registry: DesktopBackendRegistry) {
+  const encoded: string[] = [];
+  const { embeddings } = createEmbeddingRuntime({
+    readSettings: () => ({
+      provider: "local", endpoint: "http://127.0.0.1:8080/v1", model: "fixture", dimensions: 2,
+      queryPrefix: "query:", documentPrefix: "document:",
+    }),
+    readKeyRecords: () => [], keyPresent: () => false, resolveKey: async () => undefined, recordAuthError: () => {},
+    request: async (url, headers, body) => {
+      expect(url.pathname).toBe("/v1/embeddings");
+      expect(headers.Authorization).toBeUndefined();
+      const { input } = JSON.parse(body) as { input: string[] };
+      encoded.push(...input);
+      const data = input.map((value, index) => ({
+        index, embedding: value === "query:unrelated" ? [0, 1] : [1, 0],
+      }));
+      return Object.assign(Readable.from([Buffer.from(JSON.stringify({ data }))]), { statusCode: 200 }) as unknown as IncomingMessage;
+    },
+  });
+  registry.setMemoryEmbeddings(embeddings);
+  return encoded;
+}
+
 describe("Agent memory at the provider boundary", () => {
   it("passes each current Claude prompt to recall even when the same hook is reused", async () => {
     const read = vi.fn(async (_prompt?: string) => "context");
@@ -889,6 +915,7 @@ describe("Agent memory at the provider boundary", () => {
     const first = open();
     const started = await first.registry.startThread({ backend, cwd: root, agent: agent(FIRST) });
     const identity = { backend, threadId: started.threadId };
+    const encoded = installLocalEncoder(first.registry);
     const input = text("next work");
     const observe = () => backend === "codex"
       ? JSON.stringify(codexFrames("turn/start").at(-1))
@@ -914,7 +941,7 @@ describe("Agent memory at the provider boundary", () => {
         operation: { action: "read_note", noteId: "dispatch" } });
       if (!("revision" in read)) throw Error("Expected note");
       await first.registry.accessAgentMemorySettings({ ...identity, scope, operation: {
-        action: "write_note", noteId: "dispatch", revision: read.revision, content: "next work " + scope + "-recall",
+        action: "write_note", noteId: "dispatch", revision: read.revision, content: "assignment " + scope + "-recall",
       } });
     }
     await first.registry.accessAgentMemory(identity, { action: "write_index", content: "first-memory-fixture" });
@@ -944,6 +971,11 @@ describe("Agent memory at the provider boundary", () => {
     const next = await first.registry.startTurn({ ...identity, input });
     await vi.waitFor(() => expect(observe()).toContain("updated-role-fixture"));
     expect(observe()).toContain("project-fixture");
+    expect(observe()).toContain("role-recall");
+    expect(encoded.filter((v) => v.startsWith("document:")).sort()).toEqual([
+      "document:assignment project-recall", "document:assignment role-recall",
+    ]);
+    expect(encoded.filter((v) => v.startsWith("query:"))).toEqual(["query:next work", "query:unrelated", "query:next work"]);
     // A normal turn may itself resume the provider. An index edit may not
     // introduce an additional resume, launch or session load.
     reloads().forEach((count, i) => expect(count - baseline[i]!).toBeLessThanOrEqual(baseline[i]! - before[i]!));
@@ -1120,6 +1152,7 @@ it("resolves isolated workers by owner assignment and enforces role and project 
   const other = store.upsert({ ...def, slug: "planner" });
   store.restrict(owner, ["agent_memory"]);
   const mode = vi.spyOn(registry, "resolveAgentCallerExecutionMode").mockResolvedValue("full-access");
+  const encoded = installLocalEncoder(registry);
   const { writes } = await measureSqliteWrites(async () => {
     await bindings.bind(owner, def);
     await bindings.bind(worker, def);
@@ -1151,6 +1184,7 @@ it("resolves isolated workers by owner assignment and enforces role and project 
       expect(await registry.accessAgentMemory(owner, restore)).toMatchObject({ content: write.content });
     }
   });
+  expect(encoded).toEqual(["query:Neptune", "document:Neptune", "query:Neptune", "document:Neptune"]);
   expectSqliteWriteBudget({ scenario: "scoped-memory", note: "Bind, edit, preview and consolidate role and project memory", writes });
   vi.spyOn(store, "tools").mockReturnValue([]);
   for (const scope of ["role", "project"] as const) {

@@ -1,14 +1,25 @@
+import { EMBEDDING_LIMITS } from "@pwragent/shared/embeddings";
 import {
   clip, escapedClip, memoryActivity, memoryPointer, protectedMemory, sanitizeMemory, SHARED_CONTEXT_BYTES, type MemorySnapshot,
 } from "./memory-consolidation";
 
-// Structural consumer of PWR-847. Only a trusted owner may inject an opted-in
-// local service. No authority to transmit a task or private documents externally.
+// No authority to transmit tasks or private documents externally.
 type Space = { id: string; dimensions: number; locality: "local" | "external"; queryPrefix: string; documentPrefix: string };
 export interface MemoryEmbeddingPort {
   describe(): Space | null;
   embed(request: { purpose: "query" | "document"; inputs: readonly string[]; expectedSpaceId: string },
     signal?: AbortSignal): Promise<{ space: Space; vectors: readonly (readonly number[])[] }>;
+}
+
+// A dispatch owns this promise only until its role and project reads finish.
+// Document scores and vectors stay private to each scope.
+export type MemoryDispatch = {
+  query?: { text: string; spaceId: string; result: Promise<number[][]> };
+};
+
+export interface MemoryVectorIndex {
+  load(space: Space, texts: string[]): Promise<Map<string, number[]>>;
+  save(space: Space, vectors: Map<string, number[]>): Promise<void>;
 }
 
 type Candidate = { id?: string; text: string; boost: number; score: number; offset: number };
@@ -86,43 +97,72 @@ function unitVector(vector: readonly number[], dimensions: number) {
   return vector.map((x) => x / norm);
 }
 
-// Explicit searches only. One query and one bounded batch, same exact space.
-// Never retain vectors or apply partial scores after a provider failure.
-async function semantic(items: Candidate[], query: string, port: MemoryEmbeddingPort) {
+// Compare all eligible notes, including ones without a lexical hit. Scope
+// size is capped by the store. A slow provider gets one deadline for the
+// entire search, including every batch of previously unseen documents.
+async function semantic(
+  items: Candidate[], query: string, port: MemoryEmbeddingPort, index?: MemoryVectorIndex, dispatch?: MemoryDispatch,
+) {
   const space = port.describe();
-  if (!space?.id || space.locality !== "local" || space.dimensions < 1 || space.dimensions > 8192) return;
-  const docs = items.filter((item) => item.id).slice(0, 16);
+  const { maxInputs, maxInputBytes, maxBatchBytes, maxDimensions } = EMBEDDING_LIMITS;
+  if (!space?.id || space.locality !== "local" || space.dimensions < 1 || space.dimensions > maxDimensions) return;
+  const limit = Math.floor(maxBatchBytes / maxInputs) - byteLength(space.documentPrefix);
+  const docs = items.flatMap((item) => {
+    const text = item.id ? clip(item.text, limit) : "";
+    return text.trim() ? [{ item, text }] : [];
+  });
   if (!docs.length) return;
   const signal = AbortSignal.timeout(1500);
-  const batch = async (purpose: "query" | "document", texts: string[]) => {
-    const limit = (purpose === "query" ? 4096 : 2048) - byteLength(
-      purpose === "query" ? space.queryPrefix : space.documentPrefix,
-    );
-    if (limit <= 0) throw Error("Prefix exceeds input budget");
-    const result = await port.embed({ purpose, inputs: texts.map((text) => clip(text, limit)), expectedSpaceId: space.id }, signal);
+  const batch = async (purpose: "query" | "document", inputs: string[]) => {
+    signal.throwIfAborted();
+    const result = await port.embed({ purpose, inputs, expectedSpaceId: space.id }, signal);
     signal.throwIfAborted();
     if (result.space.id !== space.id || result.space.locality !== "local"
-      || result.space.dimensions !== space.dimensions || result.vectors.length !== texts.length) throw Error("Space mismatch");
+      || result.space.dimensions !== space.dimensions || result.vectors.length !== inputs.length) throw Error("Space mismatch");
     return result.vectors.map((v) => unitVector(v, space.dimensions));
   };
-  const [q] = await batch("query", [query]);
-  const vectors = await batch("document", docs.map((item) => item.text));
-  const scores = vectors.map((v) => v.reduce((sum, x, i) => sum + x * q![i]!, 0));
-  scores.forEach((score, i) => { if (score >= 0.65) docs[i]!.score += score * 3; });
+  const text = clip(query, maxInputBytes - byteLength(space.queryPrefix));
+  const shared = dispatch?.query;
+  const result = shared && shared.spaceId === space.id && shared.text === text
+    ? shared.result : batch("query", [text]);
+  if (dispatch) dispatch.query = { text, spaceId: space.id, result };
+  const [q] = await result;
+  const texts = [...new Set(docs.map(({ text }) => text))];
+  const vectors = await index?.load(space, texts).catch(() => undefined) ?? new Map<string, number[]>();
+  const missing = texts.filter((text) => !vectors.has(text));
+  const initial = vectors.size;
+  try {
+    for (let i = 0; i < missing.length; i += maxInputs) {
+      const inputs = missing.slice(i, i + maxInputs);
+      const encoded = await batch("document", inputs);
+      inputs.forEach((text, j) => vectors.set(text, encoded[j]!));
+    }
+  } finally {
+    // Keep completed batches for the next attempt, but never rank a partial
+    // result. A cache write failure cannot make lexical recall unavailable.
+    if (vectors.size > initial && port.describe()?.id === space.id) {
+      await index?.save(space, vectors).catch(() => undefined);
+    }
+  }
+  if (port.describe()?.id !== space.id) return;
+  for (const { item, text } of docs) {
+    const score = vectors.get(text)!.reduce((sum, x, i) => sum + x * q![i]!, 0);
+    if (score >= 0.65) item.score += score * 3;
+  }
 }
 
 export async function recallMemory(
-  snapshot: MemorySnapshot, task: string, now: number, startup: boolean, port?: MemoryEmbeddingPort,
+  snapshot: MemorySnapshot, task: string, now: number, startup: boolean | MemoryDispatch, port?: MemoryEmbeddingPort,
+  vectors?: MemoryVectorIndex,
 ) {
   const query = sanitizeMemory(clip(task, 4096)).trim();
-  const { items, index } = candidates(snapshot, now, startup);
+  const { items, index } = candidates(snapshot, now, Boolean(startup));
   if (query) lexical(items, query);
   const rank = (a: Candidate, b: Candidate) => b.score * b.boost - a.score * a.boost;
-  items.sort(rank);
-  if (!startup && query && port) {
-    await semantic(items, query, port).catch(() => undefined);
-    items.sort(rank);
+  if (query && port) {
+    await semantic(items, query, port, vectors, typeof startup === "object" ? startup : undefined).catch(() => undefined);
   }
+  items.sort(rank);
   const hits: string[] = [];
   const entries: string[] = [];
   for (const item of items) {
@@ -135,7 +175,7 @@ export async function recallMemory(
     entries.push(entry);
     if (item.id) hits.push(item.id);
   }
-  if (startup) {
+  if (startup && snapshot.index) {
     const included = new Set(entries);
     entries.push(...index.filter((line) => !included.has(line)));
   }

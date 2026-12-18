@@ -160,7 +160,7 @@ it("selects a decision beyond the static prefix and charges only delivered hits 
   for (const n of notes) expect(result.hits.includes(n.id)).toBe(prompt.includes(n.id + ": "));
 });
 
-it("pins local embedding space for a paraphrase, preserves lexical fallback and never embeds on startup", async () => {
+it("pins local embedding space for a paraphrase and never sends startup tasks to an external provider", async () => {
   const { recallMemory } = await import("../memory-recall");
   const snapshot = { index: "", notes: [note("deploy", "ship it"), note("manual", "instructions")], archive: "" };
   const space = { id: "local-v1", locality: "local" as const, dimensions: 2, queryPrefix: "", documentPrefix: "" };
@@ -168,7 +168,7 @@ it("pins local embedding space for a paraphrase, preserves lexical fallback and 
     space, vectors: inputs.map((input) => input === "instructions" ? [0, 1] : [1, 0]),
   }));
   const port = { describe: () => space, embed };
-  await recallMemory(snapshot, "release", now, true, port);
+  await recallMemory(snapshot, "release", now, true, { ...port, describe: () => ({ ...space, locality: "external" }) });
   await recallMemory(snapshot, "release", now, false, { ...port, describe: () => ({ ...space, locality: "external" }) });
   expect(embed).not.toHaveBeenCalled();
   expect((await recallMemory(snapshot, "release", now, false, port)).hits).toEqual(["deploy"]);
@@ -205,7 +205,7 @@ it("delivers consulted and superseding decisions instead of resurrecting expired
 it("budgets exact PWR-847 prefixes and grants no external permission", async () => {
   const { recallMemory } = await import("../memory-recall");
   const space = { id: "v1", dimensions: 2, locality: "local" as const, queryPrefix: "🔍 ", documentPrefix: "文 " };
-  const notes = Array.from({ length: 128 }, (_, i) => note("id-" + i, "𐐷".repeat(1000)));
+  const notes = Array.from({ length: 128 }, (_, i) => note("id-" + i, i + "𐐷".repeat(1000)));
   const batches: { purpose: string; inputs: readonly string[] }[] = [];
   await recallMemory({ index: "", notes, archive: "" }, "𐐷".repeat(1024), now, false, {
     describe: () => space,
@@ -214,7 +214,7 @@ it("budgets exact PWR-847 prefixes and grants no external permission", async () 
       return { space, vectors: request.inputs.map(() => [1, 0]) };
     },
   });
-  expect(batches.map((b) => b.inputs.length)).toEqual([1, 16]);
+  expect(batches.map((b) => b.inputs.length)).toEqual([1, ...Array(8).fill(16)]);
   for (const batch of batches) {
     expect(batch).not.toHaveProperty("allowExternal");
     const prefix = batch.purpose === "query" ? space.queryPrefix : space.documentPrefix;
@@ -246,4 +246,20 @@ it("treats sentence periods symmetrically and preserves identifier and path punc
       expect(result.hits).toEqual(["correct"]);
     }
   }
+});
+
+it("falls back to lexical recall across the whole scope if the final vector batch fails", async () => {
+  const { recallMemory } = await import("../memory-recall");
+  const space = { id: "space", locality: "local" as const, dimensions: 2, queryPrefix: "", documentPrefix: "" };
+  const notes = Array.from({ length: 17 }, (_, i) => note("item-" + i, i === 0 ? "exact" : "text " + i));
+  let calls = 0;
+  const result = await recallMemory({ index: "", notes, archive: "" }, "exact", now, false, {
+    describe: () => space,
+    embed: async ({ inputs }) => {
+      if (++calls === 3) throw Error("unavailable");
+      return { space, vectors: inputs.map(() => [1, 0]) };
+    },
+  });
+  expect(result.hits).toEqual(["item-0"]);
+  expect(calls).toBe(3);
 });

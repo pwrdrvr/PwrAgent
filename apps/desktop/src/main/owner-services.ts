@@ -605,6 +605,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     useMachineClaudeDiscovery: !host.runtimePolicy || host.runtimePolicy.enabledBackends.includes("claude"),
   }));
   const { embeddings, mcp: mcpEmbeddings } = createOwnerEmbeddingRuntime(settings, isRunning);
+  registry.setMemoryEmbeddings(embeddings);
   registry.setEmbeddingAgentTool(() => embeddingAgentTool(mcpEmbeddings, async (caller) =>
     Boolean(caller.turnId) && await registry.resolveAgentCallerExecutionMode(caller) === "full-access",
   ));

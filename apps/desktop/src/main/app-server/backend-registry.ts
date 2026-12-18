@@ -3798,6 +3798,10 @@ export class DesktopBackendRegistry {
     });
   }
 
+  setMemoryEmbeddings(embeddings: import("@pwragent/owner-core/embeddings").EmbeddingService): void {
+    this.scopedMemory.setEmbeddings(embeddings);
+  }
+
   setEmbeddingAgentTool(
     read: () => import("../agent-tools/agent-tool-definition").AgentToolDefinition | undefined,
   ): void {
@@ -6248,12 +6252,13 @@ export class DesktopBackendRegistry {
       const allowed = assigned?.store.tools(owner);
       if (!assigned || (allowed && !allowed.includes("agent_memory"))) return memoryContext(result.content);
       const scopes = await assigned.memoryScopes(owner).catch(() => undefined);
+      const dispatch = {};
       const index = async (scope: SharedMemoryScope) => {
         const key = scopes?.[scope];
         if (!key) return;
         const operation = task?.trim() ? { action: "recall", query: task.slice(0, 1024) } : { action: "read_index" };
         const doc = await this.scopedMemory.access({ scope, key }, operation,
-          () => this.requireMemoryAgent(owner), false, true).catch(() => undefined);
+          () => this.requireMemoryAgent(owner), false, dispatch).catch(() => undefined);
         return doc && "content" in doc ? doc.content : undefined;
       };
       const [role, project] = await Promise.all([index("role"), index("project")]);

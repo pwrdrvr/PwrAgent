@@ -291,3 +291,80 @@ it("isolates failed feedback eviction at capacity from unrelated reads and write
   await store.drainMutations();
   expect(store["feedback"].size).toBe(0);
 });
+
+it("finds a paraphrase past the first batch and only encodes changed documents across restarts", async () => {
+  const space = { id: "local-a", locality: "local" as const, dimensions: 2, queryPrefix: "", documentPrefix: "" };
+  const batches: string[][] = [];
+  const port = {
+    describe: () => ({ ...space }),
+    embed: async ({ inputs, purpose }: { inputs: readonly string[]; purpose: string }) => {
+      if (purpose === "document") batches.push([...inputs]);
+      return { space: { ...space }, vectors: inputs.map((text) => ["publish", "ship"].includes(text) ? [1, 0] : [0, 1]) };
+    },
+  };
+  const access = (args: unknown, startup = false) => store.access(role, args, authorize, false, startup);
+  store = new ScopedMemoryStore(root, undefined, port);
+  for (let i = 0; i < 17; i++) {
+    await access({ action: "write_note", noteId: "n" + i, content: i === 16 ? "ship" : "unrelated" + i });
+  }
+  const recall = { action: "recall", query: "publish" };
+  expect(await access(recall)).toMatchObject({ content: "n16: ship" });
+  expect(batches.map((b) => b.length)).toEqual([16, 1]);
+  await store.drainMutations();
+  store = new ScopedMemoryStore(root, undefined, port);
+  expect(await access(recall, true)).toMatchObject({ content: "n16: ship" });
+  expect(batches).toHaveLength(2);
+  await access({ action: "write_note", noteId: "n16", content: "replacement" });
+  expect(await access(recall)).toMatchObject({ content: "" });
+  expect(batches.slice(2)).toEqual([["replacement"]]);
+  space.id = "local-b";
+  await access(recall);
+  expect(batches.slice(3).flat()).toHaveLength(17);
+  await store.drainMutations();
+});
+
+it("encodes each distinct note body once across overlapping searches and never stores the query", async () => {
+  const space = { id: "one", locality: "local" as const, dimensions: 2, queryPrefix: "", documentPrefix: "" };
+  const documents: string[] = [];
+  store = new ScopedMemoryStore(root, undefined, {
+    describe: () => space,
+    embed: async ({ inputs, purpose }) => {
+      if (purpose === "document") documents.push(...inputs);
+      return { space, vectors: inputs.map(() => [1, 0]) };
+    },
+  });
+  for (const noteId of ["a", "b"]) {
+    await store.access(role, { action: "write_note", noteId, content: "shared body" }, authorize);
+  }
+  await Promise.all(["apple", "pear"].map((query) => store.access(role, { action: "recall", query }, authorize)));
+  expect(documents).toEqual(["shared body"]);
+  const file = path.join(root, "roles", "lead", "memory", "vectors.json");
+  expect(await readFile(file, "utf8")).not.toMatch(/shared body|apple|pear/);
+  await store.drainMutations();
+});
+
+it("keeps passive, malformed and linked vector caches from changing memory or escaping the scope", async () => {
+  const space = { id: "local", locality: "local" as const, dimensions: 2, queryPrefix: "", documentPrefix: "" };
+  const port = {
+    describe: () => space,
+    embed: async ({ inputs }: { inputs: readonly string[] }) => ({ space, vectors: inputs.map(() => [1, 0]) }),
+  };
+  await store.access(role, { action: "write_note", noteId: "release", content: "publish" }, authorize);
+  const memory = path.join(root, "roles", "lead", "memory");
+  const file = path.join(memory, "vectors.json");
+  const recall = { action: "recall", query: "ship" };
+  const passive = new ScopedMemoryStore(root, () => { throw Error("lease acquisition"); }, port, () => false);
+  expect(await passive.access(role, recall, authorize)).toMatchObject({ content: "release: publish" });
+  expect(await readdir(memory)).toEqual(["index.md"]);
+  store = new ScopedMemoryStore(root, undefined, port);
+  await writeFile(file, "malformed");
+  expect(await store.access(role, recall, authorize)).toMatchObject({ content: "release: publish" });
+  expect(await readFile(file, "utf8")).not.toContain("malformed");
+  await rm(file);
+  const outside = path.join(root, "outside");
+  await mkdir(outside);
+  await symlink(outside, file, "junction");
+  expect(await store.access(role, recall, authorize)).toMatchObject({ content: "release: publish" });
+  expect(await readdir(file)).toEqual([]);
+  await store.drainMutations();
+});
