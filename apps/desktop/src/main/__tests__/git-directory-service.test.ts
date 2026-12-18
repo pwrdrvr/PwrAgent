@@ -1035,9 +1035,10 @@ describe("GitDirectoryService", () => {
     expect(runGit(retried.cwd!, ["branch", "--show-current"])).toBe("release");
   });
 
-  it("reports a branch reserved by a rebase conflict in another worktree", async () => {
+  it.each(["apply", "merge"])("reports another worktree's branch reserved by a rebase conflict (%s)", async (backend) => {
     const repoDir = await createFixtureRepo();
     cleanupPaths.push(repoDir);
+    runGit(repoDir, ["config", "rebase.backend", backend]);
     const source = path.join(await realpath(repoDir), "rebase source");
     runGit(repoDir, ["worktree", "add", source, "release"]);
     for (const [checkout, content] of [[repoDir, "primary"], [source, "release"]] as const) {
@@ -1045,10 +1046,8 @@ describe("GitDirectoryService", () => {
       runGit(checkout, ["add", "conflict.txt"]);
       runGit(checkout, ["commit", "-m", "Add conflict file"]);
     }
-    expect(() => runGit(source, ["rebase", "main"])).toThrow(expect.objectContaining({
-      status: 1,
-      stderr: expect.stringContaining("Add conflict file"),
-    }));
+    expect(() => runGit(source, ["rebase", "main"])).toThrow(expect.objectContaining({ status: 1 }));
+    expect(runGit(source, ["ls-files", "--unmerged", "--", "conflict.txt"])).not.toBe("");
     expect(runGit(source, ["branch", "--show-current"])).toBe("");
     const before = runGit(repoDir, ["worktree", "list", "--porcelain"]);
     const service = new GitDirectoryService({ resolveWorktreeStorage: () => "in-repo" });
