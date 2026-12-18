@@ -28,6 +28,13 @@ threads use MCP. With native IPC enabled, an existing thread recorded as
 stdio also resumes over IPC, even if the new-thread MCP switch is now off.
 Forks inherit the parent's effective transport and receive their own grant.
 
+For a development build, put Rust and Cargo on the launching shell's `PATH`
+before starting the desktop app. The dev launcher treats the relay build as
+optional and can start without it. To check the build directly, run
+`node scripts/build-mcp-stdio-relay.mjs` from `apps/desktop`, then restart
+the dev app with Cargo still on `PATH`. A missing or non-executable relay
+fails at launch, before the owner can verify the App Server process.
+
 An edit to the native IPC setting takes effect on the next owner start.
 Loaded sessions keep their grants for the life of the owner. During a Codex
 App Server rollover, active work keeps its generation. Idle sessions resume

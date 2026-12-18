@@ -15,6 +15,27 @@ import { buildCodexAgentToolsMcpConfig } from "../app-server/codex-thread-config
 
 const supported = supportsMcpStdioRelayTests();
 
+it.skipIf(!supported)("releases a failed binding and retries after the missing relay is installed", async () => {
+  const helper = inject("nativeHelperFixtures").mcpStdio!;
+  let executable = helper + ".missing";
+  const ipc = new CodexAgentToolIpc(async () => {}, () => executable);
+  const { child } = fixtureLauncher();
+  const owned = { child, isCurrent: () => child.exitCode === null && child.signalCode === null };
+  try {
+    await ipc.configuration("fixture");
+    const listeners = child.listenerCount("exit");
+    await expect.soft(ipc.bindRuntime("fixture", owned)).rejects.toThrow(/could not start the native MCP relay/);
+    expect.soft(child.listenerCount("exit")).toBe(listeners);
+    expect.soft(ipc["grants"].get("fixture")).toEqual({});
+    executable = helper;
+    await ipc.bindRuntime("fixture", owned);
+    expect(ipc["grants"].get("fixture")?.runtime?.process.child).toBe(child);
+  } finally {
+    await ipc.close();
+    child.kill();
+  }
+});
+
 it.skipIf(!supported)("releases a retired process from dormant grants and reuses them on resume", async () => {
   const executable = inject("nativeHelperFixtures").mcpStdio!;
   const ipc = new CodexAgentToolIpc(async () => {}, () => executable);

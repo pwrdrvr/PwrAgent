@@ -108,13 +108,27 @@ export class CodexAgentToolIpc {
         const identity = stdout.trim();
         if (!processIdentity.test(identity)) throw new Error("Invalid Codex root identity.");
         return identity;
-      }).catch(() => {
+      }).catch((error: NodeJS.ErrnoException) => {
         rootProbes.delete(owned.child);
+        if (error.code === "ENOENT" || error.code === "EACCES" || error.code === "ENOEXEC") {
+          throw new Error("PwrAgent could not start the native MCP relay. Check that it is installed and executable.");
+        }
         throw new Error("PwrAgent MCP could not verify the local Codex App Server process.");
       });
       rootProbes.set(owned.child, probe);
     }
-    const identity = await probe;
+    let identity: string;
+    try {
+      identity = await probe;
+    } catch (error) {
+      // A newer bind can take ownership while the shared probe is pending.
+      // Keep any previously verified runtime and its exit listener alive.
+      if (registration.binding === binding) {
+        delete registration.binding;
+        if (registration.runtime?.process.child !== owned.child) this.untrackChild(owned.child, registration);
+      }
+      throw error;
+    }
     if (this.grants.get(token) !== registration || !owned.isCurrent()) {
       throw new Error("The Codex runtime changed before PwrAgent MCP could bind its registration.");
     }
