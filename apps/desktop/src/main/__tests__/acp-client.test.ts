@@ -2611,8 +2611,14 @@ describe("AcpAgentClient", () => {
           kind: "execute", rawInput, args: rawInput,
         })).resolves.toEqual({ outcome: { outcome: "cancelled" } });
       }
-      expect(approves).toHaveBeenCalledExactlyOnceWith("pwragent", "tool_search", args);
+      // A native server outside PwrAgent's namespace still gets its own operator decision.
       expect(onRequest).toHaveBeenCalledTimes(1);
+      const other = { ...valid, ServerName: "orchard" };
+      await expect(approve("call_mcp_tool", "MCP Tool tool_search", {
+        kind: "execute", rawInput: other, args: other,
+      })).resolves.toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
+      expect(onRequest).toHaveBeenCalledTimes(2);
+      expect(approves).toHaveBeenCalledExactlyOnceWith("pwragent", "tool_search", args);
     } finally {
       await client.dispose();
     }
