@@ -30,6 +30,7 @@ export type ScriptPin = {
 };
 
 export type ScriptManifest = {
+  services?: import("./script-services").ScriptServices;
   /** Absent on the original flat-file format and read-only definitions. */
   publication?: {
     scope: "agent" | "profile";
