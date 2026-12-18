@@ -125,7 +125,7 @@ it.skipIf(process.platform === "win32").each(["feature/parent", "main"])(
   async (baseRef) => {
     const api = fixtureApi({ associated: false, baseRef, eventBase: "d".repeat(40) });
     const request = { bytes: 100, requestCeiling: 80, nativeBytes: 20, pwragentBytes: 0, toolBytes: 20, toolCeiling: 30 };
-    const row = { version: 1, provider: "acp:qwen", requests: Array(10).fill(request),
+    const row = { version: 2, provider: "acp:qwen", requests: Array(10).fill(request),
       testedBase: { sha: mainSha, ref: "feature/parent" } };
     api.upload(api.run, archiveFixture(JSON.stringify(row) + "\n", "model-request-five-turn.jsonl"), "wire");
     await report.publish(api);
@@ -140,7 +140,7 @@ it.skipIf(process.platform === "win32")("publishes all-route wire measurements i
     toolBytes: 2_000 + index * 100, toolCeiling: 3_000,
   });
   const providers = ["codex", "claude", "acp:antigravity", ...openCodeRoutes, "acp:gemini", "acp:kimi", "acp:opencode", "acp:qwen", "acp:grok"];
-  const rows = providers.map((provider) => ({ version: 1, provider, requests: Array.from({ length: 10 }, (_, index) => request(index)) }));
+  const rows = providers.map((provider) => ({ version: 2, provider, requests: Array.from({ length: 10 }, (_, index) => request(index)) }));
   const jsonl = rows.map((row) => JSON.stringify(row)).join("\n") + "\n";
   const artifact = archiveFixture(jsonl, "model-request-five-turn.jsonl");
   api.upload(api.run, artifact, "wire");
@@ -420,6 +420,33 @@ it.skipIf(process.platform === "win32")("publishes completed MCP catalog and exe
   expect(body).toContain("| Codex | Total model calls | 4 | 4 | 0 | 3 | ❌ |");
 });
 
+it("accepts the complete pre-migration wire matrix only as version 1", () => {
+  const request = { bytes: 100, requestCeiling: 120, nativeBytes: 20, pwragentBytes: 10, toolBytes: 30, toolCeiling: 40 };
+  const providers = [
+    "codex", "claude", "acp:antigravity", "codex:kimi-k3", "codex:custom-default",
+    "acp:gemini", "acp:kimi", "acp:opencode", "acp:qwen", "acp:grok",
+  ];
+  const rows = providers.map((provider) => ({ version: 1, provider, requests: Array(10).fill(request) }));
+  expect(report.validateWireResult(rows)).toBe(rows);
+  expect(report.renderComment({ currentWire: rows, source, runUrl })).toContain("10/10 routes");
+  expect(report.validateWireResult(rows.map((row) => ({ ...row, version: 2 })))).toBeUndefined();
+  expect(report.validateWireResult([{ ...rows[0], provider: openCodeRoutes[0] }])).toBeUndefined();
+  expect(report.validateWireResult([rows[0], { ...rows[1], version: 2 }])).toBeUndefined();
+});
+
+it("reports missing models by wire version even when both model rows are absent", () => {
+  const request = { bytes: 100, requestCeiling: 120, nativeBytes: 20, pwragentBytes: 10, toolBytes: 30, toolCeiling: 40 };
+  const render = (version) => {
+    const currentWire = [{ version, provider: "codex", requests: Array(10).fill(request) }];
+    expect(report.validateWireResult(currentWire)).toBe(currentWire);
+    return report.renderComment({ currentWire, source, runUrl });
+  };
+  expect(render(1)).toContain("Codex · Kimi K3, Codex · DeepSeek V4.1 Flash Fast");
+  expect(render(1)).not.toContain("OpenCode · Kimi K3");
+  expect(render(2)).toContain("OpenCode · Kimi K3, OpenCode · DeepSeek V4.1 Flash Fast");
+  expect(render(2)).not.toContain("Codex · Kimi K3");
+});
+
 it("compares only like harnesses and models across the OpenCode migration", () => {
   const currentMcp = openCodeMcpResult(100, 200);
   const baselineMcp = splitMcpResult(100, 200);
@@ -431,6 +458,10 @@ it("compares only like harnesses and models across the OpenCode migration", () =
   expect(body).toContain("no tool-use measurement for OpenCode · Kimi K3, OpenCode · DeepSeek V4.1 Flash Fast");
   expect(body).toContain("| 240 tools first turn | OpenCode · Kimi K3 | — |");
   expect(body).not.toContain("Codex · Kimi K3");
+  expect(body).not.toContain("Codex · DeepSeek");
+  for (const name of ["Codex", "Claude", "Antigravity"]) {
+    expect(body).toContain(`| Scripted MCP tool use | ${name} | 0 B | 0 B |`);
+  }
   for (const key of ["results", "toolUse"]) {
     for (const provider of ["codex:kimi-k3", "codex:custom-default", "acp:kimi", "acp:opencode", openCodeRoutes[1]]) {
       const bad = structuredClone(currentMcp);
@@ -450,7 +481,7 @@ it("folds passing detail tables into details disclosures while keeping a compact
     bytes: 10_000, requestCeiling: 18_000, nativeBytes: 1_125, pwragentBytes: 0, toolBytes: 2_000, toolCeiling: 3_000,
   };
   const wireProviders = ["codex", "claude", "acp:antigravity", ...openCodeRoutes, "acp:gemini", "acp:kimi", "acp:opencode", "acp:qwen", "acp:grok"];
-  const currentWire = wireProviders.map((provider) => ({ version: 1, provider, requests: Array(10).fill(wireRequest) }));
+  const currentWire = wireProviders.map((provider) => ({ version: 2, provider, requests: Array(10).fill(wireRequest) }));
   const body = report.renderComment({
     current: { ...splitResult(100, 200), baseSha: mainSha },
     baseline: splitResult(100, 200),
@@ -500,7 +531,7 @@ it("keeps breaches, regressions, ceiling changes, and missing-case warnings visi
   };
   const currentWire = [
     {
-      version: 1,
+      version: 2,
       provider: "codex",
       requests: [
         ...Array(9).fill(passingWireReq),
@@ -508,7 +539,7 @@ it("keeps breaches, regressions, ceiling changes, and missing-case warnings visi
       ],
     },
     {
-      version: 1,
+      version: 2,
       provider: "claude",
       requests: [
         ...Array(9).fill(passingWireReq),
@@ -516,7 +547,7 @@ it("keeps breaches, regressions, ceiling changes, and missing-case warnings visi
       ],
     },
     {
-      version: 1,
+      version: 2,
       provider: "acp:qwen",
       requests: [
         ...Array(9).fill(passingWireReq),
@@ -570,8 +601,8 @@ it("keeps breaches, regressions, ceiling changes, and missing-case warnings visi
   // Partial wire coverage without breaches shows a top-level warning status and missing-route note.
   const partialWireBody = report.renderComment({
     currentWire: [
-      { version: 1, provider: "codex", requests: Array(10).fill(passingWireReq) },
-      { version: 1, provider: "claude", requests: Array(10).fill(passingWireReq) },
+      { version: 2, provider: "codex", requests: Array(10).fill(passingWireReq) },
+      { version: 2, provider: "claude", requests: Array(10).fill(passingWireReq) },
     ],
     source,
     runUrl,

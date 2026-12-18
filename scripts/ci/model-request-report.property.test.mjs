@@ -339,7 +339,7 @@ it("never prints identical rounded endpoints for distinct byte ceiling changes",
 it("renders identical canonical comments regardless of provider or scenario order in any artifact", () => {
   const wireProviders = ["codex", "claude", "acp:antigravity", "acp:qwen"];
   const makeWire = () => wireProviders.map((provider) => ({
-    version: 1,
+    version: 2,
     provider,
     requests: Array(10).fill({
       bytes: 10_000, requestCeiling: 18_000, nativeBytes: 1_000, pwragentBytes: 0, toolBytes: 2_000, toolCeiling: 3_000,

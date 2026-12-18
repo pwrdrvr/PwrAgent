@@ -153,7 +153,10 @@ Both OpenCode models have the following conversation budgets in UTF-8 bytes.
 The five-turn table keeps the generic OpenCode fixture and standalone Kimi
 Code ACP as separate routes. MCP artifact version 6 identifies each model
 by harness and model in both catalog and tool-use rows. Historical Codex
-Kimi results do not supply OpenCode deltas.
+Kimi results do not supply OpenCode deltas. Five-turn JSONL rows use
+version 1 for the legacy Codex routes and version 2 for the OpenCode
+routes. All rows in an artifact must share a version so partial runs
+report missing cases against the correct set of models.
 
 Scripted model replies drive discovery and one approved MCP call through each
 catalog route. The Antigravity gateway case also checks schema validation

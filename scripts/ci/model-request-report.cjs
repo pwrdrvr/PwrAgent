@@ -62,13 +62,19 @@ const TOOL_USE_METRICS = {
 };
 const KIMI = "codex:kimi-k3";
 const LEGACY_TOOL_PROVIDERS = { ...PROVIDERS, [KIMI]: "Codex · Kimi K3" };
+// The last Codex matrix emitted the default custom provider in tool use
+// and five-turn rows, but only Kimi had a thirdParty catalog slot.
+const V5_TOOL_PROVIDERS = {
+  ...LEGACY_TOOL_PROVIDERS,
+  "codex:custom-default": "Codex · DeepSeek V4.1 Flash Fast",
+};
 const MCP_OPENCODE_VERSION = 6;
 const TOOL_USE_PROVIDERS = {
   ...PROVIDERS,
   "acp:opencode:kimi-k3": "OpenCode · Kimi K3",
   "acp:opencode:deepseek-v4.1-flash-fast": "OpenCode · DeepSeek V4.1 Flash Fast",
 };
-const TOOL_LABELS = { ...LEGACY_TOOL_PROVIDERS, ...TOOL_USE_PROVIDERS };
+const TOOL_LABELS = { ...V5_TOOL_PROVIDERS, ...TOOL_USE_PROVIDERS };
 const WIRE_HARNESSES = {
   "acp:gemini": "Gemini CLI",
   "acp:kimi": "Kimi Code",
@@ -77,7 +83,7 @@ const WIRE_HARNESSES = {
   "acp:grok": "Grok Build",
 };
 const WIRE_PROVIDERS = { ...TOOL_USE_PROVIDERS, ...WIRE_HARNESSES };
-const LEGACY_WIRE_PROVIDERS = { ...LEGACY_TOOL_PROVIDERS, ...WIRE_HARNESSES };
+const LEGACY_WIRE_PROVIDERS = { ...V5_TOOL_PROVIDERS, ...WIRE_HARNESSES };
 const WIRE_REQUEST_KEYS = ["bytes", "requestCeiling", "nativeBytes", "pwragentBytes", "toolBytes", "toolCeiling"];
 const HYDRATION_SCENARIOS = {
   "acp-initial": "ACP initial",
@@ -88,7 +94,8 @@ const HYDRATION_SCENARIOS = {
   "revisit-active-turn-settle": "Revisit active-turn settle",
 };
 const HYDRATION_BACKENDS = {
-  ...LEGACY_WIRE_PROVIDERS,
+  ...LEGACY_TOOL_PROVIDERS,
+  ...WIRE_HARNESSES,
   acp: "ACP",
   "acp:claude": "Claude ACP",
   "acp:claude-code": "Claude Code ACP",
@@ -181,6 +188,11 @@ function validToolUseRow(row, split) {
     && row.observed.roundTripCalls < row.observed.calls;
 }
 
+function mcpToolProviders(version) {
+  if (version >= MCP_OPENCODE_VERSION) return TOOL_USE_PROVIDERS;
+  return version === 5 ? V5_TOOL_PROVIDERS : LEGACY_TOOL_PROVIDERS;
+}
+
 function validateMcpResult(result) {
   const keys = ["version", "results"];
   switch (result?.version) {
@@ -208,7 +220,7 @@ function validateMcpResult(result) {
   const split = result.version >= MCP_TITLE_SPLIT_VERSION;
   const modern = result.version >= MCP_OPENCODE_VERSION;
   const catalogProviders = modern ? TOOL_USE_PROVIDERS : PROVIDERS;
-  const toolProviders = modern ? TOOL_USE_PROVIDERS : LEGACY_TOOL_PROVIDERS;
+  const toolProviders = mcpToolProviders(result.version);
   if (!hasKeys(result, keys)
     || !validRows(result.results, catalogProviders, (row) => validCatalogRow(row, split), result.version < 4)) return undefined;
   if (result.version === 1) return result;
@@ -219,11 +231,13 @@ function validateMcpResult(result) {
 }
 
 function wireProviders(rows) {
-  return rows.some((row) => row?.provider === KIMI) ? LEGACY_WIRE_PROVIDERS : WIRE_PROVIDERS;
+  return rows[0].version === 1 ? LEGACY_WIRE_PROVIDERS : WIRE_PROVIDERS;
 }
 
 function validateWireResult(rows) {
-  const validRow = (row) => hasKeys(row, ["version", "provider", "requests", ...(row?.testedBase ? ["testedBase"] : [])]) && row.version === 1
+  if (!Array.isArray(rows) || ![1, 2].includes(rows[0]?.version)) return undefined;
+  const validRow = (row) => hasKeys(row, ["version", "provider", "requests", ...(row?.testedBase ? ["testedBase"] : [])])
+    && row.version === rows[0].version
     && (!row.testedBase || (hasKeys(row.testedBase, ["sha", "ref"]) && typeof row.testedBase.sha === "string"
       && validBaseSha(row.testedBase.sha) && typeof row.testedBase.ref === "string" && Boolean(row.testedBase.ref)))
     && Array.isArray(row.requests) && row.requests.length === 10
@@ -232,7 +246,7 @@ function validateWireResult(rows) {
         && request[key] >= (key === "nativeBytes" || key === "pwragentBytes" ? 0 : 1))
       && request.toolBytes <= request.bytes
       && request.toolCeiling === row.requests[0].toolCeiling);
-  return Array.isArray(rows) && rows.length > 0 && validRows(rows, wireProviders(rows), validRow, false) ? rows : undefined;
+  return validRows(rows, wireProviders(rows), validRow, false) ? rows : undefined;
 }
 
 function sanitizeHydrationLabel(_label, scenarioId) {
@@ -510,7 +524,7 @@ function buildMcpSection(current, baseline, { exactMcpBase, baselineRun, baselin
   const catalogOptions = { ...options, incomparable: accountingChanged ? TURN_TOTAL_KEYS : [] };
   const modern = current.version >= MCP_OPENCODE_VERSION;
   const catalogProviders = modern ? TOOL_USE_PROVIDERS : PROVIDERS;
-  const toolProviders = modern ? TOOL_USE_PROVIDERS : LEGACY_TOOL_PROVIDERS;
+  const toolProviders = mcpToolProviders(current.version);
   const catalogByProvider = new Map(current.results.map((row) => [row.provider, row]));
   const results = Object.keys(catalogProviders).flatMap((provider) =>
     catalogByProvider.has(provider) ? [catalogTableRow(catalogByProvider.get(provider))] : []);

@@ -54,7 +54,8 @@ export const splitMcpResult = (...sizes) => {
   return {
     ...legacy, version: 5, baseSha: null, antigravityNative: false,
     results: legacy.results.map(catalog), thirdParty: catalog(legacy.thirdParty),
-    toolUse: legacy.toolUse.map((row) => ({ ...row, title: { ...noTitle } })),
+    toolUse: [...legacy.toolUse, toolUseRow({ provider: "codex:custom-default" })]
+      .map((row) => ({ ...row, title: { ...noTitle } })),
   };
 };
 

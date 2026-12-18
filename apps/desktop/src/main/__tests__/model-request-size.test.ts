@@ -199,7 +199,7 @@ function antigravityLazyServer(body: RequestBody, scoped = true): string {
   return servers[0]!;
 }
 
-function expectCapabilityOrientation({ requests }: Capture, provider: BenchmarkCase) {
+function expectCapabilityOrientation({ requests }: Pick<Capture, "requests">, provider: BenchmarkCase) {
   const conversation = requests.filter(({ body }) => !isTitleRequest(body)
     && (provider !== antigravity || JSON.stringify(body.tools ?? []).includes("mcp_pwragent_tool_search")));
   expect(conversation.length, `${provider} conversation sample count`).toBeGreaterThan(0);
@@ -217,7 +217,8 @@ function expectCapabilityOrientation({ requests }: Capture, provider: BenchmarkC
     expect(orientation).toContain("read_tool_guide");
     const definitions = modelToolDefinitions(body);
     for (const name of capabilityNames) {
-      expect(definitions).not.toMatch(new RegExp(`"name":"(?:mcp(?:__|_)pwragent(?:__|_))?${name}"`));
+      expect(definitions, `${name} must stay deferred`)
+        .not.toMatch(new RegExp(`"name":"(?:(?:mcp_{1,2})?pwragent_{1,2})?${name}"`));
       expect(definitions).not.toContain(`pwragent__${name}(`);
     }
   }
@@ -670,10 +671,7 @@ async function exerciseAntigravityGatewayTools(
   try {
     const capture = await runTurn();
     endpoint.assertScript();
-    expect(found).toMatchObject({
-      connectionId: "reviews", toolName: query,
-      definition: mcp.catalogs.find(({ id }) => id === "reviews")!.tools.find(({ name }) => name === query),
-    });
+    expectGatewayDiscovery(found, reviewDefinition(mcp, query));
     expect(responses).toMatchObject([
       { name: search },
       { name: call, response: { error: expect.stringContaining("data/field_0 must be string") } },
@@ -1123,6 +1121,15 @@ const reuseCeilings: Record<BenchmarkCase, { requests: readonly number[]; tools:
 const secondInvocation = { tool: "fixture_reviews_lookup_78", searchId: searchId + "_b", callId: callId + "_b" };
 const reusedInvocation = { ...firstInvocation, callId: callId + "_reuse" };
 
+function reviewDefinition(mcp: Awaited<ReturnType<typeof createLargeMcpCatalog>>, tool: string) {
+  const reviews = mcp.catalogs.find(({ id }) => id === "reviews")!;
+  return reviews.tools.find(({ name }) => name === tool)!;
+}
+
+function expectGatewayDiscovery(found: unknown, definition: { name: string; inputSchema: unknown }) {
+  expect(found).toMatchObject({ connectionId: "reviews", toolName: definition.name, definition });
+}
+
 async function exerciseToolReuse({
   scenario, registry, threadId, endpoint, mcp, measureTurn, single = false,
 }: {
@@ -1214,7 +1221,7 @@ async function exerciseToolReuse({
               const listing = candidate.split("\n").find((line) => line.startsWith('{"tools":'));
               if (listing) { found = JSON.parse(listing).tools[0]; break; }
             }
-            expect(found, JSON.stringify(result)).toMatchObject({ connectionId: "reviews", toolName: invocation.tool });
+            expectGatewayDiscovery(found, reviewDefinition(mcp, invocation.tool));
             const { connectionId, toolName, schemaRevision } = found;
             identities.set(invocation.tool, { connectionId, toolName, schemaRevision });
           }
@@ -1800,7 +1807,7 @@ async function captureModelRequests(
       try {
         const capture = await measureTurn(0, agentToolsViaMcp === undefined ? "Find the PwrAgent workflow guide and read it." : initialPrompt);
         expect(endpoint.scriptedRequests).toHaveLength(3);
-        expectCapabilityOrientation({ ...capture, requests: endpoint.scriptedRequests.slice(0, 1) }, provider);
+        expectCapabilityOrientation({ requests: endpoint.scriptedRequests.slice(0, 1) }, provider);
         return [{ ...capture, toolRequests: endpoint.scriptedRequests }];
       } finally { stop(); }
     }
@@ -2026,7 +2033,7 @@ async function reportToolReuse(provider: BenchmarkCase, captures: Capture[]) {
   if (wireArtifactPath) {
     const { PWRAGENT_MODEL_BENCH_BASE_SHA: sha, GITHUB_BASE_REF: ref } = process.env;
     const testedBase = sha && ref ? { sha, ref } : undefined;
-    await appendFile(wireArtifactPath, JSON.stringify({ version: 1, provider, requests: measurements, testedBase }) + "\n");
+    await appendFile(wireArtifactPath, JSON.stringify({ version: 2, provider, requests: measurements, testedBase }) + "\n");
   }
   if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, report);
   console.info(report);
@@ -2043,6 +2050,25 @@ const pinnedAdditionalAcp = [
 describe("acp:opencode MCP gateway and Chat Completions accounting", () => {
   it("routes acp:opencode through the managed MCP connection gateway", () => {
     expect(usesManagedAcpConnectionGateway(openCode)).toBe(true);
+  });
+
+  it.each(capabilityNames)("rejects eager OpenCode declarations for %s", (name) => {
+    const body: RequestBody = {
+      messages: [{ role: "user", content: "PwrAgent capabilities. Delegate handoff_task create_monitor_delegation read_tool_guide" }],
+      tools: [{ type: "function", function: { name: `pwragent_${name}` } }],
+    };
+    const check = (request: RequestBody) => expectCapabilityOrientation({
+      requests: [{ body: request, route: "/v1/chat/completions", bytes: jsonBytes(request) }],
+    }, openCode);
+    check({ ...body, tools: [] });
+    expect(() => check(body)).toThrow(`${name} must stay deferred`);
+  });
+
+  it("rejects a discovery result that lost the selected input schema", () => {
+    const definition = { name: selectedTool, inputSchema: { properties: { field_0: { type: "string" } } } };
+    const found = { connectionId: "reviews", toolName: selectedTool, schemaRevision: "revision", definition };
+    expectGatewayDiscovery(found, definition);
+    expect(() => expectGatewayDiscovery({ ...found, definition: { name: selectedTool } }, definition)).toThrow();
   });
 
   it("recognizes OpenCode native agent=title Chat Completions requests", () => {
