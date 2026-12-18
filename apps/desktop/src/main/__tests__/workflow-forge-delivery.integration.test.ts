@@ -81,7 +81,8 @@ it("shares one durable admission across live owners, a cold reopen, and an expli
     expectSqliteWriteBudget({ scenario: "workflow-forge-admission", note: "Admit once and complete one Forge script step", writes });
     expect(workflow).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ threadId: "author" }), "probe", {
       number: 8, head: "a".repeat(40), dry: false, limit: 0, project: "/b/repo",
-    }, expect.any(AbortSignal), undefined, undefined, event.context, expect.any(Function), expect.any(Function));
+    }, expect.any(AbortSignal), undefined, undefined, event.context, expect.any(Function), expect.any(Function),
+    false, undefined); // Ordinary Forge call, no journal for an unpinned script.
     second.close();
     second = open();
     const stale = delivery("b");

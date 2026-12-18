@@ -370,7 +370,7 @@ export class WorkflowService {
         && typeof actor.threadId === "string" && actor.threadId.trim(), "local Agent");
       workflowObject(args, ["action"]);
       const owner = { backend: actor.backend, threadId: actor.threadId, turnId: randomUUID() };
-      return this.endpoints.configure(owner, args.action, () => this.authorize(owner));
+      return this.endpoints.configure(owner, args.action, async () => { await this.authorize(owner); });
     }
     if (operation === "workflow_receipt_check") {
       workflowCheck(actor && isAppServerBackendKind(actor.backend) && typeof actor.threadId === "string"
