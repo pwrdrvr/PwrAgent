@@ -58,7 +58,6 @@ function key(viewer: string, target: Target) {
 export function createDesktopEventPublisher({ owner, server, authorized, registry }: Options) {
   type Feed = { close(): void; emit(value: unknown): void };
   const feeds = new Map<string, Feed>();
-  const liveStreams = new Set<() => void>();
   let disposed = false;
 
   const interests = new Map<string, Map<string, Set<Feed>>>();
@@ -98,9 +97,6 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       get current() { return source.current; },
       follow(after, abort, ack, deliver, expired) {
         if (disposed || abort.aborted || !authorized(viewer, target)) return expired(source.current);
-        const end = () => expired(source.current);
-        liveStreams.add(end);
-        abort.addEventListener("abort", () => liveStreams.delete(end), { once: true });
         return source.follow(after, abort, ack, update => {
           if (!authorized(viewer, target)) return close();
           return deliver(update);
@@ -361,10 +357,6 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       if (disposed) return;
       disposed = true;
       unsubscribe?.();
-      // Unregister refreshes every remaining stream on the server. End our
-      // followers first so shutdown does not reauthorize each pair of feeds.
-      for (const end of liveStreams) end();
-      liveStreams.clear();
       for (const feed of feeds.values()) feed.close();
     },
   };

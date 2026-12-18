@@ -294,7 +294,7 @@ it("bounds viewer-specific lookup work independently of other viewers on the sam
   }
 });
 
-it("ends live streams once before unregistering their sources during disposal", async () => {
+it("ends each live stream once with linear work during disposal", async () => {
   const access = vi.fn();
   const { publisher, watch, signal } = fixture(access);
   const receivers = [];
