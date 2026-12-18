@@ -55,14 +55,38 @@ jobs:
           fs.appendFileSync(process.env.GITHUB_OUTPUT, "count=" + tests.length + "\n");
           NODE
 
-      - name: Checkout repository
-        if: steps.collect.outputs.count != '0'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
-        with:
-          persist-credentials: false
+      # Keep empty replays free of checkout and setup. Only macOS overlaps
+      # the Xcode probe with an install that bypasses the dependency archive.
+      - parallel:
+          - name: Turn off Spotlight indexing
+            if: steps.collect.outputs.count != '0' && runner.os == 'macOS'
+            continue-on-error: true
+            timeout-minutes: 2
+            run: sudo mdutil -a -i off
+
+          - name: Checkout repository
+            if: steps.collect.outputs.count != '0'
+            uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+            with:
+              persist-credentials: false
+
+      - parallel:
+          - name: Install Node.js and dependencies
+            if: steps.collect.outputs.count != '0' && runner.os == 'macOS'
+            uses: pwrdrvr/configure-nodejs@2b621a374bd6cf1bace864c4bb51d23800fd9b47 # configure-nodejs PR 16
+            timeout-minutes: 10
+            with:
+              node-version: "^24.22.1"
+              dependency-cache: none
+              cache-electron: "true"
+
+          - name: Select an Xcode with actool 26
+            if: steps.collect.outputs.count != '0' && runner.os == 'macOS'
+            id: xcode
+            uses: ./.github/actions/select-xcode-for-actool
 
       - name: Install Node.js and dependencies
-        if: steps.collect.outputs.count != '0'
+        if: steps.collect.outputs.count != '0' && runner.os != 'macOS'
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         with:
           node-version: "^24.22.1"
@@ -71,11 +95,6 @@ jobs:
       - name: Install ripgrep
         if: steps.collect.outputs.count != '0' && runner.os != 'macOS'
         uses: ./.github/actions/install-ripgrep
-
-      - name: Select an Xcode with actool 26
-        if: steps.collect.outputs.count != '0' && runner.os == 'macOS'
-        id: xcode
-        uses: ./.github/actions/select-xcode-for-actool
 
       - name: Run unresolved unit tests
         id: replay

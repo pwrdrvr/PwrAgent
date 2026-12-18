@@ -295,8 +295,9 @@ retained for the protected npm job; failure prevents desktop packaging.
    Each lane uses the same completion check and targeted retry as macOS CI.
    A run that shuts down cleanly with up to 20 failed tests can retry those
    tests once in the lane. The retry must also shut down cleanly.
-   The macOS replay job checks all four lane manifests and installs dependencies
-   only if individual failures remain. If those tests fail again, rerun the
+   The macOS replay job checks all four lane manifests. Only if individual
+   failures remain does it check out the repository and use the same parallel
+   setup and fresh install as the lanes. If those tests fail again, rerun the
    replay job to retry just that selection. Missing results, incomplete runs
    and errors outside individual tests block release. Lane manifests, JSON
    timings and retry reports are retained for seven days.
