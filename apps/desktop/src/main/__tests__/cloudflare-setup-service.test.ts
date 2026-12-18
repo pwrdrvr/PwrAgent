@@ -114,6 +114,24 @@ describe("gateway authorization", () => {
   const zone = { id: "b".repeat(32), name: "example.com", status: "active", account: { id: "a".repeat(32), name: "Example" } };
   const token = "synthetic-token".repeat(3);
 
+  it("keeps overdue DNS validation until attempted, even if no pane observed the deadline", async () => {
+    const h = harness("oauth");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    try {
+      await h.connect();
+      await h.provision();
+      const deadline = h.state()!.dnsCheckAfter!;
+      clock.mockReturnValue(deadline + 1);
+      expect(await h.service.status()).toMatchObject({ dnsValidationDue: deadline });
+      expect(await h.service.status()).toMatchObject({ dnsValidationDue: deadline });
+      h.tamper(); // Fail the audit locally, before live probes.
+      await h.service.validate();
+      expect((await h.service.status()).dnsValidationDue).toBeUndefined();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("refuses an inactive zone on reviewed resume before moving the listener or writing resources", async () => {
     const h = harness("oauth");
     await h.connect();

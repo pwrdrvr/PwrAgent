@@ -86,6 +86,35 @@ describe("Cloudflare setup flow", () => {
     }
   });
 
+  it("runs overdue DNS validation once when Settings reopens after the deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const deadline = Date.now() + 120_000;
+      const requests: string[] = [];
+      const call = async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+        requests.push(request.action);
+        return { ...connected, hostname: "lab.example.com", phase: "Published", gate: "oauth", gatewayListening: true,
+          dnsCheckAfter: Date.now() < deadline ? deadline : undefined,
+          dnsValidationDue: Date.now() >= deadline && !requests.includes("validate") ? deadline : undefined };
+      };
+      const open = () => render(<CloudflareSetup api={{ configureFederationCloudflare: call } as DesktopApi}
+        listenPort="47830" onWriteConfig={async () => true} onSettingsChanged={async () => {}} />);
+      const first = open();
+      await act(async () => {});
+      first.unmount();
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_001); });
+      for (let i = 0; i < 2; i++) {
+        const view = open();
+        await act(async () => {});
+        await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+        view.unmount();
+      }
+      expect(requests).toEqual(["status", "status", "validate", "status"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("validates once when an allowlist update outlasts the DNS countdown", async () => {
     vi.useFakeTimers();
     try {

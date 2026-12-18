@@ -169,6 +169,8 @@ export type CloudflareSetupStatus = {
   gatewayProgress?: string[];
   /** Earliest hostname check (Unix milliseconds), only while a new DNS record propagates. */
   dnsCheckAfter?: number;
+  /** Elapsed publication deadline still awaiting a first admission check in this setup session. */
+  dnsValidationDue?: number;
   accountName?: string;
   admissionVerified?: boolean;
   browserAuthorization?: boolean;

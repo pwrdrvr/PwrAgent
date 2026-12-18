@@ -381,8 +381,9 @@ export function CloudflareSetup(props: Props) {
     }
   };
 
-  // Status drops the deadline once it expires. Keep the validation owed to
-  // this gateway even if another operation spans that instant.
+  // On remount the setup service also reports an elapsed, unconsumed deadline.
+  // Retain it across other operations until this pane can run the check.
+  const admissionDeadline = dnsCheckAfter ?? status?.dnsValidationDue;
   const pendingValidation = useRef<{ hostname: string; tunnelId?: string; deadline: number } | undefined>(undefined);
   const publishedHost = published ? status.hostname : undefined;
   const tunnelId = status?.tunnelId;
@@ -391,12 +392,13 @@ export function CloudflareSetup(props: Props) {
     if (!pending || pending.deadline !== deadline || pending.hostname !== publishedHost
       || pending.tunnelId !== tunnelId || disabled) return;
     pendingValidation.current = undefined;
-    setStatus(current => current?.dnsCheckAfter === deadline ? { ...current, dnsCheckAfter: undefined } : current);
+    setStatus(current => current?.dnsCheckAfter === deadline || current?.dnsValidationDue === deadline
+      ? { ...current, dnsCheckAfter: undefined, dnsValidationDue: undefined } : current);
     if (gatewayEnabled && connected) void run({ action: "validate" }, "Checking HTTPS and WebSocket admission…");
   });
   useEffect(() => {
-    if (publishedHost && dnsCheckAfter) {
-      pendingValidation.current = { hostname: publishedHost, tunnelId, deadline: dnsCheckAfter };
+    if (publishedHost && admissionDeadline) {
+      pendingValidation.current = { hostname: publishedHost, tunnelId, deadline: admissionDeadline };
     } else if (!publishedHost || pendingValidation.current?.hostname !== publishedHost
       || pendingValidation.current.tunnelId !== tunnelId) {
       pendingValidation.current = undefined;
@@ -405,7 +407,7 @@ export function CloudflareSetup(props: Props) {
     if (!deadline || disabled) return;
     const timer = setTimeout(() => finishDnsWait(deadline), Math.max(0, deadline - Date.now()));
     return () => clearTimeout(timer);
-  }, [dnsCheckAfter, disabled, publishedHost, tunnelId]);
+  }, [admissionDeadline, disabled, publishedHost, tunnelId]);
 
   // What stands between this form and a published endpoint, in the order the
   // stages ask for it. Empty once the endpoint exists.

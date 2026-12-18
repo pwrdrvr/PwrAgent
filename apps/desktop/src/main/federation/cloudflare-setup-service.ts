@@ -204,6 +204,9 @@ export class CloudflareSetupService {
   private checkedAt?: string;
   private verifiedChecks?: CloudflareSecurityCheck[];
   private liveRecheckRequired = false;
+  // The wait protects DNS across processes. The obligation to run the
+  // first live checks belongs to this setup session, across Settings mounts.
+  private pendingAdmission?: { dnsId: string; deadline: number };
   constructor(private readonly deps: CloudflareSetupDependencies) {}
 
   // Changing the administration grant or editing a policy invalidates a pass.
@@ -226,6 +229,9 @@ export class CloudflareSetupService {
   async status(): Promise<CloudflareSetupStatus> {
     if (this.api?.authorizationRejected) this.disconnect();
     const state = await this.deps.load();
+    const dnsCheckAfter = pendingDnsCheck(state);
+    if (dnsCheckAfter && state?.dnsId) this.pendingAdmission = { dnsId: state.dnsId, deadline: dnsCheckAfter };
+    const pending = this.pendingAdmission;
     return {
       connected: Boolean(this.api),
       zones: this.pending && Array.from(this.pending.zones, ([key, zone]) => ({
@@ -243,7 +249,9 @@ export class CloudflareSetupService {
       applicationId: state?.applicationId,
       certificateId: state?.certificateId,
       phase: state ? state.dnsId ? "Published" : "Setup incomplete — resume creation" : undefined,
-      dnsCheckAfter: pendingDnsCheck(state),
+      dnsCheckAfter,
+      dnsValidationDue: !dnsCheckAfter && pending && this.api && this.deps.gatewayEnabled?.() !== false
+        && pending.dnsId === state?.dnsId && pending.deadline === state.dnsCheckAfter ? pending.deadline : undefined,
       connectorRunning: this.deps.connectorRunning(),
       connectorInstalled: await this.deps.connectorInstalled(),
       clients: state?.clients.map(({ id, label, expiresAt, revoked }) => ({ id, label, expiresAt, revoked })) ?? [],
@@ -659,6 +667,7 @@ export class CloudflareSetupService {
       state.dnsId = result.id;
       state.dnsCheckAfter = Date.now() + DNS_PUBLICATION_DELAY_MS;
       await this.deps.save(state);
+      this.pendingAdmission = { dnsId: state.dnsId, deadline: state.dnsCheckAfter };
     }
     progress?.("Starting the gateway");
     await this.deps.publishUrl(`wss://${hostname}`);
@@ -779,6 +788,8 @@ export class CloudflareSetupService {
 
   async validate(): Promise<void> {
     if (pendingDnsCheck(await this.state())) throw new Error("Wait for DNS propagation before checking the gateway.");
+    // A failed attempt should show its evidence and wait for Check again.
+    this.pendingAdmission = undefined;
     this.liveRecheckRequired = true;
     const checks = await this.audit();
     if (checks.some((check) => !check.passed)) return;
@@ -859,6 +870,7 @@ export class CloudflareSetupService {
       await gone(`/zones/${state.zoneId}/dns_records/${state.dnsId}`);
       state.dnsId = undefined;
       state.dnsCheckAfter = undefined;
+      this.pendingAdmission = undefined;
       await this.deps.save(state);
     }
     if (state.tunnelId) {
