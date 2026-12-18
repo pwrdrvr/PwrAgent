@@ -7,11 +7,15 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import { Pwf3CoreFeature, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { bindApplication } from "../federation/pwf3-application";
-import { createDesktopResourceAdapter, desktopHistoryMedia, desktopThreadFileInput, desktopTransfers } from "../federation/pwf3-desktop-resource-adapter";
+import type { DesktopDomainOptions } from "../federation/pwf3-desktop-domain-adapter";
+import {
+  createDesktopResourceAdapter, desktopHistoryMedia, desktopMessagingAttachment, desktopThreadFileInput, desktopTransfers, desktopTurnInput,
+} from "../federation/pwf3-desktop-resource-adapter";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
 
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest();
 const data = Buffer.from("deadbeef", "hex");
+const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64");
 const target = { kind: "thread" as const, thread: { threadId: "t", backend: "codex" } };
 async function endpoint(local: string, next: string) {
   const originRoot = mkdtempSync(join(tmpdir(), "pwf3-resource-"));
@@ -27,33 +31,36 @@ async function endpoint(local: string, next: string) {
       publicKeyPem: pem,
     }),
   }, local, originRoot, [], pin => pin)!;
-  const grants = ["turn_input_blobs", "file_pull", "gateway_relay"];
+  const grants = ["turn_input_blobs", "file_pull", "gateway_relay", "messaging_files"];
+  const permissions = { filePull: true, filePush: false };
+  const revoked = new Set<string>();
+  const replay = vi.fn();
   const app = bindApplication(policy, carrier, {
     originRoot, full: () => true, capabilities: () => grants, directory: () => [],
     resourceCheckoutProtocol: () => undefined, connected() {}, disconnected() {},
     callbacks: () => ({ onEnvelope() {} }),
-    permissions: () => ({ filePull: true, filePush: false }),
+    permissions: () => permissions,
     resources: createDesktopResourceAdapter({
       inbox, canRead: (viewer, thread) => viewer === "viewer" && thread.threadId === "t",
       registry: {
         resolveThread: vi.fn().mockResolvedValue({ id: "t", source: "codex", linkedDirectories: [{ path: originRoot }] }),
-        readThreadTurnReplay: vi.fn(), getThreadTranscriptImageRoots: vi.fn(),
+        readThreadTurnReplay: replay, getThreadTranscriptImageRoots: async () => [originRoot],
       },
     }),
-    routing: { local, next: () => next, source: () => grants, revoked: () => false },
+    routing: { local, next: () => next, source: () => grants, revoked: (peer: string) => revoked.has(peer) },
   } as unknown as Parameters<typeof bindApplication>[2]);
   onTestFinished(() => { app.dispose(); rmSync(originRoot, { recursive: true, force: true }); });
-  return { originRoot, app, carrier, pem, identity: await carrier.keys.loadOrCreate(), grants, inbox };
+  return { originRoot, permissions, revoked, replay, app, carrier, pem, identity: await carrier.keys.loadOrCreate(), grants, inbox };
 }
 type Endpoint = Awaited<ReturnType<typeof endpoint>>;
 
-async function connect(a: Endpoint, b: Endpoint, scopes: bigint = 768n, version = 2, resume = true) {
+async function connect(a: Endpoint, b: Endpoint, scopes: bigint = 8191n, version = 2, resume = true) {
   const port = (peer: () => Session) => ({
     close() {}, pause() {}, resume() {},
     write(bytes: Buffer, done: () => void) { queueMicrotask(() => { peer().receive(bytes); done(); }); },
   });
   const ready = Promise.withResolvers<void>();
-  const options = { scopes, receiveScopes: 0n, profiles: new Map([[2, version]]),
+  const options = { scopes, receiveScopes: 0n, profiles: new Map([[2, version], [7, 1]]),
     features: Pwf3CoreFeature.CORE_NATIVE | (resume ? Pwf3CoreFeature.CORE_BULK_RESUME : 0n) };
   const pin = { ...a.identity, scopes };
   const remote = { ...b.identity, scopes };
@@ -67,7 +74,7 @@ async function connect(a: Endpoint, b: Endpoint, scopes: bigint = 768n, version 
   return { server, client, pin };
 }
 
-async function topology(hops: number, scopes = 768n, version = 2, resume = true) {
+async function topology(hops: number, scopes = 8191n, version = 2, resume = true) {
   const owner = await endpoint("owner", "");
   const viewer = await endpoint("viewer", hops === 1 ? "owner" : "hop1");
   const links = [];
@@ -121,7 +128,7 @@ it("reads replay file URLs through bounded transcript validation", async () => {
   const root = mkdtempSync(join(tmpdir(), "pwf3-image-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const file = join(root, "test image.png");
-  const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64");
+  const bytes = png;
   writeFileSync(file, bytes);
   const image = { type: "image", url: pathToFileURL(file).href };
   const entry = { type: "activity", id: "item", turn: { id: "turn" }, details: [{ images: [image] }] };
@@ -159,4 +166,90 @@ it.each(["expired", "replaced"] as const)("does not transfer or commit %s histor
   expect(client.abort).toHaveBeenCalledTimes(state === "expired" ? 0 : 1);
   expect(client.download).not.toHaveBeenCalled();
   expect(client.commit).not.toHaveBeenCalled();
+});
+
+const viewer = { authenticatedOrigin: "viewer" };
+const destination = { platform: "slack", channelId: "room", bindingId: "binding" };
+
+it.each([1, 3])("delivers byte-exact mixed turn, inbox, messaging and replay media over %i hop(s)", async hops => {
+  const { owner, resources, links } = await topology(hops);
+  const client = desktopTransfers(resources, "owner");
+  const ingress = () => links.at(-1)!.server;
+  const resolve = desktopTurnInput(owner.app.resources, ingress) satisfies NonNullable<DesktopDomainOptions["input"]>;
+  const receive = desktopMessagingAttachment(owner.app.resources, ingress);
+  const bytes = Buffer.concat([Buffer.alloc(270000, 255), data]);
+  const file = await client.turnInput(target.thread, "../evidence.bin", "application/octet-stream", bytes);
+  const inbox = await client.threadFile(target.thread, "thread.txt", data);
+  const image = await client.turnInput(target.thread, "picture.png", "image/png", png);
+  const refs = [file, inbox, image];
+  const [prompt, item, picture] = await resolve(viewer, target.thread, "Review", refs);
+  expect(prompt).toMatchObject({ type: "text", text: expect.stringContaining(hash(data).toString("hex")) });
+  expect(item).toEqual({ type: "file", name: "evidence.bin", mimeType: "application/octet-stream",
+    data: bytes.toString("base64"), sizeBytes: bytes.length });
+  expect(picture).toEqual({ type: "image", name: "picture.png", url: `data:image/png;base64,${png.toString("base64")}` });
+  expect(readFileSync(join(owner.inbox, readdirSync(owner.inbox)[0], "thread.txt"))).toEqual(data);
+  await expect(resolve(viewer, target.thread, "Replay", refs)).rejects.toMatchObject({ code: expect.any(Number) });
+
+  const send = () => client.messagingAttachment(destination, "original", "application/octet-stream", bytes);
+  await expect(send()).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  owner.permissions.filePush = true;
+  const ref = await send();
+  expect(receive(viewer, destination, ref)).toEqual(bytes);
+  expect(() => receive(viewer, destination, ref)).toThrow(expect.objectContaining({ code: E.ERR_RESOURCE_NOT_FOUND }));
+  const other = await send();
+  expect(() => receive(viewer, { ...destination, bindingId: "other" }, other)).toThrow(expect.objectContaining({ code: E.ERR_SCOPE_DENIED }));
+  const revoked = await send();
+  owner.permissions.filePush = false;
+  expect(() => receive(viewer, destination, revoked)).toThrow(expect.objectContaining({ code: E.ERR_SCOPE_DENIED }));
+
+  const path = join(owner.originRoot, "image.png");
+  writeFileSync(path, png);
+  owner.replay.mockResolvedValue({ entries: [{ type: "message", id: "item", turn: { id: "turn" },
+    parts: [{ type: "image", url: pathToFileURL(path).href }] }] });
+  const media = { owner: "owner", transferId: "item", purpose: "transcriptMedia" as const, digest: hash(png),
+    length: BigInt(png.length), name: "image", mediaType: "image/png", lifetime: BigInt(Date.now() + 60000) };
+  expect((await client.transcriptMedia(target.thread, "turn", media)).bytes).toEqual(png);
+  owner.permissions.filePull = false;
+  await expect(client.transcriptMedia(target.thread, "turn", media)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+});
+
+it("rejects whole batches on missing, duplicate, cross-purpose and revoked refs", async () => {
+  const { owner, resources, links } = await topology(3);
+  const client = desktopTransfers(resources, "owner");
+  const resolve = desktopTurnInput(owner.app.resources, () => links.at(-1)!.server);
+  const send = () => client.turnInput(target.thread, "data", "text/plain", data);
+  const first = await send();
+  await expect(resolve(viewer, target.thread, "test", [{ ...first, transferId: "missing" }, first]))
+    .rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+  expect((await resources.status(first)).state).toBe("aborted");
+  const duplicate = await send();
+  await expect(resolve(viewer, target.thread, "test", [duplicate, duplicate])).rejects.toThrow();
+  owner.permissions.filePush = true;
+  const messaging = await client.messagingAttachment(destination, "data", "text/plain", data);
+  await expect(resolve(viewer, target.thread, "test", [messaging])).rejects.toThrow();
+  const revoked = await send();
+  owner.revoked.add("viewer");
+  await expect(resolve(viewer, target.thread, "test", [revoked])).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  owner.revoked.clear();
+  await expect(resolve(viewer, target.thread, "test", [revoked])).rejects.toThrow();
+});
+
+it.each([256n, 512n, 2049n])("requires the complete messaging grant on the final hop (%s)", async scopes => {
+  const { owner, resources } = await topology(3, scopes);
+  owner.permissions.filePush = true;
+  await expect(desktopTransfers(resources, "owner").messagingAttachment(destination, "data", "text/plain", data))
+    .rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+});
+
+it("allows only one concurrent mixed claim across the asynchronous inbox reread", async () => {
+  const { owner, resources, links } = await topology(1);
+  const client = desktopTransfers(resources, "owner");
+  const resolve = desktopTurnInput(owner.app.resources, () => links[0].server);
+  const file = await client.threadFile(target.thread, "notes.txt", data);
+  const upload = await client.turnInput(target.thread, "data", "text/plain", data);
+  const claim = () => resolve(viewer, target.thread, "Review", [file, upload]);
+  const attempts = await Promise.allSettled([claim(), claim()]);
+  expect(attempts.map(result => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+  await expect(resolve(viewer, target.thread, "Review", [file])).rejects.toThrow();
+  await expect(resolve(viewer, target.thread, "Review", [upload])).rejects.toThrow();
 });

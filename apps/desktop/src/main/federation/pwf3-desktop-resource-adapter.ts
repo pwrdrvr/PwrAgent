@@ -2,11 +2,13 @@ import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
+import { fields } from "@pwragent/federation/pwf3-transport/session";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
-import { parseTranscriptImageUrl } from "@pwragent/shared/transcript-image-sources";
+import type { AppServerThreadEntry, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
+import { MCP_RESOURCE_IMAGE_MIME_TYPES, parseTranscriptImageUrl } from "@pwragent/shared/transcript-image-sources";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import type { ResourceRef, ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { commands, type Dispatch, type ResourceRef, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { threadInboxRoot, THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
 import { MAX_TURN_INPUT_ATTACHMENT_BYTES as maxBytes, sanitizeTurnAttachmentName } from "../app-server/turn-input-attachment-files";
@@ -18,6 +20,8 @@ type Resources = NonNullable<ResourceHost["resources"]>;
 type Download = Parameters<NonNullable<Resources["download"]>>[0];
 type Upload = Extract<Parameters<ResourceRpc["prepare"]>[1], { direction: "upload" }>;
 type Client = Pick<ResourceRpc, "prepare" | "upload" | "download" | "commit" | "abort">;
+type Destination = Extract<Dispatch, { tag: "messaging.upload" }>["target"];
+type Ingress = (viewer: string) => Parameters<ResourceRpc["threadPrompt"]>[0] | undefined;
 type Access = {
   registry: Pick<DesktopBackendRegistry, "resolveThread" | "readThreadTurnReplay" | "getThreadTranscriptImageRoots">;
   // In addition to the per-hop scope, capability and receiver checks in ResourceRpc.
@@ -124,6 +128,13 @@ function hash(bytes: Uint8Array) {
   return createHash("sha256").update(bytes).digest();
 }
 
+// Resource targets have no messaging variant. Bind the complete canonical
+// command destination (including an optional binding) in the opaque key.
+function messagingTarget(destination: Destination) {
+  const key = fields(encodeValue(commands["messaging.upload"].target, destination));
+  return { kind: "project" as const, projectKey: "messaging:" + hash(key).toString("hex") };
+}
+
 async function verifiedCommit(client: Client, ref: ResourceRef, bytes: Uint8Array, signal?: AbortSignal) {
   signal?.throwIfAborted();
   if (BigInt(bytes.length) !== ref.length || !hash(bytes).equals(ref.digest)) fail(E.ERR_CONFLICT);
@@ -141,7 +152,7 @@ export function desktopTransfers(client: Client, owner: string) {
     bytes: Uint8Array, signal?: AbortSignal) {
     signal?.throwIfAborted();
     if (bytes.length > maxBytes) fail(E.ERR_ITEM_TOO_LARGE);
-    if (request.purpose === "threadFile" && request.target.kind !== "thread") fail();
+    if ((request.purpose === "threadFile" || request.purpose === "turnInput") && request.target.kind !== "thread") fail();
     const name = sanitizeTurnAttachmentName(request.name);
     const { ref } = await client.prepare(owner, {
       ...request, name, direction: "upload", requestedLifetime: 600000n, digest: hash(bytes), length: BigInt(bytes.length),
@@ -183,6 +194,12 @@ export function desktopTransfers(client: Client, owner: string) {
   return {
     upload,
     download,
+    turnInput(thread: ThreadKey, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal) {
+      return upload({ purpose: "turnInput", target: { kind: "thread", thread }, name, mediaType }, bytes, signal);
+    },
+    messagingAttachment(destination: Destination, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal) {
+      return upload({ purpose: "messagingAttachment", target: messagingTarget(destination), name, mediaType }, bytes, signal);
+    },
     threadFile(thread: ThreadKey, name: string, bytes: Uint8Array, signal?: AbortSignal) {
       return upload({ purpose: "threadFile", target: { kind: "thread", thread }, name, mediaType: THREAD_FILE_MIME }, bytes, signal);
     },
@@ -198,10 +215,39 @@ export function desktopTransfers(client: Client, owner: string) {
 // Bind to the authenticated ingress session (the last hop on a route).
 // ResourceRpc checks the original caller, target and one-shot receipt.
 export function desktopThreadFileInput(resources: Pick<ResourceRpc, "threadPrompt">,
-  session: (viewer: string) => Parameters<ResourceRpc["threadPrompt"]>[0] | undefined) {
+  session: Ingress) {
   return async ({ authenticatedOrigin }: { authenticatedOrigin: string }, target: ThreadKey, text: string, refs: ResourceRef[]) => {
     const link = session(authenticatedOrigin);
-    if (!link || refs.some(ref => ref.purpose !== "threadFile")) fail();
+    if (!link) fail();
     return [await resources.threadPrompt(link, authenticatedOrigin, target, refs, text)];
+  };
+}
+
+export function desktopMessagingAttachment(resources: Pick<ResourceRpc, "redeemUpload">, session: Ingress) {
+  return ({ authenticatedOrigin }: { authenticatedOrigin: string }, destination: Destination, ref: ResourceRef) => {
+    const link = session(authenticatedOrigin);
+    if (!link) fail();
+    return resources.redeemUpload(link, authenticatedOrigin, messagingTarget(destination), "messagingAttachment", ref);
+  };
+}
+
+// Convert only after the owner has verified the whole batch. Keep binary
+// data on Lane 5 until this local AppServer boundary.
+export function desktopTurnInput(resources: Pick<ResourceRpc, "redeemTurn">, session: Ingress) {
+  return async ({ authenticatedOrigin }: { authenticatedOrigin: string }, target: ThreadKey, text: string,
+    refs: ResourceRef[]): Promise<AppServerTurnInputItem[]> => {
+    const link = session(authenticatedOrigin);
+    if (!link) fail();
+    const { prompt, attachments } = await resources.redeemTurn(link, authenticatedOrigin, target, refs, text);
+    const input: AppServerTurnInputItem[] = [prompt];
+    for (const { ref, bytes } of attachments) {
+      const mimeType = ref.mediaType.trim().toLowerCase();
+      if (MCP_RESOURCE_IMAGE_MIME_TYPES.has(mimeType)) {
+        input.push({ type: "image", name: ref.name, url: `data:${mimeType};base64,${bytes.toString("base64")}` });
+      } else {
+        input.push({ type: "file", name: ref.name, mimeType: ref.mediaType, data: bytes.toString("base64"), sizeBytes: bytes.length });
+      }
+    }
+    return input;
   };
 }
