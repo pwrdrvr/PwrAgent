@@ -726,33 +726,47 @@ function terminalLeases(host: DesktopHost, ingress: (peer: string) => Session | 
 // Index declarations only. The service still validates thread membership
 // and expiry on list and lease, including removal during a concurrent probe.
 export class DesktopThreadServices extends FederationServices {
-  private readonly advertised = new Map<string, ThreadKey>();
+  private readonly advertised = new Map<string, { thread: ThreadKey; ids: Set<string> }>();
+  private readonly removed = new Set<string>();
+  private stopped = false;
+
+  private threadKey({ backend, threadId }: ThreadKey) {
+    return JSON.stringify([backend, threadId]);
+  }
 
   override async advertise(...args: Parameters<FederationServices["advertise"]>) {
     const record = await super.advertise(...args);
-    this.advertised.set(record.serviceId, { backend: record.backend, threadId: record.threadId });
+    if (this.stopped || this.removed.has(record.serviceId)) return record;
+    const thread = { backend: record.backend, threadId: record.threadId };
+    const key = this.threadKey(thread);
+    const entry = this.advertised.get(key) ?? { thread, ids: new Set<string>() };
+    entry.ids.add(record.serviceId);
+    this.advertised.set(key, entry);
     return record;
   }
 
-  override remove(...args: Parameters<FederationServices["remove"]>) {
-    super.remove(...args);
-    this.advertised.delete(args[1]);
+  override remove(thread: Parameters<FederationServices["remove"]>[0], serviceId: string) {
+    super.remove(thread, serviceId);
+    // A concurrent protocol replacement can remove a service after the
+    // base commit queued our advertise continuation, but before it runs.
+    // Only already queued continuations can still publish this unique id.
+    this.removed.add(serviceId);
+    queueMicrotask(() => this.removed.delete(serviceId));
+    const key = this.threadKey(thread);
+    const entry = this.advertised.get(key);
+    if (entry?.ids.delete(serviceId) && !entry.ids.size) this.advertised.delete(key);
   }
 
   threads() {
-    const unique = new Map<string, ThreadKey>();
-    for (const thread of this.advertised.values()) unique.set(JSON.stringify(thread), thread);
-    return unique.values();
+    return Array.from(this.advertised.values(), ({ thread }) => ({ ...thread }));
   }
 
   hasThread(thread: ThreadKey) {
-    for (const item of this.advertised.values()) {
-      if (item.threadId === thread.threadId && item.backend === thread.backend) return true;
-    }
-    return false;
+    return this.advertised.has(this.threadKey(thread));
   }
 
   override dispose() {
+    this.stopped = true;
     this.advertised.clear();
     super.dispose();
   }

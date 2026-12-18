@@ -191,6 +191,54 @@ it.each([false, true])("pins the command payload at dispatch across hashing and 
   expect(legacy).not.toHaveBeenCalled();
 });
 
+function serviceFixture() {
+  let now = 0;
+  const services = new DesktopThreadServices({
+    instanceId: "owner", allowForwarding: () => true, threadExists: async () => true, now: () => now,
+  });
+  onTestFinished(() => services.dispose());
+  return { services, expire: () => { now += 60001; } };
+}
+
+const declaration = { name: "docs", port: 8000, protocol: "http", ttlSeconds: 60 } as const;
+
+it.each(["remove", "expire", "dispose"])("does not resurrect a superseded TCP declaration after %s", async action => {
+  const { services, expire } = serviceFixture();
+  // Both membership probes settle before either advertisement returns to
+  // the desktop index. Only the second protocol can own this endpoint.
+  const [, current] = await Promise.all([
+    services.advertise(thread, declaration),
+    services.advertise(thread, { ...declaration, protocol: "https" }),
+  ]);
+  expect(await services.list(thread)).toEqual([current]);
+  expect([...services.threads()]).toEqual([thread]);
+  if (action === "remove") services.remove(thread, current.serviceId);
+  if (action === "expire") expire();
+  if (action === "dispose") {
+    const pending = services.advertise(thread, { ...declaration, port: 8001 });
+    // Run disposal after the base commit but before desktop publication.
+    await Promise.resolve();
+    services.dispose();
+    await pending;
+  }
+  expect(await services.list(thread)).toEqual([]);
+  expect({ threads: [...services.threads()], present: services.hasThread(thread) }).toEqual({ threads: [], present: false });
+});
+
+it("bounds TCP membership work per lease independently of unrelated declarations", async () => {
+  for (const count of [8, 16, 32]) {
+    const { services } = serviceFixture();
+    let probes = 0;
+    const keys = Array.from({ length: count }, (_, i) => ({
+      backend: thread.backend, get threadId() { probes++; return String(i); },
+    }));
+    for (const key of keys) await services.advertise(key, declaration);
+    probes = 0;
+    expect(keys.every(key => services.hasThread(key))).toBe(true);
+    expect(probes).toBeLessThanOrEqual(count * 2);
+  }
+});
+
 it("uses the 1.6.x project RPC on a standalone connection", async () => {
   const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "legacy", sendEnvelope: vi.fn() });
   const response = { action: "listRoots", roots: ["/repo"] };
