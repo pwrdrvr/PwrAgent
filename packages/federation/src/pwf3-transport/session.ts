@@ -234,18 +234,49 @@ export class Session {
   // Grants can only narrow. Retain only bindings live at revocation, keyed
   // by both ID and protocol so a stale PTY cannot authorize a TCP frame.
   private readonly retiredDirect = new Map<number, bigint>();
+  private readonly relayLifetimes = new Map<number, AbortController>();
+  private readonly relaySignals = new Map<number, Map<bigint, AbortSignal>>();
+  private readonly retiredRelays = new Set<number>();
+
+  // TCP owner work can outlive its reverse route even while the session
+  // grant stays valid. The relay aborts this signal on either retirement.
+  private readonly tcpRelays = new Map<number, AbortSignal>();
+
+  bindTcpRelay(streamId: number, lifetime: AbortSignal) {
+    lifetime.throwIfAborted();
+    if (streamId < 0x40000000 || this.tcpRelays.has(streamId)) throw protocol;
+    this.tcpRelays.set(streamId, lifetime);
+    lifetime.addEventListener("abort", () => this.tcpRelays.delete(streamId), { once: true });
+  }
 
   retireDirectStream(scope: bigint, streamId: number) {
     if (this.closed || !this.options.directionalStreams || streamId <= 0 || streamId >= 0x40000000) return;
     this.retiredDirect.set(streamId, (this.retiredDirect.get(streamId) ?? 0n) | scope);
   }
 
+  retireRelayStream(streamId: number) {
+    this.retiredRelays.add(streamId);
+    this.relayLifetimes.get(streamId)?.abort();
+    this.relayLifetimes.delete(streamId);
+    this.relaySignals.delete(streamId);
+  }
+
   streamSignal(scope: bigint, streamId = 0) {
     const reverse = reverseRelay(streamId)
       || (!!this.options.directionalStreams && streamId !== 0 && streamId % 2 === 0);
     const grant = reverse ? (this.client ? this.localGrant : this.remoteGrant) : this.scopes;
-    if (this.closed || (scope & ~grant)) return AbortSignal.abort();
-    return this.dataSignal(scope, reverse);
+    if (this.closed || (scope & ~grant) || this.retiredRelays.has(streamId)) return AbortSignal.abort();
+    const signal = this.dataSignal(scope, reverse);
+    if (streamId < 0x40000000) return signal;
+    const cached = this.relaySignals.get(streamId)?.get(scope);
+    if (cached) return cached;
+    const lifetime = this.relayLifetimes.get(streamId) ?? new AbortController();
+    this.relayLifetimes.set(streamId, lifetime);
+    const combined = AbortSignal.any([signal, lifetime.signal]);
+    const signals = this.relaySignals.get(streamId) ?? new Map<bigint, AbortSignal>();
+    signals.set(scope, combined);
+    this.relaySignals.set(streamId, signals);
+    return combined;
   }
 
   private dataSignal(scope: bigint, reverse = false) {
@@ -454,6 +485,11 @@ export class Session {
       this.lifetime.signal.addEventListener("abort", closed, { once: true });
       this.enqueue(frame, undefined, complete);
     });
+  }
+
+  discardQueuedRealtime(streamId: number) {
+    this.mux.discardRealtime(streamId);
+    this.scheduleFlush();
   }
 
   // The handler may finish before the terminal frame has credit. Transfer
@@ -844,6 +880,17 @@ export class Session {
           // always requests a new binding, even if it reuses a retired ID.
           if (streamId >= 0x40000000 || (frameType !== 3 && ((this.retiredDirect.get(streamId) ?? 0n) & scope))) return;
           return this.close(E.ERR_SCOPE_DENIED);
+        }
+        const relay = scope === 128n && this.tcpRelays.get(streamId);
+        if (relay && (frameType === 3 || frameType === 4)) {
+          try {
+            await this.options.handle(frame, relay, this);
+          } catch (error) {
+            // Retirement can destroy a socket during connect or write.
+            // Errors on a still-live binding retain normal failure handling.
+            if (!relay.aborted) throw error;
+          }
+          return;
         }
         return this.options.handle(frame, signal, this);
       } else if (!(this.scopes & scope)) return this.close(E.ERR_SCOPE_DENIED);

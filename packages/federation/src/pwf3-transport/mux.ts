@@ -280,6 +280,16 @@ export class Mux {
     return true;
   }
 
+  discardRealtime(streamId: number) {
+    const stream = this.lanes[4]!.streams.get(streamId);
+    if (!stream) return;
+    for (let link = stream.items.first; link;) {
+      const next = link.next;
+      this.remove(stream, link).complete?.(false);
+      link = next;
+    }
+  }
+
   cancelReply(streamId: number) {
     const stream = this.lanes[2]!.streams.get(streamId);
     if (!stream) return false;
