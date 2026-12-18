@@ -113,23 +113,28 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
   }, [configure, busy, polling, interval]);
 
   // The repair holds the setup latch for a browser sign-in; its step is read
-  // from the status the main process keeps for it.
+  // from the status the main process keeps for it. A step can finish between
+  // two polls, so the steps it ran come from the main process too.
+  const reach = useCallback((steps: readonly Step[] | undefined) => {
+    if (steps?.length) setReached(previous => steps.every(step => previous.has(step)) ? previous : new Set([...previous, ...steps]));
+  }, []);
   useEffect(() => {
     if (!configure || busy !== "connect-repair") return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
-      const current = (await configure({ action: "connect-status" }).catch(() => undefined))?.connectRepair?.step;
+      const repair = (await configure({ action: "connect-status" }).catch(() => undefined))?.connectRepair;
       if (!active) return;
+      const current = repair?.step;
       if (current) {
-        setReached(previous => previous.has(current) ? previous : new Set(previous).add(current));
+        reach([...repair.reached ?? [], current]);
         setStep(current);
       }
       timer = setTimeout(() => void poll(), 500);
     };
     void poll();
     return () => { active = false; clearTimeout(timer); };
-  }, [configure, busy]);
+  }, [configure, busy, reach]);
 
   const run = useCallback(async (request: Request, pairAfterCheck = false) => {
     if (!configure) return;
@@ -144,7 +149,10 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
     }
     try {
       const result = await configure(request);
-      if (request.action === "connect-repair") setStopped(result.connectRepair?.stopped);
+      if (request.action === "connect-repair") {
+        reach(result.connectRepair?.reached);
+        setStopped(result.connectRepair?.stopped);
+      }
       if (pairAfterCheck && result.connect?.state === "online") {
         const pairing = await configure({ action: "connect-pair" });
         setStatus(pairing.connect);
@@ -156,8 +164,8 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
       setBusy(undefined);
       setStep(undefined);
     }
-  }, [busy, configure]);
-  const open = (request: CloudflareSetupRequest) => {
+  }, [busy, configure, reach]);
+  const open =(request: CloudflareSetupRequest) => {
     void configure?.(request).catch(() => setError("Could not open Cloudflare. Check the connection and try again."));
   };
   const cancelRepair = () => void configure?.({ action: "cancel-authorization" }).catch(() => undefined);

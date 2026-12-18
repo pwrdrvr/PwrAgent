@@ -111,6 +111,8 @@ let busy = false;
 let authorization: AbortController | undefined;
 let gatewayProgress: string[] = [];
 let repairStep: ConnectRepairStep | undefined;
+/** Every step the running repair reached, so a step that ends between two polls still shows it ran. */
+let repairReached: ConnectRepairStep[] = [];
 
 /** The pane shows each failed check; the log keeps why, for a report after the fact. */
 function logFailedChecks(run: string, checks: CloudflareSetupStatus["checks"]): void {
@@ -203,7 +205,7 @@ function connectStatus(): CloudflareSetupStatus {
     connectorRunning: false,
     connectorInstalled: false,
     clients: [],
-    ...repairStep ? { connectRepair: { step: repairStep } } : {},
+    ...repairStep ? { connectRepair: { step: repairStep, reached: [...repairReached] } } : {},
   };
 }
 
@@ -282,6 +284,7 @@ export function registerCloudflareSetupIpc(): void {
           authorization = new AbortController();
           const signal = authorization.signal;
           let stopped: ConnectRepairStop | undefined;
+          let reached: ConnectRepairStep[] = [];
           try {
             stopped = await repairConnect({
               accountConnected: async () => (await setup.status()).connected,
@@ -294,17 +297,22 @@ export function registerCloudflareSetupIpc(): void {
               audit: async () => { logFailedChecks("audit", await setup.audit()); },
               linked: () => getManagedConnect().status.linked,
               connect: (action) => getManagedConnect().run({ action }),
-              step: (step) => { repairStep = step; },
+              step: (step) => {
+                repairStep = step;
+                repairReached.push(step);
+              },
             }, { reauthorize: request.reauthorize === true, signal });
           } catch (error) {
             if (!signal.aborted) throw error;
           } finally {
             authorization = undefined;
             repairStep = undefined;
+            reached = repairReached;
+            repairReached = [];
           }
           if (!stopped) return connectStatus();
           const accessVerification = (await setup.status()).accessVerification;
-          return { ...connectStatus(), accessVerification, connectRepair: { stopped } };
+          return { ...connectStatus(), accessVerification, connectRepair: { stopped, reached } };
         }
         case "authorize-account": {
           authorization = new AbortController();

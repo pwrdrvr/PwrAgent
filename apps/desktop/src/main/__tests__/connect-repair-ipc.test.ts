@@ -50,7 +50,7 @@ it("reports each repair step to status polls and lets Cancel stop the sign-in wi
   registerCloudflareSetupIpc();
   const repair = invoke({ action: "connect-repair" });
   await signingIn.promise;
-  await expect(invoke({ action: "connect-status" })).resolves.toMatchObject({ connectRepair: { step: "sign-in" } });
+  await expect(invoke({ action: "connect-status" })).resolves.toMatchObject({ connectRepair: { step: "sign-in", reached: ["sign-in"] } });
   await invoke({ action: "cancel-authorization" }).catch(() => undefined);
   const result = await repair;
   expect(result.connectRepair).toBeUndefined();
@@ -69,7 +69,8 @@ it("names why it stopped when Cloudflare still withholds the Access values, and 
   expect(audit).toHaveBeenCalledOnce();
   expect(ipc.run).not.toHaveBeenCalled();
   expect(result).toMatchObject({
-    connectRepair: { stopped: "no-organization" },
+    // The read ran even if no poll caught it, so the pane does not call it skipped.
+    connectRepair: { stopped: "no-organization", reached: ["read"] },
     accessVerification: { teamDomainRead: "no-organization" },
   });
   expect(result.connectRepair).not.toHaveProperty("step");

@@ -226,7 +226,7 @@ export type CloudflareSetupStatus = {
    */
   accessVerification?: { missing: ConnectVerificationField[]; teamDomainRead?: AccessTeamDomainReadFailure };
   /** The one-click iPhone repair: the step it is on while running, or why its last run stopped. */
-  connectRepair?: { step?: ConnectRepairStep; stopped?: ConnectRepairStop };
+  connectRepair?: { step?: ConnectRepairStep; reached?: ConnectRepairStep[]; stopped?: ConnectRepairStop };
   connected: boolean;
   gatewayPlan?: { hostname: string; emails: string[]; teamDomain: string; reviewKey: string; resources: string[] };
   gatewayProgress?: string[];
