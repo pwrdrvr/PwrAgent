@@ -69,7 +69,19 @@ function base64url(key: Uint8Array) {
 }
 
 export function inventory(cursor?: string | Uint8Array) {
-  return tuple(1, tuple("lens", "compact", tuple("inventory")), cursor, 50);
+  return tuple(1, tuple("lens", "summary", tuple("inventory")), cursor, 50);
+}
+
+// Exact reads are one-shot. They never replace the live history or list subscription.
+export async function selectedRow(viewer: Awaited<ReturnType<typeof openViewer>>,
+  thread: { id: string; backend: string }, projection: "compact" | "summary") {
+  const scope = tuple("exact", projection, tuple(thread.id, thread.backend));
+  const page = await viewer.read("collection.read", tuple(1, scope, undefined, 1));
+  const rows = page.get(6);
+  check(Array.isArray(rows) && rows.length === 1);
+  const row = fields(rows[0]);
+  check(row.get(1) === thread.id && row.get(17) === thread.backend);
+  return row;
 }
 
 export function transcriptItems(turns: DetCbor | undefined) {
@@ -132,9 +144,9 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const ephemeral = await subtle.generateKey("X25519", false, ["deriveBits"]) as CryptoKeyPair;
   const pub = await raw(ephemeral.publicKey);
   const nonce = crypto.getRandomValues(new Uint8Array(32));
-  const profiles = Uint8Array.of(0, 2, 0, 1, 0, 1, 0, 2, 0, 1);
+  const profiles = Uint8Array.of(0, 2, 0, 1, 0, 2, 0, 2, 0, 1);
   return {
-    init: encodeBytes(tuple(3, pub, nonce, features, tuple(1, 1), scopes)),
+    init: encodeBytes(tuple(3, pub, nonce, features, tuple(2, 1), scopes)),
     async accept(bytes: Uint8Array) {
       check(bytes.length <= PWF3_PRE_AUTH_BYTES);
       const msg = unpack(bytes);
@@ -159,7 +171,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const key = binary(auth.get(2), 32);
       const selected = fields(auth.get(3));
       check(auth.size === 5 && auth.get(1) === host.id && base64url(key) === host.key && auth.get(4) === scopes
-        && selected.size === 2 && selected.get(1) === 1 && selected.get(2) === 1);
+        && selected.size === 2 && selected.get(1) === 2 && selected.get(2) === 1);
       const pin = await subtle.importKey("raw", key, "Ed25519", false, ["verify"]);
       check(await subtle.verify("Ed25519", pin, binary(auth.get(5), 64),
         join("PWF3-handshake-server-v3\0", th, lp(host.id), key, profiles, u64(scopes))));
@@ -416,7 +428,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           try {
             validatePwf3Response(method, params, reply);
             const history = method === "thread.history";
-            if ((history || method === "collection.read") && !params.has(3)) {
+            if ((history || (method === "collection.read" && fields(params.get(2)).get(1) === "lens")) && !params.has(3)) {
               // Subscribe to exactly the snapshot we received. A missed
               // change between read and subscription forces an explicit reset.
               if (feed) send(3, 4, 0, tuple(subscription));

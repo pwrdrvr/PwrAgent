@@ -72,10 +72,15 @@ async function phone({ page, write, reply, pending, updated, width = 3, multiple
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
     return active = { scopes: _host.id === "office" ? 3 : 7, read: async (method, args) => {
+      const exact = method === "collection.read" && args.get(2).get(1) === "exact";
       const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
       calls.push([_host.id, method, target.get(1), target.get(2)]);
       if (method === "command.dispatch") return reply?.(args.get(3)) ?? tuple(args.get(3), _host.id, args.get(5), "dispatched");
       const cursor = Number(args.get(3) ?? 0);
+      if (exact && args.get(2).get(2) === "compact") {
+        const key = args.get(2).get(3);
+        return new Map([[6, [tuple(key.get(1), undefined, undefined, "Thread " + key.get(1)).set(17, key.get(2))]]]);
+      }
       reads.push([method, cursor]);
       const list = method === "collection.read";
       const rows = Array.from({ length: multiple ? 1 : width }, (_, i) => {
@@ -84,14 +89,16 @@ async function phone({ page, write, reply, pending, updated, width = 3, multiple
         const row = tuple(id, undefined, undefined, "Thread " + id);
         if (updated) row.set(8, updated);
         row.set(17, "codex");
-        row.set(18, "Review");
+        row.set(18, "review");
         row.set(21, reviews);
         return row;
       });
       const next = String(cursor + 1);
-      if (!list) return tuple(rows.map(row => tuple(row.get(1), [row])), next, undefined, tuple(1, 0), undefined, _host.id !== "office");
+      if (!list) return tuple(rows.map(row => tuple(row.get(1), [row])), next, undefined, tuple(1, 0));
       const result = new Map([[6, rows], [7, next]]);
-      return page ? page(result, cursor) : result;
+      const response = page ? await page(result, cursor) : result;
+      if (exact) return new Map([[6, response.get(6).filter(row => row.get(1) === args.get(2).get(3).get(1))]]);
+      return response;
     } };
   });
   const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
@@ -273,7 +280,7 @@ it("never offers a previous device's receipt for recovery after re-pairing", asy
   await tick();
   expect(document.getElementById("receipt").textContent).toBe("");
   expect(document.getElementById("send").disabled).toBe(false);
-  expect(calls.map(([, method]) => method)).toEqual(["collection.read", "thread.history"]);
+  expect(calls.map(([, method]) => method)).toEqual(["collection.read", "collection.read", "thread.history"]);
 });
 
 it("keeps focused reviews attached across overlapping pages and live invalidations", async () => {
@@ -316,20 +323,40 @@ it.each(["head", "thread"])("opens the current review after only its %s changes"
   invalidate();
   await tick(650);
   main.querySelector(".review").click();
+  await tick();
   expect(main.textContent).toContain(change === "head" ? "new-sha" : "old-sha");
   main.querySelector(".notice").click();
   await tick();
   expect(calls.at(-1)).toEqual(["owner", "thread.history", change === "thread" ? "1" : "0", "codex"]);
 });
 
+it("discards review details when the operator leaves the list during the exact read", async () => {
+  const gate = Promise.withResolvers();
+  let requests = 0;
+  const { main, tick } = await phone({ reviews: [tuple("github.com", "org", "repo", 5, "Review 5")],
+    page: async result => {
+      if (++requests === 2) await gate.promise;
+      return result;
+    } });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  main.querySelector(".review").click();
+  document.querySelector("#tabs button").click();
+  gate.resolve();
+  await tick();
+  expect(requests).toBe(2);
+  expect(main.querySelector(".thread")).toBeTruthy();
+  expect(document.getElementById("title").textContent).toBe("Attention");
+});
+
 it("keeps queue, checks in progress, revision and known zero changes separate", async () => {
   const pr = tuple("github.com", "group", "repo", 7, "Repair", "failing", "open",
     "ready_for_review", "main", "fix", "mergeable", "0123456789", "github", true,
     "merge_queue", "removed", "checks_failed", 0);
-  const { main } = await phone({ reviews: [pr] });
+  const { main, tick } = await phone({ reviews: [pr] });
   document.querySelector("#tabs button:nth-child(3)").click();
   expect(main.querySelectorAll(".review")).toHaveLength(1);
   main.querySelector(".review").click();
+  await tick();
   expect(main.textContent).toContain("failing");
   expect(main.textContent).toContain("still running");
   expect(main.textContent).toContain("checks failed");

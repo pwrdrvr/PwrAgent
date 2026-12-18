@@ -1,6 +1,6 @@
 import { check } from "../src/pwf3/cbor-values";
 import { connectAuthor } from "../src/connect";
-import { deviceId, fields, inventory, transcriptItems, openViewer, ReadError, tuple, type Machine } from "./viewer";
+import { deviceId, fields, inventory, selectedRow, transcriptItems, openViewer, ReadError, tuple, type Machine } from "./viewer";
 
 const byId = (id: string) => document.getElementById(id)!;
 const button = (id: string) => byId(id) as HTMLButtonElement;
@@ -136,13 +136,15 @@ function displayHost(host: Machine) {
     more.disabled = true;
     status.textContent = "Reading from " + host.label + "…";
     try {
-      const page = thread
-        ? await viewer.read("thread.history", tuple(tuple(thread.id, thread.backend), 10, next))
-        : await viewer.read("collection.read", inventory(next));
+      const [header, page] = await Promise.all([
+        thread && !next ? selectedRow(viewer, thread, "compact") : undefined,
+        thread ? viewer.read("thread.history", tuple(tuple(thread.id, thread.backend), 10, next))
+          : viewer.read("collection.read", inventory(next)),
+      ]);
       if (generation !== display) return;
       const rows = thread ? transcriptItems(page.get(1)) : page.get(6);
       check(Array.isArray(rows));
-      if (thread && page.has(5)) title.textContent = thread.title = String(page.get(5) || "Untitled thread");
+      if (thread && header) title.textContent = thread.title = String(header.get(4) || "Untitled thread");
       const fragment = new DocumentFragment();
       for (const item of rows) {
         const row = fields(item);

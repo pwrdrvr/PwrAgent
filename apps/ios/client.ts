@@ -1,4 +1,4 @@
-import { fields, inventory, openViewer, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
+import { fields, inventory, openViewer, selectedRow, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import { connectAuthor, connectKey, hostId } from "../../packages/federation/src/connect";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
@@ -226,6 +226,7 @@ function home() {
   const byHost = new Map(owners.map(owner => [owner.host, owner]));
   const mounted = new Map<string, HTMLElement>();
   const versions = new WeakMap<HTMLElement, string>();
+  let selectionId = 0;
   const reviewRows = new Map<string, HTMLButtonElement>();
   const reviewVersions = new WeakMap<Review, { key: string; signature: string }>();
   const threadVersions = new WeakMap<Work, string>();
@@ -381,7 +382,23 @@ function home() {
           let row = reviewRows.get(key);
           if (!row || versions.get(row) !== signature) {
             const owner = byHost.get(item.host)!;
-            row = button(pr.title || item.title, () => reviewDetail(item, pr, owner), "review");
+            row = button(pr.title || item.title, async () => {
+              const viewer = owner.viewer;
+              if (!viewer) return;
+              const request = ++selectionId;
+              const current = () => request === selectionId && !signal.aborted && row?.isConnected && viewer === owner.viewer;
+              status.textContent = "Reading review…";
+              try {
+                const selected = work(owner.host, await selectedRow(viewer, item, "summary"));
+                if (!current()) return;
+                const match = selected.reviews.find(link => link.provider === pr.provider && link.org === pr.org
+                  && link.repo === pr.repo && link.number === pr.number);
+                if (!match) { status.textContent = "Review changed · Refresh"; return; }
+                reviewDetail(selected, match);
+              } catch {
+                if (current()) status.textContent = "Review unavailable · Try again";
+              }
+            }, "review");
             row.append(element("small", repository(pr)), element("small", reviewStatus(pr)));
             versions.set(row, signature);
             reviewRows.set(key, row);
@@ -481,11 +498,11 @@ function reviewStatus(pr: Review) {
     .filter(Boolean).join(" · ");
 }
 
-function reviewDetail(item: Work, pr: Review, owner: Owner) {
+function reviewDetail(item: Work, pr: Review) {
   begin("Review", home);
   rejoin = home;
   back.textContent = "‹ Reviews";
-  status.textContent = item.host.label + " · Snapshot " + new Date(owner.updated!).toLocaleString();
+  status.textContent = item.host.label + " · Snapshot " + new Date().toLocaleTimeString();
   const kind = pr.kind === "gitlab" ? "GitLab MR" : pr.kind === "github" ? "GitHub PR" : "Review";
   const summary = element("section", "", "facts");
   const add = (label: string, value: string | undefined, mono = false) => {
@@ -564,9 +581,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
         const incoming = rows.map(row => work(host, row));
         const metadata = page.get(10);
         const coverage = metadata instanceof Map ? metadata.get(1) : undefined;
-        const legacyPartial = incoming.some(item => item.partial) || (!!cursor && owner.coverage !== undefined);
-        owner.coverage = coverage === "checking" || coverage === "degraded" ? coverage
-          : coverage === undefined && legacyPartial ? "checking" : undefined;
+        owner.coverage = coverage === "checking" || coverage === "degraded" ? coverage : undefined;
         if (!cursor) owner.items.clear();
         owner.paged = !!cursor;
         owner.refreshPending = false;
@@ -910,10 +925,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const wasBottom = content.scrollHeight - content.scrollTop - content.clientHeight < 70;
     const top = content.scrollTop, height = content.scrollHeight;
     try {
-      const page = await viewer.read("thread.history", tuple(tuple(thread.id, thread.backend), 10, cursor));
+      const [header, page] = await Promise.all([
+        cursor ? undefined : selectedRow(viewer, thread, "compact"),
+        viewer.read("thread.history", tuple(tuple(thread.id, thread.backend), 10, cursor)),
+      ]);
       if (signal.aborted || revision !== version) return;
       const rows = transcriptItems(page.get(1));
-      if (page.has(5)) title.textContent = thread.title = String(page.get(5) || "Untitled thread");
+      if (header) title.textContent = thread.title = String(header.get(4) || "Untitled thread");
       const incoming = rows.map(item => {
         const row = fields(item);
         const role = String(row.get(2));
@@ -941,7 +959,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         more = button("Earlier messages", () => void load(next));
         content.prepend(more);
       }
-      footer.hidden = page.get(6) !== true || (viewer.scopes & 7) !== 7;
+      footer.hidden = (viewer.scopes & 7) !== 7;
       if (!cursor) latest.hidden = true;
       if (!cursor && !dirty) stale = false;
       send.disabled = stale || !!pending;

@@ -34,8 +34,8 @@ and uses native key storage and owner approval.
    handshake. The owner checks the currently authorized key and signs as the
    selected computer. Route hops are refused.
 4. The session grants at most navigation and transcript reads. It uses
-   profiles 1 and 2 at version 1 and RPC cancellation. The viewer uses
-   `collection.read` for the compact thread inventory and `thread.history`
+   NAVIGATION v2, THREADS_CORE v1 and RPC cancellation. The viewer uses
+   `collection.read` for the summary inventory and `thread.history`
    for transcript pages. It subscribes from the returned cursor and refreshes
    on a reset. The browser has no send grant. The owner checks local membership
    before and after the read. It requests ten turns in view-only mode and

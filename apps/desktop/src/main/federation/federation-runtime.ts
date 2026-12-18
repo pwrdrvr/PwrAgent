@@ -2961,7 +2961,7 @@ export class DesktopFederationRuntime {
     }
   }
 
-  liteGateway(listenPort: number) {
+  connectGateway(listenPort: number) {
     if (this.stopping || this.loopbackListenPort() !== listenPort
       || getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled === false) return undefined;
     return this.server;

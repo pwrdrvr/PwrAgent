@@ -20,6 +20,7 @@ import { generateFederationIdentityKeyPair } from "../packages/federation/src/fe
 import { DurableTurnRequestService } from "../packages/owner-core/src/durable-turn-request-service";
 import { durableFederationCallerScope } from "../packages/shared/src/contracts/durable-turn-requests";
 import { DURABLE_TURN_REQUEST_SCHEMA } from "../packages/sqlite-storage/src/durable-turn-request-schema";
+import { PWF3_COMMAND_RECEIPT_SCHEMA } from "../packages/sqlite-storage/src/pwf3-command-receipt-schema";
 import { SqliteDurableTurnRequestStore } from "../packages/sqlite-storage/src/durable-turn-request-store";
 
 const { buildSync } = createRequire(resolve("package.json"))("esbuild");
@@ -67,6 +68,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   const file = join(dir, "receipts.db");
   let raw = new Database(file);
   raw.exec(DURABLE_TURN_REQUEST_SCHEMA);
+  raw.exec(PWF3_COMMAND_RECEIPT_SCHEMA);
   const owner = () => new DurableTurnRequestService({
     ownerInstanceId: id,
     storage: new SqliteDurableTurnRequestStore({ raw } as ConstructorParameters<typeof SqliteDurableTurnRequestStore>[0]),
@@ -367,14 +369,16 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         if (q("#main .primary")) q("#main .primary").click();
         if (q("code")) notify("code/" + q("code").textContent);
         if (q(".review")) {
-          q(".review").click();
+          if (q("#status").textContent !== "Reading review…") q(".review").click();
+          return;
+        }
+        if (q("#title").textContent === "Review" && !reviewed) {
           if (!q("#main").textContent.includes("gitlab.example.com/mobile/ios !16")
             || !q("#main").textContent.includes("passing")) return notify("error/review");
-          notify("review");
+          reviewed = true; notify("review");
           return;
         }
         if (q("#title").textContent === "Review") {
-          reviewed = true;
           q("#back").click();
           q("#tabs button").click();
           return;

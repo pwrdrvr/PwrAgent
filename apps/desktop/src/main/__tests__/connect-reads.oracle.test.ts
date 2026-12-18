@@ -31,7 +31,7 @@ const local = {
     url: "https://gitlab.example.org/group/repo/-/merge_requests/42",
     state: "passing", checksAllSkipped: true, changedFiles: 0, headSha: "abc", linkedDirectoryPaths: ["/private/checkout"] }],
 } as NavigationThreadSummary;
-const inventory = tuple(Id.THREAD_LIST, tuple("lens", "compact", tuple("inventory")), undefined, 50);
+const inventory = tuple(Id.THREAD_LIST, tuple("lens", "summary", tuple("inventory")), undefined, 50);
 const target = tuple("a", "codex");
 function dispatchParams(thread: string, backend: string, id: string, created: number, text: string) {
   const key = tuple(thread, backend), input = tuple(text, undefined, "queue");
@@ -65,7 +65,7 @@ async function fixture(read: ConstructorParameters<typeof ConnectReads>[0]["read
   const dialOptions = {
     identity: viewer, endpoint: "ws://127.0.0.1:" + port, securePairing: false,
     pin, pins: () => [pin], subscribePins: () => () => {}, now: () => performance.now(),
-    role: Pwf3PeerRole.client, features: 0x120n, profiles: new Map([[1, 1], [2, 1]]), scopes: 8191n,
+    role: Pwf3PeerRole.client, features: 0x120n, profiles: new Map([[1, 2], [2, 1]]), scopes: 8191n,
     handle: async (frame: Pwf3Frame) => { replies.get(frame.streamId)?.(frame); },
   };
   const peer = await dial(dialOptions, lifetime.signal);
@@ -104,15 +104,20 @@ it("grants only local ownership and read scopes even to a native viewer requesti
     expect(rows).toHaveLength(1);
     if (!Array.isArray(rows)) throw new Error("Missing dashboard");
     const row = record(rows[0]);
-    expect(row.get(18)).toBe("Review");
+    expect(row.get(18)).toBe("review");
     expect(row.get(19)).toBe(true);
     expect(row.get(20)).toBe("Project");
     expect(row.get(21)).toEqual([tuple("gitlab.example.org", "group", "repo", 42, undefined,
+      "skipped", "open", undefined, undefined, undefined, undefined, undefined, "gitlab")]);
+    expect(encodeCbor(row).length).toBeLessThanOrEqual(250);
+    const exact = (key: DetCbor) => f.call("collection.read", tuple(Id.THREAD_LIST, tuple("exact", "summary", key)));
+    const selected = record(body((await exact(target)).payload).get(1)).get(6);
+    if (!Array.isArray(selected)) throw new Error("Missing selection");
+    expect(record(selected[0]).get(21)).toEqual([tuple("gitlab.example.org", "group", "repo", 42, undefined,
       "skipped", "open", undefined, undefined, undefined, undefined, "abc", "gitlab", undefined,
       undefined, undefined, undefined, 0)]);
-    for (const id of Object.values(Id)) {
-      if (id !== Id.THREAD_LIST) expect(code(await f.call("navigation.read", tuple(id, null)))).toBe(E.ERR_SCOPE_DENIED);
-    }
+    expect(code(await exact(tuple("a", "claude")))).toBe(E.ERR_SCOPE_DENIED);
+    expect(code(await f.call("collection.read", tuple(Id.PROJECT_DIRS, tuple("roots"))))).toBe(E.ERR_SCOPE_DENIED);
     for (const method of [
       "thread.interrupt", "thread.send", "thread.reply", "thread.receipt", "pty.open", "workspace.transfer", "navigation.unknown",
       "federation.envelope", "backend.readThread",
@@ -121,14 +126,14 @@ it("grants only local ownership and read scopes even to a native viewer requesti
     }
     for (const id of ["a", "b", "c"]) {
       for (const backend of ["codex", "claude"]) {
-        const result = await f.call("thread.history", tuple(tuple(id, backend), 10, "cursor"));
+        const result = await f.call("thread.history", tuple(tuple(id, backend), 10));
         if (id === local.id && backend === local.source) expect(result.frameType).toBe(2);
         else expect(code(result)).toBe(E.ERR_SCOPE_DENIED);
       }
     }
     expect(read).toHaveBeenCalledTimes(1);
     expect(read).toHaveBeenCalledWith({
-      threadId: "a", backend: "codex", before: "cursor", limit: 10, viewOnly: true, includeTurns: true,
+      threadId: "a", backend: "codex", before: undefined, limit: 10, viewOnly: true, includeTurns: true,
       includeAccounting: false, countsAsActivity: false, preserveAutomaticArchive: true,
     });
   } finally { f.close(); }
@@ -156,7 +161,7 @@ it("refreshes only the open backend and thread, then resumes all list updates on
   } finally { f.close(); }
 });
 
-it("projects only the origin kind of each message and the current title", async () => {
+it("projects only message origin kinds in history and reads the title through exact compact selection", async () => {
   const kinds: AppServerThreadMessageOriginKind[] = ["automation", "agent", "sub-agent", "messaging", "pwragent"];
   const messages = kinds.map(kind => ({ id: kind, role: "user" as const, text: "Instruction",
     origin: { kind, dependencyId: "owner-private" } }));
@@ -164,7 +169,10 @@ it("projects only the origin kind of each message and the current title", async 
   try {
     const page = record(body((await f.call("thread.history", tuple(target, 10))).payload).get(1));
     expect(page.get(1)).toEqual(kinds.map(kind => tuple(kind, [tuple(kind, "user", "Instruction", kind, 0)])));
-    expect(page.get(5)).toBe("Local");
+    expect(page.has(5) || page.has(6)).toBe(false);
+    const header = await f.call("collection.read", tuple(Id.THREAD_LIST, tuple("exact", "compact", target)));
+    const rows = record(body(header.payload).get(1)).get(6);
+    expect(rows).toEqual([tuple("a", undefined, undefined, "Local", undefined, 1, undefined, 17).set(17, "codex")]);
   } finally { f.close(); }
 });
 
@@ -241,14 +249,16 @@ it("retains the native payload digest on lookup through a fresh service", async 
 it("round trips long provider continuations through a bounded thread history anchor", async () => {
   const previousCursor = "a".repeat(1024);
   const read = vi.fn(async (request: AppServerReadThreadRequest) => request.before ? empty : {
-    replay: { ...empty.replay, pagination: { supportsPagination: true, hasPreviousPage: true, previousCursor } },
+    replay: { ...empty.replay, messages: [{ id: "first", role: "user" as const, text: "visible" }],
+      pagination: { supportsPagination: true, hasPreviousPage: true, previousCursor } },
   });
   const f = await fixture(read);
   try {
     const page = await f.call("thread.history", tuple(target, 10));
     expect(page.frameType).toBe(2);
     const anchor = record(body(page.payload).get(1)).get(2);
-    expect(anchor).toBeTruthy();
+    expect(anchor).toBe("first");
+    expect(code(await f.call("thread.history", tuple(target, 10, "unissued")))).toBe(E.ERR_CURSOR_EXPIRED);
     expect((await f.call("thread.history", tuple(target, 10, anchor))).frameType).toBe(2);
     expect(read.mock.calls[1][0].before).toBe(previousCursor);
     await f.call("collection.read", inventory);
@@ -265,7 +275,9 @@ it("keeps an oversized UTF-8 title from disabling inventory and history", async 
     const list = await f.call("collection.read", inventory);
     const history = await f.call("thread.history", tuple(target, 10));
     expect([list.frameType, history.frameType]).toEqual([2, 2]);
-    expect(record(body(history.payload).get(1)).get(5)).toBe(title.slice(0, 1023));
+    const rows = record(body(list.payload).get(1)).get(6);
+    if (!Array.isArray(rows)) throw new Error("Missing inventory");
+    expect(record(rows[0]).get(4)).toBe(title.slice(0, 1023));
   } finally { f.close(); }
 });
 
@@ -367,12 +379,12 @@ it("never admits a stale, malformed or unbounded grant", () => {
 });
 
 it("refuses an oversized transcript page and continues serving bounded pages", async () => {
-  const f = await fixture(async request => request.before ? empty : {
+  const f = await fixture(async request => request.limit === 1 ? empty : {
     replay: { ...empty.replay, messages: [{ id: "m", role: "user", text: "x".repeat(262145) }] },
   });
   try {
     expect(code(await f.call("thread.history", tuple(target, 10)))).toBe(E.ERR_ITEM_TOO_LARGE);
-    expect((await f.call("thread.history", tuple(target, 10, "earlier"))).frameType).toBe(2);
+    expect((await f.call("thread.history", tuple(target, 1))).frameType).toBe(2);
   } finally { f.close(); }
 });
 
@@ -394,7 +406,7 @@ it("keeps the entire local inventory readable at UTF-16 presentation boundaries"
       const reviews = row.get(21);
       if (!Array.isArray(reviews)) throw new Error("Missing reviews");
       expect([row.get(20), row.get(23), row.get(26), record(reviews[0]).get(5)])
-        .toEqual([expected(100), expected(160), expected(120), expected(160)]);
+        .toEqual([expected(100), expected(160), undefined, expected(160)]);
       expect((await f.call("thread.history", tuple(target, 10))).frameType).toBe(2);
     }
   } finally { f.close(); }

@@ -29,7 +29,7 @@ const state = vi.hoisted(() => ({
 }));
 let gateway: FederationGatewayWebSocketServer;
 let endpoint = "";
-vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({ liteGateway: () => gateway }) }));
+vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({ connectGateway: () => gateway }) }));
 vi.mock("../federation/cloudflare-security-validation", () => ({ validateCloudflareBoundary: state.boundary }));
 vi.mock("../federation/cloudflare-access-sign-in", () => ({ getCloudflareAccessSignIn: () => ({ probe: state.probe }) }));
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({ onEvent: state.subscribe }) }));
@@ -373,7 +373,7 @@ it.each([false, true])("restores only explicitly approved phone keys and persist
     socket.once("close", () => ready.reject(new Error("Connection closed")));
     const session = bindSocket(socket, {
       identity: { ...phone, id }, pins: () => [pin], now: () => performance.now(),
-      role: Pwf3PeerRole.client, features: 0x120n, profiles: new Map([[1, 1], [2, 1]]), scopes: 7n,
+      role: Pwf3PeerRole.client, features: 0x120n, profiles: new Map([[1, 2], [2, 1]]), scopes: 7n,
       ready: () => ready.resolve(),
       handle: async frame => { if (frame.streamId === 1) read.resolve(frame.frameType); },
     }, pin);
@@ -391,7 +391,7 @@ it.each([false, true])("restores only explicitly approved phone keys and persist
   expect(restored.status.devices).toEqual([{ key, send }]);
   const admitted = await connect("device-" + key);
   expect(admitted).toBeDefined();
-  admitted!.session.request(1, "collection.read", 2000, tuple(Pwf3CollectionId.THREAD_LIST, tuple("lens", "compact", tuple("inventory"))), AbortSignal.timeout(3000));
+  admitted!.session.request(1, "collection.read", 2000, tuple(Pwf3CollectionId.THREAD_LIST, tuple("lens", "summary", tuple("inventory"))), AbortSignal.timeout(3000));
   expect(await read.promise).toBe(2);
   expect(admitted!.session.scopes).toBe(send ? 7n : 3n);
   await restored.run({ action: "connect-revoke", key });

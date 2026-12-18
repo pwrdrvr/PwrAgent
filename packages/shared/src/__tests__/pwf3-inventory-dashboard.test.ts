@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { Pwf3CollectionId as Id, type DetCbor } from "../contracts/pwf3";
-import { validatePwf3Response } from "../contracts/pwf3-registry";
+import { Pwf3CollectionId as Id, WireErrorCode as E, type DetCbor } from "../contracts/pwf3";
+import { authorizePwf3Operation, PeerRole, validatePwf3Response } from "../contracts/pwf3-registry";
 import { SchemaError } from "../contracts/pwf3-schema";
 
 // Wire maps as ConnectReads writes them: positional, undefined slots omitted.
@@ -20,7 +20,8 @@ function boundedText(text: string, limit: number) {
   return text.slice(0, last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit);
 }
 
-const inventoryScope = tuple("lens", "compact", tuple("inventory"));
+const inventoryScope = tuple("lens", "summary", tuple("inventory"));
+const exact = tuple("exact", "summary", tuple("thread-1", "codex"));
 const read = (scope: Map<number, DetCbor>) => tuple(Id.THREAD_LIST, scope);
 const digest = new Uint8Array(32);
 const revision = new Uint8Array(16);
@@ -32,7 +33,7 @@ const accepts = (scope: Map<number, DetCbor>, response: DetCbor) =>
 const rejects = (scope: Map<number, DetCbor>, response: DetCbor) =>
   expect(() => accepts(scope, response)).toThrow(SchemaError);
 
-function review(overrides: Record<number, Slot> = {}) {
+function review(overrides: Record<number, Slot> = {}, detail = false) {
   const fields = tuple(
     "github.com", "pwrdrvr", "PwrAgnt", 5592, "Native PWF3 mobile migration",
     "skipped", "open", "ready_for_review",
@@ -42,6 +43,7 @@ function review(overrides: Record<number, Slot> = {}) {
     12, 340, 56, 7, "b".repeat(40),
     ["squash", "rebase", "merge"], 3,
   );
+  if (!detail) for (const k of [9, 10, 12, 15, 17, 18, 19, 20, 21, 22, 23, 24]) fields.delete(k);
   for (const [key, value] of Object.entries(overrides)) {
     if (value === undefined) fields.delete(Number(key));
     else fields.set(Number(key), value);
@@ -49,17 +51,15 @@ function review(overrides: Record<number, Slot> = {}) {
   return fields;
 }
 function inventoryRow(overrides: Record<number, Slot> = {}) {
-  const row = tuple("thread-1", "parent-1", undefined, "Ship dashboard", undefined, 1, undefined, 1_765_000_000_000);
+  const row = tuple("thread-1", undefined, undefined, "Ship dashboard", undefined, 1, undefined, 1_765_000_000_000);
   row.set(17, "codex");
-  row.set(18, "Approval needed");
+  row.set(18, "approval");
   row.set(19, true);
   row.set(20, "PwrAgnt");
   row.set(21, Array.from({ length: 8 }, () => review()));
   row.set(22, 11);
   row.set(23, "Waiting on the shared registry");
-  row.set(24, true);
   row.set(25, true);
-  row.set(26, "gpt-6.3-astra");
   row.set(27, 1_764_000_000_000);
   for (const [key, value] of Object.entries(overrides)) {
     if (value === undefined) row.delete(Number(key));
@@ -76,7 +76,7 @@ describe("THREAD_LIST inventory projection", () => {
     expect(result).toMatchObject({ kind: 3, metadata: { coverageState: "degraded" } });
     expect(items).toHaveLength(2);
     expect(items[0]).toMatchObject({
-      threadId: "thread-1", attention: "Approval needed", inInbox: true, reviewCount: 11, coveragePartial: true, pinned: true,
+      threadId: "thread-1", attention: "approval", inInbox: true, reviewCount: 11, pinned: true,
     });
     expect(items[0]!.reviews).toHaveLength(8);
     for (const state of ["checking", "complete"]) accepts(inventoryScope, page([], tuple(state)));
@@ -86,7 +86,7 @@ describe("THREAD_LIST inventory projection", () => {
   it("accepts minimal rows and reviews", () => {
     const minimal = tuple("thread-3", undefined, undefined, "", undefined, 3);
     minimal.set(17, "claude");
-    minimal.set(18, "Recent");
+    minimal.set(18, "recent");
     minimal.set(19, false);
     accepts(inventoryScope, page([minimal]));
     const sparse = tuple("gitlab.com", "group", "repo", 1, undefined, "unknown", "merged");
@@ -102,19 +102,20 @@ describe("THREAD_LIST inventory projection", () => {
       { 21: [review({ 5: "x".repeat(161) })] },
       { 20: "x".repeat(101) },
       { 23: "x".repeat(161) },
-      { 26: "x".repeat(121) },
+      { 26: "model" },
       { 18: "Paused" },
       { 19: undefined },
       { 18: undefined },
       { 22: undefined },
       { 22: 7 },
       { 21: undefined },
-      { 24: false },
+      { 24: true },
       { 25: false },
       { 28: "extra" },
       { 3: "root" },
       { 21: [review({ 25: "https://github.com/pwrdrvr/PwrAgnt/pull/5592" })] },
       { 21: [review({ 6: "neutral" })] },
+      { 21: [review({ 24: 3 })] },
       { 21: [review({ 13: "bitbucket" })] },
       { 21: [review({ 23: ["fast-forward"] })] },
       { 21: [review({ 4: 0 })] },
@@ -126,7 +127,7 @@ describe("THREAD_LIST inventory projection", () => {
   });
 
   it("accepts every owner-cut presentation string and rejects overlong ones", () => {
-    const fieldLimits = [[20, 100], [23, 160], [26, 120]] as const;
+    const fieldLimits = [[20, 100], [23, 160]] as const;
     // Lone surrogates are not text on the wire for any projection.
     const raw = fc.string({ unit: "binary", maxLength: 400, size: "max" })
       .filter(value => !/[\uD800-\uDFFF]/u.test(value));
@@ -137,9 +138,12 @@ describe("THREAD_LIST inventory projection", () => {
     }));
   });
 
-  it("only selects inventory for the exact lens/compact/inventory scope", () => {
+  it("never overloads compact or enables summary on arbitrary lenses", () => {
     const row = inventoryRow();
     for (const scope of [
+      tuple("lens", "compact", tuple("inventory")),
+      tuple("lens", "summary", tuple("other")),
+      tuple("lens", "summary", tuple("inventory", "filter")),
       tuple("lens", "compact", tuple("inbox")),
       tuple("lens", "full", tuple("inventory")),
       tuple("lens", "compact", tuple("inventory", "filter")),
@@ -152,7 +156,7 @@ describe("THREAD_LIST inventory projection", () => {
   });
 
   it("preserves compact rows and lens metadata elsewhere", () => {
-    const lens = tuple("lens", "compact", tuple("inbox"));
+    const lens = tuple("lens", "compact", tuple("inventory"));
     accepts(lens, page([compactRow()]));
     const counts = tuple(1, 1, undefined, undefined, 0, 0);
     accepts(lens, page([], tuple(counts, tuple("complete"))));
@@ -160,24 +164,29 @@ describe("THREAD_LIST inventory projection", () => {
   });
 });
 
-describe("thread.history header parity", () => {
+it("keeps history closed and independent of navigation and authorization", () => {
   const request = tuple(tuple("thread-1", "codex"), 10);
-  const segment = tuple("item-1", "assistant", "Done.", "local", 0);
-  const window = (...tail: Slot[]) => tuple([tuple("turn-1", [segment])], undefined, undefined, tuple(1, 2), ...tail);
+  const window = tuple([], undefined, undefined, tuple(1, 2));
+  validatePwf3Response("thread.history", request, window);
+  for (const [key, value] of [[5, "title"], [6, true]] as const) {
+    expect(() => validatePwf3Response("thread.history", request, new Map(window).set(key, value))).toThrow(SchemaError);
+  }
+});
 
-  it("accepts optional title and mayReply at fields 5 and 6", () => {
-    expect(validatePwf3Response("thread.history", request, window("Ship dashboard", true)))
-      .toMatchObject({ title: "Ship dashboard", mayReply: true });
-    expect(validatePwf3Response("thread.history", request, window(undefined, false))).toMatchObject({ mayReply: false });
-    const legacy = validatePwf3Response("thread.history", request, window());
-    expect(legacy).not.toHaveProperty("title");
-    expect(legacy).not.toHaveProperty("mayReply");
-  });
+it("requires NAVIGATION v2 on the read and the corresponding subscription", () => {
+  for (const version of [1, 2]) {
+    const support = { profiles: new Map([[1, version]]), coreFeatureBits: 256n };
+    const expected = version === 1 ? E.ERR_PROFILE_UNSUPPORTED : undefined;
+    const request = read(inventoryScope);
+    expect(authorizePwf3Operation(PeerRole.client, support, 1n, "collection.read", request)).toBe(expected);
+    expect(authorizePwf3Operation(PeerRole.client, support, 1n, "events.subscribe",
+      tuple(1, "collection", request, tuple(1, 2)))).toBe(expected);
+  }
+});
 
-  it("bounds the title like a compact row and keeps the window closed", () => {
-    validatePwf3Response("thread.history", request, window("x".repeat(1024)));
-    for (const bad of [window("x".repeat(1025)), window(undefined, "yes"), window("t", true, "extra")]) {
-      expect(() => validatePwf3Response("thread.history", request, bad)).toThrow(SchemaError);
-    }
-  });
+it("keeps commit identities and change counts out of list pages", () => {
+  const detail = inventoryRow({ 21: [review({}, true)], 22: 1 });
+  rejects(inventoryScope, page([detail]));
+  accepts(exact, page([detail]));
+  rejects(exact, page([inventoryRow({ 17: "claude" })]));
 });

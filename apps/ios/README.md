@@ -153,8 +153,10 @@ the unlocked-device-only Keychain. Forgetting the computer clears them.
   A future shared forwarding service could route by opaque recipient handles
   without decrypting records. Reusing one ciphertext across devices would
   need separate authenticated key wrapping and membership rotation.
-* The phone requests the compact inventory via `collection.read` and the
-  selected transcript via `thread.history`. Both include an owner cursor.
+* The phone negotiates NAVIGATION v2 and THREADS_CORE v1. It requests
+  the summary inventory via `collection.read` and the selected transcript
+  via `thread.history`. Both include an owner cursor. A one-shot exact
+  selection loads the title or the selected thread’s review details.
   The viewer follows that cursor with `events.subscribe` or `thread.subscribe`.
   The owner has changed-key notifications, so it sends `SUB_RESET` when
   a view changes and the phone refreshes the bounded snapshot. A paged

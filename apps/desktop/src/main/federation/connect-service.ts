@@ -42,7 +42,7 @@ async function protectedGateway(record: ConnectRegistration | undefined, signal:
     || record.gateway.audience !== audience || record.gateway.team !== team)) {
     throw new SetupFailure("The Access application changed. Unlink your phones and pair again.");
   }
-  const current = () => getDesktopFederationRuntime().liteGateway(listenPort);
+  const current = () => getDesktopFederationRuntime().connectGateway(listenPort);
   const gateway = current();
   if (!gateway) throw new Error("Gateway unavailable");
   // Join the running listener's lease. A timer waiting for a listener must

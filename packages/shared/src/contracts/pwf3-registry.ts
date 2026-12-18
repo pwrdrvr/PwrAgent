@@ -156,21 +156,20 @@ const inventoryReview = row({
   changedFiles: opt(u32), additions: opt(u32), deletions: opt(u32), commitCount: opt(u32), baseSha: opt(id),
   allowedMergeMethods: opt(array(one("squash", "rebase", "merge"), 3)), mergeQueuePosition: opt(u32),
 });
-export const inventoryRow = refine(row({
+const inventoryRow = refine(row({
   ...compactFields,
-  attention: one("Recent", "Approval needed", "Input needed", "Open question", "Turn failed", "Message held",
-    "Check dependency", "Running", "Review"),
+  attention: one("recent", "approval", "input", "question", "failed", "held", "blocked", "running", "review"),
   inInbox: bool, projectLabel: opt(units(100)), reviews: opt(array(inventoryReview, 8, 1)), reviewCount: opt(u32),
-  summary: opt(units(160)), coveragePartial: opt(lit(true)), pinned: opt(lit(true)), model: opt(units(120)),
+  summary: opt(units(160)), pinned: opt(lit(true)),
   createdAtMs: opt(u64),
 }, {
   threadId: 1, parentId: 2, title: 4, providerKind: 6, updatedAtMs: 8, backend: 17, attention: 18, inInbox: 19,
-  projectLabel: 20, reviews: 21, reviewCount: 22, summary: 23, coveragePartial: 24, pinned: 25, model: 26,
+  projectLabel: 20, reviews: 21, reviewCount: 22, summary: 23, pinned: 25,
   createdAtMs: 27,
 }), "review count covers reviews", v => v.reviews === undefined
   ? v.reviewCount === undefined
   : v.reviewCount !== undefined && v.reviewCount >= v.reviews.length);
-export const inventoryMetadata = row({ coverageState: one("checking", "degraded", "complete") });
+const inventoryMetadata = row({ coverageState: one("checking", "degraded", "complete") });
 export const fullRow = row({
   threadId: id, parentId: opt(id), rootId: id, title: label, statusFlags: u32,
   providerKind: compactFields.providerKind, attentionRank: u64, updatedAtMs: u64, primaryRepoKey: opt(id),
@@ -202,20 +201,22 @@ const projection = one("compact", "full");
 function listSelector<const K extends string, T>(kind: K, selector: Schema<T>) {
   return [kind, row({ kind: lit(kind), projection, selector })] as const;
 }
-const listScope = tagged("kind", 1, [
+const baseListScope = tagged("kind", 1, [
   listSelector("lens", lensSelector),
   listSelector("project", row({ projectKey: id, group: opt(id) })),
   listSelector("exact", threadKey),
   listSelector("archive", array(threadKey, 200, 1)),
   listSelector("search", row({ query: id, projectKey: opt(id), lensId: opt(id) })),
 ]);
-// The owner's dashboard inventory: tuple("lens", "compact", tuple("inventory")).
-// Other selector fields would narrow a lens the inventory does not apply.
-function isInventoryScope(scope: Infer<typeof listScope>) {
-  if (scope.kind !== "lens" || scope.projection !== "compact") return false;
-  const { selector } = scope;
-  return selector.lensId === "inventory" && Object.keys(selector).length === 1;
-}
+const listScope = union(baseListScope,
+  row({ kind: lit("lens"), projection: lit("summary"), selector: row({ lensId: lit("inventory") }) }),
+  row({ kind: lit("exact"), projection: lit("summary"), selector: threadKey }),
+);
+const inventoryLinkRow = refine(inventoryRow, "list links omit review details", item =>
+  !item.reviews || item.reviews.every(pr => pr.baseRefName === undefined && pr.headRefName === undefined
+    && pr.headSha === undefined && pr.baseSha === undefined && pr.allowedMergeMethods === undefined
+    && pr.mergeQueueKind === undefined && pr.mergeQueueRemovedReason === undefined && pr.mergeQueuePosition === undefined
+    && pr.changedFiles === undefined && pr.commitCount === undefined && pr.additions === undefined && pr.deletions === undefined));
 const queueScope = tagged("kind", 2, [
   ["summary", row({ thread: threadKey, kind: lit("summary") })],
   ["entry", row({ thread: threadKey, kind: lit("entry"), queueEntryId: id })],
@@ -314,7 +315,6 @@ const segment = row({
 const turn = row({ turnId: id, items: array(segment, 512), gapAfterOffset: opt(u32) });
 export const historyWindow = row({
   turns: array(turn, 200), earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
-  title: opt(label), mayReply: opt(bool),
 });
 
 // §8.9. Each key is a native discriminator. The migration inventory lives
@@ -823,12 +823,16 @@ function buildRegistry() {
     }, value => {
       let projection: Schema = item;
       let metadata: Schema | undefined;
+      let profileVersion = 1;
       let requiredGrantScopes = mask;
       if (key === Id.THREAD_LIST) {
         const selected = listScope.parse(value.scope, "encode", []).value;
         projection = selected.projection === "full" ? fullRow : compactRow;
-        if (isInventoryScope(selected)) {
-          projection = inventoryRow;
+        if (selected.projection === "summary") {
+          profileVersion = 2;
+          const target = selected.kind === "exact" ? selected.selector : undefined;
+          projection = target ? refine(inventoryRow, "requested thread", item =>
+            item.threadId === target.threadId && item.backend === target.backend) : inventoryLinkRow;
           metadata = inventoryMetadata;
         }
       } else if (key === Id.THREAD_QUEUE) {
@@ -837,7 +841,7 @@ function buildRegistry() {
         projection = entry ? queueEntry : queueSummary;
       }
       return {
-        requiredGrantScopes,
+        requiredGrantScopes, profileVersion,
         responseSchema: refine(collectionResponse(projection, metadata), "matching reuse revision", response => {
           if (response.kind === 1) return !!value.knownRev && sameValue(value.knownRev, response.collectionRev);
           if (response.kind === 2) {

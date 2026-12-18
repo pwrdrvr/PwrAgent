@@ -49,20 +49,20 @@ interface Owner {
 // Keep the same membership rules as the owner. Only emit presentation
 // fields, never pending request contents, checkout paths or forge URLs.
 function attention(thread: NavigationThreadSummary, index: Inventory, now: number) {
-  if (!thread.inbox) return "Recent";
+  if (!thread.inbox) return "recent";
   const key = buildThreadIdentityKey(thread.source, thread.id);
   const approval = index.approvalRequestThreadKeys?.has(key);
   const input = index.userInputRequestThreadKeys?.has(key);
   const question = thread.hasOpenQuestion || index.openQuestionThreadKeys?.has(key);
   const needsInput = approval || input || index.inputRequestThreadKeys?.has(key);
-  if (!isNavigationThreadInAttention(thread, { now, needsInput, hasOpenQuestion: question })) return "Recent";
-  if (approval) return "Approval needed";
-  if (input || needsInput) return "Input needed";
-  if (question) return "Open question";
-  if (navigationThreadInAttentionScope(thread, "failed", { now })) return "Turn failed";
-  if (navigationThreadInAttentionScope(thread, "held", { now })) return "Message held";
-  if (thread.dependencyBlocked || thread.dependencyReview) return "Check dependency";
-  return isNavigationThreadRunning(thread) ? "Running" : "Review";
+  if (!isNavigationThreadInAttention(thread, { now, needsInput, hasOpenQuestion: question })) return "recent";
+  if (approval) return "approval";
+  if (input || needsInput) return "input";
+  if (question) return "question";
+  if (navigationThreadInAttentionScope(thread, "failed", { now })) return "failed";
+  if (navigationThreadInAttentionScope(thread, "held", { now })) return "held";
+  if (thread.dependencyBlocked || thread.dependencyReview) return "blocked";
+  return isNavigationThreadRunning(thread) ? "running" : "review";
 }
 
 // Budgets count UTF-16 units. Keep a complete scalar at the cut so one
@@ -81,6 +81,40 @@ function wireTitle(value: string) {
   return title.slice(0, read);
 }
 
+const inventoryScope = tuple("lens", "summary", tuple("inventory"));
+
+function threadRow(thread: NavigationThreadSummary, index: Inventory, now: number, mode: "compact" | "exact" | "list") {
+  // Keep the PWF3 thread list field numbers. Field 17 disambiguates ACP backends.
+  const row = tuple(thread.id, undefined, undefined, wireTitle(thread.title), undefined,
+    thread.source === "codex" ? 1 : thread.source === "claude" ? 2 : 3, undefined, thread.updatedAt);
+  row.set(17, thread.source);
+  if (mode === "compact") return row;
+  const detail = mode === "exact";
+  const state = attention(thread, index, now);
+  row.set(18, state);
+  row.set(19, thread.inbox?.inInbox === true && !isThreadSnoozed(thread, now));
+  const projectLabel = thread.checkoutProject?.label ?? thread.linkedDirectories?.[0]?.label;
+  if (projectLabel) row.set(20, boundedText(projectLabel, 100));
+  if (thread.prs?.length) {
+    row.set(21, thread.prs.slice(0, 8).map(pr => tuple(
+      pr.provider, pr.org, pr.repo, pr.number, pr.title === undefined ? undefined : boundedText(pr.title, 160),
+      pr.checksAllSkipped ? "skipped" : resolveCheckState(pr),
+      resolveLifecycleState(pr), pr.reviewState ?? (pr.state === "draft" ? "draft" : undefined),
+      detail ? pr.baseRefName : undefined, detail ? pr.headRefName : undefined, pr.mergeState, detail ? pr.headSha : undefined,
+      parsePullRequestReferenceUrl(pr.url)?.kind, pr.checksStillRunning,
+      detail ? pr.mergeQueue?.kind : undefined, pr.mergeQueue?.state, detail ? pr.mergeQueue?.removedReason : undefined,
+      detail ? pr.changedFiles : undefined, detail ? pr.additions : undefined, detail ? pr.deletions : undefined,
+      detail ? pr.commitCount : undefined, detail ? pr.baseSha : undefined,
+      detail ? pr.allowedMergeMethods : undefined, detail ? pr.mergeQueue?.position : undefined,
+    )));
+    row.set(22, thread.prs.length);
+  }
+  if (thread.summary) row.set(23, boundedText(thread.summary, 160));
+  if (thread.pinnedRank !== undefined || thread.isPinned) row.set(25, true);
+  if (thread.createdAt !== undefined) row.set(27, thread.createdAt);
+  return row;
+}
+
 function project(index: Inventory, seq: bigint) {
   const now = index.evaluatedAt ?? Date.now();
   const members = new Map<string, NavigationThreadSummary>();
@@ -88,40 +122,18 @@ function project(index: Inventory, seq: bigint) {
   for (const thread of index.threads) {
     if (thread.federation) continue;
     members.set(JSON.stringify([thread.source, thread.id]), thread);
-    // Keep the PWF3 thread list field numbers. Field 17 disambiguates ACP backends.
-    const row = tuple(thread.id, thread.parentThreadId, undefined, wireTitle(thread.title), undefined,
-      thread.source === "codex" ? 1 : thread.source === "claude" ? 2 : 3, undefined, thread.updatedAt);
-    row.set(17, thread.source);
-    const state = attention(thread, index, now);
-    row.set(18, state);
-    row.set(19, thread.inbox?.inInbox === true && !isThreadSnoozed(thread, now));
-    const projectLabel = thread.checkoutProject?.label ?? thread.linkedDirectories?.[0]?.label;
-    if (projectLabel) row.set(20, boundedText(projectLabel, 100));
-    if (thread.prs?.length) {
-      row.set(21, thread.prs.slice(0, 8).map(pr => tuple(
-        pr.provider, pr.org, pr.repo, pr.number, pr.title === undefined ? undefined : boundedText(pr.title, 160),
-        pr.checksAllSkipped ? "skipped" : resolveCheckState(pr),
-        resolveLifecycleState(pr), pr.reviewState ?? (pr.state === "draft" ? "draft" : undefined),
-        pr.baseRefName, pr.headRefName, pr.mergeState, pr.headSha,
-        parsePullRequestReferenceUrl(pr.url)?.kind, pr.checksStillRunning,
-        pr.mergeQueue?.kind, pr.mergeQueue?.state, pr.mergeQueue?.removedReason,
-        pr.changedFiles, pr.additions, pr.deletions, pr.commitCount, pr.baseSha,
-        pr.allowedMergeMethods, pr.mergeQueue?.position,
-      )));
-      row.set(22, thread.prs.length);
-    }
-    if (thread.summary) row.set(23, boundedText(thread.summary, 160));
-    if (index.coverage && index.coverage.state !== "complete") row.set(24, true);
-    if (thread.pinnedRank !== undefined || thread.isPinned) row.set(25, true);
-    if (thread.model) row.set(26, boundedText(thread.model, 120));
-    if (thread.createdAt !== undefined) row.set(27, thread.createdAt);
-    if (state === "Recent") otherRows.push(row);
+    const row = threadRow(thread, index, now, "list");
+    if (row.get(18) === "recent") otherRows.push(row);
     else attentionRows.push(row);
   }
-  // Field 24 remains for older viewers. Collection metadata also covers
-  // empty inventories and participates in the revision used by cursors.
-  const projection = index.coverage ? { scope: null, metadata: tuple(index.coverage.state) } : undefined;
-  return { members, snapshot: projectCollection(attentionRows.concat(otherRows), seq, undefined, projection) };
+  const metadata = tuple(index.coverage?.state ?? "complete");
+  return {
+    snapshot: projectCollection(attentionRows.concat(otherRows), seq, undefined, { scope: inventoryScope, metadata }),
+    members,
+    exact(thread: NavigationThreadSummary, compact: boolean) {
+      return projectCollection([threadRow(thread, index, now, compact ? "compact" : "exact")], seq);
+    },
+  };
 }
 
 export class ConnectReads {
@@ -182,16 +194,26 @@ export class ConnectReads {
     this.busy++;
     try {
       if (await this.rpc.handle(session, frame, signal, async (request, abort, page) => {
-        if (request.collection_id !== Id.THREAD_LIST || !(request.scope_params instanceof Map)
-          || !encodeCbor(request.scope_params).equals(encodeCbor(tuple("lens", "compact", tuple("inventory"))))) {
-          return failure(E.ERR_SCOPE_DENIED);
+        const scope = request.scope_params;
+        if (request.collection_id !== Id.THREAD_LIST || !(scope instanceof Map)) return failure(E.ERR_SCOPE_DENIED);
+        const exact = scope.get(1) === "exact" && (scope.get(2) === "summary" || scope.get(2) === "compact");
+        if (!exact && !encodeCbor(scope).equals(encodeCbor(inventoryScope))) return failure(E.ERR_SCOPE_DENIED);
+        // A one-shot selection must not invalidate the active list or transcript.
+        const cursor = exact ? undefined : feed.select();
+        const index = await this.inventory(abort);
+        let snapshot = index.snapshot;
+        if (exact) {
+          const key = record(scope.get(3));
+          const thread = index.members.get(JSON.stringify([key.get(2), key.get(1)]));
+          if (!thread) return failure(E.ERR_SCOPE_DENIED);
+          snapshot = index.exact(thread, scope.get(2) === "compact");
         }
-        const cursor = feed.select();
-        const { snapshot } = await this.inventory(abort);
         session.refresh();
         abort.throwIfAborted();
         return this.collections.read("connect:" + session.peer, request, {
-          ...deniedSources, [Id.THREAD_LIST]: () => ({ ...snapshot, ...cursor }),
+          ...deniedSources, [Id.THREAD_LIST]: () => ({
+            ...snapshot, ...(cursor ?? { epoch: Buffer.from(snapshot.revision).readBigUInt64BE(), seq: 0n }),
+          }),
         }, page, true);
       })) return;
       const args = record(envelope.get(3));
@@ -283,10 +305,10 @@ export class ConnectReads {
         }
         return tuple(message.id, items);
       });
-      const cursor = replay.pagination.hasPreviousPage ? feed.anchor(key, replay.pagination.previousCursor) : undefined;
-      const maySend = !!this.owner.replies && (session.scopes & 7n) === 7n;
+      const cursor = feed.anchor(key, replay.messages[0]?.id,
+        replay.pagination.hasPreviousPage ? replay.pagination.previousCursor : undefined);
       session.send({ lane: 2, streamId, flags: 0, frameType: 2,
-        payload: fields(tuple(turns, cursor, undefined, tuple(epoch, seq), wireTitle(current.title), maySend)) });
+        payload: fields(tuple(turns, cursor, undefined, tuple(epoch, seq))) });
     } catch (error) {
       if (error instanceof Error && "code" in error && error.code === "request_conflict") return refuse(E.ERR_CONFLICT);
       refuse(error instanceof CborSizeError ? E.ERR_ITEM_TOO_LARGE : E.ERR_INVALID_REQUEST);

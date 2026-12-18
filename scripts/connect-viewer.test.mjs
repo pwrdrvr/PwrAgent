@@ -47,6 +47,7 @@ async function handshake(grantReduced) {
     new AbortController().signal, changed, () => {}, grantReduced);
   const init = decodeClientInit(await take());
   expect(init.features).toBe(0x120n);
+  expect(init.profiles.get(1)).toBe(2);
   expect(init.pq).toBeUndefined();
   const server = respond(host, init, init);
   deliver(encodeServerAccept(server.reply));
