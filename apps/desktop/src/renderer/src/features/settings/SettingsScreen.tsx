@@ -1214,7 +1214,7 @@ function SettingsSectionBody(props: {
   }
 
   if (props.section === "saved-prompts") {
-    return <SavedPromptsSettings desktopApi={props.desktopApi} />;
+    return <SavedPromptsSettings desktopApi={props.desktopApi} backends={props.cachedBackends} />;
   }
 
   if (props.section === "network") {

@@ -1,7 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT } from "@pwragent/shared/contracts/settings";
 import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
-import type { ProviderCatalogRefreshState } from "@pwragent/shared/contracts/backend";
+import type { BackendSummary, ProviderCatalogRefreshState } from "@pwragent/shared/contracts/backend";
 import type { McpConnectionAccess, McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import { SettingsScreen, type SettingsSection } from "../src/renderer/src/features/settings/SettingsScreen";
 import { SettingsSheet } from "../src/renderer/src/features/settings/SettingsSheet";
@@ -268,6 +268,7 @@ const desktopApi: DesktopApi = {
     };
     return connected;
   },
+  factoryRouting: async () => ({ rules: [] }),
   listBackends: async () => {
     if (window.catalogFails) throw new Error("Catalog read failed");
     return { fetchedAt: 1000, backends: [] };
@@ -597,6 +598,7 @@ declare global {
     finishAuthorization?: () => void;
     finishCheck?: () => void;
     checkSettingsHeading: typeof checkSettingsHeading;
+    checkModelSelectorHits: () => ReturnType<typeof checkInteractiveHitTests>;
     catalogFails?: boolean;
     finishDiscovery?: () => void;
     finishRead?: () => void;
@@ -643,6 +645,10 @@ window.mcpGatewayInvariants = { check: checkMcpGatewayInvariants };
 window.networkProxyInvariants = { check: checkNetworkProxyInvariants };
 window.checkProviderCatalog = checkProviderCatalog;
 window.checkSettingsHeading = checkSettingsHeading;
+window.checkModelSelectorHits = () => checkInteractiveHitTests(
+  document.querySelector(".model-selectors__dry-run")!,
+  { surface: "Dry run", clipElement: document.querySelector(".settings-content") },
+);
 
 // `?appearance=1`: General draws its Appearance card, which needs a live
 // appearance controller. The setters change nothing; the card is under test.
@@ -680,6 +686,10 @@ function renderSection(section: SettingsSection | null) {
     <SettingsScreen
       key={section ?? "default"}
       appearanceController={section ? appearanceController : undefined}
+      cachedBackends={section === "saved-prompts" ? [{
+        kind: "codex", label: "Codex", available: true,
+        launchpadOptions: { models: [{ id: "amber", label: "Amber" }, { id: "blue", label: "Blue" }] },
+      } as BackendSummary] : undefined}
       desktopApi={section ? desktopApi : undefined}
       initialSection={section ?? undefined}
       presentation={inSheet ? "sheet" : undefined}

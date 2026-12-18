@@ -499,6 +499,7 @@ function SelectorDryRun(props: {
     <SettingsSection
       title="Dry run"
       sectionId="model-selectors-dry-run"
+      className="model-selectors__preview"
       description="Ask the router what a request would run on with today's rules. Nothing runs and nothing is saved."
     >
       <form

@@ -20504,6 +20504,12 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   padding: 10px 18px;
 }
 
+/* An ordered group can grow taller than the Settings sheet. Let the heading
+   scroll away so it cannot cover Selection when focus returns to the field. */
+.model-selectors__preview > .settings-section__header-button {
+  position: static;
+}
+
 .model-selectors__dry-run {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));

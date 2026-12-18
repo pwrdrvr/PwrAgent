@@ -604,6 +604,42 @@ describe("SettingsScreen", () => {
     expect(screen.getByText(/Update failed: download interrupted/)).toBeInTheDocument();
   });
 
+  it("uses the current window catalog for model selector previews as backends arrive and leave", async () => {
+    const target = { backend: "codex" as const, model: "fixture-mini" };
+    const factoryRouting = vi.fn<NonNullable<DesktopApi["factoryRouting"]>>(async request => ({
+      rules: [],
+      decision: request.action === "preview" ? {
+        original: target, effective: target, matchedRuleIds: [], matchedRules: [],
+        changed: false, auditReason: "unchanged", diagnostics: [],
+      } : undefined,
+    }));
+    const settings = createSettingsState();
+    const view = (cachedBackends: BackendSummary[]) => (
+      <SettingsScreen initialSection="saved-prompts" settings={settings} cachedBackends={cachedBackends}
+        desktopApi={{ factoryRouting }} onClose={() => undefined} />
+    );
+    const { rerender } = render(view([]));
+    const preview = await screen.findByRole("button", { name: "Dry run" });
+    expect(preview).toBeDisabled();
+    const catalog = {
+      kind: target.backend, label: "Codex", available: true,
+      launchpadOptions: { models: [{ id: target.model, label: "Fixture Mini" }] },
+    } as BackendSummary;
+    rerender(view([catalog]));
+    const picker = screen.getByRole("combobox", { name: "Caller's model" });
+    expect(picker).toHaveTextContent("Codex · Fixture Mini");
+    chooseSelectOption(screen.getByRole("combobox", { name: "Selection" }), "One model");
+    expect(preview).toBeEnabled();
+    await act(async () => { fireEvent.click(preview); });
+    expect(factoryRouting).toHaveBeenLastCalledWith(expect.objectContaining({
+      action: "preview",
+      selection: { worker: { kind: "unassigned" }, model: { kind: "concrete", target } },
+    }));
+    rerender(view([{ ...catalog, available: false }]));
+    expect(preview).toBeDisabled();
+    expect(picker).not.toHaveTextContent("Fixture Mini");
+  });
+
   it.each([
     {
       models: codexCatalogModels(),
