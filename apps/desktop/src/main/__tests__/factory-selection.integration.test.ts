@@ -16,6 +16,7 @@ import { PromptTemplateService } from "../saved-prompts/prompt-template-service"
 import { ScriptFileStore } from "../scripts/script-file-store";
 import { ScriptService } from "../scripts/script-service";
 import { compileScript } from "../scripts/script-worker";
+import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import { TurnRoutingStore } from "../storage/turn-routing-storage";
 import { TurnRoutingService } from "../turn-routing";
@@ -30,7 +31,7 @@ const group = ["offline", "first", "second"].map(model => ({ backend: actor.back
 const selection: FactorySelection = { worker: { kind: "unassigned" }, model: { kind: "profile", name: "test" } };
 const rule = { id: "plan", match: { selector: "test" }, enabled: true, priority: 1, group, set: {} };
 
-async function fixture(sourceModel?: string) {
+async function fixture(sourceModel?: string, pr?: { defaultAutoFix: boolean }) {
   const { dbPath, tempDir } = createTempStateDb("selection-");
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   vi.stubEnv("PWRAGENT_HOME", tempDir);
@@ -50,8 +51,11 @@ async function fixture(sourceModel?: string) {
       visible: new Set(entries.map(e => e.tool)), executionMode: "full-access",
     }),
   });
+  const overlays = pr && new SqliteOverlayStore(db);
   const host = createTestDesktopBackendRegistry({
-    codexClient: client, turnRouting: routing, overlayStore: createOverlayStoreMock({ overlays: {
+    codexClient: client, turnRouting: routing,
+    ...(pr ? { resolveDefaultPrAutoDispatchEnabled: () => pr.defaultAutoFix } : {}),
+    overlayStore: overlays ?? createOverlayStoreMock({ overlays: {
       "codex:parent": { backend: "codex", threadId: "parent", model: sourceModel, extraLinkedDirectories: [] },
     } }),
     threadTitleGenerationService: null, createScratchProjectDirectory: async () => tempDir,
@@ -99,7 +103,7 @@ async function fixture(sourceModel?: string) {
     method: "turn/started", params: { threadId: "parent", turnId: "turn", turn: { id: "turn" } },
   } });
   await factoryRouting(routing, { action: "upsert", rule, expectedVersion: 0 });
-  return { host, call, server, client, store, routing, graphs, workflows, finished, tempDir, models, prompt,
+  return { host, call, server, client, store, routing, graphs, workflows, finished, tempDir, models, prompt, overlays,
     offer: (from: number) => { offered = models.slice(from); } };
 }
 
@@ -292,6 +296,61 @@ const singleton = {
 } as const;
 const reviewer = { kind: "role", role: "reviewer" } as const;
 
+function completeAssignedTurns(host: Awaited<ReturnType<typeof fixture>>["host"]) {
+  const start = host.startAssignedTurn.bind(host);
+  return vi.spyOn(host, "startAssignedTurn").mockImplementation(async (...args) => {
+    const turn = await start(...args);
+    if (turn !== "busy") await host.publishLocalEvent({ backend: actor.backend, notification: {
+      method: "turn/completed", params: { threadId: args[0].threadId, turnId: turn.turnId,
+        turn: { id: turn.turnId, status: "completed", output: [] } },
+    } });
+    return turn;
+  });
+}
+
+it.each(["singleton", "isolated"] as const)("keeps a new %s role out of Auto-fix when its checkout changes PRs", async mode => {
+  const { host, client, overlays, tempDir } = await fixture(undefined, { defaultAutoFix: true });
+  if (!overlays) throw new Error("Missing PR fixture");
+  const parent = { backend: actor.backend, threadId: actor.threadId };
+  await overlays.setThreadPrAutoDispatchEnabled({ ...parent, enabled: false });
+  const assigned = host.assignedAgents!;
+  Object.assign(host, { getCachedThreadSummary: () => ({ projectKey: "directory:" + tempDir }) });
+  assigned.store.upsert({ ...singleton, mode, scope: "project", projectKey: "directory:" + tempDir });
+  const turns = completeAssignedTurns(host);
+  const dispatch = () => assigned.dispatch(actor, singleton.slug, "Review", {}, "workflow", undefined, undefined,
+    undefined, { origin: { runId: "r", slug: "g", nodeId: "n" }, accepted: () => {} }, { worker: reviewer });
+  await dispatch();
+  const worker = { backend: actor.backend, threadId: turns.mock.calls[0]![0].threadId };
+  expect(worker.threadId).not.toBe(parent.threadId);
+  expect(await overlays.getThreadOverlayState(worker)).toMatchObject({ prAutoDispatchEnabled: false });
+  const elect = async (prKey: string) => {
+    await overlays.syncThreadPrAutoDispatchCandidatesBatch({
+      threads: [parent, worker].map(ref => ({ ...ref, prKeys: [prKey] })), now: Date.now(),
+    });
+    return overlays.getPrAutoDispatchCandidateWinner({ prKey });
+  };
+  // The same checkout can move to a different PR after the role turn ends.
+  expect(await elect("github.com/example/repo#1")).toBeUndefined();
+  expect(await elect("github.com/example/repo#2")).toBeUndefined();
+  await overlays.setThreadPrAutoDispatchEnabled({ ...parent, enabled: true });
+  expect(await elect("github.com/example/repo#2")).toMatchObject(parent);
+  await overlays.setThreadPrAutoDispatchEnabled({ ...parent, enabled: false });
+  await overlays.setThreadPrAutoDispatchEnabled({ ...worker, enabled: true });
+  if (mode === "singleton") {
+    vi.spyOn(host, "isThreadActiveForService").mockResolvedValue(true);
+    vi.spyOn(client, "startTurn").mockResolvedValueOnce({ threadId: worker.threadId, turnId: "turn-2" });
+    const create = vi.spyOn(host, "startThread");
+    await dispatch();
+    expect(create).not.toHaveBeenCalled();
+    expect(turns.mock.calls[1]![0]).toMatchObject(worker);
+  }
+  expect(await elect("github.com/example/repo#2")).toMatchObject(worker);
+  // Ordinary thread creation must still honor the desktop preference.
+  vi.spyOn(client, "startThread").mockResolvedValueOnce({ threadId: "regular" });
+  const regular = await host.startThread({ backend: actor.backend, cwd: tempDir });
+  expect(await overlays.getThreadOverlayState(regular)).toMatchObject({ prAutoDispatchEnabled: true });
+});
+
 it("journals the B role, model and combined prompt for a Forge event with same-name A and B workers", async () => {
   const { host, client, graphs, workflows, tempDir } = await fixture();
   const a = path.join(tempDir, "one", "repo");
@@ -316,15 +375,7 @@ it("journals the B role, model and combined prompt for a Forge event with same-n
       service: new PromptTemplateService(tempDir, { projectPath: scriptProject }),
     }),
   });
-  const start = host.startAssignedTurn.bind(host);
-  const assigned = vi.spyOn(host, "startAssignedTurn").mockImplementation(async (...args) => {
-    const turn = await start(...args);
-    if (turn !== "busy") await host.publishLocalEvent({ backend: actor.backend, notification: {
-      method: "turn/completed", params: { threadId: args[0].threadId, turnId: turn.turnId,
-        turn: { id: turn.turnId, status: "completed", output: [] } },
-    } });
-    return turn;
-  });
+  const assigned = completeAssignedTurns(host);
   const graph = graphs.publish({
     id: "scope", slug: "scope", version: 1, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
     nodes: [{ type: "agent_turn", id: "step", template: "work", selection: { worker: reviewer }, timeoutMs: 5000, costUsd: 1 }],

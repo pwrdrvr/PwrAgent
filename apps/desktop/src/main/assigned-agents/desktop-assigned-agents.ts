@@ -225,6 +225,9 @@ export class DesktopAssignedAgents {
           backend: selected?.backend ?? agent.defaultBackend, model: selected?.model ?? agent.defaultModel,
           reasoningEffort: selected ? selected.reasoningEffort : agent.defaultReasoningEffort,
           executionMode, rejectExecutionModePromotion: true, cwd, agent: { name: agent.name },
+          // A role shares the caller's checkout. Discovering its PRs must not
+          // enroll the worker in Auto-fix. Leave existing singleton choices alone.
+          prAutoDispatchEnabled: false,
           mcpConnectionIds: [], mcpProviderServersEnabled: false,
           ...(agent.mode === "isolated" ? { parentThreadBackend: actor.backend, parentThreadId: actor.threadId } : {}),
         });
