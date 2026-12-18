@@ -14,6 +14,8 @@ import {
   checkFocusRingContainment,
   checkInteractiveHitTests,
   checkNoHorizontalOverflow,
+  checkStackedSectionGaps,
+  checkTextControlClearance,
   describeElement,
   type InvariantViolation,
 } from "./ui-invariants";
@@ -142,23 +144,120 @@ function succeededRun(revision: number): ProviderCatalogRefreshState {
   };
 }
 const platforms = ["telegram", "discord", "mattermost", "slack", "feishu", "line"] as const;
+
+/**
+ * `?connect=<state>`: a saved PwrAgent Connect gateway or client in one state,
+ * all synthetic. `published` is verified with two linked iPhones; `invite`
+ * and `candidate` add a pairing QR and a code to approve; `failing` has failed
+ * checks and an unreachable connector; `dns` waits on a DNS countdown;
+ * `partial` stopped before publishing; `client` needs a fresh Access sign-in;
+ * `import` is a first import whose browser sign-in is waiting.
+ */
+async function connectScenario(request: CloudflareSetupRequest): Promise<CloudflareSetupStatus | undefined> {
+  const state = params.get("connect");
+  if (!state || state === "zones") return undefined;
+  const checkedAt = "2026-12-18T15:04:00.000Z";
+  const gateway: CloudflareSetupStatus = {
+    connected: false, connectorRunning: true, connectorInstalled: true, connectorVersion: "2026.11.0",
+    browserAuthorization: true, gate: "oauth", phase: "Published", hostname: "studio.example.test", zoneName: "example.test",
+    accountName: "Studio Lab", tunnelId: "tunnel-1", listenPort: 47830, gatewayListening: true, gatewayEnabled: true,
+    emails: ["owner@example.test", "travel.laptop.owner@example.test"], admissionVerified: true, checkedAt,
+    gatewayConnection: { state: "connected", connector: "pwragent", checkedAt },
+    checks: ["Access policy allows only the listed emails", "HTTPS without sign-in is refused", "WebSocket without sign-in is refused",
+      "Gateway sees no unauthenticated request"].map(label => ({ label, passed: true, detail: "" })),
+    clients: [{ id: "c1", label: "Travel laptop", expiresAt: "2027-03-18T00:00:00.000Z", revoked: false }],
+  };
+  const phones: NonNullable<CloudflareSetupStatus["connect"]> = {
+    linked: true, state: "online", hostname: "studio.example.test",
+    devices: [{ key: "a1b2c3d4e5f6", send: true }, { key: "0f9e8d7c6b5a", send: false }],
+  };
+  const invite = { url: "https://studio.example.test/pair#synthetic-invite", nonce: "nonce-1", expires: Date.now() + 300_000 };
+  const status: Record<string, CloudflareSetupStatus> = {
+    published: { ...gateway, connect: phones },
+    invite: { ...gateway, connected: true, connect: { ...phones, invite } },
+    candidate: { ...gateway, connect: { ...phones, invite: { ...invite, candidate: { key: "a9b8c7d6e5f4", code: "482 913" } } } },
+    failing: {
+      ...gateway, admissionVerified: false, connectorRunning: false,
+      gatewayConnection: { state: "unreachable", connector: "none", checkedAt,
+        detail: "Cloudflare could not reach the connector on this computer. The tunnel reported no active connections in the last 2 minutes." },
+      connectorHealth: { state: "failed", detail: "cloudflared exited with status 1: failed to dial edge (synthetic error for layout)." },
+      checks: [
+        { label: "Access policy allows only the listed emails", passed: true, detail: "" },
+        { label: "HTTPS without sign-in is refused", passed: false,
+          detail: "Expected 302 to the Access login, received 200 from https://studio.example.test/federation/v1/hello-with-a-long-path-segment." },
+        { label: "WebSocket without sign-in is refused", passed: false, transient: true, detail: "The edge did not answer within 10 seconds." },
+      ],
+      connect: { linked: false, state: "off" },
+    },
+    dns: { ...gateway, admissionVerified: false, checks: undefined, dnsCheckAfter: Date.now() + 95_000, connect: { linked: false, state: "off" } },
+    partial: {
+      ...gateway, phase: "Creating", admissionVerified: false, checks: undefined, tunnelId: undefined, connectorRunning: false,
+      gatewayConnection: undefined, resources: ["Service token", "Access application", "Access policies"], clients: [],
+      connect: { linked: false, state: "off" },
+    },
+    client: {
+      connected: false, connectorRunning: false, connectorInstalled: true, clients: [],
+      signIn: { state: "sign-in-required", endpoint: "wss://studio.example.test",
+        lastError: "Cloudflare Access refused the saved sign-in (401) at 15:04." },
+      clientConnection: { state: "disconnected", endpoint: "wss://studio.example.test", gateway: "Studio Mac",
+        detail: "The gateway refused the connection: sign in again." },
+    },
+    import: { connected: false, connectorRunning: false, connectorInstalled: true, clients: [], signInPending: true },
+  };
+  const current = status[state];
+  if (!current) return undefined;
+  if (request.action === "validate" && state === "invite") await new Promise<void>(resolve => { window.finishCheck = resolve; });
+  // A browser sign-in that has not come back yet, so its help stays up.
+  if (request.action === "sign-in" || request.action === "import-client") await new Promise(() => undefined);
+  if (request.action === "connect-status") return { ...current, connect: current.connect ?? { linked: false, state: "off" } };
+  return current;
+}
+
 const desktopApi: DesktopApi = {
   platform: "darwin",
   configureFederationCloudflare: async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
     const base = { connected: false, connectorRunning: false, connectorInstalled: true, clients: [] };
-    if (!params.has("connectProgress")) return base;
+    const scenario = await connectScenario(request);
+    if (scenario) return scenario;
+    if (!params.has("connectProgress") && !params.has("connect")) return base;
+    if (request.action === "status" && window.provisionFailed) return {
+      ...base, connected: true, zoneName: "example.test", hostname: "lab.example.test", phase: "Creating", gate: "oauth",
+      emails: ["test@example.test"], gatewayProgress: window.connectProgress,
+      resources: ["Service token", "Access application"],
+    };
     if (request.action === "status") return { ...base, browserAuthorization: true };
-    const connected = { ...base, connected: true, zoneName: "example.test" };
+    if (request.action === "authorize-account" && params.has("holdAuthorization")) {
+      await new Promise<void>(resolve => { window.finishAuthorization = resolve; });
+      throw new Error("Cloudflare authorization expired. Sign in again.");
+    }
+    // `?connect=zones`: browser sign-in finds more domains than fit one page.
+    if (request.action === "authorize-account" && params.get("connect") === "zones") return {
+      ...base, browserAuthorization: true,
+      zones: Array.from({ length: 19 }, (_, i) => ({
+        key: `zone-${i}`, name: `team-${String(i + 1).padStart(2, "0")}.example.test`, account: i < 12 ? "Studio Lab" : "Long Synthetic Account Name LLC",
+      })),
+    };
+    const connected = { ...base, connected: true, zoneName: "example.test", accountName: "Studio Lab", suggestedHostname: "pwragent.example.test" };
+    // `?holdZone=1`: choosing a domain waits until the test lets it finish.
+    if (request.action === "select-zone" && params.has("holdZone")) await new Promise<void>(resolve => { window.finishZone = resolve; });
     if (request.action === "plan-gateway") return {
       ...connected,
       gatewayPlan: { hostname: request.hostname, emails: request.emails, teamDomain: "team.example.test", reviewKey: "review",
         resources: ["Service token", "Access application", "Access policies", "Tunnel", "Proxied CNAME"] },
     };
     if (request.action === "gateway-progress") return { ...connected, gatewayProgress: window.connectProgress };
-    if (request.action === "provision") await new Promise<void>(resolve => { window.finishProvision = resolve; });
+    if (request.action === "provision") {
+      const failure = await new Promise<string | void>(resolve => { window.finishProvision = resolve; });
+      if (failure) {
+        window.provisionFailed = true;
+        throw new Error(failure);
+      }
+    }
     if (request.action === "provision" || request.action === "validate") return {
       ...connected, hostname: "lab.example.test", phase: "Published",
       gatewayProgress: window.connectProgress,
+      // `?connectDns=1`: Cloudflare published the record, and the first lookup waits.
+      dnsCheckAfter: request.action === "provision" && params.has("connectDns") ? Date.now() + 95_000 : undefined,
       checks: Array.from({ length: 15 }, (_, i) => ({ label: `Admission check ${i + 1}`, passed: true, detail: "" })),
       admissionVerified: request.action === "validate",
     };
@@ -485,8 +584,13 @@ function checkSettingsHeading(minHelpWidth: number) {
 declare global {
   interface Window {
     checkConnectSetupHits: typeof checkConnectSetupHits;
+    checkConnectLayout: typeof checkConnectLayout;
     connectProgress?: string[];
-    finishProvision?: () => void;
+    finishProvision?: (failure?: string) => void;
+    provisionFailed?: boolean;
+    finishZone?: () => void;
+    finishAuthorization?: () => void;
+    finishCheck?: () => void;
     checkSettingsHeading: typeof checkSettingsHeading;
     catalogFails?: boolean;
     finishDiscovery?: () => void;
@@ -506,6 +610,30 @@ function checkConnectSetupHits() {
   return checkInteractiveHitTests(frame, { surface: "Connect over Settings", clipElement: frame });
 }
 window.checkConnectSetupHits = checkConnectSetupHits;
+
+const CONNECT_CONTROLS = "button, input, textarea, select, [role=switch], .settings-copyvalue, .connect-host";
+/**
+ * Spacing, overflow and gap laws for a Connect surface (`selector`): the
+ * wizard (`.guided-setup`) or the Settings card (`#settings-section-connect`
+ * or whatever wraps it). Every stack of Connect content keeps 8px between
+ * blocks, and no text sits closer than 6px to a control.
+ */
+function checkConnectLayout(selector: string) {
+  const root = document.querySelector(selector);
+  if (!root) throw new Error(`${selector} is not on the page`);
+  const surface = `Connect ${selector}`;
+  const stacks = [...root.querySelectorAll(".cloudflare-setup, .connect-gateway, .cloudflare-setup__notice, .cloudflare-setup__funnel .automation-stage__body")];
+  const gaps = stacks.map(stack => checkStackedSectionGaps(stack, { surface, minGap: 8 }));
+  const clearance = checkTextControlClearance(root, { surface, minGap: 6, controlSelector: CONNECT_CONTROLS });
+  const overflow = checkNoHorizontalOverflow(root, { surface });
+  return {
+    violations: [...gaps.flatMap(gap => gap.violations), ...clearance.violations, ...overflow.violations],
+    checkedStacks: stacks.length,
+    checkedGapPairs: gaps.reduce((sum, gap) => sum + gap.checkedPairs, 0),
+    checkedClearancePairs: clearance.checkedPairs,
+  };
+}
+window.checkConnectLayout = checkConnectLayout;
 window.mcpGatewayInvariants = { check: checkMcpGatewayInvariants };
 window.networkProxyInvariants = { check: checkNetworkProxyInvariants };
 window.checkProviderCatalog = checkProviderCatalog;
