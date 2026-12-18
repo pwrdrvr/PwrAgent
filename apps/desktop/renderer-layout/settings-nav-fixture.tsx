@@ -1,6 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT } from "@pwragent/shared/contracts/settings";
 import type { ProviderCatalogRefreshState } from "@pwragent/shared/contracts/backend";
+import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { McpConnectionAccess, McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import { SettingsScreen, type SettingsSection } from "../src/renderer/src/features/settings/SettingsScreen";
 import { SettingsSheet } from "../src/renderer/src/features/settings/SettingsSheet";
@@ -143,6 +144,26 @@ function succeededRun(revision: number): ProviderCatalogRefreshState {
 const platforms = ["telegram", "discord", "mattermost", "slack", "feishu", "line"] as const;
 const desktopApi: DesktopApi = {
   platform: "darwin",
+  configureFederationCloudflare: async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    const base = { connected: false, connectorRunning: false, connectorInstalled: true, clients: [] };
+    if (!params.has("connectProgress")) return base;
+    if (request.action === "status") return { ...base, browserAuthorization: true };
+    const connected = { ...base, connected: true, zoneName: "example.test" };
+    if (request.action === "plan-gateway") return {
+      ...connected,
+      gatewayPlan: { hostname: request.hostname, emails: request.emails, teamDomain: "team.example.test",
+        resources: ["Service token", "Access application", "Access policies", "Tunnel", "Proxied CNAME"] },
+    };
+    if (request.action === "gateway-progress") return { ...connected, gatewayProgress: window.connectProgress };
+    if (request.action === "provision") await new Promise<void>(resolve => { window.finishProvision = resolve; });
+    if (request.action === "provision" || request.action === "validate") return {
+      ...connected, hostname: "lab.example.test", phase: "Published",
+      gatewayProgress: window.connectProgress,
+      checks: Array.from({ length: 15 }, (_, i) => ({ label: `Admission check ${i + 1}`, passed: true, detail: "" })),
+      admissionVerified: request.action === "validate",
+    };
+    return connected;
+  },
   listBackends: async () => {
     if (window.catalogFails) throw new Error("Catalog read failed");
     return { fetchedAt: 1000, backends: [] };
@@ -463,6 +484,9 @@ function checkSettingsHeading(minHelpWidth: number) {
 
 declare global {
   interface Window {
+    checkConnectSetupHits: typeof checkConnectSetupHits;
+    connectProgress?: string[];
+    finishProvision?: () => void;
     checkSettingsHeading: typeof checkSettingsHeading;
     catalogFails?: boolean;
     finishDiscovery?: () => void;
@@ -476,6 +500,12 @@ declare global {
     messagingStatusReads?: number;
   }
 }
+function checkConnectSetupHits() {
+  const frame = document.querySelector(".guided-setup");
+  if (!frame) throw new Error("Connect setup did not open");
+  return checkInteractiveHitTests(frame, { surface: "Connect over Settings", clipElement: frame });
+}
+window.checkConnectSetupHits = checkConnectSetupHits;
 window.mcpGatewayInvariants = { check: checkMcpGatewayInvariants };
 window.networkProxyInvariants = { check: checkNetworkProxyInvariants };
 window.checkProviderCatalog = checkProviderCatalog;

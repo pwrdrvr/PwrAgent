@@ -19649,6 +19649,11 @@ button.stack-display__thread,
 .connect-grants { padding: 16px; line-height: 1.6; }
 ol.connect-grants { padding-left: 36px; margin: 0; }
 .connect-grants ul { padding-left: 18px; margin: 8px 0 0; color: var(--text-secondary); }
+/* Connect streams progress and then replaces it with checks. Keep the frame
+   anchored, including while there's no footer action. The shared frame caps
+   the height on short screens and scrolls just the body. */
+.guided-setup:has(.cloudflare-setup) { height: 640px; }
+.guided-setup:has(.cloudflare-setup) .guided-setup__footer { min-height: 56px; }
 .guided-setup__body .cloudflare-setup { padding: 0; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
 .guided-setup__body .cloudflare-setup > .settings-pending { white-space: normal; }
 .cloudflare-setup__advanced { padding: 12px 0; border-top: 1px solid var(--border-subtle); }
