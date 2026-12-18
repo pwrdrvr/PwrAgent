@@ -126,6 +126,7 @@ type RuntimeHarness = {
     envelope: FederationProtocolEnvelope,
     sourcePeerId: FederationInstanceId,
   ) => boolean;
+  rpcByPeer: Map<FederationInstanceId, FederationRpcEndpoint>;
   publishRemotePtyStreamEvent: (
     envelope: FederationProtocolEnvelope,
     sourcePeerId: FederationInstanceId,
@@ -4450,6 +4451,12 @@ describe("DesktopFederationRuntime", () => {
     const published: CodexEnvironmentSetupProgressEvent[] = [];
     const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness;
     runtime.localInstanceId = "gateway_one";
+    const sent: FederationProtocolEnvelope[] = [];
+    const rpc = new FederationRpcEndpoint({ localInstanceId: "gateway_one", remoteInstanceId: "client_one",
+      sendEnvelope: (envelope) => sent.push(envelope) });
+    runtime.rpcByPeer.set("client_one", rpc);
+    const pending = rpc.request({ method: FEDERATION_BACKEND_METHODS.materializeDirectoryLaunchpad,
+      params: { directoryKey: "directory:/repo/app", operationId: "operation-1" }, timeoutMs: null });
     runtime.setEnvironmentSetupProgressPublisher((event) => {
       published.push(event);
     });
@@ -4461,6 +4468,7 @@ describe("DesktopFederationRuntime", () => {
         method: FEDERATION_ENVIRONMENT_SETUP_PROGRESS_METHOD,
         params: {
           directoryKey: "directory:/repo/app",
+          operationId: "operation-1",
           environmentId: "node",
           environmentName: "Node",
           command: "pnpm install",
@@ -4480,6 +4488,7 @@ describe("DesktopFederationRuntime", () => {
     expect(published).toEqual([
       {
         directoryKey: "directory:/repo/app",
+        operationId: "operation-1",
         federationTarget: { scope: "remote", instanceId: "client_one" },
         environmentId: "node",
         environmentName: "Node",
@@ -4489,6 +4498,61 @@ describe("DesktopFederationRuntime", () => {
         at: 2_000,
       },
     ]);
+    rpc.receiveEnvelope({ id: "response", kind: "response", requestId: sent[0]!.id, result: {},
+      protocolVersion: FEDERATION_PROTOCOL_VERSION, sourceInstanceId: "client_one",
+      targetInstanceId: "gateway_one", createdAt: 2_001 });
+    void pending;
+  });
+
+  it.each([
+    [FEDERATION_BACKEND_METHODS.forkThread,
+      { backend: "codex", sourceThreadId: "parent", codexEnvironmentSetupProgressKey: "fork:codex:parent:new-worktree" },
+      "fork:codex:parent:new-worktree", undefined],
+    [FEDERATION_BACKEND_METHODS.setCodexThreadEnvironment,
+      { backend: "codex", threadId: "existing" }, "thread:codex:existing", undefined],
+    [FEDERATION_BACKEND_METHODS.materializeDirectoryLaunchpad,
+      { directoryKey: "directory:/repo/app", operationId: "operation-1" }, "directory:/repo/app", "operation-1"],
+    [FEDERATION_BACKEND_METHODS.materializeDirectoryLaunchpad,
+      { directoryKey: "directory:/repo/app", codexEnvironmentSetupProgressKey: "launchpad:operation-2",
+        operationId: "operation-2" }, "launchpad:operation-2", "operation-2"],
+  ] as const)("accepts only in-flight setup progress for %s", (method, request, directoryKey, operationId) => {
+    const published: CodexEnvironmentSetupProgressEvent[] = [];
+    const sent: FederationProtocolEnvelope[] = [];
+    const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness;
+    runtime.localInstanceId = "viewer_one";
+    runtime.setEnvironmentSetupProgressPublisher((event) => published.push(event));
+    const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer_one", remoteInstanceId: "outpost",
+      sendEnvelope: (envelope) => sent.push(envelope) });
+    runtime.rpcByPeer.set("outpost", rpc);
+    const progress: CodexEnvironmentSetupProgressEvent = {
+      directoryKey, ...(operationId ? { operationId } : {}), environmentId: "node",
+      environmentName: "Node", command: "pnpm install", phase: "stdout", at: 2_000,
+    };
+    const notification = (event: CodexEnvironmentSetupProgressEvent, targetInstanceId?: string): Extract<FederationProtocolEnvelope, { kind: "notification" }> => ({
+      id: "setup", kind: "notification", method: FEDERATION_ENVIRONMENT_SETUP_PROGRESS_METHOD,
+      params: event, protocolVersion: FEDERATION_PROTOCOL_VERSION, sourceInstanceId: "outpost",
+      ...(targetInstanceId ? { targetInstanceId } : {}), createdAt: 2_000,
+    });
+    runtime.publishRemoteEnvironmentSetupProgress(notification(progress, "viewer_one"), "outpost");
+    runtime.publishRemoteEnvironmentSetupProgress(notification({ ...progress, directoryKey: "other" }, "viewer_one"), "outpost");
+    expect(published).toEqual([]);
+
+    const pending = rpc.request({ method, params: request, timeoutMs: null });
+    runtime.publishRemoteEnvironmentSetupProgress(notification(progress), "outpost");
+    runtime.publishRemoteEnvironmentSetupProgress(notification({ ...progress, directoryKey: "other" }, "viewer_one"), "outpost");
+    runtime.publishRemoteEnvironmentSetupProgress(notification({ ...progress, operationId: "other" }, "viewer_one"), "outpost");
+    runtime.publishRemoteEnvironmentSetupProgress({ ...notification(progress, "viewer_one"),
+      params: { ...progress, command: { text: "invalid renderer child" } } }, "outpost");
+    expect(published).toEqual([]);
+    runtime.publishRemoteEnvironmentSetupProgress(notification(progress, "viewer_one"), "outpost");
+    expect(published).toEqual([{ ...progress, federationTarget: { scope: "remote", instanceId: "outpost" } }]);
+
+    rpc.receiveEnvelope({ id: "response", kind: "response", requestId: sent[0]!.id, result: {},
+      protocolVersion: FEDERATION_PROTOCOL_VERSION, sourceInstanceId: "outpost",
+      targetInstanceId: "viewer_one", createdAt: 2_001 });
+    void pending;
+    runtime.publishRemoteEnvironmentSetupProgress(notification(progress, "viewer_one"), "outpost");
+    expect(published).toHaveLength(1);
   });
 
   it("relays environment setup progress to the requesting sibling", () => {

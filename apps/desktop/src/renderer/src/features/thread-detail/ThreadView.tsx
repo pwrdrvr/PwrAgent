@@ -88,7 +88,7 @@ import type {
   NavigationLaunchpadDraft,
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
-import type { AppServerCollaborationModeRequest, CodexEnvironmentStartupFailure, ThreadRewindMode } from "@pwragent/shared/contracts/agent";
+import type { AppServerCollaborationModeRequest, CodexEnvironmentSetupProgressEvent, CodexEnvironmentStartupFailure, ThreadRewindMode } from "@pwragent/shared/contracts/agent";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type {
   DesktopApplicationsSnapshot,
@@ -1346,6 +1346,58 @@ function savePromptProject(
   return directory?.path ? { label: directory.label || directory.path, path: directory.path } : undefined;
 }
 
+function setupProgressMatchesOwner(
+  event: CodexEnvironmentSetupProgressEvent,
+  directoryKey: string,
+  threadTarget: FederationTarget | undefined,
+  activeTarget: FederationTarget | undefined,
+): boolean {
+  const owner = threadTarget ?? activeTarget ?? readRendererFederationTarget();
+  return event.directoryKey === directoryKey
+    && federationTargetsEqual(event.federationTarget, owner);
+}
+
+function useSetupProgressSubscription(
+  desktopApi: DesktopApi | undefined,
+  launchpadDirectoryKey: string | undefined,
+  forkDirectoryKey: string | undefined,
+  selectedThread: NavigationThreadSummary | undefined,
+  activeTarget: FederationTarget | undefined,
+  setProgress: Dispatch<SetStateAction<LaunchpadEnvironmentSetupProgress | undefined>>,
+): void {
+  useEffect(() => {
+    const directoryKey = launchpadDirectoryKey ?? forkDirectoryKey
+      ?? (selectedThread ? `thread:${selectedThread.source}:${selectedThread.id}` : undefined);
+    if (!directoryKey || !desktopApi?.onCodexEnvironmentSetupProgress) {
+      return;
+    }
+
+    return desktopApi.onCodexEnvironmentSetupProgress((event) => {
+      if (!setupProgressMatchesOwner(
+        event,
+        directoryKey,
+        selectedThread?.federation?.ref.target,
+        activeTarget,
+      )) {
+        return;
+      }
+
+      setProgress((current) =>
+        applyLaunchpadEnvironmentSetupProgress(current, event),
+      );
+    });
+  }, [
+    desktopApi,
+    activeTarget,
+    forkDirectoryKey,
+    launchpadDirectoryKey,
+    selectedThread?.federation?.ref.target,
+    selectedThread?.source,
+    selectedThread?.id,
+    setProgress,
+  ]);
+}
+
 export function ThreadView(props: ThreadViewProps) {
   const incrementalMarkdownRenderer = useIncrementalMarkdownRenderer();
   const [launchpadMachineSlot, setLaunchpadMachineSlot] = useState<HTMLSpanElement | null>(null);
@@ -1652,30 +1704,14 @@ export function ThreadView(props: ThreadViewProps) {
   }
   const composerSlot = composerSlotKey(nextSlotLineage, composerSlotView);
 
-  useEffect(() => {
-    const directoryKey =
-      selectedLaunchpad?.directoryKey ?? pendingForkEnvironmentSetup?.directoryKey
-      ?? (selectedThread ? `thread:${selectedThread.source}:${selectedThread.id}` : undefined);
-    if (!directoryKey || !props.desktopApi?.onCodexEnvironmentSetupProgress) {
-      return;
-    }
-
-    return props.desktopApi.onCodexEnvironmentSetupProgress((event) => {
-      if (event.directoryKey !== directoryKey) {
-        return;
-      }
-
-      setLaunchpadSetupProgress((current) =>
-        applyLaunchpadEnvironmentSetupProgress(current, event),
-      );
-    });
-  }, [
+  useSetupProgressSubscription(
     props.desktopApi,
-    pendingForkEnvironmentSetup?.directoryKey,
     selectedLaunchpad?.directoryKey,
-    selectedThread?.source,
-    selectedThread?.id,
-  ]);
+    pendingForkEnvironmentSetup?.directoryKey,
+    selectedThread,
+    props.activeFederationTarget,
+    setLaunchpadSetupProgress,
+  );
 
   const [branchDriftDialog, setBranchDriftDialog] =
     useState<BranchDriftDialogState>();

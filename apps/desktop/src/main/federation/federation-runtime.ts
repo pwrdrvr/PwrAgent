@@ -8035,11 +8035,14 @@ export class DesktopFederationRuntime {
       void this.router?.routeEnvelope({ envelope, sourcePeerId });
       return true;
     }
+    const sourceInstanceId = envelope.sourceInstanceId || sourcePeerId;
+    if (targetInstanceId !== this.ensureLocalInstanceId()
+      || !this.rpcByPeer.get(sourceInstanceId)?.hasDispatchedSetupProgressDemand(notification.params)) return true;
     this.publishEnvironmentSetupProgress?.({
       ...notification.params,
       federationTarget: {
         scope: "remote",
-        instanceId: envelope.sourceInstanceId || sourcePeerId,
+        instanceId: sourceInstanceId,
       },
     });
     return true;
