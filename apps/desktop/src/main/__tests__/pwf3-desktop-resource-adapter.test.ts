@@ -1,5 +1,5 @@
 import { pathToFileURL } from "node:url";
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, Hash } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -241,17 +241,73 @@ it.each([256n, 512n, 2049n])("requires the complete messaging grant on the final
     .rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
 });
 
-it("allows only one concurrent mixed claim across the asynchronous inbox reread", async () => {
+// A batch containing a one-shot file can succeed only once. Overlapping
+// retries must not multiply the file bytes read and hashed by the owner.
+it("hashes each inbox file at most once across overlapping claims and replay", async () => {
+  const count = 4;
+  const attempts = 4;
   const { owner, resources, links } = await topology(1);
   const client = desktopTransfers(resources, "owner");
   const resolve = desktopTurnInput(owner.app.resources, () => links[0].server);
+  const bytes = Buffer.alloc(4096, 42);
+  const files = await Promise.all(Array.from({ length: count }, (_, i) => client.threadFile(target.thread, i + ".bin", bytes)));
+  const upload = await client.turnInput(target.thread, "data", "text/plain", data);
+  const claim = () => resolve(viewer, target.thread, "Review", [...files, upload]);
+  const updates = vi.spyOn(Hash.prototype, "update");
+  try {
+    const results = await Promise.allSettled(Array.from({ length: attempts }, claim));
+    expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+    await expect(claim()).rejects.toThrow();
+    const scans = updates.mock.calls.filter(([input]) => Buffer.isBuffer(input) && input.equals(bytes));
+    expect(scans.length).toBeGreaterThan(0);
+    expect(scans.length).toBeLessThanOrEqual(files.length);
+  } finally {
+    updates.mockRestore();
+  }
+  await expect(resolve(viewer, target.thread, "Review", [upload])).rejects.toThrow();
+});
+
+it.each(["duplicate", "direct", "wrong target"] as const)("protects a pending turn from a competing %s claim", async operation => {
+  const { owner, resources, links } = await topology(1);
+  const client = desktopTransfers(resources, "owner");
+  const server = links[0].server;
+  const resolve = desktopTurnInput(owner.app.resources, () => server);
   const file = await client.threadFile(target.thread, "notes.txt", data);
   const upload = await client.turnInput(target.thread, "data", "text/plain", data);
-  const claim = () => resolve(viewer, target.thread, "Review", [file, upload]);
-  const attempts = await Promise.allSettled([claim(), claim()]);
-  expect(attempts.map(result => result.status).sort()).toEqual(["fulfilled", "rejected"]);
-  await expect(resolve(viewer, target.thread, "Review", [file])).rejects.toThrow();
-  await expect(resolve(viewer, target.thread, "Review", [upload])).rejects.toThrow();
+  // The first request has entered the asynchronous file read. The next
+  // operation runs synchronously before that read can complete.
+  const pending = resolve(viewer, target.thread, "Review", [file, upload]);
+  const compete = async () => {
+    if (operation === "direct") return owner.app.resources.redeemUpload(server, "viewer", target, "turnInput", upload);
+    if (operation === "duplicate") return resolve(viewer, target.thread, "Review", [upload, upload]);
+    return resolve(viewer, { ...target.thread, threadId: "other" }, "Review", [upload]);
+  };
+  const results = await Promise.allSettled([pending, compete()]);
+  expect(results.map(result => result.status)).toEqual(["fulfilled", "rejected"]);
+  await expect(resolve(viewer, target.thread, "Replay", [file])).rejects.toThrow();
+  await expect(resolve(viewer, target.thread, "Replay", [upload])).rejects.toThrow();
+});
+
+it("rejects missing uploads before reading inbox bytes and leaves the file claimable", async () => {
+  const { owner, resources, links } = await topology(1);
+  const client = desktopTransfers(resources, "owner");
+  const resolve = desktopTurnInput(owner.app.resources, () => links[0].server);
+  const bytes = Buffer.alloc(4096, 42);
+  const file = await client.threadFile(target.thread, "notes.txt", bytes);
+  const missing = { ...file, purpose: "turnInput" as const, mediaType: "text/plain", transferId: "missing" };
+  const updates = vi.spyOn(Hash.prototype, "update");
+  try {
+    await expect(resolve(viewer, target.thread, "Review", [file, missing])).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+    expect(updates.mock.calls.some(([input]) => Buffer.isBuffer(input) && input.equals(bytes))).toBe(false);
+  } finally {
+    updates.mockRestore();
+  }
+  const path = join(owner.inbox, readdirSync(owner.inbox)[0], "notes.txt");
+  writeFileSync(path, Buffer.alloc(bytes.length));
+  await expect(resolve(viewer, target.thread, "Review", [file])).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  // A failed disk verification must release the pending claim without consuming it.
+  writeFileSync(path, bytes);
+  await expect(resolve(viewer, target.thread, "Review", [file])).resolves.toHaveLength(1);
 });
 
 it.each([

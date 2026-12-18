@@ -52,7 +52,7 @@ type Receipt = Prepared & {
   file?: { path: string; bytes: number; sha256: string };
   timer: ReturnType<typeof setTimeout>;
   idle: ReturnType<typeof setTimeout>;
-  claimed?: boolean;
+  claim?: "verifying" | "claimed";
   stage?: { session: Session; authorize(): void; detach(): void };
 };
 
@@ -590,16 +590,26 @@ export class ResourceRpc {
   private discardUploads(session: Session, caller: string, refs: ResourceRef[]) {
     for (const ref of refs) {
       const entry = this.receipts.get(ref.transferId);
-      if (entry?.caller === caller && entry.stage?.session === session) this.discard(entry, "aborted");
+      if (entry?.caller === caller && !entry.claim && entry.stage?.session === session) this.discard(entry, "aborted");
     }
   }
 
-  private checkedUpload(session: Session, caller: string, target: Target, purpose: UploadPurpose, ref: ResourceRef) {
+  private uploadReceipt(session: Session, caller: string, target: Target, purpose: UploadPurpose, ref: ResourceRef) {
     const entry = this.lookup(caller, ref);
     const { stage, bytes, request } = entry;
-    if (!stage || !bytes || entry.claimed || entry.status.state !== "committed"
+    if (entry.claim === "verifying") fail(E.ERR_CONFLICT);
+    if (!stage || !bytes || entry.claim || entry.status.state !== "committed"
       || entry.ref.lifetime <= BigInt(Date.now())) fail(E.ERR_RESOURCE_NOT_FOUND);
     if (stage.session !== session || request.purpose !== purpose || !sameTarget(request.target, target)) fail();
+    return entry;
+  }
+
+  private verifiedUpload(entry: Receipt) {
+    // Expiry, disposal or grant loss can discard the stage during an inbox read.
+    const { stage, bytes } = entry;
+    if (!stage || !bytes || entry.status.state !== "committed" || entry.ref.lifetime <= BigInt(Date.now())) {
+      fail(E.ERR_RESOURCE_NOT_FOUND);
+    }
     stage.authorize();
     if (BigInt(bytes.length) !== entry.ref.length || !hash(bytes).equals(entry.ref.digest)) fail(E.ERR_CONFLICT);
     if (entry.ref.lifetime <= BigInt(Date.now())) fail(E.ERR_RESOURCE_NOT_FOUND);
@@ -609,8 +619,8 @@ export class ResourceRpc {
   // No await between checking, taking ownership and dropping the reservation.
   redeemUpload(session: Session, caller: string, target: Target, purpose: UploadPurpose, ref: ResourceRef) {
     try {
-      const { entry, bytes } = this.checkedUpload(session, caller, target, purpose, ref);
-      entry.claimed = true;
+      const { entry, bytes } = this.verifiedUpload(this.uploadReceipt(session, caller, target, purpose, ref));
+      entry.claim = "claimed";
       this.discard(entry, "committed");
       return bytes;
     } catch (error) {
@@ -642,7 +652,7 @@ export class ResourceRpc {
       check();
       if (!refs.length || refs.length > 8 || new Set(refs.map(ref => ref.transferId)).size !== refs.length) fail();
       let remaining = maxBytes;
-      const uploads: ResourceRef[] = [];
+      const uploads: Receipt[] = [];
       const entries: { entry: Receipt; file: NonNullable<Receipt["file"]> }[] = [];
       for (const ref of refs) {
         if ((remaining -= Number(ref.length)) < 0) fail(E.ERR_ITEM_TOO_LARGE);
@@ -650,30 +660,36 @@ export class ResourceRpc {
           const mimeType = ref.mediaType.trim().toLowerCase();
           if (!mimeType || mimeType === THREAD_FILE_MIME
             || (ref.length === 0n && MCP_RESOURCE_IMAGE_MIME_TYPES.has(mimeType))) fail(E.ERR_INVALID_REQUEST);
-          uploads.push(ref);
+          uploads.push(this.uploadReceipt(session, caller, { kind: "thread", thread: target }, "turnInput", ref));
           continue;
         }
         const entry = this.lookup(caller, ref);
         const { file, request } = entry;
-        if (!file || entry.claimed || entry.status.state !== "committed" || ref.purpose !== "threadFile"
+        if (entry.claim === "verifying") fail(E.ERR_CONFLICT);
+        if (!file || entry.claim || entry.status.state !== "committed" || entry.ref.lifetime <= BigInt(Date.now())
+          || ref.purpose !== "threadFile"
           || !sameTarget(request.target, { kind: "thread", thread: target })) fail();
         entries.push({ entry, file });
       }
-      for (const { file } of entries) {
-        const { bytes } = await readSafeRegularFileBounded(file.path, { maxBytes: file.bytes })
-          .catch(() => fail(E.ERR_STORAGE_IO));
-        if (bytes.length !== file.bytes || hash(bytes).toString("hex") !== file.sha256) fail(E.ERR_CONFLICT);
+      // Reserve the whole batch before yielding. A competing claim must
+      // neither re-read these files nor discard uploads owned by this read.
+      const batch = [...uploads, ...entries.map(({ entry }) => entry)];
+      for (const entry of batch) entry.claim = "verifying";
+      try {
+        for (const { file } of entries) {
+          const { bytes } = await readSafeRegularFileBounded(file.path, { maxBytes: file.bytes })
+            .catch(() => fail(E.ERR_STORAGE_IO));
+          if (bytes.length !== file.bytes || hash(bytes).toString("hex") !== file.sha256) fail(E.ERR_CONFLICT);
+        }
+      } finally {
+        for (const entry of batch) entry.claim = undefined;
       }
       check();
-      const attachments = uploads.map(ref => this.checkedUpload(session, caller, { kind: "thread", thread: target }, "turnInput", ref));
+      const attachments = uploads.map(entry => this.verifiedUpload(entry));
       const now = BigInt(Date.now());
-      if (entries.some(({ entry }) => entry.claimed || entry.status.state !== "committed" || entry.ref.lifetime <= now)
-        || attachments.some(({ entry }) => entry.ref.lifetime <= now)) fail(E.ERR_RESOURCE_NOT_FOUND);
-      for (const { entry } of entries) entry.claimed = true;
-      for (const { entry } of attachments) {
-        entry.claimed = true;
-        this.discard(entry, "committed");
-      }
+      if (batch.some(entry => entry.status.state !== "committed" || entry.ref.lifetime <= now)) fail(E.ERR_RESOURCE_NOT_FOUND);
+      for (const entry of batch) entry.claim = "claimed";
+      for (const entry of uploads) this.discard(entry, "committed");
       const prompt = { type: "text" as const, text };
       return {
         prompt: entries.length ? verifiedThreadFilePrompt(prompt, entries.map(({ file }) => file)) : prompt,
