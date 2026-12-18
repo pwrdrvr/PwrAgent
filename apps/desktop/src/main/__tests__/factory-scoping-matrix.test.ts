@@ -593,7 +593,7 @@ describe("Factory IPC 29-channel x 9-sender authorization matrix", () => {
     readFactoryStageHistory: vi.fn(),
     readFactoryLocalItems: vi.fn(async () => []),
     advanceFactoryLocalStep: vi.fn(async () => ({ ok: "advance" })),
-    approveFactoryLaunch: vi.fn(async () => ({ ok: "approval" })),
+    approveFactoryLaunch: vi.fn(async () => ({ ok: true, action: "opened_pr", prNumber: 88, prUrl: "https://example.com/pull/88" })),
     openFactoryLocalPullRequest: vi.fn(async () => ({ ok: "openPr" })),
     controlFactoryThreadContinuation: vi.fn(async () => ({ ok: "continuation" })),
     listFactoryProjectSkills: vi.fn(async () => ({ skills: [] })),
@@ -695,9 +695,14 @@ describe("Factory IPC 29-channel x 9-sender authorization matrix", () => {
 
   it("sends exact publication approval only through the local operator route", async () => {
     const handler = ipcMocks.handlers.get(FACTORY_ADVANCE_LOCAL_STEP_CHANNEL)!;
-    const request = { approval: { headOid: "head", baseOid: "base", policyKey: "policy" } };
+    const request = {
+      backend: "codex", threadId: "ordinary", projectKey: "directory:/repo", stepId: "open_pr",
+      approval: { headOid: "head", baseOid: "base", policyKey: "policy" },
+    };
     const senders = buildSenders();
-    await handler(senders.localFactory, request);
+    await expect(handler(senders.localFactory, request)).resolves.toEqual({
+      ok: true, action: "opened_pr", prNumber: 88, prUrl: "https://example.com/pull/88",
+    });
     expect(() => handler(senders.remoteFactoryRegistry, request)).toThrow("local operator");
     expect(() => handler(senders.localFactory, { ...request, instanceId: "peer" })).toThrow("owning machine");
     expect(ownerMocks.approveFactoryLaunch).toHaveBeenCalledExactlyOnceWith(request);

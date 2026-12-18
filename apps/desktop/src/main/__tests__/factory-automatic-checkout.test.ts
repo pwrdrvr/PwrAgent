@@ -1,5 +1,7 @@
 import { expect, it, vi } from "vitest";
-import { discoverFactoryLaunchThreads } from "../factory/factory-launch-checkout";
+import * as evidence from "../factory/factory-branch-evidence";
+import { automaticFixture } from "./helpers/factory-automatic-fixture";
+import { confirmFactoryLaunchCheckout, discoverFactoryLaunchThreads } from "../factory/factory-launch-checkout";
 import type { FactoryOwnershipThreadSummary } from "../factory/factory-local-threads";
 
 it("samples each linked checkout once and refuses to reuse counts for a different branch, head or worktree", async () => {
@@ -24,4 +26,21 @@ it("samples each linked checkout once and refuses to reuse counts for a differen
   expect(await readLaunchBase("/work/linked", project, "other", head)).toBeUndefined();
   expect(await readLaunchBase("/work/other", project, "main", head)).toBeUndefined();
   expect(git).toHaveBeenCalledTimes(2);
+});
+
+it.each(["branch", "base"])("checks for a %s change during the final cleanliness check", async (field) => {
+  const current = automaticFixture().item();
+  const revision = {
+    headOid: current.headOid, baseOid: current.git.baseTipCommit, active: true, baseBranch: current.baseBranch,
+  };
+  const read = vi.spyOn(evidence, "readFactoryBranchRevision").mockResolvedValueOnce(revision as never)
+    .mockResolvedValue({ ...revision, ...(field === "branch" ? { active: false } : { baseOid: "new" }) } as never);
+  const check = vi.spyOn(evidence, "verifyFactoryReviewRange").mockResolvedValue("merge-base");
+  try {
+    await expect(confirmFactoryLaunchCheckout(current, "/test", "github.com/example/project", "origin")).rejects.toThrow();
+    expect(check).toHaveBeenCalledOnce();
+  } finally {
+    read.mockRestore();
+    check.mockRestore();
+  }
 });

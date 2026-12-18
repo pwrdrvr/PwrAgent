@@ -215,12 +215,16 @@ export interface FactoryWorkflowCompletedStep {
   fallback?: string;
   spendUsd?: number;
   detail?: string;
+  prNumber?: number;
+  prUrl?: string;
 }
 
 export interface FactoryWorkflowRunningStep {
   stepId: string;
   startedAt: number;
   turnId?: string;
+  /** Local Commit or Abort Rebase is in progress. Never settle it from a turn notification. */
+  manualActionId?: string;
   /** Only the claiming owner adapter can reconcile this effect, even on restart. */
   claim?: {
     claimId: string;

@@ -80,7 +80,7 @@ it("only an exact operator decision opens a ready PR under ask authority", async
   for (const key of Object.keys(approval)) {
     await expect(owner.approve({ ...request, approval: { ...approval, [key]: "stale" } })).rejects.toThrow("stale");
   }
-  await owner.approve(request);
+  await expect(owner.approve(request)).resolves.toEqual({ ok: true, action: "opened_pr" });
   await expect(owner.approve(request)).rejects.toThrow("stale");
   expect(ids(events)).toEqual(sequence);
   expect(events.at(-1)?.approved).toBe(true);
@@ -101,7 +101,7 @@ it("a failed verification persists across wakes and never opens a PR", async () 
 });
 
 it("observes every independent hold before claiming", async () => {
-  await fc.assert(fc.asyncProperty(fc.integer({ min: 0, max: 1023 }), async (mask) => {
+  const check = async (mask: number) => {
     const { ports, setup, activity, git, events, item } = automaticFixture();
     activity.agentRunning = Boolean(mask & 1);
     setup.automation.paused = Boolean(mask & 2);
@@ -118,7 +118,10 @@ it("observes every independent hold before claiming", async () => {
     await owner.drain();
     expect(ids(events)).toEqual(mask === 0 ? sequence : []);
     expect(Boolean(item().run)).toBe(mask === 0);
-  }), { numRuns: dstRunCount(20) });
+  };
+  await check(0);
+  for (let bit = 1; bit <= 512; bit *= 2) await check(bit);
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 0, max: 1023 }), check), { numRuns: dstRunCount(20) });
 });
 
 it("two simultaneous owners can initiate at most once and a live hold dominates every late authorization", async () => {
@@ -158,18 +161,21 @@ it("a burst of duplicate observations pays for one discovery, including the last
   const { ports, item } = automaticFixture();
   const held = { ...item(), agentRunning: true };
   let discoveries = 0;
-  let inspected = 0;
+  const admitted: string[] = [];
+  ports.owner.advance = async (input) => {
+    await input.authorize();
+    admitted.push(input.threadId);
+    return { status: "running" };
+  };
   ports.discover = async () => {
     discoveries++;
-    return Array.from({ length: 16 }, (_, index) => {
-      inspected++;
-      return { ...held, threadId: String(index) };
-    });
+    return [...Array.from({ length: 15 }, (_, index) => ({ ...held, key: String(index), threadId: String(index) })), item()];
   };
   const owner = createFactoryAutomaticScheduler(ports);
   for (let event = 0; event < 16; event++) owner.request();
   await owner.drain();
-  expect({ discoveries, inspected }).toEqual({ discoveries: 1, inspected: 16 });
+  expect(discoveries).toBe(1);
+  expect(admitted).toEqual(["ordinary"]);
 });
 
 it("an operator hold saved during a handoff survives the late acknowledgement", async () => {
@@ -265,33 +271,183 @@ it.each(["review", "verify"])("replaces a stale %s receipt on the same range bef
   expect(item().disposition.nextStep?.step.kind).toBe("open_pr");
 });
 
-it("refuses a replaced reservation after an async ownership read, including a forged review ID", async () => {
+it.each(["setup", "checkout"])("refuses a replaced reservation across the %s await and rejects a forged review ID", async (phase) => {
   const { ports, errors, events } = automaticFixture();
-  const observed: string[] = [];
-  let reserved = false;
+  const complete = ports.owner.advance;
   let owned = true;
+  let replacing = false;
   const setup = ports.owner.readSetup;
   ports.owner.readSetup = async (key) => {
-    if (reserved) owned = false;
+    if (replacing && phase === "setup") owned = false;
     return setup(key);
   };
+  ports.confirm = async () => {
+    if (replacing && phase === "checkout") owned = false;
+  };
   ports.owner.advance = async (input) => {
-    reserved = true;
-    for (const reservation of [
-      { kind: "review", turnId: "not-this-claim" },
-      { kind: "turn", turnId: `pending:${input.threadId}` },
-    ] as const) {
-      owned = true;
-      const request = input.authorizeReserved!({ ...reservation, ownsReservation: () => owned });
-      await expect(request).rejects.toThrow("reservation");
-      observed.push(reservation.kind);
-    }
+    if (input.step.kind !== "review") return complete(input);
+    const reservation = { kind: "review" as const, turnId: input.claimId, ownsReservation: () => owned };
+    await expect(input.authorizeReserved!({ ...reservation, turnId: "wrong" })).rejects.toThrow("reservation");
+    await input.authorizeReserved!(reservation);
+    await input.authorizeReserved!({ ...reservation, kind: "turn", turnId: `pending:${input.threadId}` });
+    replacing = true;
+    await expect(input.authorizeReserved!(reservation)).rejects.toThrow("reservation");
     return { status: "blocked", reason: "Replaced" };
   };
   const owner = createFactoryAutomaticScheduler(ports);
   owner.request();
   await owner.drain();
   expect(errors).toEqual([]);
-  expect(events).toEqual([]);
-  expect(observed).toEqual(["review", "turn"]);
+  expect(ids(events)).toEqual(["investigate"]);
+});
+
+it("does not adopt a hold written between the claim CAS and its readback", async () => {
+  const { ports, item, events } = automaticFixture();
+  const write = ports.store.compareAndSet;
+  ports.store.compareAndSet = (expected, next) => {
+    if (!write(expected, next)) return false;
+    write(next, { ...next, heldUntil: 999 });
+    return true;
+  };
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  expect(item().run?.heldUntil).toBe(999);
+  expect(events).toHaveLength(0);
+});
+
+it.each(["base", "policy"])("reconciles an obsolete review after a %s change without authorizing a new effect", async (change) => {
+  const { ports, item, git, setup, events, errors } = automaticFixture();
+  const complete = ports.owner.advance;
+  let original: string | undefined;
+  let settled = false;
+  const reads: string[] = [];
+  ports.owner.advance = async (input) => {
+    if (input.step.kind !== "review") return complete(input);
+    if (!original) {
+      original = input.claimId;
+      return { status: "running", turnId: "first" };
+    }
+    if (input.claimId !== original) return complete(input);
+    expect(input.resume && input.reconcileOnly).toBe(true);
+    await expect(input.authorize()).rejects.toThrow();
+    reads.push(input.claimId);
+    return settled ? { status: "blocked", reason: "Old turn finished" } : { status: "running" };
+  };
+  const wake = async () => {
+    const owner = createFactoryAutomaticScheduler(ports);
+    owner.request();
+    await owner.drain();
+    owner.dispose();
+  };
+  await wake();
+  if (change === "base") git.baseTipCommit = "f".repeat(40);
+  else setup.assignment.attestedPlanDigest = setup.plan.digest = "changed";
+  await wake();
+  expect(item().run?.running?.claim?.claimId).toBe(original);
+  settled = true;
+  await wake();
+  expect(errors).toEqual([]);
+  expect(reads).toEqual([original, original]);
+  expect(ids(events)).toEqual(["investigate", ...sequence]);
+});
+
+it.each(["verify", "open_pr"])("only a pinned operator retry restarts a known failed %s", async (stepId) => {
+  const { ports, item, identity, projectKey, events } = automaticFixture();
+  const complete = ports.owner.advance;
+  ports.owner.advance = async (input) => input.step.id === stepId ? { status: "blocked", reason: "Transient" } : complete(input);
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  const current = item();
+  const approval = { policyKey: current.policyKey!, headOid: current.headOid!, baseOid: current.git.baseTipCommit! };
+  const request = { ...identity, projectKey, approval, stepId };
+  ports.owner.advance = complete;
+  owner.request();
+  await owner.drain();
+  expect(item().run?.failed?.stepId).toBe(stepId);
+  await expect(owner.approve({ ...request, approval: { ...approval, baseOid: "other" } })).rejects.toThrow("stale");
+  await owner.approve(request);
+  await owner.drain();
+  expect(ids(events)).toEqual(sequence);
+  expect(item().run?.failed).toBeUndefined();
+});
+
+it.each([
+  { pending: true, receipt: {} },
+  { pending: false, receipt: { prNumber: 88 } },
+  { pending: false, receipt: { prUrl: "https://example.com/pull/88" } },
+])("reports only confirmed publisher metadata for $receipt, pending $pending", async ({ pending, receipt }) => {
+  const { ports, item, identity, projectKey } = automaticFixture("ask");
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  const current = item();
+  const approval = { policyKey: current.policyKey!, headOid: current.headOid!, baseOid: current.git.baseTipCommit! };
+  const complete = ports.owner.advance;
+  ports.owner.advance = async (input) => pending ? { status: "running" } : { ...await complete(input), ...receipt };
+  await expect(owner.approve({ ...identity, projectKey, approval, stepId: "open_pr" })).resolves.toEqual({
+    ok: true, action: pending ? "opening_pr" : "opened_pr", ...receipt,
+  });
+});
+
+it("only an exact current paused gate may be resumed, including a synthesized Commit checkpoint", async () => {
+  const { ports, item, identity, projectKey, setup } = automaticFixture();
+  const current = item();
+  const approval = { policyKey: current.policyKey!, headOid: current.headOid!, baseOid: current.git.baseTipCommit! };
+  const request = { ...identity, projectKey, approval, stepId: "commit", override: "continue_gate" as const };
+  const owner = createFactoryAutomaticScheduler(ports);
+  await expect(owner.approve(request)).rejects.toThrow("stale");
+  setup.workflow.steps.find((step) => step.id === "commit")!.gate = "pause";
+  await expect(owner.approve(request)).rejects.toThrow("stale");
+  expect(item().disposition.pausedAfter?.step.id).toBe("commit");
+  const updated = { ...request, approval: { ...approval, policyKey: item().policyKey! } };
+  await expect(owner.approve(updated)).resolves.toEqual({ ok: true, action: "gate_resumed" });
+  await owner.drain();
+  expect(item().run?.resumedGates).toEqual([{ stepId: "commit", ...updated.approval, at: 100 }]);
+  await expect(owner.approve(updated)).rejects.toThrow("stale");
+});
+
+it("retains the first approved publication on receipt-only recovery after the branch base moves", async () => {
+  const { ports, git, item, identity, projectKey, errors, events } = automaticFixture("ask");
+  const complete = ports.owner.advance;
+  let delivered = false;
+  let claimId: string | undefined;
+  ports.owner.advance = async (input) => {
+    if (input.step.kind !== "open_pr") return complete(input);
+    if (!claimId) {
+      await input.authorize();
+      claimId = input.claimId;
+      return { status: "running" };
+    }
+    expect(input.resume && input.reconcileOnly).toBe(true);
+    await expect(input.authorize()).rejects.toThrow();
+    const claim = input.item.run!.running!.claim!;
+    expect(claim).toMatchObject({ claimId, approved: true, projectKey });
+    if (!delivered) return { status: "running" };
+    return {
+      status: "completed", prNumber: 88, prUrl: "https://example.com/pull/88",
+      evidence: { stepId: "open_pr", at: 101, policyKey: claim.policyKey, headOid: claim.headOid, baseOid: claim.baseOid },
+    };
+  };
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  const current = item();
+  const approval = { policyKey: current.policyKey!, headOid: current.headOid!, baseOid: current.git.baseTipCommit! };
+  const request = { ...identity, projectKey, stepId: "open_pr", approval };
+  await expect(owner.approve(request)).resolves.toEqual({ ok: true, action: "opening_pr" });
+  await expect(owner.approve(request)).rejects.toThrow("stale");
+  git.baseTipCommit = "f".repeat(40);
+  owner.request();
+  await owner.drain();
+  expect(item().run?.running?.claim?.claimId).toBe(claimId);
+  delivered = true;
+  ports.discover = async () => item().run?.running ? [item()] : [];
+  owner.request();
+  await owner.drain();
+  expect(errors).toEqual([]);
+  expect(item().run?.running).toBeUndefined();
+  expect(item().run?.done.at(-1)).toMatchObject({ ...approval, stepId: "open_pr", prNumber: 88, prUrl: "https://example.com/pull/88" });
+  expect(ids(events)).toEqual(sequence.slice(0, -1));
 });

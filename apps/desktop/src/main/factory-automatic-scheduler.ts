@@ -4,6 +4,7 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import { BUILTIN_PR_LATE_WORKFLOW_ID, factoryOpenPrAuthority } from "@pwragent/shared/factory-workflow";
 import type {
   FactoryAdvanceLocalStepRequestPayload,
+  FactoryAdvanceLocalStepResultPayload,
   FactoryLocalItem,
   FactoryOpenPrAuthority,
   FactoryProjectAutomation,
@@ -75,7 +76,8 @@ export interface FactoryAutomaticSchedulerPorts {
   /** A dispatched turn may already occupy the thread when its ID comes back. */
   ownsClaim?(): boolean;
   /** Fresh owner activity, intended checkout, branch, head, base and cleanliness. */
-  confirm(item: FactoryLocalItem, reservation?: FactoryLaunchReservation): Promise<void>;
+  confirm(item: FactoryLocalItem, selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean },
+    reservation?: FactoryLaunchReservation): Promise<void>;
   store: {
     get(backend: AppServerBackendKind, threadId: string): FactoryWorkflowRun | undefined;
     compareAndSet(expected: FactoryWorkflowRun | undefined, next: FactoryWorkflowRun): boolean;
@@ -93,40 +95,62 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
     || git.rebaseInProgress || git.conflictedFiles?.length || item.continuation
     || (item.snoozedUntil ?? 0) > now || (run?.heldUntil ?? 0) > now
     || (item.ownerProjectKey && item.ownerProjectKey !== item.projectKey)
-    || disposition.pausedAfter || disposition.pillKind === "paused") return;
+    || (approval && (approval.approval?.headOid !== item.headOid || approval.approval.baseOid !== git.baseTipCommit
+      || approval.approval.policyKey !== item.policyKey))) return;
+  const gate = approval?.override === "continue_gate";
+  const paused = disposition.pausedAfter;
+  if (gate) {
+    if (!paused || run?.running || paused.status !== "done" || paused.stale || paused.step.gate !== "pause"
+      || paused.step.id !== approval?.stepId || (paused.step.kind !== "commit" && !run?.done.some((receipt) =>
+        receipt.stepId === paused.step.id && receipt.policyKey === item.policyKey
+        && receipt.headOid === item.headOid && receipt.baseOid === git.baseTipCommit))) return;
+  } else if (paused || disposition.pillKind === "paused") return;
   const pending = run?.running?.claim;
   if (run?.running && (!pending || run.workflowId !== item.workflowId)) return;
   // An interrupted verifier is read-only. An entirely new range needs its
   // own investigation, and the old verifier's CAS can no longer complete it.
   const superseded = pending && run?.running?.stepId === "verify"
-    && (pending.baseOid !== git.baseTipCommit || pending.headOid !== item.headOid)
+    && (pending.baseOid !== git.baseTipCommit || pending.headOid !== item.headOid || pending.policyKey !== item.policyKey)
     && pending.projectKey === item.projectKey && pending.worktreePath === item.worktreePath
-    && pending.branch === item.branch && pending.baseBranch === item.baseBranch
+    && pending.branch === item.branch
     && disposition.nextStep?.step.id === "investigate";
   const claim = superseded ? undefined : pending;
-  const current = claim ? item.plan.find((entry) => entry.step.id === run?.running?.stepId) : disposition.nextStep;
-  if (!current || current.phase !== "pre_pr" || current.step.enabled === false) return;
-  const step = current.step;
-  if (step.kind === "commit" || step.kind === "land_local") return;
+  if (claim && run?.running?.stepId === "verify" && (claim.policyKey !== item.policyKey
+    || claim.baseOid !== git.baseTipCommit || claim.headOid !== item.headOid || claim.baseBranch !== item.baseBranch)) return;
+  const current = claim ? item.plan.find((entry) => entry.step.id === run?.running?.stepId)
+    : gate ? paused : disposition.nextStep;
+  const reconcileOnly = Boolean(claim && (claim.policyKey !== item.policyKey || claim.baseBranch !== item.baseBranch
+    || (current?.step.kind !== "rebase" && claim.baseOid !== git.baseTipCommit)
+    || (current?.step.kind === "open_pr" && claim.headOid !== item.headOid)));
+  // A removed custom prompt still needs a receipt lookup. Never dispatch its old text.
+  const step: FactoryWorkflowStep | undefined = current?.step ?? (reconcileOnly && run?.running
+    ? { kind: "prompt", id: run.running.stepId, label: "Previous prompt", gate: "auto" } : undefined);
+  if (!step || (!reconcileOnly && (current?.phase !== "pre_pr" || step.enabled === false))
+    || (!gate && step.kind === "commit") || step.kind === "land_local") return;
+  let approved = Boolean(claim?.approved);
   if (claim) {
     if (approval || claim.projectKey !== item.projectKey || claim.worktreePath !== item.worktreePath
-      || claim.branch !== item.branch || claim.baseBranch !== item.baseBranch || claim.policyKey !== item.policyKey
-      || (step.kind !== "rebase" && claim.baseOid !== git.baseTipCommit)
-      || ((step.kind === "open_pr" || step.kind === "verify") && claim.headOid !== item.headOid)) return;
-  } else {
-    if (current.status !== "current" || item.review.status === "running" || (!approval && !disposition.auto)) return;
-    if (approval && (step.kind !== "open_pr" || approval.stepId !== step.id
-      || approval.approval?.headOid !== item.headOid || approval.approval.baseOid !== git.baseTipCommit
-      || approval.approval.policyKey !== item.policyKey)) return;
-    if (run?.failed?.stepId === step.id && (!run.failed.headOid || run.failed.headOid === item.headOid)
-      && (!run.failed.baseOid || run.failed.baseOid === git.baseTipCommit)
-      && (!run.failed.policyKey || run.failed.policyKey === item.policyKey)) return;
+      || claim.branch !== item.branch) return;
+  } else if (!gate) {
+    const failure = run?.failed;
+    const failed = failure?.stepId === step.id && (!failure.headOid || failure.headOid === item.headOid)
+      && (!failure.baseOid || failure.baseOid === git.baseTipCommit)
+      && (!failure.policyKey || failure.policyKey === item.policyKey);
+    const retry = approval && failed && current?.status === "blocked" && failure.headOid && failure.baseOid
+      && failure.policyKey && (step.kind === "verify" || step.kind === "open_pr");
+    if ((!retry && (current?.status !== "current" || failed)) || item.review.status === "running"
+      || (!approval && !disposition.auto)) return;
+    if (approval) {
+      if (approval.stepId !== step.id || (!retry && (step.kind !== "open_pr" || factoryOpenPrAuthority(step) !== "ask"))) return;
+      approved = step.kind === "open_pr" && factoryOpenPrAuthority(step) === "ask";
+    }
     if (step.kind === "open_pr" && run?.done.some((done) => done.stepId === step.id && done.headOid === item.headOid
       && done.baseOid === git.baseTipCommit && done.policyKey === item.policyKey)) return;
   }
-  const approved = Boolean(approval || claim?.approved);
-  if (step.kind === "open_pr" && (step.draft || factoryOpenPrAuthority(step) !== (approved ? "ask" : "auto_ready"))) return;
+  if (!reconcileOnly && step.kind === "open_pr"
+    && (step.draft || factoryOpenPrAuthority(step) !== (approved ? "ask" : "auto_ready"))) return;
   return {
+    reconcileOnly, resume: Boolean(claim), gate,
     step, approved, headOid: item.headOid, baseOid: git.baseTipCommit,
     policyKey: item.policyKey, branch: item.branch, worktreePath: item.worktreePath,
   };
@@ -152,8 +176,16 @@ function authorized(setup: FactoryProjectSetupSnapshot, item: FactoryLocalItem, 
 
 function append(run: FactoryWorkflowRun, step: FactoryWorkflowStep, event: FactoryWorkflowLogEntry["event"],
   headOid: string, at: number, detail?: string): FactoryWorkflowRun {
-  const entry = { stepId: step.id, stepLabel: step.label, event, headOid, at, detail };
+  const entry = { stepId: step.id, stepLabel: step.label.slice(0, 80), event, headOid, at, ...(detail ? { detail } : {}) };
   return { ...run, log: [...(run.log ?? []), entry].slice(-24), updatedAt: at };
+}
+
+function publicationReceipt(result: Extract<FactoryLaunchResult, { status: "completed" }>) {
+  return {
+    ...result.evidence,
+    ...(result.prNumber !== undefined ? { prNumber: result.prNumber } : {}),
+    ...(result.prUrl ? { prUrl: result.prUrl } : {}),
+  };
 }
 
 function settle(run: FactoryWorkflowRun, input: FactoryLaunchInput, result: FactoryLaunchResult, at: number) {
@@ -179,7 +211,8 @@ function settle(run: FactoryWorkflowRun, input: FactoryLaunchInput, result: Fact
       const original = run.running!.claim!;
       const moved = step.kind === "rebase" && (evidence.headOid !== original.headOid || evidence.baseOid !== original.baseOid);
       // Refresh must run again after review of the newly observed range.
-      const receipts = moved ? [] : investigation ? [investigation, evidence] : [evidence];
+      const receipts = moved ? [] : investigation ? [investigation, evidence]
+        : [step.kind === "open_pr" ? publicationReceipt(result) : evidence];
       const done = run.done.filter((prior) => prior.stepId !== step.id && prior.stepId !== investigation?.stepId);
       return append({ ...stopped, done: [...done, ...receipts], failed: undefined },
         step, "passed", evidence.headOid, at, result.detail);
@@ -208,16 +241,28 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
     try {
       const setup = await owner.readSetup(projectKey);
       const planDigest = setup.plan.digest;
-      const previous = item.run?.running?.stepId === step.id ? item.run.running.claim : undefined;
-      if (!authorized(setup, item, step, approved) || (previous && previous.planDigest !== planDigest)) return;
-      await ports.confirm(item);
+      const previous = selection.resume ? item.run?.running?.claim : undefined;
+      if (!selection.reconcileOnly && (!authorized(setup, item, step, approved) || (previous && previous.planDigest !== planDigest))) return;
+      if (selection.reconcileOnly && (!setup.tracked || !setup.ownership.complete || setup.automation.mode !== "live"
+        || setup.automation.paused || !setup.eligibleThreadRefs.includes(item.threadRef)
+        || setup.automation.excludedThreadRefs.includes(item.threadRef))) return;
+      await ports.confirm(item, selection);
       if (disposed || !ports.ready(item, setup) || !isDeepStrictEqual(read(item), item.run)) return;
       const claim = previous ?? {
         claimId: randomUUID(), projectKey, worktreePath, branch, baseBranch, headOid, baseOid, policyKey, planDigest, approved,
       };
+      let run = item.run;
       if (!previous) {
         const at = now();
         const base = item.run ?? { backend, threadId, workflowId: item.workflowId, done: [], resumedGates: [], updatedAt: at };
+        if (selection.gate) {
+          const resumedGates = [...base.resumedGates.filter((entry) => entry.stepId !== step.id),
+            { stepId: step.id, headOid, baseOid, policyKey, at }];
+          const resumed = append({ ...base, resumedGates }, step, "gate_resumed", headOid, at);
+          if (!store.compareAndSet(item.run, resumed)) return;
+          request();
+          return { status: "gate_resumed" as const };
+        }
         // A replacement review invalidates even a same-SHA verification:
         // verification signs the identity of the prerequisite receipts.
         const invalid = new Set(item.plan.slice(item.plan.findIndex((entry) => entry.step.id === step.id))
@@ -227,11 +272,14 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
           done: base.done.filter((receipt) => !invalid.has(receipt.stepId)),
           running: { stepId: step.id, startedAt: at, claim },
         }, step, "started", headOid, at);
+        if (next.failed?.stepId === step.id) delete next.failed;
         if (!store.compareAndSet(item.run, next)) return;
+        run = next;
       }
-      const run = read(item);
-      if (run?.running?.claim?.claimId !== claim.claimId) return;
+      if (!run || !isDeepStrictEqual(run, read(item))) return;
+      const claimed = run;
       const authorize = async (reservation?: FactoryLaunchReservation) => {
+        if (selection.reconcileOnly) throw new Error("Only receipt reconciliation is permitted for a previous range.");
         const checkReservation = () => {
           if (!reservation) return;
           const exact = reservation.kind === "review"
@@ -249,14 +297,15 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
           || live.plan.digest !== planDigest || live.owner.instanceId !== setup.owner.instanceId) {
           throw new Error("Factory ownership, plan or grant changed. Refresh the project.");
         }
-        await ports.confirm(item, reservation);
+        await ports.confirm(item, selection, reservation);
         checkReservation();
-        if (disposed || !ports.ready(item, live, reservation) || !isDeepStrictEqual(read(item), run)) {
+        if (disposed || !ports.ready(item, live, reservation) || !isDeepStrictEqual(read(item), claimed)) {
           throw new Error("The thread or its Factory claim changed. Refresh the workflow.");
         }
       };
       const input: FactoryLaunchInput = {
-        item: { ...item, run }, backend, threadId, projectKey, ownerProjectKey: projectKey, baseBranch, ...selection,
+        item: { ...item, run }, backend, threadId, projectKey, ownerProjectKey: projectKey, baseBranch,
+        step, approved, branch, worktreePath, headOid, baseOid, policyKey, reconcileOnly: selection.reconcileOnly,
         automation: setup.automation, openPrAuthority: setup.openPrAuthority, planDigest,
         claimId: claim.claimId, resume: Boolean(previous),
         authorize: () => authorize(), authorizeReserved: (reservation) => authorize(reservation),
@@ -264,6 +313,16 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       const result = await owner.advance(input);
       // A lost acknowledgement is uncertain. Leave the claim intact for the adapter to reconcile.
       if (disposed || !(ports.ownsClaim?.() ?? ports.ready(item))) return;
+      if (selection.reconcileOnly) {
+        if (result.status === "running") return result;
+        const done = step.kind === "open_pr" && result.status === "completed" && result.evidence.stepId === step.id
+          && result.evidence.policyKey === claim.policyKey && result.evidence.headOid === claim.headOid
+          && result.evidence.baseOid === claim.baseOid ? [...run.done, publicationReceipt(result)] : run.done;
+        const retired = append({ ...run, done, running: undefined }, step, "note", claim.headOid, now(),
+          "Previous range settled. Checking the current commits and policy.");
+        if (store.compareAndSet(run, retired)) request();
+        return;
+      }
       const next = settle(run, input, result, now());
       if (next && !store.compareAndSet(run, next)) return;
       if (result.status === "completed" && !next?.failed && step.kind !== "open_pr") request();
@@ -300,15 +359,22 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
     request,
     async drain() { while (pending) await pending; },
     dispose() { disposed = true; requested = false; },
-    async approve(payload: FactoryAdvanceLocalStepRequestPayload) {
+    async approve(payload: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload> {
       if (!payload.approval || payload.instanceId || payload.ownerProjectKey && payload.ownerProjectKey !== payload.projectKey
-        || payload.override || payload.draft || disposed) throw new Error("A local operator approval is required.");
+        || (payload.override && payload.override !== "continue_gate") || payload.draft || disposed) throw new Error("A local operator approval is required.");
       const item = (await ports.discover()).find((entry) => entry.projectKey === payload.projectKey
         && entry.backend === payload.backend && entry.threadId === payload.threadId);
       const result = item && await advance(item, payload);
       if (!result) throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
       if (result.status === "blocked") throw new Error(result.reason);
-      return result.status === "running" ? "opening_pr" : "opened_pr";
+      if (result.status === "gate_resumed") return { ok: true, action: result.status };
+      if (payload.stepId === "verify") return { ok: true, action: result.status === "running" ? "verifying" : "verified_locally" };
+      if (result.status === "running") return { ok: true, action: "opening_pr" };
+      return {
+        ok: true, action: "opened_pr",
+        ...(result.prNumber !== undefined ? { prNumber: result.prNumber } : {}),
+        ...(result.prUrl ? { prUrl: result.prUrl } : {}),
+      };
     },
   };
 }

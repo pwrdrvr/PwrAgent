@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { SqliteFactoryWorkflowRunStore } from "@pwragent/sqlite-storage/factory-workflow-run-store";
+import { reserveFactoryLaunchControl } from "../factory/factory-launch-controls";
 import { createFactoryAutomaticScheduler } from "../factory-automatic-scheduler";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { StateDb } from "../state/state-db";
@@ -50,6 +51,51 @@ it("claims one running turn across two WAL connections, replay and a restart wit
     expectSqliteWriteBudget({
       scenario: "factory-launch-owner",
       note: "Five claim and completion pairs plus one turn ID. Duplicate observations and stale competing writes cost zero.",
+      writes,
+    });
+  } finally {
+    db.close();
+    peer.close();
+    if (previous === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = previous;
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("reserves Commit before Git, carries a concurrent hold through settlement and rejects another initiator", async () => {
+  const previous = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const { dbPath, tempDir } = createTempStateDb("factory-control-");
+  const db = StateDb.open(dbPath);
+  const peer = StateDb.open(dbPath);
+  try {
+    const { ports, item, identity, projectKey, events } = automaticFixture();
+    const first = new SqliteFactoryWorkflowRunStore(db);
+    const second = new SqliteFactoryWorkflowRunStore(peer);
+    ports.store = second;
+    const request = { ...identity, projectKey, stepId: "commit", override: "commit_only" as const };
+    const { writes } = await measureSqliteWrites(async () => {
+      const original = item();
+      const manual = reserveFactoryLaunchControl(original, request, first);
+      expect(() => reserveFactoryLaunchControl(original, request, second)).toThrow("busy");
+      const owner = createFactoryAutomaticScheduler(ports);
+      owner.request();
+      await owner.drain();
+      expect(events).toHaveLength(0);
+      const active = item().run!;
+      expect(active.running?.manualActionId).toBeTruthy();
+      const hold = reserveFactoryLaunchControl(item(), { ...request, override: "hold" }, second);
+      hold.saveWorkflowRun({ ...active, heldUntil: 1000 });
+      hold.finish();
+      manual.saveWorkflowRun({ ...active, done: [{ stepId: "commit", at: 101, headOid: "actual" }] });
+      manual.finish();
+      expect(item().run).toMatchObject({ heldUntil: 1000, done: [{ headOid: "actual" }] });
+      expect(item().run?.running).toBeUndefined();
+    });
+    expect(writes.walSampleErrors).toBe(0);
+    expectSqliteWriteBudget({
+      scenario: "factory-launch-manual-commit",
+      note: "One Commit reservation, concurrent operator hold and settlement. Rejected competing initiators cost zero.",
       writes,
     });
   } finally {

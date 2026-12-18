@@ -85,11 +85,13 @@ export async function confirmFactoryLaunchCheckout(
   const { branch, worktreePath, headOid, baseBranch, git } = item;
   const baseOid = git.baseTipCommit;
   if (!worktreePath || !branch || !headOid || !baseOid || branch === baseBranch) throw new Error("Missing Factory branch evidence.");
-  const revision = await readFactoryBranchRevision(projectPath, repository, {
-    branch, worktree: worktreePath, baseRef: `refs/remotes/${remoteName}/${baseBranch}`,
-  });
-  if (!revision.active || revision.headOid !== headOid || revision.baseOid !== baseOid || revision.baseBranch !== baseBranch
-    || !await verifyFactoryReviewRange(worktreePath, headOid, baseOid)) {
+  const matches = async () => {
+    const revision = await readFactoryBranchRevision(projectPath, repository, {
+      branch, worktree: worktreePath, baseRef: `refs/remotes/${remoteName}/${baseBranch}`,
+    });
+    return revision.active && revision.headOid === headOid && revision.baseOid === baseOid && revision.baseBranch === baseBranch;
+  };
+  if (!await matches() || !await verifyFactoryReviewRange(worktreePath, headOid, baseOid) || !await matches()) {
     throw new Error("Wait for the intended clean branch with local commits ahead of its current base.");
   }
 }

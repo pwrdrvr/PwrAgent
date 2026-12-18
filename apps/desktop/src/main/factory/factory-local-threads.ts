@@ -289,7 +289,7 @@ export function reconcileSettledWorkflowRun(
   input: ReconcileSettledWorkflowRunInput,
 ): { run: FactoryWorkflowRun; changed: boolean } {
   const { run, steps, headOid, agentRunning, review, git, turnFailed, now } = input;
-  if (!run.running || run.running.claim || agentRunning || review.status === "running") {
+  if (!run.running || run.running.claim || run.running.manualActionId || agentRunning || review.status === "running") {
     return { run, changed: false };
   }
 
