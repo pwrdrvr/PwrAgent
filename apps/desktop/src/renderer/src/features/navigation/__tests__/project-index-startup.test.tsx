@@ -86,6 +86,13 @@ it.each([
       // An exact selection can supply even several projects before the index.
       expect(navigation.directories).toHaveLength(selected);
     }
+    // Other lenses have no project header, and one project has no index.
+    // A hold on the thread must not delay the first project pins.
+    if (browseMode === "inbox" && selected === 1) {
+      expect(view.container.querySelector('[data-hover-stable-row="directory"]')).toBeNull();
+      expect(view.container.querySelector("[data-project-row]")).toBeNull();
+      fireEvent.pointerOver(view.container.querySelector('[data-hover-stable-row="thread"]')!);
+    }
     // Hovering a provisional header still protects its position. The index
     // may append rows, but cannot move those pins above it until release.
     const provisional = target && browseMode === "directories"
