@@ -9,6 +9,7 @@ targets = (
     base / "helpers/outpost-daemon.ts",
     base / "owner-conformance.test.ts",
     base / "gitlab-stack-publish.test.ts",
+    base / "navigation-stack-git-reuse.property.test.ts",
     base.parent / "token-miser/automatic-command-reducer.ts",
 )
 scratch = Path(".local/lane1-phase-source")
@@ -66,13 +67,28 @@ for file in targets:
         source = source.replace('    return { ...viewer, workspace, cli, env, enrollViewer, close };',
                                 '    phaseMark("outpost.start.ready", startedAt);\n    return { ...viewer, workspace, cli, env, enrollViewer, close };')
     elif file.name == "automatic-command-reducer.ts":
-        source = source.replace('await this.processCompletedOutput(slot, doneRaw);',
-                                'await phaseAsync("automatic.output-reduction", () => this.processCompletedOutput(slot, doneRaw));')
+        source = source.replace('slot.processing = this.processCompletedOutput(slot, doneRaw);',
+                                'slot.processing = phaseAsync("automatic.output-reduction", () => this.processCompletedOutput(slot, doneRaw));')
     elif file.name == "gitlab-stack-publish.test.ts":
         source = source.replace('  const parentDir = await realpath', '  const startedAt = performance.now();\n  const parentDir = await realpath', 1)
         source = source.replace('  expect(complete).toHaveBeenCalledTimes(2);', '  expect(complete).toHaveBeenCalledTimes(2);\n  phaseMark("gitlab.publication", startedAt);')
         source = source.replace('    await rm(parentDir, { recursive: true, force: true });',
                                 '    await phaseAsync("gitlab.cleanup", () => rm(parentDir, { recursive: true, force: true }));')
+    elif file.name == "navigation-stack-git-reuse.property.test.ts":
+        begin = source.index('  it("keeps a current sidebar observation')
+        end = source.index('  it("lets selected inventory', begin)
+        snippet = source[begin:end]
+        snippet = snippet.replace('    const fixture = await createRealGitSidebarFixture(1);',
+                                  '    const gitSetupAt = performance.now();\n    const fixture = await createRealGitSidebarFixture(1);\n    phaseMark("navigation.git-fixture.ready", gitSetupAt);')
+        snippet = snippet.replace('      const observation = await observed.promise;',
+                                  '      const observation = await observed.promise;\n      phaseMark("navigation.observation.ready", gitSetupAt);')
+        snippet = snippet.replace('      const read = checkout.read(observation.inventoryDemand);',
+                                  '      const checkoutAt = performance.now();\n      const read = checkout.read(observation.inventoryDemand);')
+        snippet = snippet.replace('      await vi.advanceTimersByTimeAsync(30_001);',
+                                  '      phaseMark("navigation.clock.advance", checkoutAt);\n      await vi.advanceTimersByTimeAsync(30_001);')
+        snippet = snippet.replace('      expect((await outcome)[0])',
+                                  '      const checkoutResult = await outcome;\n      phaseMark("navigation.checkout.complete", checkoutAt);\n      expect(checkoutResult[0])')
+        source = source[:begin] + snippet + source[end:]
     else:
         source = source.replace('    await delay(400);','    await phaseAsync("owner.quiet.loop", () => delay(400));')
         source = source.replace('drainEvents: () => outpost.drainEvents(EVENT_CLASSES, currentTestSignal())', 'drainEvents: () => phaseAsync("owner.drain.ack", () => outpost.drainEvents(EVENT_CLASSES, currentTestSignal()))')

@@ -27,6 +27,16 @@ text = text.replace("export default mergeConfig(workspace, {", """for (const pro
 export default mergeConfig(workspace, {""")
 file.write_text(text)
 PY
+files=(apps/desktop/src/main/__tests__/{owner-conformance,gitlab-stack-publish,automatic-command-reducer,backend-registry-token-miser}.test.ts
+       apps/desktop/src/main/__tests__/navigation-stack-git-reuse.property.test.ts)
+expected="$experiment/expected-files.tsv"
+if [ -f "$experiment/focus" ]; then
+  printf '%s\tdesktop-main\n' "${files[@]}" | sort > "$out/expected-files.tsv"
+  expected="$out/expected-files.tsv"
+fi
+run_focus() {
+  pnpm exec vitest run --config vitest.linux-ci.mts --maxWorkers=4 --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs "${files[@]}"
+}
 variants=(baseline candidate)
 if [ "$ORDER" = candidate-first ]; then variants=(candidate baseline); fi
 if [ ! -f "$experiment/candidate.patch" ]; then variants=(baseline); fi
@@ -37,14 +47,18 @@ for variant in "${variants[@]}"; do
   export PWRAGENT_CI_TEST_REPORT="$out/$variant.json"
   export PWRAGENT_NATIVE_ORACLE_LINKED_INPUT_PROFILE="$out/$variant-native-relay.jsonl"
   set +e
-  /usr/bin/time -f %e -o "$out/$variant.wall" pnpm exec node scripts/ci/run-pr-test-impact.mjs unit linux 1 > "$out/$variant.log" 2>&1
+  if [ -f "$experiment/focus" ]; then
+    /usr/bin/time -f %e -o "$out/$variant.wall" pnpm exec vitest run --config vitest.linux-ci.mts --maxWorkers=4 --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs "${files[@]}" > "$out/$variant.log" 2>&1
+  else
+    /usr/bin/time -f %e -o "$out/$variant.wall" pnpm exec node scripts/ci/run-pr-test-impact.mjs unit linux 1 > "$out/$variant.log" 2>&1
+  fi
   status=$?
   set -e
   echo "$status" > "$out/$variant.status"
   tail -30 "$out/$variant.log"
   jq -e '.complete and .shutdownComplete and .unhandledErrors == 0' "$out/$variant.json"
   jq -r '.suites[] | [(.file | sub("^" + env.GITHUB_WORKSPACE + "/";"")),.project] | @tsv' "$out/$variant.json" | sort > "$out/$variant.files"
-  diff -u "$experiment/expected-files.tsv" "$out/$variant.files"
+  diff -u "$expected" "$out/$variant.files"
   jq -r '.suites[]|.file as $f|.project as $p|.tests[]|[($f|sub("^" + env.GITHUB_WORKSPACE + "/";"")),$p,.name,.mode]|@tsv' "$out/$variant.json" | sort > "$out/$variant.inventory"
   jq -r '[.suites[].tests[].state] | group_by(.)[] | [(.[0]),length] | @tsv' "$out/$variant.json" | tee "$out/$variant.counts"
   if [ -f "$experiment/candidate.patch" ]; then
@@ -53,9 +67,7 @@ for variant in "${variants[@]}"; do
     export PWRAGENT_LANE1_PHASES="$out/$variant-phases.jsonl"
     export GIT_TRACE2_EVENT="$out/$variant-git.jsonl"
     set +e
-    pnpm exec vitest run --config vitest.linux-ci.mts --maxWorkers=4 --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs \
-      apps/desktop/src/main/__tests__/{owner-conformance,gitlab-stack-publish,automatic-command-reducer,backend-registry-token-miser}.test.ts \
-      apps/desktop/src/main/__tests__/navigation-stack-git-reuse.property.test.ts > "$out/$variant-profile.log" 2>&1
+    run_focus > "$out/$variant-profile.log" 2>&1
     status=$?
     set -e
     echo "$status" > "$out/$variant-profile.status"
