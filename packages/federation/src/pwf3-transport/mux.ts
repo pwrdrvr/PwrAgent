@@ -244,10 +244,14 @@ export class Mux {
     const bytes = unwrap(Pwf3Codec.encode(frame, this.codec));
     const { lane, streamId } = frame;
     const queue = this.lanes[lane]!;
-    const retained = Math.max(bytes.length, frame.payload.length);
+    const request = lane === 2 && frame.frameType === 1;
+    // RPC_REQ may be re-encoded in Session.flush() after budget decrement; reserve
+    // full uncompressed wire ceiling so requeueFront can never grow queue.bytes past connectionLimit.
+    const retained = request
+      ? Math.max(bytes.length, frame.payload.length + PWF3_HEADER_BYTES + (frame.route?.length ?? 0))
+      : Math.max(bytes.length, frame.payload.length);
     if (queue.bytes + retained > connectionLimit || queue.count >= 4096) throw flow;
     if (complete && bytes.length > streamLimit) throw flow;
-    const request = lane === 2 && frame.frameType === 1;
     // Pwf3Codec.encode already validated the frame and serialized immutable wire bytes.
     // Retain an isolated frame snapshot without re-decoding or decompressing outbound bytes.
     const retainedFrame: Pwf3Frame = {

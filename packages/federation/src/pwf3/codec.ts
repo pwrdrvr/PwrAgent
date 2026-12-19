@@ -118,6 +118,7 @@ function decode(bytes: Uint8Array, options: Pwf3CodecOptions = {}): Pwf3IpcResul
     try {
       payload = zstdDecompressSync(payload.subarray(4), {
         maxOutputLength: Math.max(1, size),
+        rejectGarbageAfterEnd: true,
         params: { [constants.ZSTD_d_windowLogMax]: Math.ceil(Math.log2(ceiling)) },
       });
     } catch {

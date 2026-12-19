@@ -6,7 +6,7 @@ import type { DescribeRequest } from "../../shared/pwf3-navigation";
 import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
 import { dial as dialPwf3, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
-import { Pwf3GrantScope, WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature, Pwf3GrantScope, WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "./pwf3-desktop-engine";
 import { migrationMethod, migrationProof, restoreGatewayMigration, verifyMigration, type GatewayMigration } from "./pwf3-migration";
 import { gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from "./pwf3-production-policy";
@@ -2049,8 +2049,13 @@ export class DesktopFederationRuntime {
     this.carrierAbort = controller;
     const identity = await carrier.keys.loadOrCreate();
     if (!current() || controller.signal.aborted) return;
+    const features = carrier === this.productionCarrier
+      ? (options.capabilities.includes("transport_brotli")
+        ? carrier.features | Pwf3CoreFeature.CORE_ZSTD
+        : carrier.features & ~Pwf3CoreFeature.CORE_ZSTD)
+      : carrier.features;
     const result = await dialPwf3({
-      ...carrier, endpoint: options.url, pin, identity, ready: undefined, requestScopes,
+      ...carrier, features, endpoint: options.url, pin, identity, ready: undefined, requestScopes,
       headers: options.headers,
       clientCertificate: options.clientCertificate,
       clientPrivateKey: options.clientPrivateKey,
