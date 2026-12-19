@@ -832,7 +832,7 @@ type ClaudeTurnParams = {
   threadId: string; input: AppServerTurnInputItem[]; model?: string; reasoningEffort?: string;
   executionMode?: ThreadExecutionMode; instructions?: string;
   isCompactCommand?: boolean;
-  readAgentMemory?: () => Promise<string | undefined>;
+  readAgentMemory?: (prompt: string) => Promise<string | undefined>;
   mcpServers?: Options["mcpServers"];
   registerOwnedMcp?: (child: ChildProcess, isCurrent: () => boolean) => Promise<OwnedAgentToolMcpRegistration | undefined>;
   strictMcpConfig?: boolean;

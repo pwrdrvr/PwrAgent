@@ -314,7 +314,7 @@ function completeAssignedTurns(host: Awaited<ReturnType<typeof fixture>>["host"]
 it("previews the same repository role, model and scoped prompt as manual dispatch without starting a child", async () => {
   const { host, graphs, workflows, finished, tempDir } = await fixture();
   const projectKey = "directory:" + tempDir;
-  Object.assign(host, { getCachedThreadSummary: () => ({ projectKey }) });
+  Object.assign(host, { getCachedThreadSummary: () => ({ projectKey, linkedDirectories: [] }) });
   host.assignedAgents!.store.upsert(singleton);
   host.assignedAgents!.store.upsert({ ...singleton, mode: "isolated", scope: "project", projectKey, defaultModel: "second" });
   const turns = completeAssignedTurns(host);
@@ -344,7 +344,7 @@ it.each(["singleton", "isolated"] as const)("keeps a new %s role out of Auto-fix
   const parent = { backend: actor.backend, threadId: actor.threadId };
   await overlays.setThreadPrAutoDispatchEnabled({ ...parent, enabled: false });
   const assigned = host.assignedAgents!;
-  Object.assign(host, { getCachedThreadSummary: () => ({ projectKey: "directory:" + tempDir }) });
+  Object.assign(host, { getCachedThreadSummary: () => ({ projectKey: "directory:" + tempDir, linkedDirectories: [] }) });
   assigned.store.upsert({ ...singleton, mode, scope: "project", projectKey: "directory:" + tempDir });
   const turns = completeAssignedTurns(host);
   const dispatch = () => assigned.dispatch(actor, singleton.slug, "Review", {}, "workflow", undefined, undefined,

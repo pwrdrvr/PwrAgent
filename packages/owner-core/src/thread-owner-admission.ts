@@ -2,6 +2,8 @@ import type { RuntimeLeaseManager } from "./runtime-lease-manager";
 
 /** Application port: passive viewers need no claim; provider owners do. */
 export interface ThreadOwnerAdmission {
+  /** Read-only check for background work. Absence grants no authority. */
+  hasOwnership?(): boolean;
   assertOwnership(): void;
   close(): void;
 }
@@ -15,6 +17,10 @@ export class ProfileThreadOwnerAdmission implements ThreadOwnerAdmission {
   private manager?: RuntimeLeaseManager;
 
   constructor(private readonly leases: RuntimeLeaseManager | (() => RuntimeLeaseManager)) {}
+
+  hasOwnership(): boolean {
+    return this.admitted && !this.closed && this.getManager().snapshot("federation").leaseHeld;
+  }
 
   assertOwnership(): void {
     if (this.closed) throw new Error("Profile thread owner is closed");

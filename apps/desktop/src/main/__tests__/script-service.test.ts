@@ -333,3 +333,28 @@ it("does not advertise a globally ready provider outside the assigned role", asy
     db.close();
   }
 });
+
+it("runs memory-consolidate without persisting content, a plan, or a script run", async () => {
+  const { db, registry, scripts, generate, tool } = fixture({
+    resolveAgentCallerExecutionMode: async () => "full-access",
+  });
+  try {
+    const script = registry.get("memory-consolidate", undefined, { scope: "builtin" });
+    const finish = vi.spyOn(registry.store, "finish");
+    tool.mockResolvedValue({ memory: { content: "private", revision: "rev", plan: { applied: true, changes: [] } } });
+    const run = await scripts.handle("script_run", {
+      slug: "memory-consolidate", input: { scope: "role", dryRun: false, revision: "preview" },
+    }, { backend: "codex", transport: "mcp", threadId: "lead", turnId: "turn" });
+    expect(run).toMatchObject({ status: "succeeded", agentPromptCount: 0, frontierCostMicros: 0,
+      revision: script.revision, sourceHash: script.manifest.sourceHash,
+      result: { scope: "role", revision: "rev", applied: true, changes: [] } });
+    expect(JSON.stringify(run)).not.toContain("private");
+    expect(tool).toHaveBeenCalledWith({ backend: "codex", threadId: "lead", turnId: "turn" }, "agent_memory",
+      { action: "consolidate", scope: "role", dryRun: false, revision: "preview" }, expect.anything(),
+      { capabilities: { tools: ["agent_memory"] }, profile: undefined });
+    expect(generate).not.toHaveBeenCalled();
+    expect(finish).not.toHaveBeenCalled();
+  } finally {
+    db.close();
+  }
+});

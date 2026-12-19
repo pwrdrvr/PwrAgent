@@ -871,9 +871,11 @@ import {
   type QueuedMessageTitleSettlement,
 } from "./queued-message-title";
 import { deleteThreadAssets, type ThreadAssetOwner } from "./thread-assets";
+import { memoryContext } from "@pwragent/owner-core/memory-consolidation";
+import { ScopedMemoryStore } from "./scoped-memory-store";
 import { AgentMemoryError, AgentMemoryStore } from "./agent-memory-store";
 import {
-  buildAgentMemoryContext,
+  type SharedMemoryScope,
   isAgentMemoryRead,
   type AgentMemoryArgs,
   type AgentMemoryRequest,
@@ -2216,6 +2218,12 @@ export class DesktopBackendRegistry {
     return this.threadInspectionTools.mutateThreadParentV1(request);
   }
 
+  private readonly scopedMemory = new ScopedMemoryStore(
+    undefined, () => this.assertThreadOwnership(), undefined,
+    // Feedback can finish during shutdown, while admission is still held.
+    // It must never open or renew a lease on behalf of a passive viewer.
+    () => !this.ownerAdmission || this.ownerAdmission.hasOwnership?.() === true,
+  );
   private readonly agentMemory = new AgentMemoryStore(undefined, () => this.assertThreadOwnership());
 
   readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId, scriptProject, source }, preview) => {
@@ -3818,6 +3826,10 @@ export class DesktopBackendRegistry {
     });
   }
 
+  setMemoryEmbeddings(embeddings: import("@pwragent/owner-core/embeddings").EmbeddingService): void {
+    this.scopedMemory.setEmbeddings(embeddings);
+  }
+
   setEmbeddingAgentTool(
     read: () => import("../agent-tools/agent-tool-definition").AgentToolDefinition | undefined,
   ): void {
@@ -4221,6 +4233,11 @@ export class DesktopBackendRegistry {
     if (refusal) throw new Error(refusal.message);
   }
 
+  async committedHandoffDirectory(backend: AppServerBackendKind, threadId: string) {
+    const overlay = await this.overlayStore.getThreadOverlayState({ backend, threadId });
+    return overlay?.extraLinkedDirectories.find(isHandoffDirectory);
+  }
+
   /**
    * The committed handoff owns the thread's project even while a cached
    * provider summary still names its previous workspace.
@@ -4229,8 +4246,7 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind,
     threadId: string,
   ): Promise<LinkedDirectorySummary | undefined> {
-    const overlay = await this.overlayStore.getThreadOverlayState({ backend, threadId });
-    const handoff = overlay?.extraLinkedDirectories.find(isHandoffDirectory);
+    const handoff = await this.committedHandoffDirectory(backend, threadId);
     if (handoff) return handoff;
     const pending = this.pendingStartedThreads.get(
       buildThreadIdentityKey(backend, threadId),
@@ -6269,14 +6285,38 @@ export class DesktopBackendRegistry {
     };
   }
 
-  private async readAgentMemoryContext(owner: { backend: AppServerBackendKind; threadId: string }): Promise<string | undefined> {
+  private async readAgentMemoryContext(owner: { backend: AppServerBackendKind; threadId: string }, task?: string): Promise<string | undefined> {
     try {
       const result = await this.accessAgentMemory(owner, { action: "read_index" });
-      return "content" in result ? buildAgentMemoryContext(result.content) : undefined;
+      if (!("content" in result)) return;
+      const assigned = this.assignedAgents;
+      const allowed = assigned?.store.tools(owner);
+      if (!assigned || (allowed && !allowed.includes("agent_memory"))) return memoryContext(result.content);
+      const scopes = await assigned.memoryScopes(owner).catch(() => undefined);
+      const dispatch = {};
+      const index = async (scope: SharedMemoryScope) => {
+        const key = scopes?.[scope];
+        if (!key) return;
+        const operation = task?.trim() ? { action: "recall", query: task.slice(0, 1024) } : { action: "read_index" };
+        const doc = await this.scopedMemory.access({ scope, key }, operation,
+          () => this.requireMemoryAgent(owner), false, dispatch).catch(() => undefined);
+        return doc && "content" in doc ? doc.content : undefined;
+      };
+      const [role, project] = await Promise.all([index("role"), index("project")]);
+      return memoryContext(result.content, role, project);
     } catch (error) {
       if (!(error instanceof AgentMemoryError)) backendRegistryLog.warn("Agent memory index unavailable", { backend: owner.backend, threadId: owner.threadId });
       return undefined;
     }
+  }
+
+  async readMemoryThreadSummary({ backend, threadId }: { backend: AppServerBackendKind; threadId: string }) {
+    if (isAcpBackendId(backend)) {
+      const session = this.acpBackend.getSession(backend, threadId);
+      return session && this.acpBackend.sessionToThreadSummary(session);
+    }
+    if (backend === "claude") return this.claudeBackend.readThreadSummary(threadId);
+    return this.withCodexThreadClient(threadId, async (client) => client.readThreadSummary?.(threadId), undefined, false);
   }
 
   async accessAgentMemorySettings(request: AgentMemoryRequest): Promise<AgentMemoryResult> {
@@ -6285,29 +6325,58 @@ export class DesktopBackendRegistry {
     if (!isAgentMemoryRead(operation) && !(operation && typeof operation === "object" && "revision" in operation && operation.revision)) {
       throw new AgentMemoryError("invalid_arguments", "Read the file before saving Agent memory.");
     }
-    return await this.agentMemory.access(request, operation, async () => {
+    const authorize = async () => {
       await this.requireMemoryAgent(request);
-      const { backend, threadId } = request;
-      const exists = isAcpBackendId(backend)
-        ? Boolean(this.acpBackend.getSession(backend, threadId))
-        : backend === "claude"
-          ? Boolean(await this.claudeBackend.readThreadSummary(threadId))
-          : await this.withCodexThreadClient(threadId, async (client) =>
-            Boolean(await client.readThreadSummary?.(threadId)), undefined, false);
+      const exists = await this.readMemoryThreadSummary(request);
       if (!exists) throw new AgentMemoryError("forbidden", "The owner could not find this Agent thread.");
-    });
+    };
+    if (request.scope !== undefined) {
+      return this.accessScopedMemory(request, request.scope, operation, authorize, true);
+    }
+    return this.agentMemory.access(request, operation, authorize);
+  }
+
+  private async accessScopedMemory(
+    owner: { backend: AppServerBackendKind; threadId: string; turnId?: string },
+    scope: SharedMemoryScope, operation: AgentMemoryArgs, authorize: () => Promise<void>, operator: boolean,
+  ): Promise<AgentMemoryResult> {
+    if (scope !== "role" && scope !== "project") throw new AgentMemoryError("invalid_arguments", "Unknown memory scope.");
+    const resolve = async () => {
+      const assigned = this.assignedAgents;
+      const allowed = assigned?.store.tools(owner);
+      if (!operator && ((allowed && !allowed.includes("agent_memory"))
+        || (!isAgentMemoryRead(operation) && await this.resolveAgentCallerExecutionMode(owner) !== "full-access"))) {
+        throw new AgentMemoryError("forbidden", "This Agent cannot change shared memory with its current access.");
+      }
+      const scopes = await assigned?.memoryScopes(owner);
+      const key = scopes?.[scope];
+      if (!key) throw new AgentMemoryError("forbidden", scope === "role"
+        ? "This thread has no assigned role with memory access." : "This thread has no project with memory access.");
+      return key;
+    };
+    const key = await resolve();
+    return this.scopedMemory.access({ scope, key }, operation, async () => {
+      await authorize();
+      if (key !== await resolve()) throw new AgentMemoryError("conflict", "Memory scope changed. Reload before saving.");
+    }, operator);
   }
 
   async accessAgentMemory(
-    owner: { backend: AppServerBackendKind; threadId: string },
-    operation: AgentMemoryArgs,
+    owner: { backend: AppServerBackendKind; threadId: string; turnId?: string },
+    operation: AgentMemoryArgs & { scope?: SharedMemoryScope },
   ): Promise<AgentMemoryResult> {
     this.assertNotBootstrap("accessAgentMemory");
-    return await this.agentMemory.access(owner, operation, () => this.requireMemoryAgent(owner));
+    const authorize = () => this.requireMemoryAgent(owner);
+    if (operation?.scope !== undefined) {
+      const { scope, ...args } = operation;
+      return this.accessScopedMemory(owner, scope, args, authorize, false);
+    }
+    return this.agentMemory.access(owner, operation, authorize);
   }
 
   private async deleteOwnedThreadAssets(owner: ThreadAssetOwner): Promise<void> {
     await this.agentMemory.purge(owner);
+    await this.assignedAgents?.purgeMemoryAssignment(owner, () => this.assertThreadOwnership());
     await deleteThreadAssets(owner);
   }
 
@@ -8773,7 +8842,7 @@ export class DesktopBackendRegistry {
         // ACP has no instruction field. The client sends these ahead of the
         // prompt when the agent session has not been sent this text.
         agentInstructions: providerDeliveredAgentInstructions(overlay?.agent) ?? "",
-        ...(overlay?.agent ? { readAgentMemory: () => this.readAgentMemoryContext(params) } : {}),
+        ...(overlay?.agent ? { readAgentMemory: () => this.readAgentMemoryContext(params, extractFirstMeaningfulTextInput(params.input)) } : {}),
         ...(params.isCompactCommand ? { isCompactCommand: true } : {}),
       });
     } catch (error) {
@@ -16330,7 +16399,7 @@ export class DesktopBackendRegistry {
             tokenMiserConfig,
             supplement ? buildCodexAgentToolsMcpConfig(supplement) : undefined,
           );
-          const agentMemoryContext = await this.readAgentMemoryContext(params);
+          const agentMemoryContext = await this.readAgentMemoryContext(params, extractFirstMeaningfulTextInput(params.input));
           const generalOrientation = await this.codexCapabilityOrientation(params, overlay, dynamicTools, client);
           if (!overlay?.codexAgentToolsMcp) {
             const declared = dynamicTools ? checkoutDeclarations(dynamicTools) : frozenCheckoutDeclarations(overlay);
@@ -21746,7 +21815,7 @@ export class DesktopBackendRegistry {
           .join(", ")}`,
       );
     }
-    await this.agentMemory.drainMutations();
+    await Promise.all([this.agentMemory.drainMutations(), this.scopedMemory.drainMutations()]);
     this.ownerAdmission?.close();
   }
 

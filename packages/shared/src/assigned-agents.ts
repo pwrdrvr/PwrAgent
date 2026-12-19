@@ -1,5 +1,7 @@
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
 
+export const ASSIGNED_AGENT_SLUG_PATTERN = "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$";
+
 export type TaskThread = { backend: AppServerBackendKind; threadId: string };
 export type TaskActor = TaskThread & { turnId?: string };
 export type AssignedAgent = {

@@ -105,6 +105,7 @@
   "corrections-drafted": {"commits": 25, "note": "Two reviewed targets in one Dreaming batch", "observedWalBytes": 473800, "rowsChanged": 42, "statements": 44},
   "corrections-settled": {"commits": 2, "note": "One adoption and one dismissal", "observedWalBytes": 32960, "rowsChanged": 2, "statements": 2},
   "corrections-idle": {"commits": 0, "note": "Rescan after adoption and dismissal", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "scoped-memory": {"commits": 0, "note": "Bind, edit, preview and consolidate role and project memory", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "assigned-edit-recovery": {"commits": 1, "note": "Edit a role after its owner abandoned 16 tickets", "observedWalBytes": 16480, "rowsChanged": 17, "statements": 2},
   "assigned-waiter-recovery": {"commits": 1, "note": "Retire 100 abandoned tickets before admitting a live owner", "observedWalBytes": 28840, "rowsChanged": 100, "statements": 1},
   "assigned-recovery": {"commits": 1, "note": "Reconcile one dead owner's running task on demand", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 2},

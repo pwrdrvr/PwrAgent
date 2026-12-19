@@ -281,3 +281,12 @@ it("queues workflow scripts above the worker cap and withdraws cancelled waiters
   expect(visits).not.toContain(8);
   expect(visits.at(-1)).toBe(9);
 });
+
+it("memory-consolidate defaults to preview with no model or new thread", async () => {
+  const script = builtinScripts.find((entry) => entry.manifest.slug === "memory-consolidate");
+  expect(script).toBeDefined();
+  const tool = vi.fn(async () => ({ memory: { plan: { changes: [], applied: false } } }));
+  const record = await runScript(script!, {}, { ...caller, tool });
+  expect(record).toMatchObject({ status: "succeeded", agentPromptCount: 0, frontierCostMicros: 0, decisionCallCount: 0 });
+  expect(tool).toHaveBeenCalledWith("agent_memory", { action: "consolidate", scope: "project", dryRun: true }, expect.anything());
+});

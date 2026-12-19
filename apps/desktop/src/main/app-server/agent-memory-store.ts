@@ -34,7 +34,7 @@ function missing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === "ENOENT";
 }
 
-function parseMemoryArgs(args: unknown): AgentMemoryArgs {
+export function parseMemoryArgs(args: unknown): AgentMemoryArgs {
   if (!args || typeof args !== "object" || Array.isArray(args)) {
     throw new AgentMemoryError("invalid_arguments", "Provide an Agent memory action.");
   }
@@ -59,7 +59,7 @@ function document(content: string, exists: boolean): MemoryDocument {
   return { content, revision, exists };
 }
 
-async function directoryExists(directory: string): Promise<boolean> {
+export async function directoryExists(directory: string): Promise<boolean> {
   const entry = await lstat(directory).catch((error: unknown) => {
     if (!missing(error)) throw error;
   });
@@ -68,7 +68,7 @@ async function directoryExists(directory: string): Promise<boolean> {
   return true;
 }
 
-async function readDocument(file: string, limit: number): Promise<MemoryDocument> {
+export async function readDocument(file: string, limit: number, prefix = false): Promise<MemoryDocument> {
   const entry = await lstat(file).catch((error: unknown) => {
     if (!missing(error)) throw error;
   });
@@ -80,9 +80,9 @@ async function readDocument(file: string, limit: number): Promise<MemoryDocument
     if (!current.isFile() || current.nlink !== 1 || current.ino !== entry.ino || current.dev !== entry.dev) {
       throw new Error("Agent memory file changed while opening.");
     }
-    const bytes = Buffer.alloc(limit + 1);
+    const bytes = Buffer.alloc(Math.min(current.size, limit) + 1);
     const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
-    if (bytesRead > limit) throw new Error(`Agent memory file exceeds ${limit} bytes.`);
+    if (!prefix && bytesRead > limit) throw new Error(`Agent memory file exceeds ${limit} bytes.`);
     return document(bytes.toString("utf8", 0, bytesRead), true);
   } finally {
     await handle.close();
@@ -98,7 +98,7 @@ async function listNotes(directory: string): Promise<string[]> {
   }).sort();
 }
 
-async function writeDocument(file: string, content: string): Promise<MemoryDocument> {
+export async function writeDocument(file: string, content: string): Promise<MemoryDocument> {
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {

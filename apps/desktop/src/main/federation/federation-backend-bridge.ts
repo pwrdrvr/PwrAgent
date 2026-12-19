@@ -1515,6 +1515,16 @@ export const REMOTE_PROJECT_METHODS = {
   cancelClone: FEDERATION_BACKEND_METHODS.cancelRemoteProjectClone,
 } satisfies Record<RemoteProjectAction, FederationBackendMethod>;
 
+// Older owners ignore top-level scope on the thread methods. A shared
+// request must use a distinct method that those owners cannot dispatch.
+function agentMemoryMethod(request: AgentMemoryRequest) {
+  const read = isAgentMemoryRead(request.operation);
+  if (request.scope !== undefined) {
+    return read ? FEDERATION_BACKEND_METHODS.readScopedMemory : FEDERATION_BACKEND_METHODS.writeScopedMemory;
+  }
+  return read ? FEDERATION_BACKEND_METHODS.readAgentMemory : FEDERATION_BACKEND_METHODS.writeAgentMemory;
+}
+
 export function registerFederationBackendHandlers(params: {
   router: FederationRouter;
   backend: FederationBackendOperations;
@@ -2567,10 +2577,13 @@ export function registerFederationBackendHandlers(params: {
         envelope.params as SetAcpSessionRuntimeOptionRequest,
       ),
   );
-  for (const method of [FEDERATION_BACKEND_METHODS.readAgentMemory, FEDERATION_BACKEND_METHODS.writeAgentMemory]) {
+  for (const method of [
+    FEDERATION_BACKEND_METHODS.readAgentMemory, FEDERATION_BACKEND_METHODS.writeAgentMemory,
+    FEDERATION_BACKEND_METHODS.readScopedMemory, FEDERATION_BACKEND_METHODS.writeScopedMemory,
+  ]) {
     params.router.registerHandler(method, async (envelope) => {
       const request = envelope.params as AgentMemoryRequest;
-      if (!request || isAgentMemoryRead(request.operation) !== (method === FEDERATION_BACKEND_METHODS.readAgentMemory)) {
+      if (!request || agentMemoryMethod(request) !== method) {
         throw new Error("Agent memory action does not match this request.");
       }
       return await params.backend.accessAgentMemory(request);
@@ -4381,12 +4394,14 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   }
 
   async accessAgentMemory(request: AgentMemoryRequest): Promise<AgentMemoryResult> {
-    return await this.rpc.request<AgentMemoryResult>({
-      method: isAgentMemoryRead(request.operation)
-        ? FEDERATION_BACKEND_METHODS.readAgentMemory
-        : FEDERATION_BACKEND_METHODS.writeAgentMemory,
-      params: request,
-    });
+    try {
+      return await this.rpc.request<AgentMemoryResult>({ method: agentMemoryMethod(request), params: request });
+    } catch (error) {
+      if (request.scope !== undefined && hasFederationErrorCode(error, "method_not_found")) {
+        throw new Error("Update PwrAgent on the owning instance to access shared memory.", { cause: error });
+      }
+      throw error;
+    }
   }
 
   async setThreadAgent(

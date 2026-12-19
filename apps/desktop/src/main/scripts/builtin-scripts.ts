@@ -1,5 +1,6 @@
 import { defineScript } from "@pwragent/owner-core/script-registry";
 
+import { memoryConsolidate } from "./memory-consolidation-scripts";
 import { dreamingScripts } from "./dreaming-scripts";
 import { prEventScripts } from "./pr-event-scripts";
 
@@ -80,6 +81,7 @@ export const builtinScripts = [
       || (policy === "auto" && verification === "skip_mechanical")) };
   }`),
   ...dreamingScripts,
+  memoryConsolidate,
   ...prEventScripts,
   defineScript({
     slug: "workflow-model", name: "Workflow model and extraction",

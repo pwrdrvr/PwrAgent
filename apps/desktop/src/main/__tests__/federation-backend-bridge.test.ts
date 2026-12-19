@@ -1,5 +1,6 @@
 import { materializeFederationThreadRead, type FederationThreadReadResponse } from "../federation/federation-thread-read";
 import { describe, expect, it, vi } from "vitest";
+import { parseMemoryArgs } from "../app-server/agent-memory-store";
 import fc from "fast-check";
 import type {
   AppServerReadThreadRequest,
@@ -811,6 +812,28 @@ describe("federation backend bridge", () => {
     ]]] });
   });
 
+  it.each(["role", "project"] as const)("never sends %s operations to a thread-only owner", async (scope) => {
+    let content = "private";
+    const revision = "a".repeat(64);
+    const request = vi.fn(async ({ method, params }: { method: string; params: { operation: unknown } }) => {
+      if (method !== FEDERATION_BACKEND_METHODS.readAgentMemory && method !== FEDERATION_BACKEND_METHODS.writeAgentMemory) {
+        throw Object.assign(new Error("No handler"), { code: "method_not_found" });
+      }
+      // The old owner only validates the operation and ignores top-level scope.
+      const operation = parseMemoryArgs(params.operation);
+      if (operation.action === "write_index") content = operation.content;
+      return { content, revision, exists: true };
+    });
+    const client = new FederationRemoteBackendClient({ request } as unknown as FederationRpcEndpoint);
+    const identity = { backend: "codex", threadId: "agent" } as const;
+    const read = { ...identity, operation: { action: "read_index" } } as const;
+    await expect.soft(client.accessAgentMemory({ ...read, scope })).rejects.toThrow("Update PwrAgent on the owning instance");
+    await expect.soft(client.accessAgentMemory({ ...identity, scope, operation: {
+      action: "write_index", content: "shared", revision,
+    } })).rejects.toThrow("Update PwrAgent on the owning instance");
+    await expect(client.accessAgentMemory(read)).resolves.toMatchObject({ content: "private" });
+  });
+
   it.each([true, false])("keeps Agent memory read and write grants separate (%s)", async (canWrite) => {
     const accessAgentMemory = vi.fn(async () => ({ content: "fixture", revision: "revision", exists: true }));
     const router = new FederationRouter({
@@ -837,6 +860,25 @@ describe("federation backend bridge", () => {
       await expect(client.accessAgentMemory(write)).rejects.toThrow();
     }
     expect(accessAgentMemory.mock.calls).toEqual(canWrite ? [[read], [write]] : [[read]]);
+    for (const scope of ["role", "project"] as const) {
+      const preview = { ...identity, scope, operation: { action: "consolidate", dryRun: true } } as const;
+      const apply = { ...identity, scope, operation: { action: "consolidate", dryRun: false, revision: "revision" } } as const;
+      const undo = { ...identity, scope, operation: { action: "rollback", revision: "undo" } } as const;
+      await client.accessAgentMemory({ ...identity, scope, operation: { action: "recall", query: "build" } });
+      await expect(rpc.request({ method: FEDERATION_BACKEND_METHODS.readScopedMemory, params: undo })).rejects.toThrow();
+      if (canWrite) await client.accessAgentMemory(undo);
+      else await expect(client.accessAgentMemory(undo)).rejects.toThrow();
+      await client.accessAgentMemory(preview);
+      expect(accessAgentMemory).toHaveBeenLastCalledWith(preview);
+      await expect(rpc.request({ method: FEDERATION_BACKEND_METHODS.readAgentMemory, params: preview })).rejects.toThrow();
+      await expect(rpc.request({ method: FEDERATION_BACKEND_METHODS.readScopedMemory, params: read })).rejects.toThrow();
+      await expect(rpc.request({ method: FEDERATION_BACKEND_METHODS.readScopedMemory, params: apply })).rejects.toThrow();
+      await expect(rpc.request({ method: FEDERATION_BACKEND_METHODS.readAgentMemory, params: apply })).rejects.toThrow();
+      if (canWrite) {
+        await client.accessAgentMemory(apply);
+        expect(accessAgentMemory).toHaveBeenLastCalledWith(apply);
+      } else await expect(client.accessAgentMemory(apply)).rejects.toThrow();
+    }
   });
 
   it("fails closed with an actionable explanation on older owners", async () => {

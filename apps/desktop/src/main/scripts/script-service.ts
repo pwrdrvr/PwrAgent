@@ -30,6 +30,7 @@ import { ScriptFileStore } from "./script-file-store";
 import { FORGE_PR_READ_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
 import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
 import { CiReadCache, mergeCiVerdict } from "./ci-read-cache";
+import { memoryConsolidate } from "./memory-consolidation-scripts";
 import { builtinScripts } from "./builtin-scripts";
 import { scriptWorkbench } from "./script-workbench";
 import { compileScript } from "./script-worker";
@@ -403,6 +404,9 @@ export class ScriptService {
       });
     };
     const merge = script.scope === "builtin" && script.manifest.slug === "pr-ci-classify" ? mergeCiVerdict : undefined;
+    // Return the verified revision even when the memory plan must stay out of script history.
+    const store = script.source === memoryConsolidate.source && script.manifest.slug === memoryConsolidate.manifest.slug
+      ? undefined : scriptRunStore(this.registry.store, script.manifest, script.revision, merge, journal?.recovering, actionSession?.store);
     return runScript(script, input, {
       workflow, reportSpend, parentRunId, routes, deferPromptAdmission: true,
       workflowInferenceUsed: actionSession?.inferenceUsed,
@@ -508,7 +512,7 @@ export class ScriptService {
           onProviderConcurrencyAdmitted: fn => this.host.onProviderConcurrencyAdmitted!(fn),
         }, backend, randomUUID(), abort, run);
       },
-    }, scriptRunStore(this.registry.store, script.manifest, script.revision, merge, journal?.recovering, actionSession?.store), signal, runTimeoutMs, journal)
+    }, store, signal, runTimeoutMs, journal)
       .then((record) => ({ ...record, revision: script.revision, sourceHash: script.manifest.sourceHash }));
   }
 
