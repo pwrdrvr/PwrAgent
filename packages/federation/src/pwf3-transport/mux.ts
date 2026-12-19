@@ -97,6 +97,7 @@ export class ConsumedCredit {
 }
 
 interface Item {
+  consumed?: () => void;
   detach?: () => void;
   complete?: (sent: boolean) => void;
   frame: Pwf3Frame;
@@ -231,7 +232,7 @@ export class Mux {
     return this.lanes[3]!.bytes + payloadBytes + PWF3_HEADER_BYTES <= connectionLimit - streamLimit;
   }
 
-  push(frame: Pwf3Frame, queued: number, required = 0n, complete?: Item["complete"], publication?: AbortSignal) {
+  push(frame: Pwf3Frame, queued: number, required = 0n, complete?: Item["complete"], publication?: AbortSignal, consumed?: () => void) {
     if (publication?.aborted) return complete?.(false);
     const bytes = unwrap(Pwf3Codec.encode(frame, this.codec));
     const { lane, streamId } = frame;
@@ -239,7 +240,7 @@ export class Mux {
     const retained = Math.max(bytes.length, frame.payload.length);
     if (queue.bytes + retained > connectionLimit || queue.count >= 4096) throw flow;
     if (complete && bytes.length > streamLimit) throw flow;
-    const item: Item = { complete, frame: unwrap(Pwf3Codec.decode(bytes, this.codec)), bytes, queued, required, retained };
+    const item: Item = { consumed, complete, frame: unwrap(Pwf3Codec.decode(bytes, this.codec)), bytes, queued, required, retained };
     const stream: Stream = queue.streams.get(streamId) ?? { items: new Queue<Item>() };
     const request = lane === 2 && frame.frameType === 1;
     if (request && stream.request) throw protocol;

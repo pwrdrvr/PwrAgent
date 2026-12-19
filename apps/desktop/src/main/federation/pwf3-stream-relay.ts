@@ -145,7 +145,21 @@ export class StreamRelay {
     if (!binding.other) return binding.peer;
     const { session: next, id } = binding.other;
     try {
-      await next.sendStream({ ...frame, streamId: id });
+      const outbound = { ...frame, streamId: id };
+      if (!pty || frame.frameType !== 1) return await next.sendStream(outbound);
+      // A local socket write does not mean the viewer consumed the output.
+      // Hold upstream credit until this frame drains or its binding ends.
+      const signal = next.streamSignal(64n, id);
+      signal.throwIfAborted();
+      const drained = Promise.withResolvers<void>();
+      const release = () => drained.resolve();
+      signal.addEventListener("abort", release, { once: true });
+      try {
+        await next.sendStream(outbound, release);
+        await drained.promise;
+      } finally {
+        signal.removeEventListener("abort", release);
+      }
     } catch {
       binding.stop();
     }

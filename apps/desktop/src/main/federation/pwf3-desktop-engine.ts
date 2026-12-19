@@ -272,6 +272,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   // threads(viewer) during admission. Scope the lookup to this dispatch
   // across asynchronous receipt handling, including concurrent leases.
   const leaseTarget = new AsyncLocalStorage<string>();
+  let acknowledge: ReturnType<typeof createDesktopPlatformHandlers>["acknowledgePty"];
   function dispatcher() {
     const ports = platformServices(host, terminals.ports, leaseTarget, (caller, thread, text, refs) =>
       refs.every(ref => ref.purpose === "threadFile") ? inbox(caller, thread, text, refs) : turn(caller, thread, text, refs),
@@ -282,6 +283,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     });
     ports.filePush = filePush;
     const handlers = createDesktopPlatformHandlers(ports);
+    acknowledge = handlers.acknowledgePty;
     const list = handlers.reads.ptyList;
     handlers.reads.ptyList = async (selector, context) => {
       const page = await list(selector, context);
@@ -338,6 +340,15 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const resources = createDesktopResourceAdapter({ ...access, filePushEnabled });
   const app: Application = bindApplication(policy, carrier, {
     ...host,
+    consumedPty(viewer, session, streamId, sessionId, bytes) {
+      const lease = terminals.lease(viewer, sessionId, streamId);
+      if (!lease || !session.peerRole || session !== ingress(viewer) || !host.permissions().remoteShells
+        || !capabilities(viewer).includes("remote_pty") || !(session.receiveScopes & Pwf3GrantScope.SCOPE_PTY_OPERATE)) return;
+      get();
+      acknowledge({ sessionId, lease, streamId, bytes }, {
+        authenticatedOrigin: viewer, role: session.peerRole, grants: session.receiveScopes & Pwf3GrantScope.SCOPE_PTY_OPERATE,
+      });
+    },
     domain: {
       read: (...args) => get().read(...args),
       async dispatch(request, context) {
@@ -723,6 +734,7 @@ function terminalLeases(host: DesktopHost, ingress: (peer: string) => Session | 
         const entry = lookup(viewer, request.sessionId);
         if (entry) Object.assign(entry.item, { columns: request.cols, rows: request.rows });
       },
+      ack: (viewer, request) => service().ack(viewer, request),
       close: (viewer, request) => service().close(viewer, request),
       snapshot: (viewer, request) => service().snapshot(viewer, request),
     },
@@ -743,6 +755,10 @@ function terminalLeases(host: DesktopHost, ingress: (peer: string) => Session | 
   };
   return {
     ports,
+    lease(viewer: string, id: string, stream: number) {
+      const entry = lookup(viewer, id);
+      if (entry && !entry.exit && entry.stream === stream) return entry.item.lease;
+    },
     canReplay(viewer: string, id: string, lease: string) {
       return lookup(viewer, id)?.item.lease === lease;
     },

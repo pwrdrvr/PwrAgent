@@ -75,9 +75,14 @@ async function network(routed: boolean, queued = false, factoryGrant?: boolean) 
       resolveThread: async () => ({ linkedDirectories: [], projectKey: root } as never),
     });
     const screen = { cols: 80, rows: 24, seq: 1, data: "hello" };
-    const terminal = async () => ({ sessionId: "term", cwd: root, shell: "sh", status: "running", snapshot: { ...screen } });
+    const writers: ((id: string, seq: number, data: Buffer) => void)[] = [];
+    const ack = vi.fn();
+    const terminal = async (_peer: string, _request: unknown, writer?: typeof writers[number]) => {
+      if (writer) writers.push(writer);
+      return { sessionId: "term", cwd: root, shell: "sh", status: "running", snapshot: { ...screen } };
+    };
     const pty = {
-      open: terminal, snapshot: terminal, detachRawOutput() {},
+      ack, open: terminal, snapshot: terminal, detachRawOutput() {},
       resize(_viewer: string, { cols, rows }: { cols: number; rows: number }) { Object.assign(screen, { cols, rows }); },
     } as unknown as ReturnType<Host["pty"]>;
     const desktop = {
@@ -139,10 +144,10 @@ async function network(routed: boolean, queued = false, factoryGrant?: boolean) 
         source: (peer, via) => routes.get(peer) === via ? caps : undefined },
       callbacks: () => ({ onEnvelope: legacy }), connected() {}, disconnected() {},
       todos: async () => [], dependencies: async () => [], commit: legacy,
-      services: () => services, pty: () => pty, output: legacy,
+      services: () => services, pty: () => pty, output: vi.fn(),
     });
     close.push(() => engine.dispose());
-    return { identity, pem, engine, services, threadExists, screen, desktop, carrier, routes, permissions, listeners, caps, entries, turnViewers, reads };
+    return { identity, pem, engine, writers, ack, services, threadExists, screen, desktop, carrier, routes, permissions, listeners, caps, entries, turnViewers, reads };
   }
 
   type Node = ReturnType<typeof node>;
@@ -323,19 +328,48 @@ it.each([false, true])("admits only enabled native file pushes and persists veri
   expect(legacy).not.toHaveBeenCalled();
 });
 
-async function terminalFixture() {
-  const { viewer, owner, client, legacy } = await network(false);
+async function terminalFixture(routed = false) {
+  const { viewer, owner, client, gateway, legacy, first } = await network(routed);
+  if (gateway) {
+    gateway.permissions.remoteShells = true;
+    gateway.caps.push("remote_pty");
+  }
   owner.permissions.remoteShells = true;
   owner.caps.push("remote_pty");
   const control = viewer.engine.remotePty("owner", () => ({
-    open: request => owner.engine.openRaw("viewer", request),
+    open: request => owner.engine.openRaw("viewer", request, routed ? "gateway" : "viewer"),
     resize: legacy, input: legacy, close: legacy, ack: legacy,
   }));
   await control.open({ ...thread, cols: 80, rows: 24 });
   const list = () => client.read({ tag: "pty.list", selector: {} });
   const { sessionId, lease } = (await list()).items[0];
-  return { owner, client, control, list, scope: { sessionId, lease } };
+  return { owner, client, control, list, first, scope: { sessionId, lease } };
 }
+
+it.each([false, true])("credits ordered live PTY output only on its original binding (gateway %s)", async routed => {
+  const { owner, control, scope, first } = await terminalFixture(routed);
+  const { sessionId } = scope;
+  owner.writers[0](sessionId, 2, Buffer.from("abc"));
+  owner.writers[0](sessionId, 3, Buffer.from("de"));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(owner.ack.mock.calls).toEqual([
+    ["viewer", { sessionId, bytes: 3 }], ["viewer", { sessionId, bytes: 2 }],
+  ]);
+  const receive = first.server.receive.bind(first.server);
+  const held: Buffer[] = [];
+  const pause = vi.spyOn(first.server, "receive").mockImplementation(data => { held.push(Buffer.from(data)); });
+  owner.writers[0](sessionId, 4, Buffer.from("late"));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(held.length).toBeGreaterThan(0);
+  // Retire before the return credit reaches the owner.
+  owner.engine.terminalExited("viewer", sessionId, "owner", 0);
+  pause.mockRestore();
+  for (const data of held) receive(data);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(owner.ack).toHaveBeenCalledTimes(2);
+  await control.ack({ sessionId, bytes: 4 });
+  expect(owner.ack).toHaveBeenCalledTimes(2);
+});
 
 it("lists live terminal output and Lane 4 geometry", async () => {
   const { owner, client, control, list, scope } = await terminalFixture();

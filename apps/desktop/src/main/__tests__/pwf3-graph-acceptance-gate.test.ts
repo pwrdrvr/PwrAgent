@@ -595,7 +595,7 @@ it("matches a route lifetime model across shared hops, restoration, grants and d
   const route = new Map([["A", "G1"], ["B", "G1"]]);
   const grants = new Set(["A", "B"]);
   const connection = new AbortController();
-  const sent = vi.fn(async () => {});
+  const sent = vi.fn(async (_frame: unknown, consumed?: () => void) => consumed?.());
   const makeLeg = () => ({
     features: Pwf3CoreFeature.CORE_STREAM_RELAY,
     signal: connection.signal,

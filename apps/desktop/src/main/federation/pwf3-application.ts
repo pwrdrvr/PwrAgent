@@ -45,6 +45,7 @@ interface Host extends NativeHost {
   permissions(): { remoteShells: boolean; portForwarding: boolean; filePush: boolean };
   services(): FederationServices;
   pty(): FederationPtyService | undefined;
+  consumedPty?(peer: string, session: Session, stream: number, id: string, bytes: number): void;
   output(peer: string, id: string, seq: number, bytes: Uint8Array): void;
 }
 
@@ -598,7 +599,12 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
             const payload = Buffer.allocUnsafe(8 + bytes.length);
             payload.writeBigUInt64BE(BigInt(seq));
             payload.set(bytes, 8);
-            await session.sendStream({ lane: 4, frameType: 1, flags: 0, streamId, payload });
+            const size = bytes.length;
+            await session.sendStream({ lane: 4, frameType: 1, flags: 0, streamId, payload }, () => {
+              if (!grant.aborted && terminals.get(streamId)?.id === _id && realtime.owns(session, streamId, peer)) {
+                host.consumedPty?.(peer, session, streamId, _id, size);
+              }
+            });
           }).catch(() => { if (!grant.aborted) session.close(); });
         });
         const result = "sessionId" in request ? await service.snapshot(peer, request, send) : await service.open(peer, request, send);
@@ -708,7 +714,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           ? legacy().snapshot!(request) : attachPty(request),
         open: attachPty,
         rename: request => legacy().rename!(request),
-        ack: request => legacy().ack(request),
+        // The remote consumer has already returned the exact frame credit
+        // on Lane 1. A later renderer ack has no stream identity.
+        async ack(request) {
+          if (!host.consumedPty) await legacy().ack(request);
+        },
         async input(request) {
           const streamId = lookup(request.sessionId);
           if (!(session.peerReceiveScopes & 64n)) throw new Error("Terminal grant unavailable");
