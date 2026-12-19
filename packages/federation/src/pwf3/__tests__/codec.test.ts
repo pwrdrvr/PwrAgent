@@ -59,7 +59,7 @@ it("checks all ceilings from a header alone", () => {
 
 it("rejects invalid magic, lanes, stream ids, reserved flags and unknown frame types", () => {
   const header = Buffer.from("50574633030400010000000100000000", "hex");
-  for (const [pos, byte] of [[0, 0], [5, 0], [5, 6], [6, 8], [7, 7], [8, 128], [11, 0]]) {
+  for (const [pos, byte] of [[0, 0], [5, 0], [5, 6], [6, 8], [7, 8], [8, 128], [11, 0]]) {
     const copy = Buffer.from(header);
     copy[pos] = byte;
     expect(Pwf3Codec.decode(copy)).toEqual(failure());

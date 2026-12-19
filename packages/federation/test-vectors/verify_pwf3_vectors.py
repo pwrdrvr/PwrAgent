@@ -21,8 +21,10 @@ def expected():
     yield "5", frame(5, 2, 99, u64(0) + bytes.fromhex("deadbeef"), 1)
     yield "6", frame(2, 2, 12, b"\xa1\x01\xa3\x01\x01\x02\x58\x20" + rev + b"\x03\x00", 1)
     for lane in range(1, 6):
-        for kind in range(1, 12 if lane == 1 else 7 if lane == 4 else 6):
+        for kind in range(1, 12 if lane == 1 else 8 if lane == 4 else 6):
             payload = b"\xa0" if lane <= 3 else b""
+            if lane == 4 and kind == 7:
+                payload = bytes.fromhex("a201010280")  # CONNECT: empty offer directory
             if lane == 1 and kind == 11:
                 payload = bytes.fromhex("a201010200")
             if lane == 1 and kind in (1, 2):

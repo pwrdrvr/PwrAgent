@@ -344,7 +344,7 @@ Carrier B carries the **exact same `PWF3` 16-byte frames and lanes** over QUIC v
 | **`Control`** | `0x01` | Det. CBOR | **64 KiB** (`65,536` B; `4 KiB` pre-auth) | 1 (Highest, preemptive) | `0x01 HELLO`, `0x02 HELLO_ACK`, `0x03 PING`, `0x04 PONG`, `0x05 ERROR`, `0x06 WINDOW_UPDATE`, `0x07 KEY_UPDATE`, `0x08 PEER_DIR_DELTA`, `0x09 CLOSE`, `0x0A GRANT_RENEW`, `0x0B SESSION_ROLE` |
 | **`InteractiveRpc`** | `0x02` | Det. CBOR | **256 KiB** (`262,144` B) | 2 (Interactive) | `0x01 RPC_REQ`, `0x02 RPC_OK`, `0x03 RPC_ERR`, `0x04 RPC_CANCEL`, `0x05 RPC_STREAM_ITEM` |
 | **`EventStream`** | `0x03` | Det. CBOR | **64 KiB** (`65,536` B) | 3 (Live updates) | `0x01 EVENT_BATCH`, `0x02 SUB_OPEN`, `0x03 SUB_ACK`, `0x04 SUB_CLOSE`, `0x05 SUB_RESET` |
-| **`RealtimeIo`** | `0x04` | **Raw binary** | **64 KiB** (`65,536` B) | 2 (Latency-sensitive, bounded quota) | `0x01 PTY_DATA`, `0x02 PTY_RESIZE`, `0x03 TCP_OPEN`, `0x04 TCP_DATA`, `0x05 TCP_CLOSE`, `0x06 PTY_RESET` |
+| **`RealtimeIo`** | `0x04` | **Raw binary** | **64 KiB** (`65,536` B) | 2 (Latency-sensitive, bounded quota) | `0x01 PTY_DATA`, `0x02 PTY_RESIZE`, `0x03 TCP_OPEN`, `0x04 TCP_DATA`, `0x05 TCP_CLOSE`, `0x06 PTY_RESET`, `0x07 CONNECT` (§11.3.1) |
 | **`BulkBlob`** | `0x05` | **Raw binary** | **256 KiB** (`262,144` B) | 4 (Background) | `0x01 BLOB_OPEN`, `0x02 BLOB_CHUNK` (`u64_be(offset) \|\| bytes`), `0x03 BLOB_ACK`, `0x04 STREAM_BARRIER`, `0x05 BLOB_ABORT` |
 
 **Payload accounting (P0-9).** After authentication the table limits apply to `PayloadLen` and to the decoded payload, including any routing prefix. The fixed 16-byte header is additional and counts toward flow-control credit. Before authentication the 4 KiB limit includes the header. Large responses MUST stream within these limits. Lane 2 streams typed history items. Lane 5 carries raw resource bytes after the eight-byte offset. Its barrier orders data before owner commit (§8.7).
@@ -546,7 +546,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 
 This section describes the desktop compatibility transport. The desktop still uses this encoding for thread files during the native rollout. The resource contract in §8.7 supersedes it when the resource methods are implemented.
 
-**1.6.x production offer.** The desktop host offers `0x1a8` (`CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL`, `CORE_STREAM_RELAY` and `CORE_NATIVE`) and version 1 of profiles 1 through 12 except for profile 2 (THREADS_CORE), which offers version 2. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
+**1.6.x production offer.** The desktop host offers `0x1a8` (`CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL`, `CORE_STREAM_RELAY` and `CORE_NATIVE`) and version 1 of profiles 1 through 13 except for profile 2 (THREADS_CORE), which offers version 2. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
 
 **Route admission.** Profile key `0x0002` offers version 2 (DetCBOR singleton profile map `a1 02 02`). Apply §6.2 independently on every hop. The selected version MUST be ≥2 and the live grant MUST include `SCOPE_BLOB_WRITE` (bit 9, mask `0x0200`) for both file data and the subsequent references. The owner must advertise `turn_input_blobs` and each receiving router requires that capability from its incoming peer. Normal origin, relay, target and turn authorization still apply. Recheck the current grant after renewal. Peer directory advertisements cannot substitute for session negotiation.
 
@@ -628,6 +628,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
 | 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
+| 13 CONNECT | — | 3 or 7 plus explicit consent | Lane 4 CONNECT | client↔gateway↔owner | encrypted phone circuits (§11.3.1) |
 | 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
@@ -1216,6 +1217,25 @@ Track eligible paths by owner and authenticated next-hop session. Select one pre
 **Realtime streams.** Require `CORE_STREAM_RELAY` on each link for Lane 2 `relay.pty` (PTY scope) or `relay.tcp` (TCP scope). Require profiles 10 and 11 respectively. Use the route above and params `{1: link_stream_id}`. IDs in `0x40000000..0x7fffffff` are reserved for relays. The low bit is 1 for the connection initiator and 0 for the responder. Each gateway pairs the incoming ID with a fresh outgoing ID. The success map `{1: owner_link_stream_id}` returns the final ID through the chain. Limit each session to 64 relay bindings. The setup budget starts at 5000 ms.
 
 Bind the returned ID to §8.8 control, source and final gateway. Forward bytes unchanged, rewriting only the link stream ID. Await downstream credit before releasing inbound credit. PTY_RESET, TCP_CLOSE, scope loss or disconnect retires the binding and signals the surviving leg. Drop late frames. Rebind a live shell only through a fresh authorized snapshot. Resources likewise use independent hop credit, ACKs and aborts with the §8.7 barrier.
+
+#### 11.3.1 Connect phone circuits
+
+A phone can share one Cloudflare Access protected connection to a paired gateway across its own inventory and multiple independently paired owners. Ordinary §11.3 forwarding terminates encryption at each hop. For private mobile access the gateway instead carries complete **encrypted PWF3 sessions**. The phone initiates the same native handshake with each target and validates the target's Connect key. Each target checks its own device pin. Existing inventory, history, subscription, reply and receipt methods run unchanged inside that session. Neither outer session may supply a caller namespace or author an inner operation.
+
+Both adjacent links MUST negotiate profile 13 v1. A peer without it retains direct operation. Only an authenticated phone admitted through Access can request a circuit. Forwarding is off by default per phone. Target advertising requires separate opt-in. The live, full federation peer link must permit relay, navigation and transcript reads. A gateway selects exactly one direct connected peer advertising the requested id and key. It checks that same link on return. A peer can terminate a circuit locally only. No arbitrary socket address, TCP grant, indirect destination or legacy fallback is supported.
+
+Lane 4 type 7, stream 1, flags zero carries a closed deterministic CBOR map. This frame type has its own channel numbers independent of PTY and TCP. Credit is charged on the outer stream as usual. Key 1 selects the following variants.
+
+| Kind | Direction | Remaining keys |
+|---|---|---|
+| 1 | Target to gateway, gateway to phone | 2 offers (complete replacement, at most one from a peer and 32 to a phone) |
+| 2 | Toward target | 2 channel, 3 Connect UUID, 4 pinned key, 5 grant ceiling |
+| 3 / 5 | Toward target / toward phone | 2 channel, 3 opaque bytes, 4 more (boolean) |
+| 4 / 6 | Toward target / toward phone | 2 channel to close |
+
+An offer has keys 1 Connect UUID, 2 base64url public key, 3 short name (at most 256 UTF-8 bytes), 4 grant ceiling, and optional 5 pairing nonce and 6 expiry in Unix milliseconds during a local invitation. A gateway cannot enroll a device. For a new routed pairing the eight hex digits compare the first four SHA-256 bytes of the UTF-8 string `PwrAgent pairing v3/<nonce>/<device key>/<owner key>` using unpadded base64url. Both users confirm the match on the two endpoints. An invitation never grants a read. Existing directly pinned keys must match exactly.
+
+Each leg allocates strictly increasing nonzero u32 channels. The gateway rewrites them and caps active circuits at 32 per phone and 64 per peer link. Transfer a single handshake or encrypted record (1–65559 bytes) in order, with at most one leading fragment of exactly 60000 bytes and one final fragment of 1–60000 bytes. The gateway sees routing, length and timing metadata. It cannot read enclosed thread data. Discard data after close. Close on withdrawal, loss of consent, link replacement or insufficient grants. The effective scope is the intersection of both links, gateway policy and target pin, limited to read (3) or read and reply (7). A new route requires a fresh owner session. Resolve a lost dispatch by the original owner's receipt only.
 
 ### 11.4 Graph acceptance gate
 

@@ -20,7 +20,7 @@ export const GrantScope = Pwf3GrantScope;
 export const ProfileId = {
   NAVIGATION: 1, THREADS_CORE: 2, THREAD_TODOS: 3, THREAD_DEPENDENCIES: 4,
   WORKSPACE_GIT: 5, SCHEDULED_ACTIONS: 6, MESSAGING: 7, FACTORY: 8,
-  RESEARCH: 9, REALTIME_PTY: 10, REALTIME_TCP: 11, RESOURCE_CHECKOUTS: 12,
+  RESEARCH: 9, REALTIME_PTY: 10, REALTIME_TCP: 11, RESOURCE_CHECKOUTS: 12, CONNECT: 13,
 } as const;
 export type ProfileId = typeof ProfileId[keyof typeof ProfileId];
 export interface OperationSupport {

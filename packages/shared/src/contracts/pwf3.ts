@@ -56,6 +56,7 @@ export const Pwf3FrameType = {
     TCP_DATA: 0x04,
     TCP_CLOSE: 0x05,
     PTY_RESET: 0x06,
+    CONNECT: 0x07,
   },
   BulkBlob: {
     BLOB_OPEN: 0x01,
@@ -84,7 +85,7 @@ export type Pwf3PeerRole = typeof Pwf3PeerRole[keyof typeof Pwf3PeerRole];
 export const Pwf3ProfileId = {
   NAVIGATION: 1, THREADS_CORE: 2, THREAD_TODOS: 3, THREAD_DEPENDENCIES: 4,
   WORKSPACE_GIT: 5, SCHEDULED_ACTIONS: 6, MESSAGING: 7, FACTORY: 8,
-  RESEARCH: 9, REALTIME_PTY: 10, REALTIME_TCP: 11, RESOURCE_CHECKOUTS: 12,
+  RESEARCH: 9, REALTIME_PTY: 10, REALTIME_TCP: 11, RESOURCE_CHECKOUTS: 12, CONNECT: 13,
 } as const;
 export type Pwf3ProfileId = typeof Pwf3ProfileId[keyof typeof Pwf3ProfileId];
 

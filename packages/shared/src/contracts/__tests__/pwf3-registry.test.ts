@@ -442,7 +442,7 @@ function sample(d: Descriptor): DetCbor {
 }
 
 it("admits every registered variant, then denies missing profiles, grants and client responders", () => {
-  expect(new Set(Object.values(ProfileId)).size).toBe(12);
+  expect(new Set(Object.values(ProfileId)).size).toBe(13);
   const keys = new Set<string>();
   for (const op of pwf3Operations) {
     const key = op.method + "/" + op.variant;

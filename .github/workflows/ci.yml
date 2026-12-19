@@ -140,6 +140,7 @@ jobs:
               "packages/federation/relay/viewer.ts",
               "packages/federation/src/connect.ts",
               "packages/federation/src/pwf3/cbor-values.ts",
+              "packages/federation/src/pwf3-transport/connect-channel.ts",
               "packages/shared/src/contracts/durable-turn-requests.ts",
               "packages/shared/src/contracts/pwf3-navigation-fields.ts",
               "packages/shared/src/contracts/pwf3-registry.ts",
