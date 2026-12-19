@@ -108,6 +108,20 @@ describe("THREAD_LIST inventory projection", () => {
     }
   });
 
+  it("requires v4 for selected forge verification and rejects verification subscriptions", () => {
+    const scope = new Map(exact).set(4, tuple("github.com", "pwrdrvr", "PwrAgnt", 5592));
+    const request = tuple(Id.THREAD_LIST, scope, undefined, 1);
+    const support = (v: number) => ({ profiles: new Map([[1, v]]), coreFeatureBits: 256n });
+    expect(authorizePwf3Operation(PeerRole.client, support(3), 1n, "collection.read", request)).toBe(E.ERR_PROFILE_UNSUPPORTED);
+    expect(authorizePwf3Operation(PeerRole.client, support(4), 1n, "collection.read", request)).toBeUndefined();
+    expect(authorizePwf3Operation(PeerRole.client, support(4), 1n, "events.subscribe",
+      tuple(1, "collection", request, tuple(1, 2)))).toBe(E.ERR_INVALID_REQUEST);
+    const result = page([inventoryRow({ 21: [review()], 22: 1 })], tuple(123));
+    validatePwf3Response("collection.read", request, result, 256n, 4);
+    expect(() => validatePwf3Response("collection.read", request, result, 256n, 3)).toThrow(SchemaError);
+    rejects(exact, result);
+  });
+
   it("accepts minimal rows and reviews", () => {
     const minimal = tuple("thread-3", undefined, undefined, "", undefined, 3);
     minimal.set(17, "claude");

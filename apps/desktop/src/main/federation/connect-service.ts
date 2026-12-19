@@ -20,6 +20,7 @@ import {
 } from "./cloudflare-setup-storage";
 import { PhonePairing } from "./connect-pairing";
 import { connectCompatibilityDetail, connectGatewayReadiness, connectReadinessDetail } from "./connect-readiness";
+import type { ForgeObservation } from "../pr-status/forge-read-service";
 import { ConnectReads } from "./connect-reads";
 import { getDesktopFederationRuntime } from "./federation-runtime";
 import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
@@ -277,6 +278,18 @@ class ManagedConnect {
     let name = ownerName();
     const reads = new ConnectReads({
       ownerName,
+      verify: async (thread, pr, abort) => {
+        // The peer read handler enforces operator policy, linked repository
+        // scope, provider availability and the shared forge request budget.
+        const result = await registry.readForgeForPeer({
+          operation: "get_forge_status", backend: thread.source, threadId: thread.id,
+          args: { url: pr.url, refresh: true },
+        }, abort) as { source?: string; observations?: ForgeObservation[] };
+        abort.throwIfAborted();
+        if (result.source !== "provider" || result.observations?.length !== 1) return;
+        const observation = result.observations[0];
+        return observation && Number.isSafeInteger(observation.fetchedAt) && observation.fetchedAt > 0 ? observation : undefined;
+      },
       index: abort => loadLocalNavigationQueryIndex({ callerReason: "connect", reuseSettledLive: true, signal: abort }),
       read: request => registry.readThread(request),
       replies: {

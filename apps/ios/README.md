@@ -91,6 +91,14 @@ thread ID. Older computers still show their basic thread list. Filters and
 Reviews cover loaded pages only. Load more from any owner at the end of
 the list. Star a thread to include it in the phone’s Watched filter.
 
+Opening a review on a NAVIGATION v4 owner checks just that attached PR or
+MR using the owner's forge read policy and shared request budget. The list
+and detail show the owner's observation time in the phone's local time zone.
+The phone keeps up to 100 observations per owner while browsing the dashboard.
+Use Check now to verify again. A failed check can show the prior observation.
+Older owners and unchecked list entries show Last check unknown. Browsing
+the list never polls individual reviews. There is no merge action.
+
 The active screen refreshes on owner
 invalidations, including renames and rewinds. A scrolled transcript requires
 a refresh before sending when the owner reports changes. Updates arrive at
@@ -153,8 +161,8 @@ the unlocked-device-only Keychain. Forgetting the computer clears them.
   A future shared forwarding service could route by opaque recipient handles
   without decrypting records. Reusing one ciphertext across devices would
   need separate authenticated key wrapping and membership rotation.
-* The phone offers NAVIGATION v3 and THREADS_CORE v1. It accepts v2 owners
-  with the pairing label as a fallback. A v3 inventory carries the owner's
+* The phone offers NAVIGATION v4 and THREADS_CORE v1. It accepts v2 owners
+  with the pairing label as a fallback. A v3 or newer inventory carries the owner's
   current federation display name once per page. The phone caches that name
   with local viewer state and distinguishes duplicates by pinned key prefix.
   The name never changes the pinned key, owner ID or Access endpoint. It requests

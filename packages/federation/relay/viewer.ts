@@ -76,7 +76,26 @@ export function inventory(cursor?: string | Uint8Array) {
 export async function selectedRow(viewer: Awaited<ReturnType<typeof openViewer>>,
   thread: { id: string; backend: string }, projection: "compact" | "summary") {
   const scope = tuple("exact", projection, tuple(thread.id, thread.backend));
-  const page = await viewer.read("collection.read", tuple(1, scope, undefined, 1));
+  return exactRow(await viewer.read("collection.read", tuple(1, scope, undefined, 1)), thread);
+}
+
+export async function selectedReview(viewer: Awaited<ReturnType<typeof openViewer>>,
+  thread: { id: string; backend: string }, review: { provider: string; org: string; repo: string; number: number }) {
+  const verify = viewer.navigation === 4 ? tuple(review.provider, review.org, review.repo, review.number) : undefined;
+  const scope = tuple("exact", "summary", tuple(thread.id, thread.backend), verify);
+  let page: Fields;
+  try {
+    page = await viewer.read("collection.read", tuple(1, scope, undefined, 1));
+  } catch (error) {
+    if (error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED) return;
+    throw error;
+  }
+  const metadata = page.get(10);
+  const observed = verify && metadata instanceof Map ? metadata.get(1) : undefined;
+  return { row: exactRow(page, thread), observed: typeof observed === "number" ? observed : undefined };
+}
+
+function exactRow(page: Fields, thread: { id: string; backend: string }) {
   const rows = page.get(6);
   check(Array.isArray(rows) && rows.length === 1);
   const row = fields(rows[0]);
@@ -144,7 +163,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const ephemeral = await subtle.generateKey("X25519", false, ["deriveBits"]) as CryptoKeyPair;
   const pub = await raw(ephemeral.publicKey);
   const nonce = crypto.getRandomValues(new Uint8Array(32));
-  const offered = "sign" in identity ? 3 : 2;
+  const offered = "sign" in identity ? 4 : 2;
   const profiles = (navigation: number) => Uint8Array.of(0, 2, 0, 1, 0, navigation, 0, 2, 0, 1);
   return {
     init: encodeBytes(tuple(3, pub, nonce, features, tuple(offered, 1), scopes)),
@@ -172,7 +191,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const key = binary(auth.get(2), 32);
       const selected = fields(auth.get(3));
       const navigation = selected.get(1);
-      check(navigation === 2 || (offered === 3 && navigation === 3));
+      check(navigation === 2 || (offered === 4 && (navigation === 3 || navigation === 4)));
       check(auth.size === 5 && auth.get(1) === host.id && base64url(key) === host.key && auth.get(4) === scopes
         && selected.size === 2 && selected.get(2) === 1);
       const pin = await subtle.importKey("raw", key, "Ed25519", false, ["verify"]);

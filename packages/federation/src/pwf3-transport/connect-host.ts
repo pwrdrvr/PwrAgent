@@ -137,7 +137,7 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
       socket.setTimeout(0);
       sockets.handleUpgrade(request, socket, head, ws => {
         const session = bindSocket(ws, {
-          identity, role: Pwf3PeerRole.owner, features: 0x120n, profiles: new Map([[1, 3], [2, 1]]), scopes: options.local ? 7n : 3n,
+          identity, role: Pwf3PeerRole.owner, features: 0x120n, profiles: new Map([[1, options.local ? 4 : 3], [2, 1]]), scopes: options.local ? 7n : 3n,
           supportsNative: method => method === "collection.read" || method === "thread.history"
             || method === "events.subscribe" || method === "thread.subscribe"
             || (!!options.local && (method === "command.dispatch" || method === "command.receipt")),
