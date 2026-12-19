@@ -40,7 +40,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   const identity = Pwf3IdentityKeyStore.fromPem(id, generateFederationIdentityKeyPair().privateKeyPem);
   const pair = new PhonePairing();
   const qr = pair.begin();
-  const params = new URLSearchParams({ id, name: "Studio", host: "gateway.example.com",
+  const params = new URLSearchParams({ id, name: "Mac-Mini.local", host: "gateway.example.com",
     access: "oauth", team: "fixture.cloudflareaccess.com",
     key: Buffer.from(identity.key).toString("base64url"), nonce: qr.nonce, expires: String(qr.expires) });
   const secondIdentity = Pwf3IdentityKeyStore.fromPem(randomUUID(), generateFederationIdentityKeyPair().privateKeyPem);
@@ -90,6 +90,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   const rotationStarted = Promise.withResolvers<void>();
   const resumeRotation = Promise.withResolvers<void>();
   const service = new ConnectReads({
+    ownerName: () => "Studio",
     index: async () => {
       listed = true;
       return { threads: [{
@@ -150,6 +151,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   }, { hostname: "gateway.example.com", verify: async (_, token) => token === "edge-assertion" });
   // The read-only computer has the same backend and thread id.
   const second = new ConnectReads({
+    ownerName: () => "Office",
     index: async () => ({
       threads: [
         { id: "a", title: "Verify the checkout", source: "codex", updatedAt: Date.now(), inbox: { inInbox: true },

@@ -25,13 +25,19 @@ const setup = {
   teamDomain: "team.cloudflareaccess.com", verifier: { clientId: "fixture", clientSecret: "private" },
 };
 const state = vi.hoisted(() => ({
+  name: "Studio",
+  labels: vi.fn<(listener: () => void) => () => void>(() => () => {}),
   saved: undefined as ConnectRegistration | undefined,
   release: vi.fn(), secure: vi.fn(), load: vi.fn(), boundary: vi.fn(), probe: vi.fn(),
   version: 1, offline: false, subscribe: vi.fn<(listener: (change: object) => void) => () => void>(() => () => {}),
 }));
 let gateway: FederationGatewayWebSocketServer;
 let endpoint = "";
-vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({ connectGateway: () => (state.offline ? undefined : gateway) }) }));
+vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({
+  connectGateway: () => (state.offline ? undefined : gateway),
+  localFederationDisplayName: () => state.name,
+  onPeerLabelsChanged: state.labels,
+}) }));
 vi.mock("../federation/cloudflare-security-validation", () => ({ validateCloudflareBoundary: state.boundary }));
 vi.mock("../federation/cloudflare-access-sign-in", () => ({ getCloudflareAccessSignIn: () => ({ probe: state.probe }) }));
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({ onEvent: state.subscribe }) }));
@@ -83,6 +89,7 @@ afterEach(async () => {
   await gateway?.stop();
   state.saved = undefined;
   state.offline = false;
+  state.name = "Studio";
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -190,6 +197,22 @@ it.each(["boundary", "probe"] as const)("cancels the active %s on shutdown befor
   expect(aborted).toBe(true);
   expect(service.status.state).toBe("off");
   expect(state.saved).toBeUndefined();
+});
+
+it("invalidates only for local display name changes and stops listening on shutdown", async () => {
+  await prepare();
+  const stop = vi.fn();
+  state.labels.mockReturnValueOnce(stop);
+  const changed = vi.spyOn(ConnectReads.prototype, "invalidateOwnerName");
+  await getManagedConnect().run({ action: "connect-gateway" });
+  const [notify] = state.labels.mock.calls[0];
+  for (const name of ["Studio", "Home", "Home", "Studio"]) {
+    state.name = name;
+    notify();
+  }
+  expect(changed).toHaveBeenCalledTimes(2);
+  await disposeManagedConnect();
+  expect(stop).toHaveBeenCalledOnce();
 });
 
 it("coalesces local navigation changes and invalidates the watched transcript on rewind", async () => {
@@ -367,6 +390,7 @@ it.each([false, true])("restores only explicitly approved phone keys and persist
   const read = Promise.withResolvers<number>();
   expect(params.get("access")).toBe("oauth");
   expect(params.get("host")).toBe(hostname);
+  expect(params.get("name")).toBe("Studio");
   expect(params.get("team")).toBe(setup.teamDomain);
   const connect = async (id: string) => {
     const socket = new WebSocket(endpoint, subprotocol, { headers: { ...deviceHeaders, host: hostname, "cf-access-jwt-assertion": "valid" } });

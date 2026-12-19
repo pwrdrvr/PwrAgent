@@ -153,7 +153,11 @@ the unlocked-device-only Keychain. Forgetting the computer clears them.
   A future shared forwarding service could route by opaque recipient handles
   without decrypting records. Reusing one ciphertext across devices would
   need separate authenticated key wrapping and membership rotation.
-* The phone negotiates NAVIGATION v2 and THREADS_CORE v1. It requests
+* The phone offers NAVIGATION v3 and THREADS_CORE v1. It accepts v2 owners
+  with the pairing label as a fallback. A v3 inventory carries the owner's
+  current federation display name once per page. The phone caches that name
+  with local viewer state and distinguishes duplicates by pinned key prefix.
+  The name never changes the pinned key, owner ID or Access endpoint. It requests
   the summary inventory via `collection.read` and the selected transcript
   via `thread.history`. Both include an owner cursor. A one-shot exact
   selection loads the title or the selected thread’s review details.

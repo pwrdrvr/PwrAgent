@@ -187,7 +187,11 @@ const inventoryRow = refine(row({
 }), "review count covers reviews", v => v.reviews === undefined
   ? v.reviewCount === undefined
   : v.reviewCount !== undefined && v.reviewCount >= v.reviews.length);
-const inventoryMetadata = row({ coverageState: one("checking", "degraded", "complete") });
+const inventoryMetadata = row({
+  coverageState: one("checking", "degraded", "complete"),
+  ownerName: opt(refine(units(64), "owner display name",
+    value => !!value && value.trim() === value && !/[\p{Cc}\p{Cf}]/u.test(value))),
+});
 export const fullRow = row({
   threadId: id, parentId: opt(id), rootId: id, title: label, statusFlags: u32,
   providerKind: compactFields.providerKind, attentionRank: u64, updatedAtMs: u64, primaryRepoKey: opt(id),

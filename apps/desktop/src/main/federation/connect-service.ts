@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { hostname } from "node:os";
 import type { Pin } from "@pwragent/federation/pwf3-crypto/index";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
@@ -133,7 +132,7 @@ class ManagedConnect {
     if (!pending || !this.publicKey || !record.gateway || !this.active?.()) return status;
     const params = new URLSearchParams({ id: record.host, host: record.hostname, key: this.publicKey,
       access: "oauth", team: record.gateway.team,
-      name: hostname().slice(0, 64), nonce: pending.nonce, expires: String(pending.expires) });
+      name: ownerName(), nonce: pending.nonce, expires: String(pending.expires) });
     return { ...status, invite: { ...pending, url: "pwragent-mobile://pair?" + params } };
   }
 
@@ -274,7 +273,10 @@ class ManagedConnect {
 
   private start(record: ConnectRegistration, target: Awaited<ReturnType<typeof protectedGateway>>, signal: AbortSignal) {
     const registry = getDesktopBackendRegistry();
+    const runtime = getDesktopFederationRuntime();
+    let name = ownerName();
     const reads = new ConnectReads({
+      ownerName,
       index: abort => loadLocalNavigationQueryIndex({ callerReason: "connect", reuseSettledLive: true, signal: abort }),
       read: request => registry.readThread(request),
       replies: {
@@ -336,6 +338,12 @@ class ManagedConnect {
         all = false;
       }, 300);
     });
+    const stopLabels = runtime.onPeerLabelsChanged(() => {
+      const next = ownerName();
+      if (next === name) return;
+      name = next;
+      reads.invalidateOwnerName();
+    });
     const timer = setInterval(() => {
       if (this.active?.()) return;
       this.cancel();
@@ -346,10 +354,16 @@ class ManagedConnect {
     }, 2000);
     signal.addEventListener("abort", () => {
       unsubscribe();
+      stopLabels();
       clearInterval(timer);
       clearTimeout(pending);
     }, { once: true });
   }
+}
+
+function ownerName() {
+  const name = getDesktopFederationRuntime().localFederationDisplayName().trim();
+  return name && name.length <= 64 && !/[\p{Cc}\p{Cf}\uD800-\uDFFF]/u.test(name) ? name : "Computer";
 }
 
 let current: ManagedConnect | undefined;

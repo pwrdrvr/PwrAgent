@@ -35,7 +35,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function phone({ page, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
+async function phone({ label = "Owner", navigation = 3, page, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
@@ -43,9 +43,9 @@ async function phone({ page, history, write, reply, pending, updated, width = 3,
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", window.document);
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
-  const host = { id: "owner", hostname: "test.example.com", label: "Owner", team: "team", device: "AA" };
+  const host = { id: "owner", hostname: "test.example.com", label, key: "AAAA", team: "team", device: "AA" };
   const calls = [], failures = new Map();
-  const hosts = multiple ? [host, { ...host, label: "Office", id: "office" }] : [host];
+  const hosts = multiple ? [host, { ...host, label: "Office", key: "BBBB", id: "office" }] : [host];
   const reads = [];
   let changed, active, downgrade;
   let opens = 0;
@@ -72,7 +72,7 @@ async function phone({ page, history, write, reply, pending, updated, width = 3,
       grantReduced(scopes, offline);
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
-    return active = { scopes: _host.id === "office" ? 3 : 7, read: async (method, args) => {
+    return active = { navigation, scopes: _host.id === "office" ? 3 : 7, read: async (method, args) => {
       const exact = method === "collection.read" && args.get(2).get(1) === "exact";
       const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
       calls.push([_host.id, method, target.get(1), target.get(2)]);
@@ -101,7 +101,7 @@ async function phone({ page, history, write, reply, pending, updated, width = 3,
         return tuple(rows.slice(0, limit).map(row => tuple(row.get(1), [row])), next, undefined, tuple(1, 0));
       }
       const result = new Map([[6, rows], [7, next]]);
-      const response = page ? await page(result, cursor) : result;
+      const response = page ? await page(result, cursor, _host.id) : result;
       if (exact) return new Map([[6, response.get(6).filter(row => row.get(1) === args.get(2).get(3).get(1))]]);
       return response;
     } };
@@ -189,6 +189,73 @@ it("schedules only one reconnect when reading the pending receipt fails and clos
   const { tick, opens } = await phone({ failVault: true });
   await tick(3000);
   expect(opens()).toBe(2);
+});
+
+it("upgrades a saved hostname, disambiguates renames and keeps the original route", async () => {
+  let name = "studio";
+  const local = new Map();
+  const { main, tick, calls, invalidate } = await phone({ label: "Mac-Mini.local", multiple: true, local,
+    page: (page, _, id) => page.set(10, tuple("complete", id === "owner" ? "Studio" : name)) });
+  const labels = () => Array.from(document.querySelectorAll("select option"), option => option.textContent);
+  expect(main.textContent).not.toContain(".local");
+  expect(labels().slice(1)).toEqual([expect.stringMatching(/^Studio · /), expect.stringMatching(/^studio · /)]);
+  expect(labels()[1].split(" · ")[1]).not.toBe(labels()[2].split(" · ")[1]);
+  name = "Office";
+  invalidate();
+  await tick(650);
+  expect(labels().slice(1)).toEqual(["Studio", "Office"]);
+  expect(JSON.parse(local.get("office")).ownerName).toBe("Office");
+  main.querySelectorAll(".thread")[1].click();
+  await tick();
+  expect(calls.at(-1)).toEqual(["office", "thread.history", "0", "codex"]);
+  expect(document.getElementById("status").textContent).toContain("Office");
+});
+
+it.each([2, 3])("keeps the verified name offline and replaces it only from a current v%i inventory", async navigation => {
+  const key = JSON.stringify(["owner", "codex", "0"]);
+  const saved = { device: "AA", watched: [key], drafts: [[key, "Unsent"]] };
+  const local = new Map([["owner", JSON.stringify({ ...saved, ownerName: "Previous" })]]);
+  const gate = Promise.withResolvers();
+  const write = vi.fn();
+  let name = "Studio";
+  const { main, tick, invalidate } = await phone({ navigation, local, write, label: "Mac-Mini.local",
+    page: async result => { await gate.promise; return result.set(10, tuple("complete", name)); } });
+  document.querySelector("#tabs button:last-child").click();
+  const input = document.getElementById("pairing");
+  input.focus();
+  expect(main.textContent).toContain("Previous");
+  gate.resolve();
+  await tick();
+  expect(main.textContent).toContain(navigation === 3 ? "Studio" : "Update PwrAgent");
+  expect(main.textContent).not.toContain("Previous");
+  expect(main.textContent).toContain("test.example.com");
+  expect(document.activeElement).toBe(input);
+  invalidate();
+  await tick(650);
+  expect(write).toHaveBeenCalledTimes(1);
+  name = undefined;
+  invalidate();
+  await tick(650);
+  expect(main.textContent).not.toContain("Studio");
+  expect(JSON.parse(local.get("owner"))).toEqual(saved);
+  expect(write.mock.calls.every(([action]) => action === "writeLocal")).toBe(true);
+});
+
+it("ignores a superseded connection's delayed owner name after reconnect", async () => {
+  const gate = Promise.withResolvers();
+  let first = true;
+  const local = new Map();
+  const { main, tick, disconnect } = await phone({ local, page: result => {
+    if (first) { first = false; return gate.promise; }
+    return result.set(10, tuple("complete", "New"));
+  } });
+  disconnect("owner");
+  await tick(2000);
+  gate.resolve(new Map([[6, []], [10, tuple("complete", "Old")]]));
+  await tick();
+  expect(JSON.parse(local.get("owner")).ownerName).toBe("New");
+  expect(main.textContent).toContain("More threads · New");
+  expect(main.textContent).not.toContain("Old");
 });
 
 it("keeps colliding routes distinct and scopes writes and failures to their owner", async () => {

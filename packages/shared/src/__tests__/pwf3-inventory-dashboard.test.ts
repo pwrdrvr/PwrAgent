@@ -81,6 +81,10 @@ describe("THREAD_LIST inventory projection", () => {
     expect(items[0]!.reviews).toHaveLength(8);
     for (const state of ["checking", "complete"]) accepts(inventoryScope, page([], tuple(state)));
     accepts(inventoryScope, page([]));
+    accepts(inventoryScope, page([], tuple("complete", "Studio")));
+    for (const name of ["", "a".repeat(65), "bad\u202ename"]) {
+      rejects(inventoryScope, page([], tuple("complete", name)));
+    }
   });
 
   it("accepts minimal rows and reviews", () => {

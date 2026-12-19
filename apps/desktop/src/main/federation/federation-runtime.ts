@@ -9213,6 +9213,13 @@ export class DesktopFederationRuntime {
     });
   }
 
+  /** The same short name used on compact federation surfaces. */
+  localFederationDisplayName(): string {
+    const label = this.instanceLabel || defaultInstanceLabel();
+    const id = this.knownLocalInstanceId();
+    return (id && this.shortNames.shortLabelFor(id, label)) || label;
+  }
+
   /** This instance's durable federation identity (creates one if absent). */
   localFederationInstanceId(): FederationInstanceId {
     return this.ensureLocalInstanceId();

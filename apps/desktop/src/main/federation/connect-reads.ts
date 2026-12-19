@@ -28,6 +28,7 @@ for (const id of Object.values(Id)) {
 }
 
 interface Owner {
+  ownerName?(): string;
   replies?: {
     ownerId(): string;
     submit(scope: string, submission: SubmitDurableTurnRequest, digest: string): Promise<DurableTurnReceipt>;
@@ -135,13 +136,24 @@ export class ConnectReads {
     return index;
   }
 
-  private dashboard(index: Inventory) {
+  private dashboard(index: Inventory, session: Session) {
     let value = this.projections.get(index);
     if (!value) {
       value = project(index, this.sequence);
       if (value.backingBytes <= MAX_PWF3_PROJECTION_BYTES) this.projections.set(index, value);
     }
-    return value;
+    // Keep one row projection across versions and renames. Bind the small
+    // metadata overlay to the revision used for cursors and known-rev reads.
+    if ((session.profiles?.get(1) ?? 0) < 3 || !this.owner.ownerName) return value;
+    const metadata = tuple(index.coverage?.state ?? "complete", this.owner.ownerName());
+    const revision = createHash("sha256").update(value.revision).update(encodeCbor(metadata)).digest();
+    return { ...value, metadata, revision };
+  }
+
+  invalidateOwnerName() {
+    for (const [session, events] of this.feeds) {
+      if (!events.thread && (session.profiles?.get(1) ?? 0) >= 3) events.log.rotate();
+    }
   }
 
   invalidate(changed?: ReadonlySet<string>) {
@@ -195,7 +207,7 @@ export class ConnectReads {
           if (!thread) return failure(E.ERR_SCOPE_DENIED);
           const row = threadRow(thread, index, index.evaluatedAt ?? Date.now(), scope.get(2) === "compact" ? "compact" : "exact");
           snapshot = projectCollection([row], this.sequence);
-        } else snapshot = this.dashboard(index);
+        } else snapshot = this.dashboard(index, session);
         session.refresh();
         abort.throwIfAborted();
         return this.collections.read("connect:" + session.peer, request, {
