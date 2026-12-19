@@ -40,7 +40,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   const identity = Pwf3IdentityKeyStore.fromPem(id, generateFederationIdentityKeyPair().privateKeyPem);
   const pair = new PhonePairing();
   const qr = pair.begin();
-  const params = new URLSearchParams({ id, name: "Studio", host: "gateway.example.com",
+  const params = new URLSearchParams({ id, name: "Mac-Mini.local", host: "gateway.example.com",
     access: "oauth", team: "fixture.cloudflareaccess.com",
     key: Buffer.from(identity.key).toString("base64url"), nonce: qr.nonce, expires: String(qr.expires) });
   const secondIdentity = Pwf3IdentityKeyStore.fromPem(randomUUID(), generateFederationIdentityKeyPair().privateKeyPem);
@@ -90,6 +90,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   const rotationStarted = Promise.withResolvers<void>();
   const resumeRotation = Promise.withResolvers<void>();
   const service = new ConnectReads({
+    canonicalReview: async pr => pr,
+    ownerName: () => "Studio",
     index: async () => {
       listed = true;
       return { threads: [{
@@ -150,6 +152,12 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   }, { hostname: "gateway.example.com", verify: async (_, token) => token === "edge-assertion" });
   // The read-only computer has the same backend and thread id.
   const second = new ConnectReads({
+    canonicalReview: async pr => pr,
+    ownerName: () => "Office",
+    verify: async (_, pr) => ({
+      pr: { ...pr, state: "merged", lifecycleState: "merged", checkState: "passing" },
+      fetchedAt: Date.UTC(2026, 11, 19, 0, 15),
+    }),
     index: async () => ({
       threads: [
         { id: "a", title: "Verify the checkout", source: "codex", updatedAt: Date.now(), inbox: { inInbox: true },
@@ -254,6 +262,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   proxy.on("upgrade", (request, socket, head) => {
     if (request.url?.startsWith("/test/")) {
       const event = request.url.slice(6);
+      // Keep the review on screen until simctl has captured it.
+      if (event === "review") capture("review");
       if (event === "switch-owner") {
         void rotationStarted.promise.then(() => socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
         return;
@@ -276,7 +286,6 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         secondApproved = secondPair.consume(secondQr.nonce, key);
       }
       if (event === "dashboard") capture("dashboard");
-      if (event === "review") capture("review");
       if (event === "sent") {
         capture("sent");
         approved = undefined;
@@ -362,24 +371,31 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       window.onerror = (message, file, line) => notify("error/" + line + "/" + encodeURIComponent(message));
     ` }, footer: { js: `
       window.pairPhone("pwragent-mobile://pair?${params}");
-      let step = 0, sent = false, paired = false, readOnly = false, reviewed = false;
+      let step = 0, sent = false, paired = false, readOnly = false, reviewed = false, capturing = false;
       setInterval(() => {
         const q = s => document.querySelector(s);
         const action = name => [...document.querySelectorAll("#receipt button")].find(b => b.textContent === name);
+        if (capturing) return;
         if (q("#main .primary")) q("#main .primary").click();
         if (q("code")) notify("code/" + q("code").textContent);
         if (q(".review")) {
-          if (q("#status").textContent !== "Reading review…") q(".review").click();
+          if (!reviewed) q(".review").click();
           return;
         }
         if (q("#title").textContent === "Review" && !reviewed) {
+          if (q("#status").textContent.includes("Checking with")) return;
           if (!q("#main").textContent.includes("gitlab.example.com/mobile/ios !16")
+            || !q("#main").textContent.includes("Last checked")
+            || !q("#main").textContent.includes("merged")
             || !q("#main").textContent.includes("passing")) return notify("error/review");
-          reviewed = true; notify("review");
+          capturing = true;
+          const gate = new RealSocket("${endpoint}/test/review");
+          gate.onclose = () => { reviewed = true; capturing = false; };
           return;
         }
         if (q("#title").textContent === "Review") {
           q("#back").click();
+          if (!q(".review")?.textContent.includes("merged")) return notify("error/review-list");
           q("#tabs button").click();
           return;
         }

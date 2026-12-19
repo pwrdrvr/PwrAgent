@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { hostname } from "node:os";
 import type { Pin } from "@pwragent/federation/pwf3-crypto/index";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
@@ -21,6 +20,7 @@ import {
 } from "./cloudflare-setup-storage";
 import { PhonePairing } from "./connect-pairing";
 import { connectCompatibilityDetail, connectGatewayReadiness, connectReadinessDetail } from "./connect-readiness";
+import type { ForgeObservation } from "../pr-status/forge-read-service";
 import { ConnectReads } from "./connect-reads";
 import { getDesktopFederationRuntime } from "./federation-runtime";
 import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
@@ -133,7 +133,7 @@ class ManagedConnect {
     if (!pending || !this.publicKey || !record.gateway || !this.active?.()) return status;
     const params = new URLSearchParams({ id: record.host, host: record.hostname, key: this.publicKey,
       access: "oauth", team: record.gateway.team,
-      name: hostname().slice(0, 64), nonce: pending.nonce, expires: String(pending.expires) });
+      name: ownerName(), nonce: pending.nonce, expires: String(pending.expires) });
     return { ...status, invite: { ...pending, url: "pwragent-mobile://pair?" + params } };
   }
 
@@ -274,7 +274,31 @@ class ManagedConnect {
 
   private start(record: ConnectRegistration, target: Awaited<ReturnType<typeof protectedGateway>>, signal: AbortSignal) {
     const registry = getDesktopBackendRegistry();
+    const runtime = getDesktopFederationRuntime();
+    let name = ownerName();
     const reads = new ConnectReads({
+      ownerName,
+      canonicalReview: async (pr, signal) => {
+        // The overlay owns membership. Consult the status registry without
+        // triggering checkout discovery or any additional forge work.
+        let inconclusive = false;
+        const [current] = await registry.canonicalizeNavigationPullRequests([pr], {
+          signal, onInconclusive: () => { inconclusive = true; },
+        }, false);
+        return inconclusive ? undefined : current;
+      },
+      verify: async (thread, pr, abort) => {
+        // The peer read handler enforces operator policy, linked repository
+        // scope, provider availability and the shared forge request budget.
+        const result = await registry.readForgeForPeer({
+          operation: "get_forge_status", backend: thread.source, threadId: thread.id,
+          args: { url: pr.url, refresh: true },
+        }, abort) as { source?: string; observations?: ForgeObservation[] };
+        abort.throwIfAborted();
+        if (result.source !== "provider" || result.observations?.length !== 1) return;
+        const observation = result.observations[0];
+        return observation && Number.isSafeInteger(observation.fetchedAt) && observation.fetchedAt > 0 ? observation : undefined;
+      },
       index: abort => loadLocalNavigationQueryIndex({ callerReason: "connect", reuseSettledLive: true, signal: abort }),
       read: request => registry.readThread(request),
       replies: {
@@ -336,6 +360,12 @@ class ManagedConnect {
         all = false;
       }, 300);
     });
+    const stopLabels = runtime.onPeerLabelsChanged(() => {
+      const next = ownerName();
+      if (next === name) return;
+      name = next;
+      reads.invalidateOwnerName();
+    });
     const timer = setInterval(() => {
       if (this.active?.()) return;
       this.cancel();
@@ -346,10 +376,16 @@ class ManagedConnect {
     }, 2000);
     signal.addEventListener("abort", () => {
       unsubscribe();
+      stopLabels();
       clearInterval(timer);
       clearTimeout(pending);
     }, { once: true });
   }
+}
+
+function ownerName() {
+  const name = getDesktopFederationRuntime().localFederationDisplayName().trim();
+  return name && name.length <= 64 && !/[\p{Cc}\p{Cf}\uD800-\uDFFF]/u.test(name) ? name : "Computer";
 }
 
 let current: ManagedConnect | undefined;

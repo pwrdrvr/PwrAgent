@@ -108,6 +108,31 @@ it.each(["legacy", "force_legacy", "auto", "experimental_v3"])("checks %s before
   }
 });
 
+it("updates CORE_ZSTD on productionCarrier from per-attempt capabilities without breaking non-production carriers", async () => {
+  mocks.protocolMode = "auto";
+  const keys = generateKeyPairSync("ed25519");
+  const pem = keys.publicKey.export({ type: "spki", format: "pem" }).toString();
+  const loadOrCreate = vi.fn(async () => ({}));
+  const carrier = { features: 0x1a9n, keys: { loadOrCreate }, adaptClient: vi.fn() };
+  const runtime = new DesktopFederationRuntime() as unknown as {
+    connectPwf3(options: object, epoch: number, generation: number): Promise<unknown>;
+  };
+  Object.assign(runtime, {
+    stopping: false, walkEpoch: 1, connectionGeneration: 1,
+    productionCarrier: carrier,
+  });
+  mocks.dial.mockReset().mockResolvedValue(undefined);
+  try {
+    await runtime.connectPwf3({ gatewayInstanceId: "gateway", gatewayPublicKeyPem: pem, capabilities: ["remote_window"] }, 1, 1);
+    expect(mocks.dial).toHaveBeenLastCalledWith(expect.objectContaining({ features: 0x1a8n }), expect.any(AbortSignal));
+
+    await runtime.connectPwf3({ gatewayInstanceId: "gateway", gatewayPublicKeyPem: pem, capabilities: ["remote_window", "transport_brotli"] }, 1, 1);
+    expect(mocks.dial).toHaveBeenLastCalledWith(expect.objectContaining({ features: 0x1a9n }), expect.any(AbortSignal));
+  } finally {
+    mocks.protocolMode = undefined;
+  }
+});
+
 it.each([true, false])("binds a blob to its actual next hop (direct route: %s)", direct => {
   const upstream = "gateway";
   const target = "downstream";

@@ -392,8 +392,17 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const directory = new PeerDirectoryPublisher(BigInt(Date.now()));
     const owner = collections(peer, capabilities, inventory, undefined, !!callbacks,
       () => !!(session.receiveScopes & 16n) && !!session.profiles?.get(5));
+    const upstream = !!callbacks;
+    const fullThreadAccess = (sourceInstanceId?: string) => {
+      if (session.signal.aborted || !host.full(peer) || host.routing?.revoked(peer)) return false;
+      const direct = host.capabilities(peer, upstream);
+      if (!direct?.includes("turn_control")) return false;
+      if (!sourceInstanceId || sourceInstanceId === peer) return true;
+      if (!host.full(sourceInstanceId) || host.routing?.revoked(sourceInstanceId)) return false;
+      return Boolean(host.routing?.source(sourceInstanceId, peer)?.includes("turn_control"));
+    };
     const navigation = new Pwf3NavigationBridge(session, getDesktopNavigationQueryPool(), owner,
-      () => session.allocateRpcId(), directory);
+      () => session.allocateRpcId(), directory, fullThreadAccess);
     sessions.set(session, { revisions: new CollectionRevisions(), viewers: new Map(), link, navigation, directory,
       tunnels: new Map(), terminals: new Map(),
       outputs: new Map(), viewerStreams: new Map(), ownerStreams: new Map(),

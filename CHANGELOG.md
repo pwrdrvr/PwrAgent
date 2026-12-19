@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.31 - 2026-12-19
+- Factory - Investigate, review, repair, and verify changes before opening a pull request. Configure this workflow per project, and require a fresh review and verification when the base branch advances.
+- Automations - Author scripts in the Scripts workbench and edit workflows with typed inputs. Preview prompts, model routing, and pinned script revisions before manual runs. Open the script, prompt, or turn directly from its step receipt.
+- Workflow Recovery - Preserve step outcomes across restarts and reconcile an interrupted step before deciding whether to repeat it.
+- Federation - Deliver files into the receiving computer’s Downloads folder with confirmation receipts. Route more desktop actions over the native connection and improve how remote views recover after reconnecting.
+- PwrAgent Connect - Show the paired computer’s Federation display name on iPhone.
+
 ## v1.6.30 - 2026-12-18
 - Federation - Route remote thread reads, turns, and attachments through the native connection. Follow turn receipts and recover interrupted turns after a restart. Improve how notifications, Factory activity, and checkout updates resume after reconnecting.
 - PwrAgent Connect - Fix Cloudflare browser sign-in in packaged builds and take iPhone pairing repair directly to the QR code when the gateway is ready.

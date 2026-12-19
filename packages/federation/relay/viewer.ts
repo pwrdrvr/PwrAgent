@@ -76,7 +76,26 @@ export function inventory(cursor?: string | Uint8Array) {
 export async function selectedRow(viewer: Awaited<ReturnType<typeof openViewer>>,
   thread: { id: string; backend: string }, projection: "compact" | "summary") {
   const scope = tuple("exact", projection, tuple(thread.id, thread.backend));
-  const page = await viewer.read("collection.read", tuple(1, scope, undefined, 1));
+  return exactRow(await viewer.read("collection.read", tuple(1, scope, undefined, 1)), thread);
+}
+
+export async function selectedReview(viewer: Awaited<ReturnType<typeof openViewer>>,
+  thread: { id: string; backend: string }, review: { provider: string; org: string; repo: string; number: number }) {
+  const verify = viewer.navigation === 4 ? tuple(review.provider, review.org, review.repo, review.number) : undefined;
+  const scope = tuple("exact", "summary", tuple(thread.id, thread.backend), verify);
+  let page: Fields;
+  try {
+    page = await viewer.read("collection.read", tuple(1, scope, undefined, 1));
+  } catch (error) {
+    if (error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED) return;
+    throw error;
+  }
+  const metadata = page.get(10);
+  const observed = verify && metadata instanceof Map ? metadata.get(1) : undefined;
+  return { row: exactRow(page, thread), observed: typeof observed === "number" ? observed : undefined };
+}
+
+function exactRow(page: Fields, thread: { id: string; backend: string }) {
   const rows = page.get(6);
   check(Array.isArray(rows) && rows.length === 1);
   const row = fields(rows[0]);
@@ -144,9 +163,10 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const ephemeral = await subtle.generateKey("X25519", false, ["deriveBits"]) as CryptoKeyPair;
   const pub = await raw(ephemeral.publicKey);
   const nonce = crypto.getRandomValues(new Uint8Array(32));
-  const profiles = Uint8Array.of(0, 2, 0, 1, 0, 2, 0, 2, 0, 1);
+  const offered = "sign" in identity ? 4 : 2;
+  const profiles = (navigation: number) => Uint8Array.of(0, 2, 0, 1, 0, navigation, 0, 2, 0, 1);
   return {
-    init: encodeBytes(tuple(3, pub, nonce, features, tuple(2, 1), scopes)),
+    init: encodeBytes(tuple(3, pub, nonce, features, tuple(offered, 1), scopes)),
     async accept(bytes: Uint8Array) {
       check(bytes.length <= PWF3_PRE_AUTH_BYTES);
       const msg = unpack(bytes);
@@ -155,7 +175,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const serverNonce = binary(msg.get(3), 32);
       const sealed = binary(msg.get(5));
       const th = await digest(join("PWF3-transcript-v3\0", Uint8Array.of(3), pub, nonce, u64(features),
-        profiles, u64(scopes), remote, serverNonce, u64(features)));
+        profiles(offered), u64(scopes), remote, serverNonce, u64(features)));
       const server = await subtle.importKey("raw", remote, "X25519", false, []);
       const secret = await subtle.deriveBits({ name: "X25519", public: server }, ephemeral.privateKey, 256);
       const ikm = await subtle.importKey("raw", secret, "HKDF", false, ["deriveKey", "deriveBits"]);
@@ -170,11 +190,13 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const auth = unpack(new Uint8Array(await subtle.decrypt(algorithm, await derive("hs-s2c", "decrypt"), sealed)));
       const key = binary(auth.get(2), 32);
       const selected = fields(auth.get(3));
+      const navigation = selected.get(1);
+      check(navigation === 2 || (offered === 4 && (navigation === 3 || navigation === 4)));
       check(auth.size === 5 && auth.get(1) === host.id && base64url(key) === host.key && auth.get(4) === scopes
-        && selected.size === 2 && selected.get(1) === 2 && selected.get(2) === 1);
+        && selected.size === 2 && selected.get(2) === 1);
       const pin = await subtle.importKey("raw", key, "Ed25519", false, ["verify"]);
       check(await subtle.verify("Ed25519", pin, binary(auth.get(5), 64),
-        join("PWF3-handshake-server-v3\0", th, lp(host.id), key, profiles, u64(scopes))));
+        join("PWF3-handshake-server-v3\0", th, lp(host.id), key, profiles(navigation), u64(scopes))));
       const full = await digest(join(th, sealed));
       const device = "sign" in identity ? identity.key : await raw(identity.publicKey);
       const id = "sign" in identity && identity.pairingNonce
@@ -186,7 +208,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
         encodeBytes(tuple(id, device, new Uint8Array(signature))));
       return {
         finish: encodeBytes(tuple(new Uint8Array(finish))),
-        scopes,
+        scopes, navigation,
         tx: await application("app-c2s", "encrypt"), rx: await application("app-s2c", "decrypt"),
       };
     },
@@ -390,7 +412,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           acknowledged = true;
         } else {
           check(acknowledged && type === 1);
-          validatePwf3StreamItem(method, feed, body, Pwf3CoreFeature.CORE_NATIVE);
+          validatePwf3StreamItem(method, feed, body, Pwf3CoreFeature.CORE_NATIVE, keys.navigation);
           changed();
         }
       }
@@ -427,6 +449,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   await ready.promise;
   return {
     close,
+    get navigation() { return keys?.navigation; },
     get scopes() { return keys?.scopes ?? 0; },
     read(method: string, params: Fields) {
       return new Promise<Fields>((resolve, reject) => {
@@ -439,7 +462,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           pending.delete(id);
           if (!reply) return reject(error ?? new Error("Disconnected"));
           try {
-            validatePwf3Response(method, params, reply);
+            validatePwf3Response(method, params, reply, Pwf3CoreFeature.CORE_NATIVE, keys?.navigation);
             const history = method === "thread.history";
             if ((history || (method === "collection.read" && fields(params.get(2)).get(1) === "lens")) && !params.has(3)) {
               // Subscribe to exactly the snapshot we received. A missed

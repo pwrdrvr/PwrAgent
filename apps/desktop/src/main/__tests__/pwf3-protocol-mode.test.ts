@@ -695,10 +695,11 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     created({ backend: "codex", threadId: "created" });
     const recovered = new ThreadOrigins(join(mocks.profile, "state/pwf3/thread-origins"));
     const mutation = { ...start, method: "backend.renameThread", params: { backend: "codex", threadId: "created" } };
-    expect(recovered.get("codex", "created")).toBe("client_one");
+    expect(recovered.get("codex", "created")).toBeUndefined();
     expect(() => recovered.authorize(owner, mutation, "turn_control")).not.toThrow();
-    expect(() => recovered.authorize(navigation, mutation, "turn_control")).toThrow();
+    expect(() => recovered.authorize(owner, { ...mutation, params: { backend: "codex", threadId: "thread_one" } }, "turn_control")).not.toThrow();
     expect(() => recovered.authorize(owner, { ...mutation, params: { link_origin: "client_one" } })).toThrow();
+    expect(() => recovered.authorize(owner, { ...mutation, params: { linkOriginId: "client_one" } })).toThrow();
     const beforeRename = navigation.directory!.seq;
     const subscription = {
       current: { state: 0, rangeRev: new Uint8Array(32), resumeSeq: beforeRename },

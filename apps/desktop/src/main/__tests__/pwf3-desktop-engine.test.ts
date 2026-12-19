@@ -929,14 +929,23 @@ it.each([false, true])("replaces the sender's queued input with a verified file 
   expect(legacy).not.toHaveBeenCalled();
 });
 
-it("requires turn control and viewer origin to change checkout hibernation", async () => {
-  const { backend, owner } = await network(false);
+it("requires turn control for hibernation and fences other origins after full access is revoked", async () => {
+  const { backend, owner, last } = await network(false);
   const toggle = () => backend.setThreadCheckoutHibernation({ ...thread, keepAwake: true });
   owner.caps.splice(owner.caps.indexOf("turn_control"), 1);
   await expect(toggle()).rejects.toThrow();
-  owner.caps.push("turn_control");
-  await expect(backend.setThreadCheckoutHibernation({ ...thread, threadId: "foreign", keepAwake: true })).rejects.toThrow();
   expect(owner.desktop.registry.setThreadCheckoutHibernation).not.toHaveBeenCalled();
+  owner.caps.push("turn_control");
+  const local = { ...thread, threadId: "local", keepAwake: true };
+  await expect(backend.setThreadCheckoutHibernation(local)).resolves.toMatchObject(local);
+  last.pin.scopes = last.server.receiveScopes & ~(Pwf3GrantScope.SCOPE_THREAD_OPERATE | Pwf3GrantScope.SCOPE_PEER_ADMIN);
+  last.server.refresh();
+  owner.engine.origins.stamp("another-viewer", thread.backend, "foreign");
+  for (const threadId of ["local", "foreign"]) {
+    await expect(backend.setThreadCheckoutHibernation({ ...local, threadId })).rejects.toMatchObject({ code: E.ERR_LINK_ORIGIN_FENCED });
+  }
+  expect(owner.desktop.registry.setThreadCheckoutHibernation).toHaveBeenCalledOnce();
+  await expect(toggle()).resolves.toMatchObject(thread);
 });
 
 it("refreshes an outstanding change subscription through a replacement route", async () => {
@@ -1049,4 +1058,16 @@ it("publishes Factory changes from owner workflow writes and config revisions", 
   await new Promise<void>(resolve => setImmediate(resolve));
   expect(changed.mock.calls.map(([event]) => event.kind).sort()).toEqual(["items", "policies"]);
   sub.suspend();
+});
+
+it.each([false, true])("allows role: full peers to operate on locally created threads without an origin file (gateway %s)", async routed => {
+  const { backend, renameThread, submitTurn, legacy } = await network(routed);
+  const localThread = { backend: "codex" as const, threadId: "local_only_thread" };
+  await expect(backend.renameThread({ ...localThread, name: "Renamed remotely" })).resolves.toMatchObject(localThread);
+  await expect(backend.startTurn({
+    ...localThread, input: [{ type: "text", text: "Hello locally created thread" }],
+  })).resolves.toMatchObject({ ...localThread, queueStatus: "started", turnId: "next" });
+  expect(renameThread).toHaveBeenCalledWith(expect.objectContaining({ ...localThread, name: "Renamed remotely" }));
+  expect(submitTurn).toHaveBeenCalledOnce();
+  expect(legacy).not.toHaveBeenCalled();
 });

@@ -607,6 +607,8 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 |---|---|---:|---|---|---|
 | 1 NAVIGATION | 2 for deltas | 1 | `collection.read` | R→O for lists and projects, R→G for directory | §§8.1–8.2 → CollectionResponse |
 | 1 NAVIGATION v2 | 2 for deltas | 1 | `collection.read` and corresponding collection subscription | R→O | THREAD_LIST `summary` (§8.1) |
+| 1 NAVIGATION v3 | 2 for deltas | 1 | inventory summary metadata | R→O | Optional owner display name (§8.1) |
+| 1 NAVIGATION v4 | — | 1 | selected review verification | R→O | One-shot exact summary (§8.1) |
 | 1 NAVIGATION | 3 | 1 | directory topic | G→interested peer | §8.4 PeerDirDelta |
 | 1 NAVIGATION | 5 | 3 | `search.content` | R→O | §8.2 scoped query → hits, end |
 | 1 NAVIGATION | — | 1 / 8 | Q / D | R→O | directory reads / placement and attention commands |
@@ -711,7 +713,7 @@ export type Pwf3IpcResult<T> =
    - Start with the compact fields. Require 18 attention reason (`recent`, `approval`, `input`, `question`, `failed`, `held`, `blocked`, `running` or `review`) and 19 inbox membership (bool). Localize labels on the viewer. Optional fields are 20 project label (100 UTF-16 units), 21 linked reviews (1–8), 22 total reviews (u32, present exactly with 21 and at least its length), 23 preview (160 units), 25 pinned (true only) and 27 creation time (u64 milliseconds). Omit 24 and 26. Truncate only at a Unicode scalar boundary.
    - Each link requires 1 provider, 2 organization, 3 repository, 4 positive u32 number, 6 check state and 7 lifecycle. Allow 5 title (160 units), 8 review state, 11 merge state, 13 forge kind, 14 checks running and 16 queue state. Use the closed enums and bounds in [the registry](../../packages/shared/src/contracts/pwf3-registry.ts).
    - Only an exact selection for the authorized ThreadKey may also carry 9–10 base and head ref names, 12 head SHA, 15 queue kind, 17 removal reason, 18–21 file, addition, deletion and commit counts, 22 base SHA, 23 allowed merge methods and 24 queue position. The source is the owner's cached navigation snapshot. No forge URL, paths, commit lists, logs, live Git queries or merge authority. `THREAD_PRS` and Git operations keep their own profile and grants. A one-shot selection never advances or replaces the live list or history subscription.
-   - A device using this projection negotiates NAVIGATION v2 and THREADS_CORE v1. Its list window requests at most 50 rows. Read an updated title with `exact/compact`. `thread.history` remains keys 1–4. A device's authenticated receive grant at the owner must include all of mask 7 to submit a text turn. The owner rechecks policy at dispatch.
+   - A device using this projection negotiates at least NAVIGATION v2 and THREADS_CORE v1. Its list window requests at most 50 rows. Read an updated title with `exact/compact`. `thread.history` remains keys 1–4. A device's authenticated receive grant at the owner must include all of mask 7 to submit a text turn. The owner rechecks policy at dispatch.
 
 2. **`ThreadDetailHeader` (Selected Thread Header — Guaranteed Bounded Regardless of Repo Count!):**
    - Core thread runtime metadata, active model/mode, provider session state, active lock/lease, compact **`workspace_summary_count: u16`**, inline **`WorkspaceGitSummary[]`** (at most **16** compact summaries inline; if `> 16`, additional repos load via `CollectionId.WORKSPACE_DIRS`!), and a **`collection_manifest: Map<CollectionId, CollectionSummary { count, rev }>`** for lazy-loaded panels (PRs, sub-agents, audit logs, queue, scheduled actions, todos, dependencies).
@@ -790,7 +792,15 @@ CollectionId: u16 =
      - `Insert(item: Item)` = `[2, item]`.
      - Strict validator enforces `0 <= prior_idx < prior.length` and rejects invalid references fail-closed in one shared `applyCollectionDelta()` function in `packages/federation`.
 
-Response key 10 is optional scope-specific metadata on any variant. For `summary` the only permitted shape is `{1: coverageState}` with `checking`, `degraded` or `complete`. The inventory owner includes coverage even on empty pages and includes it in the collection revision. Never repeat coverage on each row.
+Response key 10 is optional scope-specific metadata on any variant. For inventory `summary`, NAVIGATION v2 permits only `{1: coverageState}` with `checking`, `degraded` or `complete`. The inventory owner includes coverage even on empty pages. Include all returned metadata in the collection revision. Never repeat metadata on each row.
+
+**NAVIGATION profile 1, version 3.** On a direct authenticated inventory read the owner MAY add key 2 to that metadata for its resolved display name (nonempty trimmed text, at most 64 UTF-16 units, no control or format characters). Connect uses the federation short name, falling back to the instance label. A rename invalidates the summary through the existing subscription. Omit key 2 for older sessions. A name confers no authority and cannot replace a pinned identity, select a route or key any data. No new operation, directory access or grant is required.
+
+**NAVIGATION profile 1, version 4.** A Connect device MAY add scope key 4 `{1: provider, 2: org, 3: repo, 4: number}` to the direct `exact/summary` selection for a ThreadKey. The key uses the review identity in link fields 1–4. Request a single row with page limit 1. Reject subscriptions, routes, cursors, anchors and reuse hints. Older peers keep the ordinary exact selection.
+
+The owner must match the key to a visible attachment of this local thread before looking up its owner-held URL. Recheck access and attachment after the lookup. The owner enforces existing forge read policy and request budgets. This selection grants no general forge access or merge capability. Neither credentials nor URLs cross this boundary.
+
+Return one Page with one matching thread and one matching link. Only a successful provider observation may include response metadata `{1: observedAtMs}` (positive Unix milliseconds from the owner). Include it in the revision. Missing metadata denotes an unverified fallback. An inventory read or an ordinary exact selection never triggers a provider request or supplies this timestamp. A viewer must never substitute its screen clock or reuse checks across heads.
 
 Key 8 on **both Page and Delta** is optional `total_hint`, an unsigned integer in `0..4294967295`. Zero is present. Reject overflow, negative and noninteger values. One shared decoder MUST preserve this field through budget encoding, RPC, relay, IPC, cache and mobile. Never re-decode and patch it. On Unchanged or RangeUnchanged reject key 8. Request key 8 is a different field.
 
@@ -1150,7 +1160,7 @@ Expect Delta, epoch 7, seq 1, Keep(0) against one prior row and total 4294967295
 
 For two rows with thread ID `t`, the complete request key 5 and value are `05 a2 01 61 74 02 65 636f646578` for codex and `05 a2 01 61 74 02 66 636c61756465` for claude. Anchor each independently in both projections and resume each subscription. Expect distinct rows, cache entries, receipts and independently tracked cursors. With the same caller, scope, projection, order rule and two-row window, refresh revision A at revision B using the retained A baseline. Reversing the rows uses `[Keep(1), Keep(0)]` (`82 82 01 01 82 01 00`). A stale A continuation instead returns `0x0401`. Changing projection invalidates the baseline and requires a Page. Reject `05 61 74` and an unsupported list scope with `0x0404`. An absent well-formed anchor yields `0x0403`.
 
-With profile 1 v1, reject `{1:1,2:{1:"lens",2:"summary",3:{1:"inventory"}},4:50}` and its SUB_OPEN. With v2, require the same row and metadata validation for Page, Delta inserts and events. Reject a link with key 12 in this list. Accept it only in the corresponding exact summary. Reject summary fields under `compact` and keys 5 or 6 on history in both versions.
+With profile 1 v1, reject `{1:1,2:{1:"lens",2:"summary",3:{1:"inventory"}},4:50}` and its SUB_OPEN. With v4, test successful and failed selected verification, a detached link and rejection of verification subscriptions. With v3, test a rename on an empty inventory and omission of the name when negotiating down to v2. With v2, require the same row and metadata validation for Page, Delta inserts and events. Reject a link with key 12 in this list. Accept it only in the corresponding exact summary. Reject summary fields under `compact` and keys 5 or 6 on history in both versions.
 
 ### Vector 14 — Snapshot race, restart and closed events
 

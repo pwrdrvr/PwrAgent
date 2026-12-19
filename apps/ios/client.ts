@@ -1,4 +1,4 @@
-import { fields, inventory, openViewer, readHistory, selectedRow, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
+import { fields, inventory, openViewer, readHistory, selectedReview, selectedRow, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import { connectAuthor, connectKey, hostId } from "../../packages/federation/src/connect";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
@@ -102,6 +102,54 @@ const watched = new Set<string>();
 const watchButton = byId("watch") as HTMLButtonElement;
 const dirtyLocal = new Map<Computer, ReturnType<typeof setTimeout>>();
 const localReady = new WeakSet<Computer>();
+// Cache presentation separately from pairing records. A label never selects
+// the pin, Access address, local vault slot or command target.
+const ownerNames = new WeakMap<Computer, string>();
+const displayNames = new WeakMap<Computer, string>();
+
+function safeName(value: unknown) {
+  return typeof value === "string" && value.length <= 64 && value.trim() && !/[\p{Cc}\p{Cf}]/u.test(value)
+    ? value.trim() : undefined;
+}
+
+function pairingName(host: Computer) {
+  const name = safeName(host.label);
+  return name && !/\.local\.?$/i.test(name) ? name : "Computer";
+}
+
+function displayName(host: Computer) {
+  return displayNames.get(host) ?? pairingName(host);
+}
+
+// At most 32 paired computers. Resolve collisions once per name change,
+// independent of the number of threads and reviews on screen.
+function refreshNames() {
+  const nameKey = (name: string) => name.replace(/\s+/gu, " ").toLocaleLowerCase("en-US");
+  const groups = new Map<string, Computer[]>();
+  for (const host of computers) {
+    const name = ownerNames.get(host) ?? pairingName(host);
+    displayNames.set(host, name);
+    const key = nameKey(name);
+    const group = groups.get(key) ?? [];
+    group.push(host);
+    groups.set(key, group);
+  }
+  // A real name can itself look like a disambiguated one. Reserve all
+  // original names before assigning any suffix, including the picker reset.
+  const reset = nameKey("All computers");
+  const reserved = new Set([reset, ...groups.keys()]);
+  for (const [key, group] of groups) {
+    if (group.length < 2 && key !== reset) continue;
+    const keys = new Set(group.map(host => nameKey(host.key.slice(0, 6))));
+    for (const host of group) {
+      const suffix = keys.size === group.length ? host.key.slice(0, 6) : host.id;
+      let label = displayName(host) + " · " + suffix;
+      while (reserved.has(nameKey(label))) label += " · " + host.id;
+      reserved.add(nameKey(label));
+      displayNames.set(host, label);
+    }
+  }
+}
 
 async function loadLocal(host: Computer, signal: AbortSignal) {
   if (localReady.has(host)) return;
@@ -109,6 +157,11 @@ async function loadLocal(host: Computer, signal: AbortSignal) {
   if (signal.aborted) return;
   const local = raw ? JSON.parse(raw) : undefined;
   if (local?.device === host.device) {
+    const name = safeName(local.ownerName);
+    if (name) {
+      ownerNames.set(host, name);
+      refreshNames();
+    }
     const keys: string[] = local.watched.filter((key: string) => JSON.parse(key)[0] === host.id);
     const entries: [string, string][] = local.drafts.filter(([key]: [string, string]) => JSON.parse(key)[0] === host.id);
     for (const key of keys) watched.add(key);
@@ -126,11 +179,16 @@ function saveLocal(host: Computer) {
   clearTimeout(dirtyLocal.get(host));
   dirtyLocal.delete(host);
   const belongs = (key: string) => JSON.parse(key)[0] === host.id;
-  const data = JSON.stringify({
+  const local = {
     device: host.device,
     watched: [...watched].filter(belongs),
     drafts: [...drafts].filter(([key]) => belongs(key)),
-  });
+  };
+  const ownerName = ownerNames.get(host);
+  let data = JSON.stringify({ ...local, ownerName });
+  // Mirror Vault.write's UTF-8 limit. A display cache must never take
+  // space needed by watches, draft edits or delivery transitions.
+  if (ownerName && new TextEncoder().encode(data).byteLength > 131072) data = JSON.stringify(local);
   return vault("writeLocal", host.id, data);
 }
 
@@ -187,10 +245,20 @@ function begin(name: string, previous?: () => void) {
 async function remember(next: Computer[]) {
   await vault("write", "hosts", JSON.stringify(next));
   computers = next;
+  refreshNames();
 }
 
 type Tab = "Attention" | "Threads" | "Reviews" | "Settings";
+type Observation = { review: Review; observed: number; baseline: string };
+// Compare only fields shared by inventory and detail. The selected review
+// also carries a head, refs and other fields absent from inventory.
+function reviewBaseline(pr: Review) {
+  return JSON.stringify([pr.title, pr.checks, pr.lifecycle, pr.review, pr.merge, pr.running, pr.queueState]);
+}
+const reviewKey = (pr: Review) => JSON.stringify([pr.provider, pr.org, pr.repo, pr.number]);
+
 type Owner = {
+  observations: Map<string, Observation>;
   host: Computer;
   state: "Connecting" | "Live" | "Offline" | "Sign in" | "Identity changed" | "Storage unavailable" | "Stale";
   items: Map<string, Work>;
@@ -222,13 +290,15 @@ function home() {
   }
   const signal = begin(tab);
   let selection = "";
-  const owners: Owner[] = computers.map(host => ({ host, state: "Connecting", items: new Map() }));
+  let picker: HTMLSelectElement | undefined;
+  const owners: Owner[] = computers.map(host => ({ host, state: "Connecting", items: new Map(), observations: new Map() }));
   const byHost = new Map(owners.map(owner => [owner.host, owner]));
   const mounted = new Map<string, HTMLElement>();
   const versions = new WeakMap<HTMLElement, string>();
   let selectionId = 0;
+  let detail: { owner: Owner; viewer: Viewer; item: Work; key: string; baseline: string } | undefined;
   const reviewRows = new Map<string, HTMLButtonElement>();
-  const reviewVersions = new WeakMap<Review, { key: string; signature: string }>();
+  const reviewVersions = new WeakMap<Review, { key: string; signature: string; displayed: Review }>();
   const threadVersions = new WeakMap<Work, string>();
   // Tick only the timestamp text. Keep focus and the current page intact.
   function refreshAges() {
@@ -245,6 +315,7 @@ function home() {
   refresh.onclick = home;
   for (const node of tabs.querySelectorAll("button")) {
     node.onclick = () => {
+      if (detail) leaveReview();
       tab = node.textContent as Tab;
       scope = "All";
       filter = "";
@@ -253,8 +324,74 @@ function home() {
     };
   }
 
+  function leaveReview() {
+    detail = undefined;
+    selectionId++;
+    document.body.classList.add("dashboard");
+    tabs.hidden = refresh.hidden = false;
+    back.hidden = true;
+    back.onclick = null;
+  }
+
+  async function checkReview(owner: Owner, item: Work, pr: Review) {
+    const viewer = owner.viewer;
+    if (!viewer) return;
+    const key = reviewKey(pr);
+    const request = ++selectionId;
+    const link = owner.items.get(route(owner.host, item))?.reviews.find(review => reviewKey(review) === key);
+    if (!link) return;
+    const baseline = reviewBaseline(link);
+    detail = { owner, viewer, item, key, baseline };
+    const current = () => request === selectionId && !signal.aborted && viewer === owner.viewer;
+    const previous = owner.observations.get(key);
+    const show = (selected: Work, review: Review, state: Verification, observed?: number) => {
+      reviewDetail(selected, review, state, observed, () => { leaveReview(); render(); },
+        viewer.navigation === 4 && state !== "checking" ? () => void checkReview(owner, selected, review) : undefined);
+    };
+    const verifying = viewer.navigation === 4;
+    show(item, previous?.review ?? pr, verifying ? "checking" : "reading", previous?.observed);
+    try {
+      const result = await selectedReview(viewer, item, pr);
+      if (!current()) return;
+      const selected = result && work(owner.host, result.row);
+      const match = selected?.reviews.find(link => reviewKey(link) === key);
+      if (!result || !selected || !match) {
+        owner.observations.delete(key);
+        const id = route(owner.host, item);
+        const currentItem = owner.items.get(id);
+        if (currentItem) owner.items.set(id, {
+          ...currentItem, reviews: currentItem.reviews.filter(link => reviewKey(link) !== key),
+        });
+        leaveReview();
+        render();
+        status.textContent = "Review changed · Refresh";
+        return;
+      }
+      if (result.observed && (!previous || result.observed > previous.observed)) {
+        // Store a whole observation. Never combine checks with a different head.
+        if (owner.observations.size >= 100 && !previous) {
+          owner.observations.delete(owner.observations.keys().next().value!);
+        }
+        owner.observations.set(key, { review: match, observed: result.observed, baseline });
+        show(selected, match, "checked", result.observed);
+      } else {
+        show(selected, previous?.review ?? match, verifying ? "failed" : "unknown", previous?.observed);
+      }
+    } catch {
+      if (current()) show(item, previous?.review ?? pr, verifying ? "failed" : "unavailable", previous?.observed);
+    }
+  }
+
   function render() {
     if (signal.aborted) return;
+    if (detail) {
+      const { owner, viewer, item, key } = detail;
+      const live = owner.items.get(route(item.host, item));
+      const link = live?.reviews.find(review => reviewKey(review) === key);
+      if (owner.viewer === viewer && link && reviewBaseline(link) === detail.baseline) return;
+      owner.observations.delete(key);
+      leaveReview();
+    }
     title.textContent = tab;
     for (const node of tabs.querySelectorAll("button")) {
       if (node.textContent === tab) node.setAttribute("aria-current", "page");
@@ -263,7 +400,7 @@ function home() {
     const live = owners.filter(owner => owner.state === "Live");
     const problems = owners.filter(owner => owner.state !== "Live");
     const overview = live.length + (live.length === 1 ? " computer live" : " computers live");
-    const message = [overview, ...problems.map(owner => owner.host.label + " · " + owner.state
+    const message = [overview, ...problems.map(owner => displayName(owner.host) + " · " + owner.state
       + (owner.updated ? " · last update " + age(owner.updated) : ""))].join("   ·   ");
     if (status.textContent !== message) status.textContent = message;
     const items = all();
@@ -283,29 +420,36 @@ function home() {
       filters.hidden = true;
       return;
     }
-    let picker: HTMLSelectElement | undefined;
-    if (owners.length > 1) {
+    if (owners.length > 1 && !picker) {
       const select = element("select", "");
       select.setAttribute("aria-label", "Filter by computer");
       select.append(new window.Option("All computers", ""));
-      for (const { host } of owners) select.append(new window.Option(host.label, host.id));
+      for (const { host } of owners) select.append(new window.Option(displayName(host), host.id));
       select.value = filter;
       select.onchange = () => { filter = select.value; render(); };
       picker = select;
+    } else if (picker) {
+      if (picker.value !== filter) picker.value = filter;
+      // The owner order is fixed for the lifetime of this dashboard.
+      for (const [index, owner] of owners.entries()) {
+        const option = picker.options[index + 1];
+        const name = displayName(owner.host);
+        if (option.text !== name) option.text = name;
+      }
     }
     for (const owner of pending) {
       const item = owner.pending!;
-      nodes.push(button("Check delivery · " + owner.host.label + " · " + item.thread.title,
+      nodes.push(button("Check delivery · " + displayName(owner.host) + " · " + item.thread.title,
         () => connect(owner.host, item.thread), "notice"));
     }
     for (const owner of problems) {
-      if (owner.state === "Sign in") nodes.push(button("Sign in · " + owner.host.label, () => connect(owner.host), "notice"));
+      if (owner.state === "Sign in") nodes.push(button("Sign in · " + displayName(owner.host), () => connect(owner.host), "notice"));
     }
     const included = owners.filter(owner => !filter || filter === owner.host.id);
     for (const owner of included) {
       if (owner.coverage) {
         const warning = owner.coverage === "checking" ? "Providers are still updating." : "Some providers are unavailable.";
-        nodes.push(element("p", owner.host.label + " · " + warning));
+        nodes.push(element("p", displayName(owner.host) + " · " + warning));
       }
     }
     const ids = new Set<string>(), duplicates = new Set<string>();
@@ -320,7 +464,7 @@ function home() {
       // Don't replace every retained focus target just to add that label.
       const owner = byHost.get(item.host)!;
       const label = duplicates.has(item.id) || filter || (owner.state !== "Live" && !owner.paged)
-        ? item.host.label : "";
+        ? displayName(item.host) : "";
       let version = threadVersions.get(item);
       if (!version) {
         version = JSON.stringify([item.title, item.state, item.project, item.updated, item.summary, item.unread]);
@@ -362,50 +506,38 @@ function home() {
       choices(["All", "Needs action"]);
       const seen = new Set<string>();
       for (const item of visible) {
-        for (const pr of item.reviews) {
+        const owner = byHost.get(item.host)!;
+        for (const link of item.reviews) {
+          const observation = owner.observations.get(reviewKey(link));
+          const pr = observation?.review ?? link;
           const needsAction = pr.checks === "failing" || pr.merge === "conflicting"
             || pr.queueState === "removed" || pr.queueState === "unmergeable";
           if (scope !== "All" && (!needsAction || pr.lifecycle === "closed" || pr.lifecycle === "merged")) continue;
           // Each projection owns fresh review objects. Cache the comparison
           // across appends, including the head and the linked thread route.
-          let version = reviewVersions.get(pr);
-          if (!version) {
+          let version = reviewVersions.get(link);
+          if (version?.displayed !== pr) {
             version = {
+              displayed: pr,
               key: JSON.stringify([item.host.id, pr.provider, pr.org, pr.repo, pr.number]),
-              signature: JSON.stringify([item.backend, item.id, item.title, pr]),
+              signature: JSON.stringify([item.backend, item.id, item.title, pr, observation?.observed]),
             };
-            reviewVersions.set(pr, version);
+            reviewVersions.set(link, version);
           }
           const { key, signature } = version;
           if (seen.has(key)) continue;
           seen.add(key);
           let row = reviewRows.get(key);
           if (!row || versions.get(row) !== signature) {
-            const owner = byHost.get(item.host)!;
-            row = button(pr.title || item.title, async () => {
-              const viewer = owner.viewer;
-              if (!viewer) return;
-              const request = ++selectionId;
-              const current = () => request === selectionId && !signal.aborted && row?.isConnected && viewer === owner.viewer;
-              status.textContent = "Reading review…";
-              try {
-                const selected = work(owner.host, await selectedRow(viewer, item, "summary"));
-                if (!current()) return;
-                const match = selected.reviews.find(link => link.provider === pr.provider && link.org === pr.org
-                  && link.repo === pr.repo && link.number === pr.number);
-                if (!match) { status.textContent = "Review changed · Refresh"; return; }
-                reviewDetail(selected, match);
-              } catch {
-                if (current()) status.textContent = "Review unavailable · Try again";
-              }
-            }, "review");
-            row.append(element("small", repository(pr)), element("small", reviewStatus(pr)));
+            row = button(pr.title || item.title, () => void checkReview(owner, item, pr), "review");
+            row.append(element("small", repository(pr)), element("small", reviewStatus(pr)),
+              element("small", checkedAt(observation?.observed)));
             versions.set(row, signature);
             reviewRows.set(key, row);
           }
           nodes.push(row);
         }
-        if (item.omitted > 0) nodes.push(element("small", item.title + " · " + item.omitted + " more on " + item.host.label));
+        if (item.omitted > 0) nodes.push(element("small", item.title + " · " + item.omitted + " more on " + displayName(item.host)));
       }
       for (const key of reviewRows.keys()) if (!seen.has(key)) reviewRows.delete(key);
     }
@@ -416,11 +548,11 @@ function home() {
     }
     for (const owner of included) {
       if (owner.refreshPending) {
-        const reload = button("New activity · Refresh " + owner.host.label, () => void owner.load?.(), "notice");
+        const reload = button("New activity · Refresh " + displayName(owner.host), () => void owner.load?.(), "notice");
         reload.disabled = !!owner.busy;
         nodes.push(reload);
       } else if (owner.next) {
-        const more = button("More threads · " + owner.host.label, () => void owner.load?.(owner.next));
+        const more = button("More threads · " + displayName(owner.host), () => void owner.load?.(owner.next));
         more.disabled = !!owner.busy;
         nodes.push(more);
       }
@@ -494,15 +626,39 @@ function checks(pr: Review) {
 }
 
 function reviewStatus(pr: Review) {
-  return [pr.lifecycle, pr.review.replaceAll("_", " "), pr.merge, "Checks · " + checks(pr), pr.queue]
+  return [pr.lifecycle, pr.review.replaceAll("_", " "), pr.lifecycle === "open" ? pr.merge : "",
+    (pr.kind === "gitlab" ? "Pipeline · " : "Checks · ") + checks(pr), pr.queue]
     .filter(Boolean).join(" · ");
 }
 
-function reviewDetail(item: Work, pr: Review) {
-  begin("Review", home);
-  rejoin = home;
+function checkedAt(observed?: number) {
+  return observed ? "Last checked " + new Date(observed).toLocaleString() : "Last check unknown";
+}
+
+type Verification = "checking" | "checked" | "failed" | "reading" | "unavailable" | "unknown";
+
+function reviewDetail(item: Work, pr: Review, state: Verification, observed: number | undefined,
+  close: () => void, retry?: () => void) {
+  // Keep the authenticated dashboard session alive. Its disconnect or
+  // removal of the attachment immediately dismisses this detail.
+  content.replaceChildren();
+  content.scrollTop = 0;
+  document.body.classList.remove("dashboard");
+  tabs.hidden = filters.hidden = refresh.hidden = true;
+  title.textContent = "Review";
+  back.hidden = false;
+  back.onclick = close;
   back.textContent = "‹ Reviews";
-  status.textContent = item.host.label + " · Snapshot " + new Date().toLocaleTimeString();
+  const forge = pr.kind === "gitlab" ? "GitLab" : pr.kind === "github" ? "GitHub" : "forge";
+  const messages: Record<Verification, string> = {
+    reading: "Reading saved review…",
+    unavailable: "Couldn’t read saved review",
+    checking: "Checking with " + forge + "…",
+    failed: "Couldn’t verify with " + forge,
+    checked: pr.lifecycle + " on " + forge,
+    unknown: "",
+  };
+  status.textContent = [displayName(item.host), messages[state]].filter(Boolean).join(" · ");
   const kind = pr.kind === "gitlab" ? "GitLab MR" : pr.kind === "github" ? "GitHub PR" : "Review";
   const summary = element("section", "", "facts");
   const add = (label: string, value: string | undefined, mono = false) => {
@@ -512,15 +668,17 @@ function reviewDetail(item: Work, pr: Review) {
     summary.append(field);
   };
   add("State", [pr.lifecycle, pr.review.replaceAll("_", " ")].filter(Boolean).join(" · "));
-  add("Checks", checks(pr));
+  add(pr.kind === "gitlab" ? "Pipeline" : "Checks", checks(pr));
   add("Changes", pr.changes);
   add("Head", [pr.head, pr.sha].filter(Boolean).join(" · "), true);
   add("Base", [pr.base, pr.baseSha].filter(Boolean).join(" · "), true);
-  add("Mergeability", pr.merge);
+  if (pr.lifecycle === "open") add("Mergeability", pr.merge);
   add("Queue", pr.queue);
-  add("Repository merge methods", pr.methods);
+  if (pr.lifecycle === "open") add("Repository merge methods", pr.methods);
   content.append(element("h2", kind), element("h1", pr.title || item.title),
-    element("p", repository(pr)), summary, element("h2", "Thread"),
+    element("p", repository(pr)), element("p", checkedAt(observed)));
+  if (retry) content.append(button(state === "failed" ? "Try again" : "Check now", retry));
+  content.append(summary, element("h2", "Thread"),
     button(item.title + " ›", () => connect(item.host,
       { id: item.id, title: item.title, backend: item.backend }), "notice"));
 }
@@ -544,6 +702,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
       owner.busy = owner.paged = owner.refreshPending = false;
       owner.coverage = undefined;
       owner.items.clear();
+      owner.observations.clear();
       owner.state = state;
       socket.close();
       render();
@@ -580,12 +739,30 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
         check(Array.isArray(rows));
         const incoming = rows.map(row => work(host, row));
         const metadata = page.get(10);
+        const name = metadata instanceof Map && (owner.viewer.navigation ?? 0) >= 3 ? safeName(metadata.get(2)) : undefined;
+        if (name !== ownerNames.get(host)) {
+          if (name) ownerNames.set(host, name);
+          else ownerNames.delete(host);
+          refreshNames();
+          void saveLocal(host).catch(storageFailure);
+        }
         const coverage = metadata instanceof Map ? metadata.get(1) : undefined;
         owner.coverage = coverage === "checking" || coverage === "degraded" ? coverage : undefined;
         if (!cursor) owner.items.clear();
         owner.paged = !!cursor;
         owner.refreshPending = false;
-        for (const item of incoming) owner.items.set(route(host, item), item);
+        for (const item of incoming) {
+          // Replaying the inventory that preceded a check cannot supersede
+          // it. A changed live status invalidates the whole dated result.
+          if (owner.observations.size) {
+            for (const link of item.reviews) {
+              const key = reviewKey(link);
+              const prior = owner.observations.get(key);
+              if (prior && prior.baseline !== reviewBaseline(link)) owner.observations.delete(key);
+            }
+          }
+          owner.items.set(route(host, item), item);
+        }
         owner.next = page.get(7) as Cursor | undefined;
         owner.state = "Live";
         owner.updated = Date.now();
@@ -633,7 +810,11 @@ function settings(owners: Owner[], signal: AbortSignal) {
   if (content.querySelector("#pairing")) {
     for (const owner of owners) {
       const label = byId("computer-" + owner.host.id);
-      if (label) label.textContent = connectionInfo(owner);
+      if (label) {
+        label.textContent = connectionInfo(owner);
+        const name = label.previousElementSibling;
+        if (name) name.textContent = displayName(owner.host);
+      }
     }
     return;
   }
@@ -642,7 +823,7 @@ function settings(owners: Owner[], signal: AbortSignal) {
   for (const owner of owners) {
     const host = owner.host;
     const row = element("div", "", "row");
-    const choose = button(host.label, () => {
+    const choose = button("", () => {
       if (owner.state === "Sign in") connect(host);
       else {
         tab = "Threads";
@@ -653,8 +834,8 @@ function settings(owners: Owner[], signal: AbortSignal) {
     });
     const info = element("small", connectionInfo(owner));
     info.id = "computer-" + host.id;
-    choose.append(info);
-    choose.append(element("small", host.device.slice(0, 8) + " · " + host.hostname));
+    const details = host.hostname + " · Key " + host.key.slice(0, 6) + " · Phone " + host.device.slice(0, 8);
+    choose.append(element("span", displayName(host)), info, element("small", details));
     const forget = async () => {
       await remember(computers.filter(item => item.id !== host.id));
       await vault("forget", host.id);
@@ -664,7 +845,7 @@ function settings(owners: Owner[], signal: AbortSignal) {
       if (!signal.aborted) home();
     };
     const remove = button("Forget", () => {
-      row.replaceChildren(button("Cancel", home),
+      row.replaceChildren(element("p", displayName(host) + " · " + details), button("Cancel", home),
         button("Forget and clear drafts, watches and pending reply", () => void forget().catch(storageFailure)));
     });
     row.append(choose, remove);
@@ -674,7 +855,8 @@ function settings(owners: Owner[], signal: AbortSignal) {
 }
 
 function connectionInfo(owner: Owner) {
-  return owner.state + (owner.viewer ? ((owner.viewer.scopes & 7) === 7 ? " · Read and reply" : " · Read only") : "");
+  const hint = owner.viewer?.navigation === 2 ? " · Update PwrAgent on this computer for current names" : "";
+  return owner.state + hint + (owner.viewer ? ((owner.viewer.scopes & 7) === 7 ? " · Read and reply" : " · Read only") : "");
 }
 
 function invitation() {
@@ -694,6 +876,7 @@ function storageFailure() {
 
 const loaded = vault("read", "hosts").then(value => {
   computers = JSON.parse(value || "[]") as Computer[];
+  refreshNames();
   home();
 });
 void loaded.catch(storageFailure);
@@ -715,11 +898,11 @@ window.pairPhone = async link => {
     const previous = computers.find(item => item.id === id);
     if (previous && (previous.key !== key || previous.hostname !== hostname || previous.team !== team)) {
       begin("Identity changed", home);
-      content.append(element("h1", previous.label), element("p", "The saved key or Access address differs. Verify this change on the computer before forgetting it and pairing again."));
+      content.append(element("h1", displayName(previous)), element("p", "The saved key or Access address differs. Verify this change on the computer before forgetting it and pairing again."));
       return;
     }
     check(!!previous || computers.length < 32);
-    const label = get("name").slice(0, 64) || hostname;
+    const label = safeName(get("name")) ?? "Computer";
     const signal = begin("Pair computer", home);
     const pair = async () => {
       const device = token(await vault("public", id));
@@ -734,7 +917,7 @@ window.pairPhone = async link => {
       const host = { id, key, hostname, team, device, label, protocol: 3, provisioned: true };
       connect(host, undefined, { expires, nonce, code });
     };
-    content.append(element("h1", label), element("p", hostname),
+    content.append(element("h1", hostname), element("p", "Pairing with " + label),
       element("p", "Sign in through Cloudflare Access, then compare the code on both screens."),
       button("Sign in and pair", () => void pair().catch(storageFailure), "primary"));
   } catch {
@@ -743,7 +926,7 @@ window.pairPhone = async link => {
 };
 
 function connect(host: Computer, selected?: Thread, invite?: { expires: number; nonce: string; code: string }) {
-  const signal = begin(selected?.title ?? host.label, home);
+  const signal = begin(selected?.title ?? displayName(host), home);
   if (selected) back.textContent = "‹ " + tab;
   else back.textContent = "Back";
   let viewer: Viewer | undefined;
@@ -785,7 +968,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     element("p", "Approve this iPhone only if the codes match."));
   signal.addEventListener("abort", () => { clearTimeout(retry); clearTimeout(update); });
   rejoin = () => connect(host, selected, pairing);
-  const online = () => { status.textContent = "Encrypted · " + host.label; };
+  const online = () => { status.textContent = "Encrypted · " + displayName(host); };
 
   function showPending(outcome?: "failed" | "cancelled") {
     if (!pending) return;
@@ -968,7 +1151,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       else content.scrollTop = top;
       if (!footer.hidden && pending && same(pending.thread)) void checkDelivery();
       if (stale) status.textContent = "New activity · Refresh for latest";
-      else if (footer.hidden) status.textContent = "Read only · " + host.label;
+      else if (footer.hidden) status.textContent = "Read only · " + displayName(host);
       else online();
     } catch {
       if (!signal.aborted && version === revision) {

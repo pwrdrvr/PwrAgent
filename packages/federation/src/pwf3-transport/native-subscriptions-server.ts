@@ -101,7 +101,7 @@ export class NativeSubscriptionServer {
     const method = subscriptionMethod(topic);
     const request = validatePwf3Request(method, params) as SubscriptionOpen;
     const { subId, scope, resume, route } = request;
-    const op = getPwf3Operation(method, topic)!.resolve(params);
+    const op = getPwf3Operation(method, topic)!.resolve(params, session.profiles?.get(1));
     const required = op.requiredGrantScopes;
     const { localId } = this.policy;
     const owner = route?.destination ?? localId;
@@ -189,7 +189,7 @@ export class NativeSubscriptionServer {
     const send = (type: number, value: DetCbor) => {
       if (!check()) return;
       try {
-        if (type === EVENT_BATCH) validatePwf3StreamItem(method, params, value, session.features);
+        if (type === EVENT_BATCH) validatePwf3StreamItem(method, params, value, session.features, session.profiles?.get(1));
         const reply = eventFrame(type, value);
         if (reply.payload.length > 65536) return reset(E.ERR_ITEM_TOO_LARGE);
         if (type === SUB_RESET) {
