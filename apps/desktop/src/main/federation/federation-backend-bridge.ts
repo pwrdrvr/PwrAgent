@@ -1,7 +1,7 @@
 import { Pwf3Engine } from "./pwf3-thread-engine";
 import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { FederationCoordinator, type FederationProtocolEngine } from "./federation-coordinator";
-import { LegacyV2Engine, registerLegacyThreads, type EnvelopeAuthority } from "./legacy-thread-engine";
+import { singleFlightRpcKey, LegacyV2Engine, registerLegacyThreads, type EnvelopeAuthority } from "./legacy-thread-engine";
 import type { CommandTag, Dispatch, DomainRead, Lookup, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
@@ -1522,6 +1522,7 @@ export const REMOTE_PROJECT_METHODS = {
 export function registerFederationBackendHandlers(params: {
   ownerHost?: () => ReturnType<typeof ownerCapabilities>;
   envelopeAuthority?: EnvelopeAuthority;
+  sidebarAuthority?: (request: FederationRequestEnvelope, peer: string) => (() => boolean) | undefined;
   router: FederationRouter;
   backend: FederationBackendOperations;
   remoteProjects?: (source: FederationInstanceId, action: RemoteProjectAction, input: unknown) => Promise<RemoteProjectResult>;
@@ -3062,17 +3063,6 @@ export function registerFederationBackendHandlers(params: {
   }
 }
 
-function singleFlightRpcKey(method: string, params: unknown): string {
-  return JSON.stringify([method, params], (key, value: unknown) => {
-    if (key === "deadlineAt" || key === "diagnostic") return undefined;
-    return value && typeof value === "object" && !Array.isArray(value)
-      ? Object.fromEntries(
-          Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)),
-        )
-      : value;
-  });
-}
-
 // Keep the discriminant correlated with the selector, target and typed
 // input. Outpost-only operations never belong to the desktop surface.
 export type DesktopCommand = {
@@ -3080,6 +3070,8 @@ export type DesktopCommand = {
 }[Exclude<CommandTag, `outpost.${string}`>];
 
 export interface DesktopDomainClient {
+  peer?: string;
+  navigation?: import("./pwf3-desktop-navigation").Reader;
   read<Q extends DomainRead>(query: Q, signal?: AbortSignal): Promise<QueryResult<Q["tag"]>>;
   dispatch(command: DesktopCommand, signal?: AbortSignal): Promise<Receipt>;
   receipt(lookup: Lookup, signal?: AbortSignal): Promise<Receipt>;
@@ -3099,14 +3091,18 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     private readonly desktop?: () => DesktopDomainClient | undefined,
   ) {}
 
-  protocolEngine(): FederationProtocolEngine {
-    return FederationCoordinator.remote({
+  private engines() {
+    return {
       native: () => {
         const client = this.desktop?.();
-        return client && new Pwf3Engine(client);
+        return client && new Pwf3Engine(client, 100);
       },
       legacy: () => new LegacyV2Engine(this.rpc),
-    });
+    };
+  }
+
+  protocolEngine(): FederationProtocolEngine {
+    return FederationCoordinator.remote(this.engines());
   }
 
   // Resolve for every invocation. A window can survive migration, revocation
@@ -3154,12 +3150,8 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     request: FederationNavigationPageRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<FederationNavigationPageResult> {
-    return await this.rpc.request<FederationNavigationPageResult>({
-      method: FEDERATION_BACKEND_METHODS.getNavigationQueryPage,
-      params: request,
-      singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.getNavigationQueryPage, request),
-      ...rpcOptions,
-    });
+    const engine = FederationCoordinator.sidebar(request, this.engines());
+    return engine.sidebar(request, rpcOptions);
   }
 
   async releaseNavigationAttentionView(request: NavigationAttentionViewReleaseRequest, rpcOptions?: FederationRpcRequestOptions): Promise<void> {

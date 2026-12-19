@@ -1,3 +1,4 @@
+import type { SidebarContext } from "@pwragent/owner-core/owner-capabilities";
 import type { FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
 import type {
   NavigationLaunchpadConfigRequest,
@@ -18,6 +19,7 @@ import { FederationNavigationPageDeltas } from "./federation-navigation-page-del
 export type NavigationBackendRequestOptions = FederationRpcRequestOptions & {
   /** Native transport demand. Never read from a request's serialized params. */
   localConsumerId?: string;
+  sidebarContext?: SidebarContext;
 };
 
 export type NavigationBackendOperations = {
@@ -31,6 +33,7 @@ export type NavigationBackendOperations = {
 export function registerNavigationBackendHandlers(params: {
   router: FederationRouter;
   backend: NavigationBackendOperations;
+  sidebarAuthority?: (envelope: FederationRequestEnvelope, peer: string) => (() => boolean) | undefined;
   localContext?: (envelope: FederationRequestEnvelope) => { consumerId: string } | undefined;
 }): void {
   const options = (envelope: FederationRequestEnvelope): NavigationBackendRequestOptions => {
@@ -49,16 +52,38 @@ export function registerNavigationBackendHandlers(params: {
         throw new Error("Viewer navigation inventory is available only on its local machine.");
       }
       const connection = sourcePeerId && params.router.getConnection(sourcePeerId);
+      const access = options(envelope);
+      if (!params.localContext && request.consumer === "main-sidebar") {
+        if (!sourcePeerId || !connection) throw new Error("Missing sidebar connection");
+        const principal = envelope.sourceInstanceId;
+        const session = params.sidebarAuthority?.(envelope, sourcePeerId);
+        access.sidebarContext = {
+          owner: params.router.localInstanceId, principal, deadlineAt: envelope.deadlineAt,
+          route: principal === sourcePeerId ? [principal] : [principal, sourcePeerId],
+          current: () => ({
+            navigation: params.router.getConnection(sourcePeerId) === connection
+              && params.router.authenticatesOrigin(envelope, sourcePeerId) && connection.capabilities.includes("thread_navigation")
+              && (session ? session() : connection.wireVersion !== 3),
+            git: true, // Legacy navigation has no separate Git projection grant.
+          }),
+        };
+      }
+      const read = async (query: NavigationQueryRequest) => {
+        const page = await params.backend.getNavigationQueryPage!(query, access);
+        // Coalesced readers can have different session lifetimes.
+        if (access.sidebarContext && !access.sidebarContext.current().navigation) throw new Error("Sidebar permission withdrawn");
+        return page;
+      };
       if (connection && !params.localContext && request.consumer === "main-sidebar" && typeof ownerPageBase === "string"
         && ownerPageBase.length <= 128 && connection.capabilities.includes("navigation_page_deltas_v1")) {
         // A viewer without a token may still hold a complete page that filled the byte budget.
-        const page = await params.backend.getNavigationQueryPage!({ ...request,
+        const page = await read({ ...request,
           completeBaselineRevision: ownerPageBase === "" ? request.completeBaselineRevision : undefined,
-          retainedRange: undefined, windowPageBase: undefined }, options(envelope));
+          retainedRange: undefined, windowPageBase: undefined });
         if (page.unchanged) return page;
         return deltas.encode(envelope.sourceInstanceId, connection, { ...request, ownerPageBase }, page);
       }
-      return params.backend.getNavigationQueryPage!(request, options(envelope));
+      return read(request);
     });
   }
   if (params.backend.getNavigationSelectedDetail) {

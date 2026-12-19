@@ -1,6 +1,7 @@
 import { describe, detail } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DescribeRequest, DescribeResult } from "../../shared/pwf3-navigation";
+import { admittedCollectionPage } from "@pwragent/federation/pwf3-navigation/rpc";
 import { body, readRequest, responseMap } from "@pwragent/federation/pwf3-navigation/wire";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { WireErrorCode, type CollectionRead, type CollectionResponse, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
@@ -26,7 +27,7 @@ export async function readRemoteCollectionIpc(bytes: Uint8Array,
   read: (request: CollectionRead) => Promise<Pwf3IpcResult<CollectionResponse>>): Promise<Pwf3IpcResult<Uint8Array>> {
   try {
     const result = await read(readRequest(body(bytes)));
-    return result.ok ? { ok: true, value: new Uint8Array(encodeCbor(responseMap(result.value))) } : result;
+    return result.ok ? { ok: true, value: new Uint8Array(admittedCollectionPage(result.value) ?? encodeCbor(responseMap(result.value))) } : result;
   } catch (error) {
     return navigationIpcFailure(error instanceof RangeError ? { code: WireErrorCode.ERR_INVALID_REQUEST } : error);
   }

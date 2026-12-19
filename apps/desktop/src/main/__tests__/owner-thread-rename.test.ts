@@ -1,47 +1,13 @@
 import { expect, it, vi } from "vitest";
-import { FEDERATION_BACKEND_METHOD_CAPABILITIES } from "@pwragent/federation/federation-backend-methods";
-import { FederationRouter } from "@pwragent/federation/federation-router";
-import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import { ThreadNamingLifecycle } from "@pwragent/owner-core/thread-naming-lifecycle";
-import type { FederationCapability, FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
+import type { FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 import type { RenameThreadRequest } from "@pwragent/shared/contracts/normalized-app-server";
 import { Pwf3GrantScope, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { localEngine, ownerCapabilities } from "../app-server/owner-capabilities";
-import { FederationRemoteBackendClient } from "../federation/federation-backend-bridge";
 import { FederationCoordinator } from "../federation/federation-coordinator";
-import { registerLegacyThreads } from "../federation/legacy-thread-engine";
-import { network } from "./helpers/pwf3-desktop-network";
+import { legacyClient, network } from "./helpers/pwf3-desktop-network";
 
 const thread = { backend: "codex", threadId: "t" } as const;
-type Graph = Awaited<ReturnType<typeof network>>;
-
-function legacyClient({ owner, last, gateway }: Graph, embedded: boolean) {
-  const sourcePeerId = gateway ? "gateway" : "viewer";
-  const router = new FederationRouter({
-    localInstanceId: "owner", trustedRelayPeerId: "gateway",
-    methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
-    authorizeRequest: owner.engine.authorizeEnvelope,
-  });
-  const capabilities: FederationCapability[] = ["turn_control"];
-  const deliver = (envelope: FederationProtocolEnvelope) => {
-    void router.routeEnvelope({ envelope, sourcePeerId });
-  };
-  const rpc = new FederationRpcEndpoint({
-    localInstanceId: "viewer", remoteInstanceId: "owner",
-    sendEnvelope(envelope) {
-      const request = gateway ? { ...envelope, hopCount: 1 } : envelope;
-      if (!embedded) return deliver(request);
-      owner.receiveEnvelope.mockImplementationOnce(deliver);
-      last.transport.sendEnvelope(request);
-    },
-  });
-  router.registerConnection({
-    peerId: sourcePeerId, capabilities, wireVersion: embedded ? 3 : 1,
-    sendEnvelope: envelope => { rpc.receiveEnvelope(envelope); },
-  });
-  registerLegacyThreads(router, () => ownerCapabilities(owner.desktop.registry), owner.engine.envelopeAuthority);
-  return { engine: new FederationRemoteBackendClient(rpc), capabilities, router };
-}
 
 it.each([false, true])("applies the same conditional rename and publishes once across owner engines (gateway %s)", async routed => {
   const graph = await network(routed);

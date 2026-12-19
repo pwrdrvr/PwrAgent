@@ -1,3 +1,5 @@
+import { admittedCollectionPage } from "@pwragent/federation/pwf3-navigation/rpc";
+import { recordSidebarAdmission } from "./sidebar-admission";
 import { navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
 import { isAppServerBackendKind, type NavigationQueryPage, type NavigationQueryRequest,
   type NavigationQueueProjection, type NavigationQueueProjectionRequest, type NavigationRow,
@@ -11,7 +13,7 @@ import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema
 import type { Pwf3NavigationBridge } from "./pwf3-navigation-bridge";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
 
-type Reader = Pick<Pwf3NavigationBridge, "read" | "describe">;
+export type Reader = Pick<Pwf3NavigationBridge, "read" | "describe">;
 
 function reject(code: E = E.ERR_INVALID_REQUEST): never {
   throw Object.assign(new Error("Invalid PWF3 navigation read"), { code });
@@ -85,6 +87,7 @@ export class Pwf3DesktopNavigation {
     });
     const generation = token(result.collection_rev);
     const page = result.kind === "Page" ? result : undefined;
+    if (page && page.items.length > (request.pageSize ?? 50)) return reject(E.ERR_PROTOCOL_VIOLATION);
     const meta = decodeValue(lensMetadata, result.metadata);
     const entries = (page?.items ?? []).map(item => {
       const { backend, threadId, title, navigation } = decodeValue(fullRow, item);
@@ -96,12 +99,14 @@ export class Pwf3DesktopNavigation {
         placement: parent ? { kind: "child" as const, parent } : { kind: "root" as const, directoryAncestors },
       };
     });
-    return {
+    const resultPage: NavigationQueryPage = {
       protocol: 2, queryKey: navigationQueryKey(request), generation, ownerEpoch: this.peer + "/" + result.resume_epoch,
       countsRevision: generation, ...meta, entries, directories: [],
       complete: !page?.next_cursor, nextCursor: page?.next_cursor && token(page.next_cursor),
       ...(!page && { unchanged: true }),
     };
+    recordSidebarAdmission(resultPage, page && admittedCollectionPage(page)?.byteLength);
+    return resultPage;
   }
 
   async selected(request: NavigationSelectedDetailRequest): Promise<NavigationSelectedDetailResponse> {

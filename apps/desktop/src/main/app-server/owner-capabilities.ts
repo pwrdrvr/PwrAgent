@@ -1,7 +1,22 @@
 import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import type { FederationProtocolEngine } from "../federation/federation-coordinator";
-import { createOwnerCapabilitiesHost, type OwnerCapabilitiesHost } from "@pwragent/owner-core/owner-capabilities";
+import { getDesktopNavigationQueryStore } from "./navigation-query-store";
+import { isExplicitSettledPrRequest, navigationPullRequestProjection } from "./navigation-query-source";
+import { createOwnerCapabilitiesHost, OwnerNavigationService, type SidebarContext, type SidebarSource, type OwnerCapabilitiesHost } from "@pwragent/owner-core/owner-capabilities";
 import type { DesktopBackendRegistry } from "./backend-registry";
+
+export const ownerNavigation = new OwnerNavigationService(({ signal }, request, source) =>
+  getDesktopNavigationQueryStore().readPage({
+    ...source, request, incremental: true,
+    pullRequests: navigationPullRequestProjection({
+      kind: request.query.kind, signal, backgroundValidation: true, backend: request.backend,
+      explicitSettledDemand: isExplicitSettledPrRequest(request),
+    }),
+  }));
+
+export function localSidebarContext(owner: string, signal?: AbortSignal, deadlineAt?: number): SidebarContext {
+  return { owner, principal: owner, route: [owner], signal, deadlineAt, current: () => ({ navigation: true, git: true }) };
+}
 
 type Registry = Pick<DesktopBackendRegistry, "renameThread">;
 const hosts = new WeakMap<Registry, OwnerCapabilitiesHost>();
@@ -11,14 +26,18 @@ const hosts = new WeakMap<Registry, OwnerCapabilitiesHost>();
 export function ownerCapabilities(registry: Registry): OwnerCapabilitiesHost {
   let host = hosts.get(registry);
   if (!host) {
-    host = createOwnerCapabilitiesHost(registry);
+    host = createOwnerCapabilitiesHost(registry, ownerNavigation);
     hosts.set(registry, host);
   }
   return host;
 }
 
-export function localEngine(owner: string, host: OwnerCapabilitiesHost): FederationProtocolEngine {
+export function localEngine(owner: string, host: OwnerCapabilitiesHost, source?: SidebarSource): FederationProtocolEngine {
   return {
+    sidebar: (request, options) => {
+      if (!source) throw new Error("Missing local sidebar source");
+      return host.navigation.sidebar(localSidebarContext(owner, options?.signal, options?.deadlineAt), request, source);
+    },
     renameThread: request => host.threads.rename({
       owner, principal: owner, route: [owner], grants: { renameThread: true },
       threads: decideThreadAuthority({ actor: owner, directAdmin: true, canOperate: true, fullThreadAccess: true }),

@@ -1,3 +1,8 @@
+import { FEDERATION_BACKEND_METHOD_CAPABILITIES } from "@pwragent/federation/federation-backend-methods";
+import { FederationRouter } from "@pwragent/federation/federation-router";
+import { FederationRemoteBackendClient } from "../../federation/federation-backend-bridge";
+import { registerLegacyThreads } from "../../federation/legacy-thread-engine";
+import { ownerCapabilities } from "../../app-server/owner-capabilities";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { createHash, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -203,4 +208,34 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
   }), async response => response);
   resetPwf3Telemetry();
   return { db, reconnect: () => link(viewer, gateway ?? owner), backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
+}
+
+type Graph = Awaited<ReturnType<typeof network>>;
+
+export function legacyClient({ owner, last, gateway }: Graph, embedded: boolean) {
+  const sourcePeerId = gateway ? "gateway" : "viewer";
+  const router = new FederationRouter({
+    localInstanceId: "owner", trustedRelayPeerId: "gateway",
+    methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
+    authorizeRequest: owner.engine.authorizeEnvelope,
+  });
+  const capabilities: FederationCapability[] = ["turn_control"];
+  const deliver = (envelope: FederationProtocolEnvelope) => {
+    void router.routeEnvelope({ envelope, sourcePeerId });
+  };
+  const rpc = new FederationRpcEndpoint({
+    localInstanceId: "viewer", remoteInstanceId: "owner",
+    sendEnvelope(envelope) {
+      const request = gateway ? { ...envelope, hopCount: 1 } : envelope;
+      if (!embedded) return deliver(request);
+      owner.receiveEnvelope.mockImplementationOnce(deliver);
+      last.transport.sendEnvelope(request);
+    },
+  });
+  router.registerConnection({
+    peerId: sourcePeerId, capabilities, wireVersion: embedded ? 3 : 1,
+    sendEnvelope: envelope => { rpc.receiveEnvelope(envelope); },
+  });
+  registerLegacyThreads(router, () => ownerCapabilities(owner.desktop.registry), owner.engine.envelopeAuthority);
+  return { engine: new FederationRemoteBackendClient(rpc), capabilities, router };
 }

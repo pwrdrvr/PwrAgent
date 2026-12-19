@@ -1,3 +1,5 @@
+import { expandNavigationRemoteOwner, navigationPageFits, navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
+import { NAVIGATION_QUERY_MAX_RESULT_BYTES } from "@pwragent/shared/contracts/navigation";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { PassThrough } from "node:stream";
@@ -91,11 +93,12 @@ async function endpoint(local: string, socket?: PassThrough) {
   }, local, originRoot, [], pin => pin)!;
   const grants = ["thread_navigation", "thread_detail"];
   const revoked = new Set<string>();
+  const hop = { grants };
   const app = bindApplication(policy, carrier, {
     permissions: () => ({ remoteShells: true, portForwarding: !!socket }),
     services: () => ({ openRaw: async () => ({ socket, check() {}, close: () => socket?.destroy() }) }),
     pty: () => ({ open: async () => ({ sessionId: "pty", cwd: "/", shell: "sh" }), detachRawOutput() {} }),
-    originRoot, full: () => true, capabilities: () => [...grants], directory: () => [],
+    originRoot, full: () => true, capabilities: () => [...hop.grants], directory: () => [],
     resourceCheckoutProtocol: () => undefined, connected() {}, disconnected() {},
     callbacks: () => ({ onEnvelope() {} }),
     routing: {
@@ -107,7 +110,7 @@ async function endpoint(local: string, socket?: PassThrough) {
     app.dispose();
     rmSync(originRoot, { recursive: true, force: true });
   });
-  return { app, policy, carrier, identity: await carrier.keys.loadOrCreate(), grants, revoked };
+  return { app, policy, carrier, identity: await carrier.keys.loadOrCreate(), grants, hop, revoked };
 }
 
 type Endpoint = Awaited<ReturnType<typeof endpoint>>;
@@ -226,7 +229,7 @@ it("publishes directory changes only on Control", async () => {
   expect(lane3).not.toHaveBeenCalled();
 });
 
-it.each([false, true])("dispatches window reads through the desktop runtime (gateway %s)", async routed => {
+async function desktopWindow(routed: boolean) {
   const { viewer } = await topology(routed);
   const { initializeDesktopFederationRuntime, disposeDesktopFederationRuntime } = await import("../federation/federation-runtime");
   const { initializeDesktopAppServerService, disposeDesktopAppServerService } = await import("../app-server/desktop-app-server-service");
@@ -246,6 +249,36 @@ it.each([false, true])("dispatches window reads through the desktop runtime (gat
     ok: true, value: await ownerNavigationTransport.request(request, consumer!) as T,
   }));
   const target = { scope: "remote", instanceId: "owner" } as const;
+  return { desktop, target };
+}
+
+it("keeps a codec-admitted sidebar page across window IPC and viewer expansion without a smaller second read", async () => {
+  const { desktop, target } = await desktopWindow(true);
+  index.mockClear().mockResolvedValue({ directories: [], threads: Array.from({ length: 100 }, (_, i) => ({
+    id: String(i).padStart(390, "x"), source: "codex", title: '"'.repeat(1000), model: "m".repeat(400), serviceTier: "s".repeat(180),
+    linkedDirectories: [], inbox: { inInbox: true },
+  })) });
+  const frames = vi.spyOn(Session.prototype, "send");
+  const page = await desktop.getNavigationQueryPage({ ...inboxRequest, federationTarget: target, pageSize: 100 }, "large");
+  const replies = frames.mock.calls.map(([frame]) => frame).filter(frame => frame.lane === 2 && frame.frameType === 2);
+  expect(replies[0].payload.length).toBeGreaterThan(240 * 1024);
+  expect(index).toHaveBeenCalledTimes(1);
+  expect(replies).toHaveLength(2);
+  const { remoteOwner, ...rows } = page;
+  expect(Buffer.byteLength(JSON.stringify(rows))).toBeGreaterThan(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+  const expanded = expandNavigationRemoteOwner(structuredClone(page));
+  expect(expanded.entries.at(-1)?.row.ref.ownerInstanceId).toBe(remoteOwner?.instanceId);
+  expect(navigationQueryPageBudgetBytes(expanded)).toBe(replies[0].payload.length - 2);
+  expect(navigationPageFits(expanded, navigationQueryPageBudgetBytes(expanded))).toBe(true);
+  expect(page.entries).toHaveLength(100);
+  const refreshed = await desktop.getNavigationQueryPage({ ...inboxRequest, federationTarget: target, pageSize: 100 }, "large");
+  expect(index).toHaveBeenCalledTimes(2);
+  expect(navigationQueryPageBudgetBytes(refreshed)).toBe(navigationQueryPageBudgetBytes(page));
+  expect(refreshed.entries).toHaveLength(100);
+});
+
+it.each([false, true])("dispatches window reads through the desktop runtime (gateway %s)", async routed => {
+  const { desktop, target } = await desktopWindow(routed);
   const request = { protocol: 2, federationTarget: target, ref: { ...ref, backend: "codex", ownerInstanceId: "owner" } } as const;
   resetPwf3Telemetry();
   const calls = vi.spyOn(Session.prototype, "request");
@@ -409,6 +442,11 @@ it.each([
     const result = await reader.describe({ thread: ref, viewOnly: true }, 1000, client.signal);
     expect(result).toMatchObject({ ok: true, value: { header: { inline: visible ? [expect.anything()] : [] } } });
   }
+  index.mockResolvedValue({ directories: [], threads: [{
+    source: "codex", id: "same", title: "A", linkedDirectories: [link], inbox: { inInbox: true },
+  }] });
+  const page = await new Pwf3DesktopNavigation(reader, "owner").page(inboxRequest);
+  expect(page.entries[0].row.linkedDirectories).toEqual(visible ? [link] : []);
 });
 
 it.each([false, true])("binds unchanged proofs to the composite queue key and lens (gateway %s)", async routed => {
@@ -456,6 +494,15 @@ it.each([false, true])("honors a reverse-only owner grant on native reads (gatew
   expect(snapshotPwf3Telemetry().emissions["federation.envelope"] ?? 0).toBe(0);
 });
 
+it("checks a withdrawn gateway grant before opening the routed sidebar inventory", async () => {
+  const { owner, read } = await topology(true);
+  owner.hop.grants = ["thread_detail"];
+  index.mockClear();
+  const page = await read({ ...list, scope_params: tuple("lens", "full", tuple("inbox")) });
+  expect.soft(page).toMatchObject({ ok: false, error: { code: E.ERR_SCOPE_DENIED } });
+  expect(index).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("withholds a sidebar page when navigation is withdrawn during ranking (gateway %s)", async routed => {
   const { owner, read } = await topology(routed);
   const started = Promise.withResolvers<void>();
@@ -479,7 +526,7 @@ it.each([false, true])("hashes the actual viewer row after projection and Git re
     id: "same", source: "codex", title: "Visible", inbox: { inInbox: false }, linkedDirectories: [],
     primaryGitRepository: "private/repository",
   }] });
-  for (const scope_params of [tuple("lens", "full", tuple("inbox")), tuple("exact", "full", tuple("same", "codex"))]) {
+  for (const scope_params of [null, tuple("lens", "full", tuple("inbox")), tuple("exact", "full", tuple("same", "codex"))]) {
     const page = await read({ ...list, scope_params });
     if (!page.ok || page.value.kind !== "Page") throw new Error("Expected a list page");
     const row = page.value.items[0];
@@ -745,4 +792,33 @@ it.each([3, 4, 5])("drops late TCP bytes and close but rejects a fresh open (fra
   expect(socket.destroyed).toBe(true);
   await new Promise(resolve => setImmediate(resolve));
   expect(client.closeCode).toBe(frameType === 3 ? E.ERR_SCOPE_DENIED : undefined);
+});
+
+it("charges scoped sidebar backing and reuses encoded rows for a warm page", async () => {
+  const { read } = await topology(true);
+  const { retainedPwf3ProjectionBytes } = await import("../app-server/pwf3-collection-service");
+  const cbor = await import("@pwragent/federation/pwf3/cbor");
+  const encode = vi.spyOn(cbor, "encodePageRow");
+  const before = retainedPwf3ProjectionBytes();
+  const request = { ...list, scope_params: tuple("lens", "full", tuple("inbox")) };
+  const first = await read(request);
+  expect(first.ok).toBe(true);
+  expect.soft(retainedPwf3ProjectionBytes()).toBeGreaterThan(before);
+  encode.mockClear();
+  expect(await read(request)).toEqual(first);
+  expect(encode).not.toHaveBeenCalled();
+});
+
+it("shares one ranked inventory across exact sidebar lookups", async () => {
+  const { read } = await topology(true);
+  order.mockClear();
+  for (const backend of ["codex", "claude"]) {
+    const scope_params = tuple("exact", "full", tuple("same", backend));
+    const page = await read({ ...list, scope_params });
+    if (!page.ok || page.value.kind !== "Page") throw new Error("Expected an exact match");
+    expect(page.value.items).toMatchObject([expect.any(Map)]);
+    const item = page.value.items[0];
+    expect(item instanceof Map && item.get(17)).toBe(backend);
+  }
+  expect(order).toHaveBeenCalledOnce();
 });

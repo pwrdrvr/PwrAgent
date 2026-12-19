@@ -1,8 +1,12 @@
 import { isRemoteFederationTarget, type FederationRemoteTarget, type FederationTarget } from "@pwragent/shared/contracts/federation";
+import type { FederationNavigationPageRequest, FederationNavigationPageResult } from "@pwragent/shared/contracts/navigation";
+import type { FederationRpcRequestOptions } from "./federation-rpc";
 import type { RenameThread } from "@pwragent/owner-core/owner-capabilities";
 import type { RenameThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 
 export interface FederationProtocolEngine {
+  sidebar(request: FederationNavigationPageRequest,
+    options?: FederationRpcRequestOptions): Promise<FederationNavigationPageResult>;
   renameThread(request: RenameThread): Promise<RenameThreadResponse>;
 }
 
@@ -14,6 +18,14 @@ export class FederationCoordinator {
     remote(target: FederationRemoteTarget): { protocolEngine(): FederationProtocolEngine };
   }): FederationProtocolEngine {
     return target && isRemoteFederationTarget(target) ? ports.remote(target).protocolEngine() : ports.local();
+  }
+
+  static sidebar(request: FederationNavigationPageRequest, engines: {
+    native(): FederationProtocolEngine | undefined;
+    legacy(): FederationProtocolEngine;
+  }) {
+    return request.consumer === "main-sidebar" && request.query.kind === "lens"
+      ? this.remote(engines) : engines.legacy();
   }
 
   static remote(engines: {

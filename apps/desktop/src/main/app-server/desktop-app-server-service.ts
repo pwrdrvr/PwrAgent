@@ -363,6 +363,7 @@ import { summarizeThreadAgentChange } from "@pwragent/shared/navigation-state";
 import { type PrActivitySnapshot } from "@pwragent/shared/contracts/pr-activity";
 import { isDeepStrictEqual } from "node:util";
 import { RemoteNavigationPageBaselines } from "../federation/remote-navigation-page-baselines";
+import { sidebarAdmission } from "../federation/sidebar-admission";
 import { readRemoteNavigationPageWithinBudget } from "../federation/federation-navigation-query";
 import { OneTimeProfileNotice } from "../notices/one-time-profile-notice";
 import {
@@ -2647,35 +2648,36 @@ class DesktopAppServerService {
       }
       return this.readNavigationQueryPageOnce(request, rpcOptions);
     }
-    // The viewer's additions ride in `remoteOwner` and do not count against
-    // the budget, so the owner's first page fits. See the helper for the rest.
+    if (request.query.kind === "exact" && request.query.resolveFromOwners) {
+      throw new Error("Owner-resolved navigation is available only to this machine's viewer inventory.");
+    }
+    const runtime = getDesktopFederationRuntime();
+    const read = runtime.remoteNavigationReader(request.federationTarget, request, rpcOptions);
+    const negotiated = request.consumer === "main-sidebar"
+      && runtime.remoteTargetSupportsCapability(request.federationTarget, "navigation_page_deltas_v1");
     return readRemoteNavigationPageWithinBudget({
       request,
-      read: (sized) => this.readNavigationQueryPageOnce(sized, rpcOptions),
+      read: async sized => this.readNavigationQueryPageOnce(sized, rpcOptions,
+        await this.remoteNavigationPageBaselines.read(sized, read, negotiated)),
     });
   }
 
   private async readNavigationQueryPageOnce(
     request: NavigationQueryRequest,
     rpcOptions?: { deadlineAt: number; signal: AbortSignal },
+    ownerPage?: NavigationQueryPage,
   ): Promise<NavigationQueryPage> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-      // Owner resolution reads this machine's peers for its own viewer. It must
-      // never become a request this instance sends to an owner.
-      if (request.query.kind === "exact" && request.query.resolveFromOwners) {
-        throw new Error("Owner-resolved navigation is available only to this machine's viewer inventory.");
-      }
+      if (!ownerPage) throw new Error("Missing remote navigation page");
       const target = request.federationTarget;
       const runtime = getDesktopFederationRuntime();
-      const ownerPage = await this.remoteNavigationPageBaselines.read(request, async (ownerRequest) => {
-        const result = await runtime.remoteNavigationOwnerQueryPage(target, ownerRequest, rpcOptions);
-        rpcOptions?.signal.throwIfAborted();
-        return result;
-      }, request.consumer === "main-sidebar" && runtime.remoteTargetSupportsCapability(target, "navigation_page_deltas_v1"));
       rpcOptions?.signal.throwIfAborted();
       // The owner's rows are returned untouched. Everything this viewer adds
       // goes in one block, so the page costs here what it cost its owner.
-      const page: NavigationQueryPage = { ...ownerPage, remoteOwner: runtime.remoteNavigationOwner(target) };
+      const codecBytes = sidebarAdmission(ownerPage)?.bytes;
+      const page: NavigationQueryPage = { ...ownerPage, remoteOwner: {
+        ...runtime.remoteNavigationOwner(target), ...(codecBytes !== undefined && { codecBytes }),
+      } };
       if (request.query.kind === "exact" && request.consumer === "main-sidebar" && !page.unchanged && !page.rangeUnchanged) {
         const instanceId = request.federationTarget.instanceId;
         const snapshots = expandNavigationRemoteOwner(page).entries.flatMap(({ row }) => {
@@ -2736,10 +2738,8 @@ class DesktopAppServerService {
         : page;
     }
     const sidebar = isSidebarDisplayQuery(request);
-    return await getDesktopNavigationQueryStore().readPage({
-      incremental: sidebar,
-      pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal: rpcOptions?.signal, backgroundValidation: sidebar, backend: request.backend,
-        explicitSettledDemand: isExplicitSettledPrRequest(request) }),
+    const source = {
+      scopeKey: request.inventory === "viewer" ? "renderer-viewer" : "renderer-local",
       loadIndex: async () => {
         rpcOptions?.signal.throwIfAborted();
         await awaitStartupProviderCoverage({ query: request.query, consumer: request.consumer, readReason: request.readReason,
@@ -2782,8 +2782,14 @@ class DesktopAppServerService {
         }
         return index;
       },
-      request,
-      scopeKey: request.inventory === "viewer" ? "renderer-viewer" : "renderer-local",
+    };
+    if (sidebar) {
+      return localEngine("local", ownerCapabilities(getDesktopBackendRegistry()), source).sidebar(request, rpcOptions);
+    }
+    return getDesktopNavigationQueryStore().readPage({
+      ...source, request,
+      pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal: rpcOptions?.signal, backgroundValidation: false,
+        backend: request.backend, explicitSettledDemand: isExplicitSettledPrRequest(request) }),
     });
   }
 

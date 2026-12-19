@@ -1,14 +1,26 @@
 import { randomUUID } from "node:crypto";
 import type { RenameThread } from "@pwragent/owner-core/owner-capabilities";
 import type { Dispatch, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
+import type { FederationNavigationPageRequest } from "@pwragent/shared/contracts/navigation";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3DesktopNavigation, type Reader } from "./pwf3-desktop-navigation";
+import type { FederationRpcRequestOptions } from "./federation-rpc";
 import type { FederationProtocolEngine } from "./federation-coordinator";
 
 type RenameCommand = Omit<Extract<Dispatch, { tag: "thread.rename" }>, "owner" | "payloadHash">;
 
 export class Pwf3Engine implements FederationProtocolEngine {
-  constructor(private readonly client: { dispatch(command: RenameCommand): Promise<Receipt> }) {}
+  constructor(private readonly client: { dispatch?(command: RenameCommand): Promise<Receipt>; peer?: string; navigation?: Reader },
+    private readonly defaultPageSize = 50) {}
+
+  async sidebar(request: FederationNavigationPageRequest, options?: FederationRpcRequestOptions) {
+    const { peer, navigation } = this.client;
+    if (!navigation || !peer) throw Object.assign(new Error("Sidebar unavailable"), { code: WireErrorCode.ERR_UPGRADE_REQUIRED });
+    return new Pwf3DesktopNavigation(navigation, peer, options).page({ ...request, pageSize: request.pageSize ?? this.defaultPageSize });
+  }
 
   async renameThread({ backend, threadId, name, expectedName }: RenameThread) {
+    if (!this.client.dispatch) throw Object.assign(new Error("Rename unavailable"), { code: WireErrorCode.ERR_UPGRADE_REQUIRED });
     const result = await this.client.dispatch({
       tag: "thread.rename", requestId: randomUUID(), createdAtMs: BigInt(Date.now()),
       target: { backend, threadId }, typedInput: { title: name, ...(expectedName !== undefined && { expectedName }) },

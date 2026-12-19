@@ -225,8 +225,8 @@ async function openDesktopOwner(options: DesktopOwnerFixtureOptions, signal: Abo
   const registerHandler = router.registerHandler.bind(router);
   router.registerHandler = (method, handler) => {
     if (method.startsWith("backend.")) methods.add(method);
-    registerHandler(method, async envelope => {
-      try { return await handler(envelope); }
+    registerHandler(method, async (envelope, peer, ...rest) => {
+      try { return await handler(envelope, peer, ...rest); }
       catch (error) { throw new Error(`${method}: ${error instanceof Error ? error.stack : String(error)}`); }
     });
   };

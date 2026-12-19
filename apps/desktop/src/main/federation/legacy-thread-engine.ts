@@ -5,10 +5,30 @@ import type { OwnerCapabilitiesHost, OwnerOperationContext, RenameThread } from 
 import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import type { FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
 import type { RenameThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
+import type { FederationNavigationPageRequest, FederationNavigationPageResult } from "@pwragent/shared/contracts/navigation";
+import type { FederationRpcRequestOptions } from "./federation-rpc";
 import type { FederationProtocolEngine } from "./federation-coordinator";
+
+export function singleFlightRpcKey(method: string, params: unknown): string {
+  return JSON.stringify([method, params], (key, value: unknown) => {
+    if (key === "deadlineAt" || key === "diagnostic") return undefined;
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)),
+        )
+      : value;
+  });
+}
 
 export class LegacyV2Engine implements FederationProtocolEngine {
   constructor(private readonly rpc: FederationRpcEndpoint) {}
+
+  sidebar(request: FederationNavigationPageRequest, options?: FederationRpcRequestOptions) {
+    const method = FEDERATION_BACKEND_METHODS.getNavigationQueryPage;
+    return this.rpc.request<FederationNavigationPageResult>({
+      method, params: request, singleFlightKey: singleFlightRpcKey(method, request), ...options,
+    });
+  }
 
   renameThread(request: RenameThread) {
     return this.rpc.request<RenameThreadResponse>({ method: FEDERATION_BACKEND_METHODS.renameThread, params: request });

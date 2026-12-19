@@ -1,3 +1,4 @@
+import { ownerNavigation } from "../app-server/owner-capabilities";
 import { FEDERATION_BACKEND_METHODS } from "@pwragent/federation/federation-backend-methods";
 import type { EnvelopeAuthority } from "./legacy-thread-engine";
 import { hasOriginField } from "./pwf3-thread-authority";
@@ -36,6 +37,7 @@ type Tunnel = Awaited<ReturnType<FederationServices["openRaw"]>>;
 interface Host extends NativeHost {
   connectBridge?: import("@pwragent/federation/pwf3-transport/connect-bridge").ConnectBridge;
   resources?: ResourceHost["resources"];
+  navigationService?: typeof ownerNavigation;
   originRoot: string;
   resourceCheckoutProtocol(peer: string, upstream: boolean): 2 | undefined;
   todos: AuthorizedInventory["todos"];
@@ -98,19 +100,22 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     return state;
   };
   async function forward<T>(session: Session, started: number, { target, path, effectiveScopeMask }: CollectionRoute, budget: number,
-    requiresDetail: boolean, serve: (navigation: Pwf3NavigationBridge, source: string, owner: LiveCollections) => Promise<Pwf3IpcResult<T>>,
+    operation: Pwf3CollectionId | "thread.describe", serve: (navigation: Pwf3NavigationBridge, source: string, owner: LiveCollections) => Promise<Pwf3IpcResult<T>>,
     send: (next: Session, remaining: number, route: CollectionRoute) => Promise<Pwf3IpcResult<T>>) {
     const routing = host.routing;
     const from = session.peer!;
     const source = path[0];
     const reject = () => failure(WireErrorCode.ERR_SCOPE_DENIED);
     if (!routing || byPeer.get(session.peer!) !== session || !validPath(path, routing.local, from, target)) return reject();
-    const { viewers, revisions, navigation } = get(session);
+    const { viewers, revisions, navigation, upstream } = get(session);
     if (routing.revoked(source) || routing.revoked(from) || routing.revoked(target)) {
       viewers.delete(source);
       return failure(WireErrorCode.ERR_PEER_REVOKED);
     }
-    const authorize = () => host.full(from) && host.full(source) && routing.source(source, from);
+    const requiresDetail = operation === "thread.describe" || operation === Pwf3CollectionId.THREAD_QUEUE;
+    const authorize = () => host.full(from) && host.full(source)
+      && (operation !== Pwf3CollectionId.THREAD_LIST || host.capabilities(from, upstream)?.includes("thread_navigation"))
+      && routing.source(source, from);
     const authorized = authorize();
     if (!authorized || !authorized.includes("thread_navigation") || requiresDetail && !authorized.includes("thread_detail")) {
       viewers.delete(source);
@@ -135,7 +140,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         ? prior : {
           grants, mask,
           owner: collections(source, capabilities, () => host.directory(source).map(entry), revisions, undefined,
-            () => !!(mask & session.receiveScopes & 16n) && !!session.profiles?.get(5)),
+            () => !!(mask & session.receiveScopes & 16n) && !!session.profiles?.get(5), session),
         };
       viewers.delete(source);
       viewers.set(source, viewer);
@@ -159,7 +164,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   }
 
   const relay = (session: Session, started: number): RelayRead => (route, budget, request, signal, page) =>
-    forward(session, started, route, budget, request.collection_id === Pwf3CollectionId.THREAD_QUEUE,
+    forward(session, started, route, budget, request.collection_id,
       async (navigation, source, owner) => navigation.serve(source, owner)(request, signal, page),
       async (next, remaining, onward) => {
         const code = denied(next, request.collection_id, next.peerReceiveScopes);
@@ -167,7 +172,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       });
 
   const relayDescribe = (session: Session, started: number): RelayDescribe => (route, budget, request, signal) =>
-    forward(session, started, route, budget, true,
+    forward(session, started, route, budget, "thread.describe",
       (navigation, source, owner) => navigation.serveDescription(source, request, signal, owner),
       (next, remaining, onward) => get(next).navigation.describe(request, remaining, signal, onward));
 
@@ -301,7 +306,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   }, streams.blobs);
 
   function collections(peer: string, capabilities: FederationCapability[] | undefined,
-    inventory: () => ReturnType<typeof entry>[], revisions?: CollectionRevisions, upstream?: boolean, gitAllowed?: () => boolean) {
+    inventory: () => ReturnType<typeof entry>[], revisions: CollectionRevisions | undefined, upstream: boolean | undefined,
+    gitAllowed: () => boolean, session: Session) {
     const requireCapability = (capability: FederationCapability) => {
       if (host.routing?.revoked(peer)) {
         throw Object.assign(new Error("Peer revoked"), { code: WireErrorCode.ERR_PEER_REVOKED });
@@ -311,7 +317,19 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         throw Object.assign(new Error("Collection access denied"), { code: WireErrorCode.ERR_SCOPE_DENIED });
       }
     };
+    const hop = session.peer!;
     const providers: AuthorizedInventory = {
+      sidebar: {
+        service: host.navigationService ?? ownerNavigation,
+        context: {
+          principal: peer, owner: host.routing?.local ?? session.localId,
+          route: peer === hop ? [peer] : [peer, hop],
+          current: () => {
+            requireCapability("thread_navigation");
+            return { navigation: currentNavigation(session, peer), git: gitAllowed() };
+          },
+        },
+      },
       attentionOrder: localAttentionOrder, gitAllowed, queueMode: readPwf3QueueMode,
       scopeKey: `federation:${peer}`, selected: readPwf3Selection,
       index: async (signal, backend) => {
@@ -409,7 +427,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const inventory = () => capabilities ? host.directory(peer).map(entry) : [];
     const directory = new PeerDirectoryPublisher(BigInt(Date.now()));
     const owner = collections(peer, capabilities, inventory, undefined, !!callbacks,
-      () => !!(session.receiveScopes & 16n) && !!session.profiles?.get(5));
+      () => !!(session.receiveScopes & 16n) && !!session.profiles?.get(5), session);
     const upstream = !!callbacks;
     const fullThreadAccess = (sourceInstanceId?: string) => {
       if (session.signal.aborted || !host.full(peer) || host.routing?.revoked(peer)) return false;
@@ -526,6 +544,15 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if (!bridge || session.signal.aborted || session.peer !== source) throw new Error("Invalid request session");
     return { bridge, session };
   }
+  function currentNavigation(session: Session, principal: string) {
+    const hop = session.peer!;
+    const state = sessions.get(session);
+    return !!state && !session.signal.aborted && byPeer.get(hop) === session && host.full(hop)
+      && !host.routing?.revoked(hop) && !!host.capabilities(hop, state.upstream)?.includes("thread_navigation")
+      && (principal === hop || (host.full(principal) && !host.routing?.revoked(principal)
+        && !!host.routing?.source(principal, hop)?.includes("thread_navigation")));
+  }
+
   const envelopeAuthority: EnvelopeAuthority = (request, source) => {
     const access = envelopeSession(request, source);
     if (!access) return;
@@ -541,6 +568,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   };
   return {
     origins, envelopeAuthority,
+    sidebarAuthority(request: FederationRequestEnvelope, source: string) {
+      const access = envelopeSession(request, source);
+      return access && (() => currentNavigation(access.session, request.sourceInstanceId));
+    },
     authorizeEnvelope(request: FederationRequestEnvelope, source: string, capability?: FederationCapability) {
       // The rename handler obtains the exact ingress via envelopeAuthority
       // and checks the target in the owner service. Other methods still use

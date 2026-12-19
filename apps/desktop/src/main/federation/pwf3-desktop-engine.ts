@@ -484,6 +484,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const resources = createDesktopResourceAdapter({ ...access, filePushEnabled });
   const app: Application = bindApplication(policy, carrier, {
     ...host,
+    navigationService: ownerCapabilities(desktop.registry).navigation,
     consumedPty(viewer, session, streamId, sessionId, bytes) {
       const lease = terminals.lease(viewer, sessionId, streamId);
       if (!lease || !session.peerRole || session !== ingress(viewer) || !host.permissions().remoteShells
@@ -1933,12 +1934,6 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       ...admission(client), tag: "model.record", target: { owner: client.peer }, typedInput: { backend, model, ...(effort !== undefined && { effort }) },
     });
     if (result.outcome !== "completed") throw new Error("Model selection was not recorded.");
-  }
-
-  override async getNavigationQueryPage(...args: Parameters<Backend["getNavigationQueryPage"]>) {
-    const client = this.native();
-    if (!client || args[0].consumer !== "main-sidebar" || args[0].query.kind !== "lens") return super.getNavigationQueryPage(...args);
-    return new Pwf3DesktopNavigation(client.navigation, client.peer, args[1]).page({ ...args[0], pageSize: args[0].pageSize ?? 100 });
   }
 
   override async getNavigationSelectedDetail(...args: Parameters<Backend["getNavigationSelectedDetail"]>) {

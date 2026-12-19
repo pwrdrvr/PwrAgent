@@ -18,6 +18,9 @@ export class NavigationWindowPageDeltas {
 
   encode(consumer: string, base: string, page: NavigationQueryPage,
     project?: { sender: number; view: string }): NavigationQueryPage {
+    // The codec has already admitted this immutable page. A window patch
+    // would require a fresh JSON budget and a second baseline protocol.
+    if (page.remoteOwner?.codecBytes !== undefined) return page;
     return this.encodeRows(consumer, base, project ? this.encodeProjectProof(project, page) : page);
   }
 

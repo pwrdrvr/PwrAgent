@@ -22,6 +22,7 @@ import { isThreadLinkNavigationQuery, NAVIGATION_QUERY_MAX_RESULT_BYTES } from "
 import { NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD } from "@pwragent/shared/navigation-query-events";
 import {
   NAVIGATION_REMOTE_OWNER_MAX_BYTES,
+  navigationPageFits,
   navigationQueryPageBudgetBytes,
   navigationQueueProjectionBudgetBytes,
   navigationSelectedDetailBudgetBytes,
@@ -591,7 +592,8 @@ export class NavigationQueryPool {
       const viewerExactStampOverflow = isRemote
         && (params.query.kind === "detail" || params.query.kind === "queue")
         && Buffer.byteLength(JSON.stringify(page), "utf8") - ownerBytes > NAVIGATION_REMOTE_OWNER_MAX_BYTES;
-      if (ownerBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES || viewerExactStampOverflow) {
+      const fits = isQuery ? navigationPageFits(page as NavigationQueryPage, ownerBytes) : ownerBytes <= NAVIGATION_QUERY_MAX_RESULT_BYTES;
+      if (!fits || viewerExactStampOverflow) {
         throw new NavigationQueryError("navigation_item_too_large", "Navigation page exceeds its result budget.");
       }
       if (params.read.loadedAt !== params.query.invalidationSequence) {

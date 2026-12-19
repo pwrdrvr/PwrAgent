@@ -23,14 +23,16 @@ export function encodeCollectionPage(
   items: Iterable<DetCbor>,
   finalize: (count: number) => Metadata,
   limit = 50,
+  // Only immutable owner projections supply depth-checked page rows.
+  encoded?: readonly (Uint8Array | undefined)[],
 ): Pwf3IpcResult<{ bytes: Buffer; count: number }> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) return failure(WireErrorCode.ERR_INVALID_REQUEST);
-  const rows: Buffer[] = [];
+  const rows: Uint8Array[] = [];
   let running = 0;
   for (const item of items) {
-    let bytes: Buffer | undefined;
+    let bytes: Uint8Array | undefined;
     try {
-      bytes = encodePageRow(item);
+      bytes = encoded?.[rows.length] ?? encodePageRow(item);
     } catch (error) {
       if (!(error instanceof CborSizeError)) return failure(WireErrorCode.ERR_INVALID_REQUEST);
     }

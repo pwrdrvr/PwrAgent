@@ -1,4 +1,7 @@
-import { localEngine, ownerCapabilities } from "../app-server/owner-capabilities";
+import { FederationCoordinator } from "./federation-coordinator";
+import { LegacyV2Engine } from "./legacy-thread-engine";
+import { Pwf3Engine } from "./pwf3-thread-engine";
+import { localEngine, localSidebarContext, ownerCapabilities } from "../app-server/owner-capabilities";
 import { dispatchReviewedTodoStart } from "./pwf3-todo-start";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import type { RunThreadTodoActionRequest } from "@pwragent/shared/contracts/thread-todos";
@@ -5154,40 +5157,39 @@ export class DesktopFederationRuntime {
     request: NavigationQueryRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationQueryPage> {
-    return this.stampRemoteNavigationQueryPage(target, await this.remoteNavigationOwnerQueryPage(target, request, rpcOptions));
+    return this.stampRemoteNavigationQueryPage(target, await this.remoteNavigationReader(target, request, rpcOptions)(request));
   }
 
-  /** Raw RPC result. A caller offering a peer token expands its patch before applying viewer state. */
-  async remoteNavigationOwnerQueryPage(
+  /** Bind one engine across legacy page resizing and baseline repair. */
+  remoteNavigationReader(
     target: FederationRemoteTarget,
-    request: FederationNavigationPageRequest,
+    request: NavigationQueryRequest,
     rpcOptions?: FederationRpcRequestOptions,
-  ): Promise<FederationNavigationPageResult> {
-    if (request.consumer === "main-sidebar" && request.query.kind === "lens") {
-      const native = this.desktopNavigation(target, rpcOptions);
-      if (native) return native.page(navigationRequestForOwner(request, target));
-    }
-    this.assertRemoteNavigationQueryProtocol(target);
+  ): (page: FederationNavigationPageRequest) => Promise<FederationNavigationPageResult> {
     if (request.inventory === "viewer") throw new Error("Viewer navigation inventory is available only on its local machine.");
-    // The viewer resolves owners itself. The flag never travels to an owner.
     if (request.query.kind === "exact" && request.query.resolveFromOwners) {
       throw new Error("Owner-resolved navigation is available only to this machine's viewer inventory.");
     }
-    const backend = this.remoteBackend(target);
-    if (!backend.getNavigationQueryPage) {
-      throw this.navigationUpgradeRequired(target.instanceId);
-    }
-    const ownerRequest = navigationRequestForOwner(request, target);
-    let page: FederationNavigationPageResult;
-    try {
-      page = await backend.getNavigationQueryPage(ownerRequest, rpcOptions);
-    } catch (error) {
-      if (hasFederationErrorCode(error, "method_not_found")) {
-        throw this.navigationUpgradeRequired(target.instanceId);
+    const engine = FederationCoordinator.sidebar(request, {
+      native: () => {
+        const navigation = this.nativeReader(target);
+        return navigation ? new Pwf3Engine({ navigation, peer: target.instanceId }) : undefined;
+      },
+      legacy: () => {
+        this.assertRemoteNavigationQueryProtocol(target);
+        return new LegacyV2Engine(this.rpcFor(target));
+      },
+    });
+    return async page => {
+      try {
+        const result = await engine.sidebar(navigationRequestForOwner(page, target), rpcOptions);
+        rpcOptions?.signal?.throwIfAborted();
+        return result;
+      } catch (error) {
+        if (hasFederationErrorCode(error, "method_not_found")) throw this.navigationUpgradeRequired(target.instanceId);
+        throw error;
       }
-      throw error;
-    }
-    return page;
+    };
   }
 
   /** Resolve one owner with the same metadata precedence as visiblePeers(). */
@@ -6321,6 +6323,7 @@ export class DesktopFederationRuntime {
     registerFederationBackendHandlers({
       router,
       ownerHost: () => ownerCapabilities(getDesktopBackendRegistry()),
+      sidebarAuthority: (request, peer) => this.application?.sidebarAuthority(request, peer),
       envelopeAuthority: (request, peer) => this.application?.envelopeAuthority(request, peer),
       backend: localBackendOperations(() => this.receiverPermissions()),
       remoteProjects: async (source, action, input) => {
@@ -11284,11 +11287,8 @@ function localBackendOperations(
         getDesktopNavigationQueryPool().read({ consumerId, scopeKey, summaryRevision: nonLiveNavigationSummaryRevision(request),
           request: { ...request, deadlineAt: rpcOptions?.deadlineAt === undefined ? request.deadlineAt
             : Math.min(request.deadlineAt ?? rpcOptions.deadlineAt, rpcOptions.deadlineAt) },
-          load: ({ signal, deadlineAt }) => getDesktopNavigationQueryStore().readPage({
-            incremental: sidebar,
-            pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal, backgroundValidation: sidebar, backend: request.backend,
-        explicitSettledDemand: isExplicitSettledPrRequest(request) }),
-            loadIndex: async () => {
+          load: ({ signal, deadlineAt }) => {
+            const loadIndex = async () => {
               await awaitStartupProviderCoverage({ query: request.query, consumer: request.consumer, readReason: request.readReason, deadlineAt, signal });
               const load = sidebar ? loadSidebarNavigationQueryIndex : loadLocalNavigationQueryIndex;
               const archivePlanning = request.query.kind === "group-members" || isArchivePlanningQuery(request);
@@ -11297,9 +11297,18 @@ function localBackendOperations(
                 useSavedStartupInventory: archivePlanning,
                 reuseSettledLive: archivePlanning,
                 callerReason: "federation-navigation-query", archiveDisplay: true, includeStacks: navigationQueryShowsStacks(request.query, request.consumer), signal });
-            },
-            request, scopeKey,
-          }),
+            };
+            if (sidebar) {
+              // Only the in-process localBackend port can omit an ingress context.
+              const context = rpcOptions?.sidebarContext ?? localSidebarContext("local");
+              return ownerCapabilities(getDesktopBackendRegistry()).navigation.sidebar({ ...context, signal, deadlineAt }, request, { scopeKey, loadIndex });
+            }
+            return getDesktopNavigationQueryStore().readPage({
+              request, scopeKey, loadIndex,
+              pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal, backgroundValidation: false,
+                backend: request.backend, explicitSettledDemand: isExplicitSettledPrRequest(request) }),
+            });
+          },
         }));
     },
     async releaseNavigationAttentionView(request, rpcOptions) {

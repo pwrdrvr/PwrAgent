@@ -3499,6 +3499,8 @@ export type NavigationRemoteOwner = {
    * filled in. Its presence marks a page whose rows are already filled in.
    */
   ownerContentBytes?: number;
+  /** Set by the viewer from a decoded collection frame, never from a legacy response. */
+  codecBytes?: number;
 };
 
 export type NavigationMetadataDependencies = {

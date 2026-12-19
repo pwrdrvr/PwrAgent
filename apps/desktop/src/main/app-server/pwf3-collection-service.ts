@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { projectBranches } from "@pwragent/owner-core/pwf3-domain-projections";
 import type { WorkspaceGitSummary } from "@pwragent/shared/contracts/pwf3-domain";
 import { encodeCollectionPage } from "@pwragent/federation/pwf3/budget-encoder";
-import { CborSizeError, encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
+import { CborSizeError, encodeCbor, encodePageRow, revision } from "@pwragent/federation/pwf3/cbor";
 import { NavigationBaselineLruCache, baselineByteLimit } from "@pwragent/owner-core/navigation-baseline-lru-cache";
 import { Pwf3CollectionService, type CollectionSnapshot, type CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
 import { Pwf3CollectionId as Id, type DetCbor } from "@pwragent/shared/contracts/pwf3";
@@ -64,10 +64,12 @@ export function createCollectionService() {
     new NavigationBaselineLruCache(baselineByteLimit, 2 * 1024 * 1024));
 }
 
-function projectRow(item: DetCbor) {
+function projectRow(item: DetCbor, cache: boolean) {
   try {
-    const bytes = encodeCbor(item);
-    return { item, revision: revision(bytes), backingBytes: bytes.length + 32 };
+    const bytes = cache ? encodePageRow(item) : encodeCbor(item);
+    // Charge both the projected value and any retained wire copy.
+    return { item, revision: revision(bytes), encoded: cache ? bytes : undefined,
+      backingBytes: bytes.length * (cache ? 2 : 1) + 32 };
   } catch (error) {
     if (!(error instanceof CborSizeError)) throw error;
     // Retain only the unservable slot. The CBOR break byte cannot be a
@@ -78,10 +80,13 @@ function projectRow(item: DetCbor) {
 
 // Build once per owner projection change. Read requests only visit the admitted window.
 export function projectCollection(items: readonly DetCbor[], seq: bigint, anchors?: ReadonlyMap<string, number>,
-  projection?: { scope: DetCbor; metadata: DetCbor }): Pwf3CollectionProjection {
-  const rows = items.map(projectRow);
+  projection?: { scope: DetCbor; metadata: DetCbor }, cacheRows = false): Pwf3CollectionProjection {
+  const rows = items.map(item => projectRow(item, cacheRows));
   const digest = createHash("sha256");
   let backingBytes = 64;
+  if (cacheRows && anchors) {
+    for (const id of anchors.keys()) backingBytes += Buffer.byteLength(id) + 4;
+  }
   if (projection) {
     // Identical bytes in distinct scopes cannot confirm the viewer's baseline.
     const encoded = encodeCbor(projection.metadata);
