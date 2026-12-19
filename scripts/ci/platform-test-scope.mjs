@@ -42,6 +42,11 @@ export const WINDOWS_NATIVE_E2E_SPECS = [
 const DARWIN_UNIT_PATH =
   /^(?:apps\/desktop\/scripts\/|scripts\/release\/|scripts\/ci\/macos-|scripts\/ci\/benchmark-dev-checks\.oracle\.test\.mjs$|scripts\/check-desktop-release-metadata\.test\.mjs$|scripts\/macos-)/;
 
+// This suite exercises real Unix socket lifecycle on macOS and Linux. Its
+// Windows run skips the socket cases and only exercises the in-memory cases.
+const UNIX_BRIDGE_SOCKET_UNIT_FILE = "apps/desktop/src/main/__tests__/mcp-bridge-socket-lines.property.test.ts";
+const MCP_CONNECTION_GATEWAY_FILE = "apps/desktop/src/main/mcp-connections/mcp-connection-gateway-service.ts";
+
 const DARWIN_UNIT_NAME =
   /(?:macos|darwin|app-icon|apple-speech-transcription|dock-tile|mcp-ipc-relay|mcp-ipc-http|native-helper|integrated-terminal|code-signature|desktop-secret-store|themed-dock-icon|window-activation|application-discovery|recent-project-discovery|bundled-git|managed-git-verify|managed-runtime-signature|computer-use-runtime|auto-updater|desktop-notification|quit-confirmation|system-shutdown|receiving-folder|antigravity-(?:sign-in|usage|catalog-upgrade|managed-runtime)|codex-managed-runtime|grok-managed-runtime|claude-bundled-executable|federation-(?:available-memory|local-network|virtual-machine)|checkout-machine-evidence|pwrsuite-(?:installer|relay)|maintenance-(?:cargo-output|disk-usage)|thread-dependency-marker-probe|stack-(?:engine-ports|provisioning|recovery))/i;
 
@@ -154,7 +159,7 @@ function readSource(root, file, cache) {
 
 export function isMacosNativeUnitFile(file, project, root = process.cwd(), cache = undefined) {
   if (project !== "desktop-main") return false;
-  if (DARWIN_UNIT_PATH.test(file)) return true;
+  if (file === UNIX_BRIDGE_SOCKET_UNIT_FILE || DARWIN_UNIT_PATH.test(file)) return true;
   if (file.startsWith("scripts/ci/")) return false;
   if (DARWIN_UNIT_NAME.test(file)) return true;
   const code = readSource(root, file, cache);
@@ -170,6 +175,35 @@ export function isDarwinOnlyRuntimeUnitFile(file, project, root = process.cwd(),
   if (project !== "desktop-main") return false;
   const code = readSource(root, file, cache);
   return DARWIN_ONLY_RUNTIME_GUARD.test(code);
+}
+
+export function isDirectUnitSelection({ reasons }) {
+  return !Array.isArray(reasons) || reasons.some(({ reason }) =>
+    !reason.startsWith("always run:") && !reason.startsWith("runs on product changes:"));
+}
+
+export function selectMacosNativeUnitFiles(unit, inventory, files, { narrowMainPush, root, cache }) {
+  const selected = unit.mode === "selected";
+  const candidates = selected ? unit.selected : inventory;
+  if (!narrowMainPush) {
+    return candidates.filter(({ file, project }) => isMacosNativeUnitFile(file, project, root, cache));
+  }
+
+  // On main pushes without Darwin product paths, keep directly edited native
+  // tests, the affected Unix bridge socket test, and affected tests whose
+  // Darwin-only assertions skip on Linux.
+  const changedFiles = new Set(files.map(({ file }) => file));
+  // Full plans have no Vitest reasons. Use the verified gateway edit to
+  // retain the one test that exercises its real Unix socket lifecycle.
+  const gatewayChangedInFullPlan = !selected && changedFiles.has(MCP_CONNECTION_GATEWAY_FILE);
+  return candidates.filter((entry) => {
+    const { file, project } = entry;
+    const bridgeSocket = file === UNIX_BRIDGE_SOCKET_UNIT_FILE && project === "desktop-main";
+    return (changedFiles.has(file) && isMacosNativeUnitFile(file, project, root, cache))
+      || (bridgeSocket && gatewayChangedInFullPlan)
+      || (selected && isDirectUnitSelection(entry)
+        && (bridgeSocket || isDarwinOnlyRuntimeUnitFile(file, project, root, cache)));
+  });
 }
 
 export function isWindowsSensitiveUnitFile(file, project, root = process.cwd(), cache = undefined) {

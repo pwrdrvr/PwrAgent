@@ -15,9 +15,11 @@ import {
   MACOS_NATIVE_E2E_SPECS,
   MACOS_VISUAL_E2E_SPECS,
   selectMacosNativeE2eSpecs,
+  selectMacosNativeUnitFiles,
   selectWindowsNativeE2eSpecs,
   WINDOWS_NATIVE_E2E_SPECS,
 } from "./platform-test-scope.mjs";
+import { planImpact, scheduleImpact } from "./pr-test-impact.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -132,6 +134,48 @@ it("captures every Darwin-branching and Windows-branching unit test in desktop-m
   expect(isDarwinOnlyRuntimeUnitFile("apps/desktop/src/main/__tests__/integrated-terminal-service.test.ts", "desktop-main", root, cache)).toBe(true);
   expect(isDarwinOnlyRuntimeUnitFile("scripts/ci/benchmark-dev-checks.oracle.test.mjs", "desktop-main", root, cache)).toBe(true);
   expect(isDarwinOnlyRuntimeUnitFile("apps/desktop/src/main/__tests__/acp-backend-adapter.test.ts", "desktop-main", root, cache)).toBe(false);
+});
+
+const bridgeSocketTest = "apps/desktop/src/main/__tests__/mcp-bridge-socket-lines.property.test.ts";
+const bridgeGateway = "apps/desktop/src/main/mcp-connections/mcp-connection-gateway-service.ts";
+const subscriptionReplayTest = "packages/federation/src/pwf3-transport/__tests__/native-subscriptions.dst.property.test.ts";
+
+// The real Unix bridge socket needs macOS coverage when affected. Portable
+// replay and tests included only by general product-change rules stay out.
+it.each([
+  { changed: bridgeSocketTest, reason: "edited test", runBridge: true },
+  { changed: bridgeGateway, reason: "Vitest related source", runBridge: true },
+  { changed: bridgeGateway, reason: "runs on product changes: executes source outside the Vitest graph", runBridge: false },
+])("scopes macOS unit selection for $reason in a non-Darwin main push", ({ changed, reason, runBridge }) => {
+  const bridge = { project: "desktop-main", file: bridgeSocketTest, reasons: [{ file: changed, reason }] };
+  const replay = {
+    project: "federation",
+    file: subscriptionReplayTest,
+    reasons: [{ file: subscriptionReplayTest, reason: "edited test" }],
+  };
+  const unit = { mode: "selected", selected: [bridge, replay] };
+  const inventory = [...unit.selected, { project: "desktop-main", file: "apps/desktop/src/main/__tests__/menu.test.ts" }];
+  const files = [changed, subscriptionReplayTest].map((file) => ({ status: "M", file }));
+  expect(classifyNativeImpact(files).darwinNative).toBe(false);
+  expect(selectMacosNativeUnitFiles(unit, inventory, files, { narrowMainPush: true, root }))
+    .toEqual(runBridge ? [bridge] : []);
+});
+
+it.each([true, false])("keeps the full Linux fallback scoped on macOS (gateway changed: %s)", async (gatewayChanged) => {
+  const files = [{ status: "M", file: "scripts/ci/platform-test-scope.mjs" }];
+  if (gatewayChanged) files.push({ status: "M", file: bridgeGateway });
+  const bridge = { project: "desktop-main", file: bridgeSocketTest };
+  const inventory = [bridge, { project: "desktop-main", file: "apps/desktop/src/main/__tests__/menu.test.ts" }];
+  const nativeImpact = classifyNativeImpact(files);
+  expect(nativeImpact.darwinNative).toBe(false);
+  const plan = await planImpact(files, {});
+  expect(plan.unit).toEqual({ mode: "full", reason: "CI or test/build configuration" });
+
+  plan.unit.macosSelected = selectMacosNativeUnitFiles(plan.unit, inventory, files, { narrowMainPush: true, root });
+  expect(plan.unit.macosSelected).toEqual(gatewayChanged ? [bridge] : []);
+  const schedule = scheduleImpact(plan, { mainPush: true, macosNative: true, nativeImpact });
+  expect(schedule.lanes["unit-macos"]).toEqual(gatewayChanged ? [1] : []);
+  expect(schedule.lanes["e2e-macos"]).toEqual([]);
 });
 
 // Oracle: every non-test `apps/desktop/src/main/shell/` module with Darwin or
