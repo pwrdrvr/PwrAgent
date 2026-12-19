@@ -1,3 +1,4 @@
+import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contracts/remote-projects";
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { DURABLE_TURN_REQUEST_RETENTION_MS, FACTORY_ADMISSION_CALLER_SCOPE } from "@pwragent/shared/contracts/durable-turn-requests";
@@ -722,20 +723,30 @@ function bindProjects(projects: NonNullable<DesktopDomainOptions["projects"]>, r
   };
   // A cancellation names the original native request, not the internal
   // work UUID. Keep project and delegated namespaces isolated on the owner.
-  const cloneId = (context: OwnerContext, project: string, id: string) =>
+  const cloneId = (context: OwnerContext, project: string | undefined, id: string) =>
     createHash("sha256").update(JSON.stringify([context.callerNamespace, project, id])).digest("hex");
-  writes.gitClone = async ({ projectKey }, { repository, branch }, context) => {
+  writes.gitClone = async (target, { repository, branch, folderName, root }, context) => {
     if (!("requestId" in context) || typeof context.requestId !== "string") return failed;
-    const result = await projects.handle(context.authenticatedOrigin, "clone", {
-      action: "clone", root: projectKey, url: repository, branch, requestId: cloneId(context, projectKey, context.requestId),
-    });
-    return result.action === "clone" ? completed : failed;
+    const project = "projectKey" in target ? target.projectKey : undefined;
+    if (Boolean(project) === Boolean(root)) return failed;
+    try {
+      const result = await projects.handle(context.authenticatedOrigin, "clone", {
+        action: "clone", root: project ?? root, url: repository, branch, folderName,
+        requestId: cloneId(context, project, context.requestId),
+      });
+      return result.action === "clone" ? { ...completed, result: result.project } : failed;
+    } catch (error) {
+      if (error instanceof Error && error.message === REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE) {
+        return { ...completed, result: { cancelled: true } };
+      }
+      throw error;
+    }
   };
-  writes.gitCancelClone = async ({ projectKey }, { requestId }, context) => {
+  writes.gitCancelClone = async (target, { requestId }, context) => {
     const result = await projects.handle(context.authenticatedOrigin, "cancelClone", {
-      action: "cancelClone", requestId: cloneId(context, projectKey, requestId),
+      action: "cancelClone", requestId: cloneId(context, "projectKey" in target ? target.projectKey : undefined, requestId),
     });
-    return result.action === "cancelClone" && result.requested ? completed : failed;
+    return result.action === "cancelClone" ? { ...completed, result: { requested: result.requested } } : failed;
   };
 }
 

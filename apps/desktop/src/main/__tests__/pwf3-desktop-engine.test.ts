@@ -110,6 +110,40 @@ it("bounds owner inventory probes for actual TCP lease dispatches", async () => 
   }
 });
 
+it.each([false, true])("returns the registered clone and cancels only the caller's active clone (gateway %s)", async routed => {
+  const { backend, owner, gateway, root, legacy } = await network(routed);
+  owner.caps.push("thread_git_actions_v1");
+  gateway?.caps.push("thread_git_actions_v1");
+  const dir = realpathSync(root);
+  const started = Promise.withResolvers<void>();
+  const register = vi.fn(async () => {});
+  const clone = vi.fn(async ({ cwd, branch, signal }: { cwd: string; branch?: string; signal: AbortSignal }) => {
+    if (branch === "slow") {
+      started.resolve();
+      await new Promise<void>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    }
+    writeFileSync(join(cwd, "marker"), "checkout");
+  });
+  const projects = new RemoteProjectService({ roots: () => [dir], register, clone, canManageProjects: id => id === "viewer" });
+  owner.desktop.projects!.handle = projects.handle.bind(projects);
+  const request = { action: "clone" as const, root: dir, url: "https://example.org/org/demo.git",
+    branch: "main", folderName: "custom", requestId: "copy-1" };
+  const response = await backend.remoteProject(request);
+  expect(response).toMatchObject({ action: "clone", project: { directoryPath: join(dir, "custom"), directoryLabel: "custom" } });
+  expect(readFileSync(join(dir, "custom", "marker"), "utf8")).toBe("checkout");
+  await expect(backend.remoteProject(request)).resolves.toEqual(response);
+  expect(clone).toHaveBeenCalledTimes(1);
+  const cancel = (requestId: string) => backend.remoteProject({ action: "cancelClone", requestId });
+  await expect(cancel("copy-1")).resolves.toEqual({ action: "cancelClone", requested: false });
+  const pending = backend.remoteProject({ ...request, folderName: "other", requestId: "copy-2", branch: "slow" });
+  const cancelled = expect(pending).rejects.toThrow("Cloning was cancelled.");
+  await started.promise;
+  await expect(cancel("copy-2")).resolves.toEqual({ action: "cancelClone", requested: true });
+  await cancelled;
+  expect(register).toHaveBeenCalledTimes(1);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("filters before the folder limit and preserves partial results (gateway %s)", async routed => {
   const { backend, root, owner, legacy } = await network(routed);
   const dir = join(realpathSync(root), "projects");

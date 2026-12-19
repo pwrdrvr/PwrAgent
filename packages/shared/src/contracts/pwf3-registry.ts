@@ -872,8 +872,10 @@ function buildCommands() {
     })),
     "launchpad.manage": manage(directory, row({ action: one("create", "cancel"), revision, operationId: opt(id) })),
     "files.record": manage(threadKey, row({ files: array(file, 100) })),
-    "git.clone": writeGit(project, row({ repository: id, branch: opt(id) })),
-    "git.cancelClone": writeGit(project, request),
+    "git.clone": writeGit(union(project, ownerTarget), row({
+      repository: text(2048, 1), branch: opt(id), root: opt(text(4096, 1)), folderName: opt(text(255, 1)),
+    }), union(row({ directoryKey: text(4106, 1), directoryPath: text(4096, 1), directoryLabel: label }), row({ cancelled: lit(true) }))),
+    "git.cancelClone": writeGit(union(project, ownerTarget), request, row({ requested: bool })),
     "git.detach": writeGit(threadKey, pull),
     "git.autoDispatch": writeGit(pull, flag),
     "git.cancelDispatch": writeGit(pull, request),

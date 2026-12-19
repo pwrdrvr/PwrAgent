@@ -1,3 +1,4 @@
+import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contracts/remote-projects";
 import { steerInputOutcome } from "./turn-input-viewers";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -118,10 +119,10 @@ const enabled = new Set<Dispatch["tag"] | DomainRead["tag"]>([
 export function desktopGatewayGrants(migrated: bigint, manage: bigint) {
   const operations = Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
     | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE;
-  // Request factory access only on an authenticated full-peer migration
+  // Request Factory and Git write access only on an authenticated full-peer migration
   // that advertised it. Keep the inbound gateway pin unchanged.
-  const factory = migrated & Pwf3GrantScope.SCOPE_FACTORY_OPERATE;
-  return { pinScopes: gatewayOffer | manage | (migrated & operations), requestScopes: gatewayOffer | operations | factory };
+  const requested = migrated & (Pwf3GrantScope.SCOPE_FACTORY_OPERATE | Pwf3GrantScope.SCOPE_GIT_WRITE);
+  return { pinScopes: gatewayOffer | manage | (migrated & operations), requestScopes: gatewayOffer | operations | requested };
 }
 
 export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host: DesktopHost) {
@@ -962,7 +963,7 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
       // route once before dispatch, then recover only by receipt.
       const route = request.tag === "file.push" ? app.domain(peer) : domain;
       if (!route) throw new CommandError(E.ERR_PEER_DISCONNECTED);
-      const result = await route.dispatch({ ...request, payloadHash }, 60000, signal);
+      const result = await route.dispatch({ ...request, payloadHash }, request.tag === "git.clone" ? 300000 : 60000, signal);
       if (result.ok) return result.value;
       if (result.error.retryable && !signal.aborted) {
         const { owner, tag, target, requestId, callerScope } = request;
@@ -1803,8 +1804,30 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   override async remoteProject(request: Input<"remoteProject">): ReturnType<Backend["remoteProject"]> {
     const client = this.native();
-    if (!client || request.action === "clone" || request.action === "cancelClone") return super.remoteProject(request);
+    if (!client) return super.remoteProject(request);
     const parsed = parseRemoteProjectRequest(request.action, request);
+    if (parsed.action === "clone") {
+      const { requestId, root, url, branch, folderName } = parsed;
+      const response = await client.command({
+        ...admission(client, "clone-" + requestId), tag: "git.clone", target: { owner: client.peer },
+        typedInput: omitUndefinedFields({ root, repository: url, branch, folderName }),
+      }, AbortSignal.timeout(300000));
+      if (response.tag !== "git.clone" || response.outcome !== "completed" || !response.result) {
+        throw new Error("The owner did not confirm the clone.");
+      }
+      if ("cancelled" in response.result) throw new Error(REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE);
+      return { action: parsed.action, project: response.result };
+    }
+    if (parsed.action === "cancelClone") {
+      const response = await client.command({
+        ...admission(client), tag: "git.cancelClone", target: { owner: client.peer },
+        typedInput: { requestId: "clone-" + parsed.requestId },
+      });
+      if (response.tag !== "git.cancelClone" || response.outcome !== "completed" || !response.result) {
+        throw new Error("The owner did not confirm clone cancellation.");
+      }
+      return { action: parsed.action, requested: response.result.requested };
+    }
     if (parsed.action === "listRoots") {
       const roots = await projectNames(cursor => client.read({ tag: "directory.roots", selector: { ...(cursor && { cursor }) } }));
       return { action: parsed.action, roots };
