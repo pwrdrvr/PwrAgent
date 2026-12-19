@@ -83,13 +83,20 @@ forget the old entry and pair again.
 
 ## What the phone can do
 
-Attention combines local inventories from paired owners. The owner supplies
-Attention membership, request kind, unread and pinned flags, and a bounded
-summary of up to eight attached reviews per thread. The phone never follows
-a federated copy. The thread key includes the pinned computer, backend and
-thread ID. Older computers still show their basic thread list. Filters and
-Reviews cover loaded pages only. Load more from any owner at the end of
-the list. Star a thread to include it in the phone’s Watched filter.
+Threads opens with all loaded work by recent activity. Each current owner
+sorts its own inventory before paging. Older owners may return Attention
+rows first. A page contains up to 50 rows. Scrolling near the end of All
+loads the next available pages, with up to four automatic reads at once.
+More threads remains available for manual paging and assistive input.
+
+Attention is a separate lens. The owner supplies membership, request kind,
+unread and pinned flags, and a bounded summary of up to eight attached
+reviews per thread. Filters and Reviews cover loaded pages only. Star a
+thread to include it in the phone’s Watched filter. Switching tabs, opening
+a thread or returning from the background keeps list positions and filters
+in memory. The thread key includes the pinned computer, backend and thread
+ID. The current private path reads each paired owner's own inventory.
+It never follows a desktop's federated copy.
 
 Opening a review on a NAVIGATION v4 owner checks just that attached PR or
 MR using the owner's forge read policy and shared request budget. The list
@@ -108,8 +115,12 @@ workspace transfers, new threads, steering, approvals and remote routing.
 A phone can save 32 computers. The dashboard starts up to four initial
 connections at once. Each owner allows up to 16 devices. Opening a thread
 closes dashboard sessions and subscribes to just the selected computer.
-Disconnect clears that owner’s rows because a lost session can also mean
-the owner revoked access. A failed read on a connected session keeps the loaded rows.
+The list stays in memory during a brief interruption. Closing a session
+drops its authority immediately. Retained rows expire after 90 seconds
+unless a fresh authorized read replaces them. A refusal, identity mismatch
+or loss of read permission removes affected rows immediately. A transport
+close alone can also mean revocation, so the phone treats retained rows
+as stale and requires a live authorized session to open or send.
 Try again retries a failed page. For an expired page or new activity, refresh
 the affected computer to reload the browsed range. The phone replaces those
 pages together only after they all load. The header refreshes all lists

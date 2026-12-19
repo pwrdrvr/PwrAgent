@@ -598,3 +598,21 @@ it("keeps the last delivered history anchor when a multi-message page exceeds th
     expect(code(await f.call("thread.history", tuple(target, 1, anchor)))).toBe(E.ERR_CURSOR_EXPIRED);
   } finally { f.close(); }
 });
+
+it("ranks every local row by activity before paging without importing a federated copy", async () => {
+  const f = await fixture(async () => empty);
+  try {
+    const threads = Array.from({ length: 55 }, (_, i) => ({
+      ...local, id: "t" + i, updatedAt: i + 1, inbox: { ...local.inbox, inInbox: i < 5 },
+      linkedDirectories: [],
+    }));
+    f.replace({ threads: [{ ...foreign, updatedAt: 90 }, ...threads] });
+    const page = record(body((await f.call("collection.read", inventory)).payload).get(1));
+    const rows = page.get(6);
+    if (!Array.isArray(rows)) throw new Error("Missing inventory");
+    expect(rows.map(row => record(row).get(1))).toEqual(threads.slice(5).reverse().map(t => t.id));
+    expect(page.has(7)).toBe(true);
+  } finally {
+    f.close();
+  }
+});

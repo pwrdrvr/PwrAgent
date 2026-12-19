@@ -2,6 +2,7 @@ import { WireErrorCode } from "../../packages/shared/src/contracts/pwf3";
 import { ReadError, fields, inventory, openViewer, readHistory, selectedReview, selectedRow, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import { connectAuthor, connectKey, hostId } from "../../packages/federation/src/connect";
+import { DashboardState, type Tab } from "./dashboard-state";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
 
 import type { Offer } from "../../packages/federation/src/pwf3-transport/connect-channel";
@@ -224,7 +225,6 @@ function begin(name: string, previous?: () => void) {
   rejoin = undefined;
   content.replaceChildren();
   content.scrollTop = 0;
-  redraw = undefined;
   watchButton.hidden = tabs.hidden = filters.hidden = latest.hidden = true;
   document.body.classList.toggle("dashboard", !previous);
   title.textContent = name;
@@ -246,7 +246,7 @@ async function remember(next: Computer[]) {
   refreshNames();
 }
 
-type Tab = "Attention" | "Threads" | "Reviews" | "Settings";
+const dashboard = new DashboardState();
 type Observation = { review: Review; observed: number; baseline: string };
 // Compare only fields shared by inventory and detail. The selected review
 // also carries a head, refs and other fields absent from inventory.
@@ -263,7 +263,7 @@ function accessDenied(error: unknown) {
 type Owner = {
   observations: Map<string, Observation>;
   host: Computer;
-  state: "Connecting" | "Live" | "Offline" | "Sign in" | "Identity changed" | "Storage unavailable" | "Access removed";
+  state: "Connecting" | "Catching up" | "Live" | "Offline" | "Sign in" | "Identity changed" | "Storage unavailable" | "Access removed";
   items: Map<string, Work>;
   next?: Cursor;
   updated?: number;
@@ -273,16 +273,16 @@ type Owner = {
   busy?: boolean;
   coverage?: "checking" | "degraded";
   depth: number;
+  expiry?: ReturnType<typeof setTimeout>;
   issue?: "activity" | "expired" | "more" | "refresh";
   reconnect?: () => void;
   available?: () => void;
   deny?: () => void;
 };
 
-let tab: Tab = "Attention";
+let tab: Tab = "Threads";
 let scope = "All";
 let filter = "";
-let redraw: (() => void) | undefined;
 const activeRoutes = new WeakMap<Computer, Computer>();
 const tabs = byId("tabs");
 const filters = byId("filters");
@@ -298,7 +298,19 @@ function home() {
   const signal = begin(tab);
   let selection = "";
   let picker: HTMLSelectElement | undefined;
-  const owners: Owner[] = computers.map(host => ({ host, state: "Connecting", depth: 0, items: new Map(), observations: new Map() }));
+  if (filter && !computers.some(host => host.id === filter)) filter = "";
+  const owners: Owner[] = computers.map(host => ({
+    host, state: "Connecting", ...dashboard.range(host), observations: new Map(),
+  }));
+  signal.addEventListener("abort", () => {
+    for (const owner of owners) {
+      clearTimeout(owner.expiry);
+      dashboard.detach(owner.host);
+    }
+  }, { once: true });
+  // Arm all deadlines before queuing work. Four stalled reads must not
+  // leave a fifth owner's old projection visible past its own deadline.
+  for (const owner of owners) armExpiry(owner, dashboard.range(owner.host).expires, render);
   const byHost = new Map(owners.map(owner => [owner.host, owner]));
   const mounted = new Map<string, HTMLElement>();
   const versions = new WeakMap<HTMLElement, string>();
@@ -330,18 +342,65 @@ function home() {
       else owner.reconnect?.();
     }
   };
+  let focus: string | undefined;
+  let restoring = true;
+  const rememberView = () => {
+    if (!detail && !restoring) dashboard.remember(tab, scope, filter, { scroll: content.scrollTop, focus });
+  };
+  const focused = (event: FocusEvent) => {
+    if (!detail) focus = (event.target as HTMLElement).dataset.key;
+  };
+  content.addEventListener("focusin", focused);
+  signal.addEventListener("abort", () => {
+    rememberView();
+    content.removeEventListener("focusin", focused);
+    content.removeEventListener("scroll", nearEnd);
+  }, { once: true });
+  function show(next: Tab, choice = dashboard.choice(next)) {
+    rememberView();
+    if (detail) leaveReview();
+    tab = next;
+    scope = choice.scope;
+    filter = choice.filter;
+    restoring = true;
+    render();
+  }
+  function restored() {
+    if (!restoring) return;
+    restoring = false;
+    const saved = dashboard.position(tab, scope, filter);
+    content.scrollTop = saved?.scroll ?? 0;
+    focus = saved?.focus;
+    if (focus) {
+      const target = mounted.get(focus) ?? reviewRows.get(focus);
+      if (target && content.contains(target)) target.focus({ preventScroll: true });
+      else focus = undefined;
+    }
+  }
   for (const node of tabs.querySelectorAll("button")) {
     node.onclick = () => {
-      if (detail) leaveReview();
-      tab = node.textContent as Tab;
-      scope = "All";
-      filter = "";
-      content.scrollTop = 0;
-      render();
+      const next = node.textContent as Tab;
+      if (tab !== next || detail) show(next);
     };
   }
 
+  // One bounded wave per approach to the end. Keep manual paging available
+  // to assistive input, and never auto-drain a sparse filtered lens.
+  function nearEnd() {
+    if (signal.aborted || detail || tab !== "Threads" || scope !== "All" || !content.clientHeight
+      || content.scrollTop + content.clientHeight * 1.5 < content.scrollHeight) return;
+    let available = 4 - owners.filter(o => o.busy).length;
+    for (const owner of owners) {
+      if (available <= 0) break;
+      if ((filter && owner.host.id !== filter) || owner.busy || owner.issue || !owner.next || !owner.load) continue;
+      available--;
+      void owner.load(owner.next);
+    }
+  }
+  content.addEventListener("scroll", nearEnd, { passive: true });
+
   function leaveReview() {
+    restoring = true;
     detail = undefined;
     selectionId++;
     document.body.classList.add("dashboard");
@@ -358,6 +417,7 @@ function home() {
     const link = owner.items.get(route(owner.host, item))?.reviews.find(review => reviewKey(review) === key);
     if (!link) return;
     const baseline = reviewBaseline(link);
+    rememberView();
     detail = { owner, viewer, item, key, baseline };
     const current = () => request === selectionId && !signal.aborted && viewer === owner.viewer;
     const previous = owner.observations.get(key);
@@ -499,13 +559,14 @@ function home() {
     const nodes: HTMLElement[] = [];
     const choices = (options: string[]) => {
       for (const name of options) {
-        const pick = button(name, () => { scope = name; content.scrollTop = 0; render(); });
+        const pick = button(name, () => { if (scope !== name) show(tab, { scope: name, filter }); });
         pick.setAttribute("aria-pressed", String(scope === name));
         controls.push(pick);
       }
     };
     if (tab === "Settings") {
-      settings(owners, signal);
+      settings(owners, signal, id => show("Threads", { scope: "All", filter: id }));
+      restored();
       filters.hidden = true;
       return;
     }
@@ -515,7 +576,7 @@ function home() {
       select.append(new window.Option("All computers", ""));
       for (const { host } of owners) select.append(new window.Option(displayName(host), host.id));
       select.value = filter;
-      select.onchange = () => { filter = select.value; render(); };
+      select.onchange = () => show(tab, { scope, filter: select.value });
       picker = select;
     } else if (picker) {
       if (picker.value !== filter) picker.value = filter;
@@ -581,7 +642,7 @@ function home() {
       choices(["All", "Projects", "Drafts", "Unread"]);
       let last: string | undefined;
       for (const item of visible.sort((a, b) => (scope === "Projects" ? a.project.localeCompare(b.project) : 0)
-        || b.created - a.created)) {
+        || b.updated - a.updated)) {
         if (scope === "Drafts" && !drafts.get(route(item.host, item))) continue;
         if (scope === "Unread" && !item.unread) continue;
         if (scope === "Projects" && last !== item.project) {
@@ -648,7 +709,7 @@ function home() {
         empty = label + (filter && name ? " on " + name : " right now") + ".";
       }
       if (empty) nodes.push(element("p", empty));
-      if (removed) nodes.push(button("Open Settings", () => { tab = "Settings"; render(); }));
+      if (removed) nodes.push(button("Open Settings", () => show("Settings")));
     }
     for (const owner of included) {
       if (!owner.next || owner.issue) continue;
@@ -670,7 +731,7 @@ function home() {
       filters.replaceChildren(...controls);
     }
     // Leave unchanged rows attached, including the VoiceOver focus target.
-    const restore = preservePosition(content);
+    const restore = restoring ? undefined : preservePosition(content);
     const retained = new Set(nodes);
     for (const node of [...content.children]) if (!retained.has(node as HTMLElement)) node.remove();
     let current = content.firstElementChild;
@@ -680,11 +741,11 @@ function home() {
     }
     refreshAges();
     restore?.();
+    restored();
     const keys = new Set(items.map(item => route(item.host, item)));
     for (const key of mounted.keys()) if (!keys.has(key)) mounted.delete(key);
   }
 
-  redraw = render;
   render();
   // Bound concurrent handshakes. A slow gateway cannot serialize every owner.
   const queue = [...owners].sort((a, b) => Number(!!a.host.via) - Number(!!b.host.via));
@@ -824,6 +885,18 @@ function reviewDetail(item: Work, pr: Review, state: Verification, observed: num
       { id: item.id, title: item.title, backend: item.backend }), "notice"));
 }
 
+function armExpiry(owner: Owner, deadline: number | undefined, render: () => void) {
+  clearTimeout(owner.expiry);
+  if (deadline === undefined) return;
+  owner.expiry = setTimeout(() => {
+    dashboard.purge(owner.host);
+    owner.items.clear();
+    owner.updated = owner.coverage = undefined;
+    owner.depth = 0;
+    render();
+  }, Math.max(0, deadline - Date.now()));
+}
+
 async function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: Owner | undefined, changedRoutes: () => void) {
   const { host } = owner;
   let failures = 0;
@@ -848,10 +921,14 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
       update = undefined;
       owner.viewer = owner.next = owner.pending = undefined;
       owner.busy = false;
-      owner.depth = 0;
       owner.issue = owner.load = owner.deny = undefined;
-      owner.coverage = undefined;
-      owner.items.clear();
+      if (state === "Offline") armExpiry(owner, dashboard.detach(host), render);
+      else {
+        clearTimeout(owner.expiry);
+        dashboard.purge(host);
+        owner.updated = owner.coverage = undefined;
+        owner.depth = 0;
+      }
       owner.observations.clear();
       owner.state = state;
       socket?.close();
@@ -955,7 +1032,10 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
           owner.items.set(route(host, item), item);
         }
         owner.next = next;
+        owner.state = "Live";
         owner.updated = Date.now();
+        clearTimeout(owner.expiry);
+        dashboard.commit(host, owner);
         failures = 0;
       } catch (error) {
         if (signal.aborted || stopped) return;
@@ -1019,7 +1099,8 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
       changedRoutes();
       owner.load = load;
       owner.deny = () => offline("Access removed");
-      owner.state = "Live";
+      owner.state = owner.depth ? "Catching up" : "Live";
+      if (owner.depth) render();
       await load();
     } catch { offline(); }
   }
@@ -1101,7 +1182,7 @@ function availableOwners(owners: Owner[]) {
   }
 }
 
-function settings(owners: Owner[], signal: AbortSignal) {
+function settings(owners: Owner[], signal: AbortSignal, browse: (id: string) => void) {
   if (content.querySelector("#pairing")) {
     availableOwners(owners);
     for (const owner of owners) {
@@ -1121,12 +1202,7 @@ function settings(owners: Owner[], signal: AbortSignal) {
     const row = element("div", "", "row");
     const choose = button("", () => {
       if (owner.state === "Sign in") connect(host);
-      else {
-        tab = "Threads";
-        scope = "All";
-        filter = host.id;
-        redraw?.();
-      }
+      else browse(host.id);
     });
     const info = element("small", connectionInfo(owner));
     info.id = "computer-" + host.id;
@@ -1139,6 +1215,7 @@ function settings(owners: Owner[], signal: AbortSignal) {
       }
       await remember(computers.filter(item => item.id !== host.id)
         .map(item => item.via === host.id ? { ...item, via: undefined } : item));
+      dashboard.forget(host);
       await vault("forget", host.id);
       for (const key of watched) if (JSON.parse(key)[0] === host.id) watched.delete(key);
       for (const key of drafts.keys()) if (JSON.parse(key)[0] === host.id) drafts.delete(key);
@@ -1607,6 +1684,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function denyRead(threadOnly = false) {
     if (denied || signal.aborted) return;
     denied = true;
+    dashboard.purge(host, threadOnly && selected ? route(host, selected) : undefined);
     clearUpdate();
     clearTimeout(retry);
     revision++;
@@ -1644,6 +1722,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
   function signInRequired() {
     if (signal.aborted) return;
+    dashboard.purge(host);
     status.textContent = "Cloudflare sign-in required";
     content.replaceChildren(element("p", (ingressVia ?? host).hostname), button("Sign in", () => {
       content.replaceChildren();
@@ -1715,7 +1794,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
             if (signal.aborted || authorized !== viewer || expires <= Date.now()) return;
             await remember([...computers.filter(item => item.id !== host.id), host]);
             if (signal.aborted) return;
-            tab = "Attention";
+            tab = "Threads";
             scope = "All";
             filter = "";
             home();
@@ -1733,7 +1812,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         pairing = undefined;
       }
       if (!selected) {
-        tab = "Attention";
+        tab = "Threads";
         scope = "All";
         filter = "";
         home();

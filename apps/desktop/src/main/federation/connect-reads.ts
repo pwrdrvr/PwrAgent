@@ -114,15 +114,15 @@ function threadRow(thread: NavigationThreadSummary, index: Inventory, now: numbe
 
 function project(index: Inventory, seq: bigint) {
   const now = index.evaluatedAt ?? Date.now();
-  const attentionRows = [], otherRows = [];
-  for (const thread of index.threads) {
-    if (thread.federation) continue;
-    const row = threadRow(thread, index, now, "list");
-    if (row.get(18) === "recent") otherRows.push(row);
-    else attentionRows.push(row);
-  }
+  // Rank the complete owner inventory before cutting a page. Attention
+  // remains a separate field. Remote copies cannot authorize a phone read.
+  const local = index.threads.filter(thread => !thread.federation);
+  local.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
+    || (a.source < b.source ? -1 : a.source > b.source ? 1 : 0)
+    || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const rows = local.map(thread => threadRow(thread, index, now, "list"));
   const metadata = tuple(index.coverage?.state ?? "complete");
-  return projectCollection(attentionRows.concat(otherRows), seq, undefined, { scope: inventoryScope, metadata });
+  return projectCollection(rows, seq, undefined, { scope: inventoryScope, metadata });
 }
 
 function sameReview(left: PrSummary, right: PrSummary) {
