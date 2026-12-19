@@ -806,3 +806,15 @@ it("recovers both steer digests and mounts children on the authenticated sender"
   });
   expect(owner.turnViewers.viewers({ ...thread, turnId: "active" })).toEqual(["viewer"]);
 });
+
+it.each([false, true])("allows role: full peers to operate on locally created threads without an origin file (gateway %s)", async routed => {
+  const { backend, renameThread, submitTurn, legacy } = await network(routed);
+  const localThread = { backend: "codex" as const, threadId: "local_only_thread" };
+  await expect(backend.renameThread({ ...localThread, name: "Renamed remotely" })).resolves.toMatchObject(localThread);
+  await expect(backend.startTurn({
+    ...localThread, input: [{ type: "text", text: "Hello locally created thread" }],
+  })).resolves.toMatchObject({ ...localThread, queueStatus: "started", turnId: "next" });
+  expect(renameThread).toHaveBeenCalledWith(expect.objectContaining({ ...localThread, name: "Renamed remotely" }));
+  expect(submitTurn).toHaveBeenCalledOnce();
+  expect(legacy).not.toHaveBeenCalled();
+});
