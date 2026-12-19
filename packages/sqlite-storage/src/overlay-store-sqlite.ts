@@ -1578,16 +1578,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     });
     const threads = materializeNavigationThreads({ threads: withContext, overlayByThreadKey: overlays, workspaceRoots: params.workspaceRoots,
       now: params.inboxClock?.now,
-      firstSnapshot, previousKnownThreadKeys }).map((thread) => {
+      firstSnapshot, previousKnownThreadKeys, parentResolution: "immediate" }).map((thread) => {
         const key = buildThreadIdentityKey(thread.source, thread.id);
-        const overlay = overlays[key];
-        // Legacy snapshot materialization flattens a tray to its local root.
-        // Query consumers traverse and mutate the actual tree: retaining the
-        // immediate parent keeps archive admission and descendant order in
-        // agreement with the saved relationships.
-        return { ...thread, parentThreadId: overlay?.parentThreadId,
-          parentThreadBackend: overlay?.parentThreadBackend, parentThreadInstanceId: overlay?.parentThreadInstanceId,
-          nativeSubAgentCount: nativeCounts.get(key) ?? 0,
+        return { ...thread, nativeSubAgentCount: nativeCounts.get(key) ?? 0,
           ...(activePrAutoDispatchKeys.has(key) ? { prAutoDispatchActive: true as const } : {}) };
       });
     if (measured) for (const [key, bytes] of measured) params.measureRow!(key, bytes);
