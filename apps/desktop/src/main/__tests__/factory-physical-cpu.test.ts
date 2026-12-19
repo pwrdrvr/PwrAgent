@@ -153,7 +153,9 @@ it("starts the canonical machine ledger from a consent-only manifest", async () 
       }],
     }));
     let receive: Parameters<Parameters<typeof initializeResourceCheckouts>[0]["setFactoryCpuHandler"]>[0] | undefined;
+    const resourceCheckoutRevision = vi.fn();
     const federation = {
+      resourceCheckoutRevision,
       resourceCheckoutInstanceId: () => worker.instanceId,
       resourceCheckoutPeers: () => new Map(),
       setResourceCheckoutHandler() {},
@@ -161,9 +163,15 @@ it("starts the canonical machine ledger from a consent-only manifest", async () 
       onPeerStatusChanged: () => () => {},
     } as unknown as Parameters<typeof initializeResourceCheckouts>[0];
     const service = await initializeResourceCheckouts(federation, undefined, false);
+    await service.refreshPeers();
+    resourceCheckoutRevision.mockClear();
     expect(receive?.(gateway.instanceId, reservation())).toMatchObject({ state: "granted", resourceId });
     expect((await service.discover(service.threadActor("codex", "test-thread")))
       .find(({ resource }) => resource.resourceId === resourceId)?.resource.allocations).toHaveLength(1);
+    // Discovery reads the ledger directly. Revisions are published by the
+    // same observation pass that follows a peer refresh.
+    await service.refreshPeers();
+    expect(resourceCheckoutRevision).toHaveBeenCalled();
     expect(existsSync(path.join(tempDir, "resource-checkouts.db"))).toBe(true);
     expect(existsSync(path.join(tempDir, "federation-resource-checkouts.db"))).toBe(false);
   } finally {
