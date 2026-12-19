@@ -237,18 +237,21 @@ export function TodoModelPicker(props: MachinePickerProps) {
       }}
       search={{
         entries: () => modelSettingsSearchEntries(providerEntries, providerChoices.options),
-        onPick: (entry) => {
+        onPick: (entry, picker) => {
           const option = providerEntries.find((candidate) => candidate.value === entry.providerValue);
           const next = providers.find((candidate) => candidate.kind === option?.backend);
           if (!next) return;
           // As a model pick: on this provider the card's effort and Daybreak
-          // program carry over where the model offers them.
+          // program carry over where the model offers them, and a program it
+          // lacks falls back to standard with an Undo, as the model list does.
           const same = next.kind === selection.settings.backend;
-          const model = findOfferedModelOption(next.launchpadOptions?.models ?? [], entry.modelValue);
-          const keep = same && isDaybreak(props.program) && modelCyberPrograms(model).includes(props.program);
+          const programs = modelCyberPrograms(findOfferedModelOption(next.launchpadOptions?.models ?? [], entry.modelValue));
+          const daybreak = same && isDaybreak(props.program) ? props.program : undefined;
+          const fallback = daybreak && !programs.includes(daybreak) && props.canPickProgram && programs.includes("standard");
+          if (fallback) picker.showUndo();
           props.onPick(
             customTodoDispatchSettings(next, entry.modelValue, same ? selection.settings.reasoningEffort : undefined),
-            keep ? props.program : undefined,
+            daybreak && programs.includes(daybreak) ? daybreak : fallback ? "standard" : undefined,
           );
         },
       }}

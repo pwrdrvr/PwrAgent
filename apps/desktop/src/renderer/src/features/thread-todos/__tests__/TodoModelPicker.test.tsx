@@ -323,6 +323,36 @@ describe("to-do dispatch model picker", () => {
     }));
   });
 
+  it("falls back to standard with an Undo when a search match lacks the card's Daybreak program", async () => {
+    // Regression: the match dropped the program outright, with no Undo, where
+    // the model list falls back to standard and offers one.
+    const todo = { ...base, dispatchDefaults: { thread: codex } };
+    const onRun = vi.fn();
+    const model = backends[1]!.launchpadOptions!.models![0]!;
+    const catalog: BackendSummary[] = [backends[0]!, { ...backends[1]!, launchpadOptions: { models: [
+      { ...model, availableAccessPrograms: { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" } },
+      { id: "terra", label: "GPT-6.1-Terra", reasoningEfforts: ["medium", "high"],
+        availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "available" } },
+    ] } }];
+    render(<TodoDispatchProvider backends={catalog} todos={[todo]}>
+      <ThreadTodoCard todo={todo} running={false} onRun={onRun} onResolve={vi.fn()}
+        onStartReview={vi.fn()} onSetItemChecked={vi.fn()} />
+    </TodoDispatchProvider>);
+    const panel = await openPicker();
+    fireEvent.click(within(panel).getByRole("button", { name: "Daybreak Blue" }));
+    fireEvent.change(within(panel).getByRole("textbox", { name: "Search models" }), { target: { value: "terra" } });
+    fireEvent.click(within(panel).getByRole("option", { name: "Codex, GPT-6.1-Terra" }));
+    expect(screen.getByRole("button", { name: /^Model for the new thread:/ }).getAttribute("aria-label"))
+      .toBe("Model for the new thread: Codex, GPT-6.1-Terra, high effort");
+    expect(within(panel).getByRole("button", { name: "Undo" })).toBeTruthy();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
+    expect(onRun).toHaveBeenCalledWith(todo, expect.objectContaining({
+      modelSettings: { backend: "codex", model: "terra", reasoningEffort: "high" },
+    }));
+    expect(onRun.mock.calls[0]?.[1]?.cyberAccessProgram ?? "standard").toBe("standard");
+  });
+
   it("blocks a stale Daybreak choice until the operator clears it", async () => {
     const todo = { ...base, dispatchDefaults: { thread: codex } };
     const onRun = vi.fn();

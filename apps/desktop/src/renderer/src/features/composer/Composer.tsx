@@ -16148,7 +16148,12 @@ function useComposerController(props: ComposerProps) {
     if (!backend || (!hasModels && !offersProviders && efforts.length === 0)) return undefined;
     // What moving the launchpad to another provider sets, with its side
     // effects: a provider pick and a Recent row both start here.
-    const providerChangePatch = (value: string): Parameters<typeof handleLaunchpadPatch>[0] | undefined => {
+    // `pickedModel` names the model to land on, as a search match does;
+    // else it is the remembered, configured or default one.
+    const providerChangePatch = (
+      value: string,
+      pickedModel?: string,
+    ): Parameters<typeof handleLaunchpadPatch>[0] | undefined => {
       if (!props.launchpad) {
         return undefined;
       }
@@ -16187,7 +16192,10 @@ function useComposerController(props: ComposerProps) {
         ? pickedEntry?.models ?? []
         : nextSummary?.launchpadOptions?.models ?? [];
       const defaultOption = getDefaultModelOption(nextSummary);
-      const ownerModel = findModelOption(ownerModels, remembered?.model)
+      const ownerModel = (pickedModel
+        ? findModelOption(ownerModels, pickedModel) ?? findModelOption(pickedEntry?.models ?? [], pickedModel)
+        : undefined)
+        ?? findModelOption(ownerModels, remembered?.model)
         ?? findModelOption(ownerModels, configuredDefaults?.model)
         ?? (isScopedProvider
           ? ownerModels.find((candidate) => candidate.id === defaultOption?.id) ?? ownerModels[0]
@@ -16208,9 +16216,12 @@ function useComposerController(props: ComposerProps) {
         // A Codex or OpenCode choice names its provider through the model
         // id, so moving between entries sets the model. The remembered effort,
         // Fast mode and tier still restore as they do for any other provider.
-        ...(isScopedProvider || filesystemFederationTarget?.scope === "remote" ? {
-          model: ownerModel?.id,
+        ...(isScopedProvider || filesystemFederationTarget?.scope === "remote" || pickedModel ? {
+          model: pickedModel ?? ownerModel?.id,
+          // A picked model without the flag reasons when its provider does,
+          // as a model pick on the rail's own provider decides.
           reasoningEffort: ownerModel?.supportsReasoning
+            ?? (pickedModel ? Boolean(nextSummary?.launchpadOptions?.reasoningEfforts?.length) : false)
             ? getReasoningEffortValue(nextSummary, ownerModel, ownerEffort)
             : undefined,
           fastMode: ownerModel?.supportsFast ? remembered?.fastMode : undefined,
@@ -16338,8 +16349,8 @@ function useComposerController(props: ComposerProps) {
       }, { keepFocus: true, explicitModelSelection: true });
     };
     // A search match on this provider is a model pick; on another it moves
-    // the launchpad there as a provider pick does, with that model and its
-    // remembered (else default) effort.
+    // the launchpad there as a provider pick does, landing on that model
+    // with its remembered (else configured, else default) effort and speed.
     const pickSearch = (entry: ModelSettingsSearchEntry, picker: ModelSettingsPickContext): void => {
       if (!props.launchpad) return;
       if (entry.providerValue === providerValue) {
@@ -16354,25 +16365,13 @@ function useComposerController(props: ComposerProps) {
         }
         return;
       }
-      const picked = parseProviderPickerValue(entry.providerValue);
-      const summary = props.backends?.find((candidate) => candidate.kind === picked.backend);
-      const option = providerPickerEntries.find((candidate) => candidate.value === entry.providerValue)
-        ?.models.find((candidate) => candidate.id === entry.modelValue);
-      const remembered = props.launchpad.providerSettings?.[entry.providerValue];
-      const codex = picked.backend === "codex";
-      const base = providerChangePatch(entry.providerValue) ?? {};
+      const patch = providerChangePatch(entry.providerValue, entry.modelValue);
+      if (!patch) return;
       // The pick names its model, so an agent's catalog refresh keeps it.
       pendingProviderSelectionKeyRef.current = undefined;
       handleLaunchpadPatch({
-        ...base,
-        model: entry.modelValue,
-        reasoningEffort: option?.supportsReasoning === false
-          ? undefined
-          : getReasoningEffortValue(summary, option, remembered?.reasoningEffortsByModel?.[entry.modelValue]),
-        ...(codex ? {
-          cyberAccessProgram: undefined,
-          fastMode: option?.supportsFast ? remembered?.fastMode : undefined,
-        } : {}),
+        ...patch,
+        ...(parseProviderPickerValue(entry.providerValue).backend === "codex" ? { cyberAccessProgram: undefined } : {}),
       }, { keepFocus: true, explicitModelSelection: true });
     };
     // A row is the launchpad's own values, unset ones included.

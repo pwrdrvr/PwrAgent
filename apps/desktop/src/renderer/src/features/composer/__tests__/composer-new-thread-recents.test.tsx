@@ -10,7 +10,7 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
-import { chooseEffort, modelSettingsPill, openModelSettings } from "../../../test/model-settings";
+import { chooseEffort, chooseModelSettingsOption, modelSettingsPill, openModelSettings } from "../../../test/model-settings";
 import { Composer as ProductionComposer } from "../Composer";
 
 function Composer(props: ComponentProps<typeof ProductionComposer>) {
@@ -377,6 +377,51 @@ describe("new-thread Recent settings", () => {
     const updatedRows = within(within(panel).getByRole("listbox", { name: "Recent reviewers" })).getAllByRole("option");
     expect(updatedRows).toHaveLength(1);
     expect(updatedRows[0]).toHaveAttribute("aria-selected", "true");
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  });
+
+  it("lands a search match on another provider with that model's own effort and tier, as the rail would", async () => {
+    // Regression: the match took the tier fitted to the remembered model, and
+    // skipped the remembered effort a provider pick restores.
+    const tiered = {
+      ...codex,
+      launchpadOptions: {
+        ...codex.launchpadOptions,
+        models: [
+          { id: "gpt-6-sol", label: "GPT-6-Sol", supportsReasoning: true, supportsFast: true,
+            serviceTiers: ["flex"], reasoningEfforts: ["low", "medium", "high"] },
+          { id: "gpt-6-mini", label: "GPT-6-Mini", supportsReasoning: true, reasoningEfforts: ["low", "medium", "high"] },
+        ],
+      },
+    } as BackendSummary;
+    const { listModelSettingsRecents, state } = renderLaunchpad({ composer: [], todoDispatch: [] }, {
+      backends: [tiered, claude],
+      initial: {
+        ...launchpad,
+        backend: "claude",
+        model: "opus",
+        reasoningEffort: "high",
+        providerSettings: { codex: { model: "gpt-6-sol", reasoningEffort: "low", serviceTier: "flex" } },
+      },
+    });
+    await settleRecents(listModelSettingsRecents);
+    const search = () => within(openModelSettings()).getByRole("textbox", { name: "Search models" });
+    // The remembered model: its remembered effort and tier come back.
+    fireEvent.change(search(), { target: { value: "sol" } });
+    fireEvent.click(screen.getByRole("option", { name: "OpenAI, GPT-6-Sol" }));
+    await waitFor(() => expect(state()).toMatchObject({ backend: "codex", model: "gpt-6-sol" }));
+    expect(state().reasoningEffort).toBe("low");
+    expect(state().serviceTier).toBe("flex");
+    fireEvent.click(modelSettingsPill());
+
+    chooseModelSettingsOption("Provider", "Claude");
+    await waitFor(() => expect(state().backend).toBe("claude"));
+    fireEvent.click(modelSettingsPill());
+    // Another model on that provider: the remembered one's tier stays behind.
+    fireEvent.change(search(), { target: { value: "mini" } });
+    fireEvent.click(screen.getByRole("option", { name: "OpenAI, GPT-6-Mini" }));
+    await waitFor(() => expect(state()).toMatchObject({ backend: "codex", model: "gpt-6-mini" }));
+    expect(state().serviceTier).toBeUndefined();
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
   });
 

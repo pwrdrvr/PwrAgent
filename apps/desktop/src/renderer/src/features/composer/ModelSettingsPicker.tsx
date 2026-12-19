@@ -545,6 +545,11 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
                   setQuery("");
                   setView("editor");
                 }}
+                onPickRecent={() => {
+                  // A Recent row becomes Current, with its effort under it.
+                  setQuery("");
+                  setView("recent");
+                }}
               />
             ) : showRecents && recents ? (
               <RecentView
@@ -826,8 +831,22 @@ function SearchResults(props: {
   pickContext: ModelSettingsPickContext;
   /** `chosen` when the match is the current model. */
   onPick: (entry: ModelSettingsSearchEntry, chosen: boolean) => void;
+  /** After a Recent row's own pick (none for the chosen row). */
+  onPickRecent: () => void;
 }) {
   const result = searchModelSettings(props.query, props.entries, props.recents?.sections ?? []);
+  // A Recent match applies as it does on its tab, then that tab shows it
+  // as Current. The chosen one is already the setting: it only navigates.
+  const recentSections = result.sections.map((section) => ({
+    ...section,
+    rows: section.rows.map((row) => ({
+      ...row,
+      onPick: (picker: ModelSettingsPickContext) => {
+        if (!row.selected) row.onPick(picker);
+        props.onPickRecent();
+      },
+    })),
+  }));
   const sections: ModelSettingsQuickSection[] = [
     {
       heading: {
@@ -847,7 +866,7 @@ function SearchResults(props: {
         };
       }),
     },
-    ...result.sections,
+    ...recentSections,
   ];
   return (
     <div className="model-settings__recent">

@@ -615,6 +615,26 @@ describe("ModelSettingsPicker Recent tab", () => {
       .toHaveAttribute("aria-selected", "true");
   });
 
+  it("makes a Recent match Current on the Recent tab, and applies the chosen one nothing again", () => {
+    // Regression: a Recent match applied but left the results up, with its
+    // effort out of reach, and the chosen one applied itself again.
+    const { panel, onPickRecent } = renderWithRecents(true);
+    const field = within(panel).getByRole("textbox", { name: "Search models" });
+    fireEvent.change(field, { target: { value: "sol" } });
+    fireEvent.click(within(panel).getByRole("option", { name: "OpenAI, GPT-6.1-Sol, high effort, Ultrafast" }));
+    expect(onPickRecent).toHaveBeenCalledTimes(1);
+    expect(field).toHaveValue("");
+    expect(within(panel).getByRole("button", { name: "Recent" })).toHaveAttribute("aria-pressed", "true");
+    expect(current(panel)).toHaveTextContent("OpenAI · GPT-6.1-Sol");
+    expect(within(current(panel)).getByRole("slider", { name: "Effort" })).toHaveAttribute("aria-valuetext", "high");
+
+    fireEvent.change(field, { target: { value: "sol" } });
+    fireEvent.click(within(panel).getByRole("option", { name: "OpenAI, GPT-6.1-Sol, high effort, Ultrafast" }));
+    expect(onPickRecent).toHaveBeenCalledTimes(1);
+    expect(field).toHaveValue("");
+    expect(current(panel)).toBeTruthy();
+  });
+
   it("clears the search when a tab is chosen, and returns to that tab", () => {
     const { panel } = renderWithRecents(true);
     const field = within(panel).getByRole("textbox", { name: "Search models" });
