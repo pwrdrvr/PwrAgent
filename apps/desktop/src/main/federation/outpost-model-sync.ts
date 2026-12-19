@@ -109,7 +109,9 @@ export class OutpostModelSync {
     // A late reply on the old connection must not settle the new request.
     const state: SyncState = previous && previous.connection === connection
       ? previous : { status: "pending", connection };
-    if (!state.force && isDeepStrictEqual(state.requested, rows)) return;
+    // An identical pending or acknowledged snapshot needs no duplicate send.
+    // A failed attempt must be eligible on the next reconcile.
+    if (!state.force && state.status !== "failed" && isDeepStrictEqual(state.requested, rows)) return;
     this.states.set(peer, state);
     state.force = false;
     state.requested = rows;
