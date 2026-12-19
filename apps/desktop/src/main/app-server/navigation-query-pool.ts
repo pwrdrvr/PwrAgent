@@ -1,3 +1,4 @@
+import { admittedDetails } from "./detail-admission";
 import type { DescribeResult } from "../../shared/pwf3-navigation";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import type { CollectionRead, CollectionResponse, Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
@@ -150,7 +151,8 @@ export class NavigationQueryPool {
     return this.collections.read(peerId === undefined ? "local" : "federation:" + peerId, request, sources, encodedPage, peerId !== undefined);
   }
 
-  async readPwf3<T extends Pwf3ReadResult>(peerId: string, request: CollectionRead, signal: AbortSignal, load: Load<T>): Promise<T> {
+  async readPwf3<T extends Pwf3ReadResult>(peerId: string, request: CollectionRead, signal: AbortSignal, load: Load<T>,
+    selection?: { projection: number; git: boolean; stackLayers: boolean; thread: { backend: string; threadId: string } }): Promise<T> {
     signal.throwIfAborted();
     const scopeKey = `federation:${peerId}`;
     const kind = "pwf3Collection";
@@ -160,7 +162,10 @@ export class NavigationQueryPool {
     signal.addEventListener("abort", release, { once: true });
     try {
       return await this.readOperation({ kind, queryKind: kind, scopeKey, ownerKey: ownerKey(), consumerId,
-        key: JSON.stringify([kind, scopeKey, scope]), operationKey: consumerId, load });
+        key: JSON.stringify([kind, scopeKey, scope, selection?.projection, selection?.git]),
+        threadKey: selection && JSON.stringify([selection.thread.backend, selection.thread.threadId]),
+        detailResource: selection?.stackLayers ? "stackLayers" : undefined,
+        operationKey: selection ? "selected" : consumerId, load });
     } finally {
       signal.removeEventListener("abort", release);
       release();
@@ -483,7 +488,8 @@ export class NavigationQueryPool {
     const owner = ownerKey(target);
     const thread = ref ? JSON.stringify([ref.backend, ref.threadId]) : undefined;
     for (const query of this.queries.values()) {
-      if (query.kind === "query" || query.ownerKey !== owner || (kind && query.kind !== kind)) continue;
+      const resource = query.kind === "pwf3Collection" && query.threadKey ? "detail" : query.kind;
+      if (resource === "query" || query.ownerKey !== owner || (kind && resource !== kind)) continue;
       if (thread && query.threadKey !== thread) continue;
       // Canonical changes invalidate the result, not the consumer's demand.
       // A loading read still finishes for its readers rather than rejecting
@@ -580,14 +586,14 @@ export class NavigationQueryPool {
       signal.throwIfAborted();
       // Native collections account projected backing before encoding their
       // wire-bounded page. Their response can contain CBOR bigints and maps.
-      if (isPwf3) return page;
+      if (isPwf3 || params.query.kind === "detail" && admittedDetails.has(page as NavigationSelectedDetailResponse)) return page;
       const isQuery = params.query.kind === "query";
       // The budget is the owner's content. Viewer-stamped metadata (`remoteOwner`,
       // remote `ref.ownerInstanceId`, and `thread.federation`) has its own cap.
       const ownerBytes = isQuery
         ? navigationQueryPageBudgetBytes(page as NavigationQueryPage)
         : isRemote && params.query.kind === "detail"
-          ? navigationSelectedDetailBudgetBytes(page as NavigationSelectedDetailResponse)
+          ? navigationSelectedDetailBudgetBytes({ ...page as NavigationSelectedDetailResponse, codecBytes: undefined })
           : isRemote && params.query.kind === "queue"
             ? navigationQueueProjectionBudgetBytes(page as NavigationQueueProjection)
             : Buffer.byteLength(JSON.stringify(page), "utf8");

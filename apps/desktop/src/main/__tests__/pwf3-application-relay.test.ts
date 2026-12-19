@@ -24,7 +24,7 @@ function relay() {
   let grants = ["thread_navigation", "thread_detail"];
   const work = { rows: 0, todos: 0 };
   const app = bindApplication(policy, carrier, {
-    originRoot, full: () => true, capabilities: () => [], directory: () => [], resourceCheckoutProtocol: () => undefined,
+    originRoot, full: () => true, capabilities: () => ["thread_navigation", "thread_detail"], directory: () => [], resourceCheckoutProtocol: () => undefined,
     routing: { local: "owner", revoked: () => false, source: () => grants },
     dependencies: async () => [{
       id: "dep", mode: "all", onFailure: "wait", conditions: [

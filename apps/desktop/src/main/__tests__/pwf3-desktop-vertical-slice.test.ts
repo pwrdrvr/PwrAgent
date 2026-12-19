@@ -33,6 +33,7 @@ import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-te
 
 const order = vi.hoisted(() => vi.fn(() => Promise.resolve({ members: new Map() })));
 const index = vi.hoisted(() => vi.fn());
+const stackLayers = vi.hoisted(() => vi.fn());
 const config = vi.hoisted(() => vi.fn());
 const linkLookup = vi.hoisted(() => vi.fn());
 const canonical = vi.hoisted(() => vi.fn());
@@ -40,7 +41,7 @@ const hydrate = vi.hoisted(() => vi.fn());
 const queuedMode = vi.hoisted(() => vi.fn());
 const queue = vi.hoisted(() => vi.fn());
 vi.mock(import("../app-server/navigation-query-source"), async original => ({
-  ...await original(), loadLocalNavigationQueryIndex: index,
+  ...await original(), loadLocalNavigationQueryIndex: index, readNavigationStackLayers: stackLayers,
 }));
 vi.mock("../app-server/pwf3-attention-order", () => ({ localAttentionOrder: order }));
 vi.mock("../app-server/backend-registry", () => ({
@@ -64,6 +65,7 @@ vi.mock("../storage/desktop-overlay-store", () => ({
       ...thread, ...config(),
     }),
     readNavigationPullRequests: (refs: unknown[]) => refs.map(() => [attachment]),
+    readEnvironmentActionRunsVersion: () => undefined,
     getThreadOverlayState: config, listActiveThreadSubAgents: async () => [], getThreadSubAgents: async () => [],
     readThreadSubAgentRevision: async () => ({ count: 0, revision: 1 }), listActiveThreadPrStatusWatches: async () => [],
   }),
@@ -880,4 +882,141 @@ it("shares one ranked inventory across exact sidebar lookups", async () => {
     expect(item instanceof Map && item.get(17)).toBe(backend);
   }
   expect(order).toHaveBeenCalledOnce();
+});
+
+it("delivers one admitted selected description through both IPC surfaces and the viewer", async () => {
+  const { desktop, target, viewer } = await desktopWindow(true);
+  const title = '"'.repeat(248 * 1024);
+  config.mockReturnValue({ title });
+  const frames = vi.spyOn(Session.prototype, "send");
+  const reads = vi.spyOn(NavigationDetailService.prototype, "readSelectedDetail");
+  const request = { ...selectedRequest, federationTarget: target };
+  const results = await Promise.all(["a", "b"].map(token => desktop.getNavigationSelectedDetail(request, token)));
+  const replies = frames.mock.calls.map(([frame]) => frame).filter(frame => frame.lane === 2 && frame.frameType === 2);
+  expect(reads).toHaveBeenCalledOnce();
+  expect(replies).toHaveLength(2);
+  expect(frames.mock.calls.some(([frame]) => frame.lane === 3)).toBe(false);
+  const bytes = replies[0].payload.subarray(2);
+  expect(bytes.length).toBeGreaterThan(247 * 1024);
+  expect(bytes.length).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+  expect(Buffer.from(replies[1].payload.subarray(2)).equals(bytes)).toBe(true);
+  const { navigationSelectedDetailBudgetBytes } = await import("@pwragent/shared/navigation-remote-owner");
+  const result = structuredClone(results[0]);
+  expect(Buffer.byteLength(JSON.stringify(result))).toBeGreaterThan(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+  expect(navigationSelectedDetailBudgetBytes(result)).toBe(bytes.length);
+  expect(result.thread?.title).toBe(title);
+  expect(result.ref.ownerInstanceId).toBe("owner");
+  const { applyNavigationSelectedDetail, selectNavigationIdentity } = await import("../../renderer/src/lib/navigation-query-state");
+  const state = selectNavigationIdentity(undefined, { ...selectedRequest.ref, ownerInstanceId: "owner" });
+  const applied = applyNavigationSelectedDetail({ state, sequence: state.pendingSequence, detail: result });
+  expect(applied.detail?.thread?.federation?.ref.target).toEqual(target);
+  expect(navigationSelectedDetailBudgetBytes(applied.detail!)).toBe(bytes.length);
+  const reader = viewer.app.reader("owner")!;
+  const ipc = await describeThreadIpc(encodeCbor(encodeValue(describe, {
+    thread: ref, viewOnly: false, selection: {},
+  })), request => reader.describe(request, 2000, AbortSignal.timeout(2000)));
+  if (!ipc.ok) throw new Error("Expected admitted detail");
+  const last = frames.mock.calls.map(([frame]) => frame).filter(frame => frame.lane === 2 && frame.frameType === 2).at(-1)!;
+  expect(Buffer.from(ipc.value).equals(last.payload.subarray(2))).toBe(true);
+  expect(decodeValue(detail, body(ipc.value)).header.selection?.configuration?.title).toBe(title);
+});
+
+it.each([false, true])("resolves a missing active identity once, returning only archived link facts (gateway %s)", async routed => {
+  const { reader } = await topology(routed);
+  const client = new Pwf3DesktopNavigation(reader, "owner");
+  const request = { ...selectedRequest, ref: { ...selectedRequest.ref, threadId: "outside" } };
+  const thread = { id: "outside", source: "codex", title: "Archived" };
+  linkLookup.mockResolvedValueOnce({ archived: true, thread }).mockResolvedValueOnce({ archived: false, thread });
+  const calls = vi.spyOn(Session.prototype, "request");
+  expect(await client.selected(request)).toMatchObject({ identity: "archived", thread: { title: "Archived" } });
+  await expect(client.selected(request)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(linkLookup).toHaveBeenCalledTimes(2);
+  expect(calls).toHaveBeenCalledTimes(routed ? 4 : 2);
+  expect(hydrate).not.toHaveBeenCalled();
+});
+
+it("denies a routed selection before work if the receiving hop lacks detail", async () => {
+  const { reader, owner } = await topology(true);
+  owner.hop.grants = ["thread_navigation"];
+  const reads = vi.spyOn(NavigationDetailService.prototype, "readSelectedDetail");
+  await expect(new Pwf3DesktopNavigation(reader, "owner").selected(selectedRequest)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(reads).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("shares native detail work until the last reader leaves (gateway %s)", async routed => {
+  const { reader, owner } = await topology(routed);
+  const release = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const reads = vi.spyOn(NavigationDetailService.prototype, "readSelectedDetail").mockImplementation(async (request, options) => {
+    started.resolve();
+    await release.promise;
+    options?.signal?.throwIfAborted();
+    return { protocol: 2, ref: request.ref, identity: "unresolved", revision: "r", readiness: "ready" };
+  });
+  const request = { thread: ref, viewOnly: true, selection: {} };
+  const first = new AbortController();
+  const second = new AbortController();
+  const pending = reader.describe(request, 2000, first.signal);
+  const survivor = reader.describe(request, 2000, second.signal);
+  await started.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  first.abort();
+  expect(await pending).toMatchObject({ ok: false, error: { code: E.ERR_CANCELLED } });
+  await new Promise(resolve => setImmediate(resolve));
+  release.resolve();
+  expect(await survivor).toMatchObject({ ok: true });
+  expect(reads).toHaveBeenCalledOnce();
+  expect(getDesktopNavigationQueryPool().getBudgetUsage().activeReads).toBe(0);
+  expect(snapshotPwf3Telemetry().emissions["federation.envelope"] ?? 0).toBe(0);
+  owner.hop.grants = ["thread_navigation"];
+  expect(await reader.describe(request, 2000, second.signal)).toMatchObject({ ok: false, error: { code: E.ERR_SCOPE_DENIED } });
+  expect(reads).toHaveBeenCalledOnce();
+});
+
+it("fences pooled native detail across an exact thread invalidation", async () => {
+  const { reader } = await topology(false);
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const reads = vi.spyOn(NavigationDetailService.prototype, "readSelectedDetail").mockImplementation(async request => {
+    const revision = reads.mock.calls.length === 1 ? "before" : "after";
+    started.resolve();
+    await resume.promise;
+    return { protocol: 2, ref: request.ref, revision, identity: "unresolved", readiness: "ready" };
+  });
+  const client = new Pwf3DesktopNavigation(reader, "owner");
+  const link = { ...selectedRequest, lookup: "thread-link" } as const;
+  const first = client.selected(link);
+  await started.promise;
+  getDesktopNavigationQueryPool().invalidateExactOwner(undefined, link.ref, "detail");
+  const next = client.selected(link);
+  await new Promise(resolve => setImmediate(resolve));
+  resume.resolve();
+  expect((await first).revision).toMatch(/before$/);
+  expect((await next).revision).toMatch(/after$/);
+  expect(reads).toHaveBeenCalledTimes(2);
+});
+
+it("pages escaped environment output without inline duplication or rejecting a codec-sized record", async () => {
+  const { reader } = await topology(true, 19n);
+  const client = new Pwf3DesktopNavigation(reader, "owner");
+  const run = { runId: "run", actionId: "dev", actionName: "Dev", command: "dev", startedAt: 1,
+    status: "exited", output: '"'.repeat(140 * 1024) };
+  config.mockReturnValue({ codexEnvironmentRuntime: { executionTarget: "local", actionRuns: [run] } });
+  const initial = await client.selected(selectedRequest);
+  expect(initial.thread?.codexEnvironmentRuntime?.actionRuns?.[0].output).toBeUndefined();
+  expect(initial.collections).toContainEqual(expect.objectContaining({ name: "environmentActionRuns", count: 1 }));
+  const page = await client.selected({ ...selectedRequest, collection: { name: "environmentActionRuns" } });
+  expect(page.collectionPage?.values.environmentActionRuns).toEqual([run]);
+});
+
+it("reads stack layers once with the admitted owner signal", async () => {
+  const { reader } = await topology(true, 19n);
+  const layer = { stackKey: "stack", position: 1,
+    layer: { branch: "feature", parent: "main", health: "in_sync", role: "layer" } };
+  stackLayers.mockResolvedValueOnce({ revision: "stack-rev", count: 1, page: () => [layer] });
+  const result = await new Pwf3DesktopNavigation(reader, "owner").selected({
+    ...selectedRequest, collection: { name: "stackLayers" },
+  });
+  expect(stackLayers).toHaveBeenCalledExactlyOnceWith(ref, expect.any(AbortSignal));
+  expect(result.collectionPage?.values.stackLayers).toEqual([layer]);
 });

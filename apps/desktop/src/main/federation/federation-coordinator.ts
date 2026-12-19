@@ -1,5 +1,5 @@
 import { isRemoteFederationTarget, type FederationRemoteTarget, type FederationTarget } from "@pwragent/shared/contracts/federation";
-import type { FederationNavigationPageRequest, FederationNavigationPageResult } from "@pwragent/shared/contracts/navigation";
+import type { FederationNavigationPageRequest, FederationNavigationPageResult, NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
 import type { RenameThread } from "@pwragent/owner-core/owner-capabilities";
 import type { RenameThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
@@ -7,6 +7,8 @@ import type { RenameThreadResponse } from "@pwragent/shared/contracts/normalized
 export interface FederationProtocolEngine {
   sidebar(request: FederationNavigationPageRequest,
     options?: FederationRpcRequestOptions): Promise<FederationNavigationPageResult>;
+  selectedDetail(request: NavigationSelectedDetailRequest,
+    options?: FederationRpcRequestOptions): Promise<NavigationSelectedDetailResponse>;
   renameThread(request: RenameThread): Promise<RenameThreadResponse>;
 }
 

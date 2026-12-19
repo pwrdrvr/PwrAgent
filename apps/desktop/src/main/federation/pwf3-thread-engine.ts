@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { RenameThread } from "@pwragent/owner-core/owner-capabilities";
 import type { Dispatch, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
-import type { FederationNavigationPageRequest } from "@pwragent/shared/contracts/navigation";
+import type { FederationNavigationPageRequest, NavigationSelectedDetailRequest } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { Pwf3DesktopNavigation, type Reader } from "./pwf3-desktop-navigation";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
@@ -17,6 +17,12 @@ export class Pwf3Engine implements FederationProtocolEngine {
     const { peer, navigation } = this.client;
     if (!navigation || !peer) throw Object.assign(new Error("Sidebar unavailable"), { code: WireErrorCode.ERR_UPGRADE_REQUIRED });
     return new Pwf3DesktopNavigation(navigation, peer, options).page({ ...request, pageSize: request.pageSize ?? this.defaultPageSize });
+  }
+
+  async selectedDetail(request: NavigationSelectedDetailRequest, options?: FederationRpcRequestOptions) {
+    const { peer, navigation } = this.client;
+    if (!navigation || !peer) throw Object.assign(new Error("Detail unavailable"), { code: WireErrorCode.ERR_UPGRADE_REQUIRED });
+    return new Pwf3DesktopNavigation(navigation, peer, options).selected(request);
   }
 
   async renameThread({ backend, threadId, name, expectedName }: RenameThread) {

@@ -35,7 +35,7 @@ export {
   type FederationWireTurnInputItem,
 } from "./federation-turn-ingress";
 import { isAgentMemoryRead } from "@pwragent/shared/contracts/agent-memory";
-import { registerNavigationBackendHandlers, type NavigationBackendOperations } from "./federation-navigation-handlers";
+import { registerNavigationBackendHandlers, type DetailAuthority, type NavigationBackendOperations } from "./federation-navigation-handlers";
 import { startTurnInputOutcome, steerInputOutcome, type TurnInputOutcome } from "./turn-input-viewers";
 import type {
   ManageThreadDependenciesRequest,
@@ -1522,6 +1522,7 @@ export const REMOTE_PROJECT_METHODS = {
 export function registerFederationBackendHandlers(params: {
   ownerHost?: () => ReturnType<typeof ownerCapabilities>;
   envelopeAuthority?: EnvelopeAuthority;
+  detailAuthority?: DetailAuthority;
   sidebarAuthority?: (request: FederationRequestEnvelope, peer: string) => (() => boolean) | undefined;
   router: FederationRouter;
   backend: FederationBackendOperations;
@@ -3187,20 +3188,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     request: NavigationSelectedDetailRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationSelectedDetailResponse> {
-    const method = request.lookup === "thread-link"
-      ? FEDERATION_BACKEND_METHODS.getNavigationThreadLinkDetail
-      : FEDERATION_BACKEND_METHODS.getNavigationSelectedDetail;
-    const params = request.lookup || request.collection
-      ? request
-      : { ...request, supportsPagedEnvironmentActionRuns: true };
-    return await this.rpc.request<NavigationSelectedDetailResponse>({
-      // Older peers must report an unsupported method instead of interpreting
-      // a hover-card request as an ordinary selected-thread read.
-      method,
-      params,
-      singleFlightKey: singleFlightRpcKey(method, params),
-      ...rpcOptions,
-    });
+    return this.protocolEngine().selectedDetail(request, rpcOptions);
   }
 
   async getNavigationQueueProjection(

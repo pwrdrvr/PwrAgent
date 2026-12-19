@@ -111,9 +111,14 @@ export class Pwf3NavigationBridge {
   async serveDescription(peer: string | undefined, request: DescribeRequest, signal: AbortSignal, owner = this.owner) {
     if (!peer) return failure(WireErrorCode.ERR_SCOPE_DENIED);
     try {
+      if (request.selection) owner.authorizeRead("thread.describe");
+      const scope = request.selection && owner.selectionScope();
       const value = await this.pool.readPwf3(peer,
         { collection_id: Id.THREAD_LIST, scope_params: encodeValue(describe, request) }, signal,
-        ({ signal: admitted }) => owner.describe(request, admitted));
+        ({ signal: admitted }) => owner.describe(request, admitted),
+        scope && { ...scope, thread: request.thread, stackLayers: request.selection?.collection?.name === "stackLayers" });
+      signal.throwIfAborted();
+      if (scope?.git && !owner.selectionScope().git) return failure(WireErrorCode.ERR_SCOPE_DENIED);
       owner.authorizeRead("thread.describe");
       return { ok: true as const, value };
     } catch (error) {

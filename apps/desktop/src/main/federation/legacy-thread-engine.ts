@@ -5,8 +5,11 @@ import type { OwnerCapabilitiesHost, OwnerOperationContext, RenameThread } from 
 import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import type { FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
 import type { RenameThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
-import type { FederationNavigationPageRequest, FederationNavigationPageResult } from "@pwragent/shared/contracts/navigation";
+import type { FederationNavigationPageRequest, FederationNavigationPageResult, NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
+import { admittedDetails } from "../app-server/detail-admission";
+import { NavigationQueryError } from "../app-server/navigation-query-store";
+import { NAVIGATION_QUERY_MAX_RESULT_BYTES } from "@pwragent/shared/contracts/navigation";
 import type { FederationProtocolEngine } from "./federation-coordinator";
 
 export function singleFlightRpcKey(method: string, params: unknown): string {
@@ -28,6 +31,32 @@ export class LegacyV2Engine implements FederationProtocolEngine {
     return this.rpc.request<FederationNavigationPageResult>({
       method, params: request, singleFlightKey: singleFlightRpcKey(method, request), ...options,
     });
+  }
+
+  async selectedDetail(request: NavigationSelectedDetailRequest, rpcOptions?: FederationRpcRequestOptions) {
+    const { federationTarget: _target, ref: { backend, threadId }, ...fields } = request;
+    const owner = { ...fields, ref: { backend, threadId } };
+    const method = request.lookup === "thread-link"
+      ? FEDERATION_BACKEND_METHODS.getNavigationThreadLinkDetail
+      : FEDERATION_BACKEND_METHODS.getNavigationSelectedDetail;
+    const params = request.lookup || request.collection
+      ? owner
+      : { ...owner, supportsPagedEnvironmentActionRuns: true };
+    const response = await this.rpc.request<NavigationSelectedDetailResponse>({
+      // Older peers must report an unsupported method instead of interpreting
+      // a hover-card request as an ordinary selected-thread read.
+      method,
+      params,
+      singleFlightKey: singleFlightRpcKey(method, params),
+      ...rpcOptions,
+    });
+    // Charge even spoofed viewer fields before stripping them.
+    if (Buffer.byteLength(JSON.stringify(response)) > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+      throw new NavigationQueryError("navigation_item_too_large", "Navigation page exceeds its result budget.");
+    }
+    const { codecBytes: _untrusted, ...result } = response;
+    admittedDetails.set(result, {});
+    return result;
   }
 
   renameThread(request: RenameThread) {

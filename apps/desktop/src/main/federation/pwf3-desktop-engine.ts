@@ -1936,25 +1936,6 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (result.outcome !== "completed") throw new Error("Model selection was not recorded.");
   }
 
-  override async getNavigationSelectedDetail(...args: Parameters<Backend["getNavigationSelectedDetail"]>) {
-    const client = this.native();
-    if (!client) return super.getNavigationSelectedDetail(...args);
-    const [request, options] = args;
-    if (request.includeWorkspaceConfiguration || request.collection) return super.getNavigationSelectedDetail(...args);
-    const navigation = new Pwf3DesktopNavigation(client.navigation, client.peer, options);
-    try {
-      return await navigation.selected(request);
-    } catch (error) {
-      // Archived identities are absent from the active inventory. Only
-      // the owner's read-only link lookup can establish this distinction.
-      if (request.lookup || !(error instanceof Error && "code" in error
-        && error.code === E.ERR_SCOPE_DENIED)) throw error;
-      const detail = await navigation.selected({ protocol: 2, ref: request.ref, lookup: "thread-link" });
-      if (detail.identity !== "archived") throw error;
-      return { ...detail, lookup: undefined };
-    }
-  }
-
   override async getNavigationQueueProjection(...args: Parameters<Backend["getNavigationQueueProjection"]>) {
     const client = this.native();
     if (!client) return super.getNavigationQueueProjection(...args);

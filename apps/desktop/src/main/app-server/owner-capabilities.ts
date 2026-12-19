@@ -3,6 +3,7 @@ import type { FederationProtocolEngine } from "../federation/federation-coordina
 import { getDesktopNavigationQueryStore } from "./navigation-query-store";
 import { isExplicitSettledPrRequest, navigationPullRequestProjection } from "./navigation-query-source";
 import { createOwnerCapabilitiesHost, OwnerNavigationService, type SidebarContext, type SidebarSource, type OwnerCapabilitiesHost } from "@pwragent/owner-core/owner-capabilities";
+import { getDesktopNavigationDetailService } from "./navigation-detail-service";
 import type { DesktopBackendRegistry } from "./backend-registry";
 
 export const ownerNavigation = new OwnerNavigationService(({ signal }, request, source) =>
@@ -13,6 +14,10 @@ export const ownerNavigation = new OwnerNavigationService(({ signal }, request, 
       explicitSettledDemand: isExplicitSettledPrRequest(request),
     }),
   }));
+
+export function localDetailContext(owner: string, signal?: AbortSignal, deadlineAt?: number) {
+  return { owner, principal: owner, route: [owner], signal, deadlineAt, current: () => ({ detail: true, git: true }) };
+}
 
 export function localSidebarContext(owner: string, signal?: AbortSignal, deadlineAt?: number): SidebarContext {
   return { owner, principal: owner, route: [owner], signal, deadlineAt, current: () => ({ navigation: true, git: true }) };
@@ -38,6 +43,10 @@ export function localEngine(owner: string, host: OwnerCapabilitiesHost, source?:
       if (!source) throw new Error("Missing local sidebar source");
       return host.navigation.sidebar(localSidebarContext(owner, options?.signal, options?.deadlineAt), request, source);
     },
+    selectedDetail: (request, options) => host.navigation.selectedDetail(
+      localDetailContext(owner, options?.signal, options?.deadlineAt), request,
+      { read: (query, demand) => getDesktopNavigationDetailService().readSelectedDetail(query, demand) },
+    ),
     renameThread: request => host.threads.rename({
       owner, principal: owner, route: [owner], grants: { renameThread: true },
       threads: decideThreadAuthority({ actor: owner, directAdmin: true, canOperate: true, fullThreadAccess: true }),

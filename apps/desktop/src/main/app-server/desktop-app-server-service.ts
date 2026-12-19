@@ -1,3 +1,4 @@
+import { detailReadKey } from "./detail-admission";
 import { localEngine, ownerCapabilities } from "./owner-capabilities";
 import { FederationCoordinator } from "../federation/federation-coordinator";
 import { describeTurnError, terminalTurnError } from "@pwragent/shared/turn-error";
@@ -2853,17 +2854,12 @@ class DesktopAppServerService {
     const pool = getDesktopNavigationQueryPool();
     try {
       return await pool.readExact({ kind: "detail", consumerId: token,
-        detailResource: request.collection?.name === "stackLayers" ? "stackLayers" : undefined,
-        owner: request.federationTarget, ref: request.ref,
-        identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
-        operation: JSON.stringify([request.knownRevision ?? null, request.probeWorkingStates === true,
-          request.includeWorkspaceConfiguration === true, request.workspaceDirectoryScope ?? "all",
-          request.collection ?? null, request.lookup ?? null]),
+        owner: request.federationTarget, ...detailReadKey(request),
         load: async (options) => {
           if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
             return getDesktopFederationRuntime().remoteNavigationSelectedDetail(request.federationTarget, request, options);
           }
-          return getDesktopNavigationDetailService().readSelectedDetail(request, { signal: options.signal });
+          return localEngine("local", ownerCapabilities(getDesktopBackendRegistry())).selectedDetail(request, options);
         },
       });
     } finally { if (!consumerId) pool.release(token); }

@@ -1,3 +1,4 @@
+import { admittedDescriptions } from "./detail-admission";
 import { describe, detail } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DescribeRequest, DescribeResult } from "../../shared/pwf3-navigation";
@@ -45,7 +46,7 @@ export async function describeThreadIpc(bytes: Uint8Array,
     if (thread.backend !== request.thread.backend || thread.threadId !== request.thread.threadId) {
       return navigationIpcFailure({ code: WireErrorCode.ERR_PROTOCOL_VIOLATION });
     }
-    return { ok: true, value: new Uint8Array(encodeCbor(encodeValue(detail, result.value))) };
+    return { ok: true, value: new Uint8Array(admittedDescriptions.get(result.value) ?? encodeCbor(encodeValue(detail, result.value))) };
   } catch (error) {
     return navigationIpcFailure(error instanceof RangeError || error instanceof SchemaError
       ? { code: WireErrorCode.ERR_INVALID_REQUEST } : error);

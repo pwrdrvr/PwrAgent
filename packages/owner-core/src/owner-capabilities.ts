@@ -1,4 +1,4 @@
-import type { NavigationQueryPage, NavigationQueryRequest } from "@pwragent/shared/contracts/navigation";
+import type { NavigationQueryPage, NavigationQueryRequest, NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import { projectNavigationQuery, type NavigationQueryIndex, type NavigationQueryMaterialization } from "./navigation-query-projection";
 import type { RenameThreadRequest, RenameThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadAuthority } from "./thread-origin";
@@ -40,6 +40,45 @@ export interface SidebarContext extends OwnerContext {
   readonly current: () => { navigation: boolean; git: boolean };
 }
 
+export interface DetailContext extends OwnerContext {
+  readonly current: () => { detail: boolean; git: boolean };
+}
+
+export type DetailOptions = {
+  signal?: AbortSignal;
+  includePendingWakes?: boolean;
+  inlineEnvironmentActionRuns?: boolean;
+};
+
+export interface DetailSource {
+  read(request: NavigationSelectedDetailRequest, options: DetailOptions): Promise<NavigationSelectedDetailResponse>;
+  active?(): Promise<boolean>;
+  peer?: boolean;
+  legacyViewer?: boolean;
+  scopedRevision?: boolean;
+}
+
+export const workspaceFields = [
+  "gitBranch", "gitOriginUrl", "observedGitBranch", "primaryGitRepository", "checkoutProject",
+  "handoffOrigin", "activePrWatches", "prCiWatches", "prAutoDispatchPending",
+  "workspaceMissing", "workspaceHibernated", "workspaceHandoff", "codexEnvironmentRuntime", "codexEnvironmentOptions",
+  "projectKey", "stackLeadPrKey", "gitWorkingState", "gitWorkingStateFetchedAt", "homeProject", "prs",
+] as const;
+
+const workspaceCollections = new Set(["prs", "stackLayers", "workspaceDirectories",
+  "retainedBranchDriftPairs", "worktreeSnapshots", "environmentActionRuns"]);
+
+function withoutWorkspace(result: NavigationSelectedDetailResponse, includeDirectories?: boolean) {
+  const thread = result.thread && { ...result.thread, linkedDirectories: [] };
+  if (thread) for (const key of workspaceFields) Reflect.deleteProperty(thread, key);
+  return {
+    ...result, thread,
+    collections: result.collections?.filter(item => !workspaceCollections.has(item.name)),
+    workspaceDirectories: includeDirectories && thread ? [] : undefined,
+    workspaceDirectoriesIncomplete: undefined,
+  };
+}
+
 export interface SidebarSource {
   scopeKey: string;
   loadIndex(): Promise<NavigationQueryIndex>;
@@ -61,6 +100,55 @@ export class OwnerNavigationService {
       throw new OwnerOperationError("denied", "Sidebar is not permitted");
     }
     return grants;
+  }
+
+  authorizeDetail(context: DetailContext, git = false) {
+    context.signal?.throwIfAborted();
+    if (context.deadlineAt !== undefined && context.deadlineAt <= Date.now()) {
+      throw new OwnerOperationError("deadline", "Selected detail deadline expired");
+    }
+    const grants = context.current();
+    if (!context.owner || !context.principal || context.route[0] !== context.principal
+      || !grants.detail || (git && !grants.git)) {
+      throw new OwnerOperationError("denied", "Selected detail is not permitted");
+    }
+    return grants;
+  }
+
+  async selectedDetail(context: DetailContext, request: NavigationSelectedDetailRequest,
+    source: DetailSource): Promise<NavigationSelectedDetailResponse> {
+    const { git } = this.authorizeDetail(context, request.probeWorkingStates
+      || !!request.collection && workspaceCollections.has(request.collection.name));
+    // Scope revision acknowledgments so an unprivileged read cannot keep a
+    // previously visible workspace. Preserve unprefixed legacy revisions.
+    const prefix = !git ? "thread." : source.scopedRevision ? "git." : "";
+    // An absent active identity can still be an archived link. Decide before
+    // loading any facts. A denied lookup is never a signal to try again.
+    const archivedOnly = request.lookup !== "thread-link" && source.active && !await source.active();
+    if (archivedOnly && (request.collection || request.probeWorkingStates)) {
+      throw new OwnerOperationError("denied", "Inactive thread");
+    }
+    this.authorizeDetail(context, git);
+    const result = await source.read({
+      ...request, lookup: archivedOnly ? "thread-link" : request.lookup,
+      knownRevision: request.knownRevision?.startsWith(prefix) ? request.knownRevision.slice(prefix.length) : undefined,
+      includeWorkspaceConfiguration: git && request.includeWorkspaceConfiguration,
+    }, {
+      signal: context.signal, includePendingWakes: source.peer,
+      inlineEnvironmentActionRuns: !!source.legacyViewer && request.supportsPagedEnvironmentActionRuns !== true,
+    });
+    this.authorizeDetail(context, git);
+    const { backend, threadId } = request.ref;
+    if (archivedOnly && result.identity !== "archived" || result.ref.backend !== backend || result.ref.threadId !== threadId
+      || result.thread && (result.thread.id !== threadId || result.thread.source !== backend)) {
+      throw new OwnerOperationError("denied", "Unavailable selected identity");
+    }
+    const visible = git ? result : withoutWorkspace(result, request.includeWorkspaceConfiguration);
+    if (!prefix && !archivedOnly) return visible;
+    return {
+      ...visible, lookup: archivedOnly ? undefined : visible.lookup,
+      revision: visible.collectionPage ? visible.revision : prefix + visible.revision,
+    };
   }
 
   async sidebar(context: SidebarContext, request: NavigationQueryRequest, source: SidebarSource) {

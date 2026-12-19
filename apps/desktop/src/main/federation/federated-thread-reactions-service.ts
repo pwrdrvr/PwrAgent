@@ -1,3 +1,4 @@
+import { detailReadKey } from "../app-server/detail-admission";
 import { randomUUID } from "node:crypto";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import {
@@ -71,19 +72,10 @@ export function createFederatedThreadReactionsHandler(
     const consumerId = `thread-reactions:${randomUUID()}`;
     let summary: NavigationThreadSummary | undefined;
     try {
+      const query = { protocol: 2, ref, federationTarget: match.peer.target } as const;
       const detail = await pool.readExact({
-        kind: "detail",
-        consumerId,
-        owner: match.peer.target,
-        ref,
-        identity: JSON.stringify([ref.backend, ref.threadId]),
-        operation: JSON.stringify([null, false, false]),
-        load: async (rpcOptions) =>
-          activeRuntime.remoteNavigationSelectedDetail(
-            match.peer.target,
-            { protocol: 2, ref, federationTarget: match.peer.target },
-            rpcOptions,
-          ),
+        kind: "detail", consumerId, owner: match.peer.target, ...detailReadKey(query),
+        load: (options) => activeRuntime.remoteNavigationSelectedDetail(match.peer.target, query, options),
       });
       if (
         detail.protocol !== 2

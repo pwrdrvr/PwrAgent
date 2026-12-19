@@ -132,7 +132,8 @@ async function run() {
       const overlay = app.getAppOverlayStore();
       const now = Date.now();
       await overlay.setThreadPullRequests({ ...ref, prs: [{ provider: "github.com", org: "fixture-org", repo: "fixture-repo",
-        number: 27, title: "Fixture pull request", state: "OPEN", explicitlyAttached: true }], fetchedAt: now });
+        number: 27, title: "Fixture pull request", state: "unknown", lifecycleState: "open",
+        url: "https://github.com/fixture-org/fixture-repo/pull/27", explicitlyAttached: true }], fetchedAt: now });
       await overlay.upsertThreadSubAgent({ ...ref, subAgent: { monitorId: "fixture-monitor", task: "Check the fixture",
         displayTitle: "Fixture monitor", status: "success", createdAt: now, updatedAt: now } });
       await overlay.appendPermissionTransition({ ...ref, transition: { id: "fixture-transition", fromExecutionMode: "default",

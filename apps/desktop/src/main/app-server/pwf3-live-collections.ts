@@ -19,6 +19,13 @@ export class CollectionRevisions {
 // Each instance belongs to one authorized projection. Never fall back to local
 // data when a peer has no projection or a thread leaves the authorized set.
 export class LiveCollections {
+  private static nextProjection = 0;
+  private readonly projection = ++LiveCollections.nextProjection;
+
+  selectionScope() {
+    return { projection: this.projection, git: this.inventory?.gitAllowed?.() ?? true };
+  }
+
   private readonly snapshots = new Map<string, CollectionSnapshot>();
   readonly sources: CollectionSources;
 
@@ -39,6 +46,7 @@ export class LiveCollections {
   authorizeRead(id: Id | "thread.describe") {
     if (id !== Id.PEER_DIRECTORY) this.inventory?.authorizeNavigation?.();
     if (id === Id.THREAD_QUEUE || id === "thread.describe") this.inventory?.authorizeDetail?.();
+    if (id === "thread.describe") this.inventory?.authorizeSelection?.();
   }
 
   async describe(request: DescribeRequest, signal: AbortSignal) {

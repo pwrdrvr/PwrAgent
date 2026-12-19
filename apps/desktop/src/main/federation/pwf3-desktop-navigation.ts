@@ -1,3 +1,4 @@
+import { admittedDescriptions, admittedDetails } from "../app-server/detail-admission";
 import { admittedCollectionPage } from "@pwragent/federation/pwf3-navigation/rpc";
 import { recordSidebarAdmission } from "./sidebar-admission";
 import { navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
@@ -110,6 +111,7 @@ export class Pwf3DesktopNavigation {
   }
 
   async selected(request: NavigationSelectedDetailRequest): Promise<NavigationSelectedDetailResponse> {
+    if (request.protocol !== 2) return reject();
     const { ref: { backend, threadId }, lookup, collection, knownRevision,
       includeWorkspaceConfiguration, workspaceDirectoryScope, probeWorkingStates } = request;
     const thread = { backend, threadId };
@@ -124,10 +126,13 @@ export class Pwf3DesktopNavigation {
     const selected = description.header.selection;
     if (!selected) return reject(E.ERR_PROTOCOL_VIOLATION);
     const { configuration, ...facts } = selected;
-    return {
+    const result: NavigationSelectedDetailResponse = {
       protocol: 2, ref: thread, lookup, ...facts,
       ...(configuration && { thread: { ...configuration, id: threadId, source: backend } }),
     };
+    const bytes = admittedDescriptions.get(description);
+    if (bytes) admittedDetails.set(result, { codecBytes: bytes.length });
+    return result;
   }
 
   async queue(request: NavigationQueueProjectionRequest): Promise<NavigationQueueProjection> {

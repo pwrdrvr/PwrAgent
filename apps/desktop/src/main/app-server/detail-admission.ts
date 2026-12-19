@@ -1,0 +1,24 @@
+import type { NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
+import type { DescribeResult } from "../../shared/pwf3-navigation";
+
+// Only the encoder and the validating decoder can establish provenance.
+// Never infer it from peer-supplied fields or transfer it to a changed payload.
+export const admittedDescriptions = new WeakMap<DescribeResult, Uint8Array>();
+export const admittedDetails = new WeakMap<NavigationSelectedDetailResponse, { codecBytes?: number }>();
+
+// The owner and logical resource stay stable across revisions and pages.
+// Keep every read option in the operation key, including legacy output mode.
+export function detailReadKey(request: NavigationSelectedDetailRequest, connectionId?: number, inline = false, git = true) {
+  const { ref, federationTarget: _owner, supportsPagedEnvironmentActionRuns: _advertised, collection, ...fields } = request;
+  const operation = {
+    protocol: fields.protocol, knownRevision: fields.knownRevision, lookup: fields.lookup,
+    probeWorkingStates: fields.probeWorkingStates === true,
+    includeWorkspaceConfiguration: fields.includeWorkspaceConfiguration === true,
+    workspaceDirectoryScope: fields.workspaceDirectoryScope ?? "all",
+  } satisfies Record<keyof typeof fields, unknown>;
+  return {
+    ref, identity: JSON.stringify([ref.backend, ref.threadId, connectionId]),
+    detailResource: collection?.name === "stackLayers" ? "stackLayers" as const : undefined,
+    operation: JSON.stringify([git, operation, collection?.name, collection?.cursor, inline]),
+  };
+}

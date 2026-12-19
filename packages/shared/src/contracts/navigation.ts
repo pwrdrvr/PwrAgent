@@ -3636,6 +3636,8 @@ export type NavigationDetailCollections = Pick<NavigationThreadSummary, ThreadCo
 };
 
 export type NavigationSelectedDetailResponse = {
+  /** Viewer-attached size of the validated native description, excluding the RPC envelope. */
+  codecBytes?: number;
   protocol: typeof NAVIGATION_QUERY_PROTOCOL_VERSION;
   /** Acknowledges a bounded lookup on owners that support it. */
   lookup?: "thread-link";

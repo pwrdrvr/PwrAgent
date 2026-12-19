@@ -114,7 +114,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     }
     const requiresDetail = operation === "thread.describe" || operation === Pwf3CollectionId.THREAD_QUEUE;
     const authorize = () => host.full(from) && host.full(source)
-      && (operation !== Pwf3CollectionId.THREAD_LIST || host.capabilities(from, upstream)?.includes("thread_navigation"))
+      && (operation !== Pwf3CollectionId.THREAD_LIST && operation !== "thread.describe"
+        || host.capabilities(from, upstream)?.includes("thread_navigation"))
+      && (operation !== "thread.describe" || host.capabilities(from, upstream)?.includes("thread_detail"))
       && routing.source(source, from);
     const authorized = authorize();
     if (!authorized || !authorized.includes("thread_navigation") || requiresDetail && !authorized.includes("thread_detail")) {
@@ -355,6 +357,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       },
       authorizeNavigation: () => requireCapability("thread_navigation"),
       authorizeDetail: () => requireCapability("thread_detail"),
+      authorizeSelection: () => {
+        if (!currentDetail(session, peer)) {
+          throw Object.assign(new Error("Detail access denied"), { code: WireErrorCode.ERR_SCOPE_DENIED });
+        }
+      },
       queue: thread => {
         requireCapability("thread_detail");
         return readPwf3Queue(thread);
@@ -553,6 +560,15 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         && !!host.routing?.source(principal, hop)?.includes("thread_navigation")));
   }
 
+  function currentDetail(session: Session, principal: string) {
+    const hop = session.peer!;
+    const state = sessions.get(session);
+    return !!state && !session.signal.aborted && byPeer.get(hop) === session && !!(session.receiveScopes & 1n)
+      && host.full(hop) && !host.routing?.revoked(hop) && !!host.capabilities(hop, state.upstream)?.includes("thread_detail")
+      && (principal === hop || (host.full(principal) && !host.routing?.revoked(principal)
+        && !!host.routing?.source(principal, hop)?.includes("thread_detail")));
+  }
+
   const envelopeAuthority: EnvelopeAuthority = (request, source) => {
     const access = envelopeSession(request, source);
     if (!access) return;
@@ -568,6 +584,18 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   };
   return {
     origins, envelopeAuthority,
+    detailAuthority(request: FederationRequestEnvelope, source: string) {
+      const access = envelopeSession(request, source);
+      if (!access) return;
+      const { session } = access;
+      return {
+        signal: session.signal,
+        current: () => ({
+          detail: currentDetail(session, request.sourceInstanceId),
+          git: currentNavigation(session, request.sourceInstanceId) && !!(session.receiveScopes & 16n) && !!session.profiles?.get(5),
+        }),
+      };
+    },
     sidebarAuthority(request: FederationRequestEnvelope, source: string) {
       const access = envelopeSession(request, source);
       return access && (() => currentNavigation(access.session, request.sourceInstanceId));

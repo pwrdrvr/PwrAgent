@@ -13,7 +13,7 @@ import { peerRow } from "@pwragent/federation/pwf3-navigation/directory";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { Pwf3CollectionId as Id, WireErrorCode, unsupportedInventoryScope, type CollectionRead, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { inlineWorkspaceLimit, threadListAnchor, type PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
-import { type NavigationDirectorySummary, type NavigationSelectedDetailRequest, type NavigationRow,
+import { type NavigationDirectorySummary, type NavigationRow,
   buildThreadIdentityKey, isAppServerBackendKind, isNavigationThreadRunning, type NavigationSelectedDetailResponse,
   type NavigationThreadSummary, type ThreadQueuedTurnSummary } from "@pwragent/shared/contracts/navigation";
 import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
@@ -26,7 +26,8 @@ import {
 import { getDesktopNavigationDetailService, orderWorkspaceDirectories } from "./navigation-detail-service";
 import { getDesktopBackendRegistry } from "./backend-registry";
 import { NavigationQueryError } from "./navigation-query-store";
-import { OwnerOperationError, type OwnerNavigationService, type SidebarContext } from "@pwragent/owner-core/owner-capabilities";
+import { workspaceFields, OwnerOperationError, type DetailSource, type OwnerNavigationService, type SidebarContext } from "@pwragent/owner-core/owner-capabilities";
+import { admittedDescriptions } from "./detail-admission";
 import { localSidebarContext, ownerNavigation } from "./owner-capabilities";
 
 // The host binds these reads to the authenticated viewer before dispatch.
@@ -43,13 +44,14 @@ export interface AuthorizedInventory {
   /** Return a new immutable observation when membership or any row changes. */
   index(signal: AbortSignal, backend?: NavigationThreadSummary["source"]): Promise<NavigationQueryIndex>;
   scopeKey?: string;
-  selected?(request: NavigationSelectedDetailRequest, signal: AbortSignal): Promise<NavigationSelectedDetailResponse>;
+  selected?: DetailSource["read"];
   todos(thread: NavigationThreadSummary): Promise<readonly Pick<ThreadTodo, "id" | "title" | "status">[]>;
   dependencies(thread: NavigationThreadSummary): Promise<readonly Pick<ThreadDependency, "id" | "mode" | "onFailure">[]>;
   detailPage?(this: void, thread: NavigationThreadSummary, name: DetailCollection, cursor: string | undefined,
     signal: AbortSignal): Promise<NavigationSelectedDetailResponse["collectionPage"]>;
   authorizeNavigation?(): void;
   authorizeDetail?(): void;
+  authorizeSelection?(): void;
   gitAllowed?(): boolean;
   queueMode?(thread: NavigationThreadSummary): ReturnType<ReturnType<typeof getDesktopBackendRegistry>["getQueuedExecutionModeForThread"]>;
   queue?(thread: NavigationThreadSummary): Iterable<ThreadQueuedTurnSummary>;
@@ -57,8 +59,8 @@ export interface AuthorizedInventory {
   peers(): readonly PeerDirectoryEntry[];
 }
 
-export const readPwf3Selection: NonNullable<AuthorizedInventory["selected"]> = (request, signal) =>
-  getDesktopNavigationDetailService().readSelectedDetail(request, { signal, includePendingWakes: true });
+export const readPwf3Selection: NonNullable<AuthorizedInventory["selected"]> = (request, options) =>
+  getDesktopNavigationDetailService().readSelectedDetail(request, { ...options, codecBudget: true });
 
 export const readPwf3DetailPage: NonNullable<AuthorizedInventory["detailPage"]> = async (thread, name, cursor, signal) =>
   (await getDesktopNavigationDetailService().readSelectedDetail({ protocol: 2,
@@ -260,10 +262,7 @@ function navigationFields(thread: NavigationThreadSummary | NavigationRow, shape
     } else fields.set(key, value);
   }
   if (!git) {
-    for (const key of ["gitBranch", "gitOriginUrl", "observedGitBranch", "primaryGitRepository", "checkoutProject",
-      "handoffOrigin", "activePrWatches", "prCiWatches", "prAutoDispatchPending",
-      "workspaceMissing", "workspaceHibernated", "workspaceHandoff", "codexEnvironmentRuntime", "codexEnvironmentOptions",
-      "projectKey", "stackLeadPrKey", "gitWorkingState", "gitWorkingStateFetchedAt", "homeProject", "prs"]) fields.delete(key);
+    for (const key of workspaceFields) fields.delete(key);
     fields.set("linkedDirectories", []);
     if (thread.linkedDirectories.length && "rowRevision" in thread) fields.set("linkedDirectoriesTruncated", true);
   }
@@ -286,45 +285,49 @@ function inlineLinks(thread: NavigationThreadSummary) {
   return links;
 }
 
-const gitCollections = new Set(["prs", "stackLayers", "workspaceDirectories", "retainedBranchDriftPairs",
-  "worktreeSnapshots", "environmentActionRuns"]);
-
 async function describeSelection(owner: AuthorizedInventory, request: DescribeRequest,
   snapshot: DescribeResult["snapshot"], signal: AbortSignal): Promise<DescribeResult> {
   const { backend, threadId } = request.thread;
   if (!owner.selected || !isAppServerBackendKind(backend)) return unavailable();
   const options = request.selection!;
   const git = owner.gitAllowed?.() ?? true;
-  if (!git && (options.probeWorkingStates || options.collection && gitCollections.has(options.collection.name))) return unavailable();
-  owner.authorizeNavigation?.();
-  // The read-only link resolver is also authoritative for archived identities,
-  // which need not be members of the active sidebar inventory.
-  if (!request.viewOnly) {
-    authorizedThread(owner, await owner.index(signal), request.thread);
-    signal.throwIfAborted();
-    owner.authorizeDetail?.();
+  const service = owner.sidebar?.service ?? ownerNavigation;
+  const context = owner.sidebar?.context ?? localSidebarContext("local");
+  let response: NavigationSelectedDetailResponse;
+  try {
+    response = await service.selectedDetail({
+      ...context, signal,
+      current: () => {
+        owner.authorizeNavigation?.();
+        owner.authorizeDetail?.();
+        owner.authorizeSelection?.();
+        return { detail: context.current().navigation, git: owner.gitAllowed?.() ?? true };
+      },
+    }, {
+      ...options, ref: { backend, threadId }, protocol: 2, supportsPagedEnvironmentActionRuns: true,
+      lookup: request.viewOnly ? "thread-link" : undefined,
+    }, {
+      active: async () => {
+        const index = await owner.index(signal);
+        const position = threadPositions(index, observationFor(owner, index).lookups).get(buildThreadIdentityKey(backend, threadId));
+        if (position === undefined) return false;
+        const thread = index.threads[position];
+        if (thread.source !== backend || thread.id !== threadId) return unavailable();
+        return true;
+      },
+      read: owner.selected, peer: true, scopedRevision: true,
+    });
+  } catch (error) {
+    if (error instanceof OwnerOperationError) return unavailable();
+    throw error;
   }
-  // Do not let a less privileged read reuse a baseline containing workspace details.
-  const prefix = git ? "git." : "thread.";
-  const response = await owner.selected({
-    ...options, ref: { backend, threadId }, protocol: 2, supportsPagedEnvironmentActionRuns: true,
-    lookup: request.viewOnly ? "thread-link" : undefined,
-    knownRevision: options.knownRevision?.startsWith(prefix) ? options.knownRevision.slice(prefix.length) : undefined,
-    includeWorkspaceConfiguration: git && options.includeWorkspaceConfiguration,
-  }, signal);
-  signal.throwIfAborted();
-  owner.authorizeNavigation?.();
-  owner.authorizeDetail?.();
   const { thread, identity, readiness, collections, collectionPage, unchanged } = response;
-  if (git && owner.gitAllowed?.() === false || response.ref.backend !== backend || response.ref.threadId !== threadId
-    || thread && (thread.source !== backend || thread.id !== threadId)) return unavailable();
+  if (git && owner.gitAllowed?.() === false) return unavailable();
   const projected = selection.parse(defined({
-    identity, readiness, unchanged, revision: collectionPage ? response.revision : prefix + response.revision,
+    identity, readiness, unchanged, revision: response.revision,
     configuration: thread && navigationFields(thread, configurationFields, git),
-    collections: collections?.filter(item => git || !gitCollections.has(item.name)), collectionPage,
-    workspaceDirectories: git ? response.workspaceDirectories
-      : options.includeWorkspaceConfiguration && thread ? [] : undefined,
-    workspaceDirectoriesIncomplete: git ? response.workspaceDirectoriesIncomplete : undefined,
+    collections, collectionPage, workspaceDirectories: response.workspaceDirectories,
+    workspaceDirectoriesIncomplete: response.workspaceDirectoriesIncomplete,
   }), "encode", []).value;
   return {
     thread: request.thread, snapshot,
@@ -340,7 +343,11 @@ export async function describeThread(owner: AuthorizedInventory, request: Descri
   if (request.selection) {
     const result = await describeSelection(owner, request, snapshot, signal);
     try {
-      if (encodeCbor(encodeValue(detail, result)).length <= 252 * 1024) return result;
+      const bytes = encodeCbor(encodeValue(detail, result));
+      if (bytes.length <= 252 * 1024) {
+        admittedDescriptions.set(result, bytes);
+        return result;
+      }
     } catch (error) {
       if (!(error instanceof CborSizeError)) throw error;
     }

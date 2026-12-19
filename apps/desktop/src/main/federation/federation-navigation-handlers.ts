@@ -1,4 +1,4 @@
-import type { SidebarContext } from "@pwragent/owner-core/owner-capabilities";
+import type { DetailContext, SidebarContext } from "@pwragent/owner-core/owner-capabilities";
 import type { FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
 import type {
   NavigationLaunchpadConfigRequest,
@@ -19,6 +19,7 @@ import { FederationNavigationPageDeltas } from "./federation-navigation-page-del
 export type NavigationBackendRequestOptions = FederationRpcRequestOptions & {
   /** Native transport demand. Never read from a request's serialized params. */
   localConsumerId?: string;
+  detailContext?: DetailContext & { connectionId: number };
   sidebarContext?: SidebarContext & { connectionId: number };
 };
 
@@ -36,6 +37,9 @@ function connectionId(connection: object) {
   return id;
 }
 
+export type DetailAuthority = (request: FederationRequestEnvelope, peer: string) =>
+  Pick<DetailContext, "current" | "signal"> | undefined;
+
 export type NavigationBackendOperations = {
   getNavigationQueryPage?(request: NavigationQueryRequest, options?: NavigationBackendRequestOptions): Promise<NavigationQueryPage>;
   getNavigationSelectedDetail?(request: NavigationSelectedDetailRequest, options?: NavigationBackendRequestOptions): Promise<NavigationSelectedDetailResponse>;
@@ -47,6 +51,7 @@ export type NavigationBackendOperations = {
 export function registerNavigationBackendHandlers(params: {
   router: FederationRouter;
   backend: NavigationBackendOperations;
+  detailAuthority?: DetailAuthority;
   sidebarAuthority?: (envelope: FederationRequestEnvelope, peer: string) => (() => boolean) | undefined;
   localContext?: (envelope: FederationRequestEnvelope) => { consumerId: string } | undefined;
 }): void {
@@ -102,12 +107,42 @@ export function registerNavigationBackendHandlers(params: {
     });
   }
   if (params.backend.getNavigationSelectedDetail) {
-    params.router.registerHandler(FEDERATION_BACKEND_METHODS.getNavigationSelectedDetail, (envelope) =>
-      params.backend.getNavigationSelectedDetail!(envelope.params as NavigationSelectedDetailRequest, options(envelope)));
-    params.router.registerHandler(FEDERATION_BACKEND_METHODS.getNavigationThreadLinkDetail, (envelope) =>
-      params.backend.getNavigationSelectedDetail!({
-        ...envelope.params as NavigationSelectedDetailRequest, lookup: "thread-link",
-      }, options(envelope)));
+    const read = async (envelope: FederationRequestEnvelope, peer?: string) => {
+      const access = options(envelope);
+      let workspace = false;
+      if (!params.localContext) {
+        const connection = peer && params.router.getConnection(peer);
+        if (!connection || !peer) throw new Error("Missing detail connection");
+        const session = params.detailAuthority?.(envelope, peer);
+        const principal = envelope.sourceInstanceId;
+        if (session?.signal) access.signal = session.signal;
+        access.detailContext = {
+          connectionId: connectionId(connection), owner: params.router.localInstanceId, principal,
+          route: peer === principal ? [peer] : [principal, peer],
+          deadlineAt: envelope.deadlineAt, ...(access.signal && { signal: access.signal }),
+          current: () => {
+            const grants = session?.current();
+            return {
+              detail: params.router.getConnection(peer) === connection && params.router.authenticatesOrigin(envelope, peer)
+                && connection.capabilities.includes("thread_detail") && (grants?.detail ?? connection.wireVersion !== 3),
+              git: grants?.git ?? connection.wireVersion !== 3,
+            };
+          },
+        };
+        const grants = access.detailContext.current();
+        if (!grants.detail) throw new Error("Detail permission denied");
+        workspace = grants.git;
+      }
+      const request = envelope.params as NavigationSelectedDetailRequest;
+      const result = await params.backend.getNavigationSelectedDetail!(
+        envelope.method === FEDERATION_BACKEND_METHODS.getNavigationThreadLinkDetail
+          ? { ...request, lookup: "thread-link" } : request, access);
+      const grants = access.detailContext?.current();
+      if (grants && (!grants.detail || workspace && !grants.git)) throw new Error("Detail permission withdrawn");
+      return result;
+    };
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.getNavigationSelectedDetail, read);
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.getNavigationThreadLinkDetail, read);
   }
   if (params.backend.getNavigationQueueProjection) {
     params.router.registerHandler(FEDERATION_BACKEND_METHODS.getNavigationQueueProjection, (envelope) =>

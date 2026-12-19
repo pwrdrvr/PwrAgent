@@ -1,3 +1,5 @@
+import type { DetailOptions } from "@pwragent/owner-core/owner-capabilities";
+import { admittedDetails } from "./detail-admission";
 import { readCodexEnvironmentActionRuns } from "@pwragent/shared/codex-environment-action-runs";
 import { findPrimaryThreadLinkedDirectory } from "@pwragent/shared/navigation-state";
 import { createHash } from "node:crypto";
@@ -320,6 +322,11 @@ type ActionHistorySnapshot = {
 const ACTION_HISTORY_CACHE_BYTES = 8 * 1024 * 1024;
 const ACTION_HISTORY_CACHE_THREADS = 32;
 
+type SelectedDetailOptions = DetailOptions & {
+  /** The projection codec owns final admission for this read. */
+  codecBudget?: boolean;
+};
+
 export class NavigationDetailService {
   private readonly actionHistories = new WeakMap<ReturnType<typeof getDesktopOverlayStore>, Map<string, ActionHistorySnapshot>>();
 
@@ -441,12 +448,16 @@ export class NavigationDetailService {
 
   async readSelectedDetail(
     request: NavigationSelectedDetailRequest,
-    options: { includePendingWakes?: boolean; inlineEnvironmentActionRuns?: boolean; signal?: AbortSignal } = {},
+    options: SelectedDetailOptions = {},
   ): Promise<NavigationSelectedDetailResponse> {
-    return await listingDiagnostics.trace("workflow", { query: "selected-detail" }, () => this.readSelectedDetailData(request, options));
+    const response = await listingDiagnostics.trace("workflow", { query: "selected-detail" }, () => this.readSelectedDetailData(request, options));
+    // Bounded pages, link facts and complete configurations have already
+    // paid their JSON charge. Leave acknowledgments and misses to the pool.
+    if (!options.codecBudget && (response.thread || response.collectionPage)) admittedDetails.set(response, {});
+    return response;
   }
 
-  private async readThreadLinkDetail(request: NavigationSelectedDetailRequest): Promise<NavigationSelectedDetailResponse> {
+  private async readThreadLinkDetail(request: NavigationSelectedDetailRequest, codecBudget?: boolean): Promise<NavigationSelectedDetailResponse> {
     const match = await this.registry.readNavigationThreadLink(request.ref).catch(() => null);
     if (!match) return unresolvedDetail(request, match === null ? "failed" : "ready");
     const { id, source, title, titleSource, createdAt, updatedAt, threadStatus, gitBranch, executionMode, model, reasoningEffort } = match.thread;
@@ -457,7 +468,7 @@ export class NavigationDetailService {
       protocol: NAVIGATION_QUERY_PROTOCOL_VERSION, ref: request.ref, lookup: request.lookup,
       revision: revision({ identity, thread }), readiness: "ready", identity, thread,
     };
-    if (responseBytes(response) > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+    if (!codecBudget && responseBytes(response) > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
       throw new NavigationQueryError("navigation_item_too_large", "Thread link facts exceed the bounded detail budget.");
     }
     return response;
@@ -465,7 +476,7 @@ export class NavigationDetailService {
 
   private async readSelectedDetailData(
     request: NavigationSelectedDetailRequest,
-    options: { includePendingWakes?: boolean; inlineEnvironmentActionRuns?: boolean; signal?: AbortSignal },
+    options: SelectedDetailOptions,
   ): Promise<NavigationSelectedDetailResponse> {
     if (request.protocol !== NAVIGATION_QUERY_PROTOCOL_VERSION) {
       throw new NavigationQueryError(
@@ -481,7 +492,7 @@ export class NavigationDetailService {
         "Invalid selected-detail workspace directory scope.",
       );
     }
-    if (request.lookup === "thread-link") return await this.readThreadLinkDetail(request);
+    if (request.lookup === "thread-link") return await this.readThreadLinkDetail(request, options.codecBudget);
     let summary = this.registry.getCachedThreadSummary({
       backend: request.ref.backend,
       threadId: request.ref.threadId,
@@ -597,6 +608,9 @@ export class NavigationDetailService {
           values: { [manifest.name]: [] }, complete: offset === end },
       };
       const envelopeBytes = responseBytes(response);
+      if (!options.codecBudget && envelopeBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+        throw new NavigationQueryError("navigation_item_too_large", "Selected collection exceeds the result budget.");
+      }
       let valuesBytes = 0;
       let accepted = 0;
       for (let taken = 1; taken <= values.length; taken += 1) {
@@ -611,6 +625,13 @@ export class NavigationDetailService {
         const candidateBytes = envelopeBytes + valuesBytes - (complete ? 1 : 0)
           + (nextCursor === undefined ? 0 : ",\"nextCursor\":\"\"".length + nextCursor.length);
         if (candidateBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+          if (taken === 1 && options.codecBudget) {
+            // One escaped record can fit the native codec. Let its encoder decide.
+            accepted = 1;
+            response.collectionPage!.complete = complete;
+            response.collectionPage!.nextCursor = nextCursor;
+            break;
+          }
           if (taken === 1) throw new NavigationQueryError("navigation_item_too_large", "One selected collection record exceeds the result budget.");
           break;
         }
@@ -766,7 +787,10 @@ export class NavigationDetailService {
       collections,
       ...(workspaceDirectories ? { workspaceDirectories } : {}),
     };
-    let usedBytes = responseBytes(emptyEnvelope);
+    // Account preview space only when a preview is being packed. The
+    // selection codec owns final admission, including any redactions.
+    let usedBytes = options.codecBudget && !composerCards.length && !pendingWakes?.wakes.length
+      && !probedWorkspaceDirectories?.length ? 0 : responseBytes(emptyEnvelope);
     const previewFlagReserve = (composerCards.length ? ACTIVE_SUB_AGENT_INCOMPLETE_FLAG_BYTES : 0)
       + (pendingWakes?.wakes.length ? PENDING_WAKES_INCOMPLETE_FLAG_BYTES : 0);
 
@@ -858,6 +882,7 @@ export class NavigationDetailService {
       ...(workspaceDirectories ? { workspaceDirectories } : {}),
       ...(workspaceDirectoriesIncomplete ? { workspaceDirectoriesIncomplete } : {}),
     };
+    if (options.codecBudget) return response;
     const bytes = responseBytes(response);
     if (bytes > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
       throw new NavigationQueryError(

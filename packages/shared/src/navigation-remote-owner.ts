@@ -149,6 +149,7 @@ export function navigationQueryPageBudgetBytes(page: NavigationQueryPage): numbe
  */
 export function navigationSelectedDetailBudgetBytes(detail: NavigationSelectedDetailResponse): number {
   if (!detail.ref.ownerInstanceId) return jsonBytes(detail);
+  if (detail.codecBytes !== undefined) return detail.codecBytes;
   const { ownerInstanceId: _ownerInstanceId, ...ownerRef } = detail.ref;
   if (detail.thread?.federation !== undefined) {
     const { federation: _federation, ...ownerThread } = detail.thread;

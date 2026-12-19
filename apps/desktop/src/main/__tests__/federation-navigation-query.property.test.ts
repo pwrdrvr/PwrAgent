@@ -172,9 +172,11 @@ it("admits a 252 KiB remote detail and queue through FederationRuntime + Navigat
   Object.assign(runtime, {
     assertRemoteNavigationQueryProtocol: () => undefined,
     remoteBackend: () => ({
-      getNavigationSelectedDetail: async () => ownerDetailReply,
       getNavigationQueueProjection: async () => ownerQueueReply,
     }),
+    rpcFor: () => ({ request: async () => ownerDetailReply }),
+    remoteNavigationOwner: () => ({ instanceId: target.instanceId, instanceLabel: "Harold-MBP-M5-Max",
+      capabilities: [...FEDERATION_CAPABILITIES], peerStatus: "connected" }),
     connectedPeerTargets: () => [{ target, label: "Harold-MBP-M5-Max" }],
     visiblePeers: () => [{ id: target.instanceId, status: "connected" }],
     viewerCapabilitiesFor: () => [...FEDERATION_CAPABILITIES],
@@ -221,7 +223,7 @@ it("admits a 252 KiB remote detail and queue through FederationRuntime + Navigat
 
   // An owner cannot hide oversized bytes inside fields the viewer overwrites.
   ownerDetailReply = {
-    ...detailBase,
+    ...detailBase, codecBytes: 1,
     thread: {
       ...detailBase.thread!,
       federation: {
