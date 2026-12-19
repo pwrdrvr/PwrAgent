@@ -142,6 +142,14 @@ export function requiresInlineCodexReview(userAgent?: string): boolean {
   return compareSemanticVersions(version, [0, 166, 0]) >= 0;
 }
 
+/** 0.171.0 is the first release schema with indexed thread ID filters. */
+export function supportsCodexThreadListIdFilter(userAgent?: string): boolean {
+  const release = codexVersionFromUserAgent(userAgent);
+  if (!release || !/^\d+\.\d+\.\d+(?:-pwragent\.\d+)?(?:\+[\w.-]+)?$/u.test(release)) return false;
+  const version = parseSemanticVersion(release);
+  return version !== undefined && compareSemanticVersions(version, [0, 171, 0]) >= 0;
+}
+
 export function usesGeneratedCodexModelListResponse(
   serverVersion?: string,
 ): boolean {

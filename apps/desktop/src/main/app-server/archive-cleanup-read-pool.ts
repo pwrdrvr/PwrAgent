@@ -1,6 +1,11 @@
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 
-type ArchiveEvidence = { generation: number; threadIds: ReadonlySet<string> };
+type ArchiveMembership = {
+  threadIds: ReadonlySet<string>;
+  coveredThreadIds?: ReadonlySet<string>;
+  isCurrent?: () => boolean;
+};
+type ArchiveEvidence = ArchiveMembership & { generation: number };
 type Scope = {
   generation: number;
   expiresAt: number;
@@ -39,7 +44,7 @@ export class ArchiveCleanupReadPool {
   }
 
   isCurrent(backend: AppServerBackendKind, evidence: ArchiveEvidence): boolean {
-    return this.scope(backend).generation === evidence.generation;
+    return this.scope(backend).generation === evidence.generation && (evidence.isCurrent?.() ?? true);
   }
 
   supersededRead(backend: AppServerBackendKind): Promise<ArchiveEvidence> | undefined {
@@ -50,18 +55,22 @@ export class ArchiveCleanupReadPool {
 
   async read(
     backend: AppServerBackendKind,
-    load: () => Promise<ReadonlySet<string>>,
+    candidates: ReadonlySet<string>,
+    load: (candidates: ReadonlySet<string>) => Promise<ArchiveMembership>,
   ): Promise<ArchiveEvidence> {
     const scope = this.scope(backend);
+    const coversCandidates = ({ coveredThreadIds }: ArchiveEvidence) => !coveredThreadIds
+      || [...candidates].every(id => coveredThreadIds.has(id));
     // Background cleanup has no user cancellation owner. Bound retries under
     // sustained archive mutations; a later active refresh can try again.
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (scope.evidence && scope.expiresAt > this.now()) return scope.evidence;
+      if (scope.evidence && scope.expiresAt > this.now()
+        && this.isCurrent(backend, scope.evidence) && coversCandidates(scope.evidence)) return scope.evidence;
       if (!scope.pending) {
         const generation = scope.generation;
-        const pending = Promise.resolve().then(load).then((threadIds) => {
-          const evidence = { generation, threadIds };
-          if (scope.generation === generation) {
+        const pending = Promise.resolve().then(() => load(candidates)).then((membership) => {
+          const evidence = { generation, ...membership };
+          if (this.isCurrent(backend, evidence)) {
             scope.evidence = evidence;
             scope.expiresAt = this.now() + this.reuseWindowMs;
           }
@@ -71,10 +80,15 @@ export class ArchiveCleanupReadPool {
         });
         scope.pending = { generation, result: pending };
       }
-      const evidence = await scope.pending.result;
-      if (this.isCurrent(backend, evidence)) return evidence;
+      const { generation, result } = scope.pending;
+      try {
+        const evidence = await result;
+        if (this.isCurrent(backend, evidence) && coversCandidates(evidence)) return evidence;
+      } catch (error) {
+        if (scope.generation === generation) throw error;
+      }
     }
-    throw new Error("Archive membership changed during three cleanup reads; retry on the next refresh.");
+    throw new Error("Could not settle archive membership within three cleanup reads; retry on the next refresh.");
   }
 
   private scope(backend: AppServerBackendKind): Scope {

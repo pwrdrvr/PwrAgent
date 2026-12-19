@@ -50,6 +50,84 @@ async function makeOwnerFixture({ messagingStore = null, providerThreadSnapshotS
 const todoOperations = localThreadTodoOperations;
 const scopedRead = (threadId: string) => todoOperations.listTodos({ status: "open", backend: "codex", threadId });
 
+function useFilteredArchiveProtocol() {
+  const userAgent = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get").mockReturnValue("codex_cli_rs/0.174.0");
+  onTestFinished(() => userAgent.mockRestore());
+}
+
+it("reconciles a missing binding in one provider page while the cold To-do feed is useful", async () => {
+  useFilteredArchiveProtocol();
+  const store = createMessagingArchiveCleanupStoreMock({ bindings: [
+    { id: "archive-binding", threadId: "archived-199" },
+    { id: "missing-binding", threadId: "missing" },
+  ] });
+  const { transport } = await makeOwnerFixture({ messagingStore: store });
+  const archived = Array.from({ length: 200 }, (_, index) => ({ id: `archived-${index}`, cwd: "/fixture/project" }));
+  transport.rows = { active: [{ id: "active", cwd: "/fixture/project" }], archived };
+  const scopes: Array<string[] | undefined> = [];
+  transport.listReply = ({ archived: archive, includedThreadIds }) => {
+    if (!archive) return undefined;
+    scopes.push(includedThreadIds);
+    if (includedThreadIds) return { result: {
+      data: archived.filter(({ id }) => includedThreadIds.includes(id)), nextCursor: null,
+    } };
+    return undefined;
+  };
+
+  transport.holdNextListing(true);
+  expect((await todoOperations.snapshotFeed()).todos.map(({ threadId }) => threadId)).toEqual(["active"]);
+  await transport.whenListing(true);
+  expect(store.revokedBindingIds).toEqual([]);
+  transport.releaseListings(true);
+  await waitForCondition(() => store.revokedBindingIds.length === 1);
+  expect(store.revokedBindingIds).toEqual(["archive-binding"]);
+  expect((await todoOperations.snapshotFeed()).todos.map(({ threadId }) => threadId)).toEqual(["active"]);
+  expect(scopes).toEqual([["archived-199", "missing"]]);
+});
+
+it.each(["unsupported", "ignored", "incomplete"] as const)("uses the full archive listing when a scoped reply is %s", async (kind) => {
+  useFilteredArchiveProtocol();
+  const { client, transport } = await makeOwnerFixture();
+  const archived = { id: "archived", name: "Archived", source: "cli" };
+  transport.listReply = ({ includedThreadIds }) => {
+    if (!includedThreadIds) return { result: { data: [archived], nextCursor: null } };
+    if (kind === "unsupported") return { error: { code: -32602, message: "Unknown filter" } };
+    if (kind === "ignored") return { result: { data: [{ id: "unrelated" }], nextCursor: null } };
+    return { result: { data: [archived], nextCursor: "incomplete" } };
+  };
+
+  const evidence = await client.readArchivedThreadMembership(new Set(["archived", "deleted"]), {});
+  expect(evidence.threadIds).toEqual(new Set(["archived"]));
+  expect(evidence.coveredThreadIds).toBeUndefined();
+  expect(transport.listings).toHaveLength(2);
+});
+
+it("retries a scoped archive reply overtaken by restore before revoking anything", async () => {
+  useFilteredArchiveProtocol();
+  const store = createMessagingArchiveCleanupStoreMock({ bindings: [{ id: "binding", threadId: "restored" }] });
+  const { registry, transport } = await makeOwnerFixture({ messagingStore: store });
+  const restored = Promise.withResolvers<void>();
+  const unsubscribe = registry.onEvent(({ notification }) => {
+    if (notification.method === "thread/unarchived") restored.resolve();
+  });
+  onTestFinished(unsubscribe);
+  let isArchived = true;
+  transport.listReply = ({ archived }) => ({ result: {
+    data: archived ? isArchived ? [{ id: "restored", source: "cli" }] : [] : [{ id: "active", source: "cli" }],
+    nextCursor: null,
+  } });
+  transport.holdNextListing(true);
+  await todoOperations.snapshotFeed();
+  await transport.whenListing(true);
+  isArchived = false;
+  transport.emitNotification({ method: "thread/unarchived", params: { threadId: "restored" } });
+  await restored.promise;
+  transport.releaseListings(true);
+  await waitForCondition(() => transport.listings.filter(({ archived }) => archived).length === 2);
+  await flushAsync();
+  expect(store.revokedBindingIds).toEqual([]);
+});
+
 it.each(["feed", "scoped list"] as const)("serves a cold %s without starting an archive metadata walk", async (kind) => {
   const { transport } = await makeOwnerFixture();
   transport.rows = {
@@ -197,6 +275,7 @@ it("paints startup navigation from a completed To-do inventory ahead of an older
 });
 
 it("lets concurrent archive display and messaging cleanup share canonical pages while safety reads keep their own cursor", async () => {
+  useFilteredArchiveProtocol();
   const store = createMessagingArchiveCleanupStoreMock({ bindings: [{ id: "binding", threadId: "archived-50" }] });
   const { client, registry, transport } = await makeOwnerFixture({ messagingStore: store });
   transport.rows = {

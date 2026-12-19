@@ -3061,21 +3061,20 @@ export class ThreadArchiveCoordinator {
     if (missingThreadIds.size === 0 || this.context.lifecycle.closed) return;
 
     try {
-      // Both transition and binding candidates need the same archive authority.
-      // Turn/status invalidations still refresh active summaries, but cannot
-      // change this membership. Use cheap IDs and one shared paginated walk.
-      const evidence = await this.archiveCleanupReads.read(params.backend, async () => {
+      const evidence = await this.archiveCleanupReads.read(params.backend, missingThreadIds, async (candidates) => {
         if (this.context.lifecycle.closed) throw new Error("Registry closed during archive cleanup.");
+        const client = this.host().getClient(params.backend);
+        const diagnostics = { callerReason: "archive-cleanup", ownerId: this.host().threadListCacheOwnerId };
+        if (params.backend === "codex" && client.readArchivedThreadMembership) {
+          return await client.readArchivedThreadMembership(candidates, diagnostics);
+        }
         let incomplete = false;
-        const threads = await this.host().getClient(params.backend).listThreads({
+        const threads = await client.listThreads({
           archived: true,
           enrichDirectories: false,
-        }, {
-          callerReason: "archive-cleanup",
-          ownerId: this.host().threadListCacheOwnerId,
-        }, () => { incomplete = true; });
+        }, diagnostics, () => { incomplete = true; });
         if (incomplete) throw new Error("Archived thread discovery ended before the cursor was exhausted.");
-        return new Set(threads.map((thread) => thread.id));
+        return { threadIds: new Set(threads.map((thread) => thread.id)) };
       });
       if (this.context.lifecycle.closed || !this.archiveCleanupReads.isCurrent(params.backend, evidence)) return;
       const activeThreadIds = this.activeObservationsByBackend.get(params.backend);

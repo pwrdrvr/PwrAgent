@@ -24135,6 +24135,7 @@ export class DesktopBackendRegistry {
   private handleCodexAppServerGenerationPromoted(
     event: CodexAppServerGenerationPromotion,
   ): void {
+    this.threadArchiveCoordinator.invalidateArchiveCleanupReads("codex", undefined, false);
     this.codexSummaryBroadcastBaseline ??= JSON.stringify(this.readCodexBackendSummary());
     this.invalidateCodexModelCatalog();
     this.tokenMiserServerCapabilities.delete(this.codexClient);
