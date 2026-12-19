@@ -61,6 +61,14 @@ export class EnvelopeLink {
       this.reads.clear();
       this.queued = [];
     }, { once: true });
+    const allowsThreadFiles = (scopes: bigint) => !signal.aborted
+      && capabilities.includes("turn_input_blobs")
+      && (session.profiles?.get(PWF3_THREADS_CORE) ?? 0) >= 2
+      && Boolean(scopes & Pwf3GrantScope.SCOPE_BLOB_WRITE);
+    const pwf3ThreadFiles = {
+      canReceive: () => allowsThreadFiles(session.receiveScopes),
+      canSend: () => allowsThreadFiles(session.peerReceiveScopes),
+    };
     const send: FederationClientWebSocketClient["sendEnvelope"] = (envelope, hooks) => {
       void enqueue(envelope, hooks).catch(error => {
         hooks?.onSendError?.(error);
@@ -76,7 +84,7 @@ export class EnvelopeLink {
         const next = hooks?.beforeWrite ? hooks.beforeWrite(envelope) : envelope;
         if (!next) return;
         // GRANT_RENEW can arrive after routing but before this queue drains.
-        if (carriesThreadFiles(next) && !this.client.pwf3ThreadFiles?.()) {
+        if (carriesThreadFiles(next) && !pwf3ThreadFiles.canSend()) {
           throw new ThreadFileGrantLost("Thread attachments require PWF3 THREADS_CORE v2 with blob write.");
         }
         await this.transmit(next);
@@ -88,9 +96,7 @@ export class EnvelopeLink {
       return work;
     };
     this.client = {
-      pwf3ThreadFiles: () => !session.signal.aborted
-        && (session.profiles?.get(PWF3_THREADS_CORE) ?? 0) >= 2
-        && Boolean(session.scopes & Pwf3GrantScope.SCOPE_BLOB_WRITE),
+      pwf3ThreadFiles,
       streamBarrier: true, capabilities, resourceCheckoutProtocol, navigationQueryProtocol: 2, peerDirectoryPaging: true,
       sessionId: "federation-session:" + Buffer.from(session.sessionBindingId!).toString("hex"),
       close: () => session.close(), sendEnvelope: send, sendEnvelopeWithBackpressure: envelope => enqueue(envelope),

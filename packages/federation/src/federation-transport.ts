@@ -46,6 +46,7 @@ import {
   type NoiseKeyPair,
   type NoiseTransport,
 } from "./federation-noise";
+import type { Pwf3ThreadFilePolicy } from "./federation-router";
 import {
   FederationOutboundQueue,
   type FederationEnvelopeSendCallbacks,
@@ -362,7 +363,7 @@ type FederationSocketMessage =
 export type FederationGatewayConnection = {
   streamBarrier?: boolean;
   wireVersion?: 1 | 3;
-  pwf3ThreadFiles?: () => boolean;
+  pwf3ThreadFiles?: Pwf3ThreadFilePolicy;
   remoteAddress?: string;
   localAddress?: string;
   via?: FederationConnectionVia;
@@ -1504,7 +1505,7 @@ export class FederationGatewayWebSocketServer {
 export type FederationClientWebSocketClient = {
   streamBarrier?: boolean;
   wireVersion?: 1 | 3;
-  pwf3ThreadFiles?: () => boolean;
+  pwf3ThreadFiles?: Pwf3ThreadFilePolicy;
   /** Start delivery after the caller installs its authenticated connection. Idempotent. */
   startReceiving: () => void;
   peerDirectoryPaging?: boolean;

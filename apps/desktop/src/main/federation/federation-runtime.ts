@@ -4454,7 +4454,7 @@ export class DesktopFederationRuntime {
   requireThreadFileRoute(instanceId: string): void {
     const hop = this.router?.getConnection(instanceId) ? instanceId : this.nextHopPeerId(instanceId);
     const next = hop ? this.router?.getConnection(hop) : undefined;
-    if (!next?.pwf3ThreadFiles?.()) throw new Error("Thread attachments require PWF3 THREADS_CORE v2 with blob write.");
+    if (!next?.pwf3ThreadFiles?.canSend()) throw new Error("Thread attachments require PWF3 THREADS_CORE v2 with blob write.");
   }
 
   remoteBackend(target: FederationRemoteTarget): FederationRemoteBackendClient {

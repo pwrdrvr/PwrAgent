@@ -26,11 +26,17 @@ export function carriesThreadFiles(envelope: FederationProtocolEnvelope): boolea
 
 const threadFilesDenied = "Thread files require PWF3 THREADS_CORE v2 and blob write on every hop.";
 
+/** Live grants relative to this endpoint, independent of which peer dialed. */
+export interface Pwf3ThreadFilePolicy {
+  canReceive(): boolean;
+  canSend(): boolean;
+}
+
 export type FederationRouterConnection = {
   /** Local carrier identity. A standalone listener defaults to version 1. */
   wireVersion?: 1 | 3;
   /** Set by the authenticated session, never by advertised peer metadata. */
-  pwf3ThreadFiles?: () => boolean;
+  pwf3ThreadFiles?: Pwf3ThreadFilePolicy;
   streamBarrier?: boolean;
   peerDirectoryPaging?: boolean;
   navigationQueryProtocol?: 2;
@@ -160,7 +166,7 @@ export class FederationRouter {
   ): boolean {
     const connection = this.connections.get(peerId);
     if (!connection) return false;
-    if (carriesThreadFiles(envelope) && !connection.pwf3ThreadFiles?.()) throw new Error(threadFilesDenied);
+    if (carriesThreadFiles(envelope) && !connection.pwf3ThreadFiles?.canSend()) throw new Error(threadFilesDenied);
     if (callbacks) connection.sendEnvelope(envelope, callbacks);
     else connection.sendEnvelope(envelope);
     return true;
@@ -180,7 +186,7 @@ export class FederationRouter {
   ): Promise<boolean> {
     const connection = this.connections.get(peerId);
     if (!connection) return false;
-    if (carriesThreadFiles(envelope) && !connection.pwf3ThreadFiles?.()) throw new Error(threadFilesDenied);
+    if (carriesThreadFiles(envelope) && !connection.pwf3ThreadFiles?.canSend()) throw new Error(threadFilesDenied);
     if (connection.sendEnvelopeWithBackpressure) {
       await connection.sendEnvelopeWithBackpressure(envelope);
     } else {
@@ -287,7 +293,7 @@ export class FederationRouter {
     }
     if (params.sourcePeerId && carriesThreadFiles(params.envelope)) {
       const source = this.connections.get(params.sourcePeerId);
-      if (!source?.pwf3ThreadFiles?.() || !source.capabilities.includes("turn_input_blobs")) return this.refuseThreadFiles(params);
+      if (!source?.pwf3ThreadFiles?.canReceive() || !source.capabilities.includes("turn_input_blobs")) return this.refuseThreadFiles(params);
     }
     const deadlineFailure = this.checkDeadline(params.envelope);
     if (deadlineFailure) {
@@ -559,7 +565,7 @@ export class FederationRouter {
       this.replyToSource(params, failure);
       return { status: "rejected", code: failure.error.code, message: failure.error.message };
     }
-    if (carriesThreadFiles(params.envelope) && !target.pwf3ThreadFiles?.()) return this.refuseThreadFiles(params);
+    if (carriesThreadFiles(params.envelope) && !target.pwf3ThreadFiles?.canSend()) return this.refuseThreadFiles(params);
     const relayed = { ...params.envelope, hopCount: hopCount + 1 };
     if (relayed.kind === "blob_chunk" && target.streamBarrier && params.forwardBlob) {
       await params.forwardBlob(target.peerId, relayed);
