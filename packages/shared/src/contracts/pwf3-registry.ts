@@ -249,12 +249,12 @@ const inventoryLinkRow = refine(inventoryRow, "list links omit review details", 
     && pr.headSha === undefined && pr.baseSha === undefined && pr.allowedMergeMethods === undefined
     && pr.mergeQueueKind === undefined && pr.mergeQueueRemovedReason === undefined && pr.mergeQueuePosition === undefined
     && pr.changedFiles === undefined && pr.commitCount === undefined && pr.additions === undefined && pr.deletions === undefined));
-const dashboardKey = row({ owner: id, backend: id, threadId: id });
-export const dashboardItem = row({ owner: id, summary: inventoryLinkRow });
+const dashboardKey = row({ owner: peer, backend: id, threadId: id });
+export const dashboardItem = row({ owner: peer, summary: inventoryLinkRow });
 export type DashboardItem = Infer<typeof dashboardItem>;
 export const dashboardMetadata = row({
   coverage: array(row({
-    owner: id, state: one("included", "catching-up", "not-responding", "needs-update"),
+    owner: peer, state: one("included", "catching-up", "not-responding", "needs-update"),
   }), 32),
   graceSeconds: lit(90),
 });

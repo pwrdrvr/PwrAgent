@@ -142,3 +142,18 @@ it("requires one dashboard change per sequence in a multi-change batch", () => {
   expect(() => apply(2)).toThrow(SchemaError);
   expect(() => apply(4)).toThrow(SchemaError);
 });
+
+it("keeps owner IDs usable as federation peers on pages and subscriptions", () => {
+  for (const machine of ["a".repeat(128), "é".repeat(64), "a".repeat(129), "é".repeat(65)]) {
+    const item = tuple(machine, summary);
+    const metadata = tuple([tuple(machine, "included")], 90);
+    const change = tuple(rev, [tuple(machine, "codex", "same")], [item], metadata);
+    for (const validate of [
+      () => validatePwf3Response("collection.read", read, page([item], metadata), CORE_NATIVE, 3),
+      () => validatePwf3StreamItem("events.subscribe", open, tuple(1, 1, 2, [change], undefined, 17), CORE_NATIVE, 3),
+    ]) {
+      if (Buffer.byteLength(machine) > 128) expect(validate).toThrow(SchemaError);
+      else expect(validate).not.toThrow();
+    }
+  }
+});

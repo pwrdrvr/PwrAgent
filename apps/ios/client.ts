@@ -344,6 +344,10 @@ function home() {
   };
   let focus: string | undefined;
   let restoring = true;
+  let restoredOffset = 0;
+  let inEndZone = false;
+  const atEnd = () => content.clientHeight > 0
+    && content.scrollTop + content.clientHeight * 1.5 >= content.scrollHeight;
   const rememberView = () => {
     if (!detail && !restoring) dashboard.remember(tab, scope, filter, { scroll: content.scrollTop, focus });
   };
@@ -367,9 +371,17 @@ function home() {
   }
   function restored() {
     if (!restoring) return;
-    restoring = false;
     const saved = dashboard.position(tab, scope, filter);
-    content.scrollTop = saved?.scroll ?? 0;
+    const desired = saved?.scroll ?? 0;
+    content.scrollTop = desired;
+    restoredOffset = content.scrollTop;
+    inEndZone = atEnd();
+    // WebKit clamps the offset until enough replacement rows are mounted.
+    // Repeat only while the relevant owner reads can still extend the list.
+    if (desired > restoredOffset + 1 && tab !== "Settings" && owners.some(owner =>
+      (!filter || owner.host.id === filter) && (owner.busy || owner.state === "Connecting"
+        || owner.state === "Catching up" || owner.state === "Offline"))) return;
+    restoring = false;
     focus = saved?.focus;
     if (focus) {
       const target = mounted.get(focus) ?? reviewRows.get(focus);
@@ -387,8 +399,20 @@ function home() {
   // One bounded wave per approach to the end. Keep manual paging available
   // to assistive input, and never auto-drain a sparse filtered lens.
   function nearEnd() {
-    if (signal.aborted || detail || tab !== "Threads" || scope !== "All" || !content.clientHeight
-      || content.scrollTop + content.clientHeight * 1.5 < content.scrollHeight) return;
+    if (signal.aborted || detail) return;
+    if (restoring) {
+      if (content.scrollTop === restoredOffset) return;
+      restoring = false;
+    }
+    if (tab !== "Threads" || scope !== "All") return;
+    if (!atEnd()) {
+      inEndZone = false;
+      return;
+    }
+    // Anchor compensation can produce another scroll event after an append.
+    // Require a new crossing before admitting another wave.
+    if (inEndZone) return;
+    inEndZone = true;
     let available = 4 - owners.filter(o => o.busy).length;
     for (const owner of owners) {
       if (available <= 0) break;
@@ -741,6 +765,7 @@ function home() {
     }
     refreshAges();
     restore?.();
+    if (!atEnd()) inEndZone = false;
     restored();
     const keys = new Set(items.map(item => route(item.host, item)));
     for (const key of mounted.keys()) if (!keys.has(key)) mounted.delete(key);
@@ -1082,7 +1107,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
       check(socket);
       const viewer = await openViewer(via ? { ...host, hostname: gateway!.host.hostname } : host, {
         socket, key: from64(key), onOffers: direct ? changedRoutes : undefined, sign: async data => from64(await vault("sign", host.id, to64(data))),
-      }, signal, changed, () => offline(), scopes => {
+      }, signal, changed, reason => offline(accessDenied(reason) ? "Access removed" : "Offline"), scopes => {
         if ((scopes & 3) !== 3) offline("Access removed");
         else if (!stopped && !signal.aborted) render();
       });
@@ -1780,7 +1805,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         pairingNonce: attempts++ % 4 === 0 ? pairing?.nonce : undefined,
       };
       if (signal.aborted) return;
-      viewer = await openViewer(gateway ? { ...host, hostname: gateway.hostname } : host, identity, signal, changed, offline, scopes => {
+      viewer = await openViewer(gateway ? { ...host, hostname: gateway.hostname } : host, identity, signal, changed, reason => {
+        if (accessDenied(reason)) denyRead();
+        else offline();
+      }, scopes => {
         if ((scopes & 3) !== 3) denyRead();
         else changed();
       });

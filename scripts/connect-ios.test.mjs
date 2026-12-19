@@ -119,7 +119,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
   await tick();
   const main = document.getElementById("main");
   await tick();
-  return { main, tick, reads, calls, opened, downgrade: scopes => downgrade(scopes), disconnect: id => failures.get(id)(), invalidate: (id = ownerId) => changes.get(id)(), opens: () => opens };
+  return { main, tick, reads, calls, opened, downgrade: scopes => downgrade(scopes), disconnect: (id, error) => failures.get(id)(error), invalidate: (id = ownerId) => changes.get(id)(), opens: () => opens };
 }
 
 function visibility(hidden) {
@@ -1354,4 +1354,71 @@ it("does not count a reconnected owner as live until the retained range is confi
   disconnect(ownerId);
   await tick(2100);
   expect(document.getElementById("status").textContent).toContain("Catching up");
+});
+
+it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_AUTH_FAILED, WireErrorCode.ERR_PEER_REVOKED])(
+  "purges a late refusal (%i) instead of retaining it as offline data", async code => {
+    const { main, tick, disconnect, opens } = await phone({ multiple: true });
+    disconnect(officeId, new ReadError(code));
+    expect(main.querySelectorAll(".thread")).toHaveLength(1);
+    expect(main.textContent).not.toContain("Office");
+    await tick(5000);
+    expect(opens()).toBe(2);
+  });
+
+it("bounds automatic paging to one wave when an append pushes the anchor down", async () => {
+  const { main, tick, reads } = await phone({ multiple: true, page(result, cursor, id) {
+    const item = result.get(6)[0];
+    item.set(1, id + "-" + cursor).set(8, id === officeId ? 0 : 100 - cursor);
+    if (id === officeId) result.delete(7);
+    return result;
+  } });
+  Object.defineProperties(main, {
+    clientHeight: { value: 150 },
+    scrollHeight: { get: () => main.querySelectorAll(".thread").length * 200 },
+  });
+  vi.spyOn(window.HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function () {
+    const index = [...main.querySelectorAll(".thread")].indexOf(this);
+    return { top: index === -1 ? 0 : index * 200 - main.scrollTop };
+  });
+  const scroll = async top => {
+    main.scrollTop = top;
+    main.dispatchEvent(new window.Event("scroll"));
+    await tick();
+  };
+  await scroll(190);
+  expect(main.scrollTop).toBe(390);
+  await scroll(main.scrollTop);
+  expect(reads.map(([, cursor]) => cursor)).toEqual([0, 0, 1]);
+  await scroll(0);
+  await scroll(main.scrollHeight - 210);
+  expect(reads.map(([, cursor]) => cursor)).toEqual([0, 0, 1, 2]);
+});
+
+it.each([false, true])("restores only after expired rows return unless the operator scrolls (interrupted=%s)", async interrupted => {
+  const gate = Promise.withResolvers();
+  let first = true;
+  const { main, tick } = await phone({ page: async result => {
+    if (!first) await gate.promise;
+    first = false;
+    return result;
+  } });
+  let offset = 0;
+  Object.defineProperties(main, {
+    clientHeight: { value: 100 },
+    scrollHeight: { get: () => main.querySelector(".thread") ? 800 : 150 },
+    scrollTop: { get: () => offset, set: value => { offset = Math.min(value, main.scrollHeight - main.clientHeight); } },
+  });
+  main.scrollTop = 460;
+  visibility(true);
+  await tick(91000);
+  visibility(false);
+  await tick();
+  if (interrupted) {
+    main.scrollTop = 20;
+    main.dispatchEvent(new window.Event("scroll"));
+  }
+  gate.resolve();
+  await tick();
+  expect(main.scrollTop).toBe(interrupted ? 20 : 460);
 });
