@@ -294,6 +294,11 @@ export interface DesktopPlatformServices extends DesktopServices {
     peerPolicy: Change<Input<"admin.peerPolicy">>;
     membership: Change<Input<"admin.membership">>;
   };
+  outpost?: {
+    modelSync?: Change<Input<"outpost.modelSync">>;
+    update?: Change<Input<"outpost.update">>;
+    shutdown?: Change<Input<"outpost.shutdown">>;
+  };
 }
 
 function reject(code: E = E.ERR_SCOPE_DENIED): never {
@@ -1003,11 +1008,17 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     adminIntake: (_, i, c, w) => confirm(host.intake(i.peerId, { ...c, ...w })),
     adminPeerPolicy: (_, i, c, w) => confirm(host.peerPolicy(i, { ...c, ...w })),
     adminMembership: (_, i, c, w) => confirm(host.membership(i, { ...c, ...w })),
+    outpostModelSync: (_, i, c, w) => confirm(d.outpost!.modelSync!(i, { ...c, ...w })),
+    outpostUpdate: (_, i, c, w) => confirm(d.outpost!.update!(i, { ...c, ...w })),
+    outpostShutdown: (_, i, c, w) => confirm(d.outpost!.shutdown!(i, { ...c, ...w })),
   };
   // An unbound operation must fail the dispatcher's pre-admission check.
   if (!d.filePush) delete writes.filePush;
   if (!d.messaging?.exportOriginal) delete writes.messagingExportOriginal;
   if (!pty?.rename) delete writes.ptyRename;
+  if (!d.outpost?.modelSync) delete writes.outpostModelSync;
+  if (!d.outpost?.update) delete writes.outpostUpdate;
+  if (!d.outpost?.shutdown) delete writes.outpostShutdown;
   return writes;
 }
 

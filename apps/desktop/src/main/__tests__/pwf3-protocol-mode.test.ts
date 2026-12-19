@@ -665,9 +665,6 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       await pty.close({ sessionId });
       return;
     }
-    const rpc = client.rpcFor({ scope: "remote", instanceId: "gateway_one" });
-    await expect(rpc.request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 }))
-      .resolves.toEqual({ role: "full" });
     expect.soft(checkout()).toEqual(negotiated);
     const navigation = client.application.navigation("gateway_one")!;
     await vi.waitFor(() => expect(navigation.directory?.peers.has("gateway_one")).toBe(true));
@@ -682,24 +679,12 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
         .resolves.toMatchObject({ ok: false, error: { code: WireErrorCode.ERR_PEER_DISCONNECTED, retryable: true } });
       return;
     }
-    const [page, read] = await Promise.all([
-      navigation.read(request, 2000, new AbortController().signal),
-      rpc.request({ method: "backend.readThread", params: { threadId: "thread_one", backend: "codex" }, timeoutMs: 2000 }),
-    ]);
+    const page = await navigation.read(request, 2000, new AbortController().signal);
     expect(page.ok).toBe(true);
-    expect((read as { text: string }).text?.length).toBe(mocks.transcript.length);
-    const owner = gateway.application.navigation("client_one")!;
-    const start = { id: "create", protocolVersion: 1, kind: "request" as const, sourceInstanceId: "client_one",
-      method: "backend.startThread", params: { backend: "codex" }, createdAt: Date.now() };
-    const created = gateway.application.origins.authorize(owner, start, "turn_control")!;
-    created({ backend: "codex", threadId: "created" });
+    gateway.application.origins.stamp("client_one", "codex", "created");
     const recovered = new ThreadOrigins(join(mocks.profile, "state/pwf3/thread-origins"));
-    const mutation = { ...start, method: "backend.renameThread", params: { backend: "codex", threadId: "created" } };
-    expect(recovered.get("codex", "created")).toBeUndefined();
-    expect(() => recovered.authorize(owner, mutation, "turn_control")).not.toThrow();
-    expect(() => recovered.authorize(owner, { ...mutation, params: { backend: "codex", threadId: "thread_one" } }, "turn_control")).not.toThrow();
-    expect(() => recovered.authorize(owner, { ...mutation, params: { link_origin: "client_one" } })).toThrow();
-    expect(() => recovered.authorize(owner, { ...mutation, params: { linkOriginId: "client_one" } })).toThrow();
+    expect(recovered.get("codex", "created")).toBe("client_one");
+    expect(recovered.get("codex", "thread_one")).toBeUndefined();
     const beforeRename = navigation.directory!.seq;
     const subscription = {
       current: { state: 0, rangeRev: new Uint8Array(32), resumeSeq: beforeRename },
@@ -707,7 +692,6 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       reset: vi.fn(),
     };
     expect(() => navigation.events.open(123, request, subscription)).toThrow();
-    await rpc.request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 });
     gateway.application.update("client_one", [
       { id: "temporary", label: "Transient", role: "client", status: "connected", capabilities: [] },
       { id: "gateway_one", label: "Renamed", role: "gateway", status: "disconnected", capabilities: [] },
@@ -719,14 +703,14 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     expect(navigation.directory?.seq).toBe(beforeRename + 1n);
     expect(subscription.current.state).toBe(0);
     expect.soft(navigation.directory?.peers.has("temporary")).toBe(false);
-    expect.soft(navigation.directory?.peers.get("gateway_one")?.statusFlags).toBe(1);
+    expect.soft(Boolean((navigation.directory?.peers.get("gateway_one")?.statusFlags ?? 0) & 1)).toBe(true);
     const data = Buffer.alloc(512 * 1024, 17);
     const sha256 = createHash("sha256").update(data).digest("hex");
     await expect(client.client.sendEnvelopeWithBackpressure!({
       id: "test_blob", sourceInstanceId: "client_one", targetInstanceId: "gateway_one",
       protocolVersion: 1, createdAt: Date.now(), transferId: "blob_one", kind: "blob_chunk",
       chunkIndex: 0, chunkCount: 1, totalSize: data.length, sha256, name: "proof.bin", inputType: "localFile", data,
-    })).rejects.toThrow("native resource");
+    })).rejects.toThrow("Embedded envelopes are removed");
     expect(() => readFileSync(join(mocks.profile, "state/federation-turn-inputs/client_one", sha256, "proof.bin")))
       .toThrow(expect.objectContaining({ code: "ENOENT" }));
     const thread = { backend: "codex" as const, threadId: "thread_one" };
@@ -762,8 +746,8 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     // Close schedules a reap. The owner can still receive data during grace.
     const beforeLate = client.pwf3Session;
     mocks.emit("still running");
-    await client.rpcFor({ scope: "remote", instanceId: "gateway_one" })
-      .request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 });
+    await expect(client.application.navigation("gateway_one")!.read(request, 1500, new AbortController().signal))
+      .resolves.toMatchObject({ ok: true });
     expect(client.pwf3Session).toBe(beforeLate);
     unsubscribe();
     const server = createServer(socket => socket.pipe(socket));

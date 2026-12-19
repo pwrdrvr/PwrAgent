@@ -40,7 +40,8 @@ export class Pwf3NavigationBridge {
 
   constructor(private readonly session: Session, private readonly pool: Pick<NavigationQueryPool, "readCollection" | "readPwf3">,
     private readonly owner: LiveCollections, nextId: () => number, private readonly publisher?: PeerDirectoryPublisher,
-    private readonly fullThreadAccess?: (sourceInstanceId?: string) => boolean) {
+    private readonly fullThreadAccess?: (sourceInstanceId?: string) => boolean,
+    private readonly onDirectory?: (snapshot: DirectorySnapshot) => void) {
     this.descriptions = new DescribeRpc(session, nextId);
     this.rpc = new CollectionRpc(nextId);
     this.events = new EventStream(session, async (request, signal) => {
@@ -123,8 +124,10 @@ export class Pwf3NavigationBridge {
         if (signal.aborted) return;
         if (this.directory?.epoch === delta.epoch && this.directory.seq >= delta.newSeq) return;
         const result = this.directory && applyPeerDirDelta(this.directory, delta);
-        if (result?.kind === "applied") this.directory = result.snapshot;
-        else await this.resync(delta.epoch, signal);
+        if (result?.kind === "applied") {
+          this.directory = result.snapshot;
+          this.onDirectory?.(result.snapshot);
+        } else await this.resync(delta.epoch, signal);
       };
       const work = (this.recovering ?? Promise.resolve()).then(apply);
       this.recovering = work;
@@ -184,5 +187,6 @@ export class Pwf3NavigationBridge {
       cursor = page.next_cursor;
     } while (cursor);
     this.directory = { epoch, seq: sequence, peers };
+    this.onDirectory?.(this.directory);
   }
 }

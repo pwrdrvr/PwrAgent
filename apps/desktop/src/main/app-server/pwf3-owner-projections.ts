@@ -196,6 +196,20 @@ function authorizedThread(owner: AuthorizedInventory, index: NavigationQueryInde
   return thread;
 }
 
+const WIRE_PR_STATES = new Set(["failing", "passing", "pending", "unknown", "merged", "draft", "closed"]);
+
+function normalizeWirePullRequest(pr: Record<string, unknown>) {
+  const rawState = typeof pr.state === "string" ? pr.state : "unknown";
+  const lowered = rawState.toLowerCase();
+  const state = WIRE_PR_STATES.has(rawState)
+    ? rawState
+    : WIRE_PR_STATES.has(lowered) ? lowered : "unknown";
+  const url = typeof pr.url === "string" && pr.url.length > 0
+    ? pr.url
+    : `https://${String(pr.provider ?? "github.com")}/${String(pr.org ?? "")}/${String(pr.repo ?? "")}/pull/${String(pr.number ?? 0)}`;
+  return { ...pr, state, url };
+}
+
 // Explicit allowlist, including for future properties on the local contracts.
 // The registry validates every retained value before the RPC is sent.
 function navigationFields(thread: NavigationThreadSummary | NavigationRow, shape: object, git: boolean) {
@@ -212,6 +226,8 @@ function navigationFields(thread: NavigationThreadSummary | NavigationRow, shape
     } else if (key === "codexEnvironmentRuntime" && "codexEnvironmentRuntime" in thread && thread.codexEnvironmentRuntime) {
       const { shellEnvironment: _env, actionOutput: _output, ...runtime } = thread.codexEnvironmentRuntime;
       fields.set(key, runtime);
+    } else if (key === "prs" && Array.isArray(value)) {
+      fields.set(key, value.map(item => item && typeof item === "object" ? normalizeWirePullRequest(item as Record<string, unknown>) : item));
     } else fields.set(key, value);
   }
   if (!git) {
@@ -273,10 +289,19 @@ async function describeSelection(owner: AuthorizedInventory, request: DescribeRe
   const { thread, identity, readiness, collections, collectionPage, unchanged } = response;
   if (git && owner.gitAllowed?.() === false || response.ref.backend !== backend || response.ref.threadId !== threadId
     || thread && (thread.source !== backend || thread.id !== threadId)) return unavailable();
+  const normalizedPage = collectionPage?.values.prs
+    ? {
+      ...collectionPage,
+      values: {
+        ...collectionPage.values,
+        prs: collectionPage.values.prs.map(pr => normalizeWirePullRequest(pr as unknown as Record<string, unknown>)),
+      },
+    }
+    : collectionPage;
   const projected = selection.parse(defined({
-    identity, readiness, unchanged, revision: collectionPage ? response.revision : prefix + response.revision,
+    identity, readiness, unchanged, revision: normalizedPage ? response.revision : prefix + response.revision,
     configuration: thread && navigationFields(thread, configurationFields, git),
-    collections: collections?.filter(item => git || !gitCollections.has(item.name)), collectionPage,
+    collections: collections?.filter(item => git || !gitCollections.has(item.name)), collectionPage: normalizedPage,
     workspaceDirectories: git ? response.workspaceDirectories
       : options.includeWorkspaceConfiguration && thread ? [] : undefined,
     workspaceDirectoriesIncomplete: git ? response.workspaceDirectoriesIncomplete : undefined,
@@ -704,4 +729,64 @@ async function projectScoped(owner: AuthorizedInventory, thread: NavigationThrea
     default:
       return unavailable();
   }
+}
+
+export function projectWorkspaceFullRow(
+  row: NavigationRow | NavigationThreadSummary,
+  options: {
+    git?: boolean;
+    orderKey?: string;
+    siblingOrder?: number;
+    attentionRank?: number;
+    parent?: { backend: NavigationThreadSummary["source"]; threadId: string };
+    directoryAncestors?: string[];
+  } = {},
+) {
+  const git = options.git ?? true;
+  const backend = row.source;
+  const threadId = row.id;
+  const providerKind = backend === "codex" ? 1 : backend === "claude" ? 2 : 3;
+  const statusFlags = (row.queueHeld ? 2 : 0) | Number(isNavigationThreadRunning(row));
+  const linkedRepoCount = "linkedDirectories" in row ? row.linkedDirectories.length : 0;
+  const prBadgeCount = "prCount" in row ? row.prCount : "prs" in row ? row.prs?.length : undefined;
+  const queueDepth = "queuedTurns" in row && Array.isArray(row.queuedTurns)
+    ? row.queuedTurns.length
+    : "queuedTurnCount" in row && typeof row.queuedTurnCount === "number"
+      ? row.queuedTurnCount : 0;
+  const rowRev = revision(encodeCbor([backend, threadId, row.title, row.updatedAt ?? 0])).subarray(0, 16);
+  const fields = navigationFields(row, entryFields, git);
+  if (!("rowRevision" in fields)) fields.rowRevision = Buffer.from(rowRev).toString("base64url");
+  if (!("ordinaryChildCount" in fields)) fields.ordinaryChildCount = 0;
+  if (!("nativeSubAgentGroupPresent" in fields)) fields.nativeSubAgentGroupPresent = false;
+  if (!("queueCount" in fields)) fields.queueCount = queueDepth;
+  if (!("queueState" in fields)) fields.queueState = "unknown";
+  if (!("linkedDirectories" in fields)) fields.linkedDirectories = [];
+  const navigation = defined({
+    fields,
+    orderKey: options.orderKey ?? "",
+    siblingOrder: options.siblingOrder,
+    attentionRank: options.attentionRank,
+    parent: options.parent,
+    directoryAncestors: options.directoryAncestors,
+  });
+  const base = {
+    threadId,
+    ...(row.parentThreadId ? { parentId: row.parentThreadId } : {}),
+    rootId: row.parentThreadId ?? threadId,
+    title: row.title,
+    statusFlags,
+    providerKind: providerKind as 1 | 2 | 3,
+    attentionRank: BigInt(options.attentionRank ?? 0),
+    updatedAtMs: BigInt(Math.max(0, row.updatedAt ?? 0)),
+    ...(git && "primaryGitRepository" in row && row.primaryGitRepository ? { primaryRepoKey: row.primaryGitRepository } : {}),
+    linkedRepoCount,
+    unreadCount: Number(row.inbox?.inInbox ?? false),
+    pendingCount: 0,
+    ...(prBadgeCount !== undefined ? { prBadgeCount } : {}),
+    queueDepth,
+    rowRev,
+    backend,
+    navigation: decodeValue(desktopEntry, desktopEntry.parse(navigation, "encode", []).wire),
+  };
+  return base;
 }

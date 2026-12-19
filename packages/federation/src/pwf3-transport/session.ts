@@ -73,8 +73,6 @@ function uint(value: DetCbor | undefined) {
 }
 
 const methods = new Map<string, readonly [bigint, number, number]>([
-  ["federation.envelope", [1n, 1, 1]],
-  ["backend.readThread", [2n, 1, 1]],
   ["navigation.read", [1n, 1, 1]],
   ["collection.subscribe", [1n, 1, 1]],
   ["thread.interrupt", [4n, 2, 1]],

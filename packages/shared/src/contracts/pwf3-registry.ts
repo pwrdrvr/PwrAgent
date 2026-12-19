@@ -554,7 +554,7 @@ function buildQueries() {
     "pty.state": query(10, 64n)(terminalScope, atomic(terminalState)),
     "pty.list": query(10, 64n)(row({ ...page, thread: opt(threadKey) }), list(pty)),
     "pty.snapshot": query(10, 64n)(row({ sessionId: id, lease: id, lastOutputSeq: u64 }), snapshot),
-    "tcp.services": query(11, 128n)(listing, list(row({ serviceId: id, name: id, port: positive }))),
+    "tcp.services": query(11, 128n)(row({ ...page, thread: opt(threadKey) }), list(row({ serviceId: id, name: id, port: positive }))),
     "messaging.pdf": messaging(destination, flag),
     "messaging.platforms": messaging(listing, list(state)),
     "messaging.destinations": messaging(listing, list(destination)),

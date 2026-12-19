@@ -229,8 +229,8 @@ export function desktopTransfers(client: Client, owner: string) {
     upload,
     releaseUpload,
     download,
-    launchpadInput(projectKey: string, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal) {
-      return upload({ purpose: "turnInput", target: { kind: "project", projectKey }, name, mediaType }, bytes, signal);
+    launchpadInput(projectKey: string, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
+      return upload({ purpose: "turnInput", target: { kind: "project", projectKey }, name, mediaType }, bytes, signal, report);
     },
     transcriptUrl(thread: ThreadKey, selector: Extract<Download["selector"], { url: string }>, signal?: AbortSignal) {
       return download({ purpose: "transcriptMedia", target: { kind: "thread", thread }, selector }, signal);
@@ -238,14 +238,14 @@ export function desktopTransfers(client: Client, owner: string) {
     filePush(name: string, bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
       return upload({ purpose: "filePush", target: { kind: "owner", owner }, name, mediaType: "application/octet-stream" }, bytes, signal, report);
     },
-    turnInput(thread: ThreadKey, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal) {
-      return upload({ purpose: "turnInput", target: { kind: "thread", thread }, name, mediaType }, bytes, signal);
+    turnInput(thread: ThreadKey, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
+      return upload({ purpose: "turnInput", target: { kind: "thread", thread }, name, mediaType }, bytes, signal, report);
     },
-    messagingAttachment(destination: Destination, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal) {
-      return upload({ purpose: "messagingAttachment", target: messagingTarget(destination), name, mediaType }, bytes, signal);
+    messagingAttachment(destination: Destination, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
+      return upload({ purpose: "messagingAttachment", target: messagingTarget(destination), name, mediaType }, bytes, signal, report);
     },
-    threadFile(thread: ThreadKey, name: string, bytes: Uint8Array, signal?: AbortSignal) {
-      return upload({ purpose: "threadFile", target: { kind: "thread", thread }, name, mediaType: THREAD_FILE_MIME }, bytes, signal);
+    threadFile(thread: ThreadKey, name: string, bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
+      return upload({ purpose: "threadFile", target: { kind: "thread", thread }, name, mediaType: THREAD_FILE_MIME }, bytes, signal, report);
     },
     async transcriptMedia(thread: ThreadKey, turnId: string, reference: ResourceRef, signal?: AbortSignal) {
       if (reference.owner !== owner || reference.purpose !== "transcriptMedia") fail();

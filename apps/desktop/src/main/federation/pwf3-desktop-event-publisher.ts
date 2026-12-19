@@ -249,23 +249,38 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           return;
         }
         case "turn/completed": {
-          if (!notification.params.turnId) return reset();
-          if (active && notification.params.turnId !== active) return;
-          // A recovered answer has no canonical item ID here. If the text
-          // differs, recover it from history instead of inventing an ID.
           const { turn } = notification.params;
-          if (!turn || typeof turn !== "object" || !("output" in turn) || !Array.isArray(turn.output)) return reset();
-          let final: Hash | undefined;
-          for (const part of turn.output) {
-            if (typeof part?.text !== "string") return reset();
-            if (part.text) (final ??= createHash("sha256")).update(part.text);
+          const turnId = notification.params.turnId ?? (turn && typeof turn === "object" && "id" in turn && typeof turn.id === "string" ? turn.id : undefined);
+          if (!turnId) return reset();
+          if (active && turnId !== active) return;
+          if (!turn || typeof turn !== "object") return reset();
+          if ("output" in turn && Array.isArray(turn.output)) {
+            // A recovered answer has no canonical item ID here. If the text
+            // differs, recover it from history instead of inventing an ID.
+            let final: Hash | undefined;
+            for (const part of turn.output) {
+              if (typeof part?.text !== "string") return reset();
+              if (part.text) (final ??= createHash("sha256")).update(part.text);
+            }
+            if (final && (!streamed || !streamed.digest().equals(final.digest()))) return reset();
+            offsets.clear();
+            active = undefined;
+            streamed = undefined;
+            log.append({ turnId, items: [] });
+            return;
           }
-          if (final && (!streamed || !streamed.digest().equals(final.digest()))) return reset();
-          offsets.clear();
-          active = undefined;
-          streamed = undefined;
-          log.append({ turnId: notification.params.turnId, items: [] });
-          return;
+          const status = "status" in turn && typeof turn.status === "string" ? turn.status : undefined;
+          if (status === "completed" || status === "interrupted" || status === "cancelled" || status === "failed") {
+            offsets.clear();
+            active = undefined;
+            streamed = undefined;
+            log.append({
+              turnId,
+              items: [{ itemId: `turn-status:${turnId}`, role: "system", origin: `turn/${status}`, content: "", offset: 0 }],
+            });
+            return;
+          }
+          return reset();
         }
         case "turn/failed":
         case "turn/cancelled":
@@ -452,12 +467,13 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       case "turn/completed":
       case "turn/failed":
       case "turn/cancelled":
+        notify(threadKey("row", t));
+        break;
       case "thread/name/updated":
       case "thread/status/changed":
       case "thread/archived":
       case "thread/reactions/updated":
-        notify(threadKey("row", t));
-        break;
+        return notify(threadKey("row", t));
       case "item/agentMessage/delta":
       case "item/transientMessage/updated":
       case "item/completed":

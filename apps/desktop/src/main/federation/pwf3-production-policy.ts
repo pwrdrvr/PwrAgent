@@ -87,11 +87,15 @@ export function gatewayPin(id: string, pem: string, scopes: bigint = gatewayOffe
 }
 
 export function trustedPeerPin(id: string, pem: string, role: FederationPeerRole | undefined,
-  capabilities: readonly FederationCapability[], permissions: FederationReceiverPermissions, threadManage = false): Pin {
+  capabilities: readonly FederationCapability[], permissions: FederationReceiverPermissions, threadManage = false,
+  peerAdmin = false): Pin {
   const pin = gatewayPin(id, pem);
   // A legacy trust record has no explicit native administration grant.
   const scopes = role === "full"
-    ? capabilityMask(id, "", capabilities, { ...permissions, peerAdmin: undefined }) | (threadManage ? Pwf3GrantScope.SCOPE_THREAD_MANAGE : 0n)
+    ? capabilityMask(id, "", capabilities, {
+      ...permissions,
+      peerAdmin: peerAdmin ? () => true : undefined,
+    }) | (threadManage ? Pwf3GrantScope.SCOPE_THREAD_MANAGE : 0n)
     : Pwf3GrantScope.SCOPE_NAV_READ;
   return { ...pin, scopes };
 }

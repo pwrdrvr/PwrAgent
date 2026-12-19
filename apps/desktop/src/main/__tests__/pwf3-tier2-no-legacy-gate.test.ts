@@ -17,11 +17,7 @@ const forbidden = [
   /\/v3\/fed\/lite|pwf3_lite|liteMethods|liteMethodTable/i,
 ];
 
-// Make both checks unconditional in the final deletion PR after migrating the
-// remaining 35 query tags and 109 command tags and removing pwf3-envelope.ts.
-const finalDeletion = process.env.PWF3_TIER2_FINAL_DELETE === "1";
-
-it.runIf(finalDeletion)("enforces RFC 11.5 on production modules and transport registrations", () => {
+it("enforces RFC 11.5 on production modules and transport registrations", () => {
   const problems: string[] = [];
   const directories = ["apps/desktop/src/main", "packages/shared/src", "packages/owner-core/src", "packages/federation/src"];
   for (const directory of directories) {
@@ -49,12 +45,14 @@ it("forbids embedded methods in the generated registry", () => {
   }
 });
 
-it.runIf(finalDeletion)("does not send replacement pages to a peer already served by the native publisher", () => {
+it("does not send replacement pages to a peer already served by the native publisher", () => {
   const source = readFileSync(join(root, "apps/desktop/src/main/federation/federation-runtime.ts"), "utf8");
   const broadcast = source.match(/private broadcastPeerDirectory\([\s\S]*?\n {2}\}/)?.[0];
-  if (broadcast?.includes("replacementPages(") && broadcast.includes("application")) {
-    expect(broadcast).toMatch(/if \(this\.application\??\.update\([^;]+?\)\) (?:continue|return);/);
-  }
+  expect(broadcast).toBeDefined();
+  expect(broadcast).toMatch(/if \(this\.application\??\.update\([^;]+?\)\) (?:continue|return);/);
+  const announce = source.match(/private announceSelfDirectoryEntry\([\s\S]*?\n {2}\}/)?.[0];
+  expect(announce).toBeDefined();
+  expect(announce).toMatch(/if \(this\.application\??\.update\([^;]+?\)\) (?:continue|return);/);
 });
 
 it.each([false, true])("checks decoded desktop directory, history and raw resource frames (gateway %s)", async routed => {
