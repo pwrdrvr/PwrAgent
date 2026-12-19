@@ -112,10 +112,19 @@ a higher base version, needs no change. Maintenance tags are independent.
 After submitting and retaining the attempt receipt, the protected `npm-pwragent`
 job checks the public dist-tags endpoint while it still holds the shared npm
 publication concurrency group. It requires a response that bypassed the public
-edge cache and waits briefly for `latest` to equal the version from the receipt.
-It advances `next` only from an older value, then independently reads the tags
-to confirm the result. A superseded publication, prerelease, per-train
-maintenance publication, or uncertain submission does not write `next`.
+edge cache and waits for `latest` to reach at least the version from the receipt.
+Once visible, it compares the two current tags and advances an older `next`
+to the version public `latest` points to, including if a newer stable release
+is already visible on a retry. It then independently reads the tags to confirm
+the result. Prerelease, per-train maintenance and uncertain submissions do not
+write `next`.
+
+If `latest` still trails, the first recheck honors the receipt's cache deadline
+when present. The protected job allows up to six minutes for tag visibility
+and confirmation. If a recheck would exceed that budget, the job exits with the
+next eligible check time. Retry the failed job after that time using the retained
+receipt. An accepted write is sent once per job, even if confirmation takes
+multiple reads.
 
 npm's **Allow npm dist-tag** permission is disabled by default and covers all
 tags on the package. The protected job selects a Node 24 build that bundles
@@ -209,19 +218,16 @@ provides a read-after-write deadline. There is no documented consistency SLA on
 which to base a short post-publish poll. Cache-busting or revalidation is not
 proof of freshness.
 
-Our policy allows the first post-submission read at least 30 minutes after the
-attempt finished. This is a project policy interval. A pre-submit packument GET
-could populate a shared cache, but the retained release logs do not establish
-that it caused a later stale response. A known pre-submit cache deadline can
-postpone the first read. The existing reads log their phase, observation time,
-HTTP status, and the public Age, Cache-Control, and Retry-After headers when
-present. Each completion attempt makes at most one verification
-read. If the metadata is still pending, the next read is due after at least 20
-more minutes. `Cache-Control` shared/max age minus `Age` and `Retry-After` can push
-that deadline later. A deadline outside the existing 40-minute verification
-window produces a pending receipt immediately. Reruns restore the latest
-retained deadline from the original run. Elapsed time never substitutes for
-the actual integrity, source, owner, provenance and channel checks.
+A pre-submit packument read can supply a cache deadline for the first
+verification. The existing reads log their phase, observation time, HTTP status
+and the public Age, Cache-Control and Retry-After headers when present. Each
+completion attempt makes one verification read if the retained deadline is due.
+If it is still in the future, the job emits a pending receipt and exits without
+occupying a runner until the deadline. If the read still shows pending metadata,
+the next check is due after at least 20 more minutes. `Cache-Control` shared/max
+age minus `Age` and `Retry-After` can push that deadline later. Reruns restore the
+latest retained deadline from the original run. Elapsed time never substitutes
+for the actual integrity, source, owner, provenance and channel checks.
 
 ## Partial failures and retries
 
@@ -267,8 +273,8 @@ not automatically unpublish/delete either service's artifacts.
   release, with a valid channel at or ahead of it. This is an authenticated public
   registry comparison, not independent cryptographic verification of the Sigstore
   bundle. That retry reports `verified-existing` without resubmitting the version.
-  The protected `next` step still requires the receipt's version to be current
-  `latest` and `next` to have lower precedence.
+  The protected `next` step uses current public `latest` at or above the
+  receipt's version and changes `next` only when it has lower precedence.
 - Different bytes/source, invalid owner/provenance or an unavailable registry
   fail verification. Missing provenance or a lagging channel stays pending and
   blocks completion; missing/expired tested package artifacts also block recovery.
