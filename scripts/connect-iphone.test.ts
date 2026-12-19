@@ -310,7 +310,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     if (request.url?.startsWith("/test/")) {
       const event = request.url.slice(6);
       // Keep the review on screen until simctl has captured it.
-      if (event === "review" || event === "locked") capture(event);
+      if (event === "review" || event === "locked" || event === "storage") capture(event);
       if (event === "routes" || event === "add" || event === "federation") capture(event);
       if (event === "activity") second.invalidate();
       if (event === "paged") capture("paged");
@@ -426,6 +426,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     .replace("enum Vault {", "enum Vault {\n  static var hostFailure: OSStatus? = errSecInteractionNotAllowed")
     .replace("let status = SecItemCopyMatching(q as CFDictionary, &item)", `
       let status = (name == "hosts" ? hostFailure : nil) ?? SecItemCopyMatching(q as CFDictionary, &item)
+      // After the explicit Retry, require one quiet retry on an active phone.
+      if name == "hosts" && hostFailure == errSecNotAvailable { hostFailure = nil }
     `)
     .replace("replyHandler(try Vault.handle(input), nil)", `
       if input["action"] == "simulateUnlock" {
@@ -435,7 +437,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         return
       }
       if input["action"] == "simulateRetry" {
-        Vault.hostFailure = nil
+        Vault.hostFailure = errSecNotAvailable
         replyHandler("", nil)
         return
       }
@@ -460,14 +462,19 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         const q = s => document.querySelector(s);
         const action = name => [...document.querySelectorAll("#receipt button")].find(b => b.textContent === name);
         if (capturing) return;
+        if (!retried && /unlock/i.test(document.body.textContent)) return notify("error/unlock-instruction");
         if (q("#main .primary")?.textContent === "Retry") {
+          const waiting = q("#main h1")?.textContent === "Waiting for device storage";
           if (unlocked) {
             if (retried) return notify("error/storage");
             // The native notification can arrive after the bridge reply.
-            if (q("#status").textContent.includes("Unlock")) return;
+            if (waiting) return;
+            if (q("#main h1")?.textContent !== "Couldn’t load your computers") return notify("error/decode");
             if (!repeatedDecode) {
               repeatedDecode = true;
-              window.storageAvailable();
+              capturing = true;
+              const gate = new RealSocket("${endpoint}/test/storage");
+              gate.onclose = () => { capturing = false; window.storageAvailable(); };
               return;
             }
             const retry = q("#main .primary");
@@ -480,7 +487,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
             retry.click();
             return;
           }
-          if (!q("#status").textContent.includes("Unlock")) return notify("error/locked");
+          if (!waiting) return notify("error/locked");
           capturing = true;
           const gate = new RealSocket("${endpoint}/test/locked");
           gate.onclose = async () => {
@@ -661,6 +668,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     raw.close();
   }
   assert.ok(seen.has("locked"));
+  assert.ok(seen.has("storage"));
   assert.ok(origins >= 3);
   assert.equal(refused, 1);
   assert.equal(signIns, 3);

@@ -130,6 +130,38 @@ function visibility(hidden) {
 const startupActions = () => window.webkit.messageHandlers.phone.postMessage.mock.calls
   .map(([{ action, slot }]) => action + "/" + slot);
 
+it.each([
+  ["protected-data-unavailable", [200]],
+  ["storage-error", [200, 500, 1000]],
+])("quietly recovers on an active phone after %s", async (reason, delays) => {
+  const readHosts = vi.fn(JSON.stringify);
+  for (let i = 0; i < delays.length; i++) readHosts.mockRejectedValueOnce(new Error(reason));
+  const { main, tick, opened } = await phone({ readHosts });
+  for (const [index, delay] of delays.entries()) {
+    await tick(delay - 1);
+    expect(startupActions()).toEqual(Array(index + 1).fill("read/hosts"));
+    expect(document.getElementById("status").textContent).toBe("Opening your computers…");
+    expect(main.childElementCount).toBe(0);
+    await tick(1);
+  }
+  expect(opened).toEqual([ownerId]);
+  expect(main.querySelector(".thread")).not.toBeNull();
+  expect(readHosts).toHaveBeenCalledTimes(delays.length + 1);
+});
+
+it("interrupts the quiet delay on storage availability and cancels the outstanding timer", async () => {
+  const readHosts = vi.fn(JSON.stringify).mockRejectedValueOnce(new Error("protected-data-unavailable"));
+  const { main, tick, opened } = await phone({ readHosts });
+  await tick(100);
+  expect(main.childElementCount).toBe(0);
+  window.storageAvailable();
+  await tick();
+  expect(opened).toEqual([ownerId]);
+  await tick(5000);
+  expect(readHosts).toHaveBeenCalledTimes(2);
+  expect(opened).toEqual([ownerId]);
+});
+
 it("recovers a transient Keychain error on foreground without another user action", async () => {
   const readHosts = vi.fn(JSON.stringify).mockRejectedValueOnce(new Error("private details"));
   const { main, tick, opened } = await phone({ readHosts });
@@ -146,34 +178,36 @@ it("recovers a transient Keychain error on foreground without another user actio
 
 it.each([1, 2, 4])("reopens storage once after a lock despite %i simultaneous retry and wake callbacks", async count => {
   const gate = Promise.withResolvers();
-  const readHosts = vi.fn(JSON.stringify)
-    .mockRejectedValueOnce(new Error("protected-data-unavailable"))
-    .mockImplementationOnce(async hosts => { await gate.promise; return JSON.stringify(hosts); });
+  const readHosts = vi.fn().mockRejectedValue(new Error("protected-data-unavailable"));
   const saved = JSON.stringify({ device: phoneKey, watched: [], drafts: [[JSON.stringify([ownerId, "codex", "0"]), "Unsent"]] });
   const local = new Map([[ownerId, saved]]);
   const pending = { host: ownerId, device: phoneKey, id: "receipt", created: 1, text: "Pending",
     thread: { id: "1", backend: "codex", title: "Saved thread" } };
   const { main, tick, opened } = await phone({ readHosts, local, pending });
   expect(startupActions()).toEqual(["read/hosts"]);
-  expect(document.getElementById("status").textContent).toContain("Unlock");
+  await tick(60000);
+  expect(startupActions()).toEqual(Array(4).fill("read/hosts"));
+  expect(document.body.textContent).not.toMatch(/unlock/i);
+  expect(main.textContent).toContain("Waiting for device storage");
   const retry = main.querySelector("button");
   expect(retry?.textContent).toBe("Retry");
   visibility(true);
-  expect(readHosts).toHaveBeenCalledTimes(1);
+  expect(readHosts).toHaveBeenCalledTimes(4);
+  readHosts.mockImplementationOnce(async hosts => { await gate.promise; return JSON.stringify(hosts); });
   visibility(false);
   for (let i = 0; i < count; i++) {
     retry.click();
     window.storageAvailable();
     visibility(false);
   }
-  expect(startupActions()).toEqual(["read/hosts", "read/hosts"]);
+  expect(startupActions()).toEqual(Array(5).fill("read/hosts"));
   gate.resolve();
   await tick();
   window.storageAvailable();
   retry.click();
   visibility(false);
   await tick();
-  expect(readHosts).toHaveBeenCalledTimes(2);
+  expect(readHosts).toHaveBeenCalledTimes(5);
   expect(opened).toEqual([ownerId]);
   expect(main.textContent).toContain("Check delivery");
   expect(local.get(ownerId)).toBe(saved);
@@ -185,8 +219,7 @@ it.each([1, 2, 4])("reopens storage once after a lock despite %i simultaneous re
 
 it("retains an unlock that races the first rejection and permits manual retry after another failure", async () => {
   const gate = Promise.withResolvers();
-  const readHosts = vi.fn(JSON.stringify).mockReturnValueOnce(gate.promise)
-    .mockRejectedValueOnce(new Error("private details"));
+  const readHosts = vi.fn().mockReturnValueOnce(gate.promise).mockRejectedValue(new Error("private details"));
   const { main, tick, opened } = await phone({ readHosts });
   window.storageAvailable();
   window.storageAvailable();
@@ -194,12 +227,17 @@ it("retains an unlock that races the first rejection and permits manual retry af
   gate.reject(new Error("protected-data-unavailable"));
   await tick();
   expect(startupActions()).toEqual(["read/hosts", "read/hosts"]);
+  expect(main.childElementCount).toBe(0);
+  await tick(60000);
+  expect(startupActions()).toEqual(Array(5).fill("read/hosts"));
   expect(document.body.textContent).not.toMatch(/Unlock|private details|Pair a computer/);
+  expect(main.textContent).toContain("Couldn’t load your computers");
+  readHosts.mockImplementation(JSON.stringify);
   const retry = main.querySelector("button");
   retry.click();
   retry.click();
   await tick();
-  expect(readHosts).toHaveBeenCalledTimes(3);
+  expect(readHosts).toHaveBeenCalledTimes(6);
   expect(opened).toEqual([ownerId]);
 });
 
@@ -215,8 +253,10 @@ it.each([
 ])("blocks pairing and writes until a complete reread after malformed storage (%s)", async (_, bad) => {
   const readHosts = vi.fn(() => "[]").mockImplementationOnce(bad);
   const { main, tick } = await phone({ readHosts });
+  await tick(60000);
   expect(startupActions()).toEqual(["read/hosts"]);
   expect(document.body.textContent).not.toMatch(/Unlock|private details|Pair a computer/);
+  expect(main.textContent).toContain("unexpected format");
   expect(main.querySelector("button")?.textContent).toBe("Retry");
   main.querySelector("button").click();
   await tick();

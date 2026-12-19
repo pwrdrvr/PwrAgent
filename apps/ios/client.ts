@@ -1178,11 +1178,8 @@ function invitation() {
   content.append(url, button("Review link", () => void window.pairPhone(url.value.trim())));
 }
 
-function storageFailure(error?: unknown) {
-  const reason = error instanceof Error ? error.message : error;
-  status.textContent = reason === "protected-data-unavailable"
-    ? "Unlock your iPhone to access device storage."
-    : "Couldn’t access device storage. Try again.";
+function storageFailure() {
+  status.textContent = "Couldn’t access device storage. Try again.";
 }
 
 const accessTeam = /^[a-z0-9-]+\.cloudflareaccess\.com$/;
@@ -1214,28 +1211,58 @@ function savedComputers(value: string): Computer[] {
 }
 
 // Do not enter the dashboard or pairing flow until the entire list is
-// readable. A wake racing a failed read is worth one more attempt.
+// readable. Retry only the read, never a write or a malformed result.
+const startupDelays = [200, 500, 1000];
+let startupTimer: ReturnType<typeof setTimeout> | undefined;
 let startup: "waiting" | "reading" | "ready" = "waiting";
 let wokeDuringRead = false;
 let invitationLink: string | undefined;
 
-async function start() {
+function startupFailure(heading: string, detail: string) {
+  startup = "waiting";
+  status.textContent = "";
+  const message = element("h1", heading);
+  message.tabIndex = -1;
+  content.replaceChildren(message, element("p", detail), button("Retry", () => void start(), "primary"));
+  message.focus();
+}
+
+async function start(attempt = 0) {
   if (startup !== "waiting" || document.hidden) return;
+  clearTimeout(startupTimer);
   startup = "reading";
   wokeDuringRead = false;
-  content.replaceChildren();
-  status.textContent = "Opening your computers…";
+  if (!attempt) {
+    content.replaceChildren();
+    status.textContent = "Opening your computers…";
+  }
+  let value: string;
   try {
-    computers = savedComputers(await vault("read", "hosts"));
+    value = await vault("read", "hosts");
   } catch (error) {
     startup = "waiting";
-    if (wokeDuringRead && !document.hidden) return void start();
-    storageFailure(error);
-    content.replaceChildren(button("Retry", () => void start(), "primary"));
+    if (document.hidden) return;
+    if (wokeDuringRead) return void start();
+    if (attempt < startupDelays.length) {
+      startupTimer = setTimeout(() => void start(attempt + 1), startupDelays[attempt]);
+      return;
+    }
+    const reason = error instanceof Error ? error.message : error;
+    if (reason === "protected-data-unavailable") {
+      startupFailure("Waiting for device storage", "PwrAgent will try again when iOS makes storage available.");
+    } else {
+      startupFailure("Couldn’t load your computers", "PwrAgent couldn’t read device storage. No changes were made.");
+    }
     return;
   }
   if (document.hidden) {
     startup = "waiting";
+    return;
+  }
+  try {
+    computers = savedComputers(value);
+  } catch {
+    startupFailure("Couldn’t load your computers", "The saved list has an unexpected format. No changes were made.");
     return;
   }
   startup = "ready";
@@ -1741,7 +1768,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 
 document.addEventListener("visibilitychange", () => {
   if (startup !== "ready") {
-    if (!document.hidden) window.storageAvailable();
+    if (document.hidden) clearTimeout(startupTimer);
+    else window.storageAvailable();
     return;
   }
   // The system sign-in sheet can briefly background the bundled page.
