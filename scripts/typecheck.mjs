@@ -7,7 +7,7 @@ import { invalidateTypecheckCaches } from "./typecheck-cache.mjs";
 const repositoryRoot = fileURLToPath(new URL("../", import.meta.url));
 const compiler = fileURLToPath(new URL("../node_modules/typescript-native/bin/tsc", import.meta.url));
 const options = process.argv.slice(2);
-const scope = ["--desktop", "--package"].includes(options[0]) ? options.shift() : undefined;
+const scope = ["--desktop", "--package", "--combined-tests"].includes(options[0]) ? options.shift() : undefined;
 
 function enabledOption(...names) {
   const index = options.findLastIndex((option) => names.includes(option.toLowerCase()));
@@ -15,7 +15,7 @@ function enabledOption(...names) {
 }
 
 const watch = enabledOption("--watch", "-w");
-if (watch && !scope) {
+if (watch && (!scope || scope === "--combined-tests")) {
   process.stderr.write("Workspace typecheck does not support watch mode. Use pnpm --filter @pwragent/desktop typecheck --watch for desktop.\n");
   process.exit(1);
 }
@@ -29,26 +29,24 @@ const localBudget = resolveLocalCpuBudget({ cwd: repositoryRoot });
 const budgetLimit = localBudget ? Math.min(4, localBudget.units) : 4;
 const compilerEnv = { ...process.env, GOMAXPROCS: process.env.GOMAXPROCS ?? String(budgetLimit) };
 const lowMemory = totalmem() < 32 * 1024 ** 3;
-const defaultCheckers = String(budgetLimit);
 const desktopCheckers = String(Math.min(lowMemory ? 2 : 4, budgetLimit));
-const desktopTestEnv = lowMemory
-  ? { ...compilerEnv, GOMEMLIMIT: compilerEnv.GOMEMLIMIT ?? "4608MiB" }
+const desktopEnv = lowMemory
+  ? { ...compilerEnv, GOMEMLIMIT: compilerEnv.GOMEMLIMIT ?? (desktopWatch || scope === "--combined-tests" ? "4608MiB" : "3584MiB") }
   : compilerEnv;
 let projects;
 if (scope === "--package") {
-  projects = [{ config: "tsconfig.json", checkers: defaultCheckers, env: compilerEnv }];
+  projects = [{ config: "tsconfig.json", checkers: String(budgetLimit), env: compilerEnv }];
 } else if (desktopWatch) {
-  projects = [{ config: "apps/desktop/tsconfig.json", checkers: desktopCheckers, env: desktopTestEnv }];
+  projects = [{ config: "apps/desktop/tsconfig.json", checkers: desktopCheckers, env: desktopEnv }];
 } else {
+  const splitTests = ["tests-backends", "tests-integrations", "tests-threads", "tests-other", "tests-tools"];
+  const split = lowMemory && scope !== "--combined-tests";
+  const tests = enabledOption("--clean") ? ["tests", ...splitTests] : split ? splitTests : ["tests"];
   projects = [
-    {
-      config: scope === "--desktop" ? "apps/desktop/tsconfig.production.json" : "tsconfig.typecheck.json",
-      checkers: defaultCheckers,
-      env: compilerEnv,
-    },
-    { config: "apps/desktop/tsconfig.tests.json", checkers: desktopCheckers, env: desktopTestEnv },
-    { config: "apps/desktop/tsconfig.renderer.json", checkers: defaultCheckers, env: compilerEnv },
-  ];
+    scope === "--desktop" ? "apps/desktop/tsconfig.production.json" : "tsconfig.typecheck.json",
+    ...tests.map((name) => `apps/desktop/tsconfig.${name}.json`),
+    "apps/desktop/tsconfig.renderer.json",
+  ].map((config) => ({ config, checkers: desktopCheckers, env: desktopEnv }));
 }
 
 const cwd = scope === "--package" ? process.cwd() : repositoryRoot;

@@ -1,3 +1,4 @@
+import { ThreadTurnQueueDispatchDeferred } from "@pwragent/owner-core/thread-turn-queue";
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
 import { AcpAssistantReply, AcpAssistantTextError, acpAssistantTextError } from "./acp-assistant-text-error.js";
 import { readAcpClientInfo } from "./acp-client-info.js";
@@ -88,6 +89,7 @@ export async function runAcpEphemeralPrompt(
   let refusedRequests = 0;
   let tokenUsage: AcpTokenUsage | undefined;
   let usageModel: string | undefined;
+  let submitted = false;
   let collecting = false;
   const reply = new AcpAssistantReply();
   // Set once the race is lost, so a late `session/new` goes no further.
@@ -213,6 +215,7 @@ export async function runAcpEphemeralPrompt(
     if (request.allowPrompt?.(model) === false) {
       throw new AcpEphemeralPromptError("stopped", "The helper provider was disabled.");
     }
+    submitted = true;
     collecting = true;
     const prompted = asRecord(await transport.request(
       "session/prompt",
@@ -261,6 +264,7 @@ export async function runAcpEphemeralPrompt(
     }
     if (
       error instanceof AcpEphemeralPromptError
+      || (!submitted && error instanceof ThreadTurnQueueDispatchDeferred)
       || error instanceof AcpQuotaRpcError
       || error instanceof AcpAssistantTextError
     ) throw error;

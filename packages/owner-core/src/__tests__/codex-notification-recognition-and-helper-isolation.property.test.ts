@@ -902,3 +902,37 @@ describe("Codex notification recognition and helper-thread isolation", () => {
     }
   });
 });
+
+const activityIds = [
+  ...["threadId", "thread_id", "conversationId", "conversation_id"].map(key => ({ [key]: "helper" })),
+  ...["thread", "session"].flatMap(name => ["id", "threadId", "thread_id", "conversationId"]
+    .map(key => ({ [name]: { [key]: "helper" } }))),
+];
+it.each(["overload", "unrelated", ...activityIds])(
+  "requires matched ingress evidence for an exact helper retry (%j)", async scenario => {
+    const fake = createFakeCodexClient(method => {
+      switch (method) {
+        case "model/list": return { data: [{ id: "gpt-5.4-mini", supportedReasoningEfforts: [{ reasoningEffort: "low" }] }] };
+        case "config/read": return { config: { mcp_servers: {} } };
+        case "thread/start": return { thread: { id: "helper", cwd: "/tmp/helper" }, instructionSources: [] };
+        case "mcpServerStatus/list": return { data: [], nextCursor: null };
+        case "turn/start":
+          if (typeof scenario === "object") {
+            fake.emitServerMessage({ method: "turn/started", params: { ...scenario, turn: { id: "accepted" } } });
+          }
+          throw Object.assign(Error("Server overloaded; retry later."), { code: scenario === "unrelated" ? -32603 : -32001 });
+        default: return {};
+      }
+    });
+    try {
+      const call = fake.client.generateStructuredObject({
+        helper: "automation_prompts", model: "gpt-5.4-mini", requireExactModel: true, disableExecution: true,
+        prompt: "Answer", schema: { type: "object" }, isMatch: (value): value is Record<string, unknown> => !!value,
+      });
+      if (scenario === "overload") await expect(call).rejects.toMatchObject({ reason: "overloaded" });
+      else await expect(call).resolves.toMatchObject({ status: "failed" });
+    } finally {
+      await fake.client.close();
+    }
+  },
+);

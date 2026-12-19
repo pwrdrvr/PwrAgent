@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   FactoryWorkflowCompletedStep,
@@ -66,6 +67,13 @@ function serializeRunPayload(run: FactoryWorkflowRun) {
       ...(entry.headOid ? { headOid: entry.headOid } : {}),
       ...(entry.badge ? { badge: entry.badge.slice(0, 32) } : {}),
       ...(entry.detail ? { detail: entry.detail.slice(0, 160) } : {}),
+      ...(entry.attempt ? { attempt: {
+        role: entry.attempt.role,
+        turnId: entry.attempt.turnId,
+        model: entry.attempt.model,
+        reasoningEffort: entry.attempt.reasoningEffort,
+        reservedUsd: entry.attempt.reservedUsd,
+      } } : {}),
     })))
     : null;
   return {
@@ -76,6 +84,8 @@ function serializeRunPayload(run: FactoryWorkflowRun) {
       ? JSON.stringify({
         stepId: run.failed.stepId,
         ...(run.failed.headOid ? { headOid: run.failed.headOid } : {}),
+        ...(run.failed.baseOid ? { baseOid: run.failed.baseOid } : {}),
+        ...(run.failed.policyKey ? { policyKey: run.failed.policyKey } : {}),
         reason: run.failed.reason.slice(0, 240),
         at: run.failed.at,
       })
@@ -118,6 +128,14 @@ export class SqliteFactoryWorkflowRunStore {
         LIMIT ?`,
     ).all(bounded) as WorkflowRunRow[];
     return rows.map(rowToRun);
+  }
+
+  /** Compare the entire observed row, including holds. Millisecond timestamps can tie. */
+  compareAndSet(expected: FactoryWorkflowRun | undefined, next: FactoryWorkflowRun): boolean {
+    return this.db.raw.transaction(() => {
+      if (!isDeepStrictEqual(this.get(next.backend, next.threadId), expected)) return false;
+      return this.upsert(next).changed;
+    }).immediate();
   }
 
   upsert(run: FactoryWorkflowRun): { changed: boolean; run: FactoryWorkflowRun } {

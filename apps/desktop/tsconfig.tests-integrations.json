@@ -1,0 +1,23 @@
+{
+  "extends": "./tsconfig.tests.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "ES2024.Promise", "DOM", "DOM.Iterable"],
+    "tsBuildInfoFile": "node_modules/.cache/pwragent-typecheck/tests-integrations.tsbuildinfo"
+  },
+  "include": [
+    "src/**/*.d.ts",
+    "src/test-setup/**/*",
+    "src/main/__tests__/desktop-*.ts",
+    "src/main/__tests__/discord-*.ts",
+    "src/main/__tests__/factory-*.ts",
+    "src/main/__tests__/federated-*.ts",
+    "src/main/__tests__/federation-*.ts",
+    "src/main/__tests__/messaging-*.ts",
+    "src/main/__tests__/outpost-*.ts",
+    "src/main/__tests__/project-*.ts",
+    "src/main/__tests__/pwf3-*.ts",
+    "src/main/__tests__/remote-*.ts",
+    "src/main/__tests__/slack-*.ts",
+    "src/main/__tests__/telegram-*.ts"
+  ]
+}

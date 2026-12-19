@@ -197,6 +197,16 @@ export class FederationServices {
     return [...holders];
   }
 
+  /** Revalidate the exact grant without extending its lifetime. */
+  ownsLease(peerId: string, leaseId: string, serviceId: string, port: number): boolean {
+    if (!this.options.allowForwarding()) {
+      this.revokeForwards();
+      return false;
+    }
+    const lease = this.liveLease(peerId, leaseId);
+    return lease?.service.serviceId === serviceId && lease.service.port === port;
+  }
+
   renew(peerId: string, leaseId: string): void {
     this.getLease(peerId, leaseId).expiresAt = this.now() + SERVICE_LEASE_MS;
   }
@@ -434,11 +444,16 @@ export class FederationServices {
     this.revokeForwards();
     throw new Error("Port forwarding is disabled on the owning machine. Enable Allow port forwarding in its Federation settings.");
   }
+  private liveLease(peerId: string, leaseId: string): Lease | undefined {
+    const lease = this.leases.get(id(leaseId));
+    const now = this.now();
+    if (lease && lease.peerId === peerId && lease.expiresAt > now
+      && (this.services.get(lease.service.serviceId)?.expiresAt ?? 0) > now) return lease;
+  }
   private getLease(peerId: string, leaseId: string): Lease {
     this.assertForwardingAllowed();
-    const lease = this.leases.get(id(leaseId));
-    if (!lease || lease.peerId !== peerId || lease.expiresAt <= this.now()
-      || (this.services.get(lease.service.serviceId)?.expiresAt ?? 0) <= this.now()) throw new Error("Service forwarding permission expired or was revoked.");
+    const lease = this.liveLease(peerId, leaseId);
+    if (!lease) throw new Error("Service forwarding permission expired or was revoked.");
     return lease;
   }
   private getStream(peerId: string, streamId: string): Stream {

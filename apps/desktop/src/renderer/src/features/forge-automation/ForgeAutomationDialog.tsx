@@ -13,6 +13,8 @@ import {
   type ProjectHeldWakeup,
   type ProjectMergeBuildWatches,
 } from "@pwragent/shared/project-forge-automation";
+import type { DesktopApi } from "../../lib/desktop-api";
+import { ForgeRoutingSummary } from "./ForgeRoutingSummary";
 import { CloseIcon } from "../../icons/CloseIcon";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { SegmentedControl } from "../settings/SettingsLayout";
@@ -20,6 +22,7 @@ import { formatForgeAutomationTime, formatHeldWakeupCount } from "./forge-automa
 
 export type ForgeAutomationDialogProps = {
   projectLabel: string;
+  routing?: { desktopApi: DesktopApi; project: string };
   /** The project's forge repository, else its path. */
   projectDetail?: string;
   /** What the owner stored. Absent means the defaults. */
@@ -189,6 +192,8 @@ export function ForgeAutomationDialog(props: ForgeAutomationDialogProps) {
         <p id={descriptionId} className="forge-automation-dialog__lede">
           What this project's pull requests may do to its threads. Your own messages and messaging apps are never blocked.
         </p>
+        {props.routing ? <ForgeRoutingSummary {...props.routing} fixed blocked={busy || unsaved} onLeave={props.onCancel} />
+          : <p className="forge-automation-dialog__hint">Routing unavailable. Open this project on its owner.</p>}
         {props.onOpenWorkflows && (
           <div className="forge-automation-dialog__group">
             <button className="button button--secondary" type="button"

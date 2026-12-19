@@ -15,6 +15,48 @@ const FACTORY_VIEWPORT_MATRIX: ReadonlyArray<{ label: string; width: number; hei
   { label: "min-420", width: 420, height: 760 },
 ];
 
+test("PR Late keeps operator controls reachable with partial ownership at minimum and wide widths", async ({ page }) => {
+  await page.setViewportSize({ width: 420, height: 760 });
+  await page.goto("/factory-v3-1.html?pr-late");
+  await page.getByTestId("factory-scope").click();
+  await page.getByRole("button", { name: "PR Late setup" }).click();
+  const dialog = page.getByRole("dialog", { name: "PR Late setup" });
+  await dialog.getByRole("button", { name: "Autopilot controls" }).click();
+  await page.getByTestId("factory-policy-slideover").getByRole("button", { name: "PR Late setup" }).click();
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("factory-scope")).toBeFocused({ timeout: 1500 });
+  await page.getByTestId("factory-scope").click();
+  await page.getByRole("button", { name: "PR Late setup" }).click();
+  await dialog.getByRole("button", { name: "Edit PR Late" }).click();
+  const preview = dialog.getByRole("button", { name: "Preview changes" });
+  for (const theme of ["light", "dark"] as const) {
+    await page.evaluate((value) => window.factoryInvariants!.setTheme(value), theme);
+    for (const width of [420, 1440]) {
+      await page.setViewportSize({ width, height: 760 });
+      await preview.scrollIntoViewIfNeeded();
+      await page.evaluate(() => window.factoryInvariants!.waitSettled());
+      const result = await page.evaluate(() => window.factoryInvariants!.checkSurface({
+        rootSelector: ".factory-slideover", surface: "PR Late",
+      }));
+      expect(result.stats.checkedControls).toBeGreaterThan(4);
+      expect(result.stats.hitTestedControls).toBeGreaterThan(1);
+      expect(result.violations).toEqual([]);
+    }
+    const audit = await runAxeAudit(page, ".factory-slideover");
+    expect(audit.violations).toEqual([]);
+  }
+  await preview.click();
+  await expect(dialog.getByRole("button", { name: "Preview again" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  const prompt = page.getByRole("alertdialog");
+  await expect(prompt).toContainText("preview");
+  await expect(prompt.getByRole("button", { name: "Save changes" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(prompt).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Preview again" })).toBeFocused();
+});
+
 test("Linux Factory title bar keeps its label and controls clear at minimum width", async ({ page }) => {
   await page.setViewportSize({ width: 420, height: 760 });
   await page.goto("/factory-v3-1.html?platform=linux&voice=connecting&autopilot=semi-auto");

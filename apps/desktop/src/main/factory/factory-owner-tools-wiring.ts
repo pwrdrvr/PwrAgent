@@ -3,8 +3,8 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import { landingRisk } from "@pwragent/shared/factory-landing-risk";
-import { readyDecisionProviders } from "@pwragent/shared/decision-models";
+import { selectFactoryDecisionRoute, type FactoryRiskAutomation } from "@pwragent/shared/factory-landing-risk";
+import { readyDecisionProviders, resolveDecisionModelSettings } from "@pwragent/shared/decision-models";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { isAtlassianMcpConnection } from "@pwragent/shared/atlassian-mcp";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
@@ -19,7 +19,6 @@ import { mergeFactoryGithubHead } from "./factory-pull-request-actions";
 import { getDesktopConfigStore } from "../settings/desktop-settings-singleton";
 import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-storage";
 import { dedupeProjectSkills } from "@pwragent/shared/factory-workflow";
-import { registeredFactoryProject } from "./factory-local-authority";
 import { readFactoryRepoSkills } from "./factory-local-threads";
 import type { FactoryDeliveryLoopRuntime } from "./factory-delivery-loop-runtime";
 import type { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
@@ -38,13 +37,14 @@ import type { FactoryAutopilotLanding } from "./factory-autopilot-landing";
 import { evaluateProjectAutopilotGuards } from "./factory-autopilot-landing";
 import {
   fetchGithubPrLiveSnapshot,
-  mapFactoryPrAssessmentToJevOverrides,
   parseGithubRepositorySlug,
 } from "./factory-autopilot-live-pr";
+import { createFactoryRiskAssessor, type FactoryRiskPorts } from "./factory-risk-assessment";
 import type { FactoryAutopilotRuntime } from "./factory-autopilot-runtime";
 import {
   createFactoryConditionalMergeCoordinator,
   type ConditionalMergeCoordinator,
+  type ConditionalMergeCoordinatorPorts,
 } from "./factory-conditional-merge-coordinator";
 import type { EvaluateFactoryReviewCoverage } from "./factory-review-coverage-runtime";
 
@@ -58,9 +58,16 @@ export interface WireOwnerFactoryToolsOptions {
   federationRuntime: DesktopFederationRuntime;
   decisionHandler: Pick<OpenAIDecisionsService, "invokeFactoryAssessment">;
   factoryAutopilot?: FactoryAutopilotRuntime;
+  readPublicationAuthority?: ConditionalMergeCoordinatorPorts["readPublicationAuthority"];
+  factoryLeaseHeld?: () => boolean;
   getDeliveryLoop?: () => FactoryDeliveryLoopRuntime | undefined;
   mcpGateway?: Pick<McpConnectionGatewayService, "peekConnectionDiscovery">;
   factoryAutopilotLanding?: FactoryAutopilotLanding;
+  readRiskAutomation?: (projectKey: string, threadRef: string) =>
+    Promise<(FactoryRiskAutomation & { planDigest: string; dailySpendUsd: number }) | undefined>;
+  reserveSpend?: (request: {
+    projectKey: string; threadRef: string; claimId: string; planDigest: string; maxUsd: number; kind: "decision";
+  }) => Promise<(actualUsd: number) => Promise<void>>;
   evaluateReviewCoverage?: EvaluateFactoryReviewCoverage;
   recordTerminalPrLifecycle: (prUrl: string, lifecycle: "closed" | "merged") => void;
   ownerSubscriptions: Set<() => void>;
@@ -283,18 +290,77 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       : { status: "scheduled", pendingReviewId: submitted.pendingReviewId };
   };
 
-  const resolveDecisionAuthority = async () => {
-    const readiness = await readDecisionProvidersReadiness(settings);
-    const ready = readyDecisionProviders(readiness);
-    const provider = ready.includes("jev") ? "jev" as const : ready.includes("openai") ? "openai" as const : undefined;
-    if (!provider) return undefined;
-    const model = provider === "jev" ? "jev-latest" : "gpt-4o-mini";
+  const readLivePrSnapshot: NonNullable<FactoryRiskPorts["readLivePrSnapshot"]> = async ({ repository, prNumber, includePatch }) => {
+    if (!settings.isForgeEnabled("github")) return undefined;
+    return await fetchGithubPrLiveSnapshot({
+      requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
+      repository,
+      prNumber,
+      includePatch,
+    });
+  };
+
+  const resolveDecisionAuthority: FactoryRiskPorts["resolveDecisionAuthority"] = async (projectKey, threadRef, claimId) => {
+    const { readRiskAutomation, reserveSpend } = options;
+    if (!readRiskAutomation || !reserveSpend) return undefined;
+    const automation = await readRiskAutomation(projectKey, threadRef);
+    if (!automation?.planDigest) return undefined;
+    const ready = readyDecisionProviders(await readDecisionProvidersReadiness(settings));
+    const route = selectFactoryDecisionRoute({
+      ...automation,
+      // Revalidate the enrolled route against the authorized limit. Only a
+      // new invocation needs room for another reservation in today's balance.
+      spendUsd: automation.dailySpendUsd,
+      jevModel: ready.includes("jev") ? resolveDecisionModelSettings(settings.resolveDecisionModelSettings()).jevModel : undefined,
+      openaiReady: ready.includes("openai"),
+    });
+    if ("hold" in route) return route;
+    const expectedApiKeyId = route.provider === "jev"
+      ? settings.resolveDecisionModelSettings().jev?.apiKeyId
+      : settings.resolveOpenAIDecisionsSettings().apiKeyId;
+    if (!expectedApiKeyId) return { hold: "Bind the selected decision provider to the authorized account." };
+    const { planDigest } = automation;
+    let settle: ((actualUsd: number) => Promise<void>) | undefined;
+    let previouslyClaimed = false;
     return {
-      provider,
-      model,
-      prepareDispatch: async () => () => {},
+      ...route,
+      expectedApiKeyId,
+      planDigest,
+      remainingUsd: automation.spendUsd,
+      reserved: () => Boolean(settle),
+      previouslyClaimed: () => previouslyClaimed,
+      prepareDispatch: async () => {
+        // The Decisions service checks the actual wire model before admission.
+        const current = await readRiskAutomation(projectKey, threadRef);
+        if (!current || current.planDigest !== planDigest || current.models?.decision !== route.model
+          || !(current.spendUsd > 0) || current.spendUsd < route.maxUsd
+          || route.provider === "jev" && current.jevMaxUsd !== route.maxUsd) throw new Error("Decision authority changed.");
+        try {
+          settle = await reserveSpend({
+            projectKey, threadRef, planDigest, kind: "decision", claimId: `${claimId}:${planDigest}`, maxUsd: route.maxUsd,
+          });
+        } catch (error) {
+          previouslyClaimed = error instanceof Error && error.message === "Factory charge already claimed";
+          throw error;
+        }
+        return () => {};
+      },
+      settle: async (actualUsd) => {
+        if (!settle) throw new Error("Missing Factory decision reservation.");
+        await settle(actualUsd);
+      },
     };
   };
+  const riskPorts: FactoryRiskPorts = {
+    readLivePrSnapshot,
+    resolveDecisionAuthority,
+    invokeFactoryAssessment: (caller, authority, input) =>
+      decisionHandler.invokeFactoryAssessment(
+        { backend: isAppServerBackendKind(caller.backend) ? caller.backend : "codex", threadId: caller.threadId },
+        authority, input, AbortSignal.timeout(45_000),
+      ),
+  };
+  const assessRisk = createFactoryRiskAssessor(riskPorts);
 
   const readThreadReviewsForPr = (params: {
     repository: string;
@@ -374,16 +440,18 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
     return { merged: true, queued: false, summary: result.summary };
   };
 
-  const assessmentCache = new Map<string, {
-    impact?: "limited" | "disruptive" | "severe" | "unknown";
-    jevOverrides?: ReturnType<typeof mapFactoryPrAssessmentToJevOverrides>;
-  }>();
-  const MAX_ASSESSMENT_CACHE_ENTRIES = 200;
-
   const conditionalMerge = factoryAutopilot
     ? createFactoryConditionalMergeCoordinator(factoryAutopilot.engine, {
-        readPolicy: async (projectKey) => (await factoryAutopilot.readPolicy(projectKey)).policy,
-        readGuards: (run) => evaluateProjectAutopilotGuards({
+        readPublicationAuthority: options.readPublicationAuthority,
+        readPolicy: async (projectKey) => {
+          const { policy, warnings } = await factoryAutopilot.readPolicy(projectKey);
+          if (warnings?.length) throw new Error("Resolve Factory policy warnings before automatic merge.");
+          return policy;
+        },
+        readGuards: (run, observation) => evaluateProjectAutopilotGuards({
+          baseBranch: observation.baseBranch,
+          labels: observation.labels,
+          threadBackend: run.conditionalMergeGate?.threadBackend,
           projectKey: run.projectKey,
           repository: run.repository,
           prUrl: run.prUrl,
@@ -395,9 +463,10 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
                 requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
                 repository: gate.repository,
                 prNumber: gate.prNumber,
+                includePatch: true,
               }).catch(() => undefined)
             : undefined;
-          const headOid = (live?.headOid ?? gate.targetHeadOid ?? gate.initialHeadOid)?.toLowerCase();
+          const headOid = live?.headOid?.toLowerCase();
           const [owner = "", repo = ""] = gate.repository.split("/");
           let projection = owner && repo
             ? await service.readFactoryProject({
@@ -406,17 +475,18 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
                 refresh: true,
               }).catch(() => undefined)
             : undefined;
-          let prRow = projection?.pullRequests.find((entry) => entry.number === gate.prNumber);
-          if (!prRow && projection?.selected?.kind !== "observed" && projection?.repository.id && repo) {
+          // Inventory rollups can be green while a queued workflow has no check runs yet.
+          if (projection?.repository.id && repo) {
             projection = await service.readFactoryProject({
               projectKey: gate.projectKey,
               repository: repo,
               refresh: true,
               selection: { repositoryId: projection.repository.id, number: gate.prNumber },
-            }).catch(() => projection);
-            prRow = projection?.pullRequests.find((entry) => entry.number === gate.prNumber);
+            }).catch(() => undefined);
           }
-          const selectedEvidence = projection?.selected?.kind === "observed" ? projection.selected.evidence : undefined;
+          const prRow = projection?.pullRequests.find((entry) => entry.number === gate.prNumber);
+          const selectedEvidence = projection?.selected?.kind === "observed"
+            && projection.selected.evidence.pullRequest.number === gate.prNumber ? projection.selected.evidence : undefined;
           const selectedHead = selectedEvidence?.revision?.headOid?.toLowerCase();
           const prRowHead = prRow?.revision?.headOid?.toLowerCase();
           const mapEvidenceCi = (
@@ -430,7 +500,8 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
           let checksState: "passed" | "failed" | "pending" | "absent" | "conflict" | undefined;
           let checksHeadOid: string | undefined;
           if (selectedEvidence && selectedHead && (!headOid || selectedHead === headOid)) {
-            checksState = mapEvidenceCi(selectedEvidence.ci);
+            checksState = selectedEvidence.ci === "inconclusive" && selectedEvidence.completeHeadRollup && live?.checksPassedAtHead
+              ? "passed" : mapEvidenceCi(selectedEvidence.ci);
             checksHeadOid = selectedHead;
           } else if (prRow?.activity?.checks && prRowHead) {
             checksState = prRow.activity.checks;
@@ -456,8 +527,8 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
           const turnDone = gate.status === "waiting_review_and_ci" || turnOutcomeOverride === "completed";
           const liveReviewRunning = prRow?.localState?.managedReview === "running"
             || hasLiveReviewForPr(gate.repository, gate.prNumber);
-          const agentRunning = !turnDone || Boolean(prRow?.localState?.agentRunning);
-          const baseOid = (live?.baseOid ?? prRow?.revision?.baseOid ?? selectedEvidence?.revision?.baseOid)?.toLowerCase();
+          const agentRunning = !turnDone ? true : prRow?.localState?.agentRunning;
+          const baseOid = live?.baseOid?.toLowerCase();
           const projectDir = await resolveProjectDirForCoverage(gate.projectKey);
           const coverageResolution = await resolveFactoryPrReviewCoverage({
             repository: gate.repository,
@@ -468,10 +539,8 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
             baseSha: baseOid,
             reviews,
             run,
-            githubApprovals: (live?.humanApprovals ?? []).map((approval) => ({
-              state: "APPROVED",
-              commitOid: approval.commitOid,
-            })),
+            // A GitHub approval fills a human seat. It cannot replace independent review.
+            githubApprovals: [],
             linkedThreads,
             agentRunning: agentRunning || liveReviewRunning,
             liveReviewRunning,
@@ -484,13 +553,23 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
                 }
               : undefined,
             waitForModel: true,
-            evaluateReviewCoverage,
+            evaluateReviewCoverage: gate.publication ? undefined : evaluateReviewCoverage,
           });
-          const coversHead = !liveReviewRunning && coverageResolution.coversCurrentHead;
-          const openBlockers = coverageResolution.openBlockers;
+          const reviewedHeadOid = gate.publication && baseOid && gate.publishedBaseOid === baseOid
+            ? gate.reviewedHeadOid : undefined;
+          const exactReview = coverageResolution.settledReviews.some((review) =>
+            review.status === "handled" && review.openFindings === 0 && review.headCommit === headOid,
+          ) || (run.review.settled && run.review.lastReviewedHeadOid === headOid);
+          const coversHead = Boolean(headOid) && !liveReviewRunning && !reviews.some((review) =>
+            review.couldNotRun && review.context?.headCommit?.toLowerCase() === headOid && review.status === "open",
+          ) && (gate.publication
+            ? reviewedHeadOid === headOid || exactReview
+            : coverageResolution.coversCurrentHead);
+          const openBlockers = coverageResolution.openBlockers
+            + Math.max(run.review.pendingComments?.length ?? 0, live?.reviewComments.length ?? 0);
 
-          const lifecycle = live?.lifecycle ?? prRow?.lifecycle ?? selectedEvidence?.pullRequest.lifecycle;
-          const draft = live?.draft ?? prRow?.draft ?? selectedEvidence?.pullRequest.draft;
+          const lifecycle = live?.lifecycle;
+          const draft = live?.draft;
           const checksReadyForAssessment = Boolean(headOid) && checksHeadOid === headOid && checksState === "passed";
           const readyForRiskAssessment =
             turnDone
@@ -501,93 +580,44 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
             && openBlockers === 0
             && checksReadyForAssessment;
 
-          let assessmentImpact: "limited" | "disruptive" | "severe" | "unknown" | undefined;
-          let jevOverrides;
-          if (readyForRiskAssessment && headOid && live?.baseOid) {
-            const cacheKey = `${gate.id}:${headOid}`;
-            const cached = assessmentCache.get(cacheKey);
-            if (cached) {
-              assessmentImpact = cached.impact;
-              jevOverrides = cached.jevOverrides;
-            } else {
-              const authority = await resolveDecisionAuthority();
-              if (authority) {
-                try {
-                  const callerBackend: AppServerBackendKind = isAppServerBackendKind(gate.threadBackend)
-                    ? gate.threadBackend
-                    : "codex";
-                  const raw = await decisionHandler.invokeFactoryAssessment(
-                    { backend: callerBackend, threadId: gate.threadId },
-                    authority,
-                    {
-                      pullRequest: gate.prUrl,
-                      headSha: headOid,
-                      baseSha: live.baseOid,
-                      outcome: `Conditional merge verification for ${gate.repository}#${gate.prNumber}`,
-                      change: `Changed files (${live.changedFiles.length}): ${live.changedFiles.slice(0, 40).join(", ") || "none listed"}`,
-                      evidence: [],
-                    },
-                    AbortSignal.timeout(45_000),
-                  );
-                  const answers = (raw.answers ?? raw.result ?? raw) as Record<string, unknown>;
-                  const rawImpact = typeof answers.impact === "string"
-                    ? answers.impact
-                    : typeof (answers.impact as { value?: unknown } | undefined)?.value === "string"
-                      ? String((answers.impact as { value?: unknown }).value)
-                      : undefined;
-                  if (
-                    rawImpact === "limited"
-                    || rawImpact === "disruptive"
-                    || rawImpact === "severe"
-                    || rawImpact === "unknown"
-                  ) {
-                    assessmentImpact = rawImpact;
-                  }
-                  jevOverrides = mapFactoryPrAssessmentToJevOverrides(raw);
-                  if (assessmentCache.size >= MAX_ASSESSMENT_CACHE_ENTRIES) {
-                    const oldest = assessmentCache.keys().next().value;
-                    if (oldest !== undefined) assessmentCache.delete(oldest);
-                  }
-                  assessmentCache.set(cacheKey, { impact: assessmentImpact, jevOverrides });
-                } catch {
-                  // Fall back to deterministic landingRisk + policy evaluation.
-                }
-              }
-            }
-          }
-          const changedFiles = live?.changedFiles ?? [];
-          const risk = landingRisk(
-            {
-              files: changedFiles.map((filePath) => ({ path: filePath, additions: 0, deletions: 0 })),
-              truncated: false,
-              additions: 0,
-              deletions: 0,
-              changedFiles: changedFiles.length,
-              visualProof: false,
-            },
-            undefined,
-            checksState === "passed",
-            jevOverrides,
-          );
-          const filledHumanSeats = headOid
-            ? new Set((live?.humanApprovals ?? []).filter((a) => a.commitOid.toLowerCase() === headOid).map((a) => a.actor.toLowerCase())).size
-            : 0;
+          const { assessment, changedFiles, decision } = await assessRisk({
+            projectKey: gate.projectKey, repository: gate.repository, prNumber: gate.prNumber, prUrl: gate.prUrl,
+            threadRef: gate.threadRef, caller: { backend: gate.threadBackend, threadId: gate.threadId },
+            policy: (await factoryAutopilot.readPolicy(gate.projectKey)).policy,
+            live, run, evidence: selectedEvidence,
+            reviewedHeadOid,
+            reviewCoverage: coverageResolution.coverage,
+            coverageAnchorReviewId: coverageResolution.coverageAnchorReviewId,
+            settledReviews: coverageResolution.settledReviews,
+            ready: readyForRiskAssessment && !agentRunning,
+          });
+          // Keep the GitHub response schemas and Zod out of headless startup.
+          const requirements = headOid && baseOid && readyForRiskAssessment
+            ? await import("./factory-merge-requirements")
+              .then(({ readFactoryMergeRequirements }) => readFactoryMergeRequirements({
+                repository: gate.repository, prNumber: gate.prNumber, headOid, baseOid,
+                requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
+              }))
+              .catch(() => ({ requirementsError: "Unable to verify required checks, repository rules or approvals. Check GitHub access and refresh the PR." }))
+            : undefined;
           return {
             lifecycle,
             draft,
             headOid,
             checksHeadOid,
             checksState,
-            mergeableState: live?.mergeableState ?? prRow?.localState?.mergeable,
+            mergeableState: live?.mergeableState,
             reviewDecision: live?.reviewDecision ?? prRow?.activity?.review,
             independentReviewCoversHead: coversHead,
             openReviewBlockers: openBlockers,
             liveReviewRunning,
-            agentRunning: !liveReviewRunning && agentRunning,
+            agentRunning,
             changedFiles,
-            assessmentImpact,
-            riskBand: risk.range.bands[1],
-            filledHumanSeats,
+            assessment,
+            baseOid,
+            assessmentImpact: decision?.answers.impact,
+            riskBand: assessment.band,
+            ...requirements,
           };
         },
         triggerIndependentReview: async (gate) => {
@@ -603,7 +633,35 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
           });
           return true;
         },
-        mergePullRequest,
+        mergePullRequest: async ({ gate, headOid, method, revalidate, assertCurrent }) => {
+          const repo = parseGithubRepositorySlug(gate.repository);
+          if (!repo || !isAppServerBackendKind(gate.threadBackend)) throw new Error("Unknown merge target or thread backend.");
+          const assertTarget = (url: string) => {
+            assertCurrent();
+            if (url.toLowerCase() !== `https://github.com/${gate.repository}/pull/${gate.prNumber}`.toLowerCase()
+              || !settings.isForgeEnabled("github") || (gate.publication && !options.factoryLeaseHeld?.())) {
+              throw new Error("Merge target, GitHub access or Factory ownership changed.");
+            }
+          };
+          assertTarget(gate.prUrl);
+          const assertAllowed = await registry.prepareFactoryStandingForgePolicy(gate.threadId, repo, "approve_merge", gate.threadBackend);
+          assertAllowed();
+          const result = await mergeFactoryGithubHead(gate.prUrl, headOid, method, assertTarget, async (url) => {
+            const latest = await revalidate();
+            assertTarget(url);
+            assertAllowed();
+            const guards = evaluateProjectAutopilotGuards({
+              projectKey: gate.projectKey, repository: gate.repository, prUrl: url,
+              threadId: gate.threadId, threadBackend: gate.threadBackend,
+              labels: latest.labels, baseBranch: latest.baseBranch,
+            });
+            if (guards.handsOff || guards.mergeHeld || guards.forgeAutomationPaused) {
+              throw new Error("An operator hold or Forge Automation rule prevents merging.");
+            }
+          });
+          if (!result.queued) recordTerminalPrLifecycle(gate.prUrl, "merged");
+          return { merged: !result.queued, queued: result.queued, summary: result.summary };
+        },
         raiseDecisionTodo: async ({ gate, violationKind, reason, targetHeadOid }) => {
           const todoService = getThreadTodoService();
           const backend: AppServerBackendKind = isAppServerBackendKind(gate.threadBackend) ? gate.threadBackend : "codex";
@@ -655,14 +713,20 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
   const { getDeliveryLoop, mcpGateway } = options;
   const factoryHandler = createFactoryAgentToolsHandler({
     projectSetup: factoryAutopilot && getDeliveryLoop && mcpGateway ? {
-      readRegisteredPolicy: (projectKey) => factoryAutopilot.readPolicy(projectKey),
-      readLibrary: () => getDesktopConfigStore().read("factory").workflowLibrary ?? { workflows: [], snippets: [], assignments: {} },
-      saveAssignment: async (projectKey, assignment) => {
-        const saved = await settings.writeConfigPatchTargeted({ factory: { projectWorkflow: { projectKey, assignment } } });
-        return saved.values.factory.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
+      readRegisteredPolicy: (projectKey) => service.readFactorySetupProject(projectKey),
+      environment: (projectKey, origin) => service.readFactorySetupEnvironment(projectKey, origin),
+      authorizedAgent: async (caller) => {
+        if (!caller || !isAppServerBackendKind(caller.backend) || !caller.threadId) return false;
+        const activeTurnId = registry.getActiveTurnForThread(caller)?.turnId;
+        if (caller.backend === "codex" && (!activeTurnId || (caller.turnId && caller.turnId !== activeTurnId))) return false;
+        const grants = registry.assignedAgents?.store.tools(caller, { liveAssignment: true });
+        return (!grants || grants.includes("configure_factory_project_workflow"))
+          && await registry.resolveAgentCallerExecutionMode({ ...caller, turnId: caller.turnId ?? activeTurnId }) === "full-access"
+          && Boolean(await registry.getThreadAgentMetadata(caller));
       },
-      listSkills: async (projectKey) => {
-        const directory = await registeredFactoryProject(projectKey);
+      readLibrary: () => getDesktopConfigStore().read("factory").workflowLibrary ?? { workflows: [], snippets: [], assignments: {} },
+      saveAssignment: (projectKey, assignment, revision) => service.saveFactorySetupAssignment(projectKey, assignment, revision),
+      listSkills: async (_projectKey, directory) => {
         if (!directory) throw new Error("Select a tracked local Factory project.");
         return dedupeProjectSkills(await readFactoryRepoSkills(directory), []);
       },
@@ -753,14 +817,8 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       }
     },
     listAutopilotRuns: (projectKey) => factoryAutopilot ? factoryAutopilot.engine.listRuns(projectKey, 50) : [],
-    readLivePrSnapshot: async ({ repository, prNumber }) => {
-      if (!settings.isForgeEnabled("github")) return undefined;
-      return await fetchGithubPrLiveSnapshot({
-        requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
-        repository,
-        prNumber,
-      });
-    },
+    ...riskPorts,
+    assessRisk,
     readGithubCompare: async ({ repository, reviewedHeadSha, currentHeadSha }) => {
       if (!settings.isForgeEnabled("github")) return undefined;
       const slug = parseGithubRepositorySlug(repository);
@@ -773,26 +831,12 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
     readThreadReviewsForPr,
     hasLiveReviewForPr: ({ repository, prNumber }) => hasLiveReviewForPr(repository, prNumber),
     evaluateReviewCoverage,
-    resolveDecisionAuthority,
-    invokeFactoryAssessment: (caller, authority, input) =>
-      decisionHandler.invokeFactoryAssessment(
-        { backend: isAppServerBackendKind(caller.backend) ? caller.backend : "codex", threadId: caller.threadId },
-        authority,
-        input,
-        AbortSignal.timeout(60_000),
-      ),
     recordAssessedRisk: factoryAutopilotLanding
-      ? async ({ projectKey, runId, commitOid, projection, jevOverrides }) => {
-          const selected = projection.selected?.kind === "observed" ? projection.selected : undefined;
-          if (!selected?.change) return;
+      ? async ({ projectKey, runId, commitOid, change, assessment, risk, changedFiles }) => {
+          const run = factoryAutopilot?.engine.readRun(projectKey, runId);
+          if (!run || run.headOid !== commitOid || run.baseOid !== assessment.baseOid) return;
           await factoryAutopilotLanding.assessPullRequestRisk({
-            projectKey,
-            runId,
-            commitOid,
-            change: selected.change,
-            evidence: selected.evidence,
-            rollupPassed: selected.evidence.ci === "passed",
-            jevOverrides,
+            projectKey, runId, commitOid, change, assessed: { assessment, risk, changedFiles },
           });
         }
       : undefined,

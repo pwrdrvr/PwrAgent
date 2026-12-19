@@ -6,7 +6,7 @@ import type { ScriptAccess } from "@pwragent/owner-core/script-selection";
 import type { ScriptData, ScriptManifest } from "@pwragent/shared/scripts";
 import type { ScriptOperation } from "../agent-tools/pwragent-script-agent-tools";
 
-type ManagementOperation = Exclude<ScriptOperation, "script_run" | "script_runs" | "script_test">;
+type ManagementOperation = Exclude<ScriptOperation, "script_run" | "script_runs" | "script_test" | "script_action_list" | "script_action_call">;
 
 export function manageScript(
   registry: ScriptRegistry, operation: ManagementOperation, args: ScriptData, root: string | undefined, access: ScriptAccess,
@@ -65,12 +65,17 @@ export function cursorProject(
 // Bind the receipt to the verified publication, before a scheduler applies
 // its shorter deadline. Keep the runner and its single finish transaction.
 export function scriptRunStore(
-  store: ScriptStorePort, manifest: ScriptManifest, revision: string, merge?: ScriptCursorMerge,
+  store: ScriptStorePort, manifest: ScriptManifest, revision: string, merge?: ScriptCursorMerge, recovering = false,
+  session?: Pick<ScriptStorePort, "read" | "finish">,
 ): Pick<ScriptStorePort, "read" | "finish"> {
+  const target = session ?? store;
   return {
-    read: (scope, key) => store.read(scope, key),
+    read: (scope, key) => target.read(scope, key),
     finish(scope, record, changes) {
-      store.finish(scope, { ...record, revision, sourceHash: manifest.sourceHash }, changes, merge);
+      // A crash can follow history insertion but precede the graph checkpoint.
+      // Reconstruct only a missing receipt. History reads are capped at 100.
+      if (recovering && store.runs(scope).some(item => item.runId === record.runId)) return;
+      target.finish(scope, { ...record, revision, sourceHash: manifest.sourceHash }, changes, merge);
     },
   };
 }

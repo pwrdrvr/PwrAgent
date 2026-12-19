@@ -3425,6 +3425,42 @@ describe("ThreadView", () => {
     expect(screen.queryByLabelText("Env setup output")).not.toBeInTheDocument();
   });
 
+  it.each([undefined, "trusted-owner"])("ignores setup progress from another owner with the same thread key (%s)", (ownerId) => {
+    let setupProgress: Parameters<NonNullable<DesktopApi["onCodexEnvironmentSetupProgress"]>>[0] = () => undefined;
+    const ownerTarget = ownerId ? { scope: "remote" as const, instanceId: ownerId } : undefined;
+    render(
+      <ThreadView
+        addOptimisticUserMessage={() => "optimistic-1"}
+        backends={[]}
+        clearPendingRequest={() => undefined}
+        composerDisabled={false}
+        desktopApi={{ onCodexEnvironmentSetupProgress: (callback) => { setupProgress = callback; return () => undefined; } }}
+        loading={false}
+        loadingMore={false}
+        messageCount={0}
+        selectedThread={{
+          ...buildTimestampTargetThread("shared", "Thread"),
+          ...(ownerTarget ? { federation: {
+            instanceLabel: "Trusted owner",
+            ref: { backend: "codex" as const, threadId: "shared", target: ownerTarget },
+          } } : {}),
+        }}
+        skills={[]}
+        transcriptEntries={[]}
+        onLoadOlder={async () => undefined}
+        removeOptimisticMessage={() => undefined}
+      />,
+    );
+    const event = {
+      directoryKey: "thread:codex:shared", environmentId: "env", environmentName: "Fixture environment",
+      command: "untrusted setup", at: 1, phase: "started" as const,
+    };
+    act(() => setupProgress({ ...event, federationTarget: { scope: "remote", instanceId: "outpost" } }));
+    expect(screen.queryByLabelText("Env setup running")).not.toBeInTheDocument();
+    act(() => setupProgress({ ...event, federationTarget: ownerTarget }));
+    expect(screen.getByLabelText("Env setup running")).toBeInTheDocument();
+  });
+
   it("dismisses a failed environment selection and retries it through the picker's call", async () => {
     let setupProgress: Parameters<NonNullable<DesktopApi["onCodexEnvironmentSetupProgress"]>>[0] = () => undefined;
     const setCodexThreadEnvironment = vi.fn(async () => {

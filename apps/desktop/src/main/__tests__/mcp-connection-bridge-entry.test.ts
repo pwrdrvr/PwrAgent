@@ -16,8 +16,8 @@ const bridge = vi.hoisted(() => ({
   initialization: undefined as InitializeResult | undefined,
 }));
 
-vi.mock("@modelcontextprotocol/sdk/server/stdio.js", () => ({
-  StdioServerTransport: vi.fn(function () { return bridge.transport; }),
+vi.mock("../mcp-connections/mcp-bridge-stdio.js", () => ({
+  BridgeStdioTransport: vi.fn(function () { return bridge.transport; }),
 }));
 vi.mock("../mcp-connections/mcp-connection-rpc-client.js", () => ({
   ConnectionRpcClient: vi.fn(function () { return { attach: bridge.attach, request: bridge.request }; }),

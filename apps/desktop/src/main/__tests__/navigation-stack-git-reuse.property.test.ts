@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import os from "node:os";
@@ -498,7 +499,21 @@ describe("desktop sidebar background stack Git reuse", () => {
     }
   });
 
-  it("keeps a current sidebar observation alive across more than 30 seconds of checkout admission", async () => {
+  it("keeps a current sidebar observation alive across more than 30 seconds of checkout admission", ({ signal, onTestFinished }) => {
+    const running = exerciseCheckoutAdmission(signal);
+    onTestFinished(async () => { await running.catch(() => undefined); });
+    return running;
+  });
+
+  it("unwinds a queued checkout when its admission notification is missing at the deadline", async ({ signal, onTestFinished }) => {
+    const deadline = new AbortController();
+    const timeout = new Error("Checkout admission deadline");
+    const running = exerciseCheckoutAdmission(AbortSignal.any([signal, deadline.signal]), () => deadline.abort(timeout));
+    onTestFinished(async () => { await running.catch(() => undefined); });
+    await expect(running).rejects.toBe(timeout);
+  });
+
+  async function exerciseCheckoutAdmission(signal: AbortSignal, onMissingAdmission?: () => void) {
     const fixture = await createRealGitSidebarFixture(1);
     const reconciled = Promise.withResolvers<void>();
     const observed = Promise.withResolvers<StackReadObservation>();
@@ -512,37 +527,71 @@ describe("desktop sidebar background stack Git reuse", () => {
       await release.promise;
       return { stacks: [], catalogs: [] };
     });
+    const queued = Promise.withResolvers<void>();
+    const cancelAhead = new AbortController();
+    const cancelRead = new AbortController();
+    const aborted = Promise.withResolvers<never>();
+    void aborted.promise.catch(() => undefined);
+    const abortListener = addAbortListener(signal, () => aborted.reject(signal.reason));
+    let aheadOutcome: Promise<PromiseSettledResult<void>[]> | undefined;
+    let outcome: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    let lookup: Promise<unknown> | undefined;
     const budget = new SidebarCheckoutLaunchBudget(1, 2_000, () => Date.now(), () => {});
-    vi.spyOn(sidebarCheckoutLaunchBudget, "run").mockImplementation(budget.run.bind(budget));
+    vi.spyOn(sidebarCheckoutLaunchBudget, "run").mockImplementation((operation, signal, launch, owner, waitChanged, site) =>
+      budget.run(operation, signal, launch, owner, (waiting) => {
+        waitChanged?.(waiting);
+        if (waiting && operation === "discovery") {
+          if (onMissingAdmission) onMissingAdmission();
+          else queued.resolve();
+        }
+      }, site));
     try {
+      signal.throwIfAborted();
+      vi.stubEnv("PWRAGENT_GIT_PATH", await gitExecutable.resolveGitExecutable());
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
       const sidebar = () => loadSidebarNavigationQueryIndex({
         registry: fixture.registry, callerReason: "renderer-navigation-query", includeStacks: true,
       });
       if ((await sidebar()).coverage?.state === "checking") {
-        await reconciled.promise;
+        await Promise.race([reconciled.promise, aborted.promise]);
         await sidebar();
       }
-      const observation = await observed.promise;
-      const ahead = Array.from({ length: 17 }, () => budget.run("roster-recheck", undefined, async started => started()));
-      const checkout = new SharedPrMetadataRead(demand => observation.checkoutLookup(fixture.boundWorktree, demand));
-      const read = checkout.read(observation.inventoryDemand);
-      const outcome = Promise.allSettled([read]);
+      const observation = await Promise.race([observed.promise, aborted.promise]);
+      const ahead = Array.from({ length: 17 }, () => budget.run("roster-recheck", cancelAhead.signal, async started => started()));
+      aheadOutcome = Promise.allSettled(ahead);
+      const checkout = new SharedPrMetadataRead(demand => {
+        const work = observation.checkoutLookup(fixture.boundWorktree, demand);
+        lookup = work;
+        return work;
+      });
+      const read = checkout.read({ ...observation.inventoryDemand,
+        signal: AbortSignal.any([cancelRead.signal, ...(observation.inventoryDemand.signal ? [observation.inventoryDemand.signal] : [])]),
+      });
+      outcome = Promise.allSettled([read]);
+      // Locate the real checkout arrival at the budget before moving time.
+      // Filesystem hints and Git discovery run on the native event loop.
+      await Promise.race([queued.promise, aborted.promise, read.then(() => { throw new Error("Checkout bypassed the launch budget"); })]);
       await vi.advanceTimersByTimeAsync(30_001);
       expect.soft(observation.demand.signal?.aborted).toBe(false);
       await vi.advanceTimersByTimeAsync(4_000);
-      await Promise.all(ahead);
-      expect((await outcome)[0]).toMatchObject({ status: "fulfilled", value: { cwd: fixture.boundWorktree } });
+      expect((await Promise.race([aheadOutcome, aborted.promise])).every(result => result.status === "fulfilled")).toBe(true);
+      expect((await Promise.race([outcome, aborted.promise]))[0]).toMatchObject({ status: "fulfilled", value: { cwd: fixture.boundWorktree } });
       await vi.advanceTimersByTimeAsync(30_000);
       expect(observation.demand.signal?.aborted).toBe(true);
       expect(warnings.splice(0)).toEqual([["sidebar stack refresh stalled", { backend: "all" }]]);
     } finally {
+      cancelRead.abort();
+      cancelAhead.abort();
       release.resolve();
+      abortListener[Symbol.dispose]();
+      await Promise.allSettled([aheadOutcome, outcome]);
+      // The reader can reject before its underlying Git lookup has exited.
+      await Promise.allSettled([lookup]);
       vi.useRealTimers();
       await new Promise<void>(resolve => setImmediate(resolve));
       await fixture.cleanup();
     }
-  });
+  }
 
   it("lets selected inventory discover the same cold path while sidebar checkout admission is blocked", async () => {
     const fixture = await createRealGitSidebarFixture(1);

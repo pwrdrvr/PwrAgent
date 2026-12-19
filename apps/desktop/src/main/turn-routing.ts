@@ -1,3 +1,4 @@
+import { OrderedModelDispatch } from "@pwragent/owner-core/ordered-model-dispatch";
 import { groupRule, resolveFactorySelection, type SelectionPlan, type WorkerDefaults } from "./factory-selection";
 import { canonicalServiceTier } from "@pwragent/shared/model-option-selections";
 import {
@@ -73,7 +74,8 @@ export class TurnRoutingService {
 
   async prepareSelection(tags: TurnRouteTags, context: TurnRouteContext, selection: FactorySelection,
     report?: SelectionPlan["report"], pinned?: AppServerBackendKind) {
-    const plan = { context: parseTurnRouteContext(context), selection: parseFactorySelection(selection), report };
+    const plan = { context: parseTurnRouteContext(context), selection: parseFactorySelection(selection), report,
+      dispatch: new OrderedModelDispatch() };
     const decision = await this.resolvePlan(plan, "preview", undefined, pinned);
     if (decision.diagnostics.length) {
       report?.(decision);
@@ -81,6 +83,15 @@ export class TurnRoutingService {
     }
     this.plans.set(tags, plan);
     return decision.effective;
+  }
+
+  startSelected<T>(tags: TurnRouteTags, threadId: string, signal: AbortSignal | undefined, start: (retry: boolean) => Promise<T>) {
+    const plan = this.plans.get(tags);
+    if (!plan?.dispatch) return start(false);
+    return plan.dispatch.run(start, signal, decision => {
+      this.storage.record(decision, threadId);
+      plan.report?.(structuredClone(decision));
+    });
   }
 
   groupSelection(context: TurnRouteContext): FactorySelection | undefined {
@@ -97,11 +108,14 @@ export class TurnRoutingService {
     const plan = this.plans.get(tags);
     if (!plan) return;
     if (thread) {
+      if (plan.dispatch?.next && plan.binding && (plan.binding.backend !== backend
+        || plan.binding.providerId !== (thread.providerId ?? null))) throw Error("Worker provider changed during dispatch.");
       plan.binding = { backend, providerId: thread.providerId ?? null };
       if (thread.projectKey && !plan.context.projectKey) plan.context.projectKey = thread.projectKey;
     }
     const decision = await this.resolvePlan(plan, "dispatch", undefined, backend);
     if (decision.diagnostics.length) {
+      plan.dispatch?.admit(decision);
       plan.report?.(structuredClone(decision));
       this.storage.record(decision, threadId);
       throw new Error(decision.diagnostics.join(" "));
@@ -111,7 +125,13 @@ export class TurnRoutingService {
   }
 
   async admitSelection(plan: SelectionPlan, threadId: string, pinned?: AppServerBackendKind) {
-    const decision = await this.resolvePlan(plan, "dispatch", undefined, pinned);
+    const rules = this.storage.list();
+    const decision = await this.resolvePlan(plan, "dispatch", rules, pinned);
+    if (plan.dispatch && Object.isFrozen(rules) && this.storage.list() !== rules) {
+      decision.auditReason = "rejected";
+      decision.diagnostics = ["Routing policy changed during admission."];
+    }
+    plan.dispatch?.admit(decision);
     plan.report?.(structuredClone(decision));
     this.storage.record(decision, threadId);
     if (decision.diagnostics.length) throw new Error(decision.diagnostics.join(" "));

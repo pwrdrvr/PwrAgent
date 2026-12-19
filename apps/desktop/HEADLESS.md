@@ -48,3 +48,8 @@ shuts down its real owners in a disposable profile, with a test-owned Codex
 protocol transport and the repository's agent CLI guard. Production worker,
 preload and renderer entries remain covered by
 `production-entry-host.oracle.test.ts`. These tests do not launch Electron.
+
+Set `PWRAGENT_PRODUCTION_ENTRY_ORACLE_BENCHMARK=1` when running that test to
+print the inventory timing and the bundle timing and work counters for every
+entry. The oracle also prints diagnostics for failed inventory checks and
+failed builds.

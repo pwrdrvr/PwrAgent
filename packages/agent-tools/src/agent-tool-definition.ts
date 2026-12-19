@@ -17,6 +17,9 @@ export type AgentToolCallContext = {
   scriptProject?: string;
   /** Owner-only selection context, never serialized into guest arguments. */
   scriptRouting?: {
+    /** Standalone tasks use handoff predicates even through the script tool bridge. */
+    taskOnly?: true;
+    recheck?: () => Promise<void>;
     context?: import("@pwragent/shared/turn-routing").TurnRouteContext;
     provenance: string;
     projectKey?: string;

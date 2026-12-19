@@ -1,3 +1,4 @@
+import { writeDiagnostic } from "./fixtures/diagnostic-pipes";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
@@ -134,12 +135,13 @@ describe("federation ssh endpoints", () => {
     const closed = new Promise<Error>((resolve) => {
       socket.on("error", resolve);
     });
-    child.stderr.write("Host key verification failed.\n");
+    const prefix = "x".repeat(2048);
+    child.stderr.write(prefix);
+    const reason = writeDiagnostic(child.stderr, "Host key verification failed. é雪🚧");
     child.emit("close", 255, null);
 
     const error = await closed;
-    expect(error.message).toContain("SSH federation tunnel closed");
-    expect(error.message).toContain("Host key verification failed.");
+    expect(error.message).toBe(`SSH federation tunnel closed: ${(prefix + reason).slice(-2048)}`);
     // The caller needs this: Node collapses the resulting socket EOF into a
     // generic "socket hang up" before the WebSocket upgrade rejects.
     expect(failures.map((entry) => entry.message)).toEqual([error.message]);

@@ -39,6 +39,8 @@ import type {
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
+  FactoryProjectSetupRequest,
+  FactoryProjectSetupSnapshot,
   FactoryListProjectSkillsRequestPayload,
   FactoryLocalItem,
   FactoryOpenLocalPrRequestPayload,
@@ -1602,6 +1604,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   manageThreadPendingWakes?: (
     request: import("@pwragent/shared/contracts/thread-pending-wakes").ThreadPendingWakesRequest,
   ) => Promise<import("@pwragent/shared/contracts/thread-pending-wakes").ThreadPendingWakesResponse>;
+  scriptWorkbench?: import("@pwragent/shared/script-workbench").ScriptWorkbenchApi;
   workflow?: (request: import("@pwragent/shared/workflow-setup").WorkflowDesktopRequest) => Promise<unknown>;
   dreaming?: (request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
     Promise<import("@pwragent/shared/automation-savings").DreamingResult>;
@@ -1828,6 +1831,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     request: FactoryControlThreadContinuationRequest,
   ) => Promise<FactoryControlThreadContinuationResult>;
   listFactoryProjectSkills?: (request: FactoryListProjectSkillsRequestPayload) => Promise<FactoryProjectSkillsResponse>;
+  factoryProjectSetup?: (request: FactoryProjectSetupRequest) => Promise<FactoryProjectSetupSnapshot>;
   readFactoryWorkflowLibrary?: () => Promise<FactoryWorkflowLibrarySnapshot>;
   saveFactoryWorkflowLibrary?: (library: FactoryWorkflowLibrarySnapshot) => Promise<FactoryWorkflowLibrarySnapshot>;
   readFactoryFederationPolicies?: (
@@ -1843,6 +1847,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   factoryDeliveryLoop?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
   readFactoryLinearScopeOptions?: (teamKey?: string) => Promise<FactoryLinearScopeOptions>;
   readFactoryAtlassianScopeOptions?: (site?: string) => Promise<FactoryAtlassianScopeOptions>;
+  readFactoryStageHistory?: (reference: string) => Promise<import("@pwragent/shared/factory-workflow").FactoryWorkflowRun | undefined>;
   openFactoryThread?: (reference: string) => Promise<void>;
   onFactoryUiCommand?: (
     callback: (command: import("@pwragent/shared/contracts/factory-tools").FactoryUiCommand) => void,

@@ -88,6 +88,8 @@ export function deriveFactoryEvidence(input: FactoryEvidenceInput): FactoryEvide
     .map(({ receipt }) => receipt);
   const facts = {
     pullRequest: input.pullRequest, revision: input.revision, revisionState: state, ci, review, reviewCoverage,
+    ...(ci === "inconclusive" && !input.requiredChecks.length && input.checkRollup === "SUCCESS"
+      && input.checkContextsComplete && !input.checksTruncated ? { completeHeadRollup: true as const } : {}),
     candidate: { kind: "none" } as const, mergeCommitOid: input.mergeCommitOid, receipts: ordered,
   };
   const digest = createHash("sha256").update(JSON.stringify([input.repositoryId, facts])).digest("hex");

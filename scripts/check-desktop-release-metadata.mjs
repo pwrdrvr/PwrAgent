@@ -515,11 +515,12 @@ for (const [jobName, firstNodeStep] of [
     "Set up Node.js runtime only", firstNodeStep,
   );
 }
-for (const jobName of ["lint", "test", "prepare"]) {
+for (const jobName of ["lint", "prepare"]) {
   assertReleaseJobNeeds(jobName, "install-deps");
 }
 for (const [jobName, dependency] of [
   ["install-deps", "outpost-validate"],
+  ["test", "outpost-validate"],
   ["outpost-validate", "release-preflight"],
   ["outpost-publish", "outpost-validate"],
   ["outpost-publish", "publish-release-notes"],

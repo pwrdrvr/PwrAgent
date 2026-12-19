@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   WORKTREE_BUSY_UNKNOWN_REASON,
   WORKTREE_TURN_RUNNING_REASON,
@@ -368,4 +368,20 @@ describe("WorktreeReflinkService", () => {
     await expect(service.run({ isBusy: idle, cwd: "/gone", mode: "estimate", runtimeKey: "k" }))
       .resolves.toEqual({ status: "failed", reason: "The selected Git could not be run in this worktree." });
   });
+});
+
+it("does not split an old NUL field again for each new path fragment", () => {
+  const reader = new WorktreeReflinkOutputReader();
+  const input = "path " + "a".repeat(64) + "\0\0";
+  const split = vi.spyOn(String.prototype, "split");
+  try {
+    for (const char of input) reader.push(char);
+    let scanned = 0;
+    split.mock.calls.forEach(([delimiter], index) => {
+      if (String(delimiter) === "\0") scanned += String(split.mock.contexts[index]).length;
+    });
+    expect(scanned).toBeLessThanOrEqual(input.length);
+  } finally {
+    split.mockRestore();
+  }
 });

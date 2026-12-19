@@ -29,7 +29,9 @@ import {
 const execFileAsync = promisify(execFile);
 
 export type GhRunResult = { stdout: string; stderr: string; exitCode: number };
-export type GhRunner = (args: string[], options: { cwd?: string; signal?: AbortSignal; timeoutMs: number }) => Promise<GhRunResult>;
+export type GhRunner = (args: string[], options: {
+  cwd?: string; signal?: AbortSignal; timeoutMs: number; beforeDispatch?: () => void;
+}) => Promise<GhRunResult>;
 
 const object = (value: unknown) => payloadObject(value, "GitHub");
 const items = (value: unknown) => payloadItems(value, "GitHub");
@@ -136,9 +138,10 @@ export function parseGhPrArtifactPublishOutput(stdout: string): GhPrArtifactPubl
   return undefined;
 }
 
-async function defaultGhRunner(args: string[], options: { cwd?: string; signal?: AbortSignal; timeoutMs: number }): Promise<GhRunResult> {
+async function defaultGhRunner(args: string[], options: Parameters<GhRunner>[1]): Promise<GhRunResult> {
   const discovery = await discoverGhCommands({ configuredCommand: getDesktopSettingsService().resolveGhCommandPreference() });
   if (!discovery.selectedCommand) throw new ForgeReadError("unavailable", "Install GitHub CLI or select its path in Settings → Git.");
+  options.beforeDispatch?.();
   try {
     const { stdout, stderr } = await execFileAsync(discovery.selectedCommand, args, {
       ...(options.cwd ? { cwd: options.cwd } : {}),
@@ -486,7 +489,9 @@ export class GithubPrToolClient {
     ) => rest;
 
     // gh owns attachment upload: GitHub has no public upload API.
-    const runGhWithBody = async (ghArgs: string[], body: string, attachments: ForgeAttachment[]): Promise<{ url: string; warning?: string }> => {
+    const runGhWithBody = async (
+      ghArgs: string[], body: string, attachments: ForgeAttachment[], createHead?: string,
+    ): Promise<{ url: string; warning?: string }> => {
       const validated = await validateForgeAttachments(attachments, { directories: ctx.directories, privateRoots: ctx.privateRoots, ...(this.options.tempRoots ? { tempRoots: this.options.tempRoots } : {}) });
       const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pwragent-gh-"));
       try {
@@ -508,7 +513,13 @@ export class GithubPrToolClient {
         const repoSpec = r.host === "github.com" ? `${r.owner}/${r.repo}` : `${r.host}/${r.owner}/${r.repo}`;
         const run = this.options.runGh ?? defaultGhRunner;
         providerRequests++;
-        const result = await this.options.ci.withGithubAdmission(r, ctx.signal, async () => await run([...ghArgs, "-R", repoSpec, "--body-file", bodyFile, ...attachArgs], { cwd: ctx.directories[0] ?? dir, signal: ctx.signal, timeoutMs: 120_000 }));
+        const result = await this.options.ci.withGithubAdmission(r, ctx.signal, async () => {
+          const beforeDispatch = createHead ? await ctx.prepareCreate?.(r, createHead) : undefined;
+          beforeDispatch?.();
+          return await run([...ghArgs, "-R", repoSpec, "--body-file", bodyFile, ...attachArgs], {
+            cwd: ctx.directories[0] ?? dir, signal: ctx.signal, timeoutMs: 120_000, beforeDispatch,
+          });
+        });
         const url = lastUrl(result.stdout, r.host);
         if (!url && /unknown flag:? --attach/i.test(result.stderr)) {
           throw new ForgeReadError("unavailable", "Attaching files needs GitHub CLI 2.99 or later. Update gh (Settings → Git shows its version), or call again without attachments.");
@@ -958,13 +969,18 @@ export class GithubPrToolClient {
         let number: number;
         let warning: string | undefined;
         if (args.attachments?.length) {
-          const created = await runGhWithBody(["pr", "create", "--head", head, "--base", base, "--title", args.title!, ...(args.draft ? ["--draft"] : [])], args.body ?? "", args.attachments);
+          const created = await runGhWithBody(["pr", "create", "--head", head, "--base", base, "--title", args.title!, ...(args.draft ? ["--draft"] : [])], args.body ?? "", args.attachments, head);
           number = numberFromUrl(created.url, "pull");
           warning = created.warning;
         } else {
           providerRequests++;
+          let check: (() => void) | undefined;
           const created = object(await createGithubPullRequest((...params) => this.options.ci.requestGithub(...params), r,
-            { title: args.title!, head, base, body: args.body, draft: args.draft }, { signal: ctx.signal }));
+            { title: args.title!, head, base, body: args.body, draft: args.draft }, {
+              signal: ctx.signal,
+              prepareDispatch: async () => { check = await ctx.prepareCreate?.(r, head); },
+              beforeDispatch: () => check?.(),
+            }));
           number = positive(created.number, "pull request number");
         }
         await applyLabelsAndReviewers(number, true);

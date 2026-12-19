@@ -151,7 +151,7 @@ export function ModelSelectorsSettings(props: {
             {!recent.length && <p>No routing decisions recorded on this owner.</p>}
             {recent.map(({ decision, sequence, threadId, createdAt }) => (
               <details key={sequence}>
-                <summary>{decision.auditReason === "rejected" ? "Blocked" : describeTarget(decision.effective)}
+                <summary>{routeOutcome(decision) ?? (decision.auditReason === "rejected" ? "Blocked" : describeTarget(decision.effective))}
                   {" · "}{decision.selection?.selector ?? decision.selection?.callerKind ?? "Unnamed"} · {new Date(createdAt).toLocaleString()} · {threadId}</summary>
                 <RouteDecisionView decision={decision} />
               </details>
@@ -272,6 +272,24 @@ const routeVerdicts: Record<TurnRouteDecision["auditReason"], { label: string; t
   rejected: { label: "Rejected", tone: "err" },
 };
 
+function routeOutcome({ trace, effective }: TurnRouteDecision) {
+  switch (trace?.stopped) {
+    case "unconfirmed": return "Outcome unclear · Stopped";
+    case "cancelled": return "Cancelled";
+    case "exhausted": return "Group exhausted";
+    case "blocked": return "Fallback blocked";
+  }
+  if (trace?.failures?.length) return "Fallback · " + describeTarget(effective);
+}
+
+const failureReasons = {
+  model_unavailable: "Model unavailable before start",
+  overloaded: "Provider overloaded before start",
+  rate_limited: "Rate limited before start",
+  unconfirmed: "Work may have started. Check the task before retrying.",
+  cancelled: "Cancelled",
+};
+
 /** What the router decided for one request: the target asked for, the one that runs, and why. */
 export function RouteDecisionView(props: { decision: TurnRouteDecision }) {
   const { decision } = props;
@@ -286,15 +304,16 @@ export function RouteDecisionView(props: { decision: TurnRouteDecision }) {
   const ruleName = ({ id, version }: { id: string; version: number }) => version ? `${id} (v${version})` : `${id} (draft)`;
   return (
     <div className="model-selectors__decision">
-      <span className={settingsChipClassName(verdict.tone)}>
-        {trace ? decision.auditReason === "rejected" ? "Blocked before spend" : trace.phase === "dispatch" ? "Routed" : "Eligible" : verdict.label}
+      <span className={settingsChipClassName(trace?.stopped ? "err" : verdict.tone)}>
+        {routeOutcome(decision) ?? (trace ? decision.auditReason === "rejected" ? "Blocked before spend"
+          : trace.phase === "dispatch" ? "Routed" : "Eligible" : verdict.label)}
       </span>
       <dl className="model-selectors__decision-grid">
         <dt>Caller asked for</dt>
         <dd>{declared?.kind === "profile" ? "Profile " + declared.name
           : declared?.kind === "group" ? "Group of " + declared.members.length
           : describeTarget(declared?.target ?? decision.original) || "Backend default"}</dd>
-        <dt>Runs on</dt>
+        <dt>{trace?.stopped ? "Last target" : "Runs on"}</dt>
         <dd>{decision.auditReason === "rejected" ? "Blocked" : describeTarget(decision.effective) || "Backend default"}</dd>
         {trace ? (
           <>
@@ -313,15 +332,23 @@ export function RouteDecisionView(props: { decision: TurnRouteDecision }) {
             </dd>
             <dt>In order</dt>
             <dd>
+              {trace.failures?.map(({ index, target, reason }) => (
+                <div key={"failed-" + index}>{index + 1}. {describeTarget(target)} · {failureReasons[reason]}</div>
+              ))}
               {trace.skipped.map(({ index, target, reason }) => (
                 <div key={index}>{index + 1}. {describeTarget(target)} · Skipped · {reason}</div>
               ))}
-              {trace.chosenIndex !== undefined ? (
+              {trace.stopped ? null : trace.chosenIndex !== undefined ? (
                 <div>{trace.chosenIndex + 1}. {decision.changed ? describeTarget(decision.original) + " → " : ""}
                   {describeTarget(decision.effective)} · Chosen</div>
               ) : "No model was called."}
               {trace.candidates?.map((candidate, index) => trace.chosenIndex !== undefined && index > trace.chosenIndex
-                ? <div key={index}>{index + 1}. {describeTarget(candidate)} · Not tried</div> : null)}
+                ? <div key={index}>{index + 1}. {describeTarget(candidate)} · {trace.phase === "preview"
+                  ? candidate.backend === decision.effective.backend ? "Next in order" : "Different backend · No automatic switch"
+                  : "Not tried"}</div> : null)}
+              {trace.phase === "preview" && (trace.candidates?.length ?? 0) > 1 && (
+                <div>Fallback requires a temporary refusal before work starts. An unclear outcome stops the group.</div>
+              )}
               {trace.hops.length > 1 ? <div>Hops · {trace.hops.map(hop => hop + 1).join(" → ")}</div> : null}
               {trace.itemIndex !== undefined ? <div>Item {trace.itemIndex + 1}</div> : null}
             </dd>
@@ -416,7 +443,7 @@ function SelectorDryRun(props: {
   const { options } = props;
   const firstSelector = props.groups[0]?.selector ?? "";
   const [selector, setSelector] = useState(firstSelector);
-  const [caller, setCaller] = useState<SelectorCaller>(() => selectorMatchDefaults(firstSelector).callerKind);
+  const [caller, setCaller] = useState<SelectorCaller | "handoff">(() => selectorMatchDefaults(firstSelector).callerKind);
   const [provenance, setProvenance] = useState(() => selectorMatchDefaults(firstSelector).provenance ?? "");
   const [role, setRole] = useState(props.groups[0]?.stock?.role ?? "");
   const [step, setStep] = useState("prompt");
@@ -463,7 +490,8 @@ function SelectorDryRun(props: {
         backend: current?.backend ?? "codex",
         ...(current?.model ? { model: current.model } : {}),
         ...(role.trim() ? { role: role.trim() } : {}),
-        ...(caller === "script" ? { stepKind: step } : role.trim() ? { stepKind: role.trim() } : {}),
+        ...(caller === "script" ? { stepKind: step } : caller === "handoff" ? { stepKind: "subagent" }
+          : role.trim() ? { stepKind: role.trim() } : {}),
         ...(effort ? { reasoningEffort: effort } : {}),
         selector,
         callerKind: caller,
@@ -565,10 +593,10 @@ function SelectorDryRun(props: {
         </label>
         <label className="model-selectors__field">
           <span>Caller</span>
-          <Select<SelectorCaller>
+          <Select<SelectorCaller | "handoff">
             aria-label="Dry run caller"
             className="settings-select"
-            options={callerOptions}
+            options={[...callerOptions, { value: "handoff", label: "Task handoff" }]}
             value={caller}
             onChange={setCaller}
           />

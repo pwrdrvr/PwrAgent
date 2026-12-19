@@ -738,6 +738,7 @@ describe("DesktopBackendRegistry", () => {
             [worktreePath]: [{
               headRefName: "ci/memory-budget-gate",
               baseRefName: "main",
+              headSha: attachedHeadSha,
               repositoryKey: "github.com/tobi/disktree",
             }],
           },
@@ -866,6 +867,7 @@ describe("DesktopBackendRegistry", () => {
             [worktreePath]: [{
               headRefName: "ci/memory-budget-gate",
               baseRefName: "main",
+              headSha: retargetedHeadSha,
               repositoryKey: "github.com/tobi/disktree",
             }],
           },

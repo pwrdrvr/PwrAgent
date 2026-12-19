@@ -306,6 +306,8 @@ export interface FactoryActionReceipt {
   id: string;
   /** Stable across retries of the same action on the same item. */
   actionKey: string;
+  /** Single-use operator consent must be obtained again at the current revision. */
+  retryPolicy?: "review_evidence";
   /** 1-based attempt number. */
   attempt: number;
   verb: string;
@@ -2121,6 +2123,7 @@ export function beginFactoryActionReceipt(
   params: {
     id?: string;
     actionKey: string;
+    retryPolicy?: FactoryActionReceipt["retryPolicy"];
     verb: string;
     itemTitle: string;
     itemId?: string;
@@ -2133,6 +2136,7 @@ export function beginFactoryActionReceipt(
   const receipt: FactoryActionReceipt = {
     id,
     actionKey: params.actionKey,
+    ...(params.retryPolicy ? { retryPolicy: params.retryPolicy } : {}),
     attempt,
     verb: params.verb,
     itemTitle: params.itemTitle,
@@ -2191,7 +2195,7 @@ export function retryFactoryActionReceipt(
   params: { newId?: string; at: number },
 ): { state: FactoryActionReceiptStoreState; receipt?: FactoryActionReceipt } {
   const previous = state.receipts.find((r) => r.id === previousId);
-  if (!previous || previous.state !== "failed") {
+  if (!previous || previous.state !== "failed" || previous.retryPolicy === "review_evidence") {
     return { state };
   }
   const nextAttempt = Math.max(
@@ -2254,8 +2258,10 @@ export function sweepFactoryActionReceiptTimeouts(
         type: "fail",
         failedAt: 1,
         code: "timeout",
-        reason: "The host did not acknowledge the action within 10s.",
-        createdNothing: true,
+        reason: r.retryPolicy === "review_evidence"
+          ? "The owner has not confirmed the action. Check the current evidence before approving again."
+          : "The host did not acknowledge the action within 10s.",
+        createdNothing: r.retryPolicy !== "review_evidence",
         at: now,
       });
       nextAttempts = recordTerminalAttemptInMap(nextAttempts, failedReceipt);

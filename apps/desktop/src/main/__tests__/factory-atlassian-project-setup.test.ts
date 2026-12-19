@@ -1,3 +1,4 @@
+import { setupOwner } from "./helpers/factory-setup";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import type { FactoryDeliveryLoopStore } from "@pwragent/owner-core/factory-delivery-loop";
@@ -31,6 +32,7 @@ function ports(input: {
   setAtlassianScope?: FactoryProjectSetupPorts["setAtlassianScope"];
 } = {}): FactoryProjectSetupPorts {
   return {
+    ...setupOwner(),
     readRegisteredPolicy: async () => input.policy ?? policy(),
     readLibrary: () => ({ workflows: [], snippets: [], assignments: {} }),
     saveAssignment: async () => ({ workflows: [], snippets: [], assignments: {} }),

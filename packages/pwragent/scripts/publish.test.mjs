@@ -3,9 +3,9 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { priorNpmSubmissionsSkipped } from "./check-npm-submission-history.mjs";
-import { publishRelease, verifyRelease } from "./publish.mjs";
+import { publishRelease, reconcileNextAfterPublish, verifyRelease } from "./publish.mjs";
 import { requiresReadOnlyRecovery } from "./release-context.mjs";
-import { registryCacheObservation, registryRetryDelay } from "./release.mjs";
+import { readCurrentPublicTags, registryCacheObservation, registryRetryDelay } from "./release.mjs";
 
 const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const source = { tag: "v1.3.7", commit: "a".repeat(40) };
@@ -102,6 +102,66 @@ test("an occupied version with different source or no provenance is never accept
 const minute = 60_000;
 const receipt = (status = "accepted") => ({ ...source, version: "1.3.7", distTag: "latest", integrity,
   status, attemptedAt: 0 });
+
+test("stable publication advances next by SemVer and a retry leaves it in place", async () => {
+  for (const [next, shouldWrite] of [["1.3.0-prerelease.6", true], ["1.3.7-rc.10", true],
+    ["1.3.7", false], ["1.3.7+other", false], ["1.3.8-alpha.1", false], [undefined, false]]) {
+    const tags = { latest: "1.3.7", next };
+    const writes = [];
+    const deps = { readTags: async () => ({ ...tags }), setNext: async (version) => {
+      writes.push(version);
+      tags.next = version;
+    } };
+    await reconcileNextAfterPublish(input(), receipt(), deps);
+    await reconcileNextAfterPublish(input(), receipt(), deps);
+    assert.deepEqual(writes, shouldWrite ? ["1.3.7"] : [], next);
+  }
+});
+
+test("the tag write waits for the published latest and never replays a saved target", async () => {
+  const snapshots = [{ latest: "1.3.6", next: "1.3.6" }, { latest: "1.3.7", next: "1.3.8-alpha.1" }];
+  let waits = 0;
+  await reconcileNextAfterPublish(input(), receipt(), { readTags: async () => snapshots.shift(),
+    wait: async () => { waits++; }, setNext: async () => assert.fail("newer next must survive") });
+  assert.equal(waits, 1);
+  await reconcileNextAfterPublish(input(), receipt(), { readTags: async () => ({ latest: "1.4.0", next: "1.3.6" }),
+    setNext: async () => assert.fail("superseded publication must not retag") });
+});
+
+test("channel writes require a tag response that bypassed the edge cache", async () => {
+  const tags = { latest: "1.3.7", next: "1.3.6" };
+  const response = (headers) => async (url, options) => {
+    assert.equal(url, "https://registry.npmjs.org/-/package/pwragent/dist-tags");
+    assert.equal(options.headers["cache-control"], "no-cache");
+    return new Response(JSON.stringify(tags), { headers });
+  };
+  assert.deepEqual(await readCurrentPublicTags(response({ "cf-cache-status": "DYNAMIC" })), tags);
+  for (const headers of [{}, { "cf-cache-status": "HIT" }, { "cf-cache-status": "DYNAMIC", age: "1" }]) {
+    await assert.rejects(reconcileNextAfterPublish(input(), receipt(), { readTags: () => readCurrentPublicTags(response(headers)),
+      setNext: async () => assert.fail("cache freshness is unconfirmed") }), /bypass the public edge cache/);
+  }
+});
+
+test("an ambiguous next write is retried by observing both tags again", async () => {
+  const tags = { latest: "1.3.7", next: "1.3.6" };
+  const readTags = async () => ({ ...tags });
+  await assert.rejects(reconcileNextAfterPublish(input(), receipt(), { readTags, setNext: async (version) => {
+    tags.next = version;
+    throw new Error("connection closed");
+  } }), /connection closed/);
+  await reconcileNextAfterPublish(input(), receipt(), { readTags,
+    setNext: async () => assert.fail("accepted write must not be sent again") });
+});
+
+test("maintenance and uncertain submissions cannot reconcile public next", async () => {
+  const branch = "releases/1.3";
+  const deps = { readTags: async () => assert.fail("must not read channels"), setNext: async () => assert.fail("must not retag") };
+  await reconcileNextAfterPublish(input(), receipt("publish-uncertain"), deps);
+  await reconcileNextAfterPublish(input(), { ...receipt("verification-required"), distTag: null }, deps);
+  await reconcileNextAfterPublish({ ...input(), source: { ...source, branch } },
+    { ...receipt(), branch, distTag: "release-1.3" }, deps);
+});
+
 function verifier(documents, startedAt = 0) {
   let time = startedAt;
   const waits = [];
@@ -117,6 +177,69 @@ function verifier(documents, startedAt = 0) {
     },
   } };
 }
+
+function withChannels(latest, next) {
+  const document = published();
+  document.versions[latest] ??= {};
+  document.versions[next] ??= {};
+  document["dist-tags"] = { latest, next };
+  return document;
+}
+
+test("reports stale public next from the same verified registry snapshot", async () => {
+  const harness = verifier([withChannels("1.6.27", "1.6.0-prerelease.6")]);
+  const result = await verifyRelease(input(), receipt(), harness.deps);
+  assert.deepEqual(harness.reads, [30 * minute]);
+  assert.equal(result.status, "verified-existing");
+  assert.deepEqual(result.nextChannelDrift, { latest: "1.6.27", next: "1.6.0-prerelease.6" });
+});
+
+test("reports drift only when public latest has strictly greater SemVer precedence", async () => {
+  // This ordered sequence is the oracle. Build suffixes do not affect its ranks.
+  const ascending = ["1.6.0-alpha.9", "1.6.0-alpha.10", "1.6.0-alpha.10.a", "1.6.0-alpha.9007199254740992",
+    "1.6.0-alpha.9007199254740993", "1.6.0-alpha.beta", "1.6.0-beta", "1.6.0-rc.1", "1.6.0", "1.6.27",
+    "1.7.0-prerelease.1", "2.0.0-alpha.1"];
+  for (const [latestRank, version] of ascending.entries()) {
+    for (const [nextRank, next] of ascending.entries()) {
+      const latest = `${version}+release.build`;
+      const harness = verifier([withChannels(latest, next)]);
+      const result = await verifyRelease(input(), receipt(), harness.deps);
+      assert.deepEqual(result.nextChannelDrift, latestRank > nextRank ? { latest, next } : undefined, `${latest} vs ${next}`);
+    }
+  }
+});
+
+test("maintenance recovery reports global drift without using the maintenance version as the target", async () => {
+  const branch = "releases/1.3";
+  const request = { ...input(), source: { ...source, branch } };
+  const document = withChannels("1.6.27", "1.6.0-prerelease.6");
+  document["dist-tags"]["release-1.3"] = "1.3.7";
+  const submission = await publishRelease(request, { now: () => 0,
+    readRegistry: async () => ({ document }), publish: async () => assert.fail("must not republish on recovery") });
+  assert.equal(submission.distTag, "release-1.3");
+  const recovered = await verifyRelease(request, submission, verifier([document]).deps);
+  assert.equal(recovered.distTag, "release-1.3");
+  assert.deepEqual(recovered.nextChannelDrift, { latest: "1.6.27", next: "1.6.0-prerelease.6" });
+
+  const fresh = withChannels("1.6.27", "1.7.0-alpha.1");
+  fresh["dist-tags"]["release-1.3"] = "1.3.7";
+  const rechecked = await verifyRelease(request, submission, verifier([fresh]).deps);
+  assert.equal(rechecked.distTag, "release-1.3");
+  assert.equal(rechecked.nextChannelDrift, undefined);
+});
+
+test("omits drift if next is missing, unresolved or invalid, or publication is unverified", async () => {
+  const missing = published();
+  const unresolved = published();
+  unresolved["dist-tags"].next = "1.6.0-prerelease.6";
+  const invalid = withChannels("1.6.27", "1.6.0-prerelease.06");
+  const unverified = withChannels("1.6.27", "1.6.0-prerelease.6");
+  delete unverified.versions["1.3.7"];
+  for (const document of [missing, unresolved, invalid, unverified]) {
+    const result = await verifyRelease(input(), receipt(), verifier([document]).deps);
+    assert.equal(result.nextChannelDrift, undefined);
+  }
+});
 
 test("the first read is gated by submission time and all retained deadlines", async () => {
   for (const status of ["accepted", "publish-uncertain", "verification-required"]) {

@@ -12,6 +12,23 @@ const definition = {
   name: { type: "string" },
   description: { type: "string" },
   inputSchema: data,
+  services: {
+    type: "object", additionalProperties: false, required: ["actions"],
+    description: "Declare owner-only actions. Opt into mcp, workflow or api per action. Omit top-level inputSchema. Return {value} or {value,state} for object methods.",
+    properties: {
+      objectVersion: { type: "integer", minimum: 1 },
+      actions: {
+        type: "array", minItems: 1, maxItems: 32,
+        items: {
+          type: "object", additionalProperties: false, required: ["name", "inputSchema", "outputSchema"],
+          properties: {
+            name: { type: "string" }, description: { type: "string" }, inputSchema: data, outputSchema: data,
+            expose: { type: "array", items: { type: "string", enum: ["mcp", "workflow", "api"] } },
+          },
+        },
+      },
+    },
+  },
   timeoutMs: { type: "integer", minimum: 1, maximum: 120000 },
   capabilities: {
     type: "object", additionalProperties: false,
@@ -60,6 +77,12 @@ const operations = {
     ...selection, scope: writable, expectedVersion,
   }, ["slug", "version"]],
   script_delete: ["Retire a writable script and retain revision history.", { slug, scope: legacyTarget, expectedVersion }, ["slug"]],
+  script_action_list: ["Discover the current MCP actions and schemas of one scoped script.", {
+    slug, scope: writable,
+  }, ["slug", "scope"]],
+  script_action_call: ["Call an exposed action at its exact active revision. Supply key for durable methods.", {
+    slug, scope: writable, revision: digest, action: { type: "string" }, key: { type: "string" }, args: data,
+  }, ["slug", "scope", "revision", "action", "args"]],
   script_run: ["Execute a verified script with JSON input and current caller permissions.", { ...selection, input: data }, ["slug"]],
   script_test: ["Test inline source or a registered revision with isolated KV and no live calls. Map tool names and decision IDs (or classify) to JSON stub responses.", {
     ...definition, ...selection, input: data, mockTools: data, mockDecisions: data, mockPrompt: { type: "string" },
@@ -76,7 +99,7 @@ export function scriptTools(handler?: ScriptHandler): AgentToolDefinition[] {
     const [description, properties, required] = operations[name];
     return {
       name, namespace: PWRAGENT_TOOL_NAMESPACE, description, deferLoading: true,
-      annotations: { readOnlyHint: ["script_get", "script_list", "script_history", "script_runs", "script_test"].includes(name) },
+      annotations: { readOnlyHint: ["script_get", "script_list", "script_history", "script_runs", "script_test", "script_action_list"].includes(name) },
       inputSchema: { type: "object", properties, required, additionalProperties: false },
       async dispatch(args, context) {
         try {

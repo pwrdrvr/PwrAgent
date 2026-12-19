@@ -66,7 +66,8 @@ export function scriptDispatch(
     if (capabilities.decisions !== true || record.decisionCallCount >= 8) denied();
     const request = validate(decode);
     // Reserve before crossing an async boundary, including calls that later reject.
-    if (caller.workflow && (promptReserved || record.agentPromptCount || record.decisionCallCount || request.inputs !== undefined)) denied();
+    if (caller.workflow && (caller.workflowInferenceUsed || promptReserved || record.agentPromptCount
+      || record.decisionCallCount || request.inputs !== undefined)) denied();
     record.decisionCallCount++;
     caller.reportSpend?.({ estimatedMicros: 1000, measuredMicros: 0, tokens: 0 });
     return caller.decision(request, signal).then((answer) => {
@@ -135,16 +136,26 @@ export function scriptDispatch(
       case "decisions.invokeBatch": return decision(() => decisionArgs("invokeBatch", args));
       case "decisions.classify": return decision(() => classification(args));
       case "agent.prompt": {
-        if (capabilities.agentPrompt !== true || promptReserved || record.agentPromptCount >= 1 || (caller.workflow && record.decisionCallCount)) denied();
+        if (capabilities.agentPrompt !== true || promptReserved || record.agentPromptCount >= 1
+          || (caller.workflow && (caller.workflowInferenceUsed || record.decisionCallCount))) denied();
         const spec = validate(() => scriptPrompt(args));
         const remainingMs = Math.floor(deadline - performance.now());
         if (remainingMs <= 0) throw Error("Script deadline exceeded");
         promptReserved = true;
         const admit = () => {
           signal.throwIfAborted();
+          if (record.agentPromptCount || performance.now() >= deadline) denied();
           recordText(spec.prompt);
           record.agentPromptCount++;
           caller.reportSpend?.({ estimatedMicros: 100_000, measuredMicros: 0, tokens: 0 });
+          // Keep the guest's one-shot gate closed even after a refusal.
+          let held = true;
+          return () => {
+            if (!held || signal.aborted) return;
+            held = false;
+            record.agentPromptCount--;
+            caller.reportSpend?.({ estimatedMicros: 0, measuredMicros: 0, tokens: 0 });
+          };
         };
         if (caller.deferPromptAdmission) return caller.prompt(spec, signal, remainingMs, admit);
         admit();

@@ -1006,9 +1006,13 @@ describe("bootstrapApp", async () => {
     }
     await flushMicrotasks();
     const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");
+    const { getDesktopAppServerService } = await import("../app-server/desktop-app-server-service");
+    const service = getDesktopAppServerService();
     const { getDesktopFederationRuntime } = await import("../federation/federation-runtime");
     const { getDesktopConfigStore } = await import("../settings/desktop-settings-singleton");
     const records = [
+      ...recordCall("factoryLaunch.recovery", service.installFactoryLaunchRecovery),
+      ...recordCall("factoryLaunch.owner", service.installFactoryLaunchOwner),
       ...recordOwnerCalls(getDesktopBackendRegistry, "registry", /^(set|on)/),
       ...recordOwnerCalls(getDesktopFederationRuntime, "federation", /^(set|on)/),
       ...recordOwnerCalls(getDesktopConfigStore, "config", /^subscribe(CodexModelProviders)?$/),
@@ -1102,7 +1106,7 @@ describe("bootstrapApp", async () => {
     expect(events.filter((name) => name === "operatorRequestMounts.subscribe")).toHaveLength(1);
     assertOwnerHooksBeforeWork(events, [
       ...handlers, "research.subscribe", "factoryAutopilot.subscribe", "threadTodos.subscribe", "operatorRequests.subscribe", "operatorRequests.prune",
-      "operatorRequestMounts.subscribe",
+      "operatorRequestMounts.subscribe", "factoryLaunch.recovery", "factoryLaunch.owner",
     ], ["navigation.start", "scheduled.start", "automations.start", "gateway.start", "federation.start", "messaging.start"]);
     // Auto-compaction and turn-recovery dispatch through the registry, so they observe only once every handler is bound.
     expect(events.filter((name) => name === "autoCompaction.subscribe")).toHaveLength(1);
@@ -4266,6 +4270,9 @@ vi.mock("../runtime-lease-manager", () => {
 vi.mock("../app-server/desktop-app-server-service", () => {
   const service = {
     archiveThread: appServerArchiveThreadMock,
+    factoryLaunchPublicationPorts: () => ({ resolveOrigin: vi.fn(), requestGithub: vi.fn(), attach: vi.fn() }),
+    installFactoryLaunchRecovery: vi.fn(() => () => undefined),
+    installFactoryLaunchOwner: vi.fn(),
     onPrStatusTransition: vi.fn(() => () => undefined),
     setOnboardingProjectSeedPromise: vi.fn(),
     setThreadPin: appServerSetThreadPinMock,

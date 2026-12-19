@@ -117,7 +117,18 @@ function sourceUrl(value: unknown, fallback: string): string {
 function run(r: ForgeRepository, p: Payload) {
   const id = positiveId(p.id);
   if (typeof p.status !== "string") throw new ForgeReadError("invalid_response", "Run status is absent from the provider response.");
-  return { id, name: text(p.name), status: text(p.status), conclusion: text(p.conclusion), branch: text(p.head_branch ?? p.ref), headSha: text(p.head_sha ?? p.sha), event: text(p.event ?? p.source), attempt: p.run_attempt, createdAt: text(p.created_at), updatedAt: text(p.updated_at), url: sourceUrl(p.html_url ?? p.web_url, `${repositoryUrl(r)}/${r.provider === "github" ? "actions/runs" : "-/pipelines"}/${id}`) };
+  // A name is a label. Preserve GitHub's workflow and PR identities for
+  // consumers that need to distinguish two PRs sharing a source ref.
+  const workflowId = r.provider === "github" && Number.isSafeInteger(p.workflow_id) ? p.workflow_id : undefined;
+  const pullRequests = r.provider === "github" && Array.isArray(p.pull_requests) && p.pull_requests.length === 1
+    ? items(p.pull_requests).map(pr => {
+      const head = object(pr.head ?? {});
+      const base = object(pr.base ?? {});
+      return { number: pr.number, headSha: text(head.sha), headRef: text(head.ref),
+        baseSha: text(base.sha), baseRef: text(base.ref) };
+    }) : undefined;
+  return { id, ...(workflowId ? { workflowId } : {}), ...(pullRequests ? { pullRequests } : {}),
+    name: text(p.name), status: text(p.status), conclusion: text(p.conclusion), branch: text(p.head_branch ?? p.ref), headSha: text(p.head_sha ?? p.sha), event: text(p.event ?? p.source), attempt: p.run_attempt, createdAt: text(p.created_at), updatedAt: text(p.updated_at), url: sourceUrl(p.html_url ?? p.web_url, `${repositoryUrl(r)}/${r.provider === "github" ? "actions/runs" : "-/pipelines"}/${id}`) };
 }
 function job(r: ForgeRepository, p: Payload) {
   const id = positiveId(p.id);

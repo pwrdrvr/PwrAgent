@@ -398,12 +398,12 @@ export async function runCodexUpdateProcess(
         drainTimer = setTimeout(() => finish({ exitCode: null, signal: "SIGKILL" }), KILL_GRACE_MS);
       }, KILL_GRACE_MS);
     }, options.timeoutMs ?? CODEX_UPDATE_TIMEOUT_MS);
-    const collect = (chunk: Buffer | string): void => {
-      outputTail = appendOutputTail(outputTail, chunk.toString());
+    const collect = (text: string): void => {
+      outputTail = appendOutputTail(outputTail, text);
     };
-    child.stdout?.on("data", collect);
+    child.stdout?.setEncoding("utf8").on("data", collect);
     if (options.stdoutOnly) child.stderr?.resume();
-    else child.stderr?.on("data", collect);
+    else child.stderr?.setEncoding("utf8").on("data", collect);
     child.once("error", (error) => {
       outputTail = appendOutputTail(outputTail, `${error.message}\n`);
       finish({ exitCode: null, signal: null });

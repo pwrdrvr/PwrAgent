@@ -89,8 +89,9 @@ Workspace dependency manifests always retain workspace coverage.
   packages` runs only under `full_platforms`.
 - `macOS unit tests` runs Darwin-native unit tests on `macos_native` PRs and
   `main` pushes affecting Darwin-native code (and on non-Darwin `main` pushes
-  runs directly edited Darwin-native tests plus Vitest-impacted tests whose
-  Darwin-only assertions skip on Linux), and runs the full six-lane matrix under
+  runs directly edited Darwin-native tests, Vitest-impacted tests whose
+  Darwin-only assertions skip on Linux, and the affected Unix bridge socket
+  regression), and runs the full six-lane matrix under
   `full_platforms`.
 - A narrowed Desktop E2E list runs in one lane on Linux, macOS, and Windows.
   Each platform's Playwright run evaluates its own skips. The verifier requires

@@ -32,14 +32,16 @@ tests a separate, read-only alternative.
 ### Cloudflare account authorization
 
 Gateway setup uses the [Cloudflare API authorization code flow](https://developers.cloudflare.com/fundamentals/oauth/create-an-oauth-client/)
-with S256 PKCE. A distributor registers a desktop client with token
+with S256 PKCE. Desktop builds include the registered PwrAgent client ID by
+default, including for reauthorization and iPhone repair. Distributors can
+override the ID by registering a desktop client with token
 authentication method `none`, redirect `http://127.0.0.1:47839/callback` and the
 seven required scopes below. Set `PWRAGENT_CLOUDFLARE_SETUP_CLIENT_ID` to its
 public client ID when building the desktop. No client secret belongs in
 the build. Private registrations serve members of the registering account.
 Distribution to other accounts requires Cloudflare's public visibility
-and verified client domain. Confirm the exact loopback redirect and scopes
-in an isolated registration before enabling the button in distribution.
+and a verified client domain. A distributor using a different registration
+should verify its loopback redirect and scopes on an isolated gateway.
 
 | Scope | Use |
 | --- | --- |
@@ -61,7 +63,7 @@ Check Cloudflare's [catalog mirror](https://github.com/cloudflare/mcp/blob/82d14
 against the [authenticated catalog](https://developers.cloudflare.com/api/iam/oauth-scopes/methods/list/)
 when registering. The main process owns state, verifier and bearer. Setup
 requests no offline access. Disconnect drops the in-memory authorization.
-A build without a registration uses an [account token template](https://developers.cloudflare.com/fundamentals/api/how-to/account-owned-token-template/).
+The optional manual path uses an [account token template](https://developers.cloudflare.com/fundamentals/api/how-to/account-owned-token-template/).
 Group IDs distinguish zone and account Access permissions. The template uses
 the combined Access organization, identity provider and group read permission.
 Account token creation requires API Token Provisioning or Super Administrator.

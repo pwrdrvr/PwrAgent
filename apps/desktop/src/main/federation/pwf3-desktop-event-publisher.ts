@@ -1,0 +1,555 @@
+import { createHash, type Hash } from "node:crypto";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import type { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
+import { ReplayLog } from "@pwragent/federation/pwf3-transport/replay-log";
+import { openParams } from "@pwragent/federation/pwf3-transport/subscriptions";
+import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { OperatorRequestsChangedEvent } from "@pwragent/shared/contracts/operator-requests";
+import { Pwf3CollectionId as Id, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import {
+  subscriptionChanges, type collections, type collectionResponse, type Lookup, type Receipt,
+  type ReplayCursor, type SubscriptionChange, type ThreadKey,
+} from "@pwragent/shared/contracts/pwf3-registry";
+import { encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
+import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
+import { historySegments, type HistoryWindow } from "../app-server/pwf3-history-projection";
+import { getMainLogger } from "../log";
+import type { OwnerQueueEvents } from "../owner-queue-services";
+import type { FederationPtyExitParams } from "./federation-pty-service";
+
+type Collection = typeof Id.THREAD_LIST | typeof Id.PROJECT_DIRS | typeof Id.THREAD_TODOS;
+type CollectionScope<K extends Collection> = {
+  collectionId: K;
+  scope: Infer<(typeof collections)[K]["scope"]>;
+  pageLimit?: number;
+  cursor?: Uint8Array;
+  anchor?: K extends typeof Id.THREAD_LIST ? ThreadKey : string;
+};
+type Page<K extends Collection> = Infer<ReturnType<typeof collectionResponse<Infer<(typeof collections)[K]["item"]>>>>;
+type Terminal = { sessionId: string; lease: string };
+type Research = QueryResult<"research.readItem">;
+type Inbox = "operator" | "notifications";
+export type ChangeTarget =
+  | { topic: Inbox; scope: { owner: string }; thread?: ThreadKey }
+  | { topic: "factory"; scope: { owner: string; projectKey: string } }
+  | { topic: "checkout"; scope: { owner: string; resourceId: string } };
+type Target =
+  | ChangeTarget
+  | { topic: "thread"; scope: ThreadKey }
+  | { topic: "collection"; scope: CollectionScope<Collection> }
+  | { topic: "research"; scope: { runId: string } }
+  | { topic: "terminal"; scope: Terminal }
+  | { topic: "command"; scope: Lookup };
+
+interface Options {
+  owner: string;
+  server: Pick<NativeSubscriptionServer, "register">;
+  // Optional owner bus. The index below visits only viewers that registered
+  // the specific projection changed by an owner-local notification.
+  registry?: Pick<DesktopBackendRegistry, "onEvent">;
+  // The queue also publishes threadless changes to pending requests and seen marks.
+  queueEvents?: Pick<OwnerQueueEvents, "on" | "off">;
+  // Include exact interest, thread visibility, caller namespace and live leases.
+  // For inbox changes, check target.thread visibility when present without
+  // requiring a live transcript. This runs on publication and again on replay.
+  authorized: (viewer: string, target: Target) => boolean;
+}
+
+function key(viewer: string, target: Target) {
+  const { topic, scope } = target;
+  if (topic === "thread") {
+    return JSON.stringify([viewer, topic, scope.backend, scope.threadId]);
+  }
+  const encoded = openParams({ subId: 0, topic, scope, resume: { epoch: 0n, seq: 0n } });
+  return JSON.stringify([viewer, topic, encodeCbor(encoded.get(3)!).toString("base64")]);
+}
+
+// Register interest at the producer. There is no traversal of connections,
+// threads or even other projections of the same collection on publication.
+export function createDesktopEventPublisher({ owner, server, authorized, registry, queueEvents }: Options) {
+  type Capture = {
+    lifetime: AbortSignal;
+    stopped: AbortController;
+    users: number;
+    opened: boolean;
+    cursor(): ReplayCursor;
+  };
+  type Feed = { capture?: Capture; deny(): void; close(): void; emit(value: unknown): void };
+  const feeds = new Map<string, Feed>();
+  let disposed = false;
+
+  const interests = new Map<string, Map<string, Set<Feed>>>();
+  function index(topic: string, viewer: string, feed: Feed) {
+    let viewers = interests.get(topic);
+    if (!viewers) interests.set(topic, viewers = new Map());
+    let bucket = viewers.get(viewer);
+    if (!bucket) viewers.set(viewer, bucket = new Set());
+    bucket.add(feed);
+    return () => {
+      bucket.delete(feed);
+      if (!bucket.size) viewers.delete(viewer);
+      if (!viewers.size) interests.delete(topic);
+    };
+  }
+  function threadKey(domain: string, t: ThreadKey) {
+    return JSON.stringify([domain, t.backend, t.threadId]);
+  }
+  function changeKey(topic: "factory" | "checkout", id: string) {
+    return JSON.stringify([topic, id]);
+  }
+  function dependency(target: Target) {
+    if (target.topic === "thread") return threadKey("thread", target.scope);
+    if (target.topic === "operator" || target.topic === "notifications") return target.topic;
+    if (target.topic === "factory") return changeKey(target.topic, target.scope.projectKey);
+    if (target.topic === "checkout") return changeKey(target.topic, target.scope.resourceId);
+    if (target.topic !== "collection") return;
+    const { collectionId, scope } = target.scope;
+    if (collectionId === Id.THREAD_TODOS && scope.kind === "thread") return threadKey("todo", scope.thread);
+    if (collectionId === Id.THREAD_LIST && scope.kind === "exact") return threadKey("row", scope.selector);
+    if (collectionId === Id.PROJECT_DIRS && scope.kind === "roots") return "roots";
+  }
+
+  function install<T, U = unknown>(viewer: string, interest: Target, signal: AbortSignal,
+    source: Pick<ReplayLog<U, unknown>, "current" | "follow">, emit: (value: T) => void,
+    visible?: (event: U) => boolean) {
+    signal.throwIfAborted();
+    if (disposed) throw new Error("Desktop publisher is closed");
+    const target = structuredClone(interest);
+    if (!viewer || viewer === owner || !authorized(viewer, target)) throw new CommandError(E.ERR_SCOPE_DENIED);
+    const id = key(viewer, target);
+    if (feeds.has(id)) throw new Error("Duplicate desktop subscription");
+    const unregister = server.register<U>(viewer, { ...target, owner }, {
+      get current() { return source.current; },
+      authorized(event) {
+        return !disposed && authorized(viewer, target)
+          && (event === undefined || !visible || visible(event));
+      },
+      follow(after, abort, ack, deliver, expired) {
+        const capture = feed.capture;
+        if (capture && !abort.aborted) {
+          capture.users++;
+          abort.addEventListener("abort", () => { capture.users--; }, { once: true });
+        }
+        return source.follow(after, abort, ack, deliver, expired);
+      },
+    });
+    const topic = dependency(target);
+    function close() {
+      detach(E.ERR_CURSOR_EXPIRED);
+    }
+    function detach(reason: typeof E.ERR_SCOPE_DENIED | typeof E.ERR_CURSOR_EXPIRED) {
+      if (feeds.get(id)?.close !== close) return;
+      signal.removeEventListener("abort", close);
+      if (unindex) unindex();
+      feeds.delete(id);
+      if (feed.capture) {
+        const group = captures.get(viewer);
+        group?.delete(id);
+        if (!group?.size) captures.delete(viewer);
+        feed.capture.stopped.abort(new CommandError(reason));
+      }
+      unregister(reason);
+    }
+    const feed: Feed = { close, deny: () => detach(E.ERR_SCOPE_DENIED), emit(value) {
+      if (feeds.get(id) !== feed) return;
+      try {
+        if (!authorized(viewer, target)) return detach(E.ERR_SCOPE_DENIED);
+      } catch {
+        return detach(E.ERR_SCOPE_DENIED);
+      }
+      try {
+        emit(value as T);
+      } catch (error) {
+        // A failed projection cannot leave a replayable gap.
+        close();
+        throw error;
+      }
+    } };
+    feeds.set(id, feed);
+    const unindex = topic && index(topic, viewer, feed);
+    signal.addEventListener("abort", close, { once: true });
+    return { close, cursor: () => source.current };
+  }
+
+  type Change = AgentEvent | HistoryWindow["turns"][number] | "operator" | "notifications" | "thread";
+  function thread(viewer: string, scope: ThreadKey, signal: AbortSignal) {
+    const log = new ReplayLog<HistoryWindow["turns"][number], null>(null, () => null, 128);
+    const offsets = new Map<string, number>();
+    let active: string | undefined;
+    let streamed: Hash | undefined;
+    function reset() {
+      offsets.clear();
+      active = undefined;
+      streamed = undefined;
+      log.rotate();
+    }
+    return install<Change>(viewer, { topic: "thread", scope }, signal, log, change => {
+      // These domains have no transcript payload. Expire only this view and
+      // let its owner read refresh the corresponding sensitive snapshots.
+      if (typeof change === "string") return log.rotate();
+      if ("items" in change) {
+        const { turnId, gapAfterOffset } = change;
+        const items = historySegments(change.items);
+        const gap = gapAfterOffset === undefined ? {} : { gapAfterOffset };
+        if (!items.length) log.append({ turnId, items: [], ...gap });
+        for (const item of items) {
+          log.append({ turnId, items: [item], ...(item === items.at(-1) && gap) });
+        }
+        return;
+      }
+      const { notification } = change;
+      switch (notification.method) {
+        case "turn/started": {
+          const { turn } = notification.params;
+          if (!turn || typeof turn !== "object" || !("id" in turn) || typeof turn.id !== "string") return reset();
+          if (active === turn.id) return;
+          active = turn.id;
+          offsets.clear();
+          streamed = createHash("sha256");
+          log.append({ turnId: active, items: [] });
+          return;
+        }
+        case "item/agentMessage/delta": {
+          const { itemId, delta, turnId = active } = notification.params;
+          if (active && turnId && turnId !== active) return;
+          if (typeof itemId !== "string" || typeof delta !== "string" || !turnId || turnId !== active) return reset();
+          // History keeps the first segment at an offset. An empty segment
+          // would shadow the next real text at that same byte position.
+          if (!delta) return;
+          streamed?.update(delta);
+          const offset = offsets.get(itemId) ?? 0;
+          offsets.set(itemId, offset + Buffer.byteLength(delta));
+          for (const item of historySegments([{ itemId, offset, content: delta, role: "assistant", origin: "message" }])) {
+            log.append({ turnId, items: [item] });
+          }
+          return;
+        }
+        case "turn/completed": {
+          if (!notification.params.turnId) return reset();
+          if (active && notification.params.turnId !== active) return;
+          // A recovered answer has no canonical item ID here. If the text
+          // differs, recover it from history instead of inventing an ID.
+          const { turn } = notification.params;
+          if (!turn || typeof turn !== "object" || !("output" in turn) || !Array.isArray(turn.output)) return reset();
+          let final: Hash | undefined;
+          for (const part of turn.output) {
+            if (typeof part?.text !== "string") return reset();
+            if (part.text) (final ??= createHash("sha256")).update(part.text);
+          }
+          if (final && (!streamed || !streamed.digest().equals(final.digest()))) return reset();
+          offsets.clear();
+          active = undefined;
+          streamed = undefined;
+          log.append({ turnId: notification.params.turnId, items: [] });
+          return;
+        }
+        case "turn/failed":
+        case "turn/cancelled":
+          if (active && notification.params.turnId && notification.params.turnId !== active) return;
+          return reset();
+        case "thread/rewound":
+          return reset();
+        default:
+          // Metadata and completed items require a snapshot, but the
+          // current turn can continue without another start notification.
+          log.rotate();
+      }
+    });
+  }
+
+  function publishThread(viewer: string, scope: ThreadKey, value: Change) {
+    feeds.get(key(viewer, { topic: "thread", scope }))?.emit(value);
+  }
+
+  function publish(viewer: string | undefined, topic: string, value: unknown) {
+    const viewers = interests.get(topic);
+    if (!viewers) return;
+    // Freeze the recipients before a projection can close or replace a feed.
+    const recipients = viewer === undefined
+      ? Array.from(viewers.values()).flatMap(bucket => [...bucket])
+      : [...(viewers.get(viewer) ?? [])];
+    for (const feed of recipients) {
+      try {
+        feed.emit(value);
+      } catch (error) {
+        if (viewer !== undefined) throw error;
+        // The failed projection has closed. Keep the owner bus running
+        // without logging viewer data or the underlying read error.
+        getMainLogger("pwragent:pwf3").warn("Closed a failed desktop subscription");
+      }
+    }
+  }
+
+  function changes(viewer: string, target: ChangeTarget, signal: AbortSignal, explicit = true) {
+    type Marker = SubscriptionChange[keyof SubscriptionChange];
+    const log = new ReplayLog<Marker, null>(null, () => null, 64);
+    const visible = (event: Marker) => !("thread" in event) || !event.thread
+      || ((target.topic === "operator" || target.topic === "notifications")
+        && authorized(viewer, { ...target, thread: event.thread }));
+    const registered = install<Marker, Marker>(viewer, target, signal, log, event => {
+      if (!visible(event)) return;
+      // Validate before committing a cursor, including while disconnected.
+      encodeValue<Marker>(subscriptionChanges[target.topic], event);
+      log.append(event);
+    }, visible);
+    // An explicitly registered source stays pinned until its owner closes it.
+    const feed = feeds.get(key(viewer, target))!;
+    feed.capture = {
+      lifetime: signal, stopped: new AbortController(), users: explicit ? 1 : 0, opened: explicit, cursor: registered.cursor,
+    };
+    return registered;
+  }
+
+  // Keep idle logs across the gap between Lane 2 and SUB_OPEN. A read or
+  // active follower pins its exact viewer/scope until it releases the log.
+  const captures = new Map<string, Map<string, Feed>>();
+  async function capture<T>(viewer: string, target: ChangeTarget, lifetime: AbortSignal,
+    signal: AbortSignal, read: () => Promise<T>) {
+    signal.throwIfAborted();
+    lifetime.throwIfAborted();
+    if (target.scope.owner !== owner) throw new CommandError(E.ERR_SCOPE_DENIED);
+    const id = key(viewer, target);
+    let feed = feeds.get(id);
+    if (!authorized(viewer, target)) {
+      feed?.deny();
+      throw new CommandError(E.ERR_SCOPE_DENIED);
+    }
+    if (feed?.capture && feed.capture.lifetime !== lifetime) {
+      feed.close();
+      feed = undefined;
+    }
+    const group = captures.get(viewer) ?? new Map<string, Feed>();
+    if (!feed) {
+      if (group.size >= 32) {
+        const idle = [...group.values()].find(entry => !entry.capture?.users);
+        if (!idle) throw new CommandError(E.ERR_OVERLOADED_BUSY);
+        idle.close();
+      }
+      changes(viewer, target, lifetime, false);
+      feed = feeds.get(id)!;
+    }
+    const handle = feed.capture;
+    if (!handle) throw new CommandError(E.ERR_CONFLICT);
+    group.delete(id);
+    group.set(id, feed);
+    captures.set(viewer, group);
+    handle.users++;
+    const snapshot = handle.cursor();
+    // A port may keep working after cancellation. Release just this read's
+    // pin even if the port never replies, and observe any late rejection.
+    const stop = AbortSignal.any([signal, handle.stopped.signal]);
+    const cancelled = Promise.withResolvers<never>();
+    const cancel = () => cancelled.reject(stop.reason);
+    try {
+      const pending = read();
+      if (stop.aborted) cancel();
+      else stop.addEventListener("abort", cancel, { once: true });
+      const state = await Promise.race([pending, cancelled.promise]);
+      stop.throwIfAborted();
+      if (!authorized(viewer, target)) {
+        feed.deny();
+        throw new CommandError(E.ERR_SCOPE_DENIED);
+      }
+      const typedState = structuredClone(state);
+      const after = handle.cursor();
+      if (feeds.get(id) !== feed || snapshot.epoch !== after.epoch || snapshot.seq !== after.seq) {
+        throw new CommandError(E.ERR_CURSOR_EXPIRED);
+      }
+      handle.opened = true;
+      return { typedState, snapshot };
+    } finally {
+      stop.removeEventListener("abort", cancel);
+      if (!--handle.users && !handle.opened) feed.close();
+    }
+  }
+
+  function operatorChanged(viewer: string | undefined, kind: SubscriptionChange["operator"]["kind"], thread?: ThreadKey) {
+    publish(viewer, "operator", { owner, kind, ...(thread && { thread }) });
+  }
+  function queueChanged({ reason, backend, threadId, federationTarget }: OperatorRequestsChangedEvent) {
+    if (federationTarget) return;
+    if (backend === undefined && threadId === undefined) return operatorChanged(undefined, reason);
+    if (backend && threadId) operatorChanged(undefined, reason, { backend, threadId });
+  }
+  function notificationsChanged(viewer: string | undefined, thread?: ThreadKey) {
+    publish(viewer, "notifications", { owner, kind: "updated", ...(thread && { thread }) });
+  }
+  function factoryChanged(viewer: string | undefined, projectKey: string, kind: SubscriptionChange["factory"]["kind"]) {
+    publish(viewer, changeKey("factory", projectKey), { owner, projectKey, kind });
+  }
+  function checkoutChanged(viewer: string | undefined, resourceId: string, kind: SubscriptionChange["checkout"]["kind"]) {
+    publish(viewer, changeKey("checkout", resourceId), { owner, resourceId, kind });
+  }
+
+  function agent(event: AgentEvent, viewer?: string) {
+    if (event.federationLocalOnly || event.federationTarget) return;
+    const { method, params } = event.notification;
+    const notify = (topic: string) => publish(viewer, topic, event);
+    if (("federationTarget" in params && params.federationTarget)
+      || ("backend" in params && params.backend && params.backend !== event.backend)) return;
+    if (method === "factory/reviewCoverage/updated") {
+      if (typeof params.projectKey === "string") factoryChanged(viewer, params.projectKey, "prStates");
+      return;
+    }
+    const t = "threadId" in params && typeof params.threadId === "string"
+      ? { backend: event.backend, threadId: params.threadId } : undefined;
+    if (method === "thread/operatorRequests/changed" || method === "thread/operatorRequestDetails/changed") {
+      const { reason } = params;
+      if (reason !== "requests" && reason !== "questions" && reason !== "seen") return;
+      // When the queue is connected, the registry echo only refreshes the row.
+      if (viewer !== undefined || !queueEvents) operatorChanged(viewer, reason, t);
+    } else if (method === "thread/operatorQuestions/changed") {
+      if (viewer !== undefined || !queueEvents) operatorChanged(viewer, "questions", t);
+    } else if (method === "agentNotifications/updated") {
+      return notificationsChanged(viewer, t);
+    }
+    if (method === "navigation/directorySet/changed" || method === "navigation/directory/removed") {
+      notify("roots");
+      return;
+    }
+    if (!t) return;
+    switch (method) {
+      case "thread/todos/changed":
+      case "thread/todoDetails/changed":
+        return notify(threadKey("todo", t));
+      case "navigation/thread/seen":
+      case "thread/parent/set":
+      case "thread/parent/cleared":
+      case "thread/turnQueue/updated":
+      case "thread/turnQueue/reordered":
+        return notify(threadKey("row", t));
+      case "thread/operatorRequests/changed":
+      case "thread/operatorRequestDetails/changed":
+      case "thread/operatorQuestions/changed":
+        // Inbox changes affect the navigation row, never transcript history.
+        return notify(threadKey("row", t));
+      case "thread/rewound":
+      case "turn/started":
+      case "turn/completed":
+      case "turn/failed":
+      case "turn/cancelled":
+      case "thread/name/updated":
+      case "thread/status/changed":
+      case "thread/archived":
+      case "thread/reactions/updated":
+        notify(threadKey("row", t));
+        break;
+      case "item/agentMessage/delta":
+      case "item/transientMessage/updated":
+      case "item/completed":
+        break;
+      default:
+        return;
+    }
+    if (viewer !== undefined) publishThread(viewer, t, event);
+    else notify(threadKey("thread", t));
+  }
+  const unsubscribe = registry?.onEvent(event => agent(event));
+  queueEvents?.on("operatorRequestsChanged", queueChanged);
+
+  return {
+    thread,
+    transcript(viewer: string, scope: ThreadKey, turn: HistoryWindow["turns"][number]) {
+      publishThread(viewer, scope, turn);
+    },
+    changed(viewer: string, scope: ThreadKey, domain: "operator" | "notifications" | "thread") {
+      if (domain === "operator") operatorChanged(viewer, "requests", scope);
+      if (domain === "notifications") notificationsChanged(viewer, scope);
+      publishThread(viewer, scope, domain);
+    },
+    agent(viewer: string, event: AgentEvent) {
+      agent(event, viewer);
+    },
+    terminal(viewer: string, scope: Terminal, signal: AbortSignal) {
+      const log = new ReplayLog<QueryResult<"pty.state">["typedState"], null>(null, () => null, 1);
+      return install<FederationPtyExitParams>(viewer, { topic: "terminal", scope }, signal, log, ({ sessionId, exitCode }) =>
+        log.append({ sessionId, state: "exit", ...(exitCode !== null && exitCode >= 0 ? { exitCode } : {}) }));
+    },
+    exit(viewer: string, lease: string, event: FederationPtyExitParams) {
+      feeds.get(key(viewer, { topic: "terminal", scope: { sessionId: event.sessionId, lease } }))?.emit(event);
+    },
+    research(viewer: string, runId: string, signal: AbortSignal) {
+      const log = new ReplayLog<Research, null>(null, () => null, 64);
+      return install<Research>(viewer, { topic: "research", scope: { runId } }, signal, log, event => log.append(event));
+    },
+    researchItem(viewer: string, item: Research) {
+      feeds.get(key(viewer, { topic: "research", scope: { runId: item.runId } }))?.emit(item);
+    },
+    // The same viewer-filtered projection supplies Lane 2 and each refresh.
+    // Never accept a page from the event producer, which may see other rows.
+    collection<K extends Collection>(viewer: string, scope: CollectionScope<K>, signal: AbortSignal,
+      read: (viewer: string, request: CollectionScope<K>, snapshot: ReplayCursor) => Page<K>) {
+      const projection = structuredClone(scope);
+      const log = new ReplayLog<Page<K>, null>(null, () => null, 4);
+      return install(viewer, { topic: "collection", scope }, signal, log, () => {
+        const { epoch, seq } = log.current;
+        const snapshot = { epoch, seq: seq + 1n };
+        log.append({ ...read(viewer, projection, snapshot), snapshot });
+      });
+    },
+    collectionChanged(viewer: string, request: CollectionScope<Collection>) {
+      feeds.get(key(viewer, { topic: "collection", scope: request }))?.emit(undefined);
+    },
+    capture,
+    visible(viewer: string, target: ChangeTarget) {
+      return target.scope.owner === owner && authorized(viewer, target);
+    },
+    operator(viewer: string, signal: AbortSignal) {
+      return changes(viewer, { topic: "operator", scope: { owner } }, signal);
+    },
+    notifications(viewer: string, signal: AbortSignal) {
+      return changes(viewer, { topic: "notifications", scope: { owner } }, signal);
+    },
+    factory(viewer: string, projectKey: string, signal: AbortSignal) {
+      return changes(viewer, { topic: "factory", scope: { owner, projectKey } }, signal);
+    },
+    checkout(viewer: string, resourceId: string, signal: AbortSignal) {
+      return changes(viewer, { topic: "checkout", scope: { owner, resourceId } }, signal);
+    },
+    // An owner bus change reaches all authorized viewers of that exact
+    // projection. A viewer-specific change must supply its caller namespace.
+    operatorChanged,
+    notificationsChanged,
+    factoryChanged,
+    checkoutChanged,
+    command(viewer: string, lookup: Lookup, signal: AbortSignal, read: (viewer: string, lookup: Lookup) => Receipt) {
+      signal.throwIfAborted();
+      if (!viewer || viewer === owner || lookup.owner !== owner || !authorized(viewer, { topic: "command", scope: lookup })) {
+        throw new CommandError(E.ERR_SCOPE_DENIED);
+      }
+      const request = structuredClone(lookup);
+      const initial = { ...read(viewer, request).snapshot };
+      // ReplayLog starts at zero. Translate both directions to preserve the
+      // durable cursor when interest starts after command admission.
+      const log = new ReplayLog<Receipt, null>(null, () => null, 8, initial.epoch);
+      const cursor = ({ epoch, seq }: ReplayCursor) => ({ epoch, seq: seq + initial.seq });
+      const source: Pick<ReplayLog<Receipt>, "current" | "follow"> = {
+        get current() { return cursor(log.current); },
+        follow(after, abort, ack, deliver, expired) {
+          log.follow({ epoch: after.epoch, seq: after.seq - initial.seq }, abort,
+            head => ack(cursor(head)), update => deliver({ ...update, ...cursor(update) }),
+            head => expired(cursor(head)));
+        },
+      };
+      const feed = install(viewer, { topic: "command", scope: request }, signal, source, () => {
+        const receipt = read(viewer, request);
+        const { epoch, seq } = source.current;
+        if (receipt.snapshot.epoch !== epoch || receipt.snapshot.seq > seq + 1n) return feed.close();
+        if (receipt.snapshot.seq === seq + 1n) log.append(receipt);
+      });
+      return feed;
+    },
+    commandChanged(viewer: string, request: Lookup) {
+      feeds.get(key(viewer, { topic: "command", scope: request }))?.emit(undefined);
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      queueEvents?.off("operatorRequestsChanged", queueChanged);
+      unsubscribe?.();
+      for (const feed of feeds.values()) feed.close();
+    },
+  };
+}

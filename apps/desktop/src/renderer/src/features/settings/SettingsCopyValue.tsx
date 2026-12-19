@@ -1,4 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { AlertCircleIcon } from "../../icons/AlertCircleIcon";
+import { CheckIcon } from "../../icons/CheckIcon";
+import { CopyIcon } from "../../icons/CopyIcon";
 import { copyText, copyTextAsCodeBlock } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
 
@@ -23,6 +26,7 @@ type SettingsCopyValueProps = {
    * component is what keeps the wording and the 1.5s reset from drifting.
    */
   compact?: boolean;
+  iconOnly?: boolean;
 };
 
 /**
@@ -31,16 +35,6 @@ type SettingsCopyValueProps = {
  * code-pill + Copy pattern already used by the messaging pairing rows.
  */
 export function SettingsCopyValue(props: SettingsCopyValueProps) {
-  const [copied, setCopied] = useState(false);
-  const resetTimer = useRef<number | undefined>(undefined);
-
-  useEffect(
-    () => () => {
-      window.clearTimeout(resetTimer.current);
-    },
-    [],
-  );
-
   return (
     <div
       className={`settings-copyvalue${
@@ -56,36 +50,45 @@ export function SettingsCopyValue(props: SettingsCopyValueProps) {
       >
         {props.value}
       </code>
-      <button
-        type="button"
-        className={`button button--ghost${
-          props.compact ? " settings-copyvalue__button--compact" : ""
-        }`}
-        aria-label={props.label ? `Copy ${props.label}` : undefined}
-        onClick={() => {
-          const copyValue = typeof props.copyValue === "function"
-            ? props.copyValue()
-            : props.copyValue ?? props.value;
-          const copy = props.copyAsCodeBlock ? copyTextAsCodeBlock : copyText;
-          void copy(copyValue, props.desktopApi).then(
-            () => {
-              setCopied(true);
-              window.clearTimeout(resetTimer.current);
-              resetTimer.current = window.setTimeout(
-                () => setCopied(false),
-                1500,
-              );
-            },
-            // A clipboard write can be refused -- no permission, an unfocused
-            // document. Staying on "Copy" is the honest answer: the operator
-            // cannot see a clipboard, so a button that silently did nothing
-            // and a button that worked looked identical.
-            () => setCopied(false),
-          );
-        }}
-      >
-        {copied ? "Copied" : "Copy"}
-      </button>
+      <SettingsCopyButton {...props} />
     </div>
+  );
+}
+
+export function SettingsCopyButton(props: SettingsCopyValueProps & { disabled?: boolean }) {
+  const [feedback, setFeedback] = useState<"Copied" | "Copy failed">();
+  const resetTimer = useRef<number | undefined>(undefined);
+
+  useEffect(
+    () => () => {
+      window.clearTimeout(resetTimer.current);
+    },
+    [],
+  );
+
+  const label = props.label ? `Copy ${props.label}` : "Copy";
+  const Icon = feedback === "Copied" ? CheckIcon : feedback === "Copy failed" ? AlertCircleIcon : CopyIcon;
+  const acknowledge = (success: boolean) => {
+    setFeedback(success ? "Copied" : props.iconOnly ? "Copy failed" : undefined);
+    window.clearTimeout(resetTimer.current);
+    resetTimer.current = window.setTimeout(() => setFeedback(undefined), 1500);
+  };
+  return (
+    <button
+      type="button"
+      disabled={props.disabled}
+      className={`button button--ghost${props.compact ? " settings-copyvalue__button--compact" : ""}${
+        props.iconOnly ? " settings-copyvalue__icon tooltip-target" : ""
+      }`}
+      aria-label={props.iconOnly ? feedback ?? label : props.label && label}
+      data-tooltip={props.iconOnly ? feedback ?? label : undefined}
+      onClick={() => {
+        const value = typeof props.copyValue === "function" ? props.copyValue() : props.copyValue ?? props.value;
+        const copy = props.copyAsCodeBlock ? copyTextAsCodeBlock : copyText;
+        void copy(value, props.desktopApi).then(() => acknowledge(true), () => acknowledge(false));
+      }}
+    >
+      {props.iconOnly ? <Icon size={16} /> : feedback ?? "Copy"}
+    </button>
   );
 }

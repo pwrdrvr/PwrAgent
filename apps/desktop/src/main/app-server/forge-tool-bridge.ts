@@ -554,8 +554,8 @@ export class ForgeToolBridge {
   }
 
   /** The local operator's confirmation supplies consent for Ask and Auto. Settings still bind. */
-  async prepareOperatorPullRequestPolicy(threadId: string, repository: ForgeRepository): Promise<() => void> {
-    const identity = await this.resolveForgeAgentIdentity({ backend: "codex", threadId });
+  async prepareOperatorPullRequestPolicy(threadId: string, repository: ForgeRepository, backend: AppServerBackendKind = "codex"): Promise<() => void> {
+    const identity = await this.resolveForgeAgentIdentity({ backend, threadId });
     return () => {
       const access = resolveForgeAgentToolAccess(this.resolveForgeToolPolicy(), "pull_requests", repository, identity);
       if (access.level === "off") {
@@ -564,8 +564,11 @@ export class ForgeToolBridge {
     };
   }
 
-  async prepareFactoryStandingForgePolicy(threadId: string, repository: ForgeRepository, group: "pull_requests" | "approve_merge"): Promise<() => void> {
-    const identity = await this.resolveForgeAgentIdentity({ backend: "codex", threadId });
+  async prepareFactoryStandingForgePolicy(
+    threadId: string, repository: ForgeRepository, group: "pull_requests" | "approve_merge",
+    backend: AppServerBackendKind = "codex",
+  ): Promise<() => void> {
+    const identity = await this.resolveForgeAgentIdentity({ backend, threadId });
     return () => {
       const { level } = resolveForgeAgentToolAccess(this.resolveForgeToolPolicy(), group, repository, identity);
       if (level !== "allow") {
@@ -1017,7 +1020,7 @@ export class ForgeToolBridge {
         nextStep: notifyOnMerge && watchArmed
           ? "A durable Merge card was raised for the operator and a PR merge watch is armed. Finish any unrelated work and end your turn; PwrAgent will wake this thread when the PR merges or closes. Do not poll or retry merge_pull_request."
           : notifyOnMerge
-            ? "A durable Merge card was raised for the operator, but arming the PR merge watch did not succeed (see watchError). Finish any unrelated work and end your turn; do not poll or retry merge_pull_request."
+            ? "A durable Merge card was raised for the operator, but arming the PR merge watch did not succeed (see watchError). No merge notification is guaranteed. For a secondary github.com PR, use attach_thread_pull_request and manage_thread_dependencies with merge_build and the exact prUrl to resume after merge checks. Do not poll or retry merge_pull_request."
             : "A durable Merge card was raised for the operator. Finish any unrelated work and end your turn; this thread will not be woken when it merges (pass notifyOnMerge: true or arm watch_thread_pull_request if you have post-merge follow-up work). Do not poll or retry merge_pull_request.",
       },
     };

@@ -11,6 +11,9 @@ import {
   THREAD_HISTORY_PAGE_LIMIT,
 } from "../../lib/thread-history-limits";
 
+/** The server cursor stays unchanged while this renderer reveals older entries. */
+export type VisibleTranscriptPagination = AppServerThreadReplayPagination & { localHiddenCount?: number };
+
 /**
  * How much of a transcript is actually mounted.
  *
@@ -36,7 +39,7 @@ export type TranscriptWindow<Entry> = {
    * server-side history is already fully fetched — otherwise the transcript
    * hides its load-older affordance over entries it already has.
    */
-  visiblePagination?: AppServerThreadReplayPagination;
+  visiblePagination?: VisibleTranscriptPagination;
   /** The server still holds a page we have not fetched. */
   canLoadFromServer: boolean;
   hasMoreHistory: boolean;
@@ -278,7 +281,7 @@ export function useTranscriptWindow<Entry>(params: {
   const hasMoreHistory = hiddenCount > 0 || canLoadFromServer;
 
   const visiblePagination = useMemo<
-    AppServerThreadReplayPagination | undefined
+    VisibleTranscriptPagination | undefined
   >(
     () =>
       hiddenCount > 0
@@ -286,6 +289,7 @@ export function useTranscriptWindow<Entry>(params: {
             ...(pagination ?? {}),
             hasPreviousPage: true,
             supportsPagination: true,
+            localHiddenCount: hiddenCount,
           }
         : pagination,
     [hiddenCount, pagination],

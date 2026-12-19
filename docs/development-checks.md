@@ -260,16 +260,38 @@ Workspace packages emit declarations and build state to their local
 redirect TypeScript to these declarations while runtime bundlers resolve the
 existing source exports. The desktop test projects resolve implementation
 source because some tests and benchmark scripts exercise private members whose
-types declaration emit erases. The desktop editor and bundler use
-`apps/desktop/tsconfig.json`.
+types declaration emit erases. The full desktop config is
+`apps/desktop/tsconfig.json`. Tools that discover the nearest project for
+production files can also use `apps/desktop/src/tsconfig.json`.
 When changing test root patterns, update the corresponding exclusions in
 `apps/desktop/tsconfig.production.json`.
 
-On hosts reporting less than 32 GiB of RAM, the main test, E2E, and script
-stage and desktop watch use two checkers and a `4608MiB` soft Go memory
-limit. On hosts with at least 32 GiB, they use four checkers and Go's default
-memory behavior. The other stages default to four checkers. Pass
-`--checkers` or set `GOMEMLIMIT` to override the defaults.
+On hosts reporting less than 32 GiB of RAM, finite workspace and desktop
+checks default to at most two checkers per project and a `3584MiB` soft Go memory
+limit. The test stage runs five processes in sequence for backends,
+integrations, threads, remaining tests, and tools (including E2E and layout).
+This trades extra work on a cold run for a smaller peak. Each process keeps
+its own incremental build state. Desktop watch keeps the full project with
+two checkers and a `4608MiB` soft limit. Go can exceed these targets when the
+live graph requires more memory.
+
+The smaller projects extend `tsconfig.tests.json`. New main tests go to
+`tsconfig.tests-other.json` by default. Mirror each new subsystem pattern
+in that project's exclusions. The typecheck oracle compares the combined
+roots with the full project. Keep E2E global declarations explicit in the
+tools project, since unrelated main tests may be the only other importers.
+
+Hosts with at least 32 GiB use the combined test project, up to four checkers
+and Go's default memory behavior. Pass `--checkers` or set `GOMEMLIMIT` to
+override checker count or the soft limit.
+
+The parallel CI lint job runs `pnpm typecheck --combined-tests --checkers 2`.
+The workspace runner accepts `--combined-tests` as its first argument to
+check main tests, E2E, layout and scripts in one process. This avoids repeated
+dependency analysis on cold CI runs. Production and renderer checks still run separately.
+Below 32 GiB this mode defaults to a `4608MiB` soft limit for each process.
+It uses more memory than the split projects. The [paired CI benchmark](https://github.com/pwrdrvr/PwrAgent/actions/runs/50375613530)
+measured both execution orders on the Linux lint runners.
 
 Use `pnpm typecheck --clean` to clear the generated typecheck outputs and
 `pnpm typecheck --verbose` to see which projects are rebuilt.
@@ -350,6 +372,9 @@ files are all watched. The root workspace command requires a finite check.
 - JavaScript and `.mjs` files remain outside this correctness gate.
 - Typed lint covers `apps/*/src/**` and `packages/**`, excluding tests, fixtures
   and generated files. Its guard reads the same patterns from the typed config.
+  The native linter discovers `apps/desktop/src/tsconfig.json` for desktop
+  sources. Keep its root files in sync with the desktop typed lint targets so
+  the type checker doesn't load test suites just to lint production files.
 - Keep both Oxlint configs at the repository root: relative override patterns
   are resolved against the config location.
 

@@ -401,6 +401,8 @@ it("reports missing verification metadata until an authenticated audit backfills
   const state = h.state()!;
   delete state.applicationAud;
   delete state.teamDomain;
+  // An older sign-in gateway with no account API token loaded: still connected, only phone verification is missing.
+  expect(await h.service.status()).toMatchObject({ accessVerification: { missing: ["audience", "team-domain"] } });
   const requests = h.calls.length;
   const warn = vi.fn();
   let version = 0;
@@ -413,13 +415,58 @@ it("reports missing verification metadata until an authenticated audit backfills
   expect(h.calls).toHaveLength(requests);
   const base = "/accounts/" + state.accountId + "/access";
   h.resources.get(base + "/apps/" + state.applicationId)!.aud = "fixture-aud";
-  h.resources.set(base + "/organizations", { auth_domain: "team.cloudflareaccess.com" });
   await h.connect();
+  // A token that cannot read the Access organization refreshes only the audience.
+  h.fail("GET", /\/access\/organizations$/, 403);
   await h.service.audit();
+  expect((await h.service.status()).accessVerification).toEqual({ missing: ["team-domain"], teamDomainRead: "refused" });
+  h.resources.set(base + "/organizations", { auth_domain: "team.cloudflareaccess.com" });
+  const audited = h.calls.length;
+  await h.service.audit();
+  // The audit only reads: no tunnel, DNS, application, policy or token changes.
+  expect(h.calls.slice(audited).filter((call) => call.method !== "GET")).toEqual([]);
   expect(h.state()).toMatchObject({ applicationAud: "fixture-aud", teamDomain: "team.cloudflareaccess.com" });
+  expect((await h.service.status()).accessVerification).toEqual({ missing: [] });
   version++;
   expect(await cache.resolve()).toEqual({ applicationAud: "fixture-aud", teamDomain: "team.cloudflareaccess.com" });
   expect(warn).toHaveBeenCalledOnce();
+});
+
+// Before this, the audit swallowed the read and every cause read as one hedged
+// "check the permission" line: a refusal, an empty Zero Trust account and an
+// outage each need a different repair, and only an outage is worth retrying.
+it.each([
+  { cause: "a refused read", setup: (h: ReturnType<typeof harness>) => h.fail("GET", /\/access\/organizations$/, 403),
+    read: "refused", transient: undefined, detail: /refused.*Sign in with Cloudflare to grant that read.*Access: Organizations, Identity Providers, and Groups Read/ },
+  { cause: "an outage", setup: (h: ReturnType<typeof harness>) => h.fail("GET", /\/access\/organizations$/, 503),
+    read: "unavailable", transient: true, detail: /usually temporary; audit again/ },
+  { cause: "an account without Zero Trust",
+    setup: (h: ReturnType<typeof harness>) => h.resources.set(`/accounts/${"a".repeat(32)}/access/organizations`, {}),
+    read: "no-organization", transient: undefined, detail: /no Zero Trust organization/ },
+])("names why the audit could not read the Access team domain ($cause)", async ({ setup, read, transient, detail }) => {
+  const h = harness("oauth");
+  await h.connect();
+  await h.provision();
+  delete h.state()!.teamDomain;
+  setup(h);
+  const check = (await h.service.audit()).find(entry => entry.label === "Access assertion verification");
+  expect(check).toMatchObject({ passed: false, detail: expect.stringMatching(detail) });
+  expect(check?.transient).toBe(transient);
+  expect(check?.detail).not.toMatch(/a{32}|token"|connector-secret/);
+  expect((await h.service.status()).accessVerification).toEqual({ missing: ["team-domain"], teamDomainRead: read });
+  // A reason belongs to the authorization that produced it.
+  h.service.disconnect();
+  expect((await h.service.status()).accessVerification).toEqual({ missing: ["team-domain"] });
+});
+
+it("fails the audit on an expired authorization instead of reporting a missing team domain", async () => {
+  const h = harness("oauth");
+  await h.connect();
+  await h.provision();
+  delete h.state()!.teamDomain;
+  h.fail("GET", /\/access\/organizations$/, 401);
+  await expect(h.service.audit()).rejects.toThrow(/authorization expired/);
+  expect((await h.service.status()).accessVerification).toEqual({ missing: ["team-domain"] });
 });
 
 // Both gates ride the same provisioning order, audit, and revocation flow, so

@@ -1,10 +1,11 @@
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { expect, it, vi, type TestContext } from "vitest";
-import { checkOwnerParity, prepareOwnerParity, withAmbientShellCanary } from "./helpers/owner-parity";
+import { prepareOwnerParity, withAmbientShellCanary } from "./helpers/owner-parity";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const original = await importOriginal<typeof import("node:fs/promises")>();
@@ -41,6 +42,27 @@ it("keeps both prepared owners open until the test supplies the checks", async (
   await fixture.check(check);
   expect(waitedForOutpost).toBe(true);
   expect(check.mock.calls.flat()).toEqual(expect.arrayContaining([desktop, outpost]));
+  expect(check).toHaveBeenCalledTimes(2);
+  expect(desktop.close).toHaveBeenCalledOnce();
+  expect(outpost.close).toHaveBeenCalledOnce();
+});
+
+it("does not exercise desktop while Outpost is still enrolling even if checks arrive early", async () => {
+  const context = testLifetime();
+  const desktop = { close: vi.fn(async () => {}) };
+  const outpost = { close: vi.fn(async () => {}) };
+  const enrollment = Promise.withResolvers<typeof outpost>();
+  const fixture = prepareOwnerParity(context, [async () => desktop, () => enrollment.promise]);
+  const check = vi.fn(async () => {});
+  const running = fixture.check(check);
+  try {
+    await setImmediate();
+    expect(check).not.toHaveBeenCalled();
+    expect(desktop.close).not.toHaveBeenCalled();
+  } finally {
+    enrollment.resolve(outpost);
+    await running;
+  }
   expect(check).toHaveBeenCalledTimes(2);
   expect(desktop.close).toHaveBeenCalledOnce();
   expect(outpost.close).toHaveBeenCalledOnce();
@@ -123,8 +145,8 @@ it("retires shell setup cancelled during directory creation before admitting own
     return release.promise;
   });
 
-  const running = checkOwnerParity(context, [start], async () => {}, (run) => withAmbientShellCanary(context.signal, run));
-  const result = running.catch((error: unknown) => error);
+  const fixture = prepareOwnerParity(context, [start], (run) => withAmbientShellCanary(context.signal, run));
+  const result = fixture.ready.catch((error: unknown) => error);
   await entered.promise;
   const timeout = new Error("test timed out");
   context.controller.abort(timeout);
@@ -138,31 +160,34 @@ it("retires shell setup cancelled during directory creation before admitting own
   expect(existsSync(root)).toBe(false);
 });
 
-it("keeps the shell scoped until running and late-starting owners have closed", async () => {
+it("keeps the shell scoped until both owners close after cancellation during a check", async () => {
   const context = testLifetime();
   const inheritedShell = process.env.SHELL;
   const closing = Promise.withResolvers<void>();
   const releaseClose = Promise.withResolvers<void>();
-  const lateStart = Promise.withResolvers<{ close(): Promise<void> }>();
-  const lateClosed = Promise.withResolvers<void>();
-  const check = vi.fn(async () => {});
-  const running = checkOwnerParity(context, [
+  const outpostClosed = Promise.withResolvers<void>();
+  const outpost = { close: async () => { outpostClosed.resolve(); } };
+  const fixture = prepareOwnerParity(context, [
     async () => ({ close: async () => { closing.resolve(); await releaseClose.promise; } }),
-    () => lateStart.promise,
-  ], check, (run) => withAmbientShellCanary(context.signal, run));
-  const result = running.catch((error: unknown) => error);
+    async () => outpost,
+  ], (run) => withAmbientShellCanary(context.signal, run));
+  await fixture.ready;
+  const result = fixture.check(async (host) => {
+    if (host === outpost) {
+      if (!context.signal.aborted) await once(context.signal, "abort");
+      context.signal.throwIfAborted();
+    }
+  }).catch((error: unknown) => error);
   await closing.promise;
   const timeout = new Error("test timed out");
   context.controller.abort(timeout);
   let finished = false;
   const join = Promise.resolve(context.onTestFinished.mock.lastCall?.[0](context as unknown as TestContext))
     .then(() => { finished = true; });
-  lateStart.resolve({ close: async () => { lateClosed.resolve(); } });
   try {
-    await lateClosed.promise;
+    await outpostClosed.promise;
     expect(process.env.SHELL).not.toBe(inheritedShell);
     expect(finished).toBe(false);
-    expect(check).toHaveBeenCalledOnce();
   } finally {
     releaseClose.resolve();
     await Promise.all([join, result]);

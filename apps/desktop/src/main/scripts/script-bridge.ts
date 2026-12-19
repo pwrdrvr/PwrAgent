@@ -6,10 +6,12 @@ export const scriptOperations = [
 ] as const;
 
 export type ScriptOperation = typeof scriptOperations[number];
+export type GuestOperation = ScriptOperation | "step.call";
 export type ScriptViolation = "INVALID_FRAME" | "UNKNOWN_OPERATION" | "VALIDATION_LIMIT";
-export type ScriptError = "VALIDATION_ERROR" | "CAPABILITY_DENIED" | "CALL_FAILED" | "OUTPUT_LIMIT";
+export type ScriptError = "VALIDATION_ERROR" | "CAPABILITY_DENIED" | "CALL_FAILED" | "OUTPUT_LIMIT"
+  | "STEP_CONFLICT" | "STEP_UNCERTAIN" | "TASK_TIMEOUT" | "TASK_FAILED" | "INVALID_OUTPUT";
 const maxReplyBytes = 262_144;
-type Call = { id: number; op: ScriptOperation; args: unknown };
+type Call = { id: number; op: GuestOperation; args: unknown };
 type Frame = Call
   | { id: number; op: "log"; args: ["log" | "warn" | "error", unknown[]] }
   | { id: number; op: "result"; args: unknown }
@@ -33,6 +35,7 @@ function decode(wire: unknown, expected: number): Frame | ScriptViolation {
       || JSON.stringify(frame) !== wire) return "INVALID_FRAME";
     const [, id, op, args] = frame;
     switch (op) {
+      case "step.call": return { id, op, args };
       case "log":
         if (!Array.isArray(args) || args.length !== 2 || !["log", "warn", "error"].includes(args[0])
           || !Array.isArray(args[1])) return "INVALID_FRAME";
@@ -93,6 +96,13 @@ export class ScriptBridge {
     redact?: (key: string, value: unknown) => unknown,
   ): string | undefined {
     if (!this.pending.delete(id)) return;
+    return ScriptBridge.encode(id, outcome, data, redact);
+  }
+
+  static encode(
+    id: number, outcome: "ok" | ScriptError, data: unknown,
+    redact?: (key: string, value: unknown) => unknown,
+  ): string {
     try {
       // Charge a lower bound on the raw JSON during traversal, before copying
       // strings or expanding more repeated rows. Array indexes aren't on wire.

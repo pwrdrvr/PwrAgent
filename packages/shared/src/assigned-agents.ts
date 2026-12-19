@@ -57,6 +57,7 @@ export type TaskEdge = {
   parent: TaskActor;
   child: TaskActor;
   roleSlug?: string;
+  roleId?: string;
   roleName?: string;
   agentMode?: AssignedAgent["mode"];
   title: string;

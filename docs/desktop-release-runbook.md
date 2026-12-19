@@ -273,13 +273,16 @@ This job has no npm publish credentials/OIDC permission. Its tested package is
 retained for the protected npm job; failure prevents desktop packaging.
 
 1. `Install macOS dependencies` populates the GitHub dependency cache only on
-   a miss (`lookup-only`). The parallel jobs restore it after this job
+   a miss (`lookup-only`). Lint and signing input preparation restore it after this job
    succeeds.
 2. `Lint and typecheck` restores dependencies, checks release metadata and
    authoritative Homebrew/Winget channels, and runs `pnpm lint`, including
    native typecheck, licensing, syntax and typed Oxlint, and the repository's
    correctness gates. There is no formatting pass.
-3. `macOS unit tests (lane N of 4)` runs the complete workspace suite using
+3. `macOS unit tests (lane N of 4)` starts after Outpost validation. Each
+   lane disables Spotlight during checkout, then selects Xcode while installing
+   dependencies without transferring the pnpm store archive. Corepack caching
+   stays enabled. The lanes run the complete workspace suite using
    `vitest.macos-ci.mts` and `--shard=<lane>/4`. Full macOS CI uses the same
    config. It assigns files to the lightest lane in descending order of
    estimated work, using timings from the first-attempt JSON artifacts in
@@ -292,8 +295,9 @@ retained for the protected npm job; failure prevents desktop packaging.
    Each lane uses the same completion check and targeted retry as macOS CI.
    A run that shuts down cleanly with up to 20 failed tests can retry those
    tests once in the lane. The retry must also shut down cleanly.
-   The macOS replay job checks all four lane manifests and installs dependencies
-   only if individual failures remain. If those tests fail again, rerun the
+   The macOS replay job checks all four lane manifests. Only if individual
+   failures remain does it check out the repository and use the same parallel
+   setup and fresh install as the lanes. If those tests fail again, rerun the
    replay job to retry just that selection. Missing results, incomplete runs
    and errors outside individual tests block release. Lane manifests, JSON
    timings and retry reports are retained for seven days.
@@ -356,11 +360,13 @@ retained for the protected npm job; failure prevents desktop packaging.
     desktop assets/notes, then waits for the existing `npm-pwragent` review.
     A protected tag push can submit the retained tarball using npm
     OIDC/provenance on its first attempt or on a rerun if GitHub confirms that
-    every prior attempt skipped the submission job.
+    every prior attempt skipped the submission job. After a confirmed global
+    `latest` submission, the same protected job advances an older public `next`
+    with npm's separately enabled OIDC dist-tag permission.
 12. `Verify desktop and Outpost release completion` runs even when a dependency
     fails or skips. It requires successful desktop publication and a verified
-    npm receipt. The first post-submission read waits at least 30 minutes under
-    project policy. A pending receipt gives the earliest continuation time.
+    npm receipt. The first post-submission packument read waits at least 30
+    minutes under project policy. A pending receipt gives the earliest continuation time.
     Follow the [partial-failure recovery](headless-npm-release.md#partial-failures-and-retries)
     to resume verification on the original run with its tested bytes.
 
@@ -528,6 +534,9 @@ The suffix-free npm version reaches `latest` during the shared workflow,
 before GitHub promotion. Suffixed versions use `next`; older maintenance trains
 use guarded per-train channels when necessary. See the
 [npm channel contract](headless-npm-release.md#version-preparation-and-npm-channels).
+The verified npm receipt reports when public `next` trails public `latest`.
+See [public `next` backfill](headless-npm-release.md#public-next-after-a-stable-release)
+for the separate npm operator procedure.
 
 If the automated release-notes job fails or GitHub temporarily rejects the
 release edit, use this manual fallback after confirming the notes file contains

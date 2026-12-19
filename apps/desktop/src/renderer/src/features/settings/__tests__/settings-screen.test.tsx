@@ -4656,6 +4656,63 @@ describe("SettingsScreen", () => {
     }));
   });
 
+  it("offers default-off native IPC below the MCP switch and saves it while MCP is off", async () => {
+    const snapshot = createSnapshot();
+    snapshot.experimental.codexAgentToolsMcp = { value: false, source: "config" };
+    snapshot.experimental.codexAgentToolsNativeIpc = { value: false, source: "default", supported: true, active: false };
+    const settings = createSettingsState(snapshot);
+    render(<SettingsScreen
+      desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={settings} onClose={() => undefined}
+    />);
+    const mcp = screen.getByRole("switch", { name: "Use MCP for PwrAgent tools" });
+    const toggle = screen.getByRole("switch", { name: "Use native IPC for PwrAgent tools" });
+    expect(mcp.compareDocumentPosition(toggle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(mcp.closest("section")).toBe(toggle.closest("section"));
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByText(/only when both switches are on/)).toBeInTheDocument();
+    expect(screen.queryByTestId("codex-agent-tools-native-ipc-restart")).toBeNull();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({
+      experimental: { codexAgentToolsNativeIpc: true },
+    }));
+  });
+
+  it.each([
+    { value: true, active: false, chip: "On after owner restart" },
+    { value: false, active: true, chip: "Off after owner restart" },
+  ])("reports native IPC $value as pending until the owner restarts", ({ value, active, chip }) => {
+    const snapshot = createSnapshot();
+    snapshot.experimental.codexAgentToolsNativeIpc = { value, source: "config", supported: true, active };
+    render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
+    expect(screen.getByTestId("codex-agent-tools-native-ipc-restart")).toHaveTextContent(chip);
+  });
+
+  it("locks native IPC on an unsupported owner but keeps a saved opt-in reversible", async () => {
+    const snapshot = createSnapshot();
+    snapshot.experimental.codexAgentToolsNativeIpc = { value: false, source: "default", supported: false };
+    const settings = createSettingsState(snapshot);
+    const view = render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={settings} onClose={() => undefined} />);
+    const locked = screen.getByRole("switch", { name: "Use native IPC for PwrAgent tools" });
+    expect(screen.getByText("Native IPC needs an owner on macOS or Linux.")).toBeInTheDocument();
+    fireEvent.click(locked);
+    expect(settings.writeConfig).not.toHaveBeenCalled();
+    view.unmount();
+
+    snapshot.experimental.codexAgentToolsNativeIpc = { value: true, source: "config", supported: false };
+    const rollback = createSettingsState(snapshot);
+    render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
+      initialSection="experimental" settings={rollback} onClose={() => undefined} />);
+    expect(screen.queryByText("Native IPC needs an owner on macOS or Linux.")).toBeNull();
+    expect(screen.getByTestId("codex-agent-tools-native-ipc-unsupported")).toHaveTextContent("Not supported on this owner");
+    fireEvent.click(screen.getByRole("switch", { name: "Use native IPC for PwrAgent tools" }));
+    await waitFor(() => expect(rollback.writeConfig).toHaveBeenCalledWith({
+      experimental: { codexAgentToolsNativeIpc: false },
+    }));
+  });
+
   it("offers default-off focused summaries inside Token Miser and saves the independent toggle", async () => {
     const snapshot = createSnapshot();
     snapshot.experimental.tokenMiserEnabled = { value: true, source: "config" };

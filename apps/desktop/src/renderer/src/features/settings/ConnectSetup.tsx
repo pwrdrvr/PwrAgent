@@ -1,22 +1,88 @@
-import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { PendingSpinner } from "../../components/PendingSpinner";
+import { SettingsCopyButton } from "./SettingsCopyValue";
 import { SettingsPendingIndicator } from "./SettingsLayout";
 
 type Request = Extract<CloudflareSetupRequest, { action: `connect-${string}` }>;
 type Action = Request["action"];
 type Status = NonNullable<CloudflareSetupStatus["connect"]>;
+type Repair = NonNullable<CloudflareSetupStatus["connectRepair"]>;
+type Step = NonNullable<Repair["step"]>;
+type Stop = NonNullable<Repair["stopped"]>;
+type Tone = "idle" | "dim" | "active" | "ok" | "warn" | "fail";
+type Node = [tone: Tone, note: string];
 
 const states: Record<Status["state"], string> = {
   off: "Off", starting: "Starting", online: "Online",
   reconnecting: "Reconnecting", failed: "Unavailable",
 };
 
-export function ConnectSetup({ api, enabled = true, checking = false, pairRef }: {
+const steps: readonly [Step, string, string][] = [
+  ["sign-in", "Sign in to Cloudflare", "Opens your browser"],
+  ["read", "Read Access values", "Audience and team domain"],
+  ["check", "Check Connect", "Lets a signed-in phone through"],
+];
+
+/** Where each stop leaves the route, and what to say about it. */
+const stops: Record<Stop, { access: Node; failed: Step; message: string }> = {
+  "account-token": {
+    access: ["idle", "Signed out"], failed: "sign-in",
+    message: "Browser sign-in is unavailable in this build. Connect your Cloudflare account, then retry the repair.",
+  },
+  refused: {
+    access: ["fail", "Read refused"], failed: "read",
+    message: "Cloudflare refused to let this computer’s account token read the Access organization. Browser sign-in includes that permission.",
+  },
+  "no-organization": {
+    access: ["fail", "No organization"], failed: "read",
+    message: "This Cloudflare account has no Zero Trust organization, so there’s no team domain to read. Finish setting it up in Zero Trust, then repair again.",
+  },
+  unavailable: {
+    access: ["fail", "No answer"], failed: "read",
+    message: "Cloudflare didn’t answer when PwrAgent asked for the Access values. Nothing was changed. Try again in a moment.",
+  },
+  missing: {
+    access: ["fail", "Values not returned"], failed: "read",
+    message: "Cloudflare answered without the Access values. Repair again; if this repeats, run Audit Cloudflare settings under Cloudflare Access for details.",
+  },
+};
+
+const glyphs = {
+  phone: <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2.5" width="10" height="19" rx="2.5" /><path d="M10.5 5h3" /></svg>,
+  access: <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18.5h10.5a4 4 0 0 0 .4-8 6 6 0 0 0-11.6 1.2A3.4 3.4 0 0 0 7 18.5z" /><path d="M10 14l1.6 1.6L14.5 12.7" /></svg>,
+  mac: <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="11" rx="1.5" /><path d="M2 19h20" /></svg>,
+};
+
+const badges: Partial<Record<Tone, ReactNode>> = {
+  ok: <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>,
+  warn: <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6v7M12 17.5v.5" /></svg>,
+  fail: <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17" /></svg>,
+};
+
+function RouteNode({ glyph, label, node: [tone, note] }: { glyph: ReactNode; label: string; node: Node }) {
+  return <div className={`connect-route__node connect-route__node--${tone}`}>
+    <span className="connect-route__tile">
+      {glyph}
+      {tone === "active" ? <span className="connect-route__badge"><PendingSpinner pairing="paired" size="sm" /></span>
+        : badges[tone] && <span className="connect-route__badge">{badges[tone]}</span>}
+    </span>
+    <b>{label}</b>
+    <small>{note}</small>
+  </div>;
+}
+
+export function ConnectSetup({ api, enabled = true, checking = false, repair = false, canRepair = false, showToken, onRepaired, pairRef }: {
   api?: DesktopApi;
   enabled?: boolean;
   checking?: boolean;
+  /** The saved sign-in gateway lacks the values Connect checks phones against. */
+  repair?: boolean;
+  canRepair?: boolean;
+  showToken?: () => void;
+  onRepaired?: () => void;
   pairRef?: Ref<() => void>;
 }) {
   const configure = api?.configureFederationCloudflare;
@@ -24,8 +90,21 @@ export function ConnectSetup({ api, enabled = true, checking = false, pairRef }:
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState<Action>();
   const [confirmUnlink, setConfirmUnlink] = useState(false);
+  const [step, setStep] = useState<Step>();
+  const [stopped, setStopped] = useState<Stop>();
+  const [reached, setReached] = useState<ReadonlySet<Step>>(new Set());
+  // The gateway pane re-reads the saved values on its own timer; until it
+  // does, `repair` still reports what this repair just saved.
+  const [repaired, setRepaired] = useState(false);
+  useEffect(() => {
+    if (!repair) setRepaired(false);
+  }, [repair]);
   const interval = status?.invite ? 1200 : 5000;
   const generation = useRef(0);
+  const available = enabled || canRepair;
+  // A late status is not consent to issue an invite. Leaving this pane or
+  // losing eligibility invalidates the continuation, even if later restored.
+  useLayoutEffect(() => () => { generation.current++; }, [available, configure]);
   const polling = status?.linked || status?.state === "starting";
   useEffect(() => {
     if (!configure || busy) return;
@@ -45,31 +124,78 @@ export function ConnectSetup({ api, enabled = true, checking = false, pairRef }:
     };
     void poll();
     return () => { active = false; clearTimeout(timer); };
-  }, [configure, busy, polling, interval]);
+  }, [configure, busy, polling, interval, available]);
+
+  // The repair holds the setup latch for a browser sign-in; its step is read
+  // from the status the main process keeps for it. A step can finish between
+  // two polls, so the steps it ran come from the main process too.
+  const reach = useCallback((steps: readonly Step[] | undefined) => {
+    if (steps?.length) setReached(previous => steps.every(step => previous.has(step)) ? previous : new Set([...previous, ...steps]));
+  }, []);
+  useEffect(() => {
+    if (!configure || busy !== "connect-repair") return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      const repair = (await configure({ action: "connect-status" }).catch(() => undefined))?.connectRepair;
+      if (!active) return;
+      const current = repair?.step;
+      if (current) {
+        reach([...repair.reached ?? [], current]);
+        setStep(current);
+      }
+      timer = setTimeout(() => void poll(), 500);
+    };
+    void poll();
+    return () => { active = false; clearTimeout(timer); };
+  }, [configure, busy, reach]);
 
   const run = useCallback(async (request: Request, pairAfterCheck = false) => {
     if (!configure) return;
     if (busy) return;
-    generation.current++;
+    const version = ++generation.current;
     setBusy(request.action);
     setError(undefined);
+    if (request.action === "connect-repair") {
+      setReached(new Set());
+      setStep(undefined);
+      setStopped(undefined);
+      setRepaired(false);
+    }
     try {
       const result = await configure(request);
-      if (pairAfterCheck && result.connect?.state === "online") {
+      if (pairAfterCheck && version !== generation.current) return;
+      const online = !result.connectRepair?.stopped && result.connect?.state === "online";
+      if (request.action === "connect-repair") {
+        reach(result.connectRepair?.reached);
+        setStopped(result.connectRepair?.stopped);
+        // A cancel also ends without a stop; only a running Connect proves the values were saved.
+        setRepaired(online);
+        if (online) onRepaired?.();
+      }
+      if (pairAfterCheck && online && !result.connect?.invite) {
         const pairing = await configure({ action: "connect-pair" });
         setStatus(pairing.connect);
       } else setStatus(result.connect);
       setConfirmUnlink(false);
     } catch {
-      setError("Connect could not complete that change. Check the connection and try again.");
+      if (version === generation.current) setError("Connect could not complete that change. Check the connection and try again.");
     } finally {
       setBusy(undefined);
+      setStep(undefined);
     }
-  }, [busy, configure]);
+  }, [busy, configure, onRepaired, reach]);
+  const open = (request: CloudflareSetupRequest) => {
+    void configure?.(request).catch(() => setError("Could not open Cloudflare. Check the connection and try again."));
+  };
+  const cancelRepair = () => {
+    generation.current++;
+    void configure?.({ action: "cancel-authorization" }).catch(() => undefined);
+  };
 
   useImperativeHandle(pairRef, () => () => {
-    if (enabled) void run({ action: "connect-gateway" }, true);
-  }, [enabled, run]);
+    if (enabled) void run({ action: repair ? "connect-repair" : "connect-gateway" }, true);
+  }, [enabled, repair, run]);
 
   const button = (label: string, request: Request, primary = false) => (
     <button type="button" className={primary ? "button button--primary" : "button button--secondary"}
@@ -78,23 +204,93 @@ export function ConnectSetup({ api, enabled = true, checking = false, pairRef }:
   );
   const invite = enabled ? status?.invite : undefined;
   const candidate = invite?.candidate;
+  const readiness = status?.readiness?.kind;
   const qr = useRef<HTMLDivElement>(null);
-  // Rechecking an existing invite must not take focus back from Cancel.
-  const qrNonce = status?.invite?.candidate ? undefined : status?.invite?.nonce;
+  // The invite can arrive before the gateway refresh makes its QR visible.
+  // Only focus it once, so a recheck never takes focus back from Cancel.
+  const focusedNonce = useRef<string | undefined>(undefined);
+  const qrNonce = candidate ? undefined : invite?.nonce;
   const checkingQr = checking && status?.invite && !status.invite.candidate;
   useEffect(() => {
-    if (qrNonce) qr.current?.focus();
+    const node = qr.current;
+    if (!node || !qrNonce || focusedNonce.current === qrNonce) return;
+    node.focus({ preventScroll: true });
+    if (node.ownerDocument.activeElement !== node) return;
+    focusedNonce.current = qrNonce;
+    // Keep the code and its copy control in view together. Scrolling on
+    // the next Tab would dismiss the keyboard tooltip as it opens.
+    node.scrollIntoView?.({ block: "center", inline: "nearest" });
   }, [qrNonce]);
-  if (!enabled && !status?.linked) {
+  const repairing = busy === "connect-repair";
+  const showRepair = available && ((repair && !repaired) || readiness === "verification-metadata" || !!stopped || repairing);
+  if (!enabled && !showRepair && !status?.linked) {
+    if (repair) return <p role="status">Repair and pair iPhone appears here once the gateway checks pass.</p>;
     // Unlinking a legacy tunnel leaves the DNS record and tunnel to remove.
     return status?.detail ? <p role="status">{status.detail}</p> : null;
   }
+  const stop = stopped && stops[stopped];
+  // A step the repair passed without stopping to show it was not needed.
+  const current = repairing ? step : stop?.failed;
+  const position = current ? steps.findIndex(([id]) => id === current) : -1;
+  const route: Record<"phone" | "access" | "mac", Node> = repairing && step === "check"
+    ? { phone: ["active", "Checking…"], access: ["ok", "Signed in"], mac: ["ok", "Values saved"] }
+    : {
+      phone: ["dim", "Not paired"],
+      access: stop ? stop.access
+        : repairing && step === "sign-in" ? ["active", "Finish in your browser…"]
+        : repairing && step === "read" ? ["ok", "Signed in"]
+        : ["idle", "Checks each sign-in"],
+      mac: repairing && step === "read" ? ["active", "Saving values…"] : ["warn", "Access values missing"],
+    };
+  const repairButton = (label: string, primary: boolean, reauthorize = false) => <button type="button"
+    className={primary ? "button button--primary" : "button button--secondary"}
+    disabled={!configure || !status || !!busy}
+    onClick={() => void run(reauthorize ? { action: "connect-repair", reauthorize } : { action: "connect-repair" }, true)}>{label}</button>;
+  const repairView = showRepair && <div className="connect-repair">
+    <div className="connect-route" role="group" aria-label="iPhone route">
+      <RouteNode glyph={glyphs.phone} label="iPhone" node={route.phone} />
+      <span aria-hidden="true" className={`connect-route__segment${route.phone[0] === "active" ? " connect-route__segment--drawing" : ""}`} />
+      <RouteNode glyph={glyphs.access} label="Cloudflare Access" node={route.access} />
+      <span aria-hidden="true" className="connect-route__segment connect-route__segment--ok" />
+      <RouteNode glyph={glyphs.mac} label="This Mac" node={route.mac} />
+    </div>
+    {stop ? <p role="alert" className="cloudflare-setup__error">{stop.message}</p>
+      : !repairing && <p role="status">{status?.detail ?? "Repair reads the missing Access values from Cloudflare and checks this gateway before showing the QR code."}</p>}
+    {(repairing || (stop && stopped !== "account-token")) && <ol className="connect-repair__steps" aria-label="Repair steps">
+      {steps.map(([id, title, note], index) => {
+        const state = index < position ? "done" : index > position ? "pending" : repairing ? "current" : "failed";
+        const skipped = state === "done" && !reached.has(id);
+        return <li key={id} className={`connect-repair__step connect-repair__step--${state}`}
+          aria-current={state === "current" ? "step" : undefined}>
+          <span className="connect-repair__dot">
+            {state === "current" ? <PendingSpinner pairing="paired" size="sm" />
+              : state === "done" ? badges.ok : state === "failed" ? badges.fail : index + 1}
+          </span>
+          <span>{title}<small>{skipped ? "Not needed" : note}</small></span>
+          {state === "current" && id !== "check" && <button type="button" className="button button--ghost"
+            onClick={cancelRepair}>Cancel</button>}
+        </li>;
+      })}
+    </ol>}
+    {!repairing && <div className="settings-button-row">
+      {!stop && repairButton("Repair and pair iPhone", true)}
+      {stopped === "account-token" && <button type="button" className="button button--primary"
+        onClick={showToken ?? (() => open({ action: "account-token-link", gate: "oauth" }))}>Connect with an account token</button>}
+      {stopped === "refused" && repairButton("Sign in with Cloudflare instead", true, true)}
+      {stopped === "no-organization" && <button type="button" className="button button--primary"
+        onClick={() => open({ action: "open-link", link: "dash-zero-trust" })}>Open Zero Trust</button>}
+      {stop && stopped !== "refused"
+        && repairButton("Repair again", stopped === "unavailable" || stopped === "missing")}
+    </div>}
+  </div>;
   return <div className="cloudflare-setup">
-      <strong>iPhones{status && " · " + states[status.state]}</strong>
-      {!status?.linked ? <>
+      <strong>iPhones{status && " · " + (repairing ? "Repairing" : stopped ? "Stopped" : states[status.state])}</strong>
+      {repairView}
+      {!status?.linked ? !showRepair && <>
         <p>Cloudflare checks sign-in before traffic reaches this computer. You approve each phone here.</p>
         <div className="settings-button-row">
-          {button("Use protected gateway", { action: "connect-gateway" }, true)}
+          <button type="button" className="button button--primary" disabled={!configure || !status || !!busy}
+            onClick={() => void run({ action: "connect-gateway" }, true)}>Pair iPhone</button>
         </div>
       </> : <>
         <p>End-to-end encrypted · {status.hostname}</p>
@@ -110,10 +306,8 @@ export function ConnectSetup({ api, enabled = true, checking = false, pairRef }:
           {invite ? <div className="connect-qr" tabIndex={-1} ref={qr}><QRCodeSVG title="Pair this computer with PwrAgent on iPhone" value={invite.url} size={216} marginSize={4} /></div>
             : <div className="connect-qr-paused" role="status">Pairing is paused while the gateway is checked.</div>}
           <div className="settings-button-row">
-            <button type="button" className="button button--secondary" disabled={!invite} onClick={() => {
-              if (!invite) return;
-              void navigator.clipboard.writeText(invite.url).catch(() => setError("Could not copy the link. Scan the code instead."));
-            }}>Copy pairing link</button>
+            <span>Pairing link</span>
+            <SettingsCopyButton iconOnly label="pairing link" desktopApi={api} disabled={!invite} value={invite?.url ?? ""} />
           </div>
         </>}
         {invite && candidate && <>
@@ -124,8 +318,8 @@ export function ConnectSetup({ api, enabled = true, checking = false, pairRef }:
           </div>
         </>}
         <div className="settings-button-row">
-          {status.state === "failed" && button("Retry Connect", { action: "connect-retry" }, true)}
-          {enabled && status.state === "online" && !invite && button("Pair iPhone", { action: "connect-pair" }, true)}
+          {status.state === "failed" && !showRepair && button("Retry Connect", { action: "connect-retry" }, true)}
+          {enabled && !showRepair && status.state === "online" && !invite && button("Pair iPhone", { action: "connect-pair" }, true)}
           {status.invite && button("Cancel pairing", { action: "connect-dismiss" })}
           {!confirmUnlink && <button type="button" className="button button--secondary"
             onClick={() => setConfirmUnlink(true)}>Unlink this computer</button>}
@@ -138,8 +332,9 @@ export function ConnectSetup({ api, enabled = true, checking = false, pairRef }:
           </div>
         </>}
       </>}
-      <SettingsPendingIndicator pending={!!busy} label={busy === "connect-gateway" ? "Checking Cloudflare Access…" : "Updating Connect…"} />
-      {status?.detail && <p role="status">{status.detail}</p>}
+      <SettingsPendingIndicator pending={!!busy && !repairing} label={busy === "connect-gateway" ? "Checking Cloudflare Access…" : "Updating Connect…"} />
+      {status?.detail && !showRepair && <p role="status">{status.detail}</p>}
+      {status?.compatibility && <p role="note">{status.compatibility.detail}</p>}
       {error && <p role="alert" className="cloudflare-setup__error">{error}</p>}
     </div>;
 }

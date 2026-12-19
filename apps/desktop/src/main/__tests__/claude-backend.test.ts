@@ -1,3 +1,4 @@
+import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
@@ -24,6 +25,9 @@ import { deliverRendererAgentEvent, forgetRendererAgentEvents, startRendererPlan
 import { ClaudeSessionReaderError } from "../claude/claude-session-reader";
 import { CLAUDE_REDACTED_THINKING_SUMMARY } from "../claude/claude-reasoning";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
+import * as claudeExecutable from "../claude/claude-executable";
+import * as claudeModels from "../claude/claude-models";
+import * as claudeSdk from "../claude/claude-sdk";
 import { CLAUDE_SELF_STARTED_TURN_HELD_REASON } from "../claude/claude-self-started-turns";
 import {
   CLAUDE_FORGE_TOOLS, CLAUDE_MCP_GATEWAY_TOOL, CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
@@ -516,6 +520,127 @@ describe("Claude SDK backend", () => {
     expect(CLAUDE_MCP_GATEWAY_TOOL).toBe("mcp__pwragent__call_mcp_tool");
     expect(f.queries[1]).not.toHaveProperty("allowedTools");
     await f.backend.close();
+  });
+
+  it("keeps HTTP initialization for a query driver that does not launch an owned Claude child", async () => {
+    const setMcpServers = vi.fn().mockResolvedValue({ added: [], removed: [], errors: {} });
+    const f = await fixture(undefined, { setMcpServers });
+    const registration = vi.fn();
+    const mcpServers = { pwragent: { type: "http" as const, url: "http://127.0.0.1:9/mcp" } };
+    try {
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }], mcpServers,
+        registerOwnedMcp: registration });
+      await f.waitForTurn();
+      expect(f.queries[0]).toMatchObject({ mcpServers, mcpServersDelivery: "initialize" });
+      expect(registration).not.toHaveBeenCalled();
+      expect(setMcpServers).not.toHaveBeenCalled();
+    } finally {
+      await f.backend.close();
+    }
+  });
+
+  it.skipIf(process.platform !== "darwin")("keeps a connected native server across Claude catalog edits until close", async () => {
+    const setMcpServers = vi.fn().mockResolvedValue({ added: [], removed: [], errors: {} });
+    const mcpServerStatus = vi.fn().mockResolvedValue([{ name: "pwragent", status: "connected" }]);
+    const f = await fixture(async function* (_options, prompt) {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      // A running background task keeps the session live across turns.
+      yield { type: "system", subtype: "task_started", task_id: "task-1", description: "build",
+        task_type: "local_bash", is_backgrounded: true } as SDKMessage;
+      for await (const message of prompt) {
+        yield { type: "result", subtype: "success", is_error: false, result: "OK",
+          user_message_uuids: [message.uuid] } as unknown as SDKMessage;
+      }
+    }, { mcpServerStatus, setMcpServers });
+    using _macho = vi.spyOn(claudeExecutable, "isClaudeMachOExecutable").mockResolvedValue(true);
+    using _sdk = vi.spyOn(claudeSdk, "loadClaudeAgentSdk").mockResolvedValue({
+      query: f.run,
+    } as unknown as Awaited<ReturnType<typeof claudeSdk.loadClaudeAgentSdk>>);
+    using _harness = vi.spyOn(claudeModels, "claudeHarnessOptions").mockImplementation((_command, env, owner) => {
+      owner?.spawned(Object.assign(new EventEmitter(), {
+        killed: false, exitCode: null, signalCode: null,
+      }) as ChildProcess);
+      return { env };
+    });
+    const backend = f.openBackend({ ...f.backendOptions, query: undefined });
+    const revoke = vi.fn();
+    const server = { name: "pwragent", type: "stdio" as const, command: "/fixture/relay",
+      args: ["--codex-stdio", "/fixture/socket"] as [string, string], env: {} };
+    const registerOwnedMcp = vi.fn(async () => ({ server, bindThread: vi.fn(), revoke }));
+    const http = { type: "http" as const, url: "http://127.0.0.1:9/mcp" };
+    const other = { ...http, url: http.url + "/other" };
+    const extra = { ...http, url: http.url + "/extra" };
+    try {
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      const catalogs: Array<Record<string, typeof http>> = [{ pwragent: http, other }, { pwragent: http, other, extra }];
+      for (const mcpServers of catalogs) {
+        await backend.startTurn({ threadId, input: [{ type: "text", text: "Continue" }], mcpServers, registerOwnedMcp });
+        await f.waitForTurn();
+      }
+      expect(f.run).toHaveBeenCalledOnce();
+      expect(registerOwnedMcp).toHaveBeenCalledOnce();
+      expect(mcpServerStatus).toHaveBeenCalled();
+      expect(setMcpServers.mock.calls).toEqual([[{ pwragent: server, other }], [{ pwragent: server, other, extra }]]);
+      expect(revoke).not.toHaveBeenCalled();
+    } finally {
+      await backend.close();
+    }
+    expect(revoke).toHaveBeenCalledOnce();
+  });
+
+  it.skipIf(process.platform !== "darwin").each([
+    { auth: "provider sign-in", routedApiKeyId: undefined, expectedKey: undefined },
+    { auth: "a routed key", routedApiKeyId: "ak_12345678", expectedKey: "fixture-routed-key" },
+  ])("falls back to HTTP when Claude never answers the native MCP status request with $auth", async ({ routedApiKeyId, expectedKey }) => {
+    const status = Promise.withResolvers<Awaited<ReturnType<Query["mcpServerStatus"]>>>();
+    const mcpServerStatus = vi.fn(() => status.promise);
+    const setMcpServers = vi.fn().mockResolvedValue({ added: [], removed: [], errors: {} });
+    const f = await fixture(undefined, { mcpServerStatus, setMcpServers });
+    const macho = vi.spyOn(claudeExecutable, "isClaudeMachOExecutable").mockResolvedValue(true);
+    const sdk = vi.spyOn(claudeSdk, "loadClaudeAgentSdk").mockResolvedValue({
+      query: f.run,
+    } as unknown as Awaited<ReturnType<typeof claudeSdk.loadClaudeAgentSdk>>);
+    const harness = vi.spyOn(claudeModels, "claudeHarnessOptions").mockImplementation((_command, env, owner) => {
+      const child = Object.assign(new EventEmitter(), {
+        killed: false, exitCode: null, signalCode: null,
+      });
+      owner?.spawned(child as ChildProcess);
+      return { env };
+    });
+    const backend = f.openBackend({
+      ...f.backendOptions,
+      query: undefined,
+      mcpStartupTimeoutMs: 25,
+      resolveRoutedKey: async () => expectedKey,
+      routedKeyRevision: () => "fixture-revision",
+    });
+    const revoke = vi.fn();
+    const server = { name: "pwragent", type: "stdio" as const, command: "/fixture/relay",
+      args: ["--codex-stdio", "/fixture/socket"] as [string, string], env: {} };
+    const mcpServers = { pwragent: { type: "http" as const, url: "http://127.0.0.1:9/mcp" } };
+    let starting: ReturnType<typeof backend.startTurn> | undefined;
+    const skillPlugin = "/fixture/pwragent/skills";
+    try {
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      starting = backend.startTurn({ threadId, input: [{ type: "text", text: "Continue" }], mcpServers, routedApiKeyId,
+        skillPlugin, registerOwnedMcp: async () => ({ server, bindThread: vi.fn(), revoke }) });
+      void starting.catch(() => {});
+      await vi.waitFor(() => expect(setMcpServers).toHaveBeenLastCalledWith(mcpServers));
+      await starting;
+      expect(f.queries[0]?.env?.ANTHROPIC_API_KEY).toBe(expectedKey);
+      expect(f.queries[0]?.plugins).toEqual([{ type: "local", path: skillPlugin }]);
+      expect(setMcpServers.mock.calls).toEqual([[{ pwragent: server }], [mcpServers]]);
+      expect(mcpServerStatus).toHaveBeenCalledOnce();
+      expect(revoke).toHaveBeenCalledOnce();
+    } finally {
+      status.resolve([]);
+      await starting?.catch(() => {});
+      await backend.close();
+      harness.mockRestore();
+      sdk.mockRestore();
+      macho.mockRestore();
+    }
   });
 
   it("relaunches an idle live session to add the gateway rule, and defers it while a task runs", async () => {
@@ -2852,12 +2977,50 @@ describe("Claude SDK backend", () => {
       delete session.forkFromSdkSessionId;
       session.sdkSessionId = SDK_SESSION;
       await f.store.save(session);
-      read.mockRejectedValueOnce(new Error("unreadable")).mockResolvedValueOnce({ sessionId: SDK_SESSION });
+      // The folder lookup, then the full search: both unreadable.
+      read.mockRejectedValueOnce(new Error("unreadable")).mockRejectedValueOnce(new Error("unreadable"))
+        .mockResolvedValueOnce({ sessionId: SDK_SESSION });
       expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
       expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
       expect(await f.backend.isResumeSessionMissing(threadId)).toBe(true);
       expect((await f.store.read(threadId)).sdkSessionId).toBe(SDK_SESSION);
       expect(f.run).not.toHaveBeenCalled();
+    });
+
+    it("finds a selected session in its own folder without searching every project folder", async () => {
+      const f = await fixture();
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      const session = await f.store.read(threadId);
+      session.sdkSessionId = SDK_SESSION;
+      session.sdkSessionDir = path.join(f.root, "moved-from");
+      await f.store.save(session);
+      const read = f.backendOptions.getSessionInfo;
+      read.mockImplementation(async (_id: string, options?: { dir?: string }) =>
+        options?.dir === session.sdkSessionDir ? { sessionId: SDK_SESSION } : undefined);
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
+      // A search of every folder costs about 9 ms per thousand projects.
+      expect(read.mock.calls).toEqual([[SDK_SESSION, { dir: session.sdkSessionDir }]]);
+      // A session written elsewhere is still found by the full search.
+      read.mockReset();
+      read.mockImplementation(async (_id: string, options?: { dir?: string }) =>
+        options?.dir ? undefined : { sessionId: SDK_SESSION });
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
+      expect(read.mock.calls).toEqual([[SDK_SESSION, { dir: session.sdkSessionDir }], [SDK_SESSION]]);
+      // One unreadable folder still leaves the full search to decide.
+      read.mockReset();
+      read.mockImplementation(async (_id: string, options?: { dir?: string }) => {
+        if (options?.dir) throw new Error("EACCES");
+        return undefined;
+      });
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(true);
+      // A fork's source lives in its own thread's folder, so only the full search can find it.
+      delete session.sdkSessionId;
+      session.forkFromSdkSessionId = SDK_SESSION;
+      await f.store.save(session);
+      read.mockReset();
+      read.mockResolvedValue({ sessionId: SDK_SESSION });
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
+      expect(read.mock.calls).toEqual([[SDK_SESSION]]);
     });
 
     it.each([true, false])("recovers only the resumed session when startup rejects before init (matches: %s)", async (matches) => {

@@ -96,7 +96,7 @@ import { discoverLocalAcpAgentRecords } from "../acp/acp-instance-discovery";
 import { resolveE2eAcpDiscoveryOptions } from "../acp/acp-e2e-discovery";
 import type { AcpLaunchDescriptor } from "../acp/acp-launch-descriptor";
 import { isManagedAntigravityCommand, MANAGED_ANTIGRAVITY_ENV } from "../acp/antigravity-managed-runtime";
-import { resolveAntigravityCommandPath } from "../acp/antigravity-runtime-retention";
+import { resolveAntigravityCommandPath, supportsAntigravityWorkspacePool } from "../acp/antigravity-runtime-retention";
 import type { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 import {
   assertProviderDiscoveryPermit,
@@ -570,10 +570,9 @@ type AcpNewSessionLease = AcpClientLease & {
   releaseUnused?: () => Promise<void>;
 };
 
-// These builds passed the plain ACP workspace and HTTP MCP wire probes.
 function antigravityWorkspaceFrontCwd(agent: AcpInstalledAgentRecord, cwd?: string): string | undefined {
   return agent.backendId === "acp:antigravity"
-    && (agent.version === "1.5.19" || agent.version === "1.5.20") && cwd && path.isAbsolute(cwd)
+    && supportsAntigravityWorkspacePool(agent.version) && cwd && path.isAbsolute(cwd)
     ? path.resolve(cwd)
     : undefined;
 }
@@ -4215,6 +4214,8 @@ export class AcpBackendAdapter {
           return lease;
         } catch (error) {
           lease[Symbol.dispose]();
+          // The source may have refused to close after we started the target.
+          await this.releaseEnvironmentFront(entry).catch((failure: unknown) => this.logEnvironmentReleaseFailure(backend, failure));
           throw error;
         }
       }
@@ -5539,7 +5540,7 @@ export class AcpBackendAdapter {
     const antigravity = agent.backendId === "acp:antigravity";
     const launchDescriptor = workspaceCwd ? {
       ...agent.launchDescriptor,
-      antigravityPlainVersion: agent.version,
+      antigravityWorkspaceScoped: true,
     } : agent.launchDescriptor;
     const grok = agent.backendId === "acp:grok";
     const opencodeOutpost = agent.backendId === "acp:opencode" && this.options.runtimePolicy !== undefined;
@@ -5559,6 +5560,34 @@ export class AcpBackendAdapter {
     const observeJobMonitorCatalog = !!readPreference && verifiedJobMonitorCatalogBuild(agent);
     // The rows this process starts with, as its launch identity counted them.
     const launchEnvRevision = this.options.providerEnvRevision?.(agent.backendId);
+    const transport = this.createAcpTransport?.({ ...agent, launchDescriptor }) ?? new AcpStdioJsonRpcTransport({
+      launchDescriptor,
+      ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
+      ...this.providerEnvTransportOptions(agent.backendId, true),
+      ...(agent.backendId === "acp:opencode" && this.options.resolveOpenCodeRuntimeConfig
+        ? { resolveOpenCodeRuntimeConfig: () => this.recordOpenCodeRuntimeConfig(opencodeProcessMode) }
+        : {}),
+      ...(opencodeOutpost
+        ? { enforceOpenCodeRuntimeConfig: true }
+        : {}),
+      ...(agent.backendId === "acp:opencode" && this.options.opencodeTokenMiserHook
+        ? { opencodeTokenMiserHook: this.options.opencodeTokenMiserHook }
+        : {}),
+      ...(agent.backendId === "acp:opencode" && this.options.resolveOpenCodeSkillRoots
+        ? { resolveOpenCodeSkillRoots: this.options.resolveOpenCodeSkillRoots }
+        : {}),
+      ...(antigravity && this.options.antigravityTokenMiserHook
+        ? { antigravityTokenMiserHook: this.options.antigravityTokenMiserHook }
+        : {}),
+      observer: createCompositeJsonRpcObserver([
+        acpCapture?.observer,
+        createProtocolLogObserverFromEnv({ backend: agent.backendId }),
+      ]),
+    });
+    // The verified ACP launcher starts the MCP command under its local
+    // session worker. Other adapters and launch shapes keep their HTTP path.
+    const preferOwnedMcp = antigravity && !workspaceCwd && agent.version === "1.5.18"
+      && launchDescriptor.args.includes("--process-per-session") && !acpCapture;
     const client = new AcpAgentClient({
       backendId: agent.backendId,
       clientCapabilities: { clientInfo: readAcpClientInfo() },
@@ -5663,36 +5692,7 @@ export class AcpBackendAdapter {
       observePromptQuota: (sessionId) => this.captureQuotaObserver(agent.backendId, sessionId),
       rolloutStore: this.acpRolloutStore,
       store: this.acpSessionStore as AcpSessionStorage,
-      transport:
-        this.createAcpTransport?.({ ...agent, launchDescriptor }) ??
-        new AcpStdioJsonRpcTransport({
-          launchDescriptor,
-          ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
-          ...this.providerEnvTransportOptions(agent.backendId, true),
-          ...(agent.backendId === "acp:opencode" && this.options.resolveOpenCodeRuntimeConfig
-            ? {
-                resolveOpenCodeRuntimeConfig: () => this.recordOpenCodeRuntimeConfig(opencodeProcessMode),
-              }
-            : {}),
-          ...(opencodeOutpost
-            ? { enforceOpenCodeRuntimeConfig: true }
-            : {}),
-          ...(agent.backendId === "acp:opencode" && this.options.opencodeTokenMiserHook
-            ? { opencodeTokenMiserHook: this.options.opencodeTokenMiserHook }
-            : {}),
-          ...(agent.backendId === "acp:opencode" && this.options.resolveOpenCodeSkillRoots
-            ? { resolveOpenCodeSkillRoots: this.options.resolveOpenCodeSkillRoots }
-            : {}),
-          ...(antigravity && this.options.antigravityTokenMiserHook
-            ? { antigravityTokenMiserHook: this.options.antigravityTokenMiserHook }
-            : {}),
-          observer: createCompositeJsonRpcObserver([
-            acpCapture?.observer,
-            createProtocolLogObserverFromEnv({
-              backend: agent.backendId,
-            }),
-          ]),
-        }),
+      transport,
       onSessionUpdate: async ({
         vendorTaskActivity,
         assistantMessageItemId,
@@ -6435,19 +6435,31 @@ export class AcpBackendAdapter {
         const taskMonitor = startingTaskMonitor || (sessionId && this.options.isTaskMonitorThread?.(backendId, sessionId));
         if (this.agentToolMcpServer) {
           try {
-            const registration = await this.agentToolMcpServer.registerClient({
+            const context = {
               backend: backendId,
               threadId: sessionId,
               ...(workspaceCwd ? { sessionRegistration: true } : {}),
-              ...(taskMonitor ? { taskMonitor: true } : {}),
-              ...(!http ? { stdioFallback: useManagedGateway ? "managed-connections" as const : true } : {}),
+              ...(taskMonitor ? { taskMonitor: true as const } : {}),
               ...(http && observeJobMonitorCatalog ? { observeJobMonitorCatalog: true } : {}),
+            };
+            const ownedProcess = http && preferOwnedMcp && transport instanceof AcpStdioJsonRpcTransport
+              ? transport.readOwnedMcpProcess() : undefined;
+            const native = ownedProcess
+              ? await this.agentToolMcpServer.registerOwnedClient?.(context, ownedProcess) : undefined;
+            const registration = native ?? await this.agentToolMcpServer.registerClient({
+              ...context,
+              ...(!http ? { stdioFallback: useManagedGateway ? "managed-connections" as const : true } : {}),
             });
             const readTool = registration.readTool;
+            // ACP identifies stdio by the absence of a type. Passing the
+            // internal discriminator makes its normalizer expect a URL.
+            const { server } = registration;
             baseRegistration = {
-              servers: [http ? registration.server : buildAgentToolStdioServer(registration.server)],
+              servers: [server.type === "stdio"
+                ? { name: server.name, command: server.command, args: server.args, env: server.env }
+                : http ? server : buildAgentToolStdioServer(server)],
               bindThread: registration.bindThread,
-              releaseSessionRegistration: registration.releaseSessionRegistration,
+              releaseSessionRegistration: native?.revoke ?? registration.releaseSessionRegistration,
               readCapabilityOrientation: registration.readCapabilityOrientation,
               ...(readTool ? {
                 hostApprovesToolCall: async (serverName: string, toolName: string, args?: unknown) => {
@@ -6482,12 +6494,13 @@ export class AcpBackendAdapter {
           baseRegistration?.releaseSessionRegistration?.();
           throw new Error("The Antigravity workspace process could not register its managed HTTP tools.");
         }
-        const connectionRegistration =
-          await this.resolveMcpConnectionServers?.({ backendId, sessionId });
-        return mergeMcpServerRegistrations(
-          baseRegistration,
-          connectionRegistration,
-        );
+        try {
+          const connections = await this.resolveMcpConnectionServers?.({ backendId, sessionId });
+          return mergeMcpServerRegistrations(baseRegistration, connections);
+        } catch (error) {
+          baseRegistration?.releaseSessionRegistration?.();
+          throw error;
+        }
       },
     });
     return client;

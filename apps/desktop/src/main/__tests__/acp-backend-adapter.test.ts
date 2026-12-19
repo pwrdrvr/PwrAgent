@@ -1,4 +1,5 @@
 import { getOwnerHostServices } from "../owner-host";
+import { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
@@ -33,7 +34,9 @@ import * as antigravityUsageCooldown from "../acp/antigravity-usage-cooldown";
 import { AcpRolloutStore } from "../acp/acp-rollout-store";
 import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
+import { buildOpenCodeProviderConfig } from "../acp/opencode-provider-config";
 import { isInsideDirectory, isPwrAgentGitPath } from "../bundled-git";
+import { createOutpostRuntimePolicy } from "../owner-runtime-policy";
 import { resolvePwragentRoot } from "../profile";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
@@ -320,6 +323,83 @@ describe("describeInstalledAcpBackend", () => {
     expect(installedAcpAgentSettingsEntry(agent).unavailableReason).toBe(summary.unavailableReason);
     expect(summary.unavailableReason).toContain("Run agy in your terminal");
     expect(describeInstalledAcpBackend({ ...agent, lastDiscoveryError: undefined }).available).toBe(true);
+  });
+
+  it.each([
+    { version: "1.5.18", native: true },
+    { version: "1.5.17", native: false },
+  ])("uses the verified Antigravity launch for session MCP on $version", async ({ version, native }) => {
+    const backendId = "acp:antigravity";
+    const agent: AcpInstalledAgentRecord = {
+      ...buildInstalledAgent(), backendId, version, registryId: "antigravity",
+      launchDescriptor: {
+        backendId, registryId: "antigravity", distributionKind: "local",
+        command: "agy", args: ["acp", "--process-per-session"], env: {},
+      },
+    };
+    const sessions = new Map<string, AcpSessionMetadata>();
+    const wire: Array<{ method: string; servers: unknown }> = [];
+    const revokes: Array<ReturnType<typeof vi.fn>> = [];
+    const args: [string, string] = ["--codex-stdio", "/fixture/socket"];
+    const http = { name: "pwragent", type: "http" as const, url: "http://127.0.0.1:9/mcp", headers: [] };
+    const createAdapter = () => createTestAcpBackendAdapter({
+      acpAgentStore: {
+        getInstalledAgent: () => agent, listInstalledAgents: () => [agent], upsertInstalledAgent: vi.fn(),
+      },
+      acpSessionStore: {
+        listSessions: () => [...sessions.values()],
+        getSession: (_backend, id) => sessions.get(id),
+        upsertSession: (session) => { sessions.set(session.sessionId, session); },
+      },
+      agentToolMcpServer: {
+        registerClient: async () => ({ server: http, bindThread: vi.fn() }),
+        registerOwnedClient: async (_context, process) => {
+          expect(process.isCurrent()).toBe(true);
+          const revoke = vi.fn();
+          revokes.push(revoke);
+          return {
+            server: { name: "pwragent", type: "stdio", command: "/fixture/relay", args,
+              env: { PWRAGENT_CODEX_MCP_GRANT: "grant-" + revokes.length } },
+            bindThread: vi.fn(), revoke,
+          };
+        },
+        close: async () => {},
+      },
+      captureStores: [],
+      createAcpTransport: () => {
+        const transport = new AcpStdioJsonRpcTransport({ launchDescriptor: agent.launchDescriptor! });
+        const child = new ChildProcess();
+        vi.spyOn(transport, "connect").mockResolvedValue();
+        vi.spyOn(transport, "readOwnedMcpProcess").mockReturnValue({ child, isCurrent: () => true });
+        vi.spyOn(transport, "request").mockImplementation(async (method, params) => {
+          if (method === "session/new" || method === "session/load") wire.push({ method, servers: params?.mcpServers });
+          return method === "initialize"
+            ? { protocolVersion: 1, agentCapabilities: { loadSession: true, mcp: { http: true } } }
+            : method === "session/new" ? { sessionId: "provider-session" } : {};
+        });
+        return transport;
+      },
+      emit: vi.fn(), handleServerRequest: vi.fn(),
+    });
+    for (const step of ["new", "load"]) {
+      const adapter = createAdapter();
+      try {
+        const client = await adapter.getClient(backendId);
+        if (step === "new") await client.startSession({ sessionId: "thread", cwd: "/fixture", executionMode: "default" });
+        else await client.ensureSession(sessions.get("thread")!);
+        expect(revokes).toHaveLength(native ? wire.length : 0);
+        if (native) expect(revokes.at(-1)).not.toHaveBeenCalled();
+      } finally {
+        await adapter.close();
+      }
+      if (native) expect(revokes.at(-1)).toHaveBeenCalledOnce();
+    }
+    expect(wire).toEqual(["session/new", "session/load"].map((method, i) => ({
+      method, servers: [native ? {
+        name: "pwragent", command: "/fixture/relay", args,
+        env: [{ name: "PWRAGENT_CODEX_MCP_GRANT", value: "grant-" + (i + 1) }],
+      } : http],
+    })));
   });
 
   it("reloads independently created Antigravity threads by their own ACP session IDs", async () => {
@@ -1126,6 +1206,89 @@ describe("isAcpSessionMissingForProjectError", () => {
 });
 
 describe("AcpBackendAdapter", () => {
+  it("requires Outpost OpenCode launch config for the requested execution mode", async () => {
+    const childProcess = ChildProcess.prototype as unknown as { spawn(options: unknown): unknown };
+    using spawn = vi.spyOn(childProcess, "spawn").mockImplementation(() => {
+      throw new Error("fixture stops before launching the CLI");
+    });
+    const command = path.resolve("fixture-opencode");
+    const resolveOpenCodeRuntimeConfig = vi.fn(async () => undefined);
+    const adapter = createTestAcpBackendAdapter({
+      runtimePolicy: createOutpostRuntimePolicy({
+        PWRAGENT_OUTPOST_OPENCODE: "on",
+        PWRAGENT_OPENCODE_COMMAND: command,
+        PWRAGENT_OUTPOST_EXECUTION_MODES: "default,auto",
+      }),
+      acpSessionStore: { getSession: () => undefined, listSessions: () => [], upsertSession: vi.fn() },
+      captureStores: [],
+      emit: async () => {},
+      handleServerRequest: async () => ({}),
+      resolveBaseEnv: () => ({ OPENCODE_CONFIG: path.resolve("fixture-unmanaged-opencode.json") }),
+      resolveOpenCodeRuntimeConfig,
+    });
+    vi.spyOn(adapter, "resolveInstalledAgent").mockResolvedValue({
+      ...buildInstalledAgent(),
+      backendId: "acp:opencode",
+      registryId: "opencode",
+      launchDescriptor: {
+        backendId: "acp:opencode", registryId: "opencode", distributionKind: "local", command, args: ["acp"], env: {},
+      },
+    });
+    try {
+      await expect(adapter.getClient("acp:opencode", "auto"))
+        .rejects.toThrow("Outpost OpenCode requires a staged runtime policy configuration.");
+      expect(resolveOpenCodeRuntimeConfig).toHaveBeenCalledExactlyOnceWith({ executionMode: "auto" });
+      expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("applies OpenCode startup configuration through the default ACP transport", async () => {
+    const childProcess = ChildProcess.prototype as unknown as { spawn(options: unknown): unknown };
+    using spawn = vi.spyOn(childProcess, "spawn").mockImplementation(() => {
+      throw new Error("fixture stops before launching the CLI");
+    });
+    const ensureBridgeStarted = vi.fn(async () => {});
+    const resolveOpenCodeSkillRoots = vi.fn(async () => ["/fixture/pwragent/skills"]);
+    const resolveProviderEnvOverlay = vi.fn(async () => ({ problems: [] }));
+    const resolveOpenCodeRuntimeConfig = vi.fn(() => buildOpenCodeProviderConfig({
+      providers: [{ id: "fixture", name: "Fixture", baseUrl: "http://127.0.0.1:8080/v1", models: ["text"] }],
+      providerKeys: {},
+    }));
+    const adapter = createTestAcpBackendAdapter({
+      acpSessionStore: { getSession: () => undefined, listSessions: () => [], upsertSession: vi.fn() },
+      captureStores: [],
+      emit: async () => {},
+      handleServerRequest: async () => ({}),
+      resolveBaseEnv: () => ({}),
+      resolveProviderEnvOverlay,
+      resolveOpenCodeRuntimeConfig,
+      opencodeTokenMiserHook: { bridgeDescriptorPath: "/fixture/token-miser-bridge.json", ensureBridgeStarted },
+      resolveOpenCodeSkillRoots,
+    });
+    vi.spyOn(adapter, "resolveInstalledAgent").mockResolvedValue({
+      ...buildInstalledAgent(),
+      backendId: "acp:opencode",
+      registryId: "opencode",
+      launchDescriptor: {
+        backendId: "acp:opencode", registryId: "opencode", distributionKind: "local", command: "fixture", args: ["acp"], env: {},
+      },
+    });
+    try {
+      await expect(adapter.getClient("acp:opencode")).rejects.toThrow("fixture stops before launching the CLI");
+      expect(ensureBridgeStarted).toHaveBeenCalledOnce();
+      expect(resolveOpenCodeSkillRoots).toHaveBeenCalledOnce();
+      expect(resolveProviderEnvOverlay).toHaveBeenCalledExactlyOnceWith("acp:opencode");
+      expect(spawn).toHaveBeenCalledOnce();
+      await expect(adapter.resolveImageInput("acp:opencode", "thread", "fixture/text", { useRecordedConfig: true }))
+        .resolves.toBe("unviewable");
+      expect(resolveOpenCodeRuntimeConfig).toHaveBeenCalledOnce();
+    } finally {
+      await adapter.close();
+    }
+  });
+
   it.each([
     ["93.7.1-rc.2+fixture", "93.7.1-rc.2+fixture"],
     ["", "0.0.0"],

@@ -1688,6 +1688,19 @@ describe("McpConnectionGatewayService", () => {
         });
       });
 
+      it("refreshes script catalog definitions without executing the Settings access probe", async () => {
+        const upstream = reportingUpstream([{ structuredContent: { workspaces: [] } }]);
+        const { connection, service } = serviceWith({ upstream });
+        const request = { connectionId: connection.id, scriptCatalogOnly: true };
+        const first = await service.listConnectionTools(request);
+        const second = await service.listConnectionTools(request);
+        expect(upstream.callTool).not.toHaveBeenCalled();
+        expect(upstream.connect).toHaveBeenCalledTimes(2);
+        expect(first.scriptPins?.length).toBeGreaterThan(0);
+        expect(second.scriptPins).toEqual(first.scriptPins);
+        expect(second.access).toBeUndefined();
+      });
+
       it("reports the new access when the tool list is unchanged", async () => {
         const threeWorkspaces = ["personal", "demos", "pwrdrvr"].map((id) =>
           workspaceEntry(id, ["apps:read", "apps:write"]));

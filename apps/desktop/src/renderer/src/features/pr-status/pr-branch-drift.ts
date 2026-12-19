@@ -35,14 +35,16 @@ export function findBranchDriftPr(params: {
   branch: string | undefined;
   baseBranch: string | undefined;
   isThreadRepository: (pr: PrSummary) => boolean;
+  measuredPrHeads?: readonly string[];
 }): PrSummary | undefined {
   const branch = params.branch?.trim();
   // A detached HEAD reports "HEAD", which no PR is named after.
-  if (!branch || branch === "HEAD") {
+  if ((!branch || branch === "HEAD") && !params.measuredPrHeads?.length) {
     return undefined;
   }
   return params.prs.find((pr) =>
-    pr.headRefName?.trim() === branch
+    ((Boolean(branch) && branch !== "HEAD" && pr.headRefName?.trim() === branch)
+      || Boolean(pr.headSha && params.measuredPrHeads?.includes(pr.headSha.toLowerCase())))
     && resolveLifecycleState(pr) === "open"
     && isSameBase(params.baseBranch, pr.baseRefName)
     && params.isThreadRepository(pr));

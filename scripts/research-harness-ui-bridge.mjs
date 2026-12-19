@@ -11,24 +11,30 @@ let busy = false;
 function observe(op, params) {
   return new Promise((resolve, reject) => {
     const connection = net.createConnection(socket);
-    let buffer = "";
+    const parts = [];
+    let bytes = 0;
+    let answered = false;
     connection.setEncoding("utf8");
     connection.setTimeout(20_000, () => connection.destroy(new Error("Harness UI request timed out")));
     connection.once("error", reject);
     connection.once("connect", () => connection.write(`${JSON.stringify({ id: 1, op, ...params })}\n`));
     connection.on("data", (chunk) => {
-      buffer += chunk;
-      if (Buffer.byteLength(buffer) > 512_000) { connection.destroy(new Error("Harness UI answer exceeds its bound")); return; }
-      const newline = buffer.indexOf("\n");
+      if (answered) return;
+      const newline = chunk.indexOf("\n");
+      const part = newline < 0 ? chunk : chunk.slice(0, newline + 1);
+      bytes += Buffer.byteLength(part);
+      if (bytes > 512_000) { connection.destroy(new Error("Harness UI answer exceeds its bound")); return; }
+      parts.push(part);
       if (newline < 0) return;
+      answered = true;
       try {
-        const answer = JSON.parse(buffer.slice(0, newline));
+        const answer = JSON.parse(parts.join(""));
         if (answer.id !== 1 || answer.error || !answer.ok) throw new Error("Harness UI observation was refused");
         resolve(answer.ok);
       } catch (error) { reject(error); }
       connection.end();
     });
-    connection.once("end", () => { if (!buffer.includes("\n")) reject(new Error("Harness UI closed before answering")); });
+    connection.once("end", () => { if (!answered) reject(new Error("Harness UI closed before answering")); });
   });
 }
 const input = readline.createInterface({ input: process.stdin });

@@ -1,4 +1,5 @@
 import { workflowSpend } from "@pwragent/owner-core/automation-savings-ledger";
+import type { ScriptRunRecord } from "@pwragent/shared/scripts";
 import type { SavingsRequest } from "@pwragent/shared/automation-savings";
 import { WorkflowSetupStore, workflowScope as scope } from "./workflow-setup-store";
 import fs from "node:fs";
@@ -54,6 +55,8 @@ export const WORKFLOW_GRAPH_SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS workflow_graph_history ON workflow_graph_runs(scope, seq);
   CREATE INDEX IF NOT EXISTS workflow_graph_slug_history ON workflow_graph_runs(scope, json_extract(summary, '$.slug'), seq);
+  CREATE INDEX IF NOT EXISTS workflow_retries ON workflow_graph_runs(scope, json_extract(summary, '$.retryOf'), seq)
+    WHERE json_extract(summary, '$.retryOf') IS NOT NULL;
   CREATE INDEX IF NOT EXISTS workflow_pr_runs ON workflow_graph_runs(json_extract(summary, '$.prKey'), seq)
     WHERE json_extract(summary, '$.prKey') IS NOT NULL;
   CREATE INDEX IF NOT EXISTS workflow_graph_active ON workflow_graph_runs(active) WHERE active = 1;
@@ -63,6 +66,8 @@ export const WORKFLOW_GRAPH_SCHEMA = `
     UNIQUE(scope, identity)
   );
   CREATE INDEX IF NOT EXISTS workflow_action_step ON workflow_action_journal(run, json_extract(metadata, '$.seq'));
+  CREATE INDEX IF NOT EXISTS workflow_script_parent ON workflow_action_journal(json_extract(metadata, '$.scriptParent'))
+    WHERE json_extract(metadata, '$.scriptParent') IS NOT NULL;
   CREATE INDEX IF NOT EXISTS workflow_action_pending ON workflow_action_journal(owner)
     WHERE state IN ('dispatching', 'running');
   CREATE TABLE IF NOT EXISTS workflow_graph_steps (
@@ -71,9 +76,13 @@ export const WORKFLOW_GRAPH_SCHEMA = `
   ) WITHOUT ROWID;
 `;
 
+type ScriptInference = Pick<ScriptRunRecord, "agentPromptCount" | "decisionCallCount" | "decisionSpend" | "prompts" | "routes">;
+
 export type WorkflowEntry = WorkflowTaskDetail & {
   actor: WorkflowActor;
   kind: "child" | "action" | "handoff";
+  attempt?: number;
+  readFailedAt?: number;
   detached: boolean;
   assigned?: true;
   seq: number;
@@ -81,8 +90,25 @@ export type WorkflowEntry = WorkflowTaskDetail & {
   receipt?: WorkflowAccounting;
   evidence?: Pick<WorkflowStep, "prompts" | "routes">;
   fingerprint?: string;
+  // Only pinned guests that have used exclusively journaled operations
+  // may be reconstructed. These digests never contain guest payloads.
+  script?: { invocation: string; paid?: string; admission?: ScriptInference };
+  scriptParent?: string;
+  scriptTask?: true;
+  scriptLabel?: string;
+  scriptProgress?: {
+    nestedRemaining: number;
+    tools: number;
+    inference?: ScriptInference;
+    taskStatus?: WorkflowTaskStatus;
+  };
   project?: string;
 };
+
+// Preserve the identity of every pre-policy action and first admission.
+function journalKey(run: string, step: string, iteration: number | undefined, item: number, attempt = 1) {
+  return JSON.stringify(attempt === 1 ? [run, step, iteration, item] : [run, step, iteration, item, attempt]);
+}
 
 type Checkpoint = { id: string; checkpoint: string; revision: number; scope: string; summary: string };
 
@@ -114,7 +140,7 @@ export class WorkflowGraphStore implements WorkflowStore {
       AND (state NOT IN ('dispatching', 'running') OR (state = 'running' AND json_extract(metadata, '$.detached') = 1))`);
     const stepId = workflowStepId(step, run.frames[0]!.slug);
     for (let i = 0; i < count; i++) {
-      if (!get.get(scope(run.actor), JSON.stringify([run.id, stepId, step.iteration, i]))) return false;
+      if (!get.get(scope(run.actor), journalKey(run.id, stepId, step.iteration, i, step.attempt))) return false;
     }
     return count > 0;
   }
@@ -124,7 +150,7 @@ export class WorkflowGraphStore implements WorkflowStore {
   claimTask(entry: WorkflowEntry) {
     const db = this.state.raw;
     const { actor, runId, stepId, iteration, itemIndex, taskId } = entry;
-    const key = JSON.stringify([runId, stepId, iteration, itemIndex]);
+    const key = journalKey(runId, stepId, iteration, itemIndex, entry.attempt);
     return db.transaction(() => {
       const row = db.prepare("SELECT metadata FROM workflow_action_journal WHERE scope = ? AND identity = ?")
         .get(scope(actor), key) as { metadata: string } | undefined;
@@ -133,6 +159,31 @@ export class WorkflowGraphStore implements WorkflowStore {
         VALUES (?, ?, ?, ?, ?, ?, ?)`).run(taskId, scope(actor), key, runId, process.pid, entry.status, JSON.stringify(entry));
       return entry;
     }).immediate();
+  }
+
+  // One indexed read per reconstructed guest. Do not scan sibling items
+  // in the same graph step when replaying a large foreach.
+  scriptClaims(parent: WorkflowEntry): WorkflowEntry[] {
+    const rows = this.state.raw.prepare(`SELECT metadata FROM workflow_action_journal
+      WHERE json_extract(metadata, '$.scriptParent') = ? AND scope = ?`)
+      .all(parent.taskId, scope(parent.actor)) as { metadata: string }[];
+    return rows.map(row => JSON.parse(row.metadata));
+  }
+
+  canResumeScript(entry: WorkflowEntry) {
+    return !!this.state.raw.prepare(`SELECT 1 FROM workflow_action_journal j
+      JOIN workflow_graph_runs g ON g.id = j.run AND g.active = 1
+      WHERE j.task = ? AND j.scope = ? AND j.run = ? AND j.state = 'running'
+        AND json_type(j.metadata, '$.script') = 'object'`)
+      .get(entry.scriptParent ?? entry.taskId, scope(entry.actor), entry.runId);
+  }
+
+  scriptHandoff(actor: WorkflowActor, id: string): WorkflowEntry | undefined {
+    const label = this.task(actor, id);
+    const key = JSON.stringify([label.runId, "s-" + id, label.iteration, label.itemIndex]);
+    const row = this.state.raw.prepare("SELECT metadata FROM workflow_action_journal WHERE scope = ? AND identity = ?")
+      .get(scope(actor), key) as { metadata: string } | undefined;
+    return row && JSON.parse(row.metadata);
   }
 
   task(actor: WorkflowActor, taskId: string): WorkflowEntry {
@@ -147,6 +198,13 @@ export class WorkflowGraphStore implements WorkflowStore {
     const db = this.state.raw;
     return db.transaction(() => {
       const next = { ...entry, ...patch, status };
+      // A recovered worker can complete after its graph has closed. Check
+      // ownership in this transaction so either retirement sees the result
+      // or the watcher discards its unpublished file.
+      if (next.scriptLabel && next.result && !db.prepare(`SELECT 1 FROM workflow_action_journal
+        WHERE task = ? AND run = ? AND state = 'dispatching'`).get(next.scriptLabel, next.runId)) {
+        delete next.result;
+      }
       const changed = db.prepare(`UPDATE workflow_action_journal SET state = ?, metadata = ?
         WHERE task = ? AND state = ? AND state IN ('dispatching', 'running')`)
         .run(status, JSON.stringify(next), entry.taskId, entry.status).changes;
@@ -319,15 +377,31 @@ export class WorkflowGraphStore implements WorkflowStore {
     const db = this.state.raw;
     const rows = seq === undefined
       ? db.prepare(`SELECT task, json_extract(metadata, '$.result') AS file FROM workflow_action_journal
-          WHERE run = ? AND json_type(metadata, '$.result') = 'text'`).all(id)
+          WHERE run = ? AND (json_type(metadata, '$.result') = 'text'
+            OR (state IN ('dispatching', 'running') AND json_extract(metadata, '$.scriptParent') IS NOT NULL))`).all(id)
       : db.prepare(`SELECT task, json_extract(metadata, '$.result') AS file FROM workflow_action_journal
-          WHERE run = ? AND json_extract(metadata, '$.seq') = ? AND json_type(metadata, '$.result') = 'text'`).all(id, seq);
+          WHERE run = ? AND json_extract(metadata, '$.seq') = ?
+            AND (json_type(metadata, '$.result') = 'text'
+              OR (state IN ('dispatching', 'running') AND json_extract(metadata, '$.scriptParent') IS NOT NULL))`).all(id, seq);
     if (!rows.length) return;
     const clear = db.prepare("UPDATE workflow_action_journal SET metadata = json_remove(metadata, '$.result') WHERE task = ?");
-    for (const row of rows as { task: string; file: string }[]) {
+    for (const row of rows as { task: string; file: string | null }[]) {
+      if (!row.file) {
+        // A cancelled or failed guest cannot settle an outstanding call.
+        // Retire the claim with its occurrence, without inventing an outcome.
+        db.prepare(`UPDATE workflow_action_journal SET state = 'unknown',
+          metadata = json_set(metadata, '$.status', 'unknown') WHERE task = ?`).run(row.task);
+        continue;
+      }
       clear.run(row.task);
       files.push(row.file);
     }
+  }
+
+  consumedEvent(run: WorkflowRun, digest: string) {
+    return !!this.state.raw.prepare(`SELECT 1 FROM workflow_event_claims
+      WHERE scope = ? AND slug = ? AND source = 'wait' AND fingerprint = ?`)
+      .get(scope(run.actor), run.id, digest);
   }
 
   save(run: WorkflowRun, ...steps: WorkflowStep[]) {
@@ -357,6 +431,15 @@ export class WorkflowGraphStore implements WorkflowStore {
               SELECT ?, seq, status, json_insert(metadata, '$.replayedFrom', run) FROM workflow_graph_steps
               WHERE run = ? AND status = 'succeeded'`)
               .run(run.id, run.retryOf);
+            // A failed-step fork inherits the prefix, including every delivery
+            // already consumed by that prefix. Entry retries start fresh.
+            const owner = scope(run.actor);
+            if (db.prepare(`SELECT 1 FROM workflow_event_claims
+              WHERE scope = ? AND slug = ? AND source = 'wait' LIMIT 1`).get(owner, run.retryOf)) {
+              db.prepare(`INSERT INTO workflow_event_claims(scope, slug, source, fingerprint, at)
+                SELECT scope, ?, source, fingerprint, at FROM workflow_event_claims
+                WHERE scope = ? AND slug = ? AND source = 'wait'`).run(run.id, owner, run.retryOf);
+            }
           }
           if (run.frames[0]?.slug === "dreaming") this.savings().claimDreaming(run.id, run.actor);
           db.prepare(`INSERT INTO workflow_graph_runs (id, scope, owner, revision, active, summary, checkpoint)
@@ -371,6 +454,11 @@ export class WorkflowGraphStore implements WorkflowStore {
         }
         const completed = active || steps.length ? steps : run.frames.flatMap((f) => f.step ?? []);
         for (const step of completed) {
+          // The checkpoint CAS and dedup claim must commit or roll back together.
+          if (step.eventDigest && step.status === "succeeded") {
+            db.prepare(`INSERT INTO workflow_event_claims(scope, slug, source, fingerprint, at)
+              VALUES (?, ?, 'wait', ?, ?)`).run(scope(run.actor), run.id, step.eventDigest, Date.now());
+          }
           if (step.journaled && (!active || step.status === "succeeded")) this.retireResults(run.id, retired, step.seq);
           for (const index of step.accounting?.keys() ?? []) this.recordReceipt(run, step, index);
         }
@@ -379,7 +467,7 @@ export class WorkflowGraphStore implements WorkflowStore {
         if (completed.length) {
           const saveStep = db.prepare(`INSERT OR REPLACE INTO workflow_graph_steps (run, seq, status, metadata) VALUES (?, ?, ?, ?)`);
           for (const step of completed) {
-            saveStep.run(run.id, step.seq, steps.length ? step.status : run.status, JSON.stringify(step));
+            saveStep.run(run.id, step.seq, steps.length || step.retryAt !== undefined ? step.status : run.status, JSON.stringify(step));
           }
         } else if (!active) {
           db.prepare(`UPDATE workflow_graph_steps SET status = ? WHERE run = ? AND status IN ('running', 'approval', 'waiting')`)
@@ -494,6 +582,21 @@ export class WorkflowGraphStore implements WorkflowStore {
     return runs;
   }
 
+  previousMigrationCheck(prKey: string, actor: Pick<WorkflowActor, "backend" | "threadId">, slug: string) {
+    // Bound the history scan to the same indexed window as the PR rail.
+    const row = this.state.raw.prepare(`SELECT json_extract(summary, '$.migrationCheck') AS evidence FROM (
+        SELECT scope, summary FROM workflow_graph_runs WHERE json_extract(summary, '$.prKey') = ?
+        ORDER BY seq DESC LIMIT 100
+      ) WHERE scope = ? AND json_extract(summary, '$.slug') = ?
+        AND json_extract(summary, '$.migrationCheck') IS NOT NULL LIMIT 1`)
+      .get(prKey, scope(actor), slug) as { evidence: string } | undefined;
+    if (row) return JSON.parse(row.evidence) as WorkflowSummary["migrationCheck"];
+  }
+
+  hasRun(actor: WorkflowActor, id: string) {
+    return !!this.state.raw.prepare("SELECT 1 FROM workflow_graph_runs WHERE id = ? AND scope = ?").get(id, scope(actor));
+  }
+
   prRuns(prKey: string) {
     const rows = this.state.raw.prepare(`SELECT scope, summary FROM workflow_graph_runs
       WHERE json_extract(summary, '$.prKey') = ? ORDER BY seq DESC LIMIT 100`).all(prKey) as {
@@ -501,13 +604,14 @@ export class WorkflowGraphStore implements WorkflowStore {
       }[];
     return rows.map(row => {
       const [backend, threadId] = JSON.parse(row.scope) as [WorkflowActor["backend"], string];
-      const { id, slug, version, status } = JSON.parse(row.summary) as WorkflowSummary;
-      return { actor: { backend, threadId }, id, slug, version, status };
+      const { id, slug, version, status, headSha } = JSON.parse(row.summary) as WorkflowSummary;
+      return { actor: { backend, threadId }, id, slug, version, status, headSha };
     });
   }
 
   runs(actor: WorkflowActor, id?: string, slug?: string, baseline: SavingsRequest["baseline"] = "regular", beforeSeq = 10001): {
     beforeSeq?: number;
+    retries?: { id: string; status: string }[];
     runs: WorkflowSummary[]; steps?: WorkflowStep[]; spend?: ReturnType<typeof workflowSpend>;
   } {
     const db = this.state.raw;
@@ -572,6 +676,9 @@ export class WorkflowGraphStore implements WorkflowStore {
     }
     // Some sibling receipts may not have arrived or may have expired.
     for (const step of steps) if (step.accounting) step.accounting = step.accounting.filter(Boolean);
-    return { runs: [summary], steps, beforeSeq: rows.length > 100 ? steps.at(-1)?.seq : undefined, spend: events.length ? workflowSpend(events, baseline) : undefined };
+    const retries = db.prepare(`SELECT id, json_extract(summary, '$.status') AS status FROM workflow_graph_runs
+      WHERE scope = ? AND json_extract(summary, '$.retryOf') = ? ORDER BY seq DESC LIMIT 100`)
+      .all(owner, id) as { id: string; status: string }[];
+    return { runs: [summary], ...(retries.length && { retries }), steps, beforeSeq: rows.length > 100 ? steps.at(-1)?.seq : undefined, spend: events.length ? workflowSpend(events, baseline) : undefined };
   }
 }

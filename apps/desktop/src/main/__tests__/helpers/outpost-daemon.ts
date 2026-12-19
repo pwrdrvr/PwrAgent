@@ -14,6 +14,7 @@ import {
 } from "@pwragent/shared/contracts/federation";
 import { type AgentEvent } from "@pwragent/shared/contracts/agent";
 import { FederationRemoteBackendClient } from "../../federation/federation-backend-bridge";
+import { FEDERATION_EVENT_STREAM_METHOD, type FederationEventStreamCursor, type FederationStreamPayload } from "../../federation/federation-event-stream";
 import { decodeFederationInvite } from "../../federation/federation-enrollment";
 import { generateFederationIdentityKeyPair } from "../../federation/federation-identity";
 import { generateNoiseStaticKeyPair } from "../../federation/federation-noise";
@@ -32,6 +33,7 @@ export type OutpostViewer = {
   /** `backend.event` payloads, in arrival order, once `subscribe` is called. */
   events: AgentEvent[];
   subscribe(eventClasses: string[]): void;
+  drainEvents(eventClasses: string[], signal?: AbortSignal): Promise<void>;
   waitForEvent(method: string, matches: (event: AgentEvent) => boolean, signal?: AbortSignal): Promise<AgentEvent>;
   viewerId: string;
   ownerInstanceId: string;
@@ -135,10 +137,10 @@ async function spawnOutpostDaemon(options: OutpostDaemonOptions & { signal: Abor
     ready.reject(new Error(`Outpost startup failed (${code ?? exitSignal}): ${errors} ${output.slice(-3000)}`));
     resolve();
   }));
-  const connections = new Set<Awaited<ReturnType<typeof connectFederationClient>>>();
+  const connections = new Set<() => void>();
   let closing: Promise<void> | undefined;
   const close = () => closing ??= (async () => {
-    for (const connection of connections) connection.close();
+    for (const disconnect of connections) disconnect();
     connections.clear();
     daemon.kill("SIGTERM");
     await exited;
@@ -152,17 +154,21 @@ async function spawnOutpostDaemon(options: OutpostDaemonOptions & { signal: Abor
     finally { await closed; }
   };
   // Grants belong to an enrolled viewer. Independent viewers share one owner.
-  const enrollViewer = async (capabilities: FederationCapability[], signal?: AbortSignal): Promise<OutpostViewer> => {
+  const enrollViewer = async (capabilities: FederationCapability[], demand?: AbortSignal): Promise<OutpostViewer> => {
+    const viewerSignal = demand ? AbortSignal.any([signal, demand]) : signal;
     // The gateway binds the port it advertises (configured as 0 above), so
     // no port is ever chosen here and released for the daemon to take.
-    const issued = await runCli("federation-invite", signal);
-    signal?.throwIfAborted();
+    const issued = await runCli("federation-invite", viewerSignal);
+    viewerSignal.throwIfAborted();
     const invite = decodeFederationInvite(JSON.parse(issued.stdout).invite);
     const gateway = new URL(invite.gatewayUrl);
     const identity = generateFederationIdentityKeyPair();
     const viewerId = randomUUID();
     const eventLog = createOwnerEventLog();
     let rpc: FederationRpcEndpoint;
+    let received: FederationEventStreamCursor | undefined;
+    let inventoryError: Error | undefined;
+    const acknowledgements = new Map<string, (error?: Error) => void>();
     const connected = await connectFederationClient({ url: invite.gatewayUrl, mode: "enroll", ...identity,
       peerInstanceId: viewerId, role: "client", inviteToken: invite.token,
       gatewayInstanceId: invite.gatewayInstanceId, gatewayPublicKeyPem: invite.gatewayPublicKeyPem,
@@ -170,26 +176,80 @@ async function spawnOutpostDaemon(options: OutpostDaemonOptions & { signal: Abor
       capabilities, deferReceiving: true,
       // This fixture advertises a loopback ws:// endpoint. Owning its TCP
       // socket makes a stalled upgrade or handshake cancellable as well.
-      createSocket: signal && (() => createConnection({ host: gateway.hostname, port: Number(gateway.port), signal })),
+      createSocket: () => createConnection({ host: gateway.hostname, port: Number(gateway.port), signal: viewerSignal }),
       onEnvelope: (envelope) => {
         if (envelope.kind === "notification" && envelope.method === "backend.event") {
-          eventLog.append(envelope.params as AgentEvent);
+          const event = envelope.params as FederationStreamPayload;
+          if (received) {
+            const expected = { epoch: received.epoch, sequence: received.sequence + 1 };
+            if (event.stream?.epoch !== expected.epoch || event.stream.sequence !== expected.sequence) {
+              inventoryError ??= new Error(`Expected owner event ${expected.epoch}/${expected.sequence}, received ${JSON.stringify(event.stream)}`);
+            }
+            received = expected;
+          }
+          eventLog.append(event);
+          return;
+        }
+        if (envelope.kind === "notification" && envelope.method === FEDERATION_EVENT_STREAM_METHOD) {
+          const ack = envelope.params as { subscriptionId: string; epoch: string; previousNavigationCursor?: FederationEventStreamCursor };
+          const finish = acknowledgements.get(ack.subscriptionId);
+          if (!finish) return;
+          if (received && (ack.previousNavigationCursor?.epoch !== received.epoch
+            || ack.previousNavigationCursor.sequence !== received.sequence)) {
+            inventoryError ??= new Error(`Owner drain acknowledged ${JSON.stringify(ack.previousNavigationCursor)}, received ${JSON.stringify(received)}`);
+          }
+          received = { epoch: ack.epoch, sequence: 0 };
+          finish(inventoryError);
           return;
         }
         rpc.receiveEnvelope(envelope);
       },
     });
-    connections.add(connected);
     rpc = new FederationRpcEndpoint({ localInstanceId: viewerId, remoteInstanceId: invite.gatewayInstanceId,
-      sendEnvelope: (envelope) => connected.sendEnvelope(envelope), defaultTimeoutMs: 3000 });
+      sendEnvelope: (envelope) => {
+        viewerSignal.throwIfAborted();
+        connected.sendEnvelope(envelope);
+      }, defaultTimeoutMs: 3000 });
+    const disconnect = () => {
+      abort[Symbol.dispose]();
+      const error = new Error("Outpost viewer closed");
+      rpc.rejectAll(error);
+      for (const finish of acknowledgements.values()) finish(error);
+      connected.close();
+      connections.delete(disconnect);
+    };
+    const abort = addAbortListener(viewerSignal, () => rpc.rejectAll(viewerSignal.reason));
+    connections.add(disconnect);
+    const subscribe = (eventClasses: string[], subscriptionId?: string) => connected.sendEnvelope({
+      kind: "notification", method: "federation.eventSubscription", id: randomUUID(),
+      params: { eventClasses, threadSelection: { kind: "all" },
+        ...(subscriptionId ? { eventStream: { protocol: 1, subscriptionId } } : {}) },
+      protocolVersion: FEDERATION_PROTOCOL_VERSION, sourceInstanceId: viewerId,
+      targetInstanceId: invite.gatewayInstanceId, createdAt: Date.now(),
+    });
     connected.startReceiving();
     return {
       client: new FederationRemoteBackendClient(rpc), rpc, events: eventLog.events, viewerId, ownerInstanceId: invite.gatewayInstanceId,
-      close: async () => { connected.close(); connections.delete(connected); },
+      close: async () => { disconnect(); },
       waitForEvent: eventLog.waitForEvent,
-      subscribe: (eventClasses) => connected.sendEnvelope({ kind: "notification", method: "federation.eventSubscription",
-        id: randomUUID(), params: { eventClasses, threadSelection: { kind: "all" } }, protocolVersion: FEDERATION_PROTOCOL_VERSION,
-        sourceInstanceId: viewerId, targetInstanceId: invite.gatewayInstanceId, createdAt: Date.now() }),
+      subscribe,
+      async drainEvents(eventClasses, demand) {
+        const bounded = AbortSignal.any([viewerSignal, AbortSignal.timeout(3000), ...(demand ? [demand] : [])]);
+        bounded.throwIfAborted();
+        const subscriptionId = randomUUID();
+        const ack = Promise.withResolvers<void>();
+        const cancel = addAbortListener(bounded, () => ack.reject(bounded.reason));
+        acknowledgements.set(subscriptionId, (error) => error ? ack.reject(error) : ack.resolve());
+        try {
+          // Replaying the same interests flushes buffered transcript frames
+          // before the new epoch is announced on this ordered connection.
+          subscribe(eventClasses, subscriptionId);
+          await ack.promise;
+        } finally {
+          cancel[Symbol.dispose]();
+          acknowledgements.delete(subscriptionId);
+        }
+      },
     };
   };
   try {

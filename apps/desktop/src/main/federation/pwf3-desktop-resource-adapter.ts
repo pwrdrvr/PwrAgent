@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { constants, copyFile, link, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
 import { fields } from "@pwragent/federation/pwf3-transport/session";
@@ -14,6 +14,7 @@ import { threadInboxRoot, THREAD_FILE_MIME } from "../app-server/thread-file-del
 import { MAX_TURN_INPUT_ATTACHMENT_BYTES as maxBytes, sanitizeTurnAttachmentName } from "../app-server/turn-input-attachment-files";
 import { checkHostFilePathSafety, readSafeRegularFileBounded, resolveCanonicalPwragentRoots } from "../host-path-safety";
 import { readTranscriptImageProtocolRequest, toTranscriptImageProtocolUrl } from "../transcript-images";
+import type { FilePushResult } from "@pwragent/federation/federation-file-push";
 import type { ResourceHost, ResourceRpc } from "./pwf3-resource-rpc";
 
 type Resources = NonNullable<ResourceHost["resources"]>;
@@ -26,7 +27,12 @@ type Access = {
   registry: Pick<DesktopBackendRegistry, "resolveThread" | "readThreadTurnReplay" | "getThreadTranscriptImageRoots">;
   // In addition to the per-hop scope, capability and receiver checks in ResourceRpc.
   canRead(viewer: string, thread: ThreadKey, purpose: Download["purpose"]): boolean;
+  // Resolve only retained URLs belonging to this thread, through the owning
+  // media service. Never interpret a caller's URL as a filesystem path.
+  retainedMedia?(caller: string, thread: ThreadKey, selector: Extract<Download["selector"], { url: string }>):
+    ReturnType<NonNullable<Resources["download"]>>;
   inbox?: string;
+  filePushEnabled?: Resources["filePushEnabled"];
 };
 
 function fail(code: E = E.ERR_SCOPE_DENIED): never {
@@ -81,6 +87,7 @@ export function createDesktopResourceAdapter(options: Access): Resources {
   const { registry } = options;
   return {
     inbox: options.inbox ?? threadInboxRoot(),
+    filePushEnabled: options.filePushEnabled,
     async download({ purpose, target, selector }, caller) {
       if (target.kind !== "thread" || !isAppServerBackendKind(target.thread.backend)) fail();
       const key = { backend: target.thread.backend, threadId: target.thread.threadId };
@@ -89,6 +96,12 @@ export function createDesktopResourceAdapter(options: Access): Resources {
       };
       check();
       if (purpose === "transcriptMedia") {
+        if ("url" in selector) {
+          if (!options.retainedMedia) fail(E.ERR_PROFILE_UNSUPPORTED);
+          const source = await options.retainedMedia(caller, key, selector);
+          check();
+          return source;
+        }
         if (!("turnId" in selector)) fail();
         const turn = await registry.readThreadTurnReplay({ ...key, turnId: selector.turnId });
         for (const entry of turn?.entries ?? []) {
@@ -152,8 +165,9 @@ export function desktopTransfers(client: Client, owner: string) {
     bytes: Uint8Array, signal?: AbortSignal) {
     signal?.throwIfAborted();
     if (bytes.length > maxBytes) fail(E.ERR_ITEM_TOO_LARGE);
-    if ((request.purpose === "threadFile" || request.purpose === "turnInput") && request.target.kind !== "thread") fail();
-    const name = sanitizeTurnAttachmentName(request.name);
+    if (request.purpose === "threadFile" && request.target.kind !== "thread") fail();
+    if (request.purpose === "turnInput" && request.target.kind === "owner") fail();
+    const name = request.purpose === "filePush" ? pushName(request.name) : sanitizeTurnAttachmentName(request.name);
     const { ref } = await client.prepare(owner, {
       ...request, name, direction: "upload", requestedLifetime: 600000n, digest: hash(bytes), length: BigInt(bytes.length),
     }, signal);
@@ -194,6 +208,15 @@ export function desktopTransfers(client: Client, owner: string) {
   return {
     upload,
     download,
+    launchpadInput(projectKey: string, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal) {
+      return upload({ purpose: "turnInput", target: { kind: "project", projectKey }, name, mediaType }, bytes, signal);
+    },
+    transcriptUrl(thread: ThreadKey, selector: Extract<Download["selector"], { url: string }>, signal?: AbortSignal) {
+      return download({ purpose: "transcriptMedia", target: { kind: "thread", thread }, selector }, signal);
+    },
+    filePush(name: string, bytes: Uint8Array, signal?: AbortSignal) {
+      return upload({ purpose: "filePush", target: { kind: "owner", owner }, name, mediaType: "application/octet-stream" }, bytes, signal);
+    },
     turnInput(thread: ThreadKey, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal) {
       return upload({ purpose: "turnInput", target: { kind: "thread", thread }, name, mediaType }, bytes, signal);
     },
@@ -209,6 +232,65 @@ export function desktopTransfers(client: Client, owner: string) {
         purpose: "transcriptMedia", target: { kind: "thread", thread }, selector: { turnId, itemId: reference.transferId },
       }, signal, reference);
     },
+  };
+}
+
+function pushName(name: string) {
+  if (!name || Buffer.byteLength(name) > 180 || /[\\/:<>"|?*\p{Cc}]/u.test(name)
+    || /^[. ]|[. ]$/.test(name) || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(name)) fail(E.ERR_INVALID_REQUEST);
+  return name;
+}
+
+// Use the same owner settings and receipt sink as the standalone receiver.
+// Never resolve a path supplied by the sender or replace an existing entry.
+export function desktopFilePush(resources: Pick<ResourceRpc, "deliverFilePush">, ingress: Ingress, options: {
+  directory(): string;
+  onCompleted(viewer: string, result: FilePushResult): void;
+}) {
+  return async ({ authenticatedOrigin: viewer }: { authenticatedOrigin: string }, ref: ResourceRef) => {
+    const session = ingress(viewer) ?? fail();
+    const name = pushName(ref.name);
+    const directory = options.directory();
+    if (!path.isAbsolute(directory)) fail(E.ERR_STORAGE_IO);
+    return resources.deliverFilePush(session, viewer, ref, async (bytes, authorize) => {
+      await mkdir(directory, { recursive: true });
+      const root = await realpath(directory);
+      const staging = await mkdtemp(path.join(root, ".pwragent-transfer-"));
+      try {
+        const source = path.join(staging, "data");
+        await writeFile(source, bytes, { flag: "wx", mode: 0o600 });
+        const ext = path.extname(name);
+        const stem = name.slice(0, name.length - ext.length);
+        // Keep the first numbered copy familiar. After that, avoid probing
+        // every previous download, even when several writers race.
+        for (let i = 0; i < 6; i++) {
+          const suffix = i < 2 ? i : randomUUID();
+          const destination = path.join(root, suffix ? `${stem} (${suffix})${ext}` : name);
+          if (Buffer.byteLength(destination) > 4096 || options.directory() !== directory) fail(E.ERR_STORAGE_IO);
+          try {
+            authorize();
+            try {
+              await link(source, destination);
+            } catch (error) {
+              const code = (error as NodeJS.ErrnoException).code;
+              if (!["EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS"].includes(code ?? "")) throw error;
+              if (options.directory() !== directory) fail(E.ERR_STORAGE_IO);
+              authorize();
+              await copyFile(source, destination, constants.COPYFILE_EXCL);
+            }
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+            throw error;
+          }
+          const result = { path: destination, sizeBytes: bytes.length, sha256: Buffer.from(ref.digest).toString("hex") };
+          options.onCompleted(viewer, result);
+          return result;
+        }
+        fail(E.ERR_STORAGE_IO);
+      } finally {
+        await rm(staging, { recursive: true, force: true });
+      }
+    });
   };
 }
 
@@ -231,6 +313,14 @@ export function desktopMessagingAttachment(resources: Pick<ResourceRpc, "redeemU
   };
 }
 
+export function desktopLaunchpadInput(resources: Pick<ResourceRpc, "redeemLaunchpad">, ingress: Ingress) {
+  return async ({ authenticatedOrigin: viewer }: { authenticatedOrigin: string }, projectKey: string, text: string,
+    refs: ResourceRef[]) => {
+    const attachments = resources.redeemLaunchpad(ingress(viewer) ?? fail(), viewer, projectKey, refs);
+    return turnItems({ type: "text", text }, attachments);
+  };
+}
+
 // Convert only after the owner has verified the whole batch. Keep binary
 // data on Lane 5 until this local AppServer boundary.
 export function desktopTurnInput(resources: Pick<ResourceRpc, "redeemTurn">, session: Ingress) {
@@ -239,15 +329,19 @@ export function desktopTurnInput(resources: Pick<ResourceRpc, "redeemTurn">, ses
     const link = session(authenticatedOrigin);
     if (!link) fail();
     const { prompt, attachments } = await resources.redeemTurn(link, authenticatedOrigin, target, refs, text);
-    const input: AppServerTurnInputItem[] = [prompt];
-    for (const { ref, bytes } of attachments) {
-      const mimeType = ref.mediaType.trim().toLowerCase();
-      if (MCP_RESOURCE_IMAGE_MIME_TYPES.has(mimeType)) {
-        input.push({ type: "image", name: ref.name, url: `data:${mimeType};base64,${bytes.toString("base64")}` });
-      } else {
-        input.push({ type: "file", name: ref.name, mimeType: ref.mediaType, data: bytes.toString("base64"), sizeBytes: bytes.length });
-      }
-    }
-    return input;
+    return turnItems(prompt, attachments);
   };
+}
+
+function turnItems(prompt: AppServerTurnInputItem, attachments: { ref: ResourceRef; bytes: Buffer }[]) {
+  const input: AppServerTurnInputItem[] = [prompt];
+  for (const { ref, bytes } of attachments) {
+    const mimeType = ref.mediaType.trim().toLowerCase();
+    if (MCP_RESOURCE_IMAGE_MIME_TYPES.has(mimeType)) {
+      input.push({ type: "image", name: ref.name, url: `data:${mimeType};base64,${bytes.toString("base64")}` });
+    } else {
+      input.push({ type: "file", name: ref.name, mimeType: ref.mediaType, data: bytes.toString("base64"), sizeBytes: bytes.length });
+    }
+  }
+  return input;
 }

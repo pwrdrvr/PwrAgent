@@ -9882,6 +9882,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     updatedAt?: number;
     codexSkillProfile?: ThreadOverlayState["codexSkillProfile"];
     codexAgentToolsMcp?: true;
+    codexAgentToolsMcpTransport?: ThreadOverlayState["codexAgentToolsMcpTransport"];
     codexCapabilityToolNames?: string[];
   }): Promise<ThreadOverlayState> {
     const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
@@ -9897,6 +9898,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       executionModeUpdatedAt: params.updatedAt ?? Date.now(),
       ...(params.codexSkillProfile ? { codexSkillProfile: params.codexSkillProfile } : {}),
       ...(params.codexAgentToolsMcp ? { codexAgentToolsMcp: true } : {}),
+      ...(params.codexAgentToolsMcpTransport ? { codexAgentToolsMcpTransport: params.codexAgentToolsMcpTransport } : {}),
       ...(params.codexCapabilityToolNames ? {
         codexCapabilityToolNames: params.codexCapabilityToolNames, codexCheckoutToolsRecorded: true as const,
       } : {}),
@@ -9909,6 +9911,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       && stored.executionMode === nextState.executionMode
       && stored.codexSkillProfile === nextState.codexSkillProfile
       && stored.codexAgentToolsMcp === nextState.codexAgentToolsMcp
+      && stored.codexAgentToolsMcpTransport === nextState.codexAgentToolsMcpTransport
       && stored.codexCapabilityToolNames === nextState.codexCapabilityToolNames
       && stored.codexCheckoutToolsRecorded === nextState.codexCheckoutToolsRecorded
       && (
@@ -10344,24 +10347,49 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return changed;
   }
 
-  async getPrAutoDispatchCandidateWinner(params: {
-    prKey: string;
-    /** Passes over an eligible thread the caller rules out, such as one whose project narrows Auto-fix. */
-    accepts?: (candidate: { backend: ThreadOverlayState["backend"]; threadId: string }) => boolean | Promise<boolean>;
-  }): Promise<PrAutoDispatchCandidate | undefined> {
-    const rows = this.stateDb.raw
+  private prAutoDispatchElection(prKey: string) {
+    return this.stateDb.raw
       .prepare(
         `SELECT pr_key, backend, thread_id, eligible_since
          FROM pr_auto_dispatch_candidates
          WHERE pr_key = ?
          ORDER BY eligible_since ASC, backend ASC, thread_id ASC`,
       )
-      .all(params.prKey) as Array<{
+      .all(prKey) as Array<{
         backend: ThreadOverlayState["backend"];
         eligible_since: number;
         pr_key: string;
         thread_id: string;
       }>;
+  }
+
+  /** Snapshot only. Normal overlay hydration also migrates legacy arrays and
+   * looks up pending work. Neither belongs on a routing inspection. */
+  readForgeThreads(keys: readonly string[], prKey?: string) {
+    const db = this.stateDb.raw;
+    const overlays = new Map<string, ThreadOverlayState>();
+    const rows = db.prepare("SELECT payload FROM threads WHERE thread_id IN (SELECT value FROM json_each(?))")
+      .iterate(JSON.stringify(keys.map(key => encodeThreadIdentityKeyForStorage(key)))) as Iterable<{ payload: string }>;
+    for (const row of rows) {
+      const overlay = normalizeThreadOverlayState(JSON.parse(row.payload));
+      overlays.set(buildThreadIdentityKey(overlay.backend, overlay.threadId), overlay);
+    }
+    const candidates: string[] = [];
+    if (prKey) {
+      for (const row of this.prAutoDispatchElection(prKey)) {
+        const key = buildThreadIdentityKey(row.backend, row.thread_id);
+        if (isPrAutoDispatchCandidateEligible(overlays.get(key))) candidates.push(key);
+      }
+    }
+    return { overlays, candidates };
+  }
+
+  async getPrAutoDispatchCandidateWinner(params: {
+    prKey: string;
+    /** Passes over an eligible thread the caller rules out, such as one whose project narrows Auto-fix. */
+    accepts?: (candidate: { backend: ThreadOverlayState["backend"]; threadId: string }) => boolean | Promise<boolean>;
+  }): Promise<PrAutoDispatchCandidate | undefined> {
+    const rows = this.prAutoDispatchElection(params.prKey);
     for (const row of rows) {
       const identity = { backend: row.backend, threadId: row.thread_id };
       const key = buildThreadIdentityKey(identity.backend, identity.threadId);
@@ -16663,6 +16691,7 @@ export type OverlayStoreLike = Pick<
   | "setThreadPrAutoDispatchEnabled"
   | "syncThreadPrAutoDispatchCandidates"
   | "syncThreadPrAutoDispatchCandidatesBatch"
+  | "readForgeThreads"
   | "getPrAutoDispatchCandidateWinner"
   | "listPrAutoDispatchCandidates"
   | "resetThreadPrAutoDispatchForOperator"

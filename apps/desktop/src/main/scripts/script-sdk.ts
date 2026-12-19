@@ -126,6 +126,21 @@ function scriptDefinitions(details: Detail[]): string {
     }
   }
   const available = new Set(details.map(detail => detail.name));
+  const steps = [
+    "rawLlm(label: string, config: Prompt & { schema?: never }): Promise<string>",
+    "rawLlm(label: string, config: Prompt & { schema: Record<string, unknown> }): Promise<unknown>",
+    'swarmScript(label: string, config: Parameters<ScriptContext["scripts"]["run"]>[0]): Promise<unknown>',
+  ];
+  if (decisions) steps.push('decision(label: string, config: Parameters<ScriptContext["decisions"]["classify"]>[0]): Promise<unknown>');
+  if (available.has("workflow_task_start")) {
+    const spec = 'Model & Omit<Definitions["workflow_task_start"]["input"], "stepId" | "timeoutMs">'
+      + ' & { timeoutMs?: number; outputSchema?: Record<string, unknown>; failOnTaskFailure?: boolean }';
+    steps.push(`agentTask(label: string, config: ${spec} & { waitForCompletion: false }): Promise<Definitions["workflow_task_start"]["output"]>`,
+      `agentTask(label: string, config: ${spec}): Promise<unknown>`);
+  }
+  for (const [method, name] of [["status", "workflow_task_get"], ["cancel", "workflow_task_cancel"]] as const) {
+    if (available.has(name)) steps.push(`${method}(label: string, handle: { taskId: string }): Promise<Definitions["${name}"]["output"]>`);
+  }
   const prompts: string[] = [];
   const agent: string[] = [];
   const template = available.has("prompt_template_render");
@@ -169,6 +184,10 @@ type Template = { template: string; vars?: Vars };
 type Model = Omit<Prompt, "prompt" | "cwd" | "maxTokens">;
 export type ScriptContext = {
   input: Readonly<Record<string, unknown>>;
+  /** Use a unique stable label per call. Only pinned graph occurrences replay across restarts.
+   * A task waits for output by default. Set waitForCompletion to false for a handle.
+   * The script and workflow deadlines still apply. A bounded graph script gets one paid operation. */
+  step: { ${steps.join("; ")} };
   tools: { [K in keyof Definitions]: (...args: Args<Definitions[K]["input"]>) => Promise<Definitions[K]["output"]> } & {
     call<K extends keyof Definitions>(name: K, ...args: Args<Definitions[K]["input"]>): Promise<Definitions[K]["output"]>;
   };
@@ -208,6 +227,7 @@ export function describeScriptSdk(tools: AgentMcpTool[], names?: string[]) {
       return method ? [[method, name]] : [];
     })),
     usage: "Pass tool for details or tools for TypeScript declarations. Declare exact capabilities with script_upsert. Use script_test with fixtures before script_run.",
+    step: { usage: "ctx.step.rawLlm(label, spec), decision, swarmScript, agentTask, status and cancel use the corresponding declared grants. Use unique labels. Standalone runs start fresh. Pinned workflow steps replay recorded outcomes." },
     agentPrompt: { capability: "agentPrompt", usage: "ctx.agent.prompt(spec)", inputSchema: promptSchema,
       outputDescription: "One bounded text answer per run. Creates no child thread." },
     scripts: { capability: "scripts", usage: "ctx.scripts.run({slug, revision, input})",

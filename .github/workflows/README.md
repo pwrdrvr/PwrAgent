@@ -113,7 +113,7 @@ block the retry.
 ## Model request impact
 
 The Linux Lint job measures outbound model request bodies for Codex, Claude,
-and Antigravity. It starts the pinned agent runtimes through PwrAgent's
+Antigravity and additional ACP agents including OpenCode. It starts the pinned agent runtimes through PwrAgent's
 normal thread and turn entry points. Local fake model endpoints answer the
 first turn and a follow-up with synthetic responses. No provider login or
 real credential is needed. The artifact contains only byte and call counts.
@@ -129,22 +129,38 @@ The check budgets each provider's total request body bytes, number of
 model calls, primary request body, input and history, instructions, and tools.
 The primary request is the largest request for the conversation turn. Instruction
 bytes cover system fields and system or developer messages. Instructions
-embedded in a user message count toward input and history. The totals include
-auxiliary model calls, including PwrAgent's title helper and Antigravity's
-native title generation.
+embedded in a user message count toward input and history. Title requests from
+PwrAgent and the harness are measured separately and excluded from the
+conversation budgets.
 
 The same job configures three fake MCP connections with 80 tools each. It
 measures the first turn and follow-up with the catalog configured. It checks
-that fixture schemas stay out of both turns on Codex, Claude, and Antigravity.
-Antigravity uses the managed gateway through its stdio bridge. Codex also runs
-this case with Kimi K3 registered as a custom Responses provider using the
-portable Code Mode adapter and a loopback endpoint. The test checks the model,
-route, and bootstrap schemas received by the endpoint.
+that fixture schemas stay out of both turns on Codex, Claude, Antigravity
+and OpenCode. Antigravity and OpenCode use the managed gateway. OpenCode
+runs `moonshotai/kimi-k3` and `deepseek-v4.1-flash-fast` through separate
+loopback Chat Completions endpoints. Each request must select the configured
+model and preserve earlier assistant replies, tool calls and interleaved
+`reasoning_content`. The tests also discover and read the PwrAgent guide.
+
+Both OpenCode models have the following conversation budgets in UTF-8 bytes.
+
+| Scenario | Request ceilings | Tool definition ceiling | Calls |
+| --- | --- | ---: | ---: |
+| 240 tools, first turn and follow-up | 44,000 and 45,000 | 30,000 | 1 each |
+| Search and invoke | 138,000 total, 47,000 largest, 94,000 continuations | 33,000 | 3 including 2 continuations |
+| First, search A, follow-up, search B, reuse A | 50,000 / 54,000 / 55,000 / 59,000 / 60,000 per request | 42,000 | 1 / 3 / 1 / 3 / 2 |
+
+The five-turn table keeps the generic OpenCode fixture and standalone Kimi
+Code ACP as separate routes. MCP artifact version 6 identifies each model
+by harness and model in both catalog and tool-use rows. Historical Codex
+Kimi results do not supply OpenCode deltas. Five-turn JSONL rows use
+version 1 for the legacy Codex routes and version 2 for the OpenCode
+routes. All rows in an artifact must share a version so partial runs
+report missing cases against the correct set of models.
 
 Scripted model replies drive discovery and one approved MCP call through each
-harness, including the Kimi K3 configuration. The Antigravity gateway case also
-checks schema validation and an approval denial. The
-tests compare the invocation arguments at the model endpoint and stdio fixture
+catalog route. The Antigravity gateway case also checks schema validation
+and an approval denial. The tests compare the invocation arguments at the model endpoint and stdio fixture
 and confirm the matching results reach the model. Separate ceilings cover the
 total turn, the largest conversation request, peak tool definition bytes,
 continuation bytes, and number of model calls. Peak tool definition bytes
@@ -153,7 +169,7 @@ tool results and exclude title generation.
 
 The job uploads `model-request-results-attempt-N` for the default case,
 `model-request-mcp-results-attempt-N` for the large catalog and tool-use cases,
-`model-request-five-turn-results-attempt-N` for the eight-route table, and
+`model-request-five-turn-results-attempt-N` for the ten-route table, and
 `federation-hydration-results-attempt-N` for the federated transcript hydration
 budgets (`apps/desktop/src/main/__tests__/federation-transcript-hydration-budget.test.ts`,
 measuring decoded and gzip wire sizes across every supported ACP provider,
@@ -171,7 +187,13 @@ generation. Total-byte and call deltas require matching title accounting.
 Catalog deltas span Antigravity routes. Scripted tool-use deltas require the
 same route in both runs. Docs-only PRs that skip Lint have no measurements.
 
-For a local run, set `PWRAGENT_MODEL_BENCH_CODEX` and `PWRAGENT_MODEL_BENCH_AGY`
+For just the OpenCode routes, set `PWRAGENT_MODEL_BENCH_OPENCODE` to the
+native OpenCode 1.19.6 executable under the OS temp directory and run
+`pnpm test apps/desktop/src/main/__tests__/model-request-size.test.ts --maxWorkers=4 -t acp:opencode`.
+Set `PWRAGENT_MODEL_BENCH_WIRE_RESULT` to a new JSONL path for five-turn
+measurements. `PWRAGENT_MODEL_BENCH_KIMI` selects standalone Kimi Code.
+
+For the full catalog run, also set `PWRAGENT_MODEL_BENCH_CODEX` and `PWRAGENT_MODEL_BENCH_AGY`
 to the pinned executables in the OS temp directory. Use the full Codex npm
 installation so the executable can find its sibling `codex-code-mode-host`.
 Then run `pnpm test apps/desktop/src/main/__tests__/model-request-size.test.ts --maxWorkers=2`.
@@ -183,9 +205,18 @@ To check Codex with a retired `codex_tool_discovery = false` value, run the
 benchmark with `-t 'legacy discovery off'`. The CI Codex pin verifies the frozen
 catalog boundary. Set `PWRAGENT_MODEL_BENCH_REFRESH_CODEX` to a PwrAgent Codex
 build that advertises `dynamicToolsResumeField` to verify replacement on
-resume. Both run native and portable Code Mode. Set
+resume. Both check native discovery and a synthetic portable Code Mode provider.
+The latter only checks Codex compatibility. Its bootstrap requires code and
+wait, with an optional questions tool absent on stock 0.179.0. Set
 `PWRAGENT_MODEL_BENCH_CODEX_DISCOVERY_RESULT` to a new local file to export
 the startup and follow-up byte counts as JSON lines.
+
+To measure the Codex agent-tool transport, set `PWRAGENT_MODEL_BENCH_CODEX` to the pinned executable and
+`PWRAGENT_MODEL_BENCH_CODEX_TRANSPORT_RESULT` to a new JSONL file. Run the same test file with
+`-t "over Dynamic Tools and MCP"`. GPT-5.5 uses fresh threads in one checkout in off/on/on/off order.
+The output records the first conversation request in Unicode characters and UTF-8 bytes, tool definition bytes,
+the discovery output and subsequent request bytes, and separate title-helper traffic. Each sample requires
+the discovered tool to return the authored PwrAgent guide to the model.
 
 Set `PWRAGENT_MODEL_BENCH_COMPARISON` to a new local file to also capture a
 fresh turn and follow-up through PwrAgent and a fresh turn directly from each

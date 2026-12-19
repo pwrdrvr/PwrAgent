@@ -165,6 +165,7 @@ export type DesktopBackendRegistryOptions = {
   isBootstrapMode?: () => boolean;
   resolveCodexDefaultModeRequestUserInput?: () => boolean;
   resolveCodexAgentToolsMcp?: () => boolean;
+  codexAgentToolsNativeIpc?: boolean;
   /** Legacy injection accepted for older callers; runMode owns routing. */
   resolveManagedReviewEnabled?: () => boolean;
   resolveDefaultPrAutoDispatchEnabled?: () => boolean;
@@ -273,6 +274,7 @@ export interface RegistryDependencies {
   pendingEnvironmentLaunchStore: PendingEnvironmentLaunchStore;
   resolveCodexDefaultModeRequestUserInputFn: () => boolean;
   resolveCodexAgentToolsMcpFn: () => boolean;
+  codexAgentToolsNativeIpc: boolean;
   resolveDefaultPrAutoDispatchEnabledFn: () => boolean;
   resolveProviderModelDefaultsFn: () => Record<
     string,

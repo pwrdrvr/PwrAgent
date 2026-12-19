@@ -511,25 +511,37 @@ export function decodeMessage(bytes: Uint8Array): DBusMessage {
  * Collects stream chunks into whole messages; a message may arrive split
  * across chunks, or several in one.
  *
- * Each chunk is appended to everything still pending, so a message split
- * into k chunks costs O(k * size) in copying. `maxMessageBytes` bounds that:
- * a message announcing a larger size is refused from its 16-byte fixed
- * header, before any of its body is buffered.
+ * Validate the fixed header before allocating space for the body. Each
+ * subsequent fragment goes straight to its final position.
  */
 export class DBusMessageFramer {
-  private pending = Buffer.alloc(0);
+  private readonly header = Buffer.alloc(16);
+  private pending = this.header;
+  private filled = 0;
 
   constructor(private readonly maxMessageBytes = MAX_MESSAGE_BYTES) {}
 
   push(chunk: Uint8Array): DBusMessage[] {
-    this.pending = this.pending.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.pending, chunk]);
     const messages: DBusMessage[] = [];
-    for (;;) {
-      const length = messageByteLength(this.pending, this.maxMessageBytes);
-      if (length === undefined || this.pending.length < length) return messages;
-      messages.push(decodeMessage(this.pending.subarray(0, length)));
-      this.pending = this.pending.subarray(length);
+    for (let offset = 0; offset < chunk.length;) {
+      const count = Math.min(this.pending.length - this.filled, chunk.length - offset);
+      this.pending.set(chunk.subarray(offset, offset + count), this.filled);
+      offset += count;
+      this.filled += count;
+      if (this.filled < this.pending.length) break;
+      if (this.pending === this.header) {
+        const size = messageByteLength(this.header, this.maxMessageBytes)!;
+        if (size > this.header.length) {
+          this.pending = Buffer.allocUnsafe(size);
+          this.pending.set(this.header);
+          continue;
+        }
+      }
+      messages.push(decodeMessage(this.pending));
+      this.pending = this.header;
+      this.filled = 0;
     }
+    return messages;
   }
 }
 

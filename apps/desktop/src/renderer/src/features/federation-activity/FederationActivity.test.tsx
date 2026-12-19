@@ -46,6 +46,16 @@ const activityAction = async (name: string, role: "menuitem" | "menuitemcheckbox
   await act(async () => { fireEvent.click(action); });
 };
 
+// Native disabled drops focus on the next frame and the popover closes on blur.
+// Check the pending render before the mock promise settles, regardless of frame timing.
+function activateTwice(control: HTMLElement) {
+  act(() => control.focus());
+  fireEvent.click(control);
+  expect(control).toBeEnabled();
+  expect(control).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(control);
+}
+
 describe("Federation activity surfaces", () => {
   it("shows the viewer instance ID only in a tooltip and copies it", async () => {
     const snapshot = fixture();
@@ -68,12 +78,12 @@ describe("Federation activity surfaces", () => {
   });
 
   it.each(["popup", "activity"])("starts and stops detailed capture in the %s", async (surface) => {
-    const snapshot = fixture();
+    let snapshot = fixture();
     const setFederationTrafficCapture = vi.fn(async (enabled: boolean) => {
-      snapshot.detailedLoggingUntil = enabled ? Date.now() + 60_000 : undefined;
-      return structuredClone(snapshot);
+      snapshot = { ...snapshot, detailedLoggingUntil: enabled ? Date.now() + 60_000 : undefined };
+      return snapshot;
     });
-    const desktopApi = { readFederationActivity: async () => structuredClone(snapshot), setFederationTrafficCapture };
+    const desktopApi = { readFederationActivity: async () => snapshot, setFederationTrafficCapture };
     render(surface === "popup"
       ? <FederationStatusControl desktopApi={desktopApi} onOpen={vi.fn()} />
       : <FederationActivityScreen desktopApi={desktopApi} />);
@@ -82,11 +92,14 @@ describe("Federation activity surfaces", () => {
       { name: surface === "popup" ? "More Federation actions" : "More Federation Activity actions" }));
     const checkbox = await screen.findByRole("menuitemcheckbox", { name: "Capture previous + next 60 seconds" });
     await waitFor(() => expect(checkbox).toBeEnabled());
-    fireEvent.click(checkbox);
+    activateTwice(checkbox);
     await waitFor(() => expect(checkbox).toBeChecked());
-    expect(setFederationTrafficCapture).toHaveBeenLastCalledWith(true);
-    fireEvent.click(checkbox);
+    expect(checkbox).toHaveFocus();
+    expect(setFederationTrafficCapture).toHaveBeenCalledExactlyOnceWith(true);
+    activateTwice(checkbox);
     await waitFor(() => expect(checkbox).not.toBeChecked());
+    expect(checkbox).toHaveFocus();
+    expect(setFederationTrafficCapture).toHaveBeenCalledTimes(2);
     expect(setFederationTrafficCapture).toHaveBeenLastCalledWith(false);
   });
 
@@ -269,10 +282,12 @@ describe("Federation activity surfaces", () => {
       : <FederationActivityScreen desktopApi={desktopApi} />);
     if (surface === "popup") fireEvent.focus(screen.getByRole("button", { name: "Open Star Map" }));
     await screen.findByText("Running · connected");
-    fireEvent.click(screen.getByRole("switch", { name: "Federation enabled" }));
+    const toggle = screen.getByRole("switch", { name: "Federation enabled" });
+    activateTwice(toggle);
     await screen.findByText("Stopped");
-    expect(setFederationEnabled).toHaveBeenCalledWith(false);
-    expect(screen.getByRole("switch")).toHaveAttribute("aria-checked", "false");
+    expect(setFederationEnabled).toHaveBeenCalledExactlyOnceWith(false);
+    expect(toggle).toHaveFocus();
+    expect(toggle).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText("Configured on · gateway")).toBeInTheDocument();
   });
 
@@ -318,9 +333,11 @@ describe("Federation activity surfaces", () => {
     expect(within(screen.getByRole("group", { name: "Peer" })).getAllByRole("button").map((chip) => chip.textContent?.trim()))
       .toEqual(["remote"]);
     expect(screen.getByRole("button", { name: "remote" })).toHaveAttribute("aria-pressed", "true");
-    fireEvent.click(screen.getByRole("button", { name: "Always on top" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Always on top" })).toHaveAttribute("aria-pressed", "true"));
-    expect(setFederationActivityTopmost).toHaveBeenCalledWith(true);
+    const pin = screen.getByRole("button", { name: "Always on top" });
+    activateTwice(pin);
+    await waitFor(() => expect(pin).toHaveAttribute("aria-pressed", "true"));
+    expect(pin).toHaveFocus();
+    expect(setFederationActivityTopmost).toHaveBeenCalledExactlyOnceWith(true);
   });
 
   it("keeps numeric axes outside scrolling history in longer windows", async () => {

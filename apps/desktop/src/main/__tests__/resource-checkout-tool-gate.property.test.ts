@@ -12,6 +12,7 @@ import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import type { AgentToolHttpMcpServerConfig } from "../agent-tools/agent-tool-mcp-server";
 import { createResourceCheckoutToolHandler } from "../agent-tools/pwragent-resource-checkout-agent-tools";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { PWRAGENT_AGENT_TOOLS_HTTP_MCP_SERVER_NAME } from "../app-server/codex-thread-config";
 import * as machineEvidence from "../resource-checkouts/checkout-machine-evidence";
 import { disposeResourceCheckouts, initializeResourceCheckouts } from "../resource-checkouts/checkout-runtime";
 import { DesktopResourceCheckoutService } from "../resource-checkouts/resource-checkout-service";
@@ -392,6 +393,7 @@ describe("resource checkout tool gate", () => {
     const codexClient = new MockBackendClient({ threads: [], serverCapabilities: {} });
     const registry = createDesktopBackendRegistry({
       codexClient, overlayStore: createOverlayStoreMock(), resolveCodexAgentToolsMcp: () => transport === "mcp",
+      codexAgentToolsNativeIpc: transport === "native",
     });
     const clients: McpClient[] = [];
     onTestFinished(async () => {
@@ -411,9 +413,8 @@ describe("resource checkout tool gate", () => {
     };
     const connect = async () => {
       const servers = (codexClient.lastStartTurnParams?.config?.mcp_servers ?? {}) as Record<string, unknown>;
-      const name = Object.keys(servers).find(id => id.startsWith("pwragent_apps_"));
-      expect(name).toBeDefined();
-      const server = servers[name!] as { url: string; http_headers: Record<string, string> };
+      const server = servers[PWRAGENT_AGENT_TOOLS_HTTP_MCP_SERVER_NAME] as { url: string; http_headers: Record<string, string> };
+      expect(server?.url).toMatch(/^http:\/\/127\.0\.0\.1:/);
       const client = new McpClient({ name: "codex-toggle", version: "1.0.0" });
       clients.push(client);
       await client.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers: server.http_headers } }));
@@ -442,6 +443,7 @@ describe("resource checkout tool gate", () => {
       expect(tools).toHaveLength(RESOURCE_CHECKOUT_TOOLS.length);
       expect((await invoke("list_reviews")).isError).toBe(true);
       expect(codexClient.lastStartTurnParams?.additionalContext?.pwragent_capabilities?.value).toContain("resource_checkout_discover");
+      expect(codexClient.lastStartTurnParams?.additionalContext?.pwragent_capabilities?.value).toContain(PWRAGENT_AGENT_TOOLS_HTTP_MCP_SERVER_NAME);
     }
     expect((await invoke("resource_checkout_discover")).isError).not.toBe(true);
     expect(handler).toHaveBeenCalledTimes(1);

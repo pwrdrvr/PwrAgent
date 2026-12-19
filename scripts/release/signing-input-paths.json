@@ -5,6 +5,7 @@
     "pnpm-workspace.yaml",
     ".github/actions/select-xcode-for-actool",
     "apps/desktop/scripts/release.mjs",
+    "apps/desktop/scripts/build-mcp-stdio-relay.mjs",
     "apps/desktop/scripts/prune-release-stage.mjs",
     "apps/desktop/scripts/desktop-debug-artifacts.mjs",
     "apps/desktop/scripts/linux-release-artifacts.mjs",
@@ -25,6 +26,7 @@
   "windows": [
     "apps/desktop/release-stage",
     "apps/desktop/scripts/release.mjs",
+    "apps/desktop/scripts/build-mcp-stdio-relay.mjs",
     "apps/desktop/scripts/prune-release-stage.mjs",
     "apps/desktop/scripts/desktop-debug-artifacts.mjs",
     "apps/desktop/scripts/linux-release-artifacts.mjs",

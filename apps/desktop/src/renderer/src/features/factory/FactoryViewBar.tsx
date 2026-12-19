@@ -121,6 +121,7 @@ export interface FactoryViewBarProps {
   trackingBlocked?: boolean;
   onUntrackProject?: (project: FactoryProjectOption) => void;
   trackingProjectKey?: string;
+  onLaunchSetup?: () => void;
   onAddProject?: () => void;
   addingProject?: boolean;
   homeView: FactoryHomeView;
@@ -167,6 +168,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     trackingBlocked,
     onUntrackProject,
     trackingProjectKey,
+    onLaunchSetup,
     onAddProject,
     addingProject,
     homeView,
@@ -654,7 +656,12 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
             </div>
 
             <div className="factory-scope-menu__foot">
-              <span>Tracking saves to this profile.</span>
+              {onLaunchSetup ? (
+                <button type="button" className="button button--secondary factory-btn--sm" aria-haspopup="dialog"
+                  onClick={() => { onToggleScopeMenu(false); triggerRef.current?.focus(); onLaunchSetup(); }}>
+                  PR Late setup
+                </button>
+              ) : <span>Tracking saves to this profile.</span>}
               {onAddProject ? (
                 <button
                   type="button"

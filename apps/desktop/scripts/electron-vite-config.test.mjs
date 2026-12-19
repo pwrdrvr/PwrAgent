@@ -146,3 +146,11 @@ describe("electron-vite dependency policy", () => {
     );
   });
 });
+
+it.each(["build", "serve"])("includes the registered Cloudflare public client in %s without a local override", async command => {
+  vi.stubEnv("PWRAGENT_CLOUDFLARE_SETUP_CLIENT_ID", undefined);
+  const config = await loadDesktopConfig(command);
+  expect(JSON.parse(config.main.define.__CLOUDFLARE_SETUP_CLIENT_ID__)).toBe("a792cc8a90fe92e09b9a0e21670d3758");
+  vi.stubEnv("PWRAGENT_CLOUDFLARE_SETUP_CLIENT_ID", " distributor-client ");
+  expect(JSON.parse((await loadDesktopConfig(command)).main.define.__CLOUDFLARE_SETUP_CLIENT_ID__)).toBe("distributor-client");
+});

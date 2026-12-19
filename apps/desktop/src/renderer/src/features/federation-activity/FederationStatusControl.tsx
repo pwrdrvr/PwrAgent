@@ -120,7 +120,8 @@ export function FederationStatusControl(props: {
               <div className="messaging-status-popover__head-actions">
                 <button type="button" role="switch" aria-label="Federation enabled"
                   title="Turn Federation on or off for this app instance only"
-                  aria-checked={Boolean(snapshot && enabled)} disabled={!snapshot || pending || !props.desktopApi?.setFederationEnabled}
+                  aria-checked={Boolean(snapshot && enabled)} disabled={!snapshot || !props.desktopApi?.setFederationEnabled}
+                  aria-disabled={pending || undefined}
                   className={`settings-switch messaging-status-popover__switch${enabled ? " is-on" : ""}`}
                   onClick={() => void toggle()}>
                   <span className="settings-switch__track" aria-hidden="true"><span className="settings-switch__thumb" /></span>
@@ -144,7 +145,8 @@ export function FederationStatusControl(props: {
                     <button type="button" role="menuitemcheckbox" aria-checked={capturing}
                       className="federation-status-control__menu-item"
                       title={FEDERATION_CAPTURE_DESCRIPTION}
-                      disabled={!snapshot || pending || !props.desktopApi?.setFederationTrafficCapture}
+                      disabled={!snapshot || !props.desktopApi?.setFederationTrafficCapture}
+                      aria-disabled={pending || undefined}
                       onClick={() => { void capture(!capturing); }}>
                       Capture previous + next 60 seconds
                       <span aria-hidden="true" className="federation-status-control__menu-check">{capturing ? "✓" : ""}</span>

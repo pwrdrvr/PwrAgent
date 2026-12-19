@@ -165,6 +165,8 @@ export interface FactoryReceiptTargetSpec {
   prNumber?: number;
   /** For Open PR actions: match by normalized PR URL within `projectKey`. */
   prUrl?: string;
+  /** The owner accepted this approval but has not returned a PR number yet. */
+  publication?: { threadRef: string; headOid: string };
   /** For local pre-PR / continuation actions: match by owning threadRef within `projectKey`. */
   localThreadRef?: string;
   /** When true (`start_next_chunk`), match only once the local row reflects the refreshed run. */
@@ -196,6 +198,16 @@ export function resolveFactoryReceiptTargetItem<
   );
 
   const isPrQueueItem = (item: T) => !item.localItem && Boolean(item.row.pr || item.row.run?.prNumber);
+
+  const publication = target.publication;
+  if (publication) {
+    return items.find((item) => {
+      if (!matchesProject(item) || !isPrQueueItem(item)) return false;
+      const gate = item.row.run?.conditionalMergeGate;
+      return gate?.publication && gate.threadRef === publication.threadRef && gate.initialHeadOid === publication.headOid
+        || item.row.linkedThread?.threadRef === publication.threadRef && item.row.pr?.revision?.headOid === publication.headOid;
+    });
+  }
 
   // Open PR receipts target a PR row (never a stale pre-PR local row or unrelated PR).
   if (target.prNumber !== undefined || target.prUrl) {

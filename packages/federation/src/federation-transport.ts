@@ -1948,7 +1948,8 @@ async function establishFederationClient(
 // the next read — important because the Noise handshake and auth exchange must
 // consume frames in a strict order.
 class FederationFrameReader {
-  private readonly queue: Buffer[] = [];
+  private queue: (Buffer | undefined)[] = [];
+  private head = 0;
   private pending?: { resolve: (frame: Buffer) => void; reject: (error: Error) => void };
   private failure?: Error;
 
@@ -1980,8 +1981,20 @@ class FederationFrameReader {
   }
 
   next(): Promise<Buffer> {
-    const queued = this.queue.shift();
-    if (queued) return Promise.resolve(queued);
+    if (this.head < this.queue.length) {
+      const frame = this.queue[this.head]!;
+      // Release the payload immediately. Compact at most once per half
+      // drained, including while new frames arrive behind the backlog.
+      this.queue[this.head++] = undefined;
+      if (this.head === this.queue.length) {
+        this.queue.length = 0;
+        this.head = 0;
+      } else if (this.head >= 64 && this.head * 2 >= this.queue.length) {
+        this.queue = this.queue.slice(this.head);
+        this.head = 0;
+      }
+      return Promise.resolve(frame);
+    }
     if (this.failure) return Promise.reject(this.failure);
     return new Promise((resolve, reject) => {
       this.pending = { resolve, reject };

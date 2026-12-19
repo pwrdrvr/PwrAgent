@@ -1,3 +1,4 @@
+import { DelimitedTextReader } from "../delimited-text-reader.js";
 import { connect, type Socket } from "node:net";
 import {
   MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS,
@@ -75,7 +76,7 @@ export class ConnectionRpcClient {
   attach(timeoutMs = 5_000, onEvent?: (event: McpBridgeEvent) => void): Promise<boolean> {
     return new Promise((resolve) => {
       const socket: Socket = connect(this.socketPath);
-      let buffer = "";
+      const lines = new DelimitedTextReader("\n", 1024 * 1024 - 1);
       let settled = false;
       let attached = false;
       const finish = (attached: boolean): void => {
@@ -91,12 +92,8 @@ export class ConnectionRpcClient {
         socket.write(`${JSON.stringify({ token: this.token, op: "attach" })}\n`);
       });
       socket.on("data", (chunk: string) => {
-        buffer += chunk;
-        if (buffer.length > 1024 * 1024) { socket.destroy(); finish(false); return; }
-        let newline: number;
-        while ((newline = buffer.indexOf("\n")) !== -1) {
-          const line = buffer.slice(0, newline);
-          buffer = buffer.slice(newline + 1);
+        for (const line of lines.push(chunk)) {
+          if (line === null) { socket.destroy(); finish(false); return; }
           try {
             const response = JSON.parse(line) as RpcResponse & { event?: McpBridgeEvent };
             if (!settled) {
@@ -110,6 +107,7 @@ export class ConnectionRpcClient {
             socket.destroy();
             finish(false);
           }
+          if (socket.destroyed) return;
         }
       });
       socket.on("error", () => finish(false));
@@ -143,7 +141,7 @@ export class ConnectionRpcClient {
     const { McpError } = await mcpTypes.load();
     return await new Promise((resolve, reject) => {
       const socket: Socket = connect(this.socketPath);
-      let buffer = "";
+      const lines = new DelimitedTextReader("\n", MAX_RESPONSE_BYTES - 1);
       let settled = false;
       // Forms still open when the request ends are withdrawn with it.
       const forms = new Map<number, AbortController>();
@@ -262,20 +260,18 @@ export class ConnectionRpcClient {
         })}\n`);
       });
       socket.on("data", (chunk: string) => {
-        buffer += chunk;
-        if (buffer.length > MAX_RESPONSE_BYTES) {
-          finish(new Error("PwrAgent MCP bridge response was too large."));
-          return;
-        }
-        let newline: number;
-        while (!settled && (newline = buffer.indexOf("\n")) !== -1) {
-          const line = buffer.slice(0, newline);
-          buffer = buffer.slice(newline + 1);
+        if (settled) return;
+        for (const line of lines.push(chunk)) {
+          if (line === null) {
+            finish(new Error("PwrAgent MCP bridge response was too large."));
+            return;
+          }
           try {
             handleLine(line);
           } catch (error) {
             finish(error instanceof Error ? error : new Error(String(error)));
           }
+          if (settled) return;
         }
       });
       socket.on("error", (error) => finish(error));

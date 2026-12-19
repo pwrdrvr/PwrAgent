@@ -19,6 +19,8 @@ export function promptVersion(text: string) {
   return createHash("sha256").update(text).digest("hex");
 }
 
+export class MissingPromptRevision extends Error {}
+
 export function promptHistory(directory: string, name: string, projectPath?: string) {
   const id = promptVersion(JSON.stringify([name, projectPath?.replace(/[\\/]+$/, "")]));
   const folder = path.join(directory, ".history-" + id);
@@ -27,7 +29,8 @@ export function promptHistory(directory: string, name: string, projectPath?: str
     await rejectLink(folder);
     const file = path.join(folder, version + ".json");
     const info = await rejectLink(file);
-    if (!info?.isFile() || info.size > 512 * 1024) throw new Error("Unknown history revision.");
+    if (!info) throw new MissingPromptRevision("Unknown history revision.");
+    if (!info.isFile() || info.size > 512 * 1024) throw new Error("Unknown history revision.");
     const entry = JSON.parse(await readFile(file, "utf8")) as Entry;
     if (entry.version !== version) throw new Error("Invalid history entry.");
     return entry;

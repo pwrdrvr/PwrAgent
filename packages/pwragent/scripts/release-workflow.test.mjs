@@ -83,6 +83,10 @@ test("desktop packaging requires Outpost validation and final success requires n
   assert.match(job("release-preflight"), /OUTPOST_NPM_RELEASE_READY/);
   assert.match(workflow, /cancel-in-progress: false/);
   assert.match(job("outpost-publish"), /group: pwragent-npm-publication\n      queue: max\n      cancel-in-progress: false/);
+  const publisher = job("outpost-publish");
+  assert.match(publisher, /node-version: "24\.24\.0"/);
+  assert.match(publisher, /name: Retain npm acceptance[\s\S]+name: Advance public npm next[\s\S]+publish\.mjs --reconcile-next/);
+  assert.doesNotMatch(job("release-complete"), /--reconcile-next/);
   // Only the protected npm job may obtain an OIDC token. All source checkouts
   // use the event's immutable SHA, including reruns of the original tag push.
   assert.equal(workflow.match(/id-token: write/g)?.length, 1);

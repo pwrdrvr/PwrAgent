@@ -6458,6 +6458,35 @@ describe("DesktopSettingsService", () => {
     }
   });
 
+  it("persists native IPC and reports the pinned owner value until a restart", async () => {
+    const root = createTempRoot();
+    const configPath = path.join(root, "config.toml");
+    fs.writeFileSync(configPath, "[experimental]\ncodex_agent_tools_mcp = false\n");
+    const open = () => new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const supported = process.platform === "darwin" || process.platform === "linux";
+    // Each opened service stands for one owner lifetime.
+    let owner = open();
+    expect((await owner.readSettingsProjection()).experimental.codexAgentToolsNativeIpc)
+      .toEqual({ value: false, source: "default", supported });
+    expect(owner.pinCodexAgentToolsNativeIpc()).toBe(false);
+    for (const enabled of [true, false, true]) {
+      await owner.writeConfigPatchTargeted({ experimental: { codexAgentToolsNativeIpc: enabled } });
+      expect(fs.readFileSync(configPath, "utf8")).toContain(`codex_agent_tools_native_ipc = ${enabled}`);
+      // The running owner keeps its startup value; new-thread MCP stays independent.
+      const before = await owner.readSettingsProjection();
+      expect(before.experimental.codexAgentToolsNativeIpc)
+        .toEqual({ value: enabled, source: "config", supported, active: !enabled });
+      expect(before.experimental.codexAgentToolsMcp).toEqual({ value: false, source: "config" });
+      expect(owner.pinCodexAgentToolsNativeIpc()).toBe(!enabled);
+
+      owner = open();
+      expect(owner.readExperimentalConfig().codexAgentToolsNativeIpc).toBe(enabled);
+      expect(owner.pinCodexAgentToolsNativeIpc()).toBe(enabled);
+      expect((await owner.readSettingsProjection()).experimental.codexAgentToolsNativeIpc)
+        .toEqual({ value: enabled, source: "config", supported, active: enabled });
+    }
+  });
+
   it.each([
     { canonical: undefined, legacy: undefined, value: true, source: "default" },
     { canonical: undefined, legacy: false, value: false, source: "config" },

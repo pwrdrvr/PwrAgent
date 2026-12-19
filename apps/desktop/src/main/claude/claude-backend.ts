@@ -10,6 +10,7 @@ import { isBlockedCapturedShellEnvironmentKey } from "@pwragent/owner-core/agent
 import { projectClaudeSessionThread } from "@pwragent/owner-core/claude-profile-storage";
 import { ThreadStartNotAdmittedError } from "@pwragent/owner-core/thread-creation-lifecycle";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
+import type { ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -22,6 +23,7 @@ import type {
   SDKResultMessage, SDKUserMessage, SlashCommand, UserPromptSubmitHookInput,
 } from "@anthropic-ai/claude-agent-sdk";
 import { loadClaudeAgentSdk } from "./claude-sdk";
+import type { OwnedAgentToolMcpRegistration } from "../agent-tools/agent-tool-mcp-server";
 import { resolveHostSpawnEnv } from "../host-spawn-env";
 import { hasInlineReasoningBodyText } from "@pwragent/shared/codex-protocol-items";
 import { isClaudeAuthenticationFailure } from "@pwragent/shared/claude-authentication";
@@ -74,7 +76,7 @@ import { withRetainedFilePaths } from "../app-server/retained-file-paths";
 import { claudeMcpToolNames, claudeOutputSource, claudeResourceFiles, claudeResultFiles } from "./claude-output-files";
 import { ClaudeSessionReaderError, type ClaudeSessionReader, type ClaudeSessionReads } from "./claude-session-reader";
 import { buildClaudeSessionPrimer } from "./claude-session-primer";
-import { CLAUDE_SETUP_INSTRUCTIONS, claudeEnvironment, inspectClaudeInstallation, isClaudeInstallationAvailable, signInWithClaudeCode, signOutOfClaudeCode, supportsClaudeMcpInitialize, supportsClaudeThinkingDisplay, type ClaudeContextWindowPreference, type ClaudeInstallation } from "./claude-executable";
+import { CLAUDE_SETUP_INSTRUCTIONS, claudeEnvironment, inspectClaudeInstallation, isClaudeInstallationAvailable, isClaudeMachOExecutable, signInWithClaudeCode, signOutOfClaudeCode, supportsClaudeMcpInitialize, supportsClaudeThinkingDisplay, type ClaudeContextWindowPreference, type ClaudeInstallation } from "./claude-executable";
 import { ClaudeGatewaySignInSession, claudeUserSettingsPath, normalizeClaudeGatewayUrl, restoreClaudeGatewaySettingFile, writeClaudeGatewaySetting, type ClaudeGatewaySpawn } from "./claude-gateway";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
 import {
@@ -401,8 +403,21 @@ function claudeSessionReadsSee(env: NodeJS.ProcessEnv | undefined): boolean {
   return configDir(env?.CLAUDE_CONFIG_DIR) === configDir(process.env.CLAUDE_CONFIG_DIR);
 }
 
-/** True only when Claude has no file for the session in any project folder. */
-async function claudeSessionGone(sdkSessionId: string, reader: ClaudeSessionReads): Promise<boolean> {
+/**
+ * True only when Claude has no file for the session in any project folder.
+ * A search of every folder grows with each project Claude has seen (about
+ * 9 ms per thousand), so look in the folder that wrote the session first;
+ * it is nearly always there.
+ */
+async function claudeSessionGone(sdkSessionId: string, reader: ClaudeSessionReads, dir?: string): Promise<boolean> {
+  if (dir) {
+    try {
+      if (await reader.getSessionInfo(sdkSessionId, { dir }) !== undefined) return false;
+    } catch (error) {
+      if (error instanceof ClaudeSessionReaderError) throw error;
+      // One unreadable folder says nothing about the others.
+    }
+  }
   try {
     return await reader.getSessionInfo(sdkSessionId) === undefined;
   } catch (error) {
@@ -458,6 +473,7 @@ async function configureClaudeStartupMcp(
   initialize: boolean,
   signal: AbortSignal,
   timeoutMs: number,
+  verifyOwnedConnection = false,
 ): Promise<void> {
   const timer = new AbortController();
   const waitSignal = AbortSignal.any([signal, timer.signal]);
@@ -478,6 +494,11 @@ async function configureClaudeStartupMcp(
           if (Object.keys(result.errors).length > 0) {
             throw new Error("Claude Code refused one or more MCP servers. Check the connections and try again.");
           }
+        }
+        if (verifyOwnedConnection) {
+          waitSignal.throwIfAborted();
+          const status = (await query.mcpServerStatus()).find(({ name }) => name === PWRAGENT_TOOL_NAMESPACE);
+          if (status?.status !== "connected") throw new Error("Claude did not connect the native PwrAgent MCP server.");
         }
       })(),
       delay(timeoutMs, undefined, { signal: waitSignal, ref: false }).then(() => {
@@ -706,6 +727,7 @@ type LiveSession = {
   session: ClaudeSession;
   controller: AbortController;
   query?: Query;
+  ownedMcp?: OwnedAgentToolMcpRegistration;
   done?: Promise<void>;
   input: ClaudeInputStream;
   inputWrites: Promise<void>;
@@ -812,6 +834,7 @@ type ClaudeTurnParams = {
   isCompactCommand?: boolean;
   readAgentMemory?: (prompt: string) => Promise<string | undefined>;
   mcpServers?: Options["mcpServers"];
+  registerOwnedMcp?: (child: ChildProcess, isCurrent: () => boolean) => Promise<OwnedAgentToolMcpRegistration | undefined>;
   strictMcpConfig?: boolean;
   /**
    * The plugin with PwrAgent's bundled skills, from `prepareSkillPlugin`,
@@ -2113,6 +2136,15 @@ export class ClaudeBackend {
         && env.ANTHROPIC_PROFILE === providerEnv.ANTHROPIC_PROFILE
         && env.HOME === providerEnv.HOME && env.USERPROFILE === providerEnv.USERPROFILE;
       const initializeMcp = supportsClaudeMcpInitialize(version);
+      // The native handoff is verified for direct Mach-O launches through
+      // our SDK hook. Script launchers and injected drivers retain HTTP.
+      const registerOwnedMcp = process.platform === "darwin" && !this.options.query && params.registerOwnedMcp
+        && config.mcpServers?.[PWRAGENT_TOOL_NAMESPACE] && await isClaudeMachOExecutable(executable)
+        ? params.registerOwnedMcp : undefined;
+      const initialMcpServers = registerOwnedMcp && config.mcpServers
+        ? Object.fromEntries(Object.entries(config.mcpServers).filter(([name]) => name !== PWRAGENT_TOOL_NAMESPACE))
+        : config.mcpServers;
+      let ownedChild: ChildProcess | undefined;
       // The thread id names its first SDK session. A rewind past the first
       // prompt leaves the thread with no session to resume, and that id is
       // taken, so the next session gets its own.
@@ -2140,7 +2172,10 @@ export class ClaudeBackend {
         };
       }
       const sdkOptions: Options = {
-        ...claudeHarnessOptions(executable, launchEnv),
+        ...claudeHarnessOptions(executable, launchEnv, registerOwnedMcp ? {
+          closing: () => controller.signal.aborted,
+          spawned: (child) => { ownedChild = child; },
+        } : undefined),
         ...(config.skillPlugin ? { plugins: [{ type: "local", path: config.skillPlugin }] } : {}),
         cwd: session.cwd,
         ...(resumedSdkSessionId
@@ -2173,7 +2208,7 @@ export class ClaudeBackend {
           const tail = current.stderr + data;
           current.stderr = (current.redactSecrets?.(tail) ?? tail).slice(-MAX_TURN_STDERR_LENGTH);
         },
-        ...(initializeMcp ? { mcpServers: config.mcpServers, mcpServersDelivery: "initialize" } : {}),
+        ...(initializeMcp ? { mcpServers: initialMcpServers, mcpServersDelivery: "initialize" } : {}),
         ...(config.strictMcpConfig ? { strictMcpConfig: true } : {}),
         // PwrAgent's gateway and forge policy ask for their own calls, so Claude
         // does not ask first.
@@ -2274,9 +2309,34 @@ export class ClaudeBackend {
       try {
         // The SDK buffers the prompt during initialize, so its query object
         // alone is not proof that Claude can accept the first message.
-        if (config.mcpServers && Object.keys(config.mcpServers).length > 0) {
-          await configureClaudeStartupMcp(current.query, config.mcpServers, initializeMcp, controller.signal,
-            this.options.mcpStartupTimeoutMs ?? CLAUDE_MCP_STARTUP_TIMEOUT_MS);
+        const mcpTimeout = this.options.mcpStartupTimeoutMs ?? CLAUDE_MCP_STARTUP_TIMEOUT_MS;
+        if (initialMcpServers && Object.keys(initialMcpServers).length > 0 && (initializeMcp || !registerOwnedMcp)) {
+          await configureClaudeStartupMcp(current.query, initialMcpServers, initializeMcp, controller.signal, mcpTimeout);
+        }
+        if (registerOwnedMcp && config.mcpServers) {
+          // Deliver the owned server only after the SDK's actual local child
+          // has been pinned. Modern initialize still delivers other servers.
+          if (!initializeMcp || !Object.keys(initialMcpServers ?? {}).length) {
+            await configureClaudeStartupMcp(current.query, {}, true, controller.signal, mcpTimeout);
+          }
+          const child = ownedChild;
+          const registration = child ? await registerOwnedMcp(child, () => !controller.signal.aborted
+            && ownedChild === child && !child.killed && child.exitCode === null && child.signalCode === null) : undefined;
+          if (registration) {
+            try {
+              await configureClaudeStartupMcp(current.query, {
+                ...config.mcpServers, [PWRAGENT_TOOL_NAMESPACE]: registration.server,
+              }, false, controller.signal, mcpTimeout, true);
+              current.ownedMcp = registration;
+              current.onClosed.push(registration.revoke);
+            } catch {
+              registration.revoke();
+              controller.signal.throwIfAborted();
+            }
+          }
+          if (!current.ownedMcp) {
+            await configureClaudeStartupMcp(current.query, config.mcpServers, false, controller.signal, mcpTimeout);
+          }
         }
         if (config.jobMonitorCreationEnabled !== undefined) {
           // A startup status without a tool list gives no evidence of drift.
@@ -2488,7 +2548,10 @@ export class ClaudeBackend {
         live.config.permissionMode = config.permissionMode;
       }
       if (config.mcpKey !== live.config.mcpKey) {
-        await query.setMcpServers(config.mcpServers ?? {});
+        const servers = config.mcpServers ?? {};
+        await query.setMcpServers(live.ownedMcp && servers[PWRAGENT_TOOL_NAMESPACE]
+          ? { ...servers, [PWRAGENT_TOOL_NAMESPACE]: live.ownedMcp.server }
+          : servers);
         live.config.mcpServers = config.mcpServers;
         live.config.mcpKey = config.mcpKey;
       }
@@ -5049,7 +5112,9 @@ export class ClaudeBackend {
       if (session.ephemeral || !target || this.sessions.has(threadId) || this.closing) return false;
       if (this.recovering.has(threadId)) continue;
       const revision = this.options.providerEnvRevision?.();
-      const gone = await this.withSessionReader(session.cwd, (reader) => claudeSessionGone(target, reader));
+      // A fork's source was written in its own thread's folder, not this one.
+      const dir = session.sdkSessionId ? session.sdkSessionDir ?? session.cwd : undefined;
+      const gone = await this.withSessionReader(session.cwd, (reader) => claudeSessionGone(target, reader, dir));
       if (this.recovering.has(threadId) || revision !== this.options.providerEnvRevision?.()) continue;
       if (!gone || this.sessions.has(threadId) || this.closing) return false;
       const current = await this.store.read(threadId);

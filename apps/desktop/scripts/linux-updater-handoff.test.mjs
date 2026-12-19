@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { afterEach, test } from "vitest";
 
 const updaters = await import("../src/main/shell/linux-package-updater.ts");
@@ -13,10 +14,11 @@ function useFakeSpawn(respond) {
   const spawned = [];
   updaters.setLinuxPackageSpawnForTests((file, args) => {
     spawned.push([file, ...args]);
-    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
     const { code, stderr } = respond();
     setImmediate(() => {
-      if (stderr) child.stderr.emit("data", `${stderr}\n`);
+      child.stdout.end();
+      child.stderr.end(stderr ? `${stderr}\n` : "");
       child.emit("close", code, null);
     });
     return child;

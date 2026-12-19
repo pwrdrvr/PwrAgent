@@ -79,7 +79,8 @@ async function execute() {
     if (typeof wire !== "string" || Buffer.byteLength(wire) > 262_144) fail();
     const reply: unknown = JSON.parse(wire);
     if (!Array.isArray(reply) || reply.length !== 4 || reply[0] !== 1 || !Number.isSafeInteger(reply[1])
-      || !["ok", "VALIDATION_ERROR", "CAPABILITY_DENIED", "CALL_FAILED", "OUTPUT_LIMIT"].includes(reply[2])) fail();
+      || !["ok", "VALIDATION_ERROR", "CAPABILITY_DENIED", "CALL_FAILED", "OUTPUT_LIMIT",
+        "STEP_CONFLICT", "STEP_UNCERTAIN", "TASK_TIMEOUT", "TASK_FAILED", "INVALID_OUTPUT"].includes(reply[2])) fail();
     tick(vm.newString(wire));
   });
   tick();

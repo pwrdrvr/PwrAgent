@@ -1,5 +1,5 @@
 import type { SpawnOptionsWithoutStdio } from "node:child_process";
-import { execFile, spawn } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -11,6 +11,7 @@ import {
   type AcpLaunchDescriptor,
 } from "./acp-launch-descriptor.js";
 import type { AcpJsonRpcTransport } from "./acp-client.js";
+import type { OwnedCodexProcess } from "../agent-tools/codex-agent-tool-ipc";
 import {
   createCommandInvocation,
   readJsonRpcLines,
@@ -39,6 +40,7 @@ import {
   holdAntigravityExecutable,
   resolveAntigravityCommandPath,
   spawnWithAntigravityRuntimeHold,
+  supportsAntigravityWorkspacePool,
 } from "./antigravity-runtime-retention.js";
 import { TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV } from "../token-miser/token-miser-hook-bridge.js";
 import {
@@ -54,6 +56,16 @@ const STDERR_PREVIEW_LIMIT = 4_000;
 const execFileAsync = promisify(execFile);
 
 const acpTransportLog = getMainLogger("pwragent:acp-transport");
+
+type AntigravityLaunch = {
+  mode: "plain" | "worker";
+  probe: "not-requested" | "unresolved" | "timeout" | "error" | "mismatch" | "matched" | "replaced";
+  probeMs?: number;
+};
+
+function isAntigravityWorkerFlag(arg: string): boolean {
+  return arg === "--process-per-session" || arg.startsWith("--process-per-session=");
+}
 
 type AcpStdioChildProcess = OwnedChildProcess & {
   stdin: Writable | null;
@@ -293,8 +305,22 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
     return this.current?.line.stopped ?? false;
   }
 
+  readOwnedMcpProcess(): OwnedCodexProcess | undefined {
+    const connection = this.current;
+    const child = connection?.line.ownedChild;
+    if (!connection || !child) return undefined;
+    return {
+      child,
+      isCurrent: () => !this.closed && this.current === connection && connection.line.ownedChild === child,
+    };
+  }
+
   get antigravityPlain(): boolean {
     return this.current?.line.antigravityPlain ?? false;
+  }
+
+  get antigravityLaunch(): Readonly<AntigravityLaunch> | undefined {
+    return this.current?.line.antigravityLaunch;
   }
 
   get pwragentSkillsLoaded(): boolean {
@@ -511,6 +537,9 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
 
 class AcpLineStdioTransport implements JsonRpcTransport {
   antigravityPlain = false;
+  antigravityLaunch?: AntigravityLaunch;
+  private probe: AntigravityLaunch["probe"] = "not-requested";
+  private probeMs?: number;
   private childProcess: AcpStdioChildProcess | null = null;
   private launchDirectory?: Promise<string>;
   private sandboxGitConfigDirectory?: Promise<string | undefined>;
@@ -543,6 +572,12 @@ class AcpLineStdioTransport implements JsonRpcTransport {
 
   get stopped(): boolean {
     return this.failure !== undefined;
+  }
+
+  get ownedChild(): ChildProcess | undefined {
+    const child = this.childProcess;
+    return child instanceof ChildProcess && !this.stopped && !child.killed
+      && child.exitCode === null && child.signalCode === null ? child : undefined;
   }
 
   assertOpen(): void {
@@ -708,7 +743,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
       }
       this.assertOpen();
     }
-    if (descriptor.antigravityPlainVersion && await this.launchVerifiedPlainAntigravity(descriptor, antigravityEnv, cwd)) {
+    if (descriptor.antigravityWorkspaceScoped && await this.launchVerifiedPlainAntigravity(descriptor, antigravityEnv, cwd)) {
       return;
     }
     if (process.platform !== "win32") {
@@ -735,7 +770,8 @@ class AcpLineStdioTransport implements JsonRpcTransport {
   private async launchVerifiedPlainAntigravity(
     descriptor: AcpLaunchDescriptor, env: NodeJS.ProcessEnv, cwd: string,
   ): Promise<boolean> {
-    const { command, managedAntigravityFallback, antigravityPlainVersion } = descriptor;
+    const { command, managedAntigravityFallback } = descriptor;
+    this.probe = "unresolved";
     const lookup = { env, cwd: descriptor.cwd };
     const hold = await holdAntigravityExecutable(command, lookup, managedAntigravityFallback);
     try {
@@ -753,8 +789,23 @@ class AcpLineStdioTransport implements JsonRpcTransport {
         (await execFileAsync(file, ["--version"], {
           cwd: directory, env: launchEnv, timeout: 2000, maxBuffer: 4096, windowsHide: true,
         })).stdout);
-      const version = await readVersion(executable, cwd, { ...env, ...MANAGED_ANTIGRAVITY_ENV }).catch(() => undefined);
-      if (version?.trim() !== antigravityPlainVersion) return false;
+      const start = performance.now();
+      try {
+        const version = await readVersion(executable, cwd, { ...env, ...MANAGED_ANTIGRAVITY_ENV });
+        if (!supportsAntigravityWorkspacePool(version.trim())) {
+          this.probe = "mismatch";
+          return false;
+        }
+      } catch (error) {
+        // Cancellation ends the whole launch. Only verification failures can fall back to a worker.
+        if (error instanceof Error && error.name === "AbortError") throw error;
+        // execFile kills a timed-out child. Never include its output or command in diagnostics.
+        const failure = error as { killed?: boolean; code?: string } | null;
+        this.probe = failure?.killed && !failure.code ? "timeout" : "error";
+        return false;
+      } finally {
+        this.probeMs = Math.round(performance.now() - start);
+      }
       await spawnWithAntigravityRuntimeHold(
         executable, lookup, (resolved, managed) => {
           // Check the file again at spawn so a concurrent replacement keeps
@@ -763,10 +814,10 @@ class AcpLineStdioTransport implements JsonRpcTransport {
           this.antigravityPlain = current !== undefined
             && current.dev === original.dev && current.ino === original.ino
             && current.size === original.size && current.ctimeMs === original.ctimeMs;
+          this.probe = this.antigravityPlain ? "matched" : "replaced";
           const launch = this.antigravityPlain ? {
             ...descriptor,
-            args: descriptor.args.filter((arg) => arg !== "--process-per-session"
-              && !arg.startsWith("--process-per-session=")),
+            args: descriptor.args.filter((arg) => !isAntigravityWorkerFlag(arg)),
           } : descriptor;
           return this.spawnChild(launch, resolved, managed || this.antigravityPlain
             ? { ...env, ...MANAGED_ANTIGRAVITY_ENV } : env, cwd);
@@ -807,6 +858,13 @@ class AcpLineStdioTransport implements JsonRpcTransport {
     });
 
     this.childProcess = child;
+    if (descriptor.backendId === "acp:antigravity") {
+      this.antigravityLaunch = {
+        mode: descriptor.args.some(isAntigravityWorkerFlag) ? "worker" : "plain",
+        probe: this.probe,
+        probeMs: this.probeMs,
+      };
+    }
     const { stdin, stdout, stderr } = child;
     const failPipe = (error: Error): void => this.disconnect(error, true);
     // Keep error listeners through teardown. Streams can emit independently
@@ -830,20 +888,37 @@ class AcpLineStdioTransport implements JsonRpcTransport {
       if (!this.stopped) this.messageHandler(line);
     });
     let stderrPreview = "";
-    stderr.on("data", (chunk: Buffer | string) => {
-      const text = String(chunk);
-      const preview = appendStderrPreview(stderrPreview, text);
-      stderrPreview = this.providerEnvOverlay?.redact(preview) ?? preview;
+    let clippedLine = false;
+    stderr.setEncoding("utf8").on("data", (text: string) => {
+      if (this.stopped) return;
+      const combined = stderrPreview + text;
+      const cut = combined.length - STDERR_PREVIEW_LIMIT;
+      if (cut > 0) {
+        clippedLine = combined[cut - 1] !== "\n" && combined[cut - 1] !== "\r";
+        stderrPreview = combined.slice(cut);
+      } else {
+        stderrPreview = combined;
+      }
     });
     child.on("close", () => {
+      let preview = stderrPreview;
+      stderrPreview = "";
       if (this.stopped) return;
+      // A vault value cut at the start of the tail can no longer be matched.
+      if (clippedLine && this.providerEnvOverlay?.hasSecrets) {
+        const end = preview.search(/[\r\n]/);
+        preview = end < 0 ? "" : preview.slice(end + 1);
+      }
+      // Normalize before masking so removing colors cannot reassemble a secret.
+      // Only the final diagnostic needs scanning, regardless of pipe read size.
+      const plain = stripAnsiControlSequences(preview);
+      const masked = this.providerEnvOverlay?.redact(plain) ?? plain;
       this.disconnect(
         unexpectedAcpExitError({
           code: child.exitCode,
           descriptor,
           signal: child.signalCode,
-          // The whole preview, so a URL split across chunks is still found.
-          stderr: redactUrlCredentials(stderrPreview),
+          stderr: redactUrlCredentials(masked).slice(-STDERR_PREVIEW_LIMIT),
         }),
         false,
       );
@@ -980,13 +1055,6 @@ function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
-function appendStderrPreview(current: string, chunk: string): string {
-  const combined = `${current}${chunk}`;
-  return combined.length <= STDERR_PREVIEW_LIMIT
-    ? combined
-    : combined.slice(combined.length - STDERR_PREVIEW_LIMIT);
-}
-
 function unexpectedAcpExitError(params: {
   code: number | null;
   descriptor: AcpLaunchDescriptor;
@@ -1000,7 +1068,7 @@ function unexpectedAcpExitError(params: {
   const exit = params.signal
     ? `signal ${params.signal}`
     : `code ${params.code ?? "unknown"}`;
-  const stderr = stripAnsiControlSequences(params.stderr).trim();
+  const stderr = params.stderr.trim();
   return new Error(
     `${agent} ACP agent exited unexpectedly (${exit})${
       stderr ? `: ${stderr}` : "."

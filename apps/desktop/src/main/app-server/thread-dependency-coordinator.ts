@@ -146,7 +146,7 @@ type Options = {
   /** Without it, operator registrations are refused. */
   operatorTodos?: OperatorTodoDelivery;
   readThread(condition: Pick<ThreadDependencyCondition, "backend" | "threadId"> & Partial<ThreadDependencyCondition>,
-    automaticMergeBuild?: "recover" | "verified"): Promise<DependencyThreadSnapshot>;
+    mergeBuildRead?: "recover" | "verified" | "explicit"): Promise<DependencyThreadSnapshot>;
   submit(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -695,7 +695,8 @@ export class ThreadDependencyCoordinator {
         subscriptions.push({ condition, ancestors: owner.ancestors });
         snapshot = { ...owner, prs: [] };
       } else {
-        snapshot = await this.options.readThread(condition, registration.automatic ? "verified" : undefined);
+        const explicit = condition.when === "merge_build" && condition.prUrl;
+        snapshot = await this.options.readThread(condition, registration.automatic ? "verified" : explicit ? "explicit" : undefined);
       }
       turnOrder.set(prerequisiteIdentity(condition), snapshot.turns.map((turn) => turn.id));
       if (condition.when === "turn_completed" && !condition.turnId) {
@@ -704,7 +705,12 @@ export class ThreadDependencyCoordinator {
       }
       if (condition.when === "turn_completed" && condition.turnId !== snapshot.activeTurnId
         && !snapshot.turns.some((turn) => turn.id === condition.turnId)) throw new Error("The watched turn was not found in this prerequisite thread.");
-      conditions.push(await this.currentPrCondition(condition, snapshot) ?? this.canonicalPrCondition(condition));
+      const resolved = await this.currentPrCondition(condition, snapshot) ?? this.canonicalPrCondition(condition);
+      if (resolved.when === "merge_build" && resolved.prUrl && !registration.automatic
+        && !snapshot.prs.some(({ pr }) => this.canonicalizePrUrl(pr.url) === resolved.prUrl)) {
+        throw new Error("No eligible attached PR matches prUrl. Use attach_thread_pull_request on the prerequisite thread first. For secondary repositories use an explicit github.com PR URL, or wait from a thread with that repository as primary.");
+      }
+      conditions.push(resolved);
     }
     const now = this.now();
     const compactionHook = conditions[0]?.when === "compaction_completed";
@@ -1804,11 +1810,13 @@ export class ThreadDependencyCoordinator {
         continue;
       }
       try {
-        const snapshotKey = JSON.stringify([identity(condition), condition.when === "turn_completed" ? condition.turnId : "pr"]);
+        const explicit = condition.when === "merge_build" && condition.prUrl && !item.automatic;
+        const snapshotKey = JSON.stringify([identity(condition), condition.when === "turn_completed" ? condition.turnId : "pr", !!explicit]);
         let snapshot = snapshots.get(snapshotKey);
         if (!snapshot) {
-          const automaticMergeBuild = item.automatic ? (previous?.reason === MERGE_BUILD_WAITING_REASON ? "verified" : "recover") : undefined;
-          snapshot = await this.options.readThread(condition, automaticMergeBuild);
+          const mergeBuildRead = item.automatic ? (previous?.reason === MERGE_BUILD_WAITING_REASON ? "verified" : "recover")
+            : explicit ? "explicit" : undefined;
+          snapshot = await this.options.readThread(condition, mergeBuildRead);
           snapshots.set(snapshotKey, snapshot);
         }
         // Only a forge resolve waits: an extra await here would delay every

@@ -12,6 +12,7 @@ import type { Options as ClaudeOptions, Query as ClaudeQuery, SDKMessage as Clau
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import { launchpadStorageKey } from "@pwragent/shared/contracts/navigation";
 import {
+  cp,
   mkdir,
   mkdtemp,
   rm,
@@ -20,6 +21,8 @@ import {
 import os from "node:os";
 import path from "node:path";
 import {
+  afterAll,
+  beforeAll,
   describe,
   expect,
   it,
@@ -3457,8 +3460,11 @@ name = "Dev"
 command = "pnpm dev"
 `;
 
-  async function environmentProject(prefix: string) {
-    const root = await mkdtemp(path.join(os.tmpdir(), prefix));
+  let projectTemplate: string | undefined;
+
+  beforeAll(async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-env-template-"));
+    projectTemplate = root;
     const repoPath = path.join(root, "repo");
     const worktreePath = path.join(root, "worktree");
     try {
@@ -3480,7 +3486,24 @@ command = "pnpm dev"
         "utf8",
       );
     }
-    return { root, repoPath, worktreePath };
+  });
+
+  afterAll(async () => {
+    if (projectTemplate) await rm(projectTemplate, { recursive: true, force: true });
+  });
+
+  async function environmentProject(prefix: string) {
+    if (!projectTemplate) throw new Error("Environment project template was not prepared");
+    const root = await mkdtemp(path.join(os.tmpdir(), prefix));
+    // Copy the actual repository and environment files so each test keeps its
+    // own Git state and workspace identity without repeating init and commit.
+    try {
+      await cp(projectTemplate, root, { recursive: true });
+    } catch (error) {
+      await rm(root, { recursive: true, force: true });
+      throw error;
+    }
+    return { root, repoPath: path.join(root, "repo"), worktreePath: path.join(root, "worktree") };
   }
 
   function claudeFixtureOptions(root: string, optionsSeen: ClaudeOptions[]) {

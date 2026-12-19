@@ -408,6 +408,28 @@ describe("PrRollupChip", () => {
     );
   });
 
+  it("shows each attached PR's own behind count in the rollup", () => {
+    const branchDrifts = new Map([
+      [buildPullRequestStatusKey(failing), {
+        prKey: buildPullRequestStatusKey(failing), baseBranch: "main", behind: 4, ahead: 2,
+      }],
+      [buildPullRequestStatusKey(passing), {
+        prKey: buildPullRequestStatusKey(passing), baseBranch: "release", behind: 7, ahead: 1,
+      }],
+    ]);
+    const { container } = render(
+      <PrRollupChip prs={[passing, failing]} repoPrefixedUrls="" threadTitle="Orbit refactor"
+        branchDrifts={branchDrifts} onOpen={vi.fn()} />,
+    );
+    fireEvent.click(container.querySelector<HTMLElement>("[data-pr-rollup]")!);
+    const statuses = [...screen.getByRole("group").querySelectorAll(".pr-rollup-popover__status")]
+      .map((status) => status.textContent);
+    expect(statuses).toEqual([
+      "ready for review · checks failing · 4 behind main",
+      "ready for review · checks passing · 7 behind release",
+    ]);
+  });
+
   it("shows a row's PR card beside the list on hover, and swaps it between rows", () => {
     vi.useFakeTimers();
     const { container } = renderRollup([passing, merged, failing]);

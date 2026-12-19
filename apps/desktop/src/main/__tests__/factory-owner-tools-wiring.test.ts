@@ -1,3 +1,4 @@
+import { mergeEvidence } from "./helpers/factory-merge-evidence";
 import { rm } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
@@ -207,10 +208,9 @@ describe("SqliteFactoryAutopilotStore restart hydration on non-active runs", () 
         mergeableState: "clean",
         independentReviewCoversHead: true,
         openReviewBlockers: 0,
-        changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+        ...mergeEvidence(HEAD_B, BASE_SHA),
         assessmentImpact: "limited",
         riskBand: "low",
-        filledHumanSeats: 0,
       }),
       mergePullRequest: async ({ headOid }) => {
         merged.push(headOid);
@@ -301,7 +301,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
     });
   });
 
-  it("wires federated events, run.review verdicts, off-page PR checks, cached decision assessment with gate backend, expectedHeadSha, and queued merge-queue handling", async () => {
+  it.each(["off-page", "pre-publication"])("checks selected evidence with %s review and the gate backend", async (mode) => {
     const { dbPath, tempDir } = createTempStateDb("pwragent-wiring-");
     const db = StateDb.open(dbPath);
     cleanups.push(async () => {
@@ -317,14 +317,22 @@ describe("wireOwnerFactoryTools production wiring", () => {
     const remoteListeners: Array<(event: AgentEvent) => void> = [];
     const prListeners: Array<(event: { pr: { number?: number } }) => void> = [];
     const remoteStartReview = vi.fn(async () => ({}));
-    const invokeFactoryAssessment = vi.fn(async () => ({
-      answers: {
-        impact: "limited",
-        regression_risk: "low",
-        evidence_coverage: "strong",
-        verification_confidence: "high",
-      },
-    }));
+    const settle = vi.fn(async () => {});
+    const reserveSpend = vi.fn(async () => settle);
+    const invokeFactoryAssessment = vi.fn(async (_caller, authority) => {
+      (await authority.prepareDispatch())();
+      return {
+        name: "factory_pr_review_v1", version: 1,
+        provider: "openai",
+        model: "gpt-6-luna",
+        answers: [
+          { name: "impact", type: "choice", choice: "limited", confidence: 1 },
+          { name: "evidence_coverage", type: "score", score: 3, confidence: 1 },
+          { name: "regression_risk", type: "choice", choice: "low", confidence: 1 },
+        ],
+        usage: { priceStatus: "estimated", estimatedCostUsd: 0.0001 },
+      };
+    });
     const recordTerminalPrLifecycle = vi.fn();
     mocks.addTodo.mockReturnValue({ todo: { id: "todo-wired-1" } });
     mocks.readDecisionProvidersReadiness.mockResolvedValue({
@@ -344,8 +352,11 @@ describe("wireOwnerFactoryTools production wiring", () => {
       repository: { host: "github.com", id: "repo-offpage", owner: "northwind-labs", name: "Aster" },
       authority: { source: "local_owner_github", observedAt: clock },
       inventory: "observed",
-      // PR #42 intentionally omitted from first inventory page to test off-page selection fallback!
-      pullRequests: [],
+      // An inventory SUCCESS can hide a queued workflow without check runs.
+      pullRequests: mode === "off-page" ? [] : [{
+        number: 42, title: "PR 42", url: `https://github.com/${REPO}/pull/42`, lifecycle: "open", draft: false,
+        firstParty: true, revision: { headOid: HEAD_B, baseOid: BASE_SHA }, activity: { checks: "passed" },
+      }],
       truncated: true,
       ...(req.selection?.number === 42
         ? {
@@ -363,11 +374,16 @@ describe("wireOwnerFactoryTools production wiring", () => {
                 },
                 revision: { headOid: HEAD_B, baseOid: BASE_SHA },
                 revisionState: "current",
-                ci: selectedCi,
+                ...(mode === "pre-publication" && selectedCi === "passed"
+                  ? { ci: "inconclusive" as const, completeHeadRollup: true as const }
+                  : { ci: selectedCi }),
                 review: "absent",
                 reviewCoverage: "complete",
                 candidate: { kind: "none" },
-                receipts: [],
+                receipts: [
+                  { kind: "test", name: "Build", source: "github", status: selectedCi === "pending" ? "pending" : "current", headOid: HEAD_B },
+                  { kind: "integration", name: "Merge candidate", source: "github", status: "absent", headOid: HEAD_B, baseOid: BASE_SHA },
+                ],
                 digest: "d1",
               },
             },
@@ -385,16 +401,24 @@ describe("wireOwnerFactoryTools production wiring", () => {
                 isDraft: false,
                 headRefOid: HEAD_B,
                 baseRefOid: BASE_SHA,
+                baseRef: { target: { oid: BASE_SHA } },
                 mergeable: "MERGEABLE",
                 mergeStateStatus: "CLEAN",
                 reviewDecision: null,
-                files: { nodes: [{ path: "apps/desktop/src/main/factory/voice.ts" }] },
+                title: "Update docs",
+                additions: 1, deletions: 0, changedFiles: 1,
+                commits: { nodes: [{ commit: { oid: HEAD_B, statusCheckRollup: { state: "SUCCESS" } } }] },
+                files: { pageInfo: { hasNextPage: false }, nodes: [{ path: "docs/voice.md" }] },
                 reviews: { nodes: [] },
               },
             },
           },
         };
       }
+      if (req.path.includes("/files")) return [{
+        filename: "docs/voice.md", status: "added", changes: 1, additions: 1, deletions: 0,
+        patch: "@@ -0,0 +1 @@\n+Updated documentation",
+      }];
       return undefined;
     });
 
@@ -426,6 +450,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
       } as never,
       settings: {
         isForgeEnabled: () => true,
+        resolveOpenAIDecisionsSettings: () => ({ apiKeyId: "fixture" }),
       } as never,
       federationRuntime: {
         onRemoteBackendEvent: (cb: (event: AgentEvent) => void) => {
@@ -437,6 +462,11 @@ describe("wireOwnerFactoryTools production wiring", () => {
           startReview: remoteStartReview,
         }),
       } as never,
+      readRiskAutomation: async () => ({
+        spendUsd: settle.mock.calls.length ? 0.0799 : 0.08, dailySpendUsd: 0.08,
+        models: { decision: "gpt-6-luna" }, planDigest: "plan",
+      }),
+      reserveSpend,
       decisionHandler: { invokeFactoryAssessment } as never,
       factoryAutopilot: {
         engine,
@@ -501,37 +531,58 @@ describe("wireOwnerFactoryTools production wiring", () => {
       baseOid: BASE_SHA,
       policy,
     });
-    engine.applyEvent(PROJECT_KEY, armed.run.id, {
-      kind: "review_completed",
-      reviewId: "rev-autopilot-1",
-      headOid: HEAD_B,
-      findings: [],
-      at: ++clock,
-    });
+    if (mode === "pre-publication") {
+      const gate = {
+        ...engine.readRun(PROJECT_KEY, armed.run.id)!.conditionalMergeGate!,
+        publication: true, initialHeadOid: HEAD_B, publishedBaseOid: BASE_SHA, reviewedHeadOid: HEAD_B,
+      };
+      engine.applyEvent(PROJECT_KEY, armed.run.id, { kind: "conditional_merge_updated", gate, at: ++clock });
+      readFactoryProject.mockClear();
+      await wired.conditionalMerge!.observeReviewSettled({ projectKey: PROJECT_KEY, prNumber: 42 });
+      expect(readFactoryProject).toHaveBeenCalledWith(expect.objectContaining({ selection: { repositoryId: "repo-offpage", number: 42 } }));
+      expect(invokeFactoryAssessment).not.toHaveBeenCalled();
+    } else {
+      engine.applyEvent(PROJECT_KEY, armed.run.id, {
+        kind: "review_completed",
+        reviewId: "rev-autopilot-1",
+        headOid: HEAD_B,
+        findings: [],
+        at: ++clock,
+      });
+    }
     selectedCi = "passed";
 
     await wired.conditionalMerge!.observeReviewSettled({ projectKey: PROJECT_KEY, prNumber: 42 });
 
+    // The last affordable decision remains valid after settlement and on replay.
+    expect(engine.readRun(PROJECT_KEY, armed.run.id)?.conditionalMergeGate?.assessment?.status).toBe("assessed");
+    await wired.conditionalMerge!.observeReviewSettled({ projectKey: PROJECT_KEY, prNumber: 42 });
+    expect(engine.readRun(PROJECT_KEY, armed.run.id)?.conditionalMergeGate?.assessment?.status).toBe("assessed");
     // Decision model called ONCE with gate's real backend ("claude", not hardcoded "codex")!
     expect(invokeFactoryAssessment).toHaveBeenCalledTimes(1);
     expect(invokeFactoryAssessment).toHaveBeenCalledWith(
       { backend: "claude", threadId: "remote-t42" },
       expect.anything(),
-      expect.objectContaining({ headSha: HEAD_B, baseSha: BASE_SHA }),
+      expect.objectContaining({
+        headSha: HEAD_B, baseSha: BASE_SHA,
+        change: expect.stringContaining("+Updated documentation"),
+        evidence: expect.arrayContaining([
+          expect.objectContaining({ kind: "test", observation: expect.stringContaining("Build") }),
+          expect.objectContaining({ kind: "integration", observation: expect.stringContaining("absent") }),
+          expect.objectContaining({ kind: "review" }),
+        ]),
+      }),
       expect.anything(),
     );
 
-    // GithubPrFetcher received expectedHeadSha === HEAD_B!
-    expect(mocks.ghMergePullRequest).toHaveBeenCalledWith(expect.objectContaining({
-      pullRequest: `https://github.com/${REPO}/pull/42`,
-      expectedHeadSha: HEAD_B,
-    }));
-
-    // Because GitHub returned `{ queued: true }`, terminal merged lifecycle MUST NOT be recorded,
-    // and gate status is "queued" (not "merged")!
+    expect(reserveSpend).toHaveBeenCalledTimes(1);
+    expect(settle).toHaveBeenCalledWith(0.0001);
+    // A model answer and a projected green rollup cannot authorize a merge.
+    expect(mocks.ghMergePullRequest).not.toHaveBeenCalled();
     expect(recordTerminalPrLifecycle).not.toHaveBeenCalled();
     const finalRun = engine.readRun(PROJECT_KEY, armed.run.id);
-    expect(finalRun?.conditionalMergeGate?.status).toBe("queued");
+    expect(finalRun?.conditionalMergeGate?.status).toBe("waiting_review_and_ci");
+    expect(finalRun?.conditionalMergeGate?.reason).toContain("activity");
     expect(finalRun?.prLifecycle).not.toBe("merged");
   });
 
@@ -648,6 +699,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
                 isDraft: false,
                 headRefOid: HEAD_B,
                 baseRefOid: BASE_SHA,
+                baseRef: { target: { oid: BASE_SHA } },
                 mergeable: "MERGEABLE",
                 mergeStateStatus: "CLEAN",
                 reviewDecision: null,
@@ -743,7 +795,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
     expect(mocks.ghMergePullRequest).not.toHaveBeenCalled();
     expect(engine.readRun(PROJECT_KEY, armedOutside.run.id)?.conditionalMergeGate?.status).toBe("waiting_review_and_ci");
 
-    // 2. Rebase-only move: agent tool reports covered (rebase_only) and off-page conditional merge merges without a duplicate review.
+    // 2. Rebase-only move: agent tool reports covered (rebase_only) without a duplicate review. Missing requirements still hold.
     mode = "rebase_only";
     activeRuntime = makeRuntime();
     submitReview.mockClear();
@@ -767,11 +819,8 @@ describe("wireOwnerFactoryTools production wiring", () => {
     offPage = true;
     await wired.conditionalMerge!.observePrEvent({ prNumber: 42 });
     expect(submitReview).not.toHaveBeenCalled();
-    expect(mocks.ghMergePullRequest).toHaveBeenCalledWith(expect.objectContaining({
-      pullRequest: `https://github.com/${REPO}/pull/42`,
-      expectedHeadSha: HEAD_B,
-    }));
-    expect(engine.readRun(PROJECT_KEY, armedOutside.run.id)?.conditionalMergeGate?.status).toBe("merged");
+    expect(mocks.ghMergePullRequest).not.toHaveBeenCalled();
+    expect(engine.readRun(PROJECT_KEY, armedOutside.run.id)?.conditionalMergeGate?.status).toBe("waiting_review_and_ci");
   });
 
   it("propagates prRow agentRunning/live review holds and resolves projectDir when custom evaluateReviewCoverage overrides service evaluator", async () => {
@@ -931,6 +980,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
                       isDraft: false,
                       headRefOid: HEAD_B,
                       baseRefOid: BASE_SHA,
+                      baseRef: { target: { oid: BASE_SHA } },
                       mergeable: "MERGEABLE",
                       mergeStateStatus: "CLEAN",
                       reviewDecision: null,
@@ -1005,14 +1055,11 @@ describe("wireOwnerFactoryTools production wiring", () => {
     expect(mocks.ghMergePullRequest).not.toHaveBeenCalled();
     expect(submitReview).not.toHaveBeenCalled();
 
-    // 3. Once the live review finishes (and no other thread is running), coverage passes and merge executes!
+    // 3. Once the live review finishes (and no other thread is running), review coverage alone cannot authorize a merge.
     liveReviewRunning = false;
     await wired.conditionalMerge!.observePrEvent({ prNumber: 42 });
-    expect(mocks.ghMergePullRequest).toHaveBeenCalledWith(expect.objectContaining({
-      pullRequest: `https://github.com/${REPO}/pull/42`,
-      expectedHeadSha: HEAD_B,
-    }));
-    expect(engine.readRun(PROJECT_KEY, armed.run.id)?.conditionalMergeGate?.status).toBe("merged");
+    expect(mocks.ghMergePullRequest).not.toHaveBeenCalled();
+    expect(engine.readRun(PROJECT_KEY, armed.run.id)?.conditionalMergeGate?.status).toBe("waiting_review_and_ci");
   });
 
   // Pinned MBT counterexamples (Bug M7) + Scaling regressions (S2, S3):
@@ -1143,6 +1190,7 @@ describe("wireOwnerFactoryTools production wiring", () => {
                       isDraft: false,
                       headRefOid: HEAD_B,
                       baseRefOid: BASE_SHA,
+                      baseRef: { target: { oid: BASE_SHA } },
                       mergeable: "MERGEABLE",
                       mergeStateStatus: "CLEAN",
                       reviewDecision: null,
@@ -1207,10 +1255,10 @@ describe("wireOwnerFactoryTools production wiring", () => {
     await wired.conditionalMerge!.observePrEvent({ prNumber: 42 });
     expect(submitReview).toHaveBeenCalledTimes(1);
 
-    // Step 4: Review settles on t-isolated (omitted from prRow.localState.threads) -> merges!
+    // Step 4: Review settles on t-isolated (omitted from prRow.localState.threads) but missing requirements hold.
     gateThreadHasSettledReview = true;
     await wired.conditionalMerge!.observePrEvent({ prNumber: 42 });
-    expect(engine.readRun("directory:/unmatched", armed.run.id)?.conditionalMergeGate?.status).toBe("merged");
+    expect(engine.readRun("directory:/unmatched", armed.run.id)?.conditionalMergeGate?.status).toBe("waiting_review_and_ci");
     // Scaling S2: 4 evaluations for unmatched projectKey triggered listFactoryProjects only once.
     expect(listFactoryProjects).toHaveBeenCalledTimes(1);
   });

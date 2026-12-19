@@ -1,11 +1,12 @@
 import { createOwnerEventLog } from "./helpers/owner-event-log";
 import { openClaudeOwnerCliReleases, type ClaudeOwnerCliReleases } from "./helpers/claude-owner-cli-releases";
-import { checkOwnerParity, prepareOwnerParity, withAmbientShellCanary } from "./helpers/owner-parity";
+import { prepareOwnerParity, withAmbientShellCanary } from "./helpers/owner-parity";
 import { LocalOwnerNavigationTransport } from "../federation/local-owner-navigation-transport";
 import fc from "fast-check";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { addAbortListener, once } from "node:events";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, type AddressInfo, type Socket } from "node:net";
@@ -98,10 +99,26 @@ const BASELINE_PATH = path.join(process.cwd(), "apps/desktop/src/main/__tests__/
 const EVENT_CLASSES = ["navigation", "transcript"];
 const VIEWER_CAPABILITIES: FederationCapability[] = [...OUTPOST_VIEWER_CAPABILITIES, "event_subscriptions"];
 let fixturePackages: OwnerFixtures;
+let desktopOwnerReleased: Promise<void> | undefined;
+type OwnerTestScope = { signal: AbortSignal; finished: Promise<void>; close: Set<OwnerHost["close"]> };
+let desktopOwnerTest: OwnerTestScope | undefined;
+const testLifetime = new AsyncLocalStorage<OwnerTestScope>();
+
+function currentTestSignal(): AbortSignal | undefined {
+  return testLifetime.getStore()?.signal;
+}
+
+function ownedEventWait(waitForEvent: OwnerHost["waitForEvent"]): OwnerHost["waitForEvent"] {
+  const lifetime = currentTestSignal();
+  return (method, matches, signal) => waitForEvent(method, matches,
+    signal && lifetime ? AbortSignal.any([signal, lifetime]) : signal ?? lifetime);
+}
 
 async function startConformanceDaemon(options: Parameters<typeof startOutpostDaemon>[0] = {}) {
   const fixture = fixturePackages[options.hostKind ?? "headless"];
-  return await startOutpostDaemon({ ...options, packageRoot: fixture.directory, fixturePreload: fixture.preload });
+  const lifetime = currentTestSignal();
+  const signal = lifetime && options.signal ? AbortSignal.any([lifetime, options.signal]) : options.signal ?? lifetime;
+  return await startOutpostDaemon({ ...options, signal, packageRoot: fixture.directory, fixturePreload: fixture.preload });
 }
 
 /** One owner, reached the way a remote viewer reaches it. */
@@ -113,6 +130,7 @@ type OwnerHost = {
   methods: Set<string>;
   events: AgentEvent[];
   waitForEvent: OutpostViewer["waitForEvent"];
+  drainEvents(): Promise<void>;
   workspace: string;
   providerSteerCount(): number;
   local?: LocalOwnerNavigationTransport;
@@ -132,18 +150,60 @@ async function startDesktopOwner(
   claudeOptions?: DesktopOwnerFixtureOptions["claudeOptions"],
   profileRoot?: string,
   protocolHelperTitle?: string,
+  signal = currentTestSignal(),
 ): Promise<OwnerHost> {
-  const owner = await startDesktopOwnerFixture({ tempPrefix: "pwragent-conformance", runtimeInstanceId: "conformance-desktop",
-    threadTitleGenerationService, prepareAcp, claudeOptions, profileRoot, protocolHelperTitle });
+  // The provider transport and overlay store are reset at the start of
+  // fixture construction. Keep that reset behind the previous owner's close.
+  const scope = testLifetime.getStore();
+  for (;;) {
+    signal?.throwIfAborted();
+    const predecessor = desktopOwnerTest === scope ? undefined : desktopOwnerTest?.finished;
+    const ready = predecessor ?? desktopOwnerReleased;
+    if (!ready) break;
+    await ready;
+  }
+  // A test may reopen its profile after a completed close. A later test
+  // also has to wait for the earlier body's work after close to finish.
+  desktopOwnerTest = scope;
+  const released = Promise.withResolvers<void>();
+  desktopOwnerReleased = released.promise;
+  let host: OwnerHost | undefined;
+  function release() {
+    if (host) scope?.close.delete(host.close);
+    desktopOwnerReleased = undefined;
+    released.resolve();
+  }
+  try {
+    host = await openDesktopOwner({ tempPrefix: "pwragent-conformance", runtimeInstanceId: "conformance-desktop",
+      threadTitleGenerationService, prepareAcp, claudeOptions, profileRoot, protocolHelperTitle }, signal, release);
+    scope?.close.add(host.close);
+    return host;
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+async function openDesktopOwner(options: DesktopOwnerFixtureOptions, signal: AbortSignal | undefined, release: () => void): Promise<OwnerHost> {
+  const owner = await startDesktopOwnerFixture(options);
   const { registry, overlayStore, db, workspace } = owner;
   desktopOwner.registry = registry;
   const scheduler = new ScheduledThreadActionService({ registry, store: new ScheduledThreadActionStore(db) });
   registry.setScheduledThreadActionCreator((request, options) => scheduler.create(request, options));
-  scheduler.start();
-  // A running desktop has reconciled its window's full navigation snapshot
-  // before any viewer connects. Until then it puts no thread in Inbox.
-  await overlayStore.reconcileNavigationSnapshot({ backend: "all", fetchedAt: Date.now(),
-    threads: await registry.listThreads({ callerReason: "navigation-snapshot" }), workspaceRoots: [] });
+  try {
+    signal?.throwIfAborted();
+    scheduler.start();
+    // A running desktop has reconciled its window's full navigation snapshot
+    // before any viewer connects. Until then it puts no thread in Inbox.
+    await overlayStore.reconcileNavigationSnapshot({ backend: "all", fetchedAt: Date.now(),
+      threads: await registry.listThreads({ callerReason: "navigation-snapshot" }), workspaceRoots: [] });
+    signal?.throwIfAborted();
+  } catch (error) {
+    scheduler.dispose();
+    try { await owner.close(); }
+    finally { desktopOwner.registry = undefined; }
+    throw error;
+  }
   const eventLog = createOwnerEventLog();
   let durableTurnRequests: DurableTurnRequestService;
   // What the federation runtime sends a viewer subscribed to every thread in
@@ -191,19 +251,40 @@ async function startDesktopOwner(
     steer: request => backend.controlActiveTurn!({ ...request, operation: "steer" }),
   });
   registerFederationBackendHandlers({ router, backend, durableTurnRequests });
+  const routes = new Set<Promise<unknown>>();
+  let closing: Promise<void> | undefined;
+  const closed = new Error("Desktop conformance owner closed");
   rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "desktop-owner", defaultTimeoutMs: 5000,
-    sendEnvelope: (envelope) => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
+    sendEnvelope: (envelope) => {
+      signal?.throwIfAborted();
+      if (closing) throw closed;
+      const route = router.routeEnvelope({ envelope, sourcePeerId: "viewer" });
+      routes.add(route);
+      void route.then(
+        () => { routes.delete(route); },
+        (error) => { routes.delete(route); rpc.rejectAll(error); },
+      );
+    } });
+  const abort = signal && addAbortListener(signal, () => rpc.rejectAll(signal.reason));
   return {
     name: "desktop", ownerInstanceId: "desktop-owner", client: new FederationRemoteBackendClient(rpc), methods, workspace,
-    events: eventLog.events, waitForEvent: eventLog.waitForEvent,
+    events: eventLog.events, waitForEvent: ownedEventWait(eventLog.waitForEvent),
     providerSteerCount: () => OwnerConformanceCodexTransport.requests.filter(item => item.method === "turn/steer").length,
+    drainEvents: async () => { await Promise.allSettled(routes); },
     local: new LocalOwnerNavigationTransport(backend), scheduler,
-    close: async () => {
-      stopEvents();
-      scheduler.dispose();
-      await owner.close();
-      desktopOwner.registry = undefined;
-    },
+    close: () => closing ??= (async () => {
+      abort?.[Symbol.dispose]();
+      rpc.rejectAll(closed);
+      try {
+        await Promise.allSettled(routes);
+        stopEvents();
+        scheduler.dispose();
+        await owner.close();
+      } finally {
+        if (desktopOwner.registry === registry) desktopOwner.registry = undefined;
+        release();
+      }
+    })(),
   };
 }
 
@@ -221,39 +302,69 @@ function durableViewer(host: OwnerHost, capabilities: FederationCapability[]): D
 /** The Outpost daemon on its Codex fixture, enrolled through a real invite. */
 async function startOutpostOwner(
   hostKind: "desktop" | "headless" = "headless",
-  options: Pick<NonNullable<Parameters<typeof startOutpostDaemon>[0]>, "env" | "signal" | "waitForCodexCommand" | "beforeFailedStartupClose"> = {},
+  options: Pick<NonNullable<Parameters<typeof startOutpostDaemon>[0]>, "env" | "profileRoot" | "signal" | "waitForCodexCommand" | "beforeFailedStartupClose"> = {},
 ): Promise<OwnerHost> {
   const outpost = await startConformanceDaemon({ capabilities: VIEWER_CAPABILITIES, hostKind, ...options });
   outpost.subscribe(EVENT_CLASSES);
   return { name: hostKind === "desktop" ? "desktop" : "outpost", ownerInstanceId: outpost.ownerInstanceId, client: outpost.client, methods: new Set(Object.keys(FEDERATION_BACKEND_METHOD_CAPABILITIES)),
     providerSteerCount: () => readFileSync(path.join(outpost.env.PWRAGENT_TEST_DATA!, "calls.jsonl"), "utf8")
       .trim().split("\n").map(line => JSON.parse(line)).filter(item => item.method === "turn/steer").length,
-    events: outpost.events, workspace: outpost.workspace, waitForEvent: outpost.waitForEvent, close: outpost.close };
+    events: outpost.events, workspace: outpost.workspace, waitForEvent: ownedEventWait(outpost.waitForEvent),
+    drainEvents: () => outpost.drainEvents(EVENT_CLASSES, currentTestSignal()), close: outpost.close };
 }
 
-function runWithOwnedStartup(
+function runOwnedTest(
   { signal, onTestFinished }: Pick<TestContext, "signal" | "onTestFinished">,
   run: (signal: AbortSignal) => Promise<void>,
 ): Promise<void> {
-  const running = Promise.resolve().then(() => run(signal));
+  const finished = Promise.withResolvers<void>();
+  const scope: OwnerTestScope = { signal, finished: finished.promise, close: new Set() };
+  const running = testLifetime.run(scope, () => Promise.resolve().then(async () => {
+    try {
+      signal.throwIfAborted();
+      await run(signal);
+    } finally {
+      try {
+        for (const close of scope.close) await close();
+      } finally {
+        if (desktopOwnerTest === scope) desktopOwnerTest = undefined;
+        finished.resolve();
+      }
+    }
+  }));
   // Join startup and owner cleanup even if Vitest times out the test body.
-  onTestFinished(async () => { await running.catch(() => undefined); });
+  onTestFinished(async () => {
+    await running.catch((error: unknown) => {
+      // The runner already recorded ordinary failures. Surface a late failure
+      // too when it differs from the timeout that aborted this body.
+      if (signal.aborted && error !== signal.reason) throw error;
+    });
+  });
   return running;
 }
 
-const parityOwnerStarters = [startDesktopOwner, startOutpostOwner];
+function ownTestBody(body: (context: TestContext) => Promise<void>) {
+  return (context: TestContext) => runOwnedTest(context, () => body(context));
+}
 
-/**
- * Waits until the owner has sent nothing for a while, so each event is
- * counted against the step that caused it. The window allows for an Outpost
- * event crossing its socket late on a loaded runner.
- */
-async function settle(host: OwnerHost): Promise<void> {
-  let seen = -1;
-  for (let attempt = 0; attempt < 25 && seen !== host.events.length; attempt++) {
-    seen = host.events.length;
-    await delay(400);
-  }
+function ownTestCase<Case>(body: (value: Case) => Promise<void>) {
+  return (value: Case, context: TestContext) => runOwnedTest(context, () => body(value));
+}
+
+function waitForStartedThread(host: OwnerHost, threadId: string) {
+  return host.waitForEvent("thread/started", ({ backend, notification }) => backend === "codex"
+    && notification.method === "thread/started"
+    && (notification.params.threadId ?? (notification.params.thread as { id?: string } | undefined)?.id) === threadId,
+  AbortSignal.timeout(5_000));
+}
+
+function waitForTerminalTurn(host: OwnerHost, turn: InterruptTurnRequest, status?: string) {
+  return host.waitForEvent("turn/completed", ({ backend, notification }) => {
+    if (backend !== turn.backend || notification.method !== "turn/completed"
+      || notification.params.threadId !== turn.threadId) return false;
+    const completed = notification.params.turn as { id?: string; status?: string } | undefined;
+    return (completed?.id ?? notification.params.turnId) === turn.turnId && (!status || completed?.status === status);
+  }, AbortSignal.timeout(5_000));
 }
 
 // The provider creation event reaches viewers after the owner has recorded it.
@@ -261,15 +372,7 @@ async function startConformanceThreads(hosts: OwnerHost[]) {
   const threads = await Promise.all(hosts.map(host => host.client.startThread({
     backend: "codex", cwd: host.workspace, executionMode: "auto",
   })));
-  await vi.waitFor(() => {
-    for (const [index, host] of hosts.entries()) {
-      const threadId = threads[index]!.threadId;
-      expect(host.events.some(({ backend, notification }) => backend === "codex"
-        && notification.method === "thread/started"
-        && (notification.params.threadId ?? (notification.params.thread as { id?: string } | undefined)?.id) === threadId),
-      `${host.name} published creation of ${threadId}`).toBe(true);
-    }
-  }, { interval: 10, timeout: 5_000 });
+  await Promise.all(hosts.map((host, index) => waitForStartedThread(host, threads[index]!.threadId)));
   return threads;
 }
 
@@ -279,17 +382,7 @@ async function interruptAndAwaitCompletion(
 ) {
   const replies = await Promise.all(hosts.map((host, index) => host.client.interruptTurn(turns[index]!)));
   // Interrupt can reply before terminal processing and federation delivery.
-  await vi.waitFor(() => {
-    for (const [index, host] of hosts.entries()) {
-      const turn = turns[index]!;
-      expect(host.events.some(({ backend, notification }) => {
-        if (backend !== turn.backend || notification.method !== "turn/completed"
-          || notification.params.threadId !== turn.threadId) return false;
-        const completed = notification.params.turn as { id?: string; status?: string } | undefined;
-        return completed?.id === turn.turnId && completed.status === "interrupted";
-      }), `${host.name} published interruption of ${turn.threadId}/${turn.turnId}`).toBe(true);
-    }
-  }, { interval: 10, timeout: 5_000 });
+  await Promise.all(hosts.map((host, index) => waitForTerminalTurn(host, turns[index]!, "interrupted")));
   return replies;
 }
 
@@ -320,6 +413,7 @@ const FIRST_PROMPT_SCENARIO: Step[] = [
     run: async (host, context) => {
       const started = await host.client.startThread({ backend: "codex", cwd: host.workspace, executionMode: "auto" });
       context.threadId = started.threadId;
+      await waitForStartedThread(host, started.threadId);
       return started;
     } },
   // A viewer's sidebar is open before the first turn; the owner sees that read.
@@ -327,12 +421,9 @@ const FIRST_PROMPT_SCENARIO: Step[] = [
   { name: "start its first turn", method: "backend.startTurn",
     run: async (host, context) => {
       const turn = await host.client.startTurn({ ...ref(context), input: [{ type: "text", text: FIRST_PROMPT }] });
-      // Both fixtures complete a turn with one agent message.
-      for (let attempt = 0; attempt < 100; attempt++) {
-        if ((await host.client.readThread(ref(context))).replay.lastAssistantMessage === "Fixture result") return turn;
-        await delay(50);
-      }
-      throw new Error("The first turn did not complete.");
+      await waitForTerminalTurn(host, { ...ref(context), turnId: turn.turnId }, "completed");
+      expect((await host.client.readThread(ref(context))).replay.lastAssistantMessage).toBe("Fixture result");
+      return turn;
     } },
   { name: "list it in Inbox", method: "backend.getNavigationQueryPage", run: (host) => inbox(host), values: rowValues },
   { name: "rank it in Attention", method: "backend.getNavigationQueryPage",
@@ -376,7 +467,7 @@ async function runScenario(host: OwnerHost, steps: Step[]): Promise<OwnerStepRec
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(`${host.name} failed ${step.method} [${step.name}]: ${message}`, { cause: error });
     }
-    await settle(host);
+    await host.drainEvents();
     records.push({ step: step.name, method: step.method, response,
       values: step.values ? step.values(response) : {}, events: host.events.slice(before) });
   }
@@ -400,7 +491,97 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     }
   });
 
-  it.each([false, true])("scheduler retries its original acceptance after provider refusal or a thread lock (locked=%s)", async locked => {
+  it("drains a timed-out desktop owner before the next fixture replaces its state", ownTestBody(async (context) => {
+    await exerciseOwnerDeadline(context);
+  }));
+
+  it("releases the owner when the deadline oracle fails before the router barrier", ownTestBody(async (context) => {
+    await expect(exerciseOwnerDeadline(context, false)).rejects.toThrow("The route finished before reaching its barrier");
+    const replacement = await startDesktopOwner();
+    await replacement.close();
+  }));
+
+  async function exerciseOwnerDeadline(context: TestContext, holdRoute = true) {
+    const deadline = new AbortController();
+    const timeout = new Error("fixture test deadline");
+    const closing = Promise.withResolvers<void>();
+    const releaseClose = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    const finishBody = Promise.withResolvers<void>();
+    const routeEntered = Promise.withResolvers<void>();
+    const releaseRoute = Promise.withResolvers<void>();
+    let join!: () => Promise<void>;
+    let next: Promise<OwnerHost> | undefined;
+    const ownerReady = Promise.withResolvers<OwnerHost>();
+    const running = runOwnedTest({
+      signal: AbortSignal.any([context.signal, deadline.signal]),
+      onTestFinished: (callback) => { join = async () => { await callback(context); }; },
+    }, async (signal) => {
+      const first = await startDesktopOwner();
+      ownerReady.resolve(first);
+      try {
+        await first.waitForEvent("never published", () => true, signal);
+      } finally {
+        await first.close();
+        closed.resolve();
+        await finishBody.promise;
+      }
+    });
+    const outcome = Promise.allSettled([running]);
+    try {
+      const first = await Promise.race([ownerReady.promise, running.then(() => {
+        throw new Error("The owner body finished before startup");
+      })]);
+      const registry = desktopOwner.registry as DesktopBackendRegistry;
+      const closeRegistry = registry.close.bind(registry);
+      vi.spyOn(registry, "close").mockImplementationOnce(async () => {
+        closing.resolve();
+        await releaseClose.promise;
+        await closeRegistry();
+      });
+      const backends = await first.client.listBackends({});
+      if (holdRoute) {
+        vi.spyOn(registry, "listBackends").mockImplementationOnce(async () => {
+          routeEntered.resolve();
+          await releaseRoute.promise;
+          return backends;
+        });
+      }
+      const request = Promise.allSettled([first.client.listBackends({})]);
+      await Promise.race([routeEntered.promise, request.then(() => { throw new Error("The route finished before reaching its barrier"); })]);
+      deadline.abort(timeout);
+      const requestOutcome = await request;
+      const closeStarted = vi.mocked(registry.close).mock.calls.length;
+      releaseRoute.resolve();
+      await Promise.race([closing.promise, closed.promise.then(() => {
+        throw new Error("The registry closed before reaching its barrier");
+      }), outcome.then(() => { throw new Error("The test body settled before reaching registry close"); })]);
+      const requests = OwnerConformanceCodexTransport.requests;
+      next = startDesktopOwner();
+      const resetBeforeClose = OwnerConformanceCodexTransport.requests !== requests;
+      releaseClose.resolve();
+      await Promise.race([closed.promise, outcome.then(() => { throw new Error("The test body settled during registry close"); })]);
+      const resetBeforeBodyExit = OwnerConformanceCodexTransport.requests !== requests;
+      finishBody.resolve();
+      await join();
+      const second = await next;
+      expect(requestOutcome).toEqual([{ status: "rejected", reason: timeout }]);
+      expect(closeStarted, "registry close ran with a router handler still in flight").toBe(0);
+      expect(resetBeforeClose, "the next owner reset an open transport").toBe(false);
+      expect(resetBeforeBodyExit, "the next owner reset state before the old test body exited").toBe(false);
+      expect(await second.client.listBackends({})).toMatchObject({ backends: expect.any(Array) });
+      expect(await outcome).toEqual([{ status: "rejected", reason: timeout }]);
+    } finally {
+      deadline.abort(timeout);
+      releaseRoute.resolve();
+      releaseClose.resolve();
+      finishBody.resolve();
+      try { await join(); }
+      finally { await next?.then(owner => owner.close(), () => undefined); }
+    }
+  }
+
+  it.for([false, true])("scheduler retries its original acceptance after provider refusal or a thread lock (locked=%s)", ownTestCase(async locked => {
     const host = await startDesktopOwner();
     const registry = desktopOwner.registry as DesktopBackendRegistry;
     try {
@@ -439,9 +620,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       await vi.waitFor(() => expect(host.events.some(event => event.notification.method === "turn/completed"
         && (event.notification.params as { turn?: { id?: string } }).turn?.id === turnId)).toBe(true));
     } finally { await host.close(); }
-  });
+  }));
 
-  it("scheduled held admission refuses another acceptance's stable identity", async () => {
+  it("scheduled held admission refuses another acceptance's stable identity", ownTestBody(async () => {
     const host = await startDesktopOwner();
     try {
       const identity = await host.client.startThread({ backend: "codex", cwd: host.workspace });
@@ -463,9 +644,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         expect(Boolean(rows[0]!.manualReleaseRequired)).toBe(false);
       } finally { await host.client.cancelQueuedTurn({ queueEntryId }); }
     } finally { await host.close(); }
-  });
+  }));
 
-  it("scheduler retry controls have measured SQLite write budgets", async () => {
+  it("scheduler retry controls have measured SQLite write budgets", ownTestBody(async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const host = await startDesktopOwner();
     const registry = desktopOwner.registry as DesktopBackendRegistry;
@@ -497,9 +678,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
           writes: measured.writes });
       }
     } finally { await host.close(); vi.unstubAllEnvs(); }
-  });
+  }));
 
-  it("registered held retries preserve sender, independent holds, native controls and durable neighbors through restart", async () => {
+  it("registered held retries preserve sender, independent holds, native controls and durable neighbors through restart", ownTestBody(async () => {
     const root = await realpath(await mkdtemp("/tmp/pa-held-id-"));
     let host = await startDesktopOwner(null, undefined, undefined, root);
     try {
@@ -546,9 +727,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(await host.client.submitTurnRequest(durable)).toMatchObject({ queueEntryId: receipt.queueEntryId });
       expect(OwnerConformanceCodexTransport.requests.filter(item => item.method === "turn/start")).toEqual([]);
     } finally { await host.close(); await rm(root, { recursive: true, force: true }); }
-  });
+  }));
 
-  it("held identity admissions and scheduled collision refusal have explicit SQLite budgets", async () => {
+  it("held identity admissions and scheduled collision refusal have explicit SQLite budgets", ownTestBody(async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const host = await startDesktopOwner();
     try {
@@ -582,9 +763,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expectSqliteWriteBudget({ budgetFile: "desktop-held-queue-identity-write-budgets.json", scenario: "scheduled-collision-refusal",
         note: "Actual scheduled held identity collision: existing claim and failed outcome, excluding action creation and native/ordinary admission", writes: collision.writes });
     } finally { await host.close(); vi.unstubAllEnvs(); }
-  });
+  }));
 
-  it("explicit waiting identities name one immutable acceptance across registered caller retries", async () => {
+  it("explicit waiting identities name one immutable acceptance across registered caller retries", ownTestBody(async () => {
     const host = await startDesktopOwner();
     try {
       const identity = await host.client.startThread({ backend: "codex", cwd: host.workspace });
@@ -611,9 +792,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         } finally { await host.client.cancelQueuedTurn({ queueEntryId }); }
       }
     } finally { await host.close(); }
-  });
+  }));
 
-  it("explicit identity retries preserve paused and held neighbors, sender ownership and durable receipts through restart", async () => {
+  it("explicit identity retries preserve paused and held neighbors, sender ownership and durable receipts through restart", ownTestBody(async () => {
     const root = await realpath(await mkdtemp("/tmp/pa-identity-"));
     let host = await startDesktopOwner(null, undefined, undefined, root);
     try {
@@ -660,9 +841,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(await host.client.submitTurnRequest(receiptRequest)).toMatchObject({ queueEntryId: receipt.queueEntryId });
       expect(OwnerConformanceCodexTransport.requests.filter(item => item.method === "turn/start")).toEqual([]);
     } finally { await host.close(); await rm(root, { recursive: true, force: true }); }
-  });
+  }));
 
-  it("explicit waiting identity admission, concurrent retries, refused changes and controls add no SQLite writes", async () => {
+  it("explicit waiting identity admission, concurrent retries, refused changes and controls add no SQLite writes", ownTestBody(async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const host = await startDesktopOwner();
     try {
@@ -686,11 +867,11 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         note: "100 registered ordinary admissions with three concurrent matching retries, changed-input refusals, reads, pauses and hash cancellations; native setup excluded", writes });
       expect((await host.client.getNavigationQueueProjection({ protocol: 2, ref: identity })).entries).toEqual([]);
     } finally { await host.close(); vi.unstubAllEnvs(); }
-  });
+  }));
 
   const explicitRetryTest = it.extend("ownerParity", ({ signal, onTestFinished }) =>
     prepareOwnerParity({ signal, onTestFinished }, [
-      () => startDesktopOwner(),
+      (startupSignal) => startDesktopOwner(undefined, undefined, undefined, undefined, undefined, startupSignal),
       (startupSignal) => startOutpostOwner("headless", { signal: startupSignal, waitForCodexCommand: true }),
     ], (run) => withAmbientShellCanary(signal, run)));
   explicitRetryTest.beforeEach(async ({ ownerParity }) => {
@@ -699,7 +880,7 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     await ownerParity?.ready;
   });
 
-  explicitRetryTest("both registered owners keep stable explicit retries separate from changed acceptance", async ({ ownerParity }) => {
+  explicitRetryTest("both registered owners keep stable explicit retries separate from changed acceptance", ({ ownerParity, signal, onTestFinished }) => runOwnedTest({ signal, onTestFinished }, async () => {
     await ownerParity.check(async (host) => {
       const identity = await host.client.startThread({ backend: "codex", cwd: host.workspace });
       const active = await host.client.startTurn({ ...identity, input: [{ type: "text", text: "slow" }] });
@@ -717,9 +898,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(host.providerSteerCount()).toBe(0);
       await host.client.interruptTurn({ ...identity, turnId: active.turnId! });
     });
-  });
+  }));
 
-  it("scheduled stable identities cannot be replaced by an ordinary explicit admission", async () => {
+  it("scheduled stable identities cannot be replaced by an ordinary explicit admission", ownTestBody(async () => {
     const host = await startDesktopOwner();
     try {
       const identity = await host.client.startThread({ backend: "codex", cwd: host.workspace });
@@ -733,9 +914,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(await host.client.readQueuedTurn({ ...identity, queueEntryId })).toEqual(original);
       expect((await host.client.getNavigationQueueProjection({ protocol: 2, ref: identity })).entries.map(entry => entry.queueEntryId)).toEqual([queueEntryId]);
     } finally { await host.close(); }
-  });
+  }));
 
-  it("registered Claude SDK background, loop and cron hooks retain separate immutable held prompts", async () => {
+  it("registered Claude SDK background, loop and cron hooks retain separate immutable held prompts", ownTestBody(async () => {
     const desktop = await startDesktopOwner(null, async (_db, workspace) => {
       await writeFile(path.join(workspace, "claude.js"), readFileSync(path.join(process.cwd(),
         "apps/desktop/src/main/__tests__/fixtures/claude-self-started-cli.cjs")));
@@ -784,9 +965,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(inputs.slice(1)).toEqual(wakes.slice(0, 3).map(wake => [{ type: "text", text: wake.prompt }]));
       await vi.waitFor(() => expect(registry.listHeldThreadQueueEntries(ref)).toEqual([]));
     } finally { await desktop.close(); }
-  });
+  }));
 
-  it("self-started held admissions preserve every immutable acceptance and deduplicate only waiting prompts", async () => {
+  it("self-started held admissions preserve every immutable acceptance and deduplicate only waiting prompts", ownTestBody(async () => {
     const host = await startDesktopOwner();
     const registry = desktopOwner.registry as DesktopBackendRegistry;
     const queue = (registry as unknown as { threadTurnQueue: ThreadTurnQueue }).threadTurnQueue;
@@ -827,9 +1008,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
           }
         }), { numRuns: 5, examples: [[[0, 1, 0]], [[0, 1, 2, 3, 4, 4, 0, 2, 3, 1, 4, 0]]] });
     } finally { await host.close(); }
-  });
+  }));
 
-  it("self-started identities leave durable neighbors unchanged and never return after desktop shutdown", async () => {
+  it("self-started identities leave durable neighbors unchanged and never return after desktop shutdown", ownTestBody(async () => {
     const root = await realpath(await mkdtemp(path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "pa-self-reopen-")));
     let host = await startDesktopOwner(null, undefined, undefined, root);
     try {
@@ -865,9 +1046,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       }
       expect(OwnerConformanceCodexTransport.requests.filter(item => item.method === "turn/start")).toEqual([]);
     } finally { await host.close(); await rm(root, { recursive: true, force: true }); }
-  });
+  }));
 
-  it("concurrent self-started wakes retain independent holds, pause revisions, sender boundaries and fresh cancellation identities", async () => {
+  it("concurrent self-started wakes retain independent holds, pause revisions, sender boundaries and fresh cancellation identities", ownTestBody(async () => {
     const host = await startDesktopOwner();
     const registry = desktopOwner.registry as DesktopBackendRegistry;
     const queue = (registry as unknown as { threadTurnQueue: ThreadTurnQueue }).threadTurnQueue;
@@ -909,9 +1090,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         await host.client.interruptTurn(active);
       }
     } finally { await host.close(); }
-  });
+  }));
 
-  it("self-started admission, concurrent repeated wakes, reads, pauses and cancellations add no SQLite commits", async () => {
+  it("self-started admission, concurrent repeated wakes, reads, pauses and cancellations add no SQLite commits", ownTestBody(async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const host = await startDesktopOwner();
     const registry = desktopOwner.registry as DesktopBackendRegistry;
@@ -938,9 +1119,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expectSqliteWriteBudget({ scenario: "registered-self-started-admission-100", budgetFile: "desktop-self-started-admission-write-budgets.json",
         note: "100 fresh held wakes with three concurrent matching hooks each, registered reads, pause and hash cancellation; setup/lock/review excluded; real timers and drains.", writes });
     } finally { await host.close(); vi.unstubAllEnvs(); }
-  });
+  }));
 
-  it("actual desktop ACP acceptance survives a session-read refusal in started publication", async () => {
+  it("actual desktop ACP acceptance survives a session-read refusal in started publication", ownTestBody(async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const backend = "acp:gemini" as const, threadId = "publication-acp";
     let failRead = false, refusedReads = 0, readFailureStack = "", confirmed: { turnId: string } | undefined;
@@ -1009,9 +1190,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect((await desktop.client.getNavigationQueueProjection({ protocol: 2, ref: identity })).entries).toEqual([]);
       expect(await desktop.client.cancelQueuedTurn({ queueEntryId: "accepted" })).toMatchObject({ cancelled: false, disposition: "already_admitted" });
     } finally { submission.mockRestore(); reader.mockRestore(); await desktop.close(); vi.unstubAllEnvs(); }
-  });
+  }));
 
-  it("actual desktop provider refusal holds waiting input before blocked-event cancellation drains it", async () => {
+  it("actual desktop provider refusal holds waiting input before blocked-event cancellation drains it", ownTestBody(async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const root = await realpath(await mkdtemp("/tmp/pa-refuse-"));
     let host = await startDesktopOwner(null, undefined, undefined, root);
@@ -1063,9 +1244,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(await host.client.releaseQueuedTurn({ queueEntryId: "next" })).toMatchObject({ disposition: "not_found" });
       expect(OwnerConformanceCodexTransport.requests.filter(item => item.method === "turn/start")).toEqual([]);
     } finally { stop(); await host.close(); await rm(root, { recursive: true, force: true }); vi.unstubAllEnvs(); }
-  });
+  }));
 
-  it.each(["direct", "scheduled"] as const)("actual desktop %s held admission covers resumed waiting input before its new review row is cancelled", async caller => {
+  it.for(["direct", "scheduled"] as const)("actual desktop %s held admission covers resumed waiting input before its new review row is cancelled", ownTestCase(async caller => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const root = await realpath(await mkdtemp("/tmp/pa-held-"));
     let host = await startDesktopOwner(null, undefined, undefined, root);
@@ -1116,9 +1297,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(await host.client.releaseQueuedTurn({ queueEntryId: "next" })).toMatchObject({ disposition: "not_found" });
       expect(OwnerConformanceCodexTransport.requests.filter(item => item.method === "turn/start")).toEqual([]);
     } finally { stop(); await host.close(); await rm(root, { recursive: true, force: true }); vi.unstubAllEnvs(); }
-  });
+  }));
 
-  it("actual desktop tracked terminal publication cannot dispatch an unreviewed successor", async () => {
+  it("actual desktop tracked terminal publication cannot dispatch an unreviewed successor", ownTestBody(async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const host = await startDesktopOwner();
     const registry = desktopOwner.registry as DesktopBackendRegistry;
@@ -1153,9 +1334,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         note: "Actual tracked provider failure, terminal-event cancellation and real drains; setup/admission excluded; existing terminal metadata only", writes });
       expect(await host.client.releaseQueuedTurn({ queueEntryId: "next" })).toMatchObject({ disposition: "started" });
     } finally { stop(); await host.close(); vi.unstubAllEnvs(); }
-  });
+  }));
 
-  it("desktop correspondence learns a failure hold after a generated queued title lands", async () => {
+  it("desktop correspondence learns a failure hold after a generated queued title lands", ownTestBody(async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const host = await startDesktopOwner();
     const registry = desktopOwner.registry as DesktopBackendRegistry;
@@ -1195,9 +1376,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expectSqliteWriteBudget({ budgetFile: "queue-failure-title-publication-write-budgets.json", scenario: "desktop-failure-and-title",
         note: "Actual failure publication plus display-only title and real drain; setup excluded; existing terminal persistence only", writes });
     } finally { stop(); await host.close(); vi.unstubAllEnvs(); }
-  });
+  }));
 
-  it("actual desktop failure publication cannot dispatch the successor of a cancelled held row", async () => {
+  it("actual desktop failure publication cannot dispatch the successor of a cancelled held row", ownTestBody(async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const host = await startDesktopOwner();
     const registry = desktopOwner.registry as DesktopBackendRegistry;
@@ -1230,9 +1411,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         note: "Actual provider failure, held-event cancellation and real drain; acceptance/setup excluded; only existing terminal persistence", writes });
       expect(await host.client.releaseQueuedTurn({ queueEntryId: "next" })).toMatchObject({ disposition: "started" });
     } finally { stop(); await host.close(); vi.unstubAllEnvs(); }
-  });
+  }));
 
-  it.each(["desktop", "outpost"] as const)("%s terminal failure leaves accepted new_turn input held through controls and cancellation", async name => {
+  it.for(["desktop", "outpost"] as const)("%s terminal failure leaves accepted new_turn input held through controls and cancellation", ownTestCase(async name => {
     const host = name === "desktop" ? await startDesktopOwner() : await startOutpostOwner();
     try {
       const created = await host.client.startThread({ backend: "codex", cwd: host.workspace });
@@ -1260,9 +1441,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(await host.client.releaseQueuedTurn({ queueEntryId: next! })).toMatchObject({ disposition: "started" });
       expect(await host.client.releaseQueuedTurn({ queueEntryId: next! })).toMatchObject({ disposition: "not_found" });
     } finally { await host.close(); }
-  });
+  }));
 
-  it.each(["held", "terminal"] as const)("desktop shutdown and profile reopen never restore input held during %s publication", async publicationType => {
+  it.for(["held", "terminal"] as const)("desktop shutdown and profile reopen never restore input held during %s publication", ownTestCase(async publicationType => {
     const root = await realpath(await mkdtemp("/tmp/pwragent-qf-"));
     let host: OwnerHost | undefined;
     let stop = () => {};
@@ -1298,9 +1479,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(await host.client.releaseQueuedTurn({ queueEntryId: "next" })).toMatchObject({ disposition: "not_found" });
       expect(OwnerConformanceCodexTransport.requests.filter(item => item.method === "turn/start")).toEqual([]);
     } finally { stop(); await host?.close(); await rm(root, { recursive: true, force: true }); }
-  });
+  }));
 
-  it.each(["failure", "title"] as const)("desktop unlock preserves review and sender lifecycle during overlapping %s publication", async overlap => {
+  it.for(["failure", "title"] as const)("desktop unlock preserves review and sender lifecycle during overlapping %s publication", ownTestCase(async overlap => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const host = await startDesktopOwner();
     const registry = desktopOwner.registry as DesktopBackendRegistry;
@@ -1351,9 +1532,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expectSqliteWriteBudget({ budgetFile: "queue-unlock-hold-publication-write-budgets.json", scenario: `overlapping ${overlap}`,
         note: "Actual registered unlock and queue lifecycle, including real drain and sender correspondence; setup excluded", writes });
     } finally { stop(); await host.close(); vi.unstubAllEnvs(); }
-  });
+  }));
 
-  it.each(["registered unlock", "mutate_thread unlock"] as const)("%s preserves actionable independent review during queue publication", async caller => {
+  it.for(["registered unlock", "mutate_thread unlock"] as const)("%s preserves actionable independent review during queue publication", ownTestCase(async caller => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const host = await startDesktopOwner();
     const registry = desktopOwner.registry as DesktopBackendRegistry;
@@ -1393,9 +1574,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(events.at(-1)?.notification.params).toMatchObject({ status: "held", manualReleaseRequired: true });
       expect(await host.client.releaseQueuedTurn({ queueEntryId: "older-result" })).toMatchObject({ disposition: "started" });
     } finally { stop(); await host.close(); vi.unstubAllEnvs(); }
-  });
+  }));
 
-  it("shutdown and a fresh owner never restore an unlock's independently held input", async () => {
+  it("shutdown and a fresh owner never restore an unlock's independently held input", ownTestBody(async () => {
     const root = await realpath(await mkdtemp("/tmp/pwragent-qun-"));
     let host: OwnerHost | undefined;
     let stop = () => {};
@@ -1428,9 +1609,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(await host.client.releaseQueuedTurn({ queueEntryId: "older-result" })).toMatchObject({ disposition: "not_found" });
       expect(OwnerConformanceCodexTransport.requests.filter(item => item.method === "turn/start")).toEqual([]);
     } finally { stop(); await host?.close(); await rm(root, { recursive: true, force: true }); }
-  });
+  }));
 
-  it("registered desktop Retry preserves a new held result arriving during release publication", async () => {
+  it("registered desktop Retry preserves a new held result arriving during release publication", ownTestBody(async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const host = await startDesktopOwner();
     const registry = desktopOwner.registry as DesktopBackendRegistry;
@@ -1470,9 +1651,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(events.at(-1)?.notification.params).toMatchObject({ status: "held", manualReleaseRequired: true });
       expect(await host.client.releaseQueuedTurn({ queueEntryId: "older-result" })).toMatchObject({ disposition: "started" });
     } finally { stop(); await host.close(); vi.unstubAllEnvs(); }
-  });
+  }));
 
-  it("the real desktop caller can Retry held guidance into its still-running native owner", async () => {
+  it("the real desktop caller can Retry held guidance into its still-running native owner", ownTestBody(async () => {
     const host = await startDesktopOwner();
     try {
       const created = await host.client.startThread({ backend: "codex", cwd: host.workspace });
@@ -1493,10 +1674,10 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(host.providerSteerCount()).toBe(2); // One refused request, one accepted Retry.
       await host.client.interruptTurn(active);
     } finally { await host.close(); }
-  });
+  }));
 
 
-  it("the real federated message caller steers ordinary agent input into the same native turn on both owners", async () => {
+  it("the real federated message caller steers ordinary agent input into the same native turn on both owners", ownTestBody(async () => {
     const desktop = await startDesktopOwner();
     let outpost: OwnerHost | undefined;
     try {
@@ -1526,9 +1707,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         await host.client.interruptTurn(active);
       }
     } finally { await outpost?.close(); await desktop.close(); }
-  });
+  }));
 
-  it("the enrolled Outpost retries an unclaimed workspace refusal without replacing its native owner", async ({ signal, onTestFinished }) => {
+  it("the enrolled Outpost retries an unclaimed workspace refusal without replacing its native owner", ownTestBody(async ({ signal, onTestFinished }) => {
     // This test's finishing hook joins startup before the daemon's own hook.
     const starting = startConformanceDaemon({ capabilities: VIEWER_CAPABILITIES, signal });
     let displaced: string | undefined;
@@ -1606,17 +1787,19 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       { method: "turn/steer", params: { threadId: identity.threadId, expectedTurnId: active.turnId, input: guidance.input } },
     ]);
     await host.client.interruptTurn(active);
-  });
+  }));
 
-  const durableSteeringTest = it.extend("steeringOwners", ({ signal, onTestFinished }) =>
+  // Cold startup, viewer enrollment and command selection must finish on both
+  // owners before the five-second durable request scenario begins.
+  const durableRequestTest = it.extend("durableOwners", ({ signal, onTestFinished }) =>
     prepareOwnerParity({ signal, onTestFinished }, [
-      () => startDesktopOwner(),
+      (startupSignal) => startDesktopOwner(undefined, undefined, undefined, undefined, undefined, startupSignal),
       (startupSignal) => startOutpostOwner("headless", { signal: startupSignal, waitForCodexCommand: true }),
     ]));
-  durableSteeringTest.beforeEach(async ({ steeringOwners }) => { await steeringOwners?.ready; });
+  durableRequestTest.beforeEach(async ({ durableOwners }) => { await durableOwners?.ready; });
 
-  durableSteeringTest("the existing durable steering caller delivers once to the active turn on both registered owners and leaves waiting input intact", async ({ steeringOwners }) => {
-    await steeringOwners.check(async (host) => {
+  durableRequestTest("the existing durable steering caller delivers once to the active turn on both registered owners and leaves waiting input intact", ({ durableOwners, signal, onTestFinished }) => runOwnedTest({ signal, onTestFinished }, async () => {
+    await durableOwners.check(async (host) => {
       const identity = await host.client.startThread({ backend: "codex", cwd: host.workspace });
       const active = await host.client.startTurn({ ...identity, input: [{ type: "text", text: "slow" }] });
       const waiting = await host.client.startTurn({ ...identity, input: [{ type: "text", text: "Invented waiting input" }] });
@@ -1645,10 +1828,10 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(await runtime.submitDurableSteerRequest("mobile:device", request, target)).toEqual(receipt);
       expect(host.providerSteerCount!()).toBe(before + 1);
     });
-  });
+  }));
 
   describe("steering grant admission", () => {
-    it("the enrolled Outpost requires both steering feature and turn-control grants before receipt admission", async () => {
+    it("the enrolled Outpost requires both steering feature and turn-control grants before receipt admission", ownTestBody(async () => {
       const outpost = await startConformanceDaemon();
       try {
         // Grants are per viewer; the fully granted viewer must not authorize another peer.
@@ -1670,11 +1853,11 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
           } finally { await viewer.close(); }
         }
       } finally { await outpost.close(); }
-    });
+    }));
   });
 
-  it("the existing durable federation runtime caller shares one acceptance through queue cancellation and terminal reconciliation on both owners", async (context) => {
-    await checkOwnerParity(context, parityOwnerStarters, async (host) => {
+  durableRequestTest("the existing durable federation runtime caller shares one acceptance through queue cancellation and terminal reconciliation on both owners", ({ durableOwners, signal, onTestFinished }) => runOwnedTest({ signal, onTestFinished }, async () => {
+    await durableOwners.check(async (host) => {
       const identity = await host.client.startThread({ backend: "codex", cwd: host.workspace });
       const active = await host.client.startTurn({ ...identity, input: [{ type: "text", text: "slow" }] });
       const target = { scope: "remote" as const, instanceId: host.ownerInstanceId };
@@ -1696,13 +1879,13 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         host.waitForEvent("thread/turnQueue/updated", ({ backend, notification }) =>
           backend === identity.backend && notification.method === "thread/turnQueue/updated"
           && notification.params.threadId === identity.threadId && notification.params.queueEntryId === queueEntryId
-          && notification.params.status === status, context.signal);
+          && notification.params.status === status, signal);
       await host.client.cancelQueuedTurn({ queueEntryId: receipt.queueEntryId });
       await waitForQueueEntry(receipt.queueEntryId, "cancelled");
       expect(await runtime.getDurableTurnRequest("mobile:device", lookup, target)).toMatchObject({ state: "completed", outcome: "cancelled" });
       expect(await runtime.submitDurableTurnRequest("mobile:device", request, target)).toMatchObject({ state: "completed", outcome: "cancelled" });
 
-      const completion = await openCodexGate(context.signal);
+      const completion = await openCodexGate(signal);
       try {
         const changed = submission(`hold-completion ${completion.port}`);
         const replacement = await runtime.submitDurableTurnRequest("mobile:device", changed, target);
@@ -1725,9 +1908,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         await completion.close();
       }
     });
-  });
+  }));
 
-  it("the enrolled Outpost enforces durable feature and nested messaging grants before receipt admission", async () => {
+  it("the enrolled Outpost enforces durable feature and nested messaging grants before receipt admission", ownTestBody(async () => {
     // One daemon; each case enrolls its own viewer, as in "steering grant admission".
     const outpost = await startConformanceDaemon();
     try {
@@ -1743,9 +1926,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         } finally { await viewer.close(); }
       }
     } finally { await outpost.close(); }
-  });
+  }));
 
-  it("desktop sender replacement retires immutable queue identities before admitting changed input", async () => {
+  it("desktop sender replacement retires immutable queue identities before admitting changed input", ownTestBody(async () => {
     const edits = ["!", "Second accepted edit", "Third accepted edit", "Fourth accepted edit"];
     const host = await startDesktopOwner();
     try {
@@ -1771,9 +1954,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         expect((await host.client.getNavigationQueueProjection({ protocol: 2, ref: identity })).entries.map(entry => entry.queueEntryId)).toEqual([accepted.queueEntryId]);
       }
     } finally { await host.close(); }
-  });
+  }));
 
-  it("desktop replacement retires its durable new-turn receipt without retargeting it to changed input", async () => {
+  it("desktop replacement retires its durable new-turn receipt without retargeting it to changed input", ownTestBody(async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const root = await realpath(await mkdtemp("/tmp/pa-replace-reopen-"));
     let host = await startDesktopOwner(null, undefined, undefined, root);
@@ -1819,9 +2002,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       for (const queueEntryId of [oldId, replacementId]) await expect(host.client.readQueuedTurn({ ...identity, queueEntryId })).rejects.toThrow();
       expect(await host.client.submitTurnRequest(request)).toMatchObject({ queueEntryId: oldId, state: "completed", outcome: "cancelled" });
     } finally { await host.close(); await rm(root, { recursive: true, force: true }); vi.unstubAllEnvs(); }
-  });
+  }));
 
-  it("desktop replacement admission, stale retries and reads add no SQLite commits", async () => {
+  it("desktop replacement admission, stale retries and reads add no SQLite commits", ownTestBody(async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const host = await startDesktopOwner();
     try {
@@ -1845,9 +2028,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         note: "100 actual registered replacements, stale retries, immutable reads and final cancellation; native setup/admission excluded", writes });
       await host.client.interruptTurn(active);
     } finally { await host.close(); vi.unstubAllEnvs(); }
-  });
+  }));
 
-  it("desktop federation admits every additional agent message under its own immutable queue identity", async () => {
+  it("desktop federation admits every additional agent message under its own immutable queue identity", ownTestBody(async () => {
     const messages = [[false, "!"], [false, "!"], [true, "!"], [true, "different"], [false, "different"]] as const;
     const host = await startDesktopOwner();
     const registry = desktopOwner.registry as DesktopBackendRegistry;
@@ -1880,9 +2063,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(host.providerSteerCount()).toBe(0);
       await host.client.interruptTurn(active);
     } finally { await host.close(); }
-  });
+  }));
 
-  it("additional desktop admissions, reads and controls preserve acceptances without SQLite writes", async () => {
+  it("additional desktop admissions, reads and controls preserve acceptances without SQLite writes", ownTestBody(async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const host = await startDesktopOwner();
     const registry = desktopOwner.registry as DesktopBackendRegistry;
@@ -1910,9 +2093,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         note: "100 actual desktop agent admissions, immutable registered reads, pause and cancellation; native setup and independent review admission excluded", writes });
       await host.client.interruptTurn(active);
     } finally { await host.close(); vi.unstubAllEnvs(); }
-  });
+  }));
 
-  it("additional real caller admissions preserve each owner's durable neighbor and original native controls", async () => {
+  it("additional real caller admissions preserve each owner's durable neighbor and original native controls", ownTestBody(async () => {
     const desktop = await startDesktopOwner();
     let outpost: OwnerHost | undefined;
     try {
@@ -1949,9 +2132,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         await host.client.interruptTurn(active);
       }
     } finally { await outpost?.close(); await desktop.close(); }
-  });
+  }));
 
-  it("the production federated message caller replaces only its sender's waiting input on both registered owners", async () => {
+  it("the production federated message caller replaces only its sender's waiting input on both registered owners", ownTestBody(async () => {
     const desktop = await startDesktopOwner();
     let outpost: OwnerHost | undefined;
     try {
@@ -1992,9 +2175,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         });
       }
     } finally { await outpost?.close(); await desktop.close(); }
-  }, 120_000);
+  }), 120_000);
 
-  it("both registered owners read full queued input and fence edit cancellation before accepting a new identity", async () => {
+  it("both registered owners read full queued input and fence edit cancellation before accepting a new identity", ownTestBody(async () => {
     const desktop = await startDesktopOwner();
     let outpost: OwnerHost | undefined;
     try {
@@ -2021,9 +2204,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         await host.client.interruptTurn(active);
       }
     } finally { await outpost?.close(); await desktop.close(); }
-  }, 120_000);
+  }), 120_000);
 
-  it("desktop pause publication never recreates a concurrently cancelled immutable waiting entry", async () => {
+  it("desktop pause publication never recreates a concurrently cancelled immutable waiting entry", ownTestBody(async () => {
     const host = await startDesktopOwner();
     const registry = desktopOwner.registry as DesktopBackendRegistry;
     try {
@@ -2053,9 +2236,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       }
       await host.client.interruptTurn(active);
     } finally { await host.close(); }
-  });
+  }));
 
-  it("desktop pause publication projects newer controls and independent holds from the actual FIFO", async () => {
+  it("desktop pause publication projects newer controls and independent holds from the actual FIFO", ownTestBody(async () => {
     const host = await startDesktopOwner();
     const registry = desktopOwner.registry as DesktopBackendRegistry;
     const queue = (registry as unknown as { threadTurnQueue: ThreadTurnQueue }).threadTurnQueue;
@@ -2116,9 +2299,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         }
       }
     } finally { await host.close(); }
-  });
+  }));
 
-  it.each([false, true])("desktop %s-paused cancellation remains terminal through the registered caller and shutdown", async initiallyPaused => {
+  it.for([false, true])("desktop %s-paused cancellation remains terminal through the registered caller and shutdown", ownTestCase(async initiallyPaused => {
     const root = await realpath(await mkdtemp("/tmp/pa-pause-reopen-"));
     const host = await startDesktopOwner(null, undefined, undefined, root);
     const registry = desktopOwner.registry as DesktopBackendRegistry;
@@ -2142,9 +2325,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     const reopened = await startDesktopOwner(null, undefined, undefined, root);
     try { expect(OwnerConformanceCodexTransport.requests.filter(request => request.method === "turn/start")).toEqual([]); }
     finally { await reopened.close(); await rm(root, { recursive: true, force: true }); }
-  });
+  }));
 
-  it("desktop live pause publication and cancellation make no SQLite commits", async () => {
+  it("desktop live pause publication and cancellation make no SQLite commits", ownTestBody(async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const host = await startDesktopOwner();
     const registry = desktopOwner.registry as DesktopBackendRegistry;
@@ -2171,9 +2354,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         note: "100 registered pause/resume pairs, immutable input read, concurrent pause/cancel and authoritative projection; native setup/admission excluded", writes });
       await host.client.interruptTurn(active);
     } finally { await host.close(); vi.unstubAllEnvs(); }
-  });
+  }));
 
-  it("both actual owners pause, reorder and resume the same waiting FIFO with typed events", async () => {
+  it("both actual owners pause, reorder and resume the same waiting FIFO with typed events", ownTestBody(async () => {
     const desktop = await startDesktopOwner();
     let outpost: OwnerHost | undefined;
     try {
@@ -2211,8 +2394,8 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         await host.client.interruptTurn(turn);
       }
     } finally { await outpost?.close(); await desktop.close(); }
-  }, 120_000);
-  it("queues generated continued turns through both actual owners and projects their provider-owned dispatch order", async () => {
+  }), 120_000);
+  it("queues generated continued turns through both actual owners and projects their provider-owned dispatch order", ownTestBody(async () => {
     const desktop = await startDesktopOwner();
     let outpost: OwnerHost | undefined;
     try {
@@ -2246,8 +2429,8 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         await host.client.interruptTurn(turn);
       }
     } finally { await outpost?.close(); await desktop.close(); }
-  }, 120_000);
-  it("both actual owners release held input and cancel waiting entries without interrupting admitted provider turns", async () => {
+  }), 120_000);
+  it("both actual owners release held input and cancel waiting entries without interrupting admitted provider turns", ownTestBody(async () => {
     const desktop = await startDesktopOwner();
     let outpost: OwnerHost | undefined;
     try {
@@ -2271,8 +2454,8 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         await host.client.interruptTurn({ ...identity, turnId: released.turnId! });
       }
     } finally { await outpost?.close(); await desktop.close(); }
-  }, 120_000);
-  it("both actual owners name first turns through the supported restricted Codex helper without exposing ephemeral threads", async () => {
+  }), 120_000);
+  it("both actual owners name first turns through the supported restricted Codex helper without exposing ephemeral threads", ownTestBody(async () => {
     const title = "Repair login regression";
     const desktop = await startDesktopOwner(null, undefined, undefined, undefined, title);
     const outpost = await startConformanceDaemon({ capabilities: VIEWER_CAPABILITIES });
@@ -2309,10 +2492,10 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(helperTurn).toMatchObject({ approvalPolicy: "never", permissions: "pwragent-outpost-read-only" });
       expect(helperTurn).not.toHaveProperty("sandboxPolicy");
     } finally { await outpost.close(); await desktop.close(); }
-  });
+  }));
 
 
-  it.each(["pending", "acknowledged", "external"])("projects canonical title provenance for a %s native name", async (state) => {
+  it.for(["pending", "acknowledged", "external"])("projects canonical title provenance for a %s native name", ownTestCase(async (state) => {
     const suffix = "Fixture";
     const nativeName = `Native ${suffix}`;
     const ownerName = state === "pending" ? `Imported ${suffix}` : state === "external" ? `Previous ${suffix}` : nativeName;
@@ -2329,11 +2512,11 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect((await host.client.getNavigationSelectedDetail({ protocol: 2, ref: { backend: "codex", threadId: "imported" } })).thread)
         .toMatchObject({ title: `Operator ${suffix}`, titleSource: "explicit" });
     } finally { await host.close(); }
-  });
+  }));
 
 
 
-  it("serves native and remote navigation from the real desktop owner with the same bounded results", async () => {
+  it("serves native and remote navigation from the real desktop owner with the same bounded results", ownTestBody(async () => {
     const desktop = await startDesktopOwner();
     try {
       const thread = await desktop.client.startThread({ backend: "codex", cwd: desktop.workspace });
@@ -2353,9 +2536,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       expect(await desktop.local!.request({ method: "backend.getNavigationLaunchpadConfig", params: launchpad }, "launchpad"))
         .toEqual(await desktop.client.getNavigationLaunchpadConfig(launchpad));
     } finally { await desktop.close(); }
-  });
+  }));
 
-  it("coordinates helper results and explicit renames through the real desktop owner", async () => {
+  it("coordinates helper results and explicit renames through the real desktop owner", ownTestBody(async () => {
     let started!: () => void;
     let release!: () => void;
     let blocked = Promise.resolve();
@@ -2396,14 +2579,13 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         ]);
       }
       expect(generateTitle).toHaveBeenCalledTimes(operators.length);
-      await settle(desktop);
     } finally {
       release?.();
       await desktop.close();
     }
-  });
+  }));
 
-  it("keeps generated steering responses and duplicate native delivery equal across both actual owners", async () => {
+  it("keeps generated steering responses and duplicate native delivery equal across both actual owners", ownTestBody(async () => {
     const desktop = await startDesktopOwner();
     let outpost: OwnerHost | undefined;
     try {
@@ -2444,15 +2626,14 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         expect(OwnerConformanceCodexTransport.requests.filter((item) => item.method === "turn/steer")).toHaveLength(before + 1);
         expect(outpost.providerSteerCount()).toBe(outpostBefore + 1);
       }
-      await Promise.all(hosts.map((host, index) => host.client.interruptTurn(turns[index])));
-      await Promise.all(hosts.map(settle));
+      await interruptAndAwaitCompletion(hosts, turns);
     } finally {
       await outpost?.close();
       await desktop.close();
     }
-  }, 120_000);
+  }), 120_000);
 
-  it("retires rejected desktop preparations before subsequent starts agree with the real Outpost", async () => {
+  it("retires rejected desktop preparations before subsequent starts agree with the real Outpost", ownTestBody(async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const desktop = await startDesktopOwner();
     let outpost: OwnerHost | undefined;
@@ -2499,9 +2680,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       await desktop.close();
       vi.unstubAllEnvs();
     }
-  }, 120_000);
+  }), 120_000);
 
-  it("rolls back rejected desktop preparation before later desktop and Outpost creations", async () => {
+  it("rolls back rejected desktop preparation before later desktop and Outpost creations", ownTestBody(async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const desktop = await startDesktopOwner();
     let outpost: OwnerHost | undefined;
@@ -2549,17 +2730,16 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         const created = await Promise.all(hosts.map((host) => host.client.startThread({ backend: "codex", cwd: host.workspace, executionMode: "auto" })));
         const turns = await Promise.all(hosts.map((host, i) => host.client.startTurn({ backend: "codex", threadId: created[i].threadId, input: [{ type: "text", text: "slow" }] })));
         expect(turns[0]).toMatchObject({ threadId: created[0].threadId, turnId: turns[1].turnId });
-        await Promise.all(hosts.map((host, i) => host.client.interruptTurn(turns[i])));
-        await Promise.all(hosts.map(settle));
+        await interruptAndAwaitCompletion(hosts, turns);
       }
     } finally {
       await outpost?.close();
       await desktop.close();
       vi.unstubAllEnvs();
     }
-  }, 120_000);
+  }), 120_000);
 
-  it("preserves provider-created identities through real desktop metadata refusal and subsequent turns", async () => {
+  it("preserves provider-created identities through real desktop metadata refusal and subsequent turns", ownTestBody(async () => {
     let db!: StateDb;
     const desktop = await startDesktopOwner(null, async (state) => { db = state; });
     let outpost: OwnerHost | undefined;
@@ -2589,7 +2769,7 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         })));
         expect(turns[0]).toMatchObject({ threadId: created[0].threadId, turnId: turns[1].turnId });
         await Promise.all([desktop, outpost].map((host, i) => host.client.interruptTurn(turns[i])));
-        await Promise.all([desktop, outpost].map(settle));
+        await Promise.all([desktop, outpost].map((host, index) => waitForTerminalTurn(host, turns[index]!)));
         const read = await desktop.client.readThread({ backend: "codex", threadId: created[0].threadId });
         expect(read).toBeDefined();
       }
@@ -2597,9 +2777,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       await outpost?.close();
       await desktop.close();
     }
-  }, 120_000);
+  }), 120_000);
 
-  it("returns matching accepted turns through desktop finalization failures without resubmitting", async () => {
+  it("returns matching accepted turns through desktop finalization failures without resubmitting", ownTestBody(async () => {
     const desktop = await startDesktopOwner();
     let outpost: OwnerHost | undefined;
     try {
@@ -2637,9 +2817,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       await outpost?.close();
       await desktop.close();
     }
-  }, 120_000);
+  }), 120_000);
 
-  it("preserves real Claude acceptance, session-owned grants and subsequent starts through origin-port rejection", async () => {
+  it("preserves real Claude acceptance, session-owned grants and subsequent starts through origin-port rejection", ownTestBody(async () => {
     const desktop = await startDesktopOwner(null, async (_db, workspace) => {
       await writeFile(path.join(workspace, "claude.js"), readFileSync(path.join(process.cwd(),
         "apps/desktop/src/main/__tests__/fixtures/claude-owner-cli.cjs")));
@@ -2703,9 +2883,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       try { await desktop.close(); }
       finally { await releases?.close(); }
     }
-  });
+  }));
 
-  it("returns real ACP provider acceptance through refused SQLite review-context consumption", async () => {
+  it("returns real ACP provider acceptance through refused SQLite review-context consumption", ownTestBody(async () => {
     const backend = "acp:gemini" as const;
     const threadId = "accepted-acp";
     let db!: StateDb;
@@ -2756,7 +2936,7 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
           expect(turn).toMatchObject({ backend, threadId, turnId: expect.any(String) });
           expect(internal.reservedAcpStartThreadKeys.size).toBe(0);
           expect(registryModules(registry).turnState.startingOrigins().length).toBe(0);
-          await settle(desktop);
+          await waitForTerminalTurn(desktop, { backend, threadId, turnId: turn.turnId });
           const requests = readFileSync(path.join(desktop.workspace, "acp-requests.jsonl"), "utf8")
             .trim().split("\n").map((line) => JSON.parse(line));
           const prompts = requests.filter((request) => request.method === "session/prompt");
@@ -2780,9 +2960,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     } finally {
       await desktop.close();
     }
-  });
+  }));
 
-  it("retires protocol-refused desktop submissions through notification rejection before matching Outpost", (context) => runWithOwnedStartup(context, async (signal) => {
+  it("retires protocol-refused desktop submissions through notification rejection before matching Outpost", (context) => runOwnedTest(context, async (signal) => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const desktop = await startDesktopOwner();
     let outpost: OwnerHost | undefined;
@@ -2835,7 +3015,7 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     }
   }), 120_000);
 
-  it("interrupts generated live turns through both real owners and preserves provider terminal order", async () => {
+  it("interrupts generated live turns through both real owners and preserves provider terminal order", ownTestBody(async () => {
     const desktop = await startDesktopOwner();
     let outpost: OwnerHost | undefined;
     try {
@@ -2850,8 +3030,7 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
           const turns = await Promise.all(hosts.map((host, index) => host.client.startTurn({
             backend: "codex", threadId: identities[index].threadId, input: [{ type: "text", text: "slow" }],
           })));
-          const replies = await Promise.all(hosts.map((host, index) => host.client.interruptTurn(turns[index])));
-          await Promise.all(hosts.map(settle));
+          const replies = await interruptAndAwaitCompletion(hosts, turns);
           for (const [index, host] of hosts.entries()) {
             expect(replies[index]).toEqual({ backend: "codex", threadId: turns[index].threadId, turnId: turns[index].turnId });
             const lifecycle = host.events.slice(offsets[index]).flatMap((event) => {
@@ -2873,18 +3052,22 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       await outpost?.close();
       await desktop.close();
     }
-  }, 120_000);
+  }), 120_000);
 
-  it("keeps generated explicit rename sequences and events equal on both real owners", async () => {
+  it("keeps generated explicit rename sequences and events equal on both real owners", ownTestBody(async () => {
     const desktop = await startDesktopOwner();
     let outpost: OwnerHost | undefined;
     try {
       outpost = await startOutpostOwner();
       const hosts = [desktop, outpost];
+      await outpost.drainEvents();
       const refs = await Promise.all(hosts.map(async (host) => ({ backend: "codex" as const,
         threadId: (await host.client.startThread({ backend: "codex", cwd: host.workspace, executionMode: "auto" })).threadId,
       })));
-      await Promise.all(hosts.map(settle));
+      await Promise.all(hosts.map(async (host, index) => {
+        await waitForStartedThread(host, refs[index]!.threadId);
+        await host.drainEvents();
+      }));
       hosts.forEach((host) => { host.events.length = 0; });
       const titles = fc.sample(fc.integer({ min: 0, max: 1_000_000 }), 25).map((value, index) => `Fixture ${index} ${value}`);
       for (const title of titles) {
@@ -2895,7 +3078,7 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
           expect(detail.thread?.titleSource, host.name).toBe("explicit");
         }
       }
-      await Promise.all(hosts.map(settle));
+      await Promise.all(hosts.map(host => host.drainEvents()));
       for (const [index, host] of hosts.entries()) {
         const names = host.events.flatMap((event) => {
           if (event.notification.method !== "thread/name/updated"
@@ -2908,17 +3091,21 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       await outpost?.close();
       await desktop.close();
     }
-  }, 120_000);
+  }), 120_000);
 
-  it("generated read, model, rename and seen histories agree with the desktop owner oracle", (context) => runWithOwnedStartup(context, async (signal) => {
+  it("generated read, model, rename and seen histories agree with the desktop owner oracle", (context) => runOwnedTest(context, async (signal) => {
     const desktop = await startOutpostOwner("desktop", { signal });
     let outpost: OwnerHost | undefined;
     try {
       outpost = await startOutpostOwner("headless", { signal });
       const hosts = [desktop, outpost];
+      await Promise.all(hosts.map(host => host.drainEvents()));
       const refs = await Promise.all(hosts.map(async host => ({ backend: "codex" as const,
         threadId: (await host.client.startThread({ backend: "codex", cwd: host.workspace, executionMode: "auto", model: "gpt-5.5", reasoningEffort: "medium" })).threadId })));
-      await Promise.all(hosts.map(settle));
+      await Promise.all(hosts.map(async (host, index) => {
+        await waitForStartedThread(host, refs[index]!.threadId);
+        await host.drainEvents();
+      }));
       for (const [index, host] of hosts.entries()) {
         const created = host.events.filter(event => event.notification.method === "thread/started"
           && (event.notification.params.threadId ?? (event.notification.params.thread as { id?: string } | undefined)?.id) === refs[index]!.threadId);
@@ -2985,7 +3172,7 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
 
   // The daemon reports if shutdown reaches it while startup still owns a
   // socket. That report also lets the test rescue the pre-fix shutdown.
-  it("closes the Outpost startup gate before joining a daemon after enrollment failure", async () => {
+  it("closes the Outpost startup gate before joining a daemon after enrollment failure", ownTestBody(async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "pa-conformance-enrollment-"));
     let gate: Awaited<ReturnType<typeof openCodexGate>> | undefined;
     let starting: ReturnType<typeof startOutpostDaemon> | undefined;
@@ -3017,9 +3204,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         await rm(directory, { recursive: true, force: true });
       }
     }
-  });
+  }));
 
-  it("joins the daemon when startup is aborted during viewer enrollment", async ({ onTestFinished }) => {
+  it("joins the daemon when startup is aborted during viewer enrollment", ownTestBody(async ({ onTestFinished }) => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "pa-conformance-abort-"));
     onTestFinished(() => rm(directory, { recursive: true, force: true }));
     const gateway = await openCodexGate();
@@ -3055,11 +3242,11 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     expect(await outcome).toBe(failure);
     await closed;
     expect(existsSync(readFileSync(marker, "utf8"))).toBe(false);
-  });
+  }));
 
   // Keep each publication order across the real Outpost boundary. The registry
   // and Attention model cover the cache and repeated-read permutations.
-  it.each(["first read", "repeated read"] as const)("headless attention ranks count each admitted turn once when startup publishes before the %s", async (publication) => {
+  it.for(["first read", "repeated read"] as const)("headless attention ranks count each admitted turn once when startup publishes before the %s", { timeout: 120_000 }, ownTestCase(async (publication) => {
     const [discovery, nativeStart] = await Promise.all([openCodexGate(), openCodexGate()]);
     const closeGates = async () => { await Promise.all([discovery.close(), nativeStart.close()]); };
     let host: Awaited<ReturnType<typeof startConformanceDaemon>> | undefined;
@@ -3113,34 +3300,52 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       try { await closeGates(); }
       finally { await host?.close(); }
     }
-  }, 120_000);
+  }));
 
   async function recordLifecycle(hostKind: "desktop" | "headless") {
-    const discovery = await openCodexGate();
+    const profileRoot = await mkdtemp("/tmp/pa-lifecycle-");
+    let discovery: Awaited<ReturnType<typeof openCodexGate>> | undefined;
     let close: OwnerHost["close"] | undefined;
     try {
-      const host = await startOutpostOwner(hostKind, { beforeFailedStartupClose: discovery.close,
+      // The lifecycle starts with the sidebar's empty unread baseline. A
+      // cold owner may otherwise initialize it during the first creation
+      // and classify the newly created thread as pre-existing inventory.
+      const db = StateDb.open(path.join(profileRoot, "profiles/t/state/state.db"), { profileName: "t" });
+      try {
+        expect(new SqliteOverlayStore(db).initializeNavigationUnreadBaseline([])).toBe(true);
+      } finally {
+        db.close();
+      }
+      discovery = await openCodexGate();
+      const host = await startOutpostOwner(hostKind, { profileRoot, beforeFailedStartupClose: discovery.close,
         env: { PWRAGENT_TEST_STARTUP_INVENTORY_PORT: discovery.port } });
       close = host.close;
-      // An RPC on the same connection follows the subscription. Hold the
-      // provider refresh until the viewer is subscribed and can observe it.
-      await host.client.listBackends({});
+      // Establish the event cursor before releasing the provider refresh.
+      await host.drainEvents();
       await discovery.release();
       await host.waitForEvent("navigation/providerThreads/refreshed", () => true, AbortSignal.timeout(5_000));
+      expect((await inbox(host)).entries, `${host.name} starts with an empty Inbox`).toEqual([]);
       const missing = [...new Set(FIRST_PROMPT_SCENARIO.map(step => step.method))].filter(method => !host.methods.has(method));
       expect(missing, `${host.name} does not implement methods the scenario uses`).toEqual([]);
+      await host.drainEvents();
       const records = await runScenario(host, FIRST_PROMPT_SCENARIO);
       return { methods: host.methods, records };
     } finally {
-      try { await discovery.close(); }
-      finally { await close?.(); }
+      try { await discovery?.close(); }
+      finally {
+        try { await close?.(); }
+        finally { await rm(profileRoot, { recursive: true, force: true }); }
+      }
     }
   }
 
-  it("fresh desktop and headless owner roots conform strictly across the whole thread lifecycle", async () => {
-    // Each process owns its profile, provider and event stream. Run the
-    // sequences together while giving every step its full observation window.
+  it("fresh desktop and headless owner roots conform strictly across the whole thread lifecycle", ownTestBody(async () => {
+    // Each process owns its profile, provider and event stream. Join both
+    // scenarios even when a step fails on one of the owners.
     const [desktopResult, outpostResult] = await Promise.allSettled([recordLifecycle("desktop"), recordLifecycle("headless")]);
+    if (desktopResult.status === "rejected" && outpostResult.status === "rejected") {
+      throw new AggregateError([desktopResult.reason, outpostResult.reason], "Both owner scenarios failed");
+    }
     if (desktopResult.status === "rejected") throw desktopResult.reason;
     if (outpostResult.status === "rejected") throw outpostResult.reason;
     const { value: desktop } = desktopResult;
@@ -3158,10 +3363,10 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     }
     const baseline = JSON.parse(readFileSync(BASELINE_PATH, "utf8")) as OwnerConformanceBaseline;
     expect(measured.sharedMethods).toEqual(baseline.sharedMethods);
-  }, 120_000);
+  }), 120_000);
 });
 
-it("the actual desktop federated caller keeps untouched senders' own queue ids through peer replacements", async () => {
+it("the actual desktop federated caller keeps untouched senders' own queue ids through peer replacements", ownTestBody(async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom("alice", "bob"), { minLength: 2, maxLength: 6 }), async edits => {
     const host = await startDesktopOwner();
@@ -3204,4 +3409,4 @@ it("the actual desktop federated caller keeps untouched senders' own queue ids t
       expect(OwnerConformanceCodexTransport.requests.filter(request => request.method === "turn/start")).toHaveLength(1);
     } finally { await host.close(); }
   }), { numRuns: 3, examples: [[["alice", "bob", "alice"]]] });
-});
+}));

@@ -48,7 +48,7 @@ function link(from: string, to: string, destination: NativeSubscriptionServer, s
     },
   });
   const options = {
-    now: () => 0, profiles: new Map([[1, 1], [2, 1], [10, 1]]), features: 0x1a8n, scopes,
+    now: () => 0, profiles: new Map([[1, 1], [2, 1], [8, 1], [10, 1], [12, 1]]), features: 0x1a8n, scopes,
   };
   const server: Session = new Session(port(() => client, true), {
     ...options, identity: right, pins: () => [left], ready: destination.ready,
@@ -715,4 +715,159 @@ it("keeps the link alive when simultaneous feeds fill the outbound lane", async 
   expect(applied).toBeGreaterThan(0);
   expect(applied + failed.mock.calls.length).toBe(viewers.length);
   for (const [code] of failed.mock.calls) expect(code).toBe(E.ERR_OVERLOADED_BUSY);
+});
+
+it("unregisters only followers of that registration and keeps global policy refresh", async () => {
+  const authorize = vi.fn(() => ({ caller: "C", grants: 8191n }));
+  const owner = new NativeSubscriptionServer({ localId: "A", authorize });
+  const source = log();
+  const removals = [];
+  const resets: number[] = [];
+  const session = {
+    peer: "C", role: PeerRole.owner, peerRole: PeerRole.client, receiveScopes: 8191n, features: 0x1a8n,
+    async sendStream() {},
+    send(frame: Pwf3Frame) {
+      if (frame.frameType === SUB_RESET) resets.push(Number(eventFields(frame).get(1)));
+    },
+  } as unknown as Session;
+  async function open(subId: number, scope: ThreadKey) {
+    const abort = new AbortController();
+    const params = openParams({ subId, topic: "thread", scope, resume: source.current });
+    await owner.handle(eventFrame(SUB_OPEN, params), abort.signal, session);
+    return abort;
+  }
+  // Sharing a replay log must not conflate separately registered projections.
+  const count = 8;
+  for (let i = 1; i <= count; i++) {
+    const scope = { ...thread, threadId: String(i) };
+    removals.push(owner.register("C", { ...target, scope }, source));
+    await open(i, scope);
+  }
+  const first = { ...thread, threadId: "1" };
+  await open(count + 1, first);
+  (await open(count + 2, first)).abort();
+  authorize.mockClear();
+  for (const remove of removals) remove();
+  expect(resets).toEqual([1, count + 1, ...Array.from({ length: count - 1 }, (_, i) => i + 2)]);
+  expect(authorize.mock.calls.length).toBeLessThanOrEqual(count + 1);
+  authorize.mockClear();
+  owner.refresh();
+  expect(authorize).not.toHaveBeenCalled();
+});
+
+it("ignores stale unregister handles when reusing the same replay log", async () => {
+  const owner = router("A");
+  const source = log();
+  const stale = owner.register("phone:C", target, source);
+  stale();
+  const remove = owner.register("phone:C", target, source);
+  const hop = link("C", "A", owner);
+  const { view } = transcript(source);
+  await tick();
+  await view.resume(hop.client);
+  await tick();
+  stale();
+  source.append(turn("new"));
+  await tick();
+  expect(hop.received.map(frame => frame.frameType)).toEqual([SUB_ACK, EVENT_BATCH]);
+  expect(view.current).toEqual(source.snapshot());
+  view.suspend();
+  remove();
+});
+
+const changes = [
+  { topic: "operator", scope: { owner: "A" }, kind: "questions", grant: 3n },
+  { topic: "notifications", scope: { owner: "A" }, kind: "updated", grant: 3n },
+  { topic: "factory", scope: { owner: "A", projectKey: "p" }, kind: "prStates", grant: 1024n },
+  { topic: "checkout", scope: { owner: "A", resourceId: "r" }, kind: "status", grant: 1024n },
+] as const;
+
+it.each(changes.flatMap(change => [false, true].map(relay => ({ ...change, relay }))))(
+  "replays and revokes independent $topic changes (relay=$relay)", async ({ topic, scope, kind, grant, relay }) => {
+    let grants: bigint = grant;
+    const owner = router("A", undefined, () => grants);
+    const event = { ...scope, kind };
+    const source = new ReplayLog<typeof event, (typeof event)[]>([], (state, item) => [...state, item]);
+    const target = { owner: "A", topic, scope };
+    owner.register("phone:C", target, source);
+    const foreign = { ...scope, owner: "B" };
+    expect(() => owner.register("phone:C", { ...target, scope: foreign }, source)).toThrow(RangeError);
+    const last = relay ? link("G", "A", owner, router("G"), grant) : undefined;
+    const first = link("C", relay ? "G" : "A", last ? router("G", last.client) : owner, undefined, grant);
+    await tick();
+    first.client.send(eventFrame(SUB_OPEN, openParams({
+      subId: 1, topic, scope: foreign, resume: source.current,
+      ...(relay && { route: { destination: "A", path: ["C"], effectiveScopeMask: grant } }),
+    })));
+    await tick();
+    expect(decodeValue(reset, eventFields(first.received.at(-1)!)).reasonCode).toBe(E.ERR_SCOPE_DENIED);
+    expect(last?.sent.length ?? 0).toBe(0);
+
+    const failed = vi.fn();
+    const view = new NativeSubscriptionClient<(typeof event)[], typeof event>({
+      ...target, caller: "C", failed, read: async () => source.snapshot(),
+      apply: (state, batch) => state.concat(batch.events),
+    });
+    const opening = view.resume(first.client);
+    source.append(event);
+    await opening;
+    await tick();
+    expect(view.current).toEqual(source.snapshot());
+    source.append(event);
+    await tick();
+    expect(view.current).toEqual(source.snapshot());
+    const before = view.current;
+    grants = grant === 3n ? 1n : 0n;
+    owner.refresh();
+    source.append(event);
+    await tick();
+    expect(failed).toHaveBeenCalledWith(E.ERR_SCOPE_DENIED);
+    expect(first.received.filter(f => f.frameType === EVENT_BATCH)).toHaveLength(2);
+    expect(view.current).toEqual(before);
+    await view.resume(first.client);
+    await tick();
+    expect(failed).toHaveBeenCalledTimes(2);
+    expect(first.received.at(-1)?.frameType).toBe(SUB_RESET);
+    expect(first.received.filter(f => f.frameType === EVENT_BATCH)).toHaveLength(2);
+  },
+);
+
+it("drops an in-flight inbox marker when thread visibility is revoked behind another writer", async () => {
+  const owner = router("A");
+  const independent = log();
+  owner.register("phone:C", target, independent);
+  const inbox = { owner: "A", topic: "operator", scope: { owner: "A" } };
+  const marker = { owner: "A", kind: "questions", thread };
+  type Marker = typeof marker;
+  const changes = new ReplayLog<Marker, number>(0, count => count + 1);
+  let visible = true;
+  owner.register("phone:C", inbox, {
+    authorized: (event?: Marker) => !event || visible,
+    get current() { return changes.current; },
+    follow: changes.follow.bind(changes),
+  });
+  const hop = link("C", "A", owner);
+  const keep = transcript(independent).view;
+  const failed = vi.fn();
+  const view = new NativeSubscriptionClient<number, Marker>({
+    ...inbox, caller: "C", read: async () => changes.snapshot(), failed,
+    apply: (state, batch) => state + batch.events.length,
+  });
+  await tick();
+  await keep.resume(hop.client);
+  await view.resume(hop.client);
+  await tick();
+  hop.block();
+  independent.append(turn("hold"));
+  await tick();
+  changes.append(marker);
+  await tick();
+  visible = false;
+  owner.refresh();
+  hop.release();
+  await tick();
+  expect(view.current?.state).toBe(0);
+  expect(failed).toHaveBeenCalledWith(E.ERR_SCOPE_DENIED);
+  expect(keep.current).toEqual(independent.snapshot());
+  expect(hop.received.filter(frame => frame.frameType === EVENT_BATCH)).toHaveLength(1);
 });

@@ -83,7 +83,16 @@ export const guestBootstrap = String.raw`
     }
     return submit(args);
   };
+  const step = kind => (label, config) => call("step.call", { kind, label, config });
   const ctx = freeze({
+    step: {
+      rawLlm: step("rawLlm"),
+      agentTask: step("agentTask"),
+      status: step("status"),
+      cancel: step("cancel"),
+      swarmScript: step("swarmScript"),
+      decision: step("decision"),
+    },
     input, tools, prompts,
     scripts: { run: spec => call("scripts.run", spec) },
     kv: {

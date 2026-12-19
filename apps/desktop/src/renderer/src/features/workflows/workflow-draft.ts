@@ -22,6 +22,11 @@ export class WorkflowRead {
   }
 }
 
+export function checkWorkflowNumbers(value: unknown) {
+  if (typeof value === "number" && !Number.isFinite(value)) throw new Error("Complete all numeric values.");
+  if (value && typeof value === "object") Object.values(value).forEach(checkWorkflowNumbers);
+}
+
 export function workflowInput(inputs: WorkflowGraph["inputs"], values: WorkflowValues, forge: boolean) {
   const entries: [string, unknown][] = [];
   for (const [key, type] of Object.entries(inputs)) {
@@ -40,6 +45,7 @@ export function workflowInput(inputs: WorkflowGraph["inputs"], values: WorkflowV
     } else if (typeof value !== type || (type === "number" && !Number.isFinite(value))) {
       throw new Error("Check the " + type + " value for " + key + ".");
     }
+    checkWorkflowNumbers(value);
     entries.push([key, value]);
   }
   return Object.fromEntries(entries);

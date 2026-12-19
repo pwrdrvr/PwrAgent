@@ -311,6 +311,16 @@ export type AcpMcpServerRegistration = {
   hostApprovesToolCall?: (serverName: string, toolName: string, args?: unknown) => Promise<boolean>;
 };
 
+// The session owns release only after rememberSessionMcpServers succeeds.
+// Keep the original registration guarded while additional servers resolve.
+class PendingMcpRegistration {
+  constructor(public registration: AcpMcpServerRegistration | undefined) {}
+
+  [Symbol.dispose](): void {
+    this.registration?.releaseSessionRegistration?.();
+  }
+}
+
 export type AcpMcpRegistrationSource =
   AcpMcpServerRegistration | (() => Promise<AcpMcpServerRegistration | undefined>);
 
@@ -362,6 +372,30 @@ export function mergeMcpServerRegistrations(
 // with a letter.
 const ACP_MCP_SERVER_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]*$/u;
 const ANTIGRAVITY_MCP_ALIAS_PREFIX = "pwragent-s-";
+
+// Antigravity 1.6 reports lazy MCP calls as an execute operation. Restore
+// the flattened wire name before applying the existing registration checks.
+function flattenAntigravityMcpCall(
+  call: Record<string, unknown>,
+  alias?: string,
+): Record<string, unknown> | undefined {
+  if (call.name !== "call_mcp_tool") return call;
+  const input = asRecord(call.rawInput);
+  const server = input?.ServerName;
+  if (!input || typeof server !== "string" || !isDeepStrictEqual(input, call.args)) return undefined;
+  if (server !== PWRAGENT_TOOL_NAMESPACE && !server.startsWith(ANTIGRAVITY_MCP_ALIAS_PREFIX)) return call;
+  if (server !== (alias ?? PWRAGENT_TOOL_NAMESPACE) || typeof input.ToolName !== "string"
+    || !/^[a-zA-Z0-9_.-]+$/u.test(input.ToolName) || !asRecord(input.Arguments)) return undefined;
+  const name = `mcp_${server}_${input.ToolName}`;
+  return { ...call, kind: "other", name, title: `Run ${name}`, rawInput: input.Arguments, args: input.Arguments };
+}
+
+// session/load replays completed lazy calls with the alias from the original
+// turn. Use it only for display, never to establish a live registration.
+function antigravityReplayAlias(call: Record<string, unknown>): string | undefined {
+  const server = asRecord(call.rawInput)?.ServerName;
+  return typeof server === "string" && /^pwragent-s-[0-9a-f]{16}$/u.test(server) ? server : undefined;
+}
 
 function canonicalAntigravityMcpCall(call: Record<string, unknown>, alias?: string): Record<string, unknown> {
   if (!alias) return call;
@@ -877,7 +911,7 @@ export class AcpAgentClient {
       this.failGrokWakes("Grok disconnected during a native turn");
       this.cancelGrokTrustRequests();
       this.wakeIdleOperationWaiter();
-      this.resolveReadyTransfers();
+      this.releaseAllTransferWaiters();
       this.rejectPendingV2PromptWaiters(new Error("ACP agent disconnected before prompt settled"));
       void this.clientTerminals.disposeAll().catch(() => undefined);
       void this.mcpBridge?.disposeAll().catch(() => undefined);
@@ -925,10 +959,11 @@ export class AcpAgentClient {
         if (name === "x.ai/scheduled_task_created" || name === "x.ai/scheduled_task_deleted") {
           const update = asRecord(params.update);
           if (asRecord(params._meta)?.isReplay !== true && typeof params.sessionId === "string" && typeof update?.task_id === "string") {
-            const state = this.grokSessionPrompts(this.appSessionIdFor(params.sessionId));
+            const sessionId = this.appSessionIdFor(params.sessionId);
+            const state = this.grokSessionPrompts(sessionId);
             if (name === "x.ai/scheduled_task_created") state?.schedules.add(update.task_id);
             else state?.schedules.delete(update.task_id);
-            this.resolveReadyTransfers();
+            this.resolveReadyTransfer(sessionId);
           }
           return;
         }
@@ -1220,6 +1255,7 @@ export class AcpAgentClient {
       const mcpRegistration = await this.buildMcpServers({
         cwd,
       });
+      using pending = new PendingMcpRegistration(mcpRegistration);
       const mcpServerWireConfigs = toAcpMcpServerWireConfigs(mcpRegistration.servers);
       const wireAdditionalDirectories = await this.wireAdditionalDirectories(
         cwd,
@@ -1274,6 +1310,7 @@ export class AcpAgentClient {
       this.loadedSessionCwds.set(forkedProtocolId, cwd);
       this.touchSession(metadata.sessionId);
       this.rememberSessionMcpServers(metadata.sessionId, mcpRegistration, mcpServerWireConfigs);
+      pending.registration = undefined;
       this.rememberSessionConfigOptions(forkedProtocolId, result);
       this.rememberSessionModeMenu(forkedProtocolId, result);
       await Promise.resolve(mcpRegistration.bindThread?.(metadata.sessionId));
@@ -1523,13 +1560,16 @@ export class AcpAgentClient {
     return this.hasActiveSessionWork(sessionId);
   }
 
-  private resolveReadyTransfers(): void {
-    const disconnected = this.disconnected;
-    for (const [sessionId, waiter] of this.transferWaiters) {
-      if (!disconnected && this.sessionTransferBusy(sessionId)) continue;
-      this.transferWaiters.delete(sessionId);
-      waiter.resolve();
-    }
+  private resolveReadyTransfer(sessionId: string): void {
+    const waiter = this.transferWaiters.get(sessionId);
+    if (!waiter || this.sessionTransferBusy(sessionId)) return;
+    this.transferWaiters.delete(sessionId);
+    waiter.resolve();
+  }
+
+  private releaseAllTransferWaiters(): void {
+    for (const waiter of this.transferWaiters.values()) waiter.resolve();
+    this.transferWaiters.clear();
   }
 
   async closeCommandDiscoverySession(sessionId: string): Promise<void> {
@@ -1838,14 +1878,14 @@ export class AcpAgentClient {
             idleClosed.reopening = undefined;
             idleClosed.reopeningSuppressed = undefined;
           }
-          this.resolveReadyTransfers();
+          this.resolveReadyTransfer(sessionId);
         },
         () => {
           if (idleClosed.reopening === reopening) {
             idleClosed.reopening = undefined;
             idleClosed.reopeningSuppressed = undefined;
           }
-          this.resolveReadyTransfers();
+          this.resolveReadyTransfer(sessionId);
         },
       );
     }
@@ -1950,7 +1990,7 @@ export class AcpAgentClient {
       }
       this.activeOperations -= 1;
       if (this.activeOperations === 0) this.wakeIdleOperationWaiter();
-      this.resolveReadyTransfers();
+      if (sessionId) this.resolveReadyTransfer(sessionId);
     }
   }
 
@@ -2028,8 +2068,7 @@ export class AcpAgentClient {
     this.sessionMcpServers.clear();
     this.sessionMcpToolGrants.clear();
     this.sessionNotificationQueues.clear();
-    for (const waiter of this.transferWaiters.values()) waiter.resolve();
-    this.transferWaiters.clear();
+    this.releaseAllTransferWaiters();
     await this.options.transport.close?.();
   }
 
@@ -2687,6 +2726,7 @@ export class AcpAgentClient {
             ...(params.managedReview ? { managedReview: true } : {}),
             ...(params.taskMonitor ? { taskMonitor: true } : {}),
           });
+    using pending = new PendingMcpRegistration(defaultMcpRegistration);
     const additional = params.additionalMcpRegistration;
     const mcpRegistration = defaultMcpRegistration.managedConnectionsViaGateway
       ? defaultMcpRegistration
@@ -2694,6 +2734,7 @@ export class AcpAgentClient {
           defaultMcpRegistration,
           typeof additional === "function" ? await additional() : additional,
         );
+    pending.registration = mcpRegistration;
     const mcpServerWireConfigs = this.sessionMcpWireConfigs(mcpRegistration);
     const orientation = this.supportsAntigravitySystemPromptAppend
       ? await mcpRegistration.readCapabilityOrientation?.(this.skillDeliveryOptions())
@@ -2711,7 +2752,6 @@ export class AcpAgentClient {
         : {}),
       ...(sessionMeta ? { _meta: sessionMeta } : {}),
     }).catch(async (error: unknown) => {
-      mcpRegistration.releaseSessionRegistration?.();
       // A failed publication must never replace the provider's error.
       await this.options.onSessionStartError?.(error).catch(() => undefined);
       throw error;
@@ -2725,7 +2765,6 @@ export class AcpAgentClient {
           ? record.session_id
           : undefined;
     if (!sessionId) {
-      mcpRegistration.releaseSessionRegistration?.();
       throw new Error("ACP session/new did not return a session id");
     }
     const appSessionId = params.sessionId ?? sessionId;
@@ -2829,6 +2868,7 @@ export class AcpAgentClient {
     }
     this.rememberAgentToolCatalogKey(appSessionId, agentToolCatalogKey);
     this.rememberSessionMcpServers(appSessionId, mcpRegistration, mcpServerWireConfigs, orientation);
+    pending.registration = undefined;
     this.rememberSessionConfigOptions(sessionId, result);
     this.rememberSessionModeMenu(sessionId, result);
     await Promise.resolve(mcpRegistration.bindThread?.(appSessionId));
@@ -3581,7 +3621,7 @@ export class AcpAgentClient {
               activeTurn.terminalResponseGraceTimer = undefined;
             }
             this.activeTurns.delete(sessionId);
-            this.resolveReadyTransfers();
+            this.resolveReadyTransfer(sessionId);
             if (!this.disposed) {
               this.touchSession(sessionId);
               this.updateSessionStatus(sessionId, "idle");
@@ -4307,9 +4347,6 @@ export class AcpAgentClient {
       return;
     }
     const optionUpdateKind = readUpdateKind(update);
-    if (optionUpdateKind === "tool_call" || optionUpdateKind === "tool_call_update") {
-      update = canonicalAntigravityMcpCall(update, this.sessionMcpServers.get(this.appSessionIdFor(protocolSessionId))?.alias);
-    }
     if (
       optionUpdateKind === "config_option_update"
       || optionUpdateKind === "model_changed"
@@ -4364,6 +4401,14 @@ export class AcpAgentClient {
     const isExplicitSessionReplay = isAcpSessionReplayUpdate(update);
     const fromSessionLoad = loadState !== undefined || isExplicitSessionReplay;
     const updateKind = readUpdateKind(update);
+    if (updateKind === "tool_call" || updateKind === "tool_call_update") {
+      const lazy = this.options.backendId === "acp:antigravity" && update.name === "call_mcp_tool";
+      const alias = lazy && fromSessionLoad
+        ? antigravityReplayAlias(update)
+        : this.sessionMcpServers.get(sessionId)?.alias;
+      if (lazy) update = flattenAntigravityMcpCall(update, alias) ?? update;
+      update = canonicalAntigravityMcpCall(update, alias);
+    }
     if (this.dialect.id === "grok" && this.routeGrokPromptUpdate(sessionId, params, update, updateKind, fromSessionLoad, loadState)) return;
     const activeTurn = fromSessionLoad && this.dialect.id === "grok" ? undefined : this.activeTurns.get(sessionId);
     if (!fromSessionLoad && (
@@ -4855,7 +4900,10 @@ export class AcpAgentClient {
     }
 
     const servers = appSessionId ? this.sessionMcpServers.get(appSessionId) : undefined;
-    const reportedToolCall = asRecord(params.toolCall) ?? {};
+    const wireCall = asRecord(params.toolCall) ?? {};
+    const reportedToolCall = this.options.backendId === "acp:antigravity"
+      ? flattenAntigravityMcpCall(wireCall, servers?.alias) : wireCall;
+    if (!reportedToolCall) return cancelledPermissionOutcome();
     const reportedName = readReportedMcpToolName(reportedToolCall);
     const registeredAlias = servers?.alias && reportedName?.startsWith(`mcp_${servers.alias}_`) ? servers.alias : undefined;
     const toolCall = canonicalAntigravityMcpCall(reportedToolCall, registeredAlias);
@@ -4872,7 +4920,8 @@ export class AcpAgentClient {
       servers: servers?.alias && !registeredAlias ? undefined : servers,
     });
     let permissionOptions = readPermissionOptions(params.options, this.dialect);
-    if (mcpInspection?.isWrapper) {
+    const lazyDispatcher = this.options.backendId === "acp:antigravity" && wireCall.name === "call_mcp_tool";
+    if (lazyDispatcher || mcpInspection?.isWrapper) {
       // Never send native `allow_always` back to the backend for a wrapper
       // dispatcher (`call_pwragent_tool`, `call_mcp_tool`, Grok `use_tool`),
       // because the backend would permanently approve unrelated wrapped calls.
@@ -5718,7 +5767,7 @@ export class AcpAgentClient {
       if (remaining > 0) this.pendingPermissionRequests.set(sessionId, remaining);
       else this.pendingPermissionRequests.delete(sessionId);
       if (!this.disposed) this.touchSession(sessionId);
-      this.resolveReadyTransfers();
+      this.resolveReadyTransfer(sessionId);
     }
   }
 
@@ -6203,12 +6252,11 @@ export class AcpAgentClient {
       cwd,
       sessionId: metadata.sessionId,
     });
+    using pending = new PendingMcpRegistration(mcpRegistration);
     if (this.disposed) {
-      mcpRegistration.releaseSessionRegistration?.();
       return undefined;
     }
     if (this.supportsJobMonitorControl(metadata.sessionId) && !mcpRegistration.readListedJobMonitorCreation) {
-      mcpRegistration.releaseSessionRegistration?.();
       throw new Error("Couldn't reconnect PwrAgent's Job Monitor tools. Try sending the prompt again.");
     }
     const requestedMode = options.antigravityModeSelection;
@@ -6229,18 +6277,8 @@ export class AcpAgentClient {
     } else {
       this.sessionAdditionalDirectories.delete(metadata.sessionId);
     }
-    let wireAdditionalDirectories: string[] | undefined;
-    try {
-      wireAdditionalDirectories = await this.wireAdditionalDirectories(
-        cwd,
-        additionalDirectories,
-      );
-    } catch (error) {
-      mcpRegistration.releaseSessionRegistration?.();
-      throw error;
-    }
+    const wireAdditionalDirectories = await this.wireAdditionalDirectories(cwd, additionalDirectories);
     if (this.disposed) {
-      mcpRegistration.releaseSessionRegistration?.();
       return undefined;
     }
     const baseSessionParams: Record<string, unknown> = {
@@ -6310,7 +6348,6 @@ export class AcpAgentClient {
       }
       loaded = !this.disposed;
     } finally {
-      if (!loaded) mcpRegistration.releaseSessionRegistration?.();
       this.loadingSessions.delete(protocolSessionId);
       if (requestSent) {
         acpClientLog.info("acp_session_load_timing", {
@@ -6351,6 +6388,7 @@ export class AcpAgentClient {
       ? this.sessionMcpServers.get(metadata.sessionId)?.systemOrientation
       : undefined;
     this.rememberSessionMcpServers(metadata.sessionId, mcpRegistration, mcpServerWireConfigs, systemOrientation);
+    pending.registration = undefined;
     await Promise.resolve(mcpRegistration.bindThread?.(metadata.sessionId));
     if (this.disposed) {
       return undefined;
@@ -6584,10 +6622,7 @@ export class AcpAgentClient {
         return status === "running" || status === "pending";
       });
       if (active) this.grokBackgroundSessions.add(sessionId);
-      else if (this.grokBackgroundSessions.delete(sessionId) && !this.sessionTransferBusy(sessionId)) {
-        this.transferWaiters.get(sessionId)?.resolve();
-        this.transferWaiters.delete(sessionId);
-      }
+      else if (this.grokBackgroundSessions.delete(sessionId)) this.resolveReadyTransfer(sessionId);
     }
     if (this.options.backendId !== "acp:antigravity" || (kind !== "tool_call" && kind !== "tool_call_update")
       || typeof update.toolCallId !== "string") return;
@@ -6600,7 +6635,7 @@ export class AcpAgentClient {
     } else if (update.status === "completed" || update.status === "failed" || update.status === "cancelled") {
       active?.delete(update.toolCallId);
       if (active?.size === 0) this.antigravityBackgroundCommands.delete(sessionId);
-      this.resolveReadyTransfers();
+      this.resolveReadyTransfer(sessionId);
     }
   }
 
@@ -6922,7 +6957,7 @@ export class AcpAgentClient {
       permissions.abort();
     }
     this.activeTurns.delete(sessionId);
-    this.resolveReadyTransfers();
+    this.resolveReadyTransfer(sessionId);
     this.retireManagedReviewSession(sessionId);
     // The idle clock starts when the turn ends, not when it began.
     if (!this.disposed) this.touchSession(sessionId);

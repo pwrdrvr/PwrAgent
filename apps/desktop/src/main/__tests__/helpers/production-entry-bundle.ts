@@ -8,6 +8,7 @@ const desktop = path.resolve(import.meta.dirname, "../../../..");
 const main = path.join(desktop, "src/main");
 export const accessMarker = "__PWRAGENT_OWNER_GETTER_ORACLE__";
 export const FILE_KEY_NAME = "headless-secret.key";
+export const productionEntryOracleBenchmark = process.env.PWRAGENT_PRODUCTION_ENTRY_ORACLE_BENCHMARK === "1";
 export type OracleBuildOptions = BuildOptions & { write: false };
 
 export async function desktopEntryHasFileKey(): Promise<boolean> {
@@ -60,7 +61,8 @@ function oraclePlugin(cost: BundleCost): Plugin {
     name: "production-owner-getter-oracle",
     setup(builder) {
       builder.onResolve({ filter: /^@renderer\// }, (args) => ({ path: path.join(desktop, "src/renderer/src", args.path.slice("@renderer/".length)) }));
-      builder.onResolve({ filter: /^\.\/(?:stage-runtime|build-mcp-ipc-relay)\.mjs$/ }, args => {
+      // Follow the source files copied into the package during Outpost staging.
+      builder.onResolve({ filter: /^\.\/(?:stage-runtime|build-mcp-(?:ipc|stdio)-relay)\.mjs$/ }, args => {
         if (args.importer === path.resolve(desktop, "../../packages/pwragent/scripts/install.mjs")) {
           return { path: path.join(desktop, "scripts", path.basename(args.path)) };
         }
@@ -89,6 +91,7 @@ export async function bundleProductionEntry(compile: (options: OracleBuildOption
   activeBundles.add(label);
   const started = performance.now();
   const cpu = process.cpuUsage();
+  let succeeded = false;
   try {
     const result = await compile({
       metafile: true,
@@ -100,13 +103,17 @@ export async function bundleProductionEntry(compile: (options: OracleBuildOption
     });
     cost.inputs = Object.keys(result.metafile!.inputs).length;
     cost.inputBytes = Object.values(result.metafile!.inputs).reduce((total, input) => total + input.bytes, 0);
-    return result.outputFiles.map((output) => output.text).join("\n");
+    const output = result.outputFiles.map((output) => output.text).join("\n");
+    succeeded = true;
+    return output;
   } finally {
     activeBundles.delete(label);
-    const used = process.cpuUsage(cpu);
-    console.info("production-entry-oracle cost", JSON.stringify({
-      entry: label, pid: process.pid, overlap, ...cost,
-      wallMs: performance.now() - started, nodeCpuMs: (used.user + used.system) / 1000,
-    }));
+    if (!succeeded || productionEntryOracleBenchmark) {
+      const used = process.cpuUsage(cpu);
+      console.info("production-entry-oracle cost", JSON.stringify({
+        entry: label, pid: process.pid, overlap, ...cost,
+        wallMs: performance.now() - started, nodeCpuMs: (used.user + used.system) / 1000,
+      }));
+    }
   }
 }

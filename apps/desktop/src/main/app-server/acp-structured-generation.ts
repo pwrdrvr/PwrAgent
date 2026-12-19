@@ -1,3 +1,5 @@
+import { ThreadTurnQueueDispatchDeferred } from "@pwragent/owner-core/thread-turn-queue";
+import { ModelStartRefused } from "@pwragent/owner-core/ordered-model-dispatch";
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   AcpEphemeralPromptError,
@@ -54,6 +56,7 @@ export async function generateAcpStructuredObject(params: {
   signal?: AbortSignal;
   /** A directory the operator does not work in. */
   cwd: string;
+  requireExactModel?: boolean;
   run: (request: AcpEphemeralPromptRequest) => Promise<AcpEphemeralPromptResult>;
   model?: string;
   reasoningEffort?: string;
@@ -88,6 +91,12 @@ export async function generateAcpStructuredObject(params: {
       discardMethods: helper.discardMethods,
     });
   } catch (error) {
+    if (params.requireExactModel && error instanceof ThreadTurnQueueDispatchDeferred) {
+      throw new ModelStartRefused("rate_limited");
+    }
+    if (params.requireExactModel && error instanceof AcpEphemeralPromptError && error.failure === "model_unavailable") {
+      throw new ModelStartRefused("model_unavailable");
+    }
     return { status: "failed", reason: failureReason(helper.label, error, params.turnTimeoutMs, maxOutputChars) };
   }
   const model = result.model ?? params.model;

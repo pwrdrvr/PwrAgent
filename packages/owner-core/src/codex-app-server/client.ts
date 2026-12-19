@@ -252,6 +252,8 @@ import {
   type JsonRpcObserverDiagnostics,
   type JsonRpcObserverEvent,
 } from "@pwrdrvr/agent-transport";
+import { ModelStartRefused } from "../ordered-model-dispatch";
+import { CodexStartRefusals } from "./start-refusals";
 import { withAgentSetupVariablePolicy } from "../agent-setup-variables";
 import {
   isCodexReviewPromptText,
@@ -1120,7 +1122,7 @@ function createCodexObserverWithConfigReadRedaction(
 
   return {
     onMessage: async (event) => {
-      const redactedEvent = redactCodexThreadMcpHeaders(event);
+      const redactedEvent = redactCodexThreadMcpCredentials(event);
       const requestId = redactedEvent.envelope.id;
       const requestKey = requestId === null || requestId === undefined
         ? undefined
@@ -1168,7 +1170,7 @@ function createCodexObserverWithConfigReadRedaction(
   };
 }
 
-function redactCodexThreadMcpHeaders(
+function redactCodexThreadMcpCredentials(
   event: JsonRpcObserverEvent,
 ): JsonRpcObserverEvent {
   if (
@@ -1193,7 +1195,8 @@ function redactCodexThreadMcpHeaders(
     Object.entries(servers).map(([name, value]) => {
       const server = asRecord(value);
       const headers = asRecord(server?.http_headers);
-      if (!server || !headers) {
+      const environment = asRecord(server?.env);
+      if (!server || (!headers && !environment)) {
         return [name, value];
       }
       redacted = true;
@@ -1201,9 +1204,12 @@ function redactCodexThreadMcpHeaders(
         name,
         {
           ...server,
-          http_headers: Object.fromEntries(
-            Object.keys(headers).map((headerName) => [headerName, "[redacted]"]),
-          ),
+          ...(headers ? {
+            http_headers: Object.fromEntries(Object.keys(headers).map((key) => [key, "[redacted]"])),
+          } : {}),
+          ...(environment ? {
+            env: Object.fromEntries(Object.keys(environment).map((key) => [key, "[redacted]"])),
+          } : {}),
         },
       ];
     }),
@@ -9241,9 +9247,11 @@ export class CodexAppServerClient {
       },
       onUnexpectedExit: (exit) => this.handleUnexpectedExit(exit),
     });
+    const refusals = new CodexStartRefusals(extractRequestMetadata);
     const diagnosticsObserver = createCodexObserverWithConfigReadRedaction(options.connectionObserver);
     const observer: JsonRpcObserver = {
       onMessage: (event) => {
+        refusals.observe(event);
         // Read the lifecycle evidence in wire order, before an async diagnostic
         // observer can let the resume response overtake the unload notification.
         if (this.factorySessionReloads.size && event.direction === "inbound"
@@ -9303,7 +9311,10 @@ export class CodexAppServerClient {
           }
           effective = this.withSupportedPersistentEffort(prepared);
         }
-        const result = await requestBeforeSubscriptionTracking(method, effective, timeoutMs, diagnostics);
+        const starting = method === "turn/start" && extractRequestMetadata(effective).threadId;
+        const result = starting
+          ? await refusals.submit(starting, diagnostics, tag => requestBeforeSubscriptionTracking(method, effective, timeoutMs, tag))
+          : await requestBeforeSubscriptionTracking(method, effective, timeoutMs, diagnostics);
         this.observeThreadSubscription(method, prepared, result);
         return result;
       } catch (error) {
@@ -14494,6 +14505,7 @@ export class CodexAppServerClient {
           : {}),
       };
     } catch (error) {
+      if (params.requireExactModel && params.disableExecution && error instanceof ModelStartRefused) throw error;
       return {
         status: "failed",
         reason: error instanceof Error ? error.message : String(error),

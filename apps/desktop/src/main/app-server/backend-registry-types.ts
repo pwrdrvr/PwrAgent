@@ -942,6 +942,7 @@ export type ReviewSubAgentRecord = {
    */
   context?: AppServerReviewContext;
   pinnedBranchReview?: PinnedManagedBranchReview;
+  factoryLaunchId?: string;
   createdAt: number;
   displayText: string;
   fastMode?: boolean;
@@ -1346,6 +1347,7 @@ export type BackendRegistryMcpConnectionService =
       McpConnectionGatewayService,
       | "noteThreadHandover"
       | "threadHandoverAt"
+      | "listConnectionTools"
       | "peekThreadBridge"
       | "listConnections"
       | "setConnectionProjectToolApproval"

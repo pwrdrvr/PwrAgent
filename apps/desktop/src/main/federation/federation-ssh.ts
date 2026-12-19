@@ -155,8 +155,8 @@ class SshStdioSocket extends Duplex {
       }
     });
     child.stdout.on("end", () => this.push(null));
-    child.stderr.on("data", (chunk: Buffer) => {
-      this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(
+    child.stderr.setEncoding("utf8").on("data", (text: string) => {
+      this.stderrTail = (this.stderrTail + text).slice(
         -STDERR_TAIL_LIMIT,
       );
     });

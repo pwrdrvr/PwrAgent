@@ -61,16 +61,29 @@ const TOOL_USE_METRICS = {
   roundTripCalls: "Model calls after tool results",
 };
 const KIMI = "codex:kimi-k3";
-const KIMI_LABEL = "Codex · Kimi K3";
-const TOOL_USE_PROVIDERS = { ...PROVIDERS, [KIMI]: KIMI_LABEL };
-const WIRE_PROVIDERS = {
-  ...TOOL_USE_PROVIDERS,
+const LEGACY_TOOL_PROVIDERS = { ...PROVIDERS, [KIMI]: "Codex · Kimi K3" };
+// The last Codex matrix emitted the default custom provider in tool use
+// and five-turn rows, but only Kimi had a thirdParty catalog slot.
+const V5_TOOL_PROVIDERS = {
+  ...LEGACY_TOOL_PROVIDERS,
+  "codex:custom-default": "Codex · DeepSeek V4.1 Flash Fast",
+};
+const MCP_OPENCODE_VERSION = 6;
+const TOOL_USE_PROVIDERS = {
+  ...PROVIDERS,
+  "acp:opencode:kimi-k3": "OpenCode · Kimi K3",
+  "acp:opencode:deepseek-v4.1-flash-fast": "OpenCode · DeepSeek V4.1 Flash Fast",
+};
+const TOOL_LABELS = { ...V5_TOOL_PROVIDERS, ...TOOL_USE_PROVIDERS };
+const WIRE_HARNESSES = {
   "acp:gemini": "Gemini CLI",
   "acp:kimi": "Kimi Code",
   "acp:opencode": "OpenCode",
   "acp:qwen": "Qwen Code",
   "acp:grok": "Grok Build",
 };
+const WIRE_PROVIDERS = { ...TOOL_USE_PROVIDERS, ...WIRE_HARNESSES };
+const LEGACY_WIRE_PROVIDERS = { ...V5_TOOL_PROVIDERS, ...WIRE_HARNESSES };
 const WIRE_REQUEST_KEYS = ["bytes", "requestCeiling", "nativeBytes", "pwragentBytes", "toolBytes", "toolCeiling"];
 const HYDRATION_SCENARIOS = {
   "acp-initial": "ACP initial",
@@ -81,7 +94,8 @@ const HYDRATION_SCENARIOS = {
   "revisit-active-turn-settle": "Revisit active-turn settle",
 };
 const HYDRATION_BACKENDS = {
-  ...WIRE_PROVIDERS,
+  ...LEGACY_TOOL_PROVIDERS,
+  ...WIRE_HARNESSES,
   acp: "ACP",
   "acp:claude": "Claude ACP",
   "acp:claude-code": "Claude Code ACP",
@@ -174,10 +188,19 @@ function validToolUseRow(row, split) {
     && row.observed.roundTripCalls < row.observed.calls;
 }
 
+function mcpToolProviders(version) {
+  if (version >= MCP_OPENCODE_VERSION) return TOOL_USE_PROVIDERS;
+  return version === 5 ? V5_TOOL_PROVIDERS : LEGACY_TOOL_PROVIDERS;
+}
+
 function validateMcpResult(result) {
   const keys = ["version", "results"];
   switch (result?.version) {
     case 1:
+      break;
+    case MCP_OPENCODE_VERSION:
+      if (!validBaseSha(result.baseSha) || typeof result.antigravityNative !== "boolean") return undefined;
+      keys.push("baseSha", "antigravityNative", "toolUse");
       break;
     case MCP_TITLE_SPLIT_VERSION:
     case 4:
@@ -194,17 +217,27 @@ function validateMcpResult(result) {
     default:
       return undefined;
   }
-  const split = result.version === MCP_TITLE_SPLIT_VERSION;
-  if (!hasKeys(result, keys) || !validRows(result.results, PROVIDERS, (row) => validCatalogRow(row, split), result.version < 4)) return undefined;
+  const split = result.version >= MCP_TITLE_SPLIT_VERSION;
+  const modern = result.version >= MCP_OPENCODE_VERSION;
+  const catalogProviders = modern ? TOOL_USE_PROVIDERS : PROVIDERS;
+  const toolProviders = mcpToolProviders(result.version);
+  if (!hasKeys(result, keys)
+    || !validRows(result.results, catalogProviders, (row) => validCatalogRow(row, split), result.version < 4)) return undefined;
   if (result.version === 1) return result;
-  if (result.thirdParty !== null && (!validCatalogRow(result.thirdParty, split) || result.thirdParty.provider !== KIMI)) return undefined;
-  if (!validRows(result.toolUse, TOOL_USE_PROVIDERS, (row) => validToolUseRow(row, split), false)) return undefined;
+  if (!modern && result.thirdParty !== null && (!validCatalogRow(result.thirdParty, split) || result.thirdParty.provider !== KIMI)) return undefined;
+  if (!validRows(result.toolUse, toolProviders, (row) => validToolUseRow(row, split), false)) return undefined;
   if (result.version >= 4 && !result.results.length && !result.thirdParty && !result.toolUse.length) return undefined;
   return result;
 }
 
+function wireProviders(rows) {
+  return rows[0].version === 1 ? LEGACY_WIRE_PROVIDERS : WIRE_PROVIDERS;
+}
+
 function validateWireResult(rows) {
-  const validRow = (row) => hasKeys(row, ["version", "provider", "requests", ...(row?.testedBase ? ["testedBase"] : [])]) && row.version === 1
+  if (!Array.isArray(rows) || ![1, 2].includes(rows[0]?.version)) return undefined;
+  const validRow = (row) => hasKeys(row, ["version", "provider", "requests", ...(row?.testedBase ? ["testedBase"] : [])])
+    && row.version === rows[0].version
     && (!row.testedBase || (hasKeys(row.testedBase, ["sha", "ref"]) && typeof row.testedBase.sha === "string"
       && validBaseSha(row.testedBase.sha) && typeof row.testedBase.ref === "string" && Boolean(row.testedBase.ref)))
     && Array.isArray(row.requests) && row.requests.length === 10
@@ -213,7 +246,7 @@ function validateWireResult(rows) {
         && request[key] >= (key === "nativeBytes" || key === "pwragentBytes" ? 0 : 1))
       && request.toolBytes <= request.bytes
       && request.toolCeiling === row.requests[0].toolCeiling);
-  return Array.isArray(rows) && rows.length > 0 && validRows(rows, WIRE_PROVIDERS, validRow, false) ? rows : undefined;
+  return validRows(rows, wireProviders(rows), validRow, false) ? rows : undefined;
 }
 
 function sanitizeHydrationLabel(_label, scenarioId) {
@@ -396,7 +429,7 @@ function collectRowAlerts(suite, rows, baselineRows, metrics, {
 function catalogTableRow(row) {
   const observed = Object.fromEntries(["first", "next"].flatMap((turn) =>
     ["Bytes", "Calls", "ToolBytes"].map((key) => [turn + key, row[turn][key[0].toLowerCase() + key.slice(1)]])));
-  return { ...row, observed, name: TOOL_USE_PROVIDERS[row.provider] };
+  return { ...row, observed, name: TOOL_LABELS[row.provider] };
 }
 
 function differentTitleAccounting(current, baseline, version) {
@@ -489,12 +522,15 @@ function buildMcpSection(current, baseline, { exactMcpBase, baselineRun, baselin
   const accountingChanged = differentTitleAccounting(current, baseline, MCP_TITLE_SPLIT_VERSION);
   const catalogMetrics = split ? { ...LARGE_METRICS, ...CONVERSATION_SUMMARY_METRICS } : LARGE_METRICS;
   const catalogOptions = { ...options, incomparable: accountingChanged ? TURN_TOTAL_KEYS : [] };
+  const modern = current.version >= MCP_OPENCODE_VERSION;
+  const catalogProviders = modern ? TOOL_USE_PROVIDERS : PROVIDERS;
+  const toolProviders = mcpToolProviders(current.version);
   const catalogByProvider = new Map(current.results.map((row) => [row.provider, row]));
-  const results = Object.keys(PROVIDERS).flatMap((provider) =>
+  const results = Object.keys(catalogProviders).flatMap((provider) =>
     catalogByProvider.has(provider) ? [catalogTableRow(catalogByProvider.get(provider))] : []);
   const availableCatalogs = new Set(results.map(({ provider }) => provider));
   const historicalCatalogs = new Set(baseline?.results.map(({ provider }) => provider));
-  const missingCatalogs = Object.entries(PROVIDERS).filter(([provider]) => !availableCatalogs.has(provider));
+  const missingCatalogs = Object.entries(catalogProviders).filter(([provider]) => !availableCatalogs.has(provider));
   if (missingCatalogs.length) {
     warnings.push(`> This CI attempt has no 240-tool measurement for ${missingCatalogs.map(([, name]) => name).join(", ")}.`);
   }
@@ -535,26 +571,28 @@ function buildMcpSection(current, baseline, { exactMcpBase, baselineRun, baselin
   if (current.antigravityNative) {
     details.push("> Antigravity uses native stdio and is expected to advertise a subset of fixture schemas up front.", "");
   }
-  details.push("#### Codex with Kimi K3", "");
-  if (current.thirdParty) {
-    if (!baseline?.thirdParty) warnings.push("> The selected main run has no Kimi K3 measurement. Deltas are unavailable.");
-    details.push(...renderTable([catalogTableRow(current.thirdParty)],
-      baseline?.thirdParty ? [catalogTableRow(baseline.thirdParty)] : [], catalogMetrics, catalogOptions), "");
-  } else {
-    warnings.push("> This CI attempt has no Kimi K3 measurement.");
-    details.push("> This CI attempt has no Kimi K3 measurement.", "");
+  if (!modern) {
+    details.push("#### Codex with Kimi K3", "");
+    if (current.thirdParty) {
+      if (!baseline?.thirdParty) warnings.push("> The selected main run has no Kimi K3 measurement. Deltas are unavailable.");
+      details.push(...renderTable([catalogTableRow(current.thirdParty)],
+        baseline?.thirdParty ? [catalogTableRow(baseline.thirdParty)] : [], catalogMetrics, catalogOptions), "");
+    } else {
+      warnings.push("> This CI attempt has no Kimi K3 measurement.");
+      details.push("> This CI attempt has no Kimi K3 measurement.", "");
+    }
   }
 
   details.push("### Scripted MCP tool use", "");
   let toolUseCount = 0;
-  let hasMissingCases = missingCatalogs.length > 0 || !current.thirdParty;
+  let hasMissingCases = missingCatalogs.length > 0 || (!modern && !current.thirdParty);
   if (current.toolUse?.length) {
     const available = new Map(current.toolUse.map((row) => [row.provider, row]));
     const historical = new Map(baseline?.toolUse?.map((row) => [row.provider, row]));
     const routeChanged = available.has(ANTIGRAVITY) && historical.has(ANTIGRAVITY)
       && Boolean(current.antigravityNative) !== Boolean(baseline?.antigravityNative);
-    const missing = Object.entries(TOOL_USE_PROVIDERS).filter(([provider]) => !available.has(provider));
-    const missingBaseline = Object.entries(TOOL_USE_PROVIDERS).filter(([provider]) => available.has(provider) && !historical.has(provider));
+    const missing = Object.entries(toolProviders).filter(([provider]) => !available.has(provider));
+    const missingBaseline = Object.entries(toolProviders).filter(([provider]) => available.has(provider) && !historical.has(provider));
     if (missing.length) {
       hasMissingCases = true;
       warnings.push(`> This CI attempt has no tool-use measurement for ${missing.map(([, name]) => name).join(", ")}.`);
@@ -574,12 +612,12 @@ function buildMcpSection(current, baseline, { exactMcpBase, baselineRun, baselin
         historical.set(provider, { ...row, observed: { ...row.observed, toolBytes: undefined } });
       }
       if (affected.length) {
-        warnings.push(`> Peak tool definition deltas for ${affected.map((provider) => TOOL_USE_PROVIDERS[provider]).join(", ")} require matching discovery accounting.`);
+        warnings.push(`> Peak tool definition deltas for ${affected.map((provider) => toolProviders[provider]).join(", ")} require matching discovery accounting.`);
       }
     }
     const toolUseMetrics = split ? { ...TOOL_USE_METRICS, bytes: "Total conversation bytes", calls: "Total conversation calls" }
       : TOOL_USE_METRICS;
-    const toolUseRows = Object.entries(TOOL_USE_PROVIDERS).flatMap(([provider, name]) =>
+    const toolUseRows = Object.entries(toolProviders).flatMap(([provider, name]) =>
       available.has(provider) ? [{ ...available.get(provider), name }] : []);
     toolUseCount = toolUseRows.length;
     const toolUseOptions = { ...options, incomparable: accountingChanged ? ["bytes", "calls"] : [] };
@@ -631,7 +669,8 @@ function buildWireSection(rows) {
   const missing = [];
   const breaches = [];
   let presentCount = 0;
-  for (const [provider, label] of Object.entries(WIRE_PROVIDERS)) {
+  const providers = wireProviders(rows);
+  for (const [provider, label] of Object.entries(providers)) {
     const requests = byProvider.get(provider);
     if (!requests) {
       missing.push(label);
@@ -662,7 +701,7 @@ function buildWireSection(rows) {
   const warnings = missing.length
     ? [`> No five-turn measurement for ${missing.join(", ")} in this attempt.`]
     : [];
-  const totalRoutes = Object.keys(WIRE_PROVIDERS).length;
+  const totalRoutes = Object.keys(providers).length;
   const status = breaches.length ? "❌" : missing.length ? "⚠️" : "✅";
   const statusDetail = breaches.length
     ? `${breaches.length} ${breaches.length === 1 ? "route" : "routes"} exceeded ceiling`
@@ -806,9 +845,9 @@ function titleTrafficRows(defaultResult, mcpResult) {
   const defaults = defaultResult?.version >= DEFAULT_TITLE_SPLIT_VERSION
     ? orderByProviders(defaultResult.results, PROVIDERS) : [];
   const catalogs = mcpResult?.version >= MCP_TITLE_SPLIT_VERSION
-    ? [...orderByProviders(mcpResult.results, PROVIDERS), ...(mcpResult.thirdParty ? [mcpResult.thirdParty] : [])] : [];
+    ? [...orderByProviders(mcpResult.results, TOOL_LABELS), ...(mcpResult.thirdParty ? [mcpResult.thirdParty] : [])] : [];
   const toolUse = mcpResult?.version >= MCP_TITLE_SPLIT_VERSION
-    ? orderByProviders(mcpResult.toolUse, TOOL_USE_PROVIDERS) : [];
+    ? orderByProviders(mcpResult.toolUse, TOOL_LABELS) : [];
   return [
     ...defaults.flatMap(({ provider, title }) => turns("Default", provider, title.first, title.next)),
     ...catalogs.flatMap(({ provider, first, next }) => turns("240 tools", provider, first.title, next.title)),
@@ -830,7 +869,7 @@ function addTitleReport(lines, current, currentMcp, baseline, baselineMcp) {
     "| --- | --- | ---: | ---: | ---: | ---: |",
     ...rows.map((row) => {
       const previous = historical.get(key(row));
-      return `| ${row.scenario} | ${TOOL_USE_PROVIDERS[row.provider]} | ${previous ? format(previous.bytes, "bytes") : "—"} | ${format(row.traffic.bytes, "bytes")} | ${previous?.calls ?? "—"} | ${row.traffic.calls} |`;
+      return `| ${row.scenario} | ${TOOL_LABELS[row.provider]} | ${previous ? format(previous.bytes, "bytes") : "—"} | ${format(row.traffic.bytes, "bytes")} | ${previous?.calls ?? "—"} | ${row.traffic.calls} |`;
     }), "", "</details>", "");
 }
 
