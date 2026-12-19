@@ -198,6 +198,7 @@ export class Pwf3ObservabilityHub {
     this.onTrafficRecord = hooks.onTrafficRecord ?? recordFederationTraffic;
     this.customOtlp = hooks.otlpExporter !== undefined;
     this.otlp = hooks.otlpExporter;
+    this.otlp?.setBeforeFlush(() => this.syncConnectionGauges());
   }
 
   start(identity?: { instanceId?: string; appVersion?: string }): void {
@@ -211,11 +212,13 @@ export class Pwf3ObservabilityHub {
     } else if (this.otlp && identity) {
       this.otlp.setResourceIdentity(identity);
     }
+    this.otlp?.setBeforeFlush(() => this.syncConnectionGauges());
     this.otlp?.start();
     this.syncConnectionGauges();
   }
 
   stop(): void {
+    this.otlp?.setBeforeFlush(undefined);
     this.otlp?.stop();
     if (!this.customOtlp) {
       this.otlp = undefined;
@@ -496,13 +499,17 @@ export class Pwf3ObservabilityHub {
       if (filterPeer && peer.id !== filterPeer) continue;
       seenPeers.add(peer.id);
       const pwf3 = this.activeSessions.get(peer.id);
+      const activeConn = activeConnectionByPeer.get(peer.id);
       const compression = this.snapshotCompression(peer.id);
       const protocol: FederationTelemetryPeerSummary["protocol"] = pwf3
         ? "pwf3"
-        : peer.status === "connected"
-          ? "legacy"
-          : "disconnected";
-      const activeConn = activeConnectionByPeer.get(peer.id);
+        : peer.status !== "connected"
+          ? "disconnected"
+          : peer.transportProtocol === "pwf3" || activeConn?.protocol === "pwf3"
+            ? "pwf3"
+            : peer.transportProtocol === "legacy" || activeConn !== undefined
+              ? "legacy"
+              : "relayed";
       allPeers.push({
         peerId: peer.id,
         label: peer.label,

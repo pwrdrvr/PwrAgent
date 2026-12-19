@@ -92,7 +92,7 @@ function boundMethodLabel(value: unknown): string {
 }
 
 function uncompressedFrameSize(frame: Pwf3Frame): number {
-  return PWF3_HEADER_BYTES + (frame.route ? 4 + frame.route.length : 0) + frame.payload.length;
+  return PWF3_HEADER_BYTES + (frame.route ? frame.route.length : 0) + frame.payload.length;
 }
 
 function extractSubResetError(payload: Uint8Array): E | undefined {

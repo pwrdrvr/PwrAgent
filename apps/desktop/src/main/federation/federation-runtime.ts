@@ -6722,10 +6722,12 @@ export class DesktopFederationRuntime {
         onConnection: (connection) => {
           this.legacyLinks.set(connection.peerId, connection);
           this.registerGatewayConnection(connection);
+          this.pwf3Observability.syncConnectionGauges();
         },
         onDisconnect: (connection) => {
           if (this.legacyLinks.get(connection.peerId) === connection) this.legacyLinks.delete(connection.peerId);
           this.unregisterGatewayConnection(connection);
+          this.pwf3Observability.syncConnectionGauges();
         },
         onPeerReplaced: (info) => {
           if (info.duplicateInstanceIdSuspected) {
@@ -7114,6 +7116,7 @@ export class DesktopFederationRuntime {
           return;
         }
         this.client = undefined;
+        this.pwf3Observability.syncConnectionGauges();
         // 4001 is the gateway's "another connection authenticated with
         // your instance id" eviction — the signature of a cloned profile
         // state.db. Say so instead of the generic transport message, or
@@ -7317,6 +7320,7 @@ export class DesktopFederationRuntime {
     this.installEgressPolicy(client);
     const replacingGateway = this.router?.getConnection(gatewayInstanceId) !== undefined;
     this.client = client;
+    this.pwf3Observability.syncConnectionGauges();
     this.checkoutRoster = undefined;
     this.flushSubscriptionsForRoute(gatewayInstanceId);
     this.router?.registerConnection({
@@ -7633,6 +7637,7 @@ export class DesktopFederationRuntime {
   private handleClientConnectionFailure(error: unknown): void {
     if (this.stopping) return;
     this.client = undefined;
+    this.pwf3Observability.syncConnectionGauges();
     const rawMessage = error instanceof Error ? error.message : String(error);
     this.lastConnectionFailureKind = classifyFederationClientFailure(rawMessage);
     this.lastConnectionError = redactFederationDiagnostic(rawMessage)

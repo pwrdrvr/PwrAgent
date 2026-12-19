@@ -238,6 +238,7 @@ export interface Pwf3OtlpExporterOptions {
   appVersion?: string;
   now?: () => number;
   monotonicNow?: () => number;
+  beforeFlush?: () => void;
   fetchImpl?: OtlpFetch;
 }
 
@@ -257,6 +258,7 @@ export class Pwf3OtlpExporter {
   private readonly monotonicNow: () => number;
   private readonly fetchImpl: OtlpFetch;
   private readonly startTimeMs: number;
+  private beforeFlush?: () => void;
   private instanceId?: string;
   private appVersion?: string;
 
@@ -297,8 +299,13 @@ export class Pwf3OtlpExporter {
     this.appVersion = options.appVersion;
     this.now = options.now ?? (() => Date.now());
     this.monotonicNow = options.monotonicNow ?? (() => performance.now());
+    this.beforeFlush = options.beforeFlush;
     this.fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
     this.startTimeMs = this.now();
+  }
+
+  setBeforeFlush(hook?: () => void): void {
+    this.beforeFlush = hook;
   }
 
   setResourceIdentity(identity: { instanceId?: string; appVersion?: string }): void {
@@ -654,6 +661,7 @@ export class Pwf3OtlpExporter {
     if (monoNow < this.nextAllowedExportAtMono) {
       return false;
     }
+    this.beforeFlush?.();
     const isDirty = this.revision !== this.exportedRevision;
     if (!isDirty && this.pendingLogs.length === 0) {
       return true;
@@ -663,16 +671,20 @@ export class Pwf3OtlpExporter {
     const now = this.now();
     const targetRevision = this.revision;
     const logsToSend = this.pendingLogs.splice(0, MAX_PENDING_LOGS);
+    let logsDelivered = logsToSend.length === 0;
     try {
-      const metricsPayload = this.buildMetricsPayload(now);
-      await this.postJson(`${this.endpoint}/v1/metrics`, metricsPayload, stopSignal);
-      if (this.stopped || stopSignal.aborted) {
-        return false;
+      if (isDirty) {
+        const metricsPayload = this.buildMetricsPayload(now);
+        await this.postJson(`${this.endpoint}/v1/metrics`, metricsPayload, stopSignal);
+        if (this.stopped || stopSignal.aborted) {
+          return false;
+        }
+        this.exportedRevision = Math.max(this.exportedRevision, targetRevision);
       }
-      this.exportedRevision = Math.max(this.exportedRevision, targetRevision);
       if (logsToSend.length > 0) {
         const logsPayload = this.buildLogsPayload(logsToSend);
         await this.postJson(`${this.endpoint}/v1/logs`, logsPayload, stopSignal);
+        logsDelivered = true;
         if (this.stopped || stopSignal.aborted) {
           return false;
         }
@@ -692,6 +704,9 @@ export class Pwf3OtlpExporter {
       if (this.stopped || stopSignal.aborted) {
         return false;
       }
+      if (!logsDelivered && logsToSend.length > 0) {
+        this.requeueLogs(logsToSend);
+      }
       this.consecutiveFailures += 1;
       this.failedBatches += 1;
       this.lastErrorAt = this.now();
@@ -710,6 +725,13 @@ export class Pwf3OtlpExporter {
     } finally {
       this.flushing = false;
     }
+  }
+
+  private requeueLogs(unsent: OtlpLogRecord[]): void {
+    const combined = [...unsent, ...this.pendingLogs];
+    const excess = combined.length - MAX_PENDING_LOGS;
+    this.pendingLogs.length = 0;
+    this.pendingLogs.push(...(excess > 0 ? combined.slice(excess) : combined));
   }
 
   private async postJson(url: string, body: unknown, stopSignal: AbortSignal): Promise<void> {

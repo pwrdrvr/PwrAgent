@@ -1,7 +1,11 @@
+import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
+  PWF3_HEADER_BYTES,
   Pwf3CoreFeature,
+  Pwf3Flag,
+  Pwf3FrameType,
   Pwf3ProfileId,
   WireErrorCode,
 } from "@pwragent/shared/contracts/pwf3";
@@ -10,12 +14,17 @@ import type {
   FederationHealthStatus,
   FederationPeerSummary,
 } from "@pwragent/shared/contracts/federation";
-import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import {
+  fields,
+  Session,
+  type FrameMeta,
+} from "@pwragent/federation/pwf3-transport/session";
 import { FederationTrafficHistory } from "../federation/federation-traffic-capture";
 import { Pwf3ObservabilityHub } from "../federation/pwf3-observability";
 import {
   Pwf3OtlpExporter,
   type OtlpFetch,
+  type OtlpLogsPayload,
   type OtlpMetricsPayload,
 } from "../federation/pwf3-otlp-exporter";
 
@@ -477,5 +486,311 @@ describe("MBT: stateful session lifecycle and traffic history oracles", () => {
       frameType: "other",
       wireBytes: 999,
     });
+  });
+
+  it("oracle: routed PWF3 frames never overcount uncompressedBytes by 4 bytes", async () => {
+    const makeId = (id: string) => {
+      const { privateKey } = generateKeyPairSync("ed25519");
+      const key = createPublicKey(privateKey).export({ format: "der", type: "spki" }).subarray(-32);
+      return { id, key, scopes: 8191n, sign: (data: Uint8Array) => sign(null, data, privateKey) };
+    };
+    const host = makeId("pwr_host");
+    const peer = makeId("pwr_peer");
+    const serverReady = Promise.withResolvers<Session>();
+    const clientReady = Promise.withResolvers<Session>();
+    const port = (target: () => Session) => ({
+      pause() {},
+      resume() {},
+      close() {},
+      write(bytes: Buffer, done: () => void) {
+        queueMicrotask(() => {
+          target().receive(bytes);
+          done();
+        });
+      },
+    });
+    const features = Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_ZSTD;
+    const profiles = new Map<number, number>([[Pwf3ProfileId.NAVIGATION, 1]]);
+    const now = () => 1_700_000_000_000;
+    const server: Session = new Session(port(() => client), {
+      identity: host,
+      scopes: 8191n,
+      features,
+      profiles,
+      pins: () => [peer],
+      now,
+      ready: (s) => serverReady.resolve(s),
+      handle: async () => {},
+    });
+    const client: Session = new Session(port(() => server), {
+      identity: peer,
+      scopes: 8191n,
+      features,
+      profiles,
+      pins: () => [host],
+      now,
+      ready: (s) => clientReady.resolve(s),
+      handle: async () => {},
+    }, host);
+
+    try {
+      await Promise.all([serverReady.promise, clientReady.promise]);
+      const observedOut: Array<{ bytes: number; meta?: FrameMeta }> = [];
+      const observedIn: Array<{ bytes: number; meta?: FrameMeta }> = [];
+      client.observeFrames({
+        selected: () => {},
+        sent: (lane, _frameType, bytes, _method, meta) => {
+          if (lane === 2) observedOut.push({ bytes, meta });
+        },
+        received: () => {},
+      });
+      server.observeFrames({
+        selected: () => {},
+        sent: () => {},
+        received: (lane, _frameType, bytes, _method, meta) => {
+          if (lane === 2) observedIn.push({ bytes, meta });
+        },
+      });
+
+      const route = Buffer.alloc(17, 7);
+      const rawPayload = fields("r".repeat(128));
+      const compressedPayload = fields("z".repeat(1024));
+
+      // Uncompressed routed frame: uncompressedBytes must equal wire bytes exactly (no phantom +4 bytes).
+      client.send({
+        lane: 2,
+        frameType: Pwf3FrameType.InteractiveRpc.RPC_OK,
+        streamId: 10,
+        flags: Pwf3Flag.HAS_ROUTE_HOP,
+        route,
+        payload: rawPayload,
+      });
+      // Compressed routed frame: uncompressedBytes must equal header (16) + route (17) + raw payload.
+      client.send({
+        lane: 2,
+        frameType: Pwf3FrameType.InteractiveRpc.RPC_OK,
+        streamId: 11,
+        flags: Pwf3Flag.HAS_ROUTE_HOP | Pwf3Flag.COMPRESSED_ZSTD,
+        route,
+        payload: compressedPayload,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      expect(observedOut).toHaveLength(2);
+      expect(observedIn).toHaveLength(2);
+
+      const expectedRawSize = PWF3_HEADER_BYTES + route.length + rawPayload.length;
+      expect(observedOut[0].bytes).toBe(expectedRawSize);
+      expect(observedOut[0].meta?.uncompressedBytes).toBe(expectedRawSize);
+      expect(observedIn[0].bytes).toBe(expectedRawSize);
+      expect(observedIn[0].meta?.uncompressedBytes).toBe(expectedRawSize);
+
+      const expectedCompUncompressed = PWF3_HEADER_BYTES + route.length + compressedPayload.length;
+      expect(observedOut[1].meta?.uncompressedBytes).toBe(expectedCompUncompressed);
+      expect(observedIn[1].meta?.uncompressedBytes).toBe(expectedCompUncompressed);
+      expect(observedOut[1].bytes).toBeLessThan(expectedCompUncompressed);
+    } finally {
+      client.close();
+      server.close();
+    }
+  });
+
+  it("property: snapshotTelemetry classifies direct PWF3, direct legacy, connected relayed, and disconnected peers", () => {
+    const kindArb = fc.constantFrom(
+      "direct_pwf3_session" as const,
+      "direct_pwf3_health" as const,
+      "direct_legacy_transport" as const,
+      "direct_legacy_conn" as const,
+      "connected_relayed_v3" as const,
+      "disconnected" as const,
+    );
+
+    fc.assert(
+      fc.property(
+        fc.array(kindArb, { minLength: 1, maxLength: 12 }),
+        (kinds) => {
+          const hub = new Pwf3ObservabilityHub({ onTrafficRecord: () => {} });
+          const peers: FederationPeerSummary[] = [];
+          const activeConnections: FederationActiveConnection[] = [];
+          const expectedProtocol = new Map<string, string>();
+
+          kinds.forEach((kind, i) => {
+            const peerId = `peer-${i}`;
+            if (kind === "direct_pwf3_session") {
+              const controller = new AbortController();
+              hub.observeSession(
+                {
+                  peer: peerId,
+                  sessionBindingId: Buffer.alloc(32, i + 1),
+                  signal: controller.signal,
+                  features: Pwf3CoreFeature.CORE_ZSTD,
+                  profiles: new Map([[Pwf3ProfileId.NAVIGATION, 1]]),
+                } as unknown as Session,
+                "incoming",
+              );
+              peers.push({ id: peerId, label: peerId, role: "client", status: "connected", capabilities: [], protocolVersion: 3 });
+              expectedProtocol.set(peerId, "pwf3");
+            } else if (kind === "direct_pwf3_health") {
+              peers.push({
+                id: peerId,
+                label: peerId,
+                role: "client",
+                status: "connected",
+                capabilities: [],
+                protocolVersion: 3,
+                transportProtocol: "pwf3",
+              });
+              expectedProtocol.set(peerId, "pwf3");
+            } else if (kind === "direct_legacy_transport") {
+              peers.push({
+                id: peerId,
+                label: peerId,
+                role: "client",
+                status: "connected",
+                capabilities: [],
+                protocolVersion: 1,
+                transportProtocol: "legacy",
+              });
+              expectedProtocol.set(peerId, "legacy");
+            } else if (kind === "direct_legacy_conn") {
+              peers.push({ id: peerId, label: peerId, role: "client", status: "connected", capabilities: [], protocolVersion: 1 });
+              activeConnections.push({ peerId, direction: "incoming" });
+              expectedProtocol.set(peerId, "legacy");
+            } else if (kind === "connected_relayed_v3") {
+              peers.push({ id: peerId, label: peerId, role: "client", status: "connected", capabilities: [], protocolVersion: 3 });
+              expectedProtocol.set(peerId, "relayed");
+            } else {
+              peers.push({ id: peerId, label: peerId, role: "client", status: "disconnected", capabilities: [], protocolVersion: 3 });
+              expectedProtocol.set(peerId, "disconnected");
+            }
+          });
+
+          const snapshot = hub.snapshotTelemetry({
+            health: { enabled: true, role: "gateway", status: "listening", peers, activeConnections },
+            includeCounters: false,
+          });
+          for (const row of snapshot.peers) {
+            expect(row.protocol).toBe(expectedProtocol.get(row.peerId));
+          }
+        },
+      ),
+    );
+  });
+
+  it("samples legacy active connection gauge changes on flush without any PWF3 session events", async () => {
+    let legacyCount = 0;
+    const exportedGauges: number[] = [];
+    const exporter = new Pwf3OtlpExporter({
+      endpoint: "http://127.0.0.1:4318",
+      intervalMs: 1_000,
+      now: () => 1_700_000_000_000,
+      monotonicNow: () => 10_000,
+      fetchImpl: async (url, init) => {
+        if (url.endsWith("/v1/metrics")) {
+          const body = JSON.parse(init?.body ?? "{}") as OtlpMetricsPayload;
+          const gauge = body.resourceMetrics[0].scopeMetrics[0].metrics.find(
+            (m) => m.name === "pwragent.federation.connections.active",
+          );
+          if (gauge && "gauge" in gauge) {
+            const legacyPoint = gauge.gauge.dataPoints.find((dp) =>
+              dp.attributes.some(
+                (a) => a.key === "protocol" && "stringValue" in a.value && a.value.stringValue === "legacy",
+              ),
+            );
+            exportedGauges.push(Number(legacyPoint?.asInt ?? -1));
+          }
+        }
+        return { ok: true, status: 200 };
+      },
+    });
+    const hub = new Pwf3ObservabilityHub({
+      countLegacyConnections: () => legacyCount,
+      otlpExporter: exporter,
+      onTrafficRecord: () => {},
+    });
+    hub.start({ instanceId: "local", appVersion: "1.6.30" });
+    try {
+      // Initial baseline flush (no change yet, revision 0).
+      expect(await exporter.flush()).toBe(true);
+
+      // Legacy peers connect without any PWF3 events; flush must sample and export gauge=2.
+      legacyCount = 2;
+      expect(await exporter.flush()).toBe(true);
+      expect(exportedGauges).toEqual([2]);
+
+      // Legacy peers disconnect; flush must sample and export gauge=0.
+      legacyCount = 0;
+      expect(await exporter.flush()).toBe(true);
+      expect(exportedGauges).toEqual([2, 0]);
+    } finally {
+      hub.stop();
+    }
+  });
+
+  it("property: retains queued OTLP logs across transient /v1/metrics or /v1/logs failures and delivers them on retry", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom("metrics_fail_once" as const, "logs_fail_once" as const),
+        fc.array(fc.stringMatching(/^[a-z0-9._-]{3,20}$/), { minLength: 1, maxLength: 6 }),
+        async (mode, bodies) => {
+          let monoMs = 10_000;
+          let metricsAttempts = 0;
+          let logsAttempts = 0;
+          const deliveredLogs: string[] = [];
+
+          const exporter = new Pwf3OtlpExporter({
+            endpoint: "http://127.0.0.1:4318",
+            intervalMs: 1_000,
+            now: () => 1_700_000_000_000,
+            monotonicNow: () => monoMs,
+            fetchImpl: async (url, init) => {
+              if (url.endsWith("/v1/metrics")) {
+                metricsAttempts += 1;
+                if (mode === "metrics_fail_once" && metricsAttempts === 1) {
+                  throw new Error("ECONNREFUSED");
+                }
+                return { ok: true, status: 200 };
+              }
+              if (url.endsWith("/v1/logs")) {
+                logsAttempts += 1;
+                if (mode === "logs_fail_once" && logsAttempts === 1) {
+                  return { ok: false, status: 503 };
+                }
+                const payload = JSON.parse(init?.body ?? "{}") as OtlpLogsPayload;
+                for (const rec of payload.resourceLogs[0].scopeLogs[0].logRecords) {
+                  deliveredLogs.push(rec.body.stringValue);
+                }
+                return { ok: true, status: 200 };
+              }
+              return { ok: true, status: 200 };
+            },
+          });
+
+          exporter.recordFrame({
+            peerId: "peer-1",
+            protocol: "pwf3",
+            direction: "sent",
+            lane: "rpc",
+            frameType: "RPC_REQ",
+            wireBytes: 64,
+          });
+          for (const body of bodies) {
+            exporter.recordLogEvent({ severity: "INFO", body, attributes: {} });
+          }
+
+          // First flush fails transiently.
+          expect(await exporter.flush()).toBe(false);
+          expect(exporter.status().failedBatches).toBe(1);
+          expect(deliveredLogs).toEqual([]);
+
+          // Advance past backoff and retry: all queued logs must be delivered in order.
+          monoMs += 2_000;
+          expect(await exporter.flush()).toBe(true);
+          expect(deliveredLogs).toEqual(bodies);
+          expect(exporter.status().exportedBatches).toBe(1);
+        },
+      ),
+      { numRuns: 10 },
+    );
   });
 });

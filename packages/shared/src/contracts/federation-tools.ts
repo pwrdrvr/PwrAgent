@@ -432,7 +432,7 @@ export type FederationTelemetryPeerSummary = {
   peerId: FederationInstanceId;
   label?: string;
   status: FederationConnectionState;
-  protocol: "pwf3" | "legacy" | "disconnected";
+  protocol: "pwf3" | "legacy" | "relayed" | "disconnected";
   protocolVersion?: number;
   direction?: "incoming" | "outgoing";
   appVersion?: string;
