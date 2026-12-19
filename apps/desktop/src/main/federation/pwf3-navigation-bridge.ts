@@ -39,7 +39,8 @@ export class Pwf3NavigationBridge {
   directory?: DirectorySnapshot;
 
   constructor(private readonly session: Session, private readonly pool: Pick<NavigationQueryPool, "readCollection" | "readPwf3">,
-    private readonly owner: LiveCollections, nextId: () => number, private readonly publisher?: PeerDirectoryPublisher) {
+    private readonly owner: LiveCollections, nextId: () => number, private readonly publisher?: PeerDirectoryPublisher,
+    private readonly fullThreadAccess?: (sourceInstanceId?: string) => boolean) {
     this.descriptions = new DescribeRpc(session, nextId);
     this.rpc = new CollectionRpc(nextId);
     this.events = new EventStream(session, async (request, signal) => {
@@ -70,12 +71,16 @@ export class Pwf3NavigationBridge {
     this.unsubscribe?.();
   }
 
-  spawn<T extends object>(thread: T) {
-    return stampOrigin(this.session, thread);
+  private originAuthority(sourceInstanceId?: string) {
+    return this.fullThreadAccess ? { fullThreadAccess: this.fullThreadAccess(sourceInstanceId) } : undefined;
   }
 
-  guard(thread: { readonly link_origin?: string }, patch: object) {
-    guardMutation(this.session, thread, patch);
+  spawn<T extends object>(thread: T, sourceInstanceId?: string) {
+    return stampOrigin(this.session, thread, this.originAuthority(sourceInstanceId));
+  }
+
+  guard(thread: { readonly link_origin?: string }, patch: object, sourceInstanceId?: string) {
+    guardMutation(this.session, thread, patch, this.originAuthority(sourceInstanceId));
   }
 
   read(request: CollectionRead, budget: number, signal: AbortSignal, route?: CollectionRoute) {

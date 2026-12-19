@@ -327,8 +327,12 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (!("threadId" in target) || typeof target.threadId !== "string"
             || !("backend" in target) || typeof target.backend !== "string") return false;
           const origin = app.origins.get(target.backend, target.threadId);
-          if (!origin || (origin !== viewer && origin !== ingress(viewer)?.peer)
-            || !capabilities(viewer).includes("turn_control")) throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
+          const hasTurnControl = capabilities(viewer).includes("turn_control");
+          const unfenced = host.full(viewer) && !routing.revoked(viewer) && hasTurnControl
+            && Boolean(context.grants & (Pwf3GrantScope.SCOPE_THREAD_OPERATE | Pwf3GrantScope.SCOPE_PEER_ADMIN));
+          if (!hasTurnControl || (!unfenced && (!origin || (origin !== viewer && origin !== ingress(viewer)?.peer)))) {
+            throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
+          }
         }
         return host.full(viewer) && !routing.revoked(viewer);
       },

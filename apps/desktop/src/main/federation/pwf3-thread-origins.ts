@@ -4,6 +4,29 @@ import { join } from "node:path";
 import type { FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
 import type { Pwf3NavigationBridge } from "./pwf3-navigation-bridge";
 
+const readOnlyMethods = new Set([
+  "backend.readThreadPullRequestMergeV1",
+  "backend.listProjectHeldWakeups",
+  "backend.getTurnRequest",
+  "backend.getSteerRequest",
+  "backend.previewThreadRewind",
+  "backend.resolveActiveTurn",
+  "backend.readThreadCommitPushPlan",
+]);
+
+const readOnlyDependencyActions = new Set(["list", "active", "read_turn"]);
+
+function isReadOnlyOperation(method: string, params: Record<string, unknown>) {
+  if (readOnlyMethods.has(method)) return true;
+  if (method === "backend.manageThreadDependencies") {
+    return typeof params.action === "string" && readOnlyDependencyActions.has(params.action);
+  }
+  if (method === "backend.manageThreadPrWatchesV1") {
+    return params.action === "history";
+  }
+  return false;
+}
+
 // Persist only owner-assigned origins. The digest prevents backend or thread
 // identifiers from becoming file paths. A missing record is an unowned thread.
 export class ThreadOrigins {
@@ -38,7 +61,7 @@ export class ThreadOrigins {
         if (!result || typeof result !== "object" || !("threadId" in result) || typeof result.threadId !== "string") {
           throw new Error("Missing created thread identity");
         }
-        const owner = bridge.spawn({}).link_origin;
+        const owner = bridge.spawn({}, request.sourceInstanceId).link_origin;
         if (!owner) return;
         const key = this.key("backend" in result && typeof result.backend === "string" ? result.backend : backend, result.threadId);
         // A retried launchpad operation can return the same child.
@@ -49,9 +72,10 @@ export class ThreadOrigins {
     }
     if (!capability || !["turn_control", "thread_grouping", "turn_queue_reorder", "turn_queue_pause",
       "thread_parent_mutation_v1"].includes(capability)) return;
+    if (isReadOnlyOperation(request.method, patch)) return;
     const ids = Array.isArray(patch.threadIds) ? patch.threadIds : [patch.threadId];
     for (const id of ids) {
-      if (typeof id === "string") bridge.guard({ link_origin: this.get(backend, id) }, patch);
+      if (typeof id === "string") bridge.guard({ link_origin: this.get(backend, id) }, patch, request.sourceInstanceId);
     }
   }
 }
