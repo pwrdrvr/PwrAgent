@@ -14,7 +14,7 @@ it("preserves a message consisting of a single CRLF", () => {
 
 it("reassembles message pages without losing whitespace, adding ellipses or splitting Unicode", () => {
   fc.assert(fc.property(
-    fc.array(fc.constantFrom("a", " ", "\t", "\n", "\r\n", "🐙", "…", "é"), { maxLength: 48 }),
+    fc.array(fc.constantFrom("a", " ", "\t", "\n", "\r\n", "🐙", "…", "é", "界", "𠮷", "\u3000"), { maxLength: 48, size: "max" }),
     fc.integer({ min: 2, max: 16 }),
     (tokens, size) => {
       const text = tokens.join("");
