@@ -153,8 +153,13 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
         { type: "agentMessage", text: JSON.stringify({ title: OwnerConformanceCodexTransport.helperTitle }) },
       ] } };
     } else if (request.method === "model/list") {
-      result = { data: [{ id: "fixture-model", model: "fixture-model", displayName: "Fixture model", isDefault: true,
-        supportedReasoningEfforts: [] }], nextCursor: null };
+      result = { data: [
+        { id: "fixture-model", model: "fixture-model", displayName: "Fixture model", isDefault: true, hidden: false,
+          supportedReasoningEfforts: [], defaultReasoningEffort: "medium", inputModalities: ["text"], additionalSpeedTiers: [], serviceTiers: [] },
+        { id: "gpt-5.5", model: "gpt-5.5", displayName: "GPT-5.5", isDefault: false, hidden: false,
+          supportedReasoningEfforts: [{ reasoningEffort: "medium", description: "Medium" }, { reasoningEffort: "high", description: "High" }],
+          defaultReasoningEffort: "medium", inputModalities: ["text"], additionalSpeedTiers: [], serviceTiers: [] },
+      ], nextCursor: null };
     } else if (request.method === "thread/start") {
       const now = Math.floor(Date.now() / 1000);
       const thread: FixtureThread = { id: `thread-${++OwnerConformanceCodexTransport.sequence}`, cwd: String(params.cwd),
