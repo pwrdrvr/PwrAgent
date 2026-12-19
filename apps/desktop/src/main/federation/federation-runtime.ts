@@ -1586,6 +1586,10 @@ export class DesktopFederationRuntime {
 
   private resourceCheckoutHandler?: (source: string, request: unknown) => unknown;
 
+  resourceCheckoutRevision(): void {
+    this.application?.publisher.checkoutRevision();
+  }
+
   setResourceCheckoutHandler(handler: (source: string, request: unknown) => unknown): void {
     this.resourceCheckoutHandler = handler;
   }
@@ -6520,6 +6524,7 @@ export class DesktopFederationRuntime {
               admin: { readApplications: () => getDesktopSettingsService().readApplications(), getLoadStatus: collectFederationLoadStatus },
               recents: { listModelSettingsRecents, recordModelSettingsRecent },
               messagingPlatforms: async () => await messagingPlatformStatusReader?.() ?? [],
+              factoryPeer: () => this.factoryPeerHandler,
               factoryProjects: async () => {
                 if (!this.factoryPeerHandler?.listPeerProjects) throw new Error("Factory unavailable");
                 return await this.factoryPeerHandler.listPeerProjects({ includeUntracked: true });

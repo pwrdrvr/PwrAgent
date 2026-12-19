@@ -37,7 +37,7 @@ import { bindApplication } from "./pwf3-application";
 import { createDesktopDomainDispatcher, local, type DesktopServices } from "./pwf3-desktop-domain-adapter";
 import { createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
 import { createDesktopHistoryAdapter } from "./pwf3-desktop-history-adapter";
-import { createDesktopPlatformHandlers, type DesktopPlatformServices } from "./pwf3-desktop-platform-handlers";
+import { boundedBody, operatorText, policy as policyState, createDesktopPlatformHandlers, type DesktopPlatformServices } from "./pwf3-desktop-platform-handlers";
 import {
   createDesktopResourceAdapter, desktopFilePush, desktopHistoryMedia, desktopMessagingAttachment, desktopThreadFileInput,
   desktopTransfers, desktopTurnInput,
@@ -54,6 +54,7 @@ type Destination = Extract<Dispatch, { tag: "messaging.upload" }>["target"];
 interface Services extends Pick<DesktopServices, "admin" | "recents" | "navigation" | "factoryProjects" | "messagingPlatforms" | "projects"> {
   registry: DesktopBackendRegistry;
   overlay: DesktopPlatformServices["overlay"] & Pick<import("../storage/desktop-overlay-store").DesktopOwnerStorage, "readThreadPricing">;
+  factoryPeer: import("./federation-runtime").DesktopFederationRuntime["getFactoryPeerHandler"];
   checkoutCatalog(viewer: string, offset: number): unknown;
   reviewedStart: ReviewedTodoWorkflow;
   backend: Pick<import("./federation-backend-bridge").FederationBackendOperations,
@@ -99,6 +100,7 @@ const enabled = new Set<Dispatch["tag"] | DomainRead["tag"]>([
   "thread.model", "mcp.configure", "environment.run", "environment.set", "environment.stop",
   "todo.review", "todo.autoFix", "operator.requests", "notifications.snapshot", "research.listMathosSwarms",
   "admin.workspace", "admin.applications", "admin.load",
+  "operator.state", "notifications.state", "factory.state", "checkout.state", "factory.items", "factory.prStates", "factory.policies",
   "checkout.discovery", "usage.activity", "usage.pricing",
   "pty.list", "pty.state", "pty.snapshot", "pty.resize", "pty.close",
   "tcp.services", "tcp.lease", "tcp.renew", "tcp.release", "tcp.remove",
@@ -282,6 +284,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       return desktop.receiveAttachment(caller.authenticatedOrigin, destination, bytes);
     });
     ports.filePush = filePush;
+    ports.snapshots = desktopSnapshots(desktop, ports, publisher, viewer => ingress(viewer)?.signal, owner);
     const handlers = createDesktopPlatformHandlers(ports);
     acknowledge = handlers.acknowledgePty;
     const list = handlers.reads.ptyList;
@@ -312,7 +315,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if (request.tag.startsWith("pty.") && !host.permissions().remoteShells) return false;
         if (request.tag.startsWith("tcp.") && !host.permissions().portForwarding) return false;
         if (request.tag === "file.push" && !filePushEnabled(context.authenticatedOrigin)) return false;
-        if (request.tag === "operator.requests" && !capabilities(context.authenticatedOrigin).includes("pending_request_control")) return false;
+        if ((request.tag === "operator.requests" || request.tag === "operator.state") && !capabilities(context.authenticatedOrigin).includes("pending_request_control")) return false;
         if (request.tag === "todo.review" || request.tag === "todo.autoFix") {
           if (!capabilities(context.authenticatedOrigin).includes("thread_detail")) return false;
         }
@@ -500,6 +503,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         case "operator":
         case "notifications":
           return caps.includes(target.topic === "operator" ? "operator_requests" : "agent_notifications")
+            && (target.topic !== "operator" || caps.includes("pending_request_control"))
             && caps.includes("thread_detail") && (!target.thread || visible(viewer, target.thread));
         case "factory":
         case "checkout": return caps.includes("factory_federation_v2");
@@ -613,15 +617,20 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
     },
     // The owner snapshot supplies the cursor. Never synthesize one from
     // wall time or a separate read of a live event stream.
-    subscribeChanges<I extends ChangeInterest>(interest: I, read: (signal: AbortSignal) => Promise<ReplayCursor>,
+    subscribeChanges<I extends ChangeInterest>(interest: I, install: (state: QueryResult<`${ChangeInterest["topic"]}.state`>["typedState"]) => void,
       changed: (marker: SubscriptionChange[I["topic"]]) => void, failed: (error: unknown) => void) {
       const { topic } = interest;
       const scope = topic === "factory" ? { owner: peer, projectKey: interest.projectKey }
         : topic === "checkout" ? { owner: peer, resourceId: interest.resourceId } : { owner: peer };
+      const query = { tag: `${topic}.state`, selector: scope } as Extract<DomainRead, { tag: `${ChangeInterest["topic"]}.state` }>;
+      const read = this.read.bind(this);
       return app.subscriptions.create<null, SubscriptionChange[I["topic"]]>({
         owner: peer, topic, scope, failed,
         async read(signal) {
-          return { cursor: await read(signal), state: null };
+          const result = await read(query, signal);
+          signal.throwIfAborted();
+          install(result.typedState);
+          return { cursor: result.snapshot, state: null };
         },
         apply(_state, batch) {
           for (const marker of batch.events) changed(marker);
@@ -925,12 +934,113 @@ function desktopFiles({ registry, backend }: Services): DesktopPlatformServices[
   };
 }
 
+type Snapshots = NonNullable<DesktopPlatformServices["snapshots"]>;
+
+function desktopSnapshots(desktop: Services, ports: DesktopPlatformServices, publisher: Publisher,
+  lifetime: Snapshots["lifetime"], owner: string): Snapshots {
+  return {
+    publisher, lifetime,
+    async operator() {
+      const { questions, errors, unavailableInstances } = desktop.questions.list({});
+      if (errors?.length || unavailableInstances?.length) throw new CommandError(E.ERR_INTERNAL);
+      const items = desktop.questions.listPending({}).flatMap(({ backend, federationTarget, notification, createdAt }) => {
+        const { threadId, requestId } = notification.params;
+        return federationTarget ? [] : [{ requestId, thread: { backend, threadId },
+          text: operatorText(notification), createdAtMs: BigInt(createdAt) }];
+      });
+      for (const q of questions) {
+        if (q.federationTarget) continue;
+        items.push({ requestId: q.messageId, thread: local(q), createdAtMs: BigInt(q.createdAt),
+          text: boundedBody(q.questions.flatMap(item => [item.title, ...(item.options ?? [])]).join("\n")) });
+      }
+      return { items };
+    },
+    async notifications() {
+      const result = await desktop.notices({ action: "snapshot" }, { titled: true });
+      if (!result.ok) throw new CommandError(E.ERR_INTERNAL);
+      const { unread, scheduled, earlier } = result.snapshot;
+      const seen = new Set<string>();
+      const items = [...unread, ...scheduled, ...earlier].flatMap(n => {
+        if (n.federationTarget || seen.has(n.id)) return [];
+        seen.add(n.id);
+        return [{ requestId: n.id, thread: local(n), text: boundedBody([n.title, n.body].filter(Boolean).join("\n")),
+          createdAtMs: BigInt(n.deliveredAt ?? n.scheduledFor) }];
+      });
+      return { items };
+    },
+    async factory(key, caller) {
+      const { items, pulls, policies } = ports.factory;
+      const [rows, prStates, modes] = await Promise.all([items(key, caller), pulls(key, caller), policies(key, caller)]);
+      return { items: [...rows], prStates: [...prStates], policies: modes.map(policyState) };
+    },
+    async checkout(key, caller) {
+      const views = await checkoutViews(desktop, caller);
+      const view = views.find(({ resource }) => resource.resourceId === key);
+      if (!view) throw new CommandError(E.ERR_SCOPE_DENIED);
+      return {
+        resource: { id: key, name: view.resource.displayName },
+        allocations: view.resource.allocations.map(a => ({
+          allocationId: a.allocationId, authority: owner, generation: BigInt(a.generation), expiry: BigInt(a.deadlineAt),
+          holder: a.holder.kind === "thread" ? a.holder.thread.instanceId ?? owner : owner,
+        })),
+      };
+    },
+  };
+}
+
+async function checkoutViews(desktop: Services,
+  { authenticatedOrigin, signal, callerNamespace }: Parameters<Snapshots["checkout"]>[1]) {
+  // The catalog without a subject belongs only to the peer operator.
+  if (callerNamespace !== undefined) throw new CommandError(E.ERR_SCOPE_DENIED);
+  const rows: import("../resource-checkouts/checkout-peer-catalog").CheckoutView[] = [];
+  let generation: string | undefined;
+  do {
+    signal.throwIfAborted();
+    const page = await desktop.checkoutCatalog(authenticatedOrigin, rows.length);
+    if (!page || typeof page !== "object" || !("version" in page) || page.version !== 1
+      || !("views" in page) || !Array.isArray(page.views) || !("more" in page) || typeof page.more !== "boolean"
+      || !("generation" in page) || typeof page.generation !== "string"
+      || (generation !== undefined && generation !== page.generation)
+      || (page.more && !page.views.length)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+    generation = page.generation;
+    rows.push(...page.views);
+    if (!page.more) return rows;
+  } while (rows.length < 200);
+  throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+}
+
 function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"],
   leaseTarget: AsyncLocalStorage<string>, input: DesktopServices["input"],
   upload: DesktopPlatformServices["messaging"]["upload"]): DesktopPlatformServices {
   const { desktop } = host;
   const registry = desktop.registry;
   const services = host.services();
+  async function project(key: string, viewer: string) {
+    const projects = await desktop.factoryProjects?.(viewer);
+    const match = projects?.projects.find(p => p.ownerProjectKey === key);
+    if (!match?.repositoryKey) throw new CommandError(E.ERR_SCOPE_DENIED);
+    return match.repositoryKey;
+  }
+  const git: DesktopPlatformServices["git"] = {
+    async pulls(projectKey, { signal }) {
+      const index = await loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", registry, signal, reuseSettledLive: true });
+      const seen = new Set<string>();
+      return index.threads.flatMap(row => row.federation || row.projectKey !== projectKey ? [] :
+        (row.prs ?? []).flatMap(({ org, repo, number, title }) => {
+          const id = JSON.stringify([org, repo, number]);
+          if (seen.has(id)) return [];
+          seen.add(id);
+          return [{ org, repo, number, title: title ?? "" }];
+        }));
+    },
+    preflight: unsupported, heldWakes: unsupported, drift: unsupported,
+    plan: unsupported, commits: unsupported, diff: unsupported, lock: unsupported, detach: unsupported,
+    autoDispatch: unsupported, cancelDispatch: unsupported, dispatch: unsupported, watch: unsupported,
+    automation: unsupported, resolveWake: unsupported, squashMerge: unsupported, expectBranch: unsupported,
+    retainDrift: unsupported, switchBranch: unsupported, draft: unsupported, commitPush: unsupported,
+    handoff: unsupported, newWorktree: unsupported, recreate: unsupported, moveMain: unsupported,
+    remove: unsupported,
+  };
   return {
     ...desktop, input,
     async inventory(_viewer, signal) {
@@ -976,25 +1086,7 @@ function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"]
       queueExecution: unsupported, cancelExecution: unsupported, option: unsupported, agent: unsupported,
       decide: unsupported, guardian: unsupported, continueEnvironment: unsupported,
       acknowledgeEnvironment: unsupported, dependency: unsupported },
-    git: {
-      async pulls(projectKey, { signal }) {
-        const index = await loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", registry, signal, reuseSettledLive: true });
-        const seen = new Set<string>();
-        return index.threads.flatMap(row => row.federation || row.projectKey !== projectKey ? [] :
-          (row.prs ?? []).flatMap(({ org, repo, number, title }) => {
-            const id = JSON.stringify([org, repo, number]);
-            if (seen.has(id)) return [];
-            seen.add(id);
-            return [{ org, repo, number, title: title ?? "" }];
-          }));
-      },
-      preflight: unsupported, heldWakes: unsupported, drift: unsupported,
-      plan: unsupported, commits: unsupported, diff: unsupported, lock: unsupported, detach: unsupported,
-      autoDispatch: unsupported, cancelDispatch: unsupported, dispatch: unsupported, watch: unsupported,
-      automation: unsupported, resolveWake: unsupported, squashMerge: unsupported, expectBranch: unsupported,
-      retainDrift: unsupported, switchBranch: unsupported, draft: unsupported, commitPush: unsupported,
-      handoff: unsupported, newWorktree: unsupported, recreate: unsupported, moveMain: unsupported,
-      remove: unsupported },
+    git,
     streams: { open: unsupported, close: unsupported },
     todos: {
       async reviews(scope) {
@@ -1027,7 +1119,31 @@ function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"]
     handoff: { prepare: unsupported, send: unsupported, import: unsupported },
     messaging: { supportsPdf: unsupported, destinations: unsupported, binding: unsupported, deliver: unsupported,
       upload },
-    factory: { items: unsupported, pulls: unsupported, policies: unsupported, step: unsupported,
+    factory: {
+      async items(projectKey, { authenticatedOrigin }) {
+        const repository = await project(projectKey, authenticatedOrigin);
+        const result = await desktop.factoryPeer()?.readPeerLocalItems({ repositoryKeys: [repository] });
+        if (!result) throw new CommandError(E.ERR_INTERNAL);
+        if (result.truncated) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+        return result.items.flatMap(row => {
+          if (row.peer || row.projectKey !== projectKey) return [];
+          const step = row.run?.running?.stepId ?? row.run?.failed?.stepId
+            ?? row.plan.find(p => p.status === "current" || p.status === "blocked")?.step.id;
+          return step ? [{ projectKey, runId: row.key, step, generation: BigInt(row.run?.updatedAt ?? row.lastActivityAt) }] : [];
+        });
+      },
+      async pulls(key, caller) {
+        await project(key, caller.authenticatedOrigin);
+        return git.pulls(key, caller);
+      },
+      async policies(key, { authenticatedOrigin }) {
+        const repository = await project(key, authenticatedOrigin);
+        const result = await desktop.factoryPeer()?.readPeerPolicies?.({ repositoryKeys: [repository] });
+        if (!result) throw new CommandError(E.ERR_INTERNAL);
+        return result.policies.filter(p => p.ownerProjectKey === key)
+          .map(p => ({ enabled: p.effectiveMode !== "off", version: JSON.stringify(p) }));
+      },
+      step: unsupported,
       openPr: unsupported, continuation: unsupported, autopilot: unsupported, refinery: unsupported },
     research: { snapshot: unsupported, changes: unsupported, events: unsupported, search: unsupported,
       item: unsupported, harnessStatus: unsupported, harnessCheck: unsupported,
@@ -1040,26 +1156,8 @@ function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"]
       work: unsupported, prepare: unsupported, withdraw: unsupported, update: unsupported, start: unsupported,
       reconcile: unsupported },
     checkout: {
-      async discover({ authenticatedOrigin, signal, callerNamespace }) {
-        // The catalog without a subject belongs only to the peer operator.
-        if (callerNamespace !== undefined) throw new CommandError(E.ERR_SCOPE_DENIED);
-        const rows: { resourceId: string; displayName: string }[] = [];
-        let generation: string | undefined;
-        do {
-          signal.throwIfAborted();
-          const page = await desktop.checkoutCatalog(authenticatedOrigin, rows.length);
-          if (!page || typeof page !== "object" || !("version" in page) || page.version !== 1
-            || !("views" in page) || !Array.isArray(page.views) || !("more" in page) || typeof page.more !== "boolean"
-            || !("generation" in page) || typeof page.generation !== "string"
-            || (generation !== undefined && generation !== page.generation)
-            || (page.more && !page.views.length)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-          generation = page.generation;
-          for (const { resource } of page.views) {
-            rows.push({ resourceId: resource.resourceId, displayName: resource.displayName });
-          }
-          if (!page.more) return rows;
-        } while (rows.length < 200);
-        throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+      async discover(caller) {
+        return (await checkoutViews(desktop, caller)).map(({ resource }) => resource);
       },
       status: unsupported, request: unsupported, extend: unsupported,
       release: unsupported, cancel: unsupported, delegate: unsupported },

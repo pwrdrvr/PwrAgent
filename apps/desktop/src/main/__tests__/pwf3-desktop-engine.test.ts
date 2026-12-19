@@ -95,7 +95,7 @@ async function network(routed: boolean, queued = false, factoryGrant?: boolean) 
         { inputTokens: 3, outputTokens: 4, totalCostMicros: 5 }, { inputTokens: 7, outputTokens: 8, totalCostMicros: 9 },
       ] }) },
       checkoutCatalog: (viewer: string, offset: number) => ({
-        version: 1, generation: "v1", more: offset === 0, views: [{ resource: { resourceId: viewer + offset, displayName: "CPU" } }],
+        version: 1, generation: "v1", more: offset === 0, views: [{ resource: { resourceId: viewer + offset, displayName: "CPU", allocations: [] } }],
       }),
       questions: {
         list: () => ({ questions: [{ ...thread, messageId: "q", createdAt: 10, questions: [{ title: "Continue?" }] }] }),
@@ -105,7 +105,12 @@ async function network(routed: boolean, queued = false, factoryGrant?: boolean) 
         scheduled: [], earlier: [] } }),
       reviews: { listReviews: () => ({ reviews: [{ ...thread, id: "r", updatedAt: 1, status: "open" }] }) },
       research: { listMathosSwarms: async () => ({ ok: true, swarms: [{ session: "s", swarm: "alpha" }] }) },
-      factoryProjects: async () => ({ projects: [{ ownerProjectKey: "pr", label: "Example" }] }),
+      factoryProjects: async () => ({ projects: [{ ownerProjectKey: "pr", label: "Example", repositoryKey: "github.com/a/b" }] }),
+      factoryPeer: () => ({
+        readPeerLocalItems: async () => ({ items: [{ projectKey: "pr", key: "thread:codex:t", lastActivityAt: 5,
+          plan: [{ step: { id: "review" }, status: "current" }] }] }),
+        readPeerPolicies: async () => ({ policies: [{ ownerProjectKey: "pr", effectiveMode: "observe" }] }),
+      }),
       messagingPlatforms: async () => [{ platform: "slack", health: "connected", changedAt: 12 }],
       recents: { listModelSettingsRecents: () => [{ backend: "codex", model: "model" }] },
       projects: {
@@ -482,40 +487,49 @@ it.each([false, true])("preserves typed desktop projections and lease identity (
   for (const method of ["federation.envelope", "backend.readThread", "blob_chunk"]) expect(emissions[method]).toBeUndefined();
 });
 
-// Publisher replay contract only. The four list queries do not yet carry atomic snapshots.
-it.each([false, true])("replays authorized changes from preinstalled owner feeds (gateway %s)", async routed => {
-  const { owner, gateway, client, last, legacy } = await network(routed);
-  owner.caps.push("agent_notifications", "operator_requests", "factory_federation_v2");
+it.each([false, true])("replays changes from production atomic owner reads (gateway %s)", async routed => {
+  const { owner, gateway, client, legacy } = await network(routed);
+  owner.caps.push("agent_notifications", "operator_requests", "pending_request_control", "factory_federation_v2");
   gateway?.caps.push("factory_federation_v2");
   const { publisher } = owner.engine;
   const changes = vi.fn();
   const failed = vi.fn();
-  const signal = last.server.signal;
-  const feeds = [
-    publisher.operator("viewer", signal), publisher.notifications("viewer", signal),
-    publisher.factory("viewer", "project", signal), publisher.checkout("viewer", "cpu", signal),
-  ];
+  const install = vi.fn();
+  const inventory = vi.spyOn(navigation, "loadLocalNavigationQueryIndex").mockResolvedValue({ threads: [] } as never);
+  onTestFinished(() => inventory.mockRestore());
   const interests = [{ topic: "operator" }, { topic: "notifications" },
-    { topic: "factory", projectKey: "project" }, { topic: "checkout", resourceId: "cpu" }] as const;
-  const subscriptions = interests.map((interest, i) =>
-    client.subscribeChanges(interest, async () => feeds[i].cursor(), changes, failed));
+    { topic: "factory", projectKey: "pr" }, { topic: "checkout", resourceId: "viewer0" }] as const;
+  const race = vi.spyOn(owner.desktop, "notices");
+  const original = owner.desktop.notices;
+  race.mockImplementationOnce(async (...args) => {
+    publisher.notificationsChanged(undefined, thread);
+    return original(...args);
+  });
+  await expect(client.read({ tag: "notifications.state", selector: { owner: "owner" } }))
+    .rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  const subscriptions = interests.map(interest =>
+    client.subscribeChanges(interest, install, changes, failed));
   await Promise.all(subscriptions.map(sub => sub.resume()));
   const flush = () => new Promise<void>(resolve => setImmediate(resolve));
   await flush();
+  expect(install).toHaveBeenCalledTimes(4);
+  expect(install).toHaveBeenCalledWith(expect.objectContaining({ items: [expect.objectContaining({ requestId: "q" })] }));
+  expect(install).toHaveBeenCalledWith(expect.objectContaining({ items: [expect.objectContaining({ requestId: "n" })] }));
+  expect(install).toHaveBeenCalledWith(expect.objectContaining({ resource: { id: "viewer0", name: "CPU" } }));
+  expect(install).toHaveBeenCalledWith(expect.objectContaining({ items: [expect.objectContaining({ step: "review" })] }));
   publisher.operatorChanged(undefined, "seen", thread);
   publisher.notificationsChanged(undefined, thread);
   publisher.factoryChanged(undefined, "other", "policies");
-  publisher.factoryChanged(undefined, "project", "items");
-  publisher.checkoutChanged(undefined, "cpu", "discovery");
+  publisher.factoryChanged(undefined, "pr", "items");
+  publisher.checkoutRevision();
   await flush();
-  expect(changes.mock.calls.map(([event]) => event.kind).sort()).toEqual(["discovery", "items", "seen", "updated"]);
+  expect(changes.mock.calls.map(([event]) => event.kind).sort()).toEqual(["items", "seen", "status", "updated"]);
   expect(failed).not.toHaveBeenCalled();
   owner.caps.splice(owner.caps.indexOf("agent_notifications"), 1);
   publisher.notificationsChanged(undefined, thread);
   await flush();
   expect(changes).toHaveBeenCalledTimes(4);
   for (const sub of subscriptions) sub.suspend();
-  for (const feed of feeds) feed.close();
   expect(legacy).not.toHaveBeenCalled();
 });
 

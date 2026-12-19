@@ -80,6 +80,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
   const feeds = new Map<string, Feed>();
   let disposed = false;
 
+  const checkoutScopes = new Map<string, number>();
   const interests = new Map<string, Map<string, Set<Feed>>>();
   function index(topic: string, viewer: string, feed: Feed) {
     let viewers = interests.get(topic);
@@ -143,6 +144,12 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       if (feeds.get(id)?.close !== close) return;
       signal.removeEventListener("abort", close);
       if (unindex) unindex();
+      if (target.topic === "checkout") {
+        const { resourceId } = target.scope;
+        const remaining = checkoutScopes.get(resourceId)! - 1;
+        if (remaining) checkoutScopes.set(resourceId, remaining);
+        else checkoutScopes.delete(resourceId);
+      }
       feeds.delete(id);
       if (feed.capture) {
         const group = captures.get(viewer);
@@ -167,6 +174,10 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         throw error;
       }
     } };
+    if (target.topic === "checkout") {
+      const { resourceId } = target.scope;
+      checkoutScopes.set(resourceId, (checkoutScopes.get(resourceId) ?? 0) + 1);
+    }
     feeds.set(id, feed);
     const unindex = topic && index(topic, viewer, feed);
     signal.addEventListener("abort", close, { once: true });
@@ -514,6 +525,11 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     notificationsChanged,
     factoryChanged,
     checkoutChanged,
+    checkoutRevision() {
+      // The authority emits a catalog revision. Invalidate only live
+      // projections, with no resource data in the marker.
+      for (const id of checkoutScopes.keys()) checkoutChanged(undefined, id, "status");
+    },
     command(viewer: string, lookup: Lookup, signal: AbortSignal, read: (viewer: string, lookup: Lookup) => Receipt) {
       signal.throwIfAborted();
       if (!viewer || viewer === owner || lookup.owner !== owner || !authorized(viewer, { topic: "command", scope: lookup })) {

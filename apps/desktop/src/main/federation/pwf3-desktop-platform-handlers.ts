@@ -306,7 +306,7 @@ function status({ id, status, version }: Status) {
   return { id, status, revision: revision([id, status, version]) };
 }
 
-function policy({ enabled, version }: Policy) {
+export function policy({ enabled, version }: Policy) {
   return { enabled, revision: revision([enabled, version]) };
 }
 
@@ -347,7 +347,7 @@ async function terminalSnapshot(d: DesktopPlatformServices, viewer: string, sess
   return { session: { sessionId, lease, columns: cols, rows, outputSeq }, screen, reset: last !== outputSeq };
 }
 
-function boundedBody(value: string) {
+export function boundedBody(value: string) {
   const limit = 32768;
   if (Buffer.byteLength(value) <= limit) return value;
   let end = 0;
@@ -360,7 +360,7 @@ function boundedBody(value: string) {
   return value.slice(0, end);
 }
 
-function operatorText({ method, params }: ListOperatorRequestsResponse["serverRequests"][number]["notification"]) {
+export function operatorText({ method, params }: ListOperatorRequestsResponse["serverRequests"][number]["notification"]) {
   const lines = params.prompt ? [params.prompt] : [];
   if (method === "mcpServer/elicitation/request" && typeof params.message === "string" && params.message !== params.prompt) {
     lines.push(params.message);

@@ -135,9 +135,11 @@ export async function initializeResourceCheckouts(
   federation.setResourceCheckoutHandler((source, request) => runtime?.receivePeer(source, request));
   const authority = runtime;
   federation.setFactoryCpuHandler((source, request) => authority.receiveFactoryCpu(source, request));
-  unsubscribe = federation.onPeerStatusChanged((instanceId, status) => {
+  const stopRevisions = authority.subscribe(() => federation.resourceCheckoutRevision());
+  const stopPeers = federation.onPeerStatusChanged((instanceId, status) => {
     void runtime?.refreshPeers({ instanceId, connected: status === "connected" });
   });
+  unsubscribe = () => { stopRevisions(); stopPeers(); };
   void runtime.refreshPeers();
   return runtime;
 }
