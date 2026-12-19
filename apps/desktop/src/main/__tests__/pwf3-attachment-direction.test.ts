@@ -4,6 +4,7 @@ import { Session, type Options } from "@pwragent/federation/pwf3-transport/sessi
 import type { FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 import { PWF3_THREADS_CORE, Pwf3GrantScope } from "@pwragent/shared/contracts/pwf3";
 import { FederationRouter } from "../federation/federation-router";
+import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { EnvelopeLink } from "../federation/pwf3-envelope";
 
 const read = Pwf3GrantScope.SCOPE_NAV_READ;
@@ -54,13 +55,56 @@ async function pair(dialerReceives: bigint, listenerReceives: bigint) {
       },
     }, options, local === dialer ? peer : undefined);
     onTestFinished(() => session.close());
-    return { session, ready: ready.promise, received, get connection() { return link.client; } };
+    return {
+      session, ready: ready.promise, received,
+      get connection() { return link.client; },
+      revokeBlobWrite() {
+        peer.scopes = read;
+        session.refresh();
+      },
+    };
   }
   const server = endpoint(listener, dialer, listenerReceives, (): Session => client.session);
   const client = endpoint(dialer, listener, dialerReceives, () => server.session);
   await Promise.all([client.ready, server.ready]);
   return { client, server };
 }
+
+it.each([
+  ["direct", write, read],
+  ["direct", read, write],
+  ["routed", write, read],
+  ["routed", read, write],
+] as const)("attachment preflight on a %s route with local grant %s and hop grant %s", async (route, local, hop) => {
+  const { client } = await pair(local, hop);
+  const router = new FederationRouter({ localInstanceId: "dialer" });
+  router.registerConnection({
+    ...client.connection, peerId: "listener", wireVersion: 3, capabilities: ["turn_input_blobs", "gateway_relay"],
+  });
+  const runtime = new DesktopFederationRuntime();
+  Object.assign(runtime, {
+    router, localInstanceId: "dialer", gatewayInstanceId: "other",
+    remotePeerRoutes: new Map([["behind-listener", "listener"]]),
+    store: () => ({ getPeer: () => undefined }),
+  });
+  const preflight = () => runtime.requireThreadFileRoute(route === "direct" ? "listener" : "behind-listener");
+  if (hop === write) expect(preflight).not.toThrow();
+  else expect(preflight).toThrow(/blob write/);
+});
+
+it("refuses attachment preflight without a router, route or authenticated file policy", () => {
+  const runtime = new DesktopFederationRuntime();
+  Object.assign(runtime, {
+    localInstanceId: "dialer", gatewayInstanceId: "other", store: () => ({ getPeer: () => undefined }),
+  });
+  const preflight = () => runtime.requireThreadFileRoute("owner");
+  expect(preflight).toThrow(/blob write/);
+  const router = new FederationRouter({ localInstanceId: "dialer" });
+  Object.assign(runtime, { router });
+  expect(preflight).toThrow(/blob write/);
+  router.registerConnection({ peerId: "owner", capabilities: ["turn_input_blobs"], sendEnvelope() {} });
+  expect(preflight).toThrow(/blob write/);
+});
 
 it.each([
   ["dialer", write, read],
@@ -138,6 +182,68 @@ it.each([
     expect(result.status).toBe(status);
   }
   expect(sent).toEqual(status === "relayed" ? [blob, turn].map(item => ({ ...item, hopCount: 1 })) : []);
+});
+
+it.each(["original", "replaced"])("reports a queued relay's lost write grant only to the original session (%s)", async source => {
+  const { server, client } = await pair(write, write);
+  const replies: FederationProtocolEnvelope[] = [];
+  const events: string[] = [];
+  const router = new FederationRouter({ localInstanceId: "listener", auditRefusal: () => events.push("audit") });
+  const registerSource = () => router.registerConnection({
+    peerId: "source", wireVersion: 3, capabilities: ["gateway_relay", "turn_input_blobs"],
+    pwf3ThreadFiles: { canReceive: () => true, canSend: () => false },
+    sendEnvelope: item => { events.push("reply"); replies.push(item); },
+  });
+  registerSource();
+  router.registerConnection({ ...server.connection, peerId: "dialer", wireVersion: 3 });
+  const { turn } = attachments("source", "dialer");
+  const plain = { ...turn, sourceInstanceId: "listener", params: { input: [] } };
+  const first = { ...plain, id: "first" };
+  const last = { ...plain, id: "last" };
+  // Hold the queue behind a real envelope ACK. The next hop renews its grant
+  // after relay selection but before the attachment can reach the wire.
+  const prior = server.connection.sendEnvelopeWithBackpressure!(first);
+  const relay = router.routeEnvelope({ sourcePeerId: "source", envelope: turn });
+  if (source === "replaced") registerSource();
+  client.revokeBlobWrite();
+  await Promise.all([prior, relay, server.connection.sendEnvelopeWithBackpressure!(last)]);
+  expect(server.session.receiveScopes).toBe(write);
+  expect(server.session.peerReceiveScopes).toBe(read);
+  expect(client.received).toEqual([first, last]);
+  if (source === "replaced") {
+    expect(replies).toEqual([]);
+    return;
+  }
+  expect(replies).toMatchObject([{
+    kind: "error", requestId: turn.id, sourceInstanceId: "listener", targetInstanceId: "source",
+    error: { code: "capability_denied" },
+  }]);
+  expect(events).toEqual(["audit", "reply"]);
+});
+
+it("does not turn an unrelated relay send failure into a grant refusal", async () => {
+  const router = new FederationRouter({ localInstanceId: "gateway" });
+  const replies: FederationProtocolEnvelope[] = [];
+  const watched: FederationProtocolEnvelope[] = [];
+  const policy = { canReceive: () => true, canSend: () => true };
+  router.registerConnection({
+    peerId: "source", wireVersion: 3, capabilities: ["gateway_relay", "turn_input_blobs"],
+    pwf3ThreadFiles: policy, sendEnvelope: item => { replies.push(item); },
+  });
+  router.registerConnection({
+    peerId: "target", wireVersion: 3, capabilities: ["turn_input_blobs"], pwf3ThreadFiles: policy,
+    sendEnvelope: (item, hooks) => {
+      if (hooks?.onSendError) watched.push(item);
+      hooks?.onSendError?.(new Error("link unavailable"));
+    },
+  });
+  const { turn, blob } = attachments("source", "target");
+  await router.routeEnvelope({ sourcePeerId: "source", envelope: turn });
+  await router.routeEnvelope({ sourcePeerId: "source", envelope: { ...turn, params: { input: [] } } });
+  await router.routeEnvelope({ sourcePeerId: "source", envelope: blob });
+  await router.routeEnvelope({ envelope: { ...turn, sourceInstanceId: "gateway" } });
+  expect(watched).toEqual([{ ...turn, hopCount: 1 }]);
+  expect(replies).toEqual([]);
 });
 
 it("requires live THREADS_CORE v2 and turn input support even when another capability grants blob write", () => {

@@ -26,6 +26,9 @@ export function carriesThreadFiles(envelope: FederationProtocolEnvelope): boolea
 
 const threadFilesDenied = "Thread files require PWF3 THREADS_CORE v2 and blob write on every hop.";
 
+/** The attachment was refused before dispatch, so the request did not reach the next hop. */
+export class ThreadFileGrantLost extends Error {}
+
 /** Live grants relative to this endpoint, independent of which peer dialed. */
 export interface Pwf3ThreadFilePolicy {
   canReceive(): boolean;
@@ -519,8 +522,8 @@ export class FederationRouter {
       };
     }
 
+    const source = params.sourcePeerId ? this.connections.get(params.sourcePeerId) : undefined;
     if (params.sourcePeerId) {
-      const source = this.connections.get(params.sourcePeerId);
       const containedReply = this.options.peerRole?.(params.sourcePeerId) === "contained"
         && ["response", "error", "notification"].includes(params.envelope.kind);
       if (!containedReply && !source?.capabilities.includes("gateway_relay")) {
@@ -565,7 +568,8 @@ export class FederationRouter {
       this.replyToSource(params, failure);
       return { status: "rejected", code: failure.error.code, message: failure.error.message };
     }
-    if (carriesThreadFiles(params.envelope) && !target.pwf3ThreadFiles?.canSend()) return this.refuseThreadFiles(params);
+    const threadFiles = carriesThreadFiles(params.envelope);
+    if (threadFiles && !target.pwf3ThreadFiles?.canSend()) return this.refuseThreadFiles(params);
     const relayed = { ...params.envelope, hopCount: hopCount + 1 };
     if (relayed.kind === "blob_chunk" && target.streamBarrier && params.forwardBlob) {
       await params.forwardBlob(target.peerId, relayed);
@@ -592,7 +596,19 @@ export class FederationRouter {
         // requests, replies and heartbeats never join the bulk queue.
         await this.relayBlobTails.get(key);
       }
-      target.sendEnvelope(relayed);
+      if (source && threadFiles && relayed.kind === "request") {
+        // The next hop can narrow its grant while this request waits to be written.
+        // Never send the late refusal to a replacement session for the same peer.
+        target.sendEnvelope(relayed, {
+          onSendError: (error) => {
+            if (error instanceof ThreadFileGrantLost && this.connections.get(source.peerId) === source) {
+              this.refuseThreadFiles(params);
+            }
+          },
+        });
+      } else {
+        target.sendEnvelope(relayed);
+      }
     }
     return { status: "relayed", targetInstanceId };
   }

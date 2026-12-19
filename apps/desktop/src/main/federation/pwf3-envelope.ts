@@ -5,15 +5,13 @@ import { body, record, tuple, uint } from "@pwragent/federation/pwf3-navigation/
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { streamRpcItems } from "@pwragent/federation/pwf3-streams/bulk-blob";
 import { federationEnvelopeCodec as codec, type FederationClientWebSocketClient } from "./federation-transport";
-import { carriesThreadFiles } from "./federation-router";
+import { carriesThreadFiles, ThreadFileGrantLost } from "./federation-router";
 import { recordEnvelopeMethod, selectPwf3Method } from "./pwf3-telemetry";
 import type { CarrierConfig } from "./pwf3-carrier-host";
 
 type Callbacks = Parameters<NonNullable<CarrierConfig["adaptClient"]>>[1];
 const limit = 32 * 1024 * 1024;
 const chunk = 128 * 1024;
-
-class ThreadFileGrantLost extends Error {}
 
 class Parts {
   private readonly chunks: Buffer[] = [];
