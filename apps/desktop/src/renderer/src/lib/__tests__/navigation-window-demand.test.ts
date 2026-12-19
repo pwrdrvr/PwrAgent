@@ -341,3 +341,25 @@ it("filters Directories on the owner: the index, then each matching project's fl
   expect(buildNavigationWindowDemand({ ...base, browseMode: "inbox", directoryFilter: threadFilter }).get("directory-index")?.query)
     .toEqual({ kind: "directory-index" });
 });
+
+it("indexes selected and removed keys once when opening a large project list", () => {
+  let reads = 0;
+  const tracked = (keys: string[]) => new Proxy(keys, {
+    get(target, property, receiver) {
+      if (typeof property === "string" && /^\d+$/.test(property)) reads++;
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  const selected = directories.slice(-16).map(({ key }) => key);
+  const removed = directories.slice(-8).map(({ key }) => key);
+  const demand = buildNavigationWindowDemand({
+    ...base,
+    selectedDirectoryKeys: tracked(selected),
+    removedDirectoryKeys: tracked(removed),
+    expandedByKey: { "directory:0": true },
+  });
+  const pins = [...demand.keys()].filter((id) => id.startsWith("directory-pins:"));
+  // Surviving selections lead, in index order, then other expanded projects.
+  expect(pins).toEqual([...selected.slice(0, 8), "directory:0"].map((key) => `directory-pins:${key}`));
+  expect(reads).toBeLessThanOrEqual(2 * selected.length + removed.length);
+});

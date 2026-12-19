@@ -4684,6 +4684,7 @@ function DesktopAppShell(props: {
             creatingThread={navigation.creatingThread}
             pagedNavigation={navigation.pagedNavigation}
             pagesAwaitingRows={navigation.pagesAwaitingRows}
+            directoryIndexReady={navigation.directoryIndexReady}
             selectedThreadDirectoryKeys={navigation.pagedNavigation.selectedDirectoryKeys}
             directories={navigation.directories}
             error={navigation.error}
