@@ -267,7 +267,7 @@ function endpoint(id: NodeId, root: string, trace: Trace, services?: Pick<Federa
   const writes: Partial<OwnerCommands> = {
     async threadCreate(_target, input) {
       effects.push("create:" + input.backend);
-      return { state: "dispatched", result: thread };
+      return { state: "dispatched", result: { ...thread, executionMode: "default" } };
     },
     async turnStart(key, input, caller) {
       callers.push(caller);
@@ -874,7 +874,7 @@ it.each([false, true])("keeps a single owner through gateway loss (indirect firs
   await trace.measure("cold", 128 * KiB, async () => {
     await net.directory(true);
     const created = await client.send({ tag: "thread.create", target: { owner: "A" }, typedInput: { backend: "codex" } });
-    expect(created.result).toEqual(thread);
+    expect(created.result).toEqual({ ...thread, executionMode: "default" });
     await view.resume();
     await pty.open(size);
     await pty.resize({ ...terminal, cols: 120, rows: 30 });

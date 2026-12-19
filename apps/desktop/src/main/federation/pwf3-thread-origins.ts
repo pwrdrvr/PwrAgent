@@ -35,7 +35,7 @@ export class ThreadOrigins {
     this.peers.set(key, viewer);
   }
 
-  authorize(bridge: Pwf3NavigationBridge, request: FederationRequestEnvelope, capability?: string) {
+  authorize(bridge: Pwf3NavigationBridge, request: FederationRequestEnvelope, capability?: string, verifiedOrigin?: string) {
     if (!request.params || typeof request.params !== "object") return;
     const patch = request.params as Record<string, unknown>;
     if ("link_origin" in patch || "linkOriginId" in patch) throw new Error("Origin is owner assigned");
@@ -46,7 +46,7 @@ export class ThreadOrigins {
         if (!result || typeof result !== "object" || !("threadId" in result) || typeof result.threadId !== "string") {
           throw new Error("Missing created thread identity");
         }
-        const owner = bridge.spawn({}).link_origin;
+        const owner = verifiedOrigin ?? bridge.spawn({}).link_origin;
         if (!owner) return;
         this.stamp(owner, "backend" in result && typeof result.backend === "string" ? result.backend : backend, result.threadId);
       };
@@ -55,7 +55,12 @@ export class ThreadOrigins {
       "thread_parent_mutation_v1"].includes(capability)) return;
     const ids = Array.isArray(patch.threadIds) ? patch.threadIds : [patch.threadId];
     for (const id of ids) {
-      if (typeof id === "string") bridge.guard({ link_origin: this.get(backend, id) }, patch);
+      if (typeof id !== "string") continue;
+      const origin = this.get(backend, id);
+      // A routed native creation stores the authenticated endpoint. Only a
+      // relay verified by the owner can present that endpoint on this hop.
+      if (verifiedOrigin && origin === verifiedOrigin) continue;
+      bridge.guard({ link_origin: origin }, patch);
     }
   }
 }

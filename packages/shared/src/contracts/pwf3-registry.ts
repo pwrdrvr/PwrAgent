@@ -10,8 +10,8 @@ import {
 
 import { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import { QUEUED_DISPLAY_TEXT_MAX_RAW } from "../queued-display-text";
-import { selection, selectionRequest } from "./pwf3-selected-detail";
-import { backend as nativeBackend, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
+import { acpRuntime, runtime, selection, selectionRequest } from "./pwf3-selected-detail";
+import { backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
 
 export const CORE_NATIVE = 0x100n;
 export const PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
@@ -404,6 +404,14 @@ const launch = {
   ...creation, agent: opt(agent), mcpConnectionIds: opt(array(id, 100)), mcpProviderServersEnabled: opt(bool),
   codexSkillProfileId: opt(id),
 };
+const launchFailure = row({ message: body });
+const createdThread = {
+  threadId: id, backend: nativeBackend, executionMode: one("default", "auto", "full-access"),
+  pinnedRank: opt(id), autoPinFailure: opt(launchFailure), codexEnvironmentRuntime: opt(runtime),
+  codexEnvironmentStartupFailure: opt(row({
+    message: body, phase: one("setup", "action"), worktreeCleanupAvailable: bool,
+  })),
+};
 const launchSettings = row({
   backend: id, model: opt(id), ...launch, codexModelProviderId: opt(id), codexEnvironmentId: opt(id),
   codexEnvironmentActionId: opt(id), codexEnvironmentExecutionTarget: opt(id), tokenMiserEnabled: opt(bool),
@@ -719,12 +727,22 @@ function buildCommands() {
     "directory.archive": place(directory, changed),
     "directory.seen": place(directory, changed),
     "attention.release": place(ownerTarget, row({ lease: id })),
-    "thread.create": manage(ownerTarget, row({ backend: id, projectKey: opt(id), model: opt(id), title: opt(label), ...launch }), threadKey),
+    "thread.create": manage(ownerTarget, row({
+      backend: nativeBackend, projectKey: opt(text(4106, 1)), model: opt(id), title: opt(label), ...launch,
+      cwd: opt(text(4096, 1)), codexEnvironmentRuntime: opt(runtime), acpRuntime: opt(acpRuntime),
+    }), row({
+      ...createdThread, codexSkillProfile: opt(row({ profileId: id, profileName: label, hiddenSkills: array(label, 4096) })),
+      codexSkillProfilePersistenceFailure: opt(launchFailure),
+    })),
     "thread.fork": manage(threadKey, refine(row({
       turnId: opt(id), title: opt(label), ...creation, beforeTurnId: opt(id), deferGoalContinuation: opt(bool),
-      model: opt(id), modelProvider: opt(id), projectKey: opt(id), worktreeBranchMode: opt(one("attached", "detached")),
+      model: opt(id), modelProvider: opt(id), projectKey: opt(text(4106, 1)), worktreeBranchMode: opt(one("attached", "detached")),
       excludedWorktreePaths: opt(array(text(4096), 100)), codexEnvironmentSetupProgressKey: opt(id),
-    }), "single fork boundary", v => !v.turnId || !v.beforeTurnId), threadKey),
+      directoryPath: opt(text(4096, 1)), directoryKind: opt(one("directory", "workspace", "unlinked")), directoryLabel: opt(label),
+    }), "single fork boundary", v => !v.turnId || !v.beforeTurnId), row({
+      ...createdThread, sourceThreadId: id, workMode: one("local", "worktree"), linkedDirectory: opt(linkedDirectory),
+      gitBranch: opt(id), observedGitBranch: opt(id),
+    })),
     "thread.archive": manage(threadKey, changed),
     "thread.restore": manage(threadKey, changed),
     "thread.undoArchive": manage(threadKey, request),

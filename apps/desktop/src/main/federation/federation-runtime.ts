@@ -6040,7 +6040,9 @@ export class DesktopFederationRuntime {
         this.nextHopPeerId(targetInstanceId),
       authorizeRequest: (request, source, capability) => {
         const bridge = this.application?.navigation(source);
-        return bridge && this.application?.origins.authorize(bridge, request, capability);
+        const verifiedOrigin = source !== request.sourceInstanceId && this.authenticatesRelayedOrigin(request.sourceInstanceId, source)
+          ? request.sourceInstanceId : undefined;
+        return bridge && this.application?.origins.authorize(bridge, request, capability, verifiedOrigin);
       },
       methodCapabilities: {
         [FEDERATION_PEER_ROLE_METHOD]: "peer_roles_v1",

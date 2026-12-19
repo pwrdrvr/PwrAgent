@@ -128,7 +128,7 @@ async function network(routed: boolean, queued = false, factoryGrant?: boolean) 
         describeThreadMcpConnections: async () => ({ connections: [{ connectionId: "conn", displayName: "Local" }] }),
         accessAgentMemorySettings: async () => ({ content: "memory", revision: "rev" }),
         startThread: vi.fn(async () => ({ backend: "codex", threadId: "created", executionMode: "default" })),
-        forkThread: vi.fn(async () => ({ backend: "codex", threadId: "fork", executionMode: "default" })),
+        forkThread: vi.fn(async () => ({ backend: "codex", threadId: "fork", sourceThreadId: "created", executionMode: "default", workMode: "local" })),
         setThreadCheckoutHibernation: vi.fn(async () => ({ ...thread, keepAwake: true, hibernated: false })),
         setThreadTokenMiser: vi.fn(async () => thread),
         renameThread, submitTurn, onEvent: (fn: Listener) => { listeners.add(fn); return () => listeners.delete(fn); },
@@ -977,5 +977,17 @@ it.each([false, true])("admits isolated Factory work once at the owner and recov
   clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest("owner", submission)).digest("hex");
   await expect(backend.submitTurnRequest(submission)).rejects.toThrow();
   expect(submitTurn).toHaveBeenCalledTimes(1);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("routes desktop create and fork through native receipts (gateway %s)", async routed => {
+  const { owner, backend, legacy } = await network(routed);
+  const acpRuntime = { currentModelId: "model", configValues: { mode: "custom" } };
+  await expect(backend.startThread({ backend: "codex", executionMode: "auto", acpRuntime }))
+    .resolves.toEqual({ backend: "codex", threadId: "created", executionMode: "default" });
+  expect(owner.desktop.registry.startThread).toHaveBeenCalledWith(expect.objectContaining({ acpRuntime, executionMode: "auto" }));
+  await expect(backend.forkThread({ backend: "codex", sourceThreadId: "created", lastTurnId: "old" }))
+    .resolves.toEqual({ backend: "codex", sourceThreadId: "created", threadId: "fork", executionMode: "default", workMode: "local" });
+  expect(owner.desktop.registry.forkThread).toHaveBeenCalledWith(expect.objectContaining({ sourceThreadId: "created", lastTurnId: "old" }));
   expect(legacy).not.toHaveBeenCalled();
 });

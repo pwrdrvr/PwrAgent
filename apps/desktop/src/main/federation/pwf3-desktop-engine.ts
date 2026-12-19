@@ -29,7 +29,7 @@ import type { HistorySegment, HistoryWindow } from "../app-server/pwf3-history-p
 import { parseRemoteProjectRequest } from "./remote-project-input";
 import { FederationRemoteBackendClient, type DesktopCommand } from "./federation-backend-bridge";
 import { federationReadThreadDedupKey } from "./federation-thread-read";
-import { pickFederatedStartTurnIngress } from "./federation-turn-ingress";
+import { pickFederatedForkThreadIngress, pickFederatedStartThreadIngress, pickFederatedStartTurnIngress } from "./federation-turn-ingress";
 import { prepareDesktopTurnInput } from "./federation-turn-input-attachments";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { queueRow } from "../app-server/pwf3-owner-projections";
@@ -325,7 +325,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       ...ports, ...handlers, owner, capabilities,
       store: observe(desktop.store ?? createPwf3CommandReceiptStore()),
       allowExecutionOverrides(context, request) {
-        if (request.tag !== "turn.start" || !("typedInput" in request)) return false;
+        if (!("typedInput" in request)) return false;
+        if (request.tag === "thread.create" || request.tag === "thread.fork") {
+          const { executionMode, approvalPolicy, sandbox } = request.typedInput;
+          return !context.callerNamespace && executionMode !== "full-access" && !approvalPolicy && !sandbox
+            && capabilities(context.authenticatedOrigin).includes("turn_control");
+        }
+        if (request.tag !== "turn.start") return false;
         const { executionMode, sandbox, approvalPolicy, boundedStart } = request.typedInput;
         if (boundedStart) return !!(context.grants & Pwf3GrantScope.SCOPE_FACTORY_OPERATE)
           && capabilities(context.authenticatedOrigin).includes("factory_federation_v2")
@@ -349,6 +355,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if ("backend" in target && (typeof target.backend !== "string" || !isAppServerBackendKind(target.backend))) return false;
         if ("thread" in target && (!target.thread || typeof target.thread !== "object" || !("backend" in target.thread)
           || typeof target.thread.backend !== "string" || !isAppServerBackendKind(target.thread.backend))) return false;
+        if ((request.tag === "thread.create" || request.tag === "thread.fork") && "typedInput" in request) {
+          const input = request.typedInput;
+          if (input.parentThreadInstanceId && input.parentThreadInstanceId !== viewer) return false;
+          const path = request.tag === "thread.create" ? request.typedInput.cwd : request.typedInput.directoryPath;
+          if (path && (!isAbsolute(path) || !checkHostFilePathSafety(path).ok
+            || !capabilities(viewer).includes("remote_project_management_v1"))) return false;
+        }
         if ("target" in request && (request.tag.startsWith("turn.") || request.tag.startsWith("queue.")
           || request.tag === "thread.fork" || request.tag === "agent.stop" || request.tag === "thread.rename"
           || request.tag === "thread.lock" || request.tag === "thread.tokenMiser" || request.tag === "thread.model"
@@ -1574,6 +1587,34 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     });
     if (receipt.outcome !== "completed") throw new Error("Job monitor setting was not confirmed.");
     return { threadId, enabled };
+  }
+
+  override async startThread(request: Input<"startThread">): ReturnType<Backend["startThread"]> {
+    const client = this.native();
+    if (!client) return super.startThread(request);
+    const { directoryKey, ...settings } = pickFederatedStartThreadIngress(request);
+    const receipt = await client.command({
+      ...admission(client), tag: "thread.create", target: { owner: client.peer },
+      typedInput: { ...settings, ...(directoryKey !== undefined && { projectKey: directoryKey }) },
+    }, AbortSignal.timeout(600000));
+    if (receipt.tag !== "thread.create" || receipt.outcome !== "completed" || !receipt.result) {
+      throw new Error("Thread creation was not confirmed.");
+    }
+    return receipt.result;
+  }
+
+  override async forkThread(request: Input<"forkThread">): ReturnType<Backend["forkThread"]> {
+    const client = this.native();
+    if (!client) return super.forkThread(request);
+    const { backend, sourceThreadId, lastTurnId, ...settings } = pickFederatedForkThreadIngress(request);
+    const receipt = await client.command({
+      ...admission(client), tag: "thread.fork", target: { backend, threadId: sourceThreadId },
+      typedInput: { ...settings, ...(lastTurnId !== undefined && { turnId: lastTurnId }) },
+    }, AbortSignal.timeout(600000));
+    if (receipt.tag !== "thread.fork" || receipt.outcome !== "completed" || !receipt.result) {
+      throw new Error("Fork was not confirmed.");
+    }
+    return receipt.result;
   }
 
   override async setThreadPin(request: Input<"setThreadPin">) {

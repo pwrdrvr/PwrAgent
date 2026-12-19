@@ -466,6 +466,20 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
   };
 }
 
+// Desktop services can explicitly set optional fields to undefined. Wire
+// structs require omission, and must still reject undeclared fields.
+function launchResult<T extends object>(result: T): T {
+  const copy = structuredClone(result);
+  function omit(value: object) {
+    for (const [key, field] of Object.entries(value)) {
+      if (field === undefined) Reflect.deleteProperty(value, key);
+      else if (field && typeof field === "object") omit(field);
+    }
+  }
+  omit(copy);
+  return copy;
+}
+
 function registryWrites(registry: Registry, options: DesktopDomainOptions,
   update: DomainDispatcher["receipts"]["update"]): Partial<OwnerCommands> {
   const track = queueProgress(registry, update);
@@ -484,14 +498,15 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
     return options.input(context, target, message.input, message.resources);
   }
   return {
-    async threadCreate(_, { backend, projectKey, title, ...settings }, context) {
+    async threadCreate(_, { backend, projectKey, title, cwd, ...settings }, context) {
       if (!isAppServerBackendKind(backend)) return failed;
-      let cwd: string | undefined;
+      if (cwd !== undefined && !isAbsolute(cwd)) return failed;
       if (projectKey !== undefined) {
         const observation = await options.inventory?.(context.authenticatedOrigin, new AbortController().signal);
         const project = observation?.index.directories.find(dir => dir.key === projectKey);
         if (!project?.path || !isAbsolute(project.path) || project.localAvailability === "unconfigured"
           || project.kind === "unlinked") return failed;
+        if (cwd && cwd !== project.path) return failed;
         cwd = project.path;
       }
       if (!options.stampOrigin) return failed;
@@ -499,7 +514,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       const result = { backend: created.backend, threadId: created.threadId };
       options.stampOrigin(context.authenticatedOrigin, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
-      return { ...completed, result };
+      return { ...completed, result: launchResult(created) };
     },
     async threadFork(thread, { turnId, title, projectKey, ...settings }, context) {
       if (!options.stampOrigin) return failed;
@@ -508,6 +523,8 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       ))?.index.directories.find(dir => dir.key === projectKey);
       if (projectKey !== undefined && (!project?.path || !isAbsolute(project.path)
         || project.localAvailability === "unconfigured" || project.kind === "unlinked")) return failed;
+      if (settings.directoryPath && (!isAbsolute(settings.directoryPath)
+        || (project && project.path !== settings.directoryPath))) return failed;
       const fork = await registry.forkThread({
         ...settings, ...(project && { directoryKind: project.kind, directoryLabel: project.label, directoryPath: project.path }),
         backend: local(thread).backend, sourceThreadId: thread.threadId, lastTurnId: turnId,
@@ -515,7 +532,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       const result = { backend: fork.backend, threadId: fork.threadId };
       options.stampOrigin(context.authenticatedOrigin, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
-      return { ...completed, result };
+      return { ...completed, result: launchResult(fork) };
     },
     async threadRename(thread, { title, expectedName }) {
       await registry.renameThread({ ...local(thread), name: title, ...(expectedName !== undefined && { expectedName }) });
