@@ -324,7 +324,7 @@ export function desktopLaunchpadInput(resources: Pick<ResourceRpc, "redeemLaunch
 // Convert only after the owner has verified the whole batch. Keep binary
 // data on Lane 5 until this local AppServer boundary.
 export function desktopTurnInput(resources: Pick<ResourceRpc, "redeemTurn">, session: Ingress) {
-  return async ({ authenticatedOrigin }: { authenticatedOrigin: string }, target: ThreadKey, text: string,
+  return async ({ authenticatedOrigin }: { authenticatedOrigin: string }, target: ThreadKey | string, text: string,
     refs: ResourceRef[]): Promise<AppServerTurnInputItem[]> => {
     const link = session(authenticatedOrigin);
     if (!link) fail();

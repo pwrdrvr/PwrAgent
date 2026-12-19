@@ -35,7 +35,7 @@ export class BlobBridge {
   private readonly cancelled = new WeakMap<Session, Set<number>>();
   private readonly outgoing = new WeakMap<Session, Map<number, Pending>>();
 
-  constructor(private readonly open: (session: Session, streamId: number) => OpenStage) {}
+  constructor(private readonly open?: (session: Session, streamId: number) => OpenStage) {}
 
   readonly handle: Options["handle"] = async (frame, signal, session) => {
     const { streamId, frameType } = frame;
@@ -60,7 +60,9 @@ export class BlobBridge {
         return;
       }
       if (frameType !== 1 || streams.size >= 8) throw new Error("Invalid blob stream");
-      const receiver = new BlobReceiver((...args) => this.open(session, streamId)(...args));
+      const open = this.open;
+      if (!open) throw new Error("Unbound resource stream");
+      const receiver = new BlobReceiver((...args) => open(session, streamId)(...args));
       const abort = () => {
         streams.delete(streamId);
         void receiver.abort().catch(() => {});

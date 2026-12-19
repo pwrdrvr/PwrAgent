@@ -20,7 +20,7 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { OwnerContext, QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { DesktopOwnerStorage } from "../storage/desktop-overlay-store";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
-import { local, page, revision, type DesktopServices, type PlatformReads, type PlatformWrites } from "./pwf3-desktop-domain-adapter";
+import { local, page, revision, omitUndefinedFields, type DesktopServices, type PlatformReads, type PlatformWrites } from "./pwf3-desktop-domain-adapter";
 import { runReviewedTodoStart, type ReviewedTodoWorkflow } from "./pwf3-todo-start";
 import type { ChangeTarget, createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
 import type { FederationPtyService } from "./federation-pty-service";
@@ -77,6 +77,7 @@ export interface DesktopPlatformServices extends DesktopServices {
   launchpadConfig?(selector: Selector<"navigation.launchpad">, caller: Read): Promise<QueryResult<"navigation.launchpad">>;
   searchMetadata?(selector: Selector<"search.metadata">, caller: Read): Promise<QueryResult<"search.metadata">>;
   stampOrigin?(viewer: string, created: ThreadKey): void;
+  replaceQueuedMessage?: import("./federation-backend-bridge").FederationBackendOperations["replaceQueuedMessage"];
   launchpadInput?(caller: Write, dirId: string, text: string, refs: NonNullable<Input<"launchpad.materialize">["resources"]>):
     Promise<AppServerTurnInputItem[]>;
   filePush?(caller: Write, ref: Input<"file.push">["ref"]): Promise<Result<"file.push">>;
@@ -111,7 +112,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     detach: ThreadChange<"directory.detach">;
     materialize(request: Omit<Input<"launchpad.materialize">, "resources" | "messageOrigin"> & {
       dirId: string; messageOrigin?: AppServerThreadMessageOrigin; resolveInput?(): Promise<AppServerTurnInputItem[]>;
-    }, caller: Write): Promise<Thread | false>;
+    }, caller: Write): Promise<Result<"launchpad.materialize"> | false>;
     manage: BranchChange<"launchpad.manage">;
     available(dirId: string, caller: Read): Promise<boolean>;
   };
@@ -702,6 +703,18 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     threadCollapse: (t, i, c, w) => confirm(placement.collapse({ ...local(t), ...i }, { ...c, ...w })),
     turnRestart: (t, i, c, w) => confirm(turns.restart({ ...local(t), ...i }, { ...c, ...w })),
     queueEdit: (t, i, c) => editQueue(t, async () => {
+      if ("replacement" in i) {
+        const messageOrigin = authenticateMessageOrigin({ messageOrigin: i.replacement, sourceInstanceId: c.authenticatedOrigin });
+        if (!d.replaceQueuedMessage || messageOrigin?.kind !== "agent" || !messageOrigin.sourceThread) return failed;
+        const input = i.resources?.length ? await d.input(c, t, i.input, i.resources) : [{ type: "text" as const, text: i.input }];
+        // The agent replacement service checks the sender's ownership again after
+        // attachment resolution. It can assign a new FIFO entry and position.
+        const { backend, threadId, queueStatus, turnError, ...result } = await d.replaceQueuedMessage({
+          ...local(t), messageOrigin, input, queueEntryId: i.queueEntryId,
+        });
+        if (backend !== t.backend || threadId !== t.threadId || queueStatus !== "queued" || turnError) return failed;
+        return { ...completed, result: omitUndefinedFields(result) };
+      }
       if (!queued(t, i)) return failed;
       const items = i.resources?.length ? await d.input(c, t, i.input, i.resources) : [{ type: "text" as const, text: i.input }];
       if (!queued(t, i)) return failed;
@@ -827,9 +840,8 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
         ...(resources?.length && resolve && { resolveInput: () => resolve(caller, dirId, settings.input ?? "", resources) }),
       }, caller);
       if (!created) return failed;
-      const result = local(created);
-      d.stampOrigin(c.authenticatedOrigin, result);
-      return { ...completed, result };
+      d.stampOrigin(c.authenticatedOrigin, local(created));
+      return { ...completed, result: created };
     },
     launchpadManage: (t, i, c, w) => confirm(workspace.manage({ ...t, ...i }, { ...c, ...w })),
     filesRecord: (t, i, c, w) => confirm(d.files.record({ ...local(t), ...i }, { ...c, ...w })),

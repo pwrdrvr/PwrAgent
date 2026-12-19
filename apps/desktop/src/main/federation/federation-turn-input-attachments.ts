@@ -788,13 +788,14 @@ export async function prepareDesktopTurnInput(
     input: text.join("\n"),
     fingerprints: batch.map(({ meta }) => [meta.purpose, meta.name, meta.mediaType, meta.digest.toString("hex")]),
     async upload(rpc: Pick<import("./pwf3-resource-rpc").ResourceRpc, "prepare" | "upload" | "commit" | "status" | "releaseUpload">,
-      owner: string, thread: import("@pwragent/shared/contracts/pwf3-registry").ThreadKey) {
+      owner: string, thread: import("@pwragent/shared/contracts/pwf3-registry").ThreadKey | string) {
       const refs = [];
       try {
         // Keep every reservation abortable until the final upload succeeds.
         for (const { bytes, meta } of batch) {
           const { ref } = await rpc.prepare(owner, {
-            ...meta, target: { kind: "thread", thread }, direction: "upload", requestedLifetime: 600000n,
+            ...meta, target: typeof thread === "string" ? { kind: "project", projectKey: thread } : { kind: "thread", thread },
+            direction: "upload", requestedLifetime: 600000n,
           }, signal);
           refs.push(ref);
           if (ref.name !== meta.name || ref.mediaType !== meta.mediaType) throw new Error("Attachment identity changed.");

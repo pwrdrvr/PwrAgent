@@ -451,7 +451,7 @@ export class ResourceRpc {
     const target = request.target;
     if ((target.kind === "owner" && target.owner !== owner)
       || (request.purpose === "filePush" && target.kind !== "owner")
-      || (request.purpose === "threadFile" && target.kind !== "thread")
+      || (request.purpose === "threadFile" && target.kind === "owner")
       || (request.purpose === "turnInput" && target.kind === "owner")) fail();
     const upload = request.direction === "upload";
     if (request.purpose === "filePush" && !this.host.resources?.filePushEnabled?.(caller)) {
@@ -745,7 +745,8 @@ export class ResourceRpc {
     return (await this.redeemTurn(session, caller, target, refs, text)).prompt;
   }
 
-  async redeemTurn(session: Session, caller: string, target: ThreadKey, refs: ResourceRef[], text: string) {
+  async redeemTurn(session: Session, caller: string, target: ThreadKey | string, refs: ResourceRef[], text: string) {
+    const destination: Target = typeof target === "string" ? { kind: "project", projectKey: target } : { kind: "thread", thread: target };
     const check = () => {
       const from = session.peer!;
       if (this.disposed || session.signal.aborted || (session.profiles?.get(2) ?? 0) < 2 || !(session.receiveScopes & 512n)
@@ -766,7 +767,7 @@ export class ResourceRpc {
           const mimeType = ref.mediaType.trim().toLowerCase();
           if (!mimeType || mimeType === THREAD_FILE_MIME
             || (ref.length === 0n && MCP_RESOURCE_IMAGE_MIME_TYPES.has(mimeType))) fail(E.ERR_INVALID_REQUEST);
-          uploads.push(this.uploadReceipt(session, caller, { kind: "thread", thread: target }, "turnInput", ref));
+          uploads.push(this.uploadReceipt(session, caller, destination, "turnInput", ref));
           continue;
         }
         const entry = this.lookup(caller, ref);
@@ -774,7 +775,7 @@ export class ResourceRpc {
         if (entry.claim === "verifying") fail(E.ERR_CONFLICT);
         if (!file || entry.claim || entry.status.state !== "committed" || entry.ref.lifetime <= BigInt(Date.now())
           || ref.purpose !== "threadFile"
-          || !sameTarget(request.target, { kind: "thread", thread: target })) fail();
+          || !sameTarget(request.target, destination)) fail();
         entries.push({ entry, file });
       }
       // Reserve the whole batch before yielding. A competing claim must

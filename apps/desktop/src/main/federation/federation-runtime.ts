@@ -6560,10 +6560,6 @@ export class DesktopFederationRuntime {
               }
               return undefined;
             },
-            commit: async (sourcePeerId, envelope, forwardBlob) => {
-              const result = await router.routeEnvelope({ sourcePeerId, envelope, forwardBlob });
-              if (result.status === "rejected") throw new Error(result.message);
-            },
             connected: connection => this.registerGatewayConnection(connection),
             disconnected: connection => this.unregisterGatewayConnection(connection),
             callbacks: peerId => ({

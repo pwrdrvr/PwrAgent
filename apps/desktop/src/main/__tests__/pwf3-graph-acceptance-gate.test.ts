@@ -312,7 +312,6 @@ function endpoint(id: NodeId, root: string, trace: Trace, services?: Pick<Federa
       return services as FederationServices;
     },
     todos: async () => [], dependencies: async () => [],
-    async commit() { throw new Error("Legacy blob"); },
     resources: { inbox, download: async () => ({ bytes: preview, name: "file", mediaType: "text/plain" }) },
     pty: () => ({ open: attach, snapshot: attach, resize } as unknown as FederationPtyService), output,
     historySearch: () => ({

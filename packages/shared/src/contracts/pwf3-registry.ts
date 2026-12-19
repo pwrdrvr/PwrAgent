@@ -92,7 +92,7 @@ export const wireError = refine(row({
 
 export const threadKey = row({ threadId: id, backend: id });
 export type ThreadKey = Infer<typeof threadKey>;
-const project = row({ kind: lit("project"), projectKey: id });
+const project = row({ kind: lit("project"), projectKey: text(4106, 1) });
 const ownerTarget = row({ owner: peer });
 
 // Owner-authored change markers. Sensitive state stays behind the matching
@@ -108,7 +108,7 @@ export const subscriptionChanges = {
 export type SubscriptionChange = {
   [K in keyof typeof subscriptionChanges]: Infer<(typeof subscriptionChanges)[K]>
 };
-const directory = row({ dirId: id });
+const directory = row({ dirId: text(4106, 1) });
 const threadScope = row({ kind: lit("thread"), thread: threadKey });
 // A bare ThreadKey can contain any two strings, including ["project", "p"].
 // Keep the exact pair inside the thread variant wherever target types mix.
@@ -793,7 +793,13 @@ function buildCommands() {
     })),
     "turn.queue": submit(threadKey, row({ ...message, ...turnOptions }), row({ queueEntryId: id })),
     "turn.restart": operate(threadKey, row(expected)),
-    "queue.edit": operate(threadKey, row({ ...queued, ...message })),
+    "queue.edit": operate(threadKey, union(
+      row({ ...queued, ...message }), row({ queueEntryId: id, replacement: attribution, ...message }),
+    ), row({
+      turnId: id, queueEntryId: opt(id), position: opt(u32), sendPosition: opt(u32), queueEntryCreatedAt: opt(u53),
+      queueBlocker: opt(one("review_auto_fix", "earlier_turn", "active_turn", "held", "paused",
+        "provider_capacity", "dispatch_in_flight", "dispatch_suspended")),
+    })),
     "queue.cancel": operate(threadKey, row(queued)),
     "queue.release": operate(threadKey, row(queued)),
     "queue.reorder": operate(threadKey, row({ ...queued, position: u32 })),
@@ -840,12 +846,27 @@ function buildCommands() {
     "directory.attach": manage(threadKey, directory),
     "directory.detach": manage(threadKey, directory),
     "launchpad.materialize": manage(directory, row({
-      revision, operationId: opt(id), submittedAt: opt(u64), input: opt(body), resources: opt(resources),
-      launchpad: opt(launchSettings), agent: opt(agent), ...parent, messageOrigin: opt(attribution),
-      scheduledFor: opt(u64), releaseLaunchpadOnSubmit: opt(bool), codexEnvironmentSetupProgressKey: opt(id),
+      operationId: opt(id), submittedAt: opt(u53), input: opt(body), resources: opt(resources),
+      launchpad: opt(row({
+        backend: nativeBackend, directoryKind: one("directory", "workspace", "unlinked"), directoryLabel: label,
+        directoryPath: opt(text(4096)), createdAt: u53, updatedAt: u53, workMode: one("local", "worktree"),
+        executionMode: one("default", "auto"), agent: opt(agent), branchName: opt(id), acpRuntime: opt(acpRuntime),
+        model: opt(id), reasoningEffort: opt(id), fastMode: opt(bool), serviceTier: opt(id),
+        mcpConnectionIds: opt(array(id, 100)), mcpProviderServersEnabled: opt(bool),
+        cyberAccessProgram: opt(one("standard", "daybreakBlue", "daybreakRed")),
+        codexSkillProfileId: opt(id), clearSkillProfile: opt(lit(true)), codexModelProviderId: opt(id),
+        codexEnvironmentId: opt(id), codexEnvironmentActionId: opt(id), codexEnvironmentExecutionTarget: opt(one("local", "remote")),
+        messagingToolUpdateMode: opt(one("show_none", "show_less", "show_some", "show_more", "show_all")),
+        tokenMiserEnabled: opt(bool), prAutoDispatchEnabled: opt(bool), ...parent,
+      })), agent: opt(agent), ...parent, messageOrigin: opt(attribution), clearDeveloperInstructions: opt(lit(true)),
+      scheduledFor: opt(u53), releaseLaunchpadOnSubmit: opt(bool), codexEnvironmentSetupProgressKey: opt(id),
       codexEnvironmentSelector: opt(id), worktreeBase: opt(one("current_branch", "default_branch")),
       requiredWorkMode: opt(one("local", "worktree")), collaborationMode: opt(collaborationMode), reviewTarget: opt(reviewTarget),
-    }), threadKey),
+    }), row({
+      ...createdThread, workMode: one("local", "worktree"), linkedDirectory: opt(linkedDirectory), turnId: opt(id),
+      codexSkillProfile: opt(row({ profileId: id, profileName: label, hiddenSkills: array(label, 4096) })),
+      codexSkillProfilePersistenceFailure: opt(launchFailure), turnStartFailure: opt(row({ message: body, phase: one("turn", "review") })),
+    })),
     "launchpad.manage": manage(directory, row({ action: one("create", "cancel"), revision, operationId: opt(id) })),
     "files.record": manage(threadKey, row({ files: array(file, 100) })),
     "git.clone": writeGit(project, row({ repository: id, branch: opt(id) })),
@@ -978,11 +999,19 @@ export function dispatchHashInput(dispatch: Dispatch): DetCbor {
   });
 }
 
-export function commandSchemas<K extends CommandTag>(tag: K) {
+export function commandSchemas<K extends CommandTag>(tag: K):
+  ReturnType<typeof commandRecords<K, Command[K]["target"], Command[K]["input"], Command[K]["result"]>> {
   const spec: Command[K] = commands[tag];
   const target: Command[K]["target"] = spec.target;
   const input: Command[K]["input"] = spec.input;
   const result: Command[K]["result"] = spec.result;
+  return commandRecords(tag, target, input, result);
+}
+
+// Infer the common envelope independently of the growing command union.
+function commandRecords<K extends string, T extends Schema, I extends Schema, R extends Schema>(
+  tag: K, target: T, input: I, result: R,
+) {
   const identity = { tag: lit(tag), owner: peer, requestId: id };
   const callerScope = opt(id);
   const dispatch = row({

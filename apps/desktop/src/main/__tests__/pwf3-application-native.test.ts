@@ -80,7 +80,7 @@ async function network(routed: boolean, index: SearchIndex = async function* () 
         source: (id, via) => routes.get(id) === via ? grants.get(id) ?? capabilities : undefined,
       },
       callbacks: () => ({ onEnvelope: vi.fn() }), connected() {}, disconnected() {},
-      todos: async () => [], dependencies: async () => [], commit: async () => {},
+      todos: async () => [], dependencies: async () => [],
       permissions: () => ({ remoteShells: false, portForwarding: false, filePush: false }),
       services() { throw new Error(); }, pty: () => undefined, output() {},
       ...(local === "owner" && { historySearch, domain }),

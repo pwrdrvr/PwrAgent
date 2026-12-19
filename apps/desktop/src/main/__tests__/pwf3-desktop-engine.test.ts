@@ -154,7 +154,7 @@ async function network(routed: boolean, queued = false, factoryGrant?: boolean) 
       routing: { local, next: peer => routes.get(peer), revoked: () => false,
         source: (peer, via) => routes.get(peer) === via ? caps : undefined },
       callbacks: () => ({ onEnvelope: legacy }), connected() {}, disconnected() {},
-      todos: async () => [], dependencies: async () => [], commit: legacy,
+      todos: async () => [], dependencies: async () => [],
       services: () => services, pty: () => pty, output: vi.fn(),
     });
     close.push(() => engine.dispose());
@@ -1035,5 +1035,24 @@ it.each([false, true])("recovers one owner-held follow-up for a stale steer (gat
   }
   expect(steer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fallback, expectedTurnId: "stale" }), "federation");
   expect(owner.turnViewers.viewers({ ...thread, turnId: "stale" })).toEqual([]);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("replaces the sender's queued input with a verified file (gateway %s)", async routed => {
+  const { owner, backend, legacy, root } = await network(routed);
+  const file = join(root, "replacement.txt");
+  writeFileSync(file, "replacement body");
+  const response = { ...thread, queueStatus: "queued", queueEntryId: "new", turnId: "new", position: 3 };
+  const replace = vi.fn(async (_input: { input: { text: string }[] }) => response);
+  Object.assign(owner.desktop.backend, { replaceQueuedMessage: replace });
+  await expect(backend.replaceQueuedMessage({
+    ...thread, queueEntryId: "old", messageOrigin: { kind: "agent", sourceThread: { ...thread, instanceId: "spoof" } },
+    input: [{ type: "text", text: "change" }, { type: "localFile", path: file, mimeType: THREAD_FILE_MIME, name: "replacement.txt" }],
+  })).resolves.toEqual(response);
+  expect(replace.mock.calls[0][0]).toMatchObject({ queueEntryId: "old", messageOrigin: {
+    kind: "agent", sourceThread: { ...thread, instanceId: "viewer" },
+  } });
+  const received = JSON.parse(replace.mock.calls[0][0].input[0].text.split("\n").at(-1)!);
+  expect(readFileSync(received.path, "utf8")).toBe("replacement body");
   expect(legacy).not.toHaveBeenCalled();
 });

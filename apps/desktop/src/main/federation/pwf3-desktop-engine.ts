@@ -29,7 +29,7 @@ import { normalizeThreadSearchLimit, type ThreadSearchResponse } from "@pwragent
 import { MCP_RESOURCE_IMAGE_MIME_TYPES } from "@pwragent/shared/transcript-image-sources";
 import type { HistorySegment, HistoryWindow } from "../app-server/pwf3-history-projection";
 import { parseRemoteProjectRequest } from "./remote-project-input";
-import { FederationRemoteBackendClient, type DesktopCommand } from "./federation-backend-bridge";
+import { federationTurnInputSource, FederationRemoteBackendClient, type DesktopCommand } from "./federation-backend-bridge";
 import { federationReadThreadDedupKey } from "./federation-thread-read";
 import { pickFederatedForkThreadIngress, pickFederatedStartThreadIngress, pickFederatedStartTurnIngress } from "./federation-turn-ingress";
 import { prepareDesktopTurnInput } from "./federation-turn-input-attachments";
@@ -65,7 +65,7 @@ interface Services extends Pick<DesktopServices, "admin" | "recents" | "navigati
   handoff(): Handoff | undefined;
   reviewedStart: ReviewedTodoWorkflow;
   backend: Pick<import("./federation-backend-bridge").FederationBackendOperations,
-    "steerTurn" | "setThreadPin" | "setThreadReaction" | "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
+    "replaceQueuedMessage" | "materializeDirectoryLaunchpad" | "steerTurn" | "setThreadPin" | "setThreadReaction" | "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
   reviews: typeof import("../thread-todos/thread-todo-operations").localThreadTodoOperations;
   questions: typeof import("../operator-requests/operator-request-runtime").localOperatorQuestionOperations;
   notices: typeof import("../scheduled-actions/agent-notification-operations").manageLocalAgentNotifications;
@@ -98,7 +98,7 @@ function unwrap<T>(result: Pwf3IpcResult<T>) {
 const enabled = new Set<Dispatch["tag"] | DomainRead["tag"]>([
   "thread.backends", "thread.admission", "turn.active", "tools.history", "output.inspect",
   "turn.start", "turn.queue", "turn.steer", "turn.interrupt", "thread.rename", "thread.seen",
-  "thread.create", "thread.fork", "thread.pin", "thread.reaction", "thread.hibernate", "agent.stop",
+  "launchpad.materialize", "thread.create", "thread.fork", "thread.pin", "thread.reaction", "thread.hibernate", "agent.stop",
   "queue.edit", "queue.cancel", "queue.release", "queue.reorder", "queue.pause",
   "thread.snooze", "thread.settle", "thread.lock", "thread.tokenMiser", "thread.jobMonitor",
   "model.recents", "model.record", "directory.roots", "directory.browse", "directory.pin",
@@ -293,6 +293,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       return desktop.receiveAttachment(caller.authenticatedOrigin, destination, bytes);
     });
     ports.filePush = filePush;
+    ports.launchpadInput = turn;
+    ports.replaceQueuedMessage = desktop.backend.replaceQueuedMessage?.bind(desktop.backend);
     ports.stampOrigin = (viewer, thread) => app.origins.stamp(viewer, thread.backend, thread.threadId);
     ports.snapshots = desktopSnapshots(desktop, ports, publisher, viewer => ingress(viewer)?.signal, owner);
     const handlers = createDesktopPlatformHandlers(ports);
@@ -332,6 +334,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       store: observe(desktop.store ?? createPwf3CommandReceiptStore()),
       allowExecutionOverrides(context, request) {
         if (!("typedInput" in request)) return false;
+        if (request.tag === "launchpad.materialize") return !context.callerNamespace && capabilities(context.authenticatedOrigin).includes("turn_control");
         if (request.tag === "thread.create" || request.tag === "thread.fork") {
           const { executionMode, approvalPolicy, sandbox } = request.typedInput;
           return !context.callerNamespace && executionMode !== "full-access" && !approvalPolicy && !sandbox
@@ -366,6 +369,17 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if ("backend" in target && (typeof target.backend !== "string" || !isAppServerBackendKind(target.backend))) return false;
         if ("thread" in target && (!target.thread || typeof target.thread !== "object" || !("backend" in target.thread)
           || typeof target.thread.backend !== "string" || !isAppServerBackendKind(target.thread.backend))) return false;
+        if (request.tag === "queue.edit" && "typedInput" in request && "replacement" in request.typedInput
+          && (!ports.replaceQueuedMessage || context.callerNamespace || request.typedInput.replacement.kind !== "agent"
+            || !request.typedInput.replacement.sourceThread)) return false;
+        if (request.tag === "launchpad.materialize" && "typedInput" in request) {
+          const { launchpad, parentThreadInstanceId, scheduledFor } = request.typedInput;
+          if (context.callerNamespace || !capabilities(viewer).includes("turn_control")
+            || (scheduledFor !== undefined && !capabilities(viewer).includes("scheduled_actions"))
+            || (parentThreadInstanceId && parentThreadInstanceId !== viewer)
+            || (launchpad?.parentThreadInstanceId && launchpad.parentThreadInstanceId !== viewer)
+            || (launchpad?.directoryPath && !checkHostFilePathSafety(launchpad.directoryPath).ok)) return false;
+        }
         if ((request.tag === "thread.create" || request.tag === "thread.fork") && "typedInput" in request) {
           const input = request.typedInput;
           if (input.parentThreadInstanceId && input.parentThreadInstanceId !== viewer) return false;
@@ -1175,7 +1189,31 @@ function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"]
     mcp: { listConnections: async () => (await desktop.backend.listMcpConnections()).connections, resolve: unsupported, reload: unsupported },
     workspace: { launchpad: unsupported, remove: unsupported, archive: unsupported, seen: unsupported,
       settle: unsupported, ensure: unsupported, attach: unsupported, detach: unsupported,
-      materialize: unsupported, manage: unsupported, available: dir => desktop.backend.applicationWorkspaceExists(dir) },
+      async materialize({ dirId, launchpad, input, messageOrigin, resolveInput, clearDeveloperInstructions, collaborationMode, ...settings }, caller) {
+        const { clearSkillProfile, ...draft } = launchpad ?? {};
+        const sourceInstanceId = caller.authenticatedOrigin;
+        const text = input === undefined ? undefined : [{ type: "text" as const, text: input }];
+        const { scheduledAction: _action, ...created } = await desktop.backend.materializeDirectoryLaunchpad({
+          ...settings, directoryKey: dirId, input: text,
+          reviewTarget: settings.reviewTarget?.type === "commit"
+            ? { ...settings.reviewTarget, title: settings.reviewTarget.title ?? null } : settings.reviewTarget,
+          collaborationMode: collaborationMode && clearDeveloperInstructions
+            ? { mode: collaborationMode.mode, settings: { ...collaborationMode.settings, developerInstructions: null } }
+            : collaborationMode,
+          launchpad: launchpad && {
+            ...draft, backend: launchpad.backend, directoryKey: dirId, prompt: input ?? "",
+            directoryKind: launchpad.directoryKind, directoryLabel: launchpad.directoryLabel,
+            createdAt: launchpad.createdAt, updatedAt: launchpad.updatedAt,
+            workMode: launchpad.workMode, executionMode: launchpad.executionMode,
+            ...(clearSkillProfile && { codexSkillProfileId: null }),
+          },
+        }, {
+          sourceInstanceId, messageOrigin, resolveInput: resolveInput ?? (text && (async () => text)),
+          turnInputSource: federationTurnInputSource(sourceInstanceId, messageOrigin, true),
+        });
+        return omitUndefinedFields(created);
+      },
+      manage: unsupported, available: dir => desktop.backend.applicationWorkspaceExists(dir) },
     placement: { releaseAttention: unsupported, archive: unsupported, restore: unsupported,
       undoArchive: unsupported, react: unsupported, pin: unsupported, undo: unsupported,
       reorderThreads: unsupported, reorderDirectories: unsupported, mount: unsupported, parent: unsupported,
@@ -1673,6 +1711,51 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     return { threadId, enabled };
   }
 
+  override async materializeDirectoryLaunchpad(...args: Parameters<Backend["materializeDirectoryLaunchpad"]>):
+    ReturnType<Backend["materializeDirectoryLaunchpad"]> {
+    const client = this.native();
+    if (!client) return super.materializeDirectoryLaunchpad(...args);
+    const [{ directoryKey, launchpad, input, federationTarget: _target, collaborationMode, ...settings }, options] = args;
+    const signal = AbortSignal.timeout(600000);
+    const sender = this.localId?.();
+    const staged = input && await prepareDesktopTurnInput(input.map(item => sender && item.type === "text"
+      ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item), this.roots(), signal);
+    function project(row: NonNullable<typeof launchpad>) {
+      const { backend, executionMode, workMode, directoryKind, directoryLabel, directoryPath, createdAt, updatedAt,
+        model, agent, acpRuntime, branchName, reasoningEffort, fastMode, serviceTier, cyberAccessProgram,
+        codexSkillProfileId, codexModelProviderId, mcpConnectionIds, mcpProviderServersEnabled, codexEnvironmentId,
+        codexEnvironmentActionId, codexEnvironmentExecutionTarget, messagingToolUpdateMode, tokenMiserEnabled,
+        prAutoDispatchEnabled, parentThreadId, parentThreadBackend, parentThreadInstanceId } = row;
+      if (executionMode === "full-access" || row.directoryKey !== directoryKey) throw new CommandError(E.ERR_SCOPE_DENIED);
+      return {
+        backend, executionMode, workMode, directoryKind, directoryLabel, directoryPath, createdAt, updatedAt,
+        model, agent, acpRuntime, branchName, reasoningEffort, fastMode, serviceTier, cyberAccessProgram,
+        ...(codexSkillProfileId === null ? { clearSkillProfile: true as const } : { codexSkillProfileId }),
+        codexModelProviderId, mcpConnectionIds, mcpProviderServersEnabled, codexEnvironmentId,
+        codexEnvironmentActionId, codexEnvironmentExecutionTarget, messagingToolUpdateMode, tokenMiserEnabled,
+        prAutoDispatchEnabled, parentThreadId, parentThreadBackend, parentThreadInstanceId,
+      };
+    }
+    const { messageOrigin, collaborationMode: mode, clearDeveloperInstructions } = composerSettings({
+      backend: launchpad?.backend ?? "codex", threadId: directoryKey, input: [], collaborationMode, messageOrigin: options?.messageOrigin,
+    });
+    const typedInput = omitUndefinedFields({
+      ...settings, messageOrigin, collaborationMode: mode, clearDeveloperInstructions, input: staged?.input,
+      reviewTarget: settings.reviewTarget?.type === "commit"
+        ? { ...settings.reviewTarget, title: settings.reviewTarget.title ?? undefined } : settings.reviewTarget,
+      launchpad: launchpad && project(launchpad),
+    });
+    const resources = staged?.fingerprints.length ? await staged.upload(client.resources, client.peer, directoryKey) : undefined;
+    const receipt = await client.command({
+      ...admission(client, settings.operationId), tag: "launchpad.materialize", target: { dirId: directoryKey },
+      typedInput: { ...typedInput, ...(resources && { resources }) },
+    }, signal);
+    if (receipt.tag !== "launchpad.materialize" || receipt.outcome !== "completed" || !receipt.result) {
+      throw new Error("Launchpad creation was not confirmed.");
+    }
+    return receipt.result;
+  }
+
   override async startThread(request: Input<"startThread">): ReturnType<Backend["startThread"]> {
     const client = this.native();
     if (!client) return super.startThread(request);
@@ -1905,6 +1988,28 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (!result) return null;
     if (!("operation" in result)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return result;
+  }
+
+  override async replaceQueuedMessage(request: Input<"replaceQueuedMessage">): ReturnType<Backend["replaceQueuedMessage"]> {
+    const client = this.native();
+    if (!client) return super.replaceQueuedMessage(request);
+    const replacement = composerSettings(request).messageOrigin;
+    if (replacement?.kind !== "agent" || !("sourceThread" in replacement)) throw new CommandError(E.ERR_SCOPE_DENIED);
+    const signal = AbortSignal.timeout(60000);
+    const sender = this.localId?.();
+    const staged = await prepareDesktopTurnInput(request.input.map(item => sender && item.type === "text"
+      ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item), this.roots(), signal);
+    const target = identity(request);
+    const resources = staged.fingerprints.length ? await staged.upload(client.resources, client.peer, target) : undefined;
+    const receipt = await client.command({
+      ...admission(client), tag: "queue.edit", target, typedInput: {
+        queueEntryId: request.queueEntryId, replacement, input: staged.input, ...(resources && { resources }),
+      },
+    }, signal);
+    if (receipt.tag !== "queue.edit" || receipt.outcome !== "completed" || !receipt.result) {
+      throw new Error("Replacement was not confirmed.");
+    }
+    return { backend: request.backend, threadId: request.threadId, queueStatus: "queued", ...receipt.result };
   }
 
   override async startTurn(request: Input<"startTurn">): ReturnType<Backend["startTurn"]> {

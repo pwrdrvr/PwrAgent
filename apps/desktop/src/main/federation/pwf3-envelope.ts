@@ -7,7 +7,6 @@ import { streamRpcItems } from "@pwragent/federation/pwf3-streams/bulk-blob";
 import { federationEnvelopeCodec as codec, type FederationClientWebSocketClient } from "./federation-transport";
 import { carriesThreadFiles } from "./federation-router";
 import { recordEnvelopeMethod, selectPwf3Method } from "./pwf3-telemetry";
-import type { BlobBridge } from "./pwf3-blob-bridge";
 import type { CarrierConfig } from "./pwf3-carrier-host";
 
 type Callbacks = Parameters<NonNullable<CarrierConfig["adaptClient"]>>[1];
@@ -54,7 +53,7 @@ export class EnvelopeLink {
   readonly client: FederationClientWebSocketClient;
 
   constructor(private readonly session: Session, capabilities: FederationCapability[], private readonly callbacks: Callbacks,
-    private readonly blobs?: BlobBridge, resourceCheckoutProtocol?: 2, private readonly localInstanceId?: string) {
+    resourceCheckoutProtocol?: 2, private readonly localInstanceId?: string) {
     const signal = session.signal;
     signal.addEventListener("abort", () => {
       for (const item of this.pending.values()) item.reject(new Error("Federation session closed"));
@@ -104,13 +103,6 @@ export class EnvelopeLink {
     };
   }
 
-  async commitBlob(envelope: Envelope, size: number, commit: () => Promise<void>) {
-    if (!this.receiving || this.session.signal.aborted) throw new Error("Federation link unavailable");
-    await commit();
-    recordEnvelopeMethod(this.session, envelope, "received", this.localInstanceId);
-    this.callbacks.onEnvelopeTransfer?.({ direction: "received", envelope, byteCount: size, dataByteCount: size });
-  }
-
   deliver(envelope: Envelope, size: number) {
     if (this.session.signal.aborted) return;
     if (!this.receiving) {
@@ -124,16 +116,14 @@ export class EnvelopeLink {
   }
 
   private async transmit(envelope: Envelope) {
+    if (envelope.kind === "blob_chunk") throw new ThreadFileGrantLost("Use a native resource for attachments.");
     const bytes = codec.encodeEnvelope(envelope);
     if (bytes.length > limit) throw new Error("Federation envelope too large");
     const respond = (envelope.kind === "response" || envelope.kind === "error") && envelope.requestId
       ? this.reads.get(envelope.requestId) : undefined;
     const route = envelope.hopCount || (envelope.targetInstanceId && envelope.targetInstanceId !== this.session.peer)
       ? "routed" : "direct";
-    if (envelope.kind === "blob_chunk" && this.blobs) {
-      selectPwf3Method("blob_chunk", route, "pwf3_ws");
-      await this.blobs.push(this.session, this.session.allocateRpcId(), bytes, this.session.signal);
-    } else if (respond) await respond(bytes);
+    if (respond) await respond(bytes);
     else {
       const read = envelope.kind === "request" && envelope.method === "backend.readThread";
       for (let offset = 0; offset < bytes.length; offset += chunk) {
