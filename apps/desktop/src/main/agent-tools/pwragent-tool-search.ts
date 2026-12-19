@@ -117,6 +117,7 @@ const SEARCH_ALIASES: Record<string, string> = {
   send_private_response: "telegram discord slack line lark feishu mattermost message private reply dm",
   send_messaging_file: "telegram discord slack line lark feishu mattermost send attachment file",
   list_messaging_attachments: "telegram discord slack line lark feishu mattermost received original attachment file pdf list save copy download",
+  export_thread_message: "save download copy file workspace full exact original text markdown long transcript reply answer truncated",
   export_messaging_attachment: "telegram discord slack line lark feishu mattermost received original attachment file pdf save copy download export bytes folder",
   // Registered OpenAI Decisions. People ask for "a decision model", "a
   // classifier" or "a rubric", in the singular, rather than for the tool names.

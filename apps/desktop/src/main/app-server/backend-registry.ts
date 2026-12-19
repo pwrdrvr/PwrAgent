@@ -2954,6 +2954,7 @@ export class DesktopBackendRegistry {
       get resolveSpendAlertPolicyFn() { return current().resolveSpendAlertPolicyFn; },
       get resolveTaskMonitorModelsFn() { return current().resolveTaskMonitorModelsFn; },
       resolveThread: (...args: Parameters<typeof this.resolveThread>) => this.resolveThread(...args),
+      resolveThreadWorkspaceCwd: (...args: Parameters<typeof this.resolveThreadWorkspaceCwd>) => this.resolveThreadWorkspaceCwd(...args),
       resolveThreadEnvironmentCwd: (...args: Parameters<typeof this.resolveThreadEnvironmentCwd>) => this.resolveThreadEnvironmentCwd(...args),
       resolveThreadMcpRootDirectories: (...args: Parameters<ThreadMcpConnections["resolveThreadMcpRootDirectories"]>) => this.threadMcpConnections.resolveThreadMcpRootDirectories(...args),
       get resolveTokenMiserDefaultEnabledFn() { return current().resolveTokenMiserDefaultEnabledFn; },
