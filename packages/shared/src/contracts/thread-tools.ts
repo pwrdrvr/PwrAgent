@@ -53,6 +53,7 @@ export const PWRAGENT_THREAD_TOOL_NAMESPACE = "pwragent_threads";
 export const PWRAGENT_THREAD_INSPECTION_OPERATION_NAMES = [
   "search_threads",
   "read_thread",
+  "export_thread_message",
   "get_thread_status",
   "attach_thread_pull_request",
   "detach_thread_pull_request",
@@ -146,6 +147,16 @@ export type GetThreadStatusToolArgs = {
   includeRemote?: boolean;
 };
 
+export type ExportThreadMessageToolArgs = Pick<
+  ReadThreadToolArgs, "backend" | "threadId" | "instanceId" | "before" | "limit"
+> & {
+  messageId: string;
+  /** Verify the full UTF-8 text before export. Required for page-relative IDs. */
+  messageSha256?: string;
+  /** Relative to the invoking thread's workspace, never the source's. */
+  path: string;
+};
+
 export type ReadThreadToolArgs = {
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
@@ -162,6 +173,14 @@ export type ReadThreadToolArgs = {
    * Provider pagination cursor returned by a previous read_thread response.
    */
   before?: string;
+  /** Return exact message prefixes and continuation offsets instead of compact summaries. Implicit with itemId. */
+  verbatim?: boolean;
+  /** Message ID on this history page. Return just its text page, preferring messages over entries. */
+  itemId?: string;
+  /** UTF-16 offset into the original message. Requires itemId and defaults to zero. */
+  textOffset?: number;
+  /** Opaque snapshot returned with a truncated message. Requires the same caller, source and itemId. */
+  textCursor?: string;
   /**
    * Maximum transcript entries to return. The newest entries of the page are
    * kept. Implementations clamp this to a bounded product limit.
@@ -1118,22 +1137,20 @@ export type ThreadReadMessageSummary = Pick<
   messageUrl: string;
   messageLink: string;
   truncated?: boolean;
+  /** Full UTF-8 text digest for export, returned on the first verbatim page of read.messages. */
+  messageSha256?: string;
+  /** Continue this message with itemId=id and textOffset=nextTextOffset. Absent at the end. */
+  nextTextOffset?: number;
+  /** Pass back with nextTextOffset to stay on this version without reading history again. */
+  textCursor?: string;
 };
 
 export type ThreadReadEntrySummary =
-  | {
+  | (ThreadReadMessageSummary & {
       type: "message";
-      id: string;
-      role: AppServerThreadMessage["role"];
-      origin?: AppServerThreadMessage["origin"];
-      text: string;
-      createdAt?: number;
       phase?: AppServerTranscriptPhase;
       turn?: AppServerThreadTurnMetadata;
-      messageUrl: string;
-      messageLink: string;
-      truncated?: boolean;
-    }
+    })
   | {
       type: "activity";
       id: string;
@@ -1292,6 +1309,7 @@ export type PwrAgentThreadInspectionToolArgsByOperation = {
   notify_operator: import("./scheduled-thread-actions").NotifyOperatorToolArgs;
   search_threads: SearchThreadsToolArgs;
   read_thread: ReadThreadToolArgs;
+  export_thread_message: ExportThreadMessageToolArgs;
   get_thread_status: GetThreadStatusToolArgs;
   attach_thread_pull_request: AttachThreadPullRequestToolArgs;
   detach_thread_pull_request: DetachThreadPullRequestToolArgs;
@@ -1353,6 +1371,9 @@ export type PwrAgentThreadInspectionResponse =
             semanticMode?: ThreadSearchSemanticMode;
             searchedInstances?: FederatedSearchInstanceSummary[];
             federationFailures?: FederatedSearchPeerFailure[];
+          }
+        | {
+            exported: { messageId: string; path: string; bytes: number };
           }
         | {
             read: ThreadReadResult;

@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo, ThreadTodoModelSettings } from "@pwragent/shared/contracts/thread-todos";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
@@ -11,7 +11,7 @@ import { SqliteThreadReviewStorage as DesktopReview } from "../storage/thread-re
 import * as desktopRecents from "../storage/model-settings-recents-store";
 import * as stateRecents from "../state/model-settings-recents-store";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
-import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import { createTempStateDb, openInMemoryStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 const backends = ["codex", "claude", "acp:kimi"] as const;
 const todoBindings = [SharedTodo, DesktopTodo];
@@ -111,6 +111,29 @@ it("matches a card model through alternating hosts, WAL readers and reopen order
       }
     } finally { for (const db of connections) db.close(); removeTempStateDbDir(fixture.tempDir); }
   }), { numRuns: 8 });
+});
+
+it.each(["skip", "break", "finish"] as const)("leaves the profile writable after consumers %s review history", (mode) => {
+  const db = openInMemoryStateDb();
+  onTestFinished(() => db.close());
+  const store = new SharedReview(db);
+  const review: ThreadReview = { ...actor(0), id: "first", sourceKey: "artifact", title: "Review",
+    status: "open", items: [], createdAt: 1, updatedAt: 1 };
+  store.insert(review);
+  store.insert({ ...review, id: "second", sourceKey: "other", updatedAt: 2 });
+
+  const history = store.iterate({ ...actor(0), status: "all" });
+  const ids: string[] = [];
+  if (mode !== "skip") {
+    for (const row of history) {
+      ids.push(row.id);
+      if (mode === "break") break;
+    }
+  }
+  expect(ids).toEqual({ skip: [], break: ["second"], finish: ["second", "first"] }[mode]);
+  db.setMeta("unrelated", mode);
+  expect(db.getMeta("unrelated")).toBe(mode);
+  if (mode === "skip") expect([...history].map(row => row.id)).toEqual(["second", "first"]);
 });
 
 it("preserves review ownership, ordering, enrollment and outcomes across host connections", async () => {

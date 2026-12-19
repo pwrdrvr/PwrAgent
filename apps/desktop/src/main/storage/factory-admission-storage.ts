@@ -61,8 +61,25 @@ export function createFactoryQueueSnoozeStorage(): SqliteFactoryQueueSnoozeStore
   return new SqliteFactoryQueueSnoozeStore(getAppStateDb());
 }
 
-export function createFactoryWorkflowRunStorage(): SqliteFactoryWorkflowRunStore {
-  return new SqliteFactoryWorkflowRunStore(getAppStateDb());
+const workflowListeners = new Set<() => void>();
+export function onFactoryWorkflowRevision(listener: () => void) {
+  workflowListeners.add(listener);
+  return () => { workflowListeners.delete(listener); };
+}
+
+// Deliver after the CAS transaction returns and coalesce synchronous writes.
+let revisionPending = false;
+function workflowChanged() {
+  if (!workflowListeners.size || revisionPending) return;
+  revisionPending = true;
+  queueMicrotask(() => {
+    revisionPending = false;
+    for (const listener of workflowListeners) listener();
+  });
+}
+
+export function createFactoryWorkflowRunStorage(db = getAppStateDb()): SqliteFactoryWorkflowRunStore {
+  return new SqliteFactoryWorkflowRunStore(db, workflowChanged);
 }
 
 export function createFactoryThreadContinuationStorage(): SqliteFactoryThreadContinuationStore {

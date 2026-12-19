@@ -4,7 +4,7 @@ import { getPwf3Operation, type ThreadKey } from "@pwragent/shared/contracts/pwf
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 
 export interface SearchRequest {
-  scope: { kind: "thread"; thread: ThreadKey } | { kind: "project"; projectKey: string };
+  scope: { kind: "thread"; thread: ThreadKey } | { kind: "project"; projectKey: string; backend?: string };
   query: string;
   limit: number;
 }
@@ -24,7 +24,8 @@ const operation = getPwf3Operation("search.content")!.variants[0]!;
 
 export function matchesScope({ scope }: SearchRequest, { thread }: SearchHit) {
   return scope.kind === "project"
-    || (thread.backend === scope.thread.backend && thread.threadId === scope.thread.threadId);
+    ? !scope.backend || scope.backend === thread.backend
+    : (thread.backend === scope.thread.backend && thread.threadId === scope.thread.threadId);
 }
 
 export function searchProjection(index: SearchIndex) {

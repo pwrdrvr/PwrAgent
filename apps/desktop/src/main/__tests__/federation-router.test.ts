@@ -84,6 +84,25 @@ describe("FederationRouter", () => {
     ]);
   });
 
+  it.each([1, 3] as const)("refuses version %i traffic when the selected next hop speaks the other protocol", async wireVersion => {
+    for (const routed of [false, true]) {
+      const router = new FederationRouter({ localInstanceId: "hub", resolveRelayNextHop: () => "next" });
+      const forwarded: FederationProtocolEnvelope[] = [];
+      const rejected: FederationProtocolEnvelope[] = [];
+      router.registerConnection({ peerId: "source", wireVersion, capabilities: ["gateway_relay"],
+        sendEnvelope: value => rejected.push(value) });
+      router.registerConnection({ peerId: "next", wireVersion: wireVersion === 1 ? 3 : 1,
+        capabilities: ["gateway_relay"], sendEnvelope: value => forwarded.push(value) });
+      const result = await router.routeEnvelope({ sourcePeerId: "source", envelope: {
+        id: "read", kind: "request", method: "thread.read", params: {}, protocolVersion: 1,
+        sourceInstanceId: "source", targetInstanceId: routed ? "remote" : "next", createdAt: 1000,
+      } });
+      expect(result).toMatchObject({ status: "rejected", code: "protocol_mismatch" });
+      expect(forwarded).toEqual([]);
+      expect(rejected).toMatchObject([{ kind: "error", requestId: "read" }]);
+    }
+  });
+
   it("relays client-to-client envelopes when the source is authorized", async () => {
     const relayed: FederationProtocolEnvelope[] = [];
     const router = new FederationRouter({

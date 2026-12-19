@@ -16,9 +16,9 @@ import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
 import {
   ModelSettingsPicker,
-  ModelSettingsQuickList,
   type ModelSettingsQuickRow,
 } from "../composer/ModelSettingsPicker";
+import { modelSettingsSearchEntries } from "../composer/model-settings-search";
 import { MODEL_DEFAULT_EFFORT, splitEffortChoices } from "../composer/model-settings-picker-model";
 import { providerPickerDropdownOptions } from "../composer/provider-picker-options";
 import { useTodoDispatchBackends, useTodoDispatchContext } from "./TodoDispatchProvider";
@@ -127,10 +127,11 @@ export function TodoModelPicker(props: MachinePickerProps) {
       ? []
       : entry?.reasoningEfforts ?? summary?.launchpadOptions?.reasoningEfforts ?? []).stops;
   };
+  // A row applies its settings and keeps the panel open: they become
+  // Current, with their effort under them.
   const quickRow = (
     settings: ThreadTodoModelSettings,
     key: string,
-    close: () => void,
     detail?: string,
   ): ModelSettingsQuickRow => {
     const summary = backends.find((entry) => entry.kind === settings.backend);
@@ -142,12 +143,11 @@ export function TodoModelPicker(props: MachinePickerProps) {
       ...(settings.reasoningEffort ? { effort: settings.reasoningEffort, effortStops: stopsFor(settings) } : {}),
       ...(detail ? { detail } : {}),
       selected: todoSettingsIdentity(settings) === selectedIdentity,
-      onPick: () => {
-        props.onPick(settings);
-        close();
-      },
+      onPick: () => props.onPick(settings),
     };
   };
+  // Current names This thread itself, so its row is offered only to go back.
+  const onThread = todoSettingsIdentity(thread) === selectedIdentity;
   const speed = props.speed;
   return (
     <ModelSettingsPicker
@@ -163,8 +163,6 @@ export function TodoModelPicker(props: MachinePickerProps) {
         showInPill: true,
         choices: {
           options: providerChoices.options,
-          unavailable: providerChoices.otherOptions,
-          unavailableLabel: providerChoices.otherLabel,
           value: providerPickerValue(selection.settings.backend, selection.settings.model),
           onChange: (value) => {
             const entry = providerEntries.find((candidate) => candidate.value === value);
@@ -217,26 +215,44 @@ export function TodoModelPicker(props: MachinePickerProps) {
           onChange: speed.onChange,
         },
       } : {})}
-      quickPicks={(close) => (
-        <>
-          <ModelSettingsQuickList
-            label="Ready settings"
-            sections={[
-              {
-                rows: [
-                  ...(offerThread ? [quickRow(thread, "thread", close, "This thread")] : []),
-                  ...(offerSuggestion ? [quickRow(suggested, "suggested", close, "Suggested")] : []),
-                ],
-              },
-              {
-                heading: { title: "Recent", detail: "all threads" },
-                rows: recentRows.map((recent, index) => quickRow(recent, `recent-${index}`, close)),
-              },
-            ]}
-          />
-          {error ? <p className="todo-model-picker__error" role="status">{error}</p> : null}
-        </>
-      )}
+      recents={{
+        startOpen: true,
+        label: "Ready settings",
+        ...(offerThread && onThread ? { currentDetail: "This thread" } : {}),
+        sections: [
+          {
+            rows: [
+              ...(offerThread && !onThread ? [quickRow(thread, "thread", "This thread")] : []),
+              ...(offerSuggestion ? [quickRow(suggested, "suggested", "Suggested")] : []),
+            ],
+          },
+          {
+            heading: { title: "Recent", detail: "all threads" },
+            rows: recentRows.map((recent, index) => quickRow(recent, `recent-${index}`)),
+          },
+        ],
+        ...(error ? { status: <p className="todo-model-picker__error" role="status">{error}</p> } : {}),
+      }}
+      search={{
+        entries: () => modelSettingsSearchEntries(providerEntries, providerChoices.options),
+        onPick: (entry, picker) => {
+          const option = providerEntries.find((candidate) => candidate.value === entry.providerValue);
+          const next = providers.find((candidate) => candidate.kind === option?.backend);
+          if (!next) return;
+          // As a model pick: on this provider the card's effort and Daybreak
+          // program carry over where the model offers them, and a program it
+          // lacks falls back to standard with an Undo, as the model list does.
+          const same = next.kind === selection.settings.backend;
+          const programs = modelCyberPrograms(findOfferedModelOption(next.launchpadOptions?.models ?? [], entry.modelValue));
+          const daybreak = same && isDaybreak(props.program) ? props.program : undefined;
+          const fallback = daybreak && !programs.includes(daybreak) && props.canPickProgram && programs.includes("standard");
+          if (fallback) picker.showUndo();
+          props.onPick(
+            customTodoDispatchSettings(next, entry.modelValue, same ? selection.settings.reasoningEffort : undefined),
+            daybreak && programs.includes(daybreak) ? daybreak : fallback ? "standard" : undefined,
+          );
+        },
+      }}
       footnote={elsewhere
         ? `Starts this card on ${props.machineLabel}. Moving the card back keeps this thread's settings.`
         : "Starts this card. Later cards in this thread start with the last one you dispatched."}

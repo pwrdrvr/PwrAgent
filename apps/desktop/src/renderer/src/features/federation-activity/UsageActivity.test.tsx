@@ -8,7 +8,7 @@ import type {
   ReadDesktopSettingsResponse,
 } from "@pwragent/shared/contracts/settings";
 import type { ReadFederationActivityResponse } from "@pwragent/shared/contracts/federation";
-import type { UsageLimitObservation } from "@pwragent/shared/contracts/usage-activity";
+import type { ReadUsageActivityResponse, UsageLimitObservation } from "@pwragent/shared/contracts/usage-activity";
 import { UsageActivity } from "./UsageActivity";
 import { UsageTimeline } from "./UsageTimeline";
 import { usageFixture } from "./usage-activity-fixture";
@@ -153,6 +153,45 @@ it("offers the owner's Grok models by agent and sends the one chosen, only to an
   fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
   await waitFor(() => expect(selectOptionLabels(screen.getByRole("combobox", { name: "Model" }))).toEqual(["GPT-6-Luna", "GPT-6"]));
   expect(screen.getByRole("combobox", { name: "Model" })).toHaveTextContent("GPT-6-Luna");
+});
+
+it("shows a spinner on Refresh while a read is in flight, over the results it already shows", async () => {
+  const now = new Date(2026, 8, 28, 12).getTime();
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  const rows = [{ ...usageFixture({ createdAt: now - 3 * HOUR, startedAt: now - 3 * HOUR, completedAt: now - HOUR }), title: "shown thread" }];
+  let hold = false;
+  const waiting: Array<() => void> = [];
+  const readUsageActivity = vi.fn(async () => {
+    if (hold) await new Promise<void>((resolve) => { waiting.push(resolve); });
+    return { rows, readAt: now, rateLimits: [], truncated: false };
+  });
+  render(<UsageActivity desktopApi={{ readUsageActivity }} />);
+  const refresh = await screen.findByRole("button", { name: "Refresh" });
+  await waitFor(() => expect(refresh).toBeEnabled());
+  expect(refresh.querySelector("span[aria-hidden='true']")).toBeNull();
+
+  hold = true;
+  fireEvent.click(refresh);
+  const reading = await screen.findByRole("button", { name: "Reading…" });
+  expect(reading).toBeDisabled();
+  // The ring is PendingSpinner's decorative span beside the label.
+  expect(reading.querySelector("span[aria-hidden='true']")).not.toBeNull();
+
+  hold = false;
+  await act(async () => { for (const resolve of waiting.splice(0)) resolve(); });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
+  expect(screen.getByRole("button", { name: "Refresh" }).querySelector("span[aria-hidden='true']")).toBeNull();
+});
+
+it("stops reading and says so when an owner's answer cannot be shown", async () => {
+  const now = new Date(2026, 8, 28, 12).getTime();
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  // A row without its usage line throws while the read builds the page.
+  const readUsageActivity = vi.fn(async () =>
+    ({ rows: [{}], readAt: now, rateLimits: [], truncated: false }) as unknown as ReadUsageActivityResponse);
+  render(<UsageActivity desktopApi={{ readUsageActivity }} />);
+  expect(await screen.findByRole("alert")).toHaveTextContent(/^Could not read usage:/);
+  expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled();
 });
 
 it("keeps the list usable while an analysis runs, and keeps its answer with the turn it read", async () => {

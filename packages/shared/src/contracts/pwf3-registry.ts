@@ -4,13 +4,14 @@ import {
 } from "./pwf3";
 import {
   array, bigint, bool, bytes, decodeValue, dictionary, encodeValue, enumeration as one,
-  integer, literal as lit, optional as opt, pair, refine, SchemaError, struct as row,
+  u53, integer, literal as lit, optional as opt, pair, refine, SchemaError, struct as row,
   tagged, text, u8, u16, u32, u64, union, type Infer, type Schema,
 } from "./pwf3-schema";
 
+import { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import { QUEUED_DISPLAY_TEXT_MAX_RAW } from "../queued-display-text";
-import { selection, selectionRequest } from "./pwf3-selected-detail";
-import { backend as nativeBackend, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
+import { acpRuntime, runtime, selection, selectionRequest } from "./pwf3-selected-detail";
+import { backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
 
 export const CORE_NATIVE = 0x100n;
 export const PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
@@ -19,7 +20,7 @@ export const GrantScope = Pwf3GrantScope;
 export const ProfileId = {
   NAVIGATION: 1, THREADS_CORE: 2, THREAD_TODOS: 3, THREAD_DEPENDENCIES: 4,
   WORKSPACE_GIT: 5, SCHEDULED_ACTIONS: 6, MESSAGING: 7, FACTORY: 8,
-  RESEARCH: 9, REALTIME_PTY: 10, REALTIME_TCP: 11, RESOURCE_CHECKOUTS: 12,
+  RESEARCH: 9, REALTIME_PTY: 10, REALTIME_TCP: 11, RESOURCE_CHECKOUTS: 12, CONNECT: 13,
 } as const;
 export type ProfileId = typeof ProfileId[keyof typeof ProfileId];
 export interface OperationSupport {
@@ -91,7 +92,7 @@ export const wireError = refine(row({
 
 export const threadKey = row({ threadId: id, backend: id });
 export type ThreadKey = Infer<typeof threadKey>;
-const project = row({ kind: lit("project"), projectKey: id });
+const project = row({ kind: lit("project"), projectKey: text(4106, 1) });
 const ownerTarget = row({ owner: peer });
 
 // Owner-authored change markers. Sensitive state stays behind the matching
@@ -107,7 +108,7 @@ export const subscriptionChanges = {
 export type SubscriptionChange = {
   [K in keyof typeof subscriptionChanges]: Infer<(typeof subscriptionChanges)[K]>
 };
-const directory = row({ dirId: id });
+const directory = row({ dirId: text(4106, 1) });
 const threadScope = row({ kind: lit("thread"), thread: threadKey });
 // A bare ThreadKey can contain any two strings, including ["project", "p"].
 // Keep the exact pair inside the thread variant wherever target types mix.
@@ -187,7 +188,13 @@ const inventoryRow = refine(row({
 }), "review count covers reviews", v => v.reviews === undefined
   ? v.reviewCount === undefined
   : v.reviewCount !== undefined && v.reviewCount >= v.reviews.length);
-const inventoryMetadata = row({ coverageState: one("checking", "degraded", "complete") });
+const coverageState = one("checking", "degraded", "complete");
+const inventoryMetadata = row({ coverageState });
+const namedInventoryMetadata = row({
+  coverageState,
+  ownerName: opt(refine(units(64), "owner display name",
+    value => !!value && value.trim() === value && !/[\p{Cc}\p{Cf}]/u.test(value))),
+});
 export const fullRow = row({
   threadId: id, parentId: opt(id), rootId: id, title: label, statusFlags: u32,
   providerKind: compactFields.providerKind, attentionRank: u64, updatedAtMs: u64, primaryRepoKey: opt(id),
@@ -226,15 +233,92 @@ const baseListScope = tagged("kind", 1, [
   listSelector("archive", array(threadKey, 200, 1)),
   listSelector("search", row({ query: id, projectKey: opt(id), lensId: opt(id) })),
 ]);
+const reviewKey = row({ provider: id, org: id, repo: id, number: integer(1, 0xffffffff) });
+const reviewObservation = row({ observedAtMs: integer(1, 8640000000000000) });
+const connectOwner = refine(text(36), "Connect UUID",
+  v => /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(v));
+// The last base64url digit of a 32-byte key carries four bits. Reject
+// alternative spellings before comparing pins or binding a device.
+export const dashboardPublicKey = refine(text(43), "Connect key",
+  value => /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value));
+export const dashboardPin = row({ owner: connectOwner, key: dashboardPublicKey });
+export const dashboardScope = row({
+  kind: lit("gateway"), projection: lit("summary"),
+  targets: refine(array(dashboardPin, 32, 1), "canonical pins", pins =>
+    pins.every((pin, i) => !i || pins[i - 1]!.owner < pin.owner)
+    && new Set(pins.map(pin => pin.key)).size === pins.length),
+});
+export type DashboardScope = Infer<typeof dashboardScope>;
 const listScope = union(baseListScope,
   row({ kind: lit("lens"), projection: lit("summary"), selector: row({ lensId: lit("inventory") }) }),
-  row({ kind: lit("exact"), projection: lit("summary"), selector: threadKey }),
+  row({ kind: lit("exact"), projection: lit("summary"), selector: threadKey, verify: opt(reviewKey) }),
+  dashboardScope,
 );
 const inventoryLinkRow = refine(inventoryRow, "list links omit review details", item =>
   !item.reviews || item.reviews.every(pr => pr.baseRefName === undefined && pr.headRefName === undefined
     && pr.headSha === undefined && pr.baseSha === undefined && pr.allowedMergeMethods === undefined
     && pr.mergeQueueKind === undefined && pr.mergeQueueRemovedReason === undefined && pr.mergeQueuePosition === undefined
     && pr.changedFiles === undefined && pr.commitCount === undefined && pr.additions === undefined && pr.deletions === undefined));
+const dashboardKey = row({ owner: connectOwner, backend: id, threadId: id });
+export const dashboardItem = row({ owner: connectOwner, summary: inventoryLinkRow });
+export type DashboardItem = Infer<typeof dashboardItem>;
+export const dashboardMetadata = row({
+  coverage: array(row({
+    owner: connectOwner, state: one("included", "catching-up", "not-responding", "needs-update"),
+  }), 32),
+  graceSeconds: lit(90),
+});
+export const dashboardChange = row({
+  collectionRev: digest, order: array(dashboardKey, 50), upserts: array(dashboardItem, 50),
+  metadata: dashboardMetadata, nextCursor: opt(cursor),
+});
+export type DashboardChange = Infer<typeof dashboardChange>;
+
+function dashboardBefore(a: DashboardItem, b: DashboardItem) {
+  const left = a.summary;
+  const right = b.summary;
+  if ((left.attention === "recent") !== (right.attention === "recent")) return right.attention === "recent";
+  const time = left.updatedAtMs ?? 0n;
+  const next = right.updatedAtMs ?? 0n;
+  if (time !== next) return time > next;
+  if (a.owner !== b.owner) return a.owner < b.owner;
+  if (left.backend !== right.backend) return left.backend < right.backend;
+  return left.threadId < right.threadId;
+}
+
+function validDashboard(targets: ReadonlySet<string>, metadata: Infer<typeof dashboardMetadata>,
+  items: DashboardItem[], order?: DashboardChange["order"]) {
+  const coverage = new Map<string, boolean>();
+  for (const { owner, state } of metadata.coverage) {
+    if (!targets.has(owner) || coverage.has(owner)) return false;
+    coverage.set(owner, state === "included" || state === "catching-up");
+  }
+  const changes = new Map<string, DashboardItem>();
+  for (const [i, item] of items.entries()) {
+    const { owner, summary } = item;
+    const key = JSON.stringify([owner, summary.backend, summary.threadId]);
+    if (!coverage.get(owner) || changes.has(key)) return false;
+    if (!order && i && !dashboardBefore(items[i - 1]!, item)) return false;
+    changes.set(key, item);
+  }
+  if (!order) return true;
+  // The receiver checks retained rows after reconstructing membership.
+  // Here we can already verify relative rank among the supplied rows.
+  const seen = new Set<string>();
+  let prior: DashboardItem | undefined;
+  for (const { owner, backend, threadId } of order) {
+    const key = JSON.stringify([owner, backend, threadId]);
+    if (!coverage.get(owner) || seen.has(key)) return false;
+    seen.add(key);
+    const item = changes.get(key);
+    if (!item) continue;
+    if (prior && !dashboardBefore(prior, item)) return false;
+    prior = item;
+    changes.delete(key);
+  }
+  return !changes.size;
+}
+
 const queueScope = tagged("kind", 2, [
   ["summary", row({ thread: threadKey, kind: lit("summary") })],
   ["entry", row({ thread: threadKey, kind: lit("entry"), queueEntryId: id })],
@@ -358,8 +442,11 @@ const size = { columns: positive, rows: positive };
 const pty = row({
   sessionId: id, lease: id, ...size, outputSeq: u64, thread: opt(threadKey), cwd: opt(text(4096)), shell: opt(label),
   name: opt(label), foregroundCommand: opt(bool), status: opt(one("running", "exited", "restored")),
+  createdAt: opt(u53), pid: opt(u53), panelHidden: opt(bool), exitCode: opt(integer(-2147483648, 4294967295)), unknownExit: opt(lit(true)),
 });
-const snapshot = row({ session: pty, screen: bytes(131072), reset: bool });
+const snapshot = row({
+  session: pty, screen: bytes(131072), reset: bool, timestamp: opt(u53), truncated: opt(bool), pendingEscape: opt(text(131072)),
+});
 const lease = row({ serviceId: id, lease: id, port: positive, expiresAtMs: u64 });
 const allocation = row({ allocationId: id, authority: peer, holder: peer, generation: u64, expiry: u64 });
 const policy = row({ enabled: bool, revision });
@@ -403,6 +490,14 @@ const launch = {
   ...creation, agent: opt(agent), mcpConnectionIds: opt(array(id, 100)), mcpProviderServersEnabled: opt(bool),
   codexSkillProfileId: opt(id),
 };
+const launchFailure = row({ message: body });
+const createdThread = {
+  threadId: id, backend: nativeBackend, executionMode: one("default", "auto", "full-access"),
+  pinnedRank: opt(id), autoPinFailure: opt(launchFailure), codexEnvironmentRuntime: opt(runtime),
+  codexEnvironmentStartupFailure: opt(row({
+    message: body, phase: one("setup", "action"), worktreeCleanupAvailable: bool,
+  })),
+};
 const launchSettings = row({
   backend: id, model: opt(id), ...launch, codexModelProviderId: opt(id), codexEnvironmentId: opt(id),
   codexEnvironmentActionId: opt(id), codexEnvironmentExecutionTarget: opt(id), tokenMiserEnabled: opt(bool),
@@ -423,7 +518,7 @@ const reviewTarget = tagged("type", 1, [
 ]);
 const attribution = row({
   kind: one("agent", "sub-agent", "automation"),
-  sourceThread: row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id), rootTurnId: opt(id), title: opt(label) }),
+  sourceThread: opt(row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id), rootTurnId: opt(id), title: opt(label) })),
   threadTodo: opt(row({ id, title: opt(label) })),
 });
 const reactions = row({ include: opt(array(text(128), 32)), exclude: opt(array(text(128), 32)) });
@@ -497,7 +592,9 @@ function buildQueries() {
 
   return {
     "directory.roots": nav(listing, list(named)),
-    "directory.browse": nav(row({ path: id, ...page }), list(file)),
+    "directory.browse": nav(row({ path: text(4096, 1), ...page, filter: opt(text(1020)) }), row({
+      items: array(row({ path: text(4352, 1), name: id, length: u64 }), 100), nextCursor: opt(cursor), truncated: bool,
+    })),
     "directory.launchpad": nav(directory, row({ command: label, path: id })),
     "thread.admission": metadata(threadKey, state),
     "thread.skills": metadata(threadPage, list(named)),
@@ -672,7 +769,26 @@ function buildCommands() {
     ...execution, model: opt(id), clientUserMessageId: opt(id), reasoningSummary: opt(one("auto", "concise", "detailed", "none")),
     reviewFix: opt(bool), messageOrigin: opt(attribution), collaborationMode: opt(collaborationMode),
   };
-  const turnInput = row({ ...message, queuePolicy: one("reject", "queue"), ...turnOptions });
+  const turnInput = row({
+    ...message, queuePolicy: one("reject", "queue"), ...turnOptions,
+    mountCreatedThreads: opt(lit(false)), delivery: opt(lit("new_turn")), clearDeveloperInstructions: opt(lit(true)),
+    acpRuntime: opt(row({
+      configValues: opt(array(row({ key: id, value: label }), 128)), currentModeId: opt(id),
+      currentModelId: opt(id), reasoningEffort: opt(id), updatedAt: opt(integer(0, Number.MAX_SAFE_INTEGER)),
+    })),
+    boundedStart: opt(row({
+      before: integer(1, Number.MAX_SAFE_INTEGER), worktreePath: text(4096, 1), repository: text(140, 1),
+    })),
+    factoryBuilderIsolation: opt(lit(FACTORY_BUILDER_ISOLATION)),
+  });
+  const pushedFile = row({ path: text(4096, 1), sizeBytes: u32, sha256: text(64, 64) });
+  const receiveHandoff = command(2, Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
+    | Pwf3GrantScope.SCOPE_BLOB_WRITE);
+  const handoffResult = row({
+    handoffId: id, sourceThreadId: id, instanceId: peer, backend: nativeBackend, threadId: id,
+    directoryPath: text(4096, 1), sourceArchived: bool, sourceLocked: opt(bool), summarySource: opt(one("agent", "digest")),
+    title: opt(label), warnings: array(body, 128),
+  });
   const queued = { queueEntryId: id, expectedRevision: revision };
   const scheduled = { actionId: id, expectedRevision: revision };
   const scheduleTarget = tagged("kind", 1, [
@@ -700,26 +816,37 @@ function buildCommands() {
   const tcpBinding = row({ ...binding, port: positive, expiresAtMs: u64 });
 
   return {
-    "directory.register": place(ownerTarget, row({ path: id, name: label }), directory),
+    "directory.register": place(ownerTarget, row({ path: text(4096, 1), name: label }), row({ dirId: text(4106, 1) })),
     "directory.remove": place(directory, changed),
     "directory.archive": place(directory, changed),
     "directory.seen": place(directory, changed),
     "attention.release": place(ownerTarget, row({ lease: id })),
-    "thread.create": manage(ownerTarget, row({ backend: id, projectKey: opt(id), model: opt(id), title: opt(label), ...launch }), threadKey),
+    "thread.create": manage(ownerTarget, row({
+      backend: nativeBackend, projectKey: opt(text(4106, 1)), model: opt(id), title: opt(label), ...launch,
+      cwd: opt(text(4096, 1)), codexEnvironmentRuntime: opt(runtime), acpRuntime: opt(acpRuntime),
+    }), row({
+      ...createdThread, codexSkillProfile: opt(row({ profileId: id, profileName: label, hiddenSkills: array(label, 4096) })),
+      codexSkillProfilePersistenceFailure: opt(launchFailure),
+    })),
     "thread.fork": manage(threadKey, refine(row({
       turnId: opt(id), title: opt(label), ...creation, beforeTurnId: opt(id), deferGoalContinuation: opt(bool),
-      model: opt(id), modelProvider: opt(id), projectKey: opt(id), worktreeBranchMode: opt(one("attached", "detached")),
+      model: opt(id), modelProvider: opt(id), projectKey: opt(text(4106, 1)), worktreeBranchMode: opt(one("attached", "detached")),
       excludedWorktreePaths: opt(array(text(4096), 100)), codexEnvironmentSetupProgressKey: opt(id),
-    }), "single fork boundary", v => !v.turnId || !v.beforeTurnId), threadKey),
+      directoryPath: opt(text(4096, 1)), directoryKind: opt(one("directory", "workspace", "unlinked")), directoryLabel: opt(label),
+    }), "single fork boundary", v => !v.turnId || !v.beforeTurnId), row({
+      ...createdThread, sourceThreadId: id, workMode: one("local", "worktree"), linkedDirectory: opt(linkedDirectory),
+      gitBranch: opt(id), observedGitBranch: opt(id),
+    })),
     "thread.archive": manage(threadKey, changed),
     "thread.restore": manage(threadKey, changed),
     "thread.undoArchive": manage(threadKey, request),
-    "thread.rename": manage(threadKey, row({ title: label })),
+    "thread.rename": manage(threadKey, row({ title: label, expectedName: opt(label) })),
     "thread.seen": manage(threadKey, row({ seq: u64 })),
-    "thread.reaction": manage(threadKey, row({ reaction: label })),
+    "thread.reaction": manage(threadKey, row({ reaction: label, present: opt(bool) }), row({ reactions: array(text(128), 200) })),
     "thread.lock": manage(threadKey, flag),
-    "thread.hibernate": manage(threadKey, flag),
-    "thread.pin": manage(threadKey, flag),
+    "thread.hibernate": manage(threadKey, row({ enabled: opt(bool), restore: opt(bool) }),
+      row({ hibernated: bool, keepAwake: bool, restoreError: opt(body) })),
+    "thread.pin": manage(threadKey, row({ enabled: bool, rank: opt(id) }), row({ pinnedRank: opt(id) })),
     "thread.settle": manage(threadKey, flag),
     "directory.settle": manage(directory, changed),
     "thread.snooze": manage(threadKey, row({ until: u64 })),
@@ -731,13 +858,34 @@ function buildCommands() {
     "thread.parent": manage(threadKey, row({ parent: opt(threadKey), revision })),
     "thread.order": manage(threadKey, order),
     "thread.collapse": manage(threadKey, flag),
-    "turn.start": submit(threadKey, turnInput, row({ turnId: id })),
+    "turn.start": submit(row({ threadId: id, backend: id, factoryAdmission: opt(lit(true)) }), turnInput, row({ turnId: id })),
     "turn.steer": submit(threadKey, row({
-      ...message, ...expected, fallback: one("none", "queue", "start"), delivery: opt(one("next", "now")), messageOrigin: opt(attribution),
-    }), row({ turnId: id })),
+      ...message, ...expected, fallback: one("none", "queue", "start"), delivery: opt(one("next", "now")),
+      messageOrigin: opt(attribution), mountCreatedThreads: opt(lit(false)),
+      followUp: opt(row({
+        displayText: body, text: opt(array(body, 128)), executionMode: opt(one("default", "auto")),
+        model: opt(id), collaborationMode: opt(collaborationMode), clearDeveloperInstructions: opt(lit(true)),
+        serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool), reviewFix: opt(bool),
+      })),
+    }), row({
+      turnId: id, disposition: opt(one("held", "queued", "steered", "scheduled", "started")),
+      queueEntryId: opt(id), queueEntryCreatedAt: opt(u53), holdReason: opt(body), fallbackReason: opt(lit("native-review")),
+      // Retain scheduler identities and decisions without storing prompts or attachments in receipts.
+      action: opt(row({
+        id, status: one("held", "scheduled", "dispatching", "queued", "started", "cancelled", "failed"),
+        scheduledFor: u53, queueEntryId: opt(id), turnId: opt(id), errorMessage: opt(body),
+        manualReleaseRequired: opt(bool), holdCause: opt(lit("thread_lock")), createdAt: u53, updatedAt: u53,
+      })),
+    })),
     "turn.queue": submit(threadKey, row({ ...message, ...turnOptions }), row({ queueEntryId: id })),
     "turn.restart": operate(threadKey, row(expected)),
-    "queue.edit": operate(threadKey, row({ ...queued, ...message })),
+    "queue.edit": operate(threadKey, union(
+      row({ ...queued, ...message }), row({ queueEntryId: id, replacement: attribution, ...message }),
+    ), row({
+      turnId: id, queueEntryId: opt(id), position: opt(u32), sendPosition: opt(u32), queueEntryCreatedAt: opt(u53),
+      queueBlocker: opt(one("review_auto_fix", "earlier_turn", "active_turn", "held", "paused",
+        "provider_capacity", "dispatch_in_flight", "dispatch_suspended")),
+    })),
     "queue.cancel": operate(threadKey, row(queued)),
     "queue.release": operate(threadKey, row(queued)),
     "queue.reorder": operate(threadKey, row({ ...queued, position: u32 })),
@@ -768,7 +916,7 @@ function buildCommands() {
     "runtime.option": manage(threadKey, setting),
     "thread.agent": manage(threadKey, row({ agentId: id })),
     "agent.writeMemory": manage(threadKey, row({ text: body, revision })),
-    "thread.tokenMiser": manage(threadKey, flag),
+    "thread.tokenMiser": manage(threadKey, row({ enabled: union(bool, lit("inherit")) })),
     "thread.jobMonitor": manage(threadKey, flag),
     "thread.model": manage(threadKey, model),
     "model.record": manage(ownerTarget, model),
@@ -784,16 +932,38 @@ function buildCommands() {
     "directory.attach": manage(threadKey, directory),
     "directory.detach": manage(threadKey, directory),
     "launchpad.materialize": manage(directory, row({
-      revision, operationId: opt(id), submittedAt: opt(u64), input: opt(body), resources: opt(resources),
-      launchpad: opt(launchSettings), agent: opt(agent), ...parent, messageOrigin: opt(attribution),
-      scheduledFor: opt(u64), releaseLaunchpadOnSubmit: opt(bool), codexEnvironmentSetupProgressKey: opt(id),
+      operationId: opt(id), submittedAt: opt(u53), input: opt(body), resources: opt(resources),
+      launchpad: opt(row({
+        backend: nativeBackend, directoryKind: one("directory", "workspace", "unlinked"), directoryLabel: label,
+        directoryPath: opt(text(4096)), createdAt: u53, updatedAt: u53, workMode: one("local", "worktree"),
+        executionMode: one("default", "auto"), agent: opt(agent), branchName: opt(id), acpRuntime: opt(acpRuntime),
+        model: opt(id), reasoningEffort: opt(id), fastMode: opt(bool), serviceTier: opt(id),
+        mcpConnectionIds: opt(array(id, 100)), mcpProviderServersEnabled: opt(bool),
+        cyberAccessProgram: opt(one("standard", "daybreakBlue", "daybreakRed")),
+        codexSkillProfileId: opt(id), clearSkillProfile: opt(lit(true)), codexModelProviderId: opt(id),
+        codexEnvironmentId: opt(id), codexEnvironmentActionId: opt(id), codexEnvironmentExecutionTarget: opt(one("local", "remote")),
+        messagingToolUpdateMode: opt(one("show_none", "show_less", "show_some", "show_more", "show_all")),
+        tokenMiserEnabled: opt(bool), prAutoDispatchEnabled: opt(bool), ...parent,
+      })), agent: opt(agent), ...parent, messageOrigin: opt(attribution), clearDeveloperInstructions: opt(lit(true)),
+      scheduledFor: opt(u53), releaseLaunchpadOnSubmit: opt(bool), codexEnvironmentSetupProgressKey: opt(id),
       codexEnvironmentSelector: opt(id), worktreeBase: opt(one("current_branch", "default_branch")),
       requiredWorkMode: opt(one("local", "worktree")), collaborationMode: opt(collaborationMode), reviewTarget: opt(reviewTarget),
-    }), threadKey),
+    }), row({
+      ...createdThread, workMode: one("local", "worktree"), linkedDirectory: opt(linkedDirectory), turnId: opt(id),
+      scheduledAction: opt(row({
+        id, kind: one("turn", "review", "notification"), origin: one("desktop", "messaging", "agent"),
+        status: one("held", "scheduled", "dispatching", "queued", "started", "cancelled", "failed"),
+        scheduledFor: u53, createdAt: u53, updatedAt: u53,
+      })),
+      codexSkillProfile: opt(row({ profileId: id, profileName: label, hiddenSkills: array(label, 4096) })),
+      codexSkillProfilePersistenceFailure: opt(launchFailure), turnStartFailure: opt(row({ message: body, phase: one("turn", "review") })),
+    })),
     "launchpad.manage": manage(directory, row({ action: one("create", "cancel"), revision, operationId: opt(id) })),
     "files.record": manage(threadKey, row({ files: array(file, 100) })),
-    "git.clone": writeGit(project, row({ repository: id, branch: opt(id) })),
-    "git.cancelClone": writeGit(project, request),
+    "git.clone": writeGit(union(project, ownerTarget), row({
+      repository: text(2048, 1), branch: opt(id), root: opt(text(4096, 1)), folderName: opt(text(255, 1)),
+    }), union(row({ directoryKey: text(4106, 1), directoryPath: text(4096, 1), directoryLabel: label }), row({ cancelled: lit(true) }))),
+    "git.cancelClone": writeGit(union(project, ownerTarget), request, row({ requested: bool })),
     "git.detach": writeGit(threadKey, pull),
     "git.autoDispatch": writeGit(pull, flag),
     "git.cancelDispatch": writeGit(pull, request),
@@ -816,7 +986,7 @@ function buildCommands() {
       streamId: opt(bindingId), resumeSessionId: opt(id) }), pty),
     "pty.resize": shell(terminal, row({ ...binding, ...size })),
     "pty.detach": shell(terminal, row(binding)),
-    "pty.reattach": shell(terminal, row({ ...binding, lastOutputSeq: u64 }), snapshot),
+    "pty.reattach": shell(terminal, row({ lease: opt(id), streamId: bindingId, lastOutputSeq: u64 }), snapshot),
     "pty.close": shell(terminal, row({ lease: id, retainHistory: opt(bool), streamId: opt(bindingId) })),
     "tcp.lease": forward(service, row({ port: positive, requestedExpiry: u64 }), lease),
     "tcp.renew": forward(service, lease, lease),
@@ -844,12 +1014,31 @@ function buildCommands() {
     "notifications.seen": operate(threadKey, request),
     "notifications.dismiss": operate(threadKey, request),
     "notifications.manage": operate(threadKey, row({ requestId: id, enabled: bool })),
-    "handoff.prepare": manage(threadKey, row({ destination: peer }), ref),
-    "handoff.send": manage(threadKey, row({ destination: peer, resources })),
-    "handoff.import": manage(ownerTarget, row({ resources }), threadKey),
+    "handoff.prepare": receiveHandoff(ownerTarget, row({
+      repository: opt(text(4096, 1)), automatedInitiator: opt(bool), continuation: opt(row({ backend: nativeBackend })),
+      git: opt(row({ head: id, ref: id, origin: text(4096, 1), sourceBranch: opt(id), cwdRelative: opt(text(4096)) })),
+      gitBundle: opt(row({
+        head: id, indexCommit: id, worktreeCommit: id, bundleRefPrefix: id, origin: opt(text(4096)),
+        sourceBranch: opt(id), upstreamRef: opt(id), fetchRefs: array(id, 4096), prerequisites: array(id, 4096),
+        cwdRelative: opt(text(4096)),
+      })),
+    }), row({
+      version: one(2, 3), platform: id, git: opt(row({ head: id })), gitBundle: opt(row({ head: id })),
+      backends: opt(array(nativeBackend, 256)),
+    })),
+    "handoff.send": command(2, 12n)(threadKey, row({
+      targetInstanceId: peer, handoffId: opt(id), operation: one("copy", "move"), targetRepositoryPath: opt(text(4096, 1)),
+      automatedInitiator: opt(bool), continuation: opt(row({
+        backend: opt(nativeBackend), model: opt(id), reasoningEffort: opt(id), executionMode: opt(one("default", "auto")),
+        summaryMode: opt(one("agent", "digest")), instructions: opt(body), runningPolicy: opt(one("wrap_up", "wait", "stop")),
+      })),
+    }), handoffResult),
+    "handoff.import": receiveHandoff(ownerTarget, row({
+      handoffId: id, file: pushedFile, targetRepositoryPath: opt(text(4096, 1)), automatedInitiator: opt(bool),
+    }), handoffResult),
     "messaging.deliver": deliver(destination, row(message)),
     "file.push": command(2, 512n)(ownerTarget, row({ ref: row({ ...resourceIdentity, purpose: lit("filePush") }) }),
-      row({ path: text(4096, 1), sizeBytes: u32, sha256: text(64, 64) })),
+      pushedFile),
     "messaging.exportOriginal": deliver(originalContext, row({ attachmentId: id, receiptId: id }), original),
     "pty.rename": shell(terminal, row({ lease: id, name: label })),
     "messaging.upload": deliver(destination, ref),
@@ -903,11 +1092,19 @@ export function dispatchHashInput(dispatch: Dispatch): DetCbor {
   });
 }
 
-export function commandSchemas<K extends CommandTag>(tag: K) {
+export function commandSchemas<K extends CommandTag>(tag: K):
+  ReturnType<typeof commandRecords<K, Command[K]["target"], Command[K]["input"], Command[K]["result"]>> {
   const spec: Command[K] = commands[tag];
   const target: Command[K]["target"] = spec.target;
   const input: Command[K]["input"] = spec.input;
   const result: Command[K]["result"] = spec.result;
+  return commandRecords(tag, target, input, result);
+}
+
+// Infer the common envelope independently of the growing command union.
+function commandRecords<K extends string, T extends Schema, I extends Schema, R extends Schema>(
+  tag: K, target: T, input: I, result: R,
+) {
   const identity = { tag: lit(tag), owner: peer, requestId: id };
   const callerScope = opt(id);
   const dispatch = row({
@@ -940,6 +1137,11 @@ export function eventBatch<T>(event: Schema<T>) {
   }), "increasing sequence", b => b.newSeq > b.baseSeq);
 }
 
+function dashboardBatch(event: Schema<DashboardChange>) {
+  return refine(eventBatch(event), "one dashboard change per sequence",
+    batch => batch.newSeq - batch.baseSeq === BigInt(batch.events.length));
+}
+
 // Only an applied snapshot or successfully committed batch advances the cursor.
 // Neither SUB_ACK nor SUB_RESET supplies a cursor.
 export function replayDecision(applied: ReplayCursor | undefined, batch: { epoch: bigint; baseSeq: bigint; newSeq: bigint }) {
@@ -951,6 +1153,7 @@ export function replayDecision(applied: ReplayCursor | undefined, batch: { epoch
 
 type Streaming = "unary" | "server_stream" | "duplex_lane4" | "bulk_lane5";
 interface Gate {
+  requiresConnectIngress?: boolean;
   profileId: ProfileId;
   profileVersion: number;
   additionalProfiles: readonly (readonly [ProfileId, number])[];
@@ -969,7 +1172,7 @@ export interface Operation extends Gate {
   responseSchema: Schema;
   streamItemSchema?: Schema;
   errorCodes: readonly E[];
-  resolve: (request: DetCbor) => Operation;
+  resolve: (request: DetCbor, navigationVersion?: number) => Operation;
 }
 const requesters = [PeerRole.client, PeerRole.owner, PeerRole.dual];
 const owners = [PeerRole.owner, PeerRole.dual];
@@ -985,16 +1188,17 @@ function buildRegistry() {
 
   function register<T>(
     method: string, profileId: ProfileId, mask: bigint, requestSchema: Schema<T>, responseSchema: Schema,
-    options: Options = {}, specialize?: (request: T) => Partial<Gate & Pick<Operation, "responseSchema" | "streamItemSchema">>,
+    options: Options = {}, specialize?: (request: T, navigationVersion?: number) =>
+      Partial<Gate & Pick<Operation, "responseSchema" | "streamItemSchema" | "allowedCallerRoles">>,
   ) {
     const operation: Operation = {
       method, lane: 2, streaming: "unary", profileId, profileVersion: 1, additionalProfiles: [],
       allowedCallerRoles: requesters, allowedResponderRoles: mask === 4096n ? servers : owners,
       requiredGrantScopes: mask, requestSchema, responseSchema, errorCodes: errors, ...options,
       coreFeatureBits: CORE_NATIVE | (options.coreFeatureBits ?? 0n),
-      resolve(request) {
+      resolve(request, navigationVersion) {
         const value = decodeValue(requestSchema, request);
-        return specialize ? { ...operation, ...specialize(value) } : operation;
+        return specialize ? { ...operation, ...specialize(value, navigationVersion) } : operation;
       },
     };
     const family = variants.get(method) ?? new Map();
@@ -1024,20 +1228,50 @@ function buildRegistry() {
     register("collection.read", profileId, mask, request, collectionResponse<unknown>(item), {
       variant: key, additionalProfiles: profileId === 1 ? [] : [[1, 1]],
       allowedResponderRoles: key === Id.PEER_DIRECTORY ? gateways : owners,
-    }, value => {
+    }, (value, navigationVersion) => {
       let projection: Schema = item;
       let metadata: Schema | undefined;
       let profileVersion = 1;
       let requiredGrantScopes = mask;
       if (key === Id.THREAD_LIST) {
         const selected = listScope.parse(value.scope, "encode", []).value;
+        if (selected.kind === "gateway") {
+          if ((value.pageLimit ?? 50) > 50 || value.anchor || value.knownRev || value.knownBaseline || value.resume) {
+            throw new SchemaError("constraint", ["collection.read"], "bounded dashboard page");
+          }
+          const targets = new Set(selected.targets.map(pin => pin.owner));
+          return {
+            requiredGrantScopes: 3n, profileVersion: 3, additionalProfiles: [[ProfileId.CONNECT, 2]] as const,
+            allowedCallerRoles: [PeerRole.client], requiresConnectIngress: true,
+            responseSchema: refine(collectionResponse(dashboardItem, dashboardMetadata), "authorized dashboard", response =>
+              response.kind === 3 && response.items.length <= (value.pageLimit ?? 50)
+              && response.totalHint === undefined && response.stringTable === undefined && !!response.metadata
+              && validDashboard(targets, response.metadata, response.items)),
+          };
+        }
         projection = selected.projection === "full" ? fullRow : compactRow;
         if (selected.projection === "summary") {
           profileVersion = 2;
           const target = selected.kind === "exact" ? selected.selector : undefined;
           projection = target ? refine(inventoryRow, "requested thread", item =>
             item.threadId === target.threadId && item.backend === target.backend) : inventoryLinkRow;
-          metadata = inventoryMetadata;
+          // Exact selections and peers without a negotiated version keep
+          // the closed, coverage-only metadata shape.
+          metadata = !target && (navigationVersion ?? 0) >= 3 ? namedInventoryMetadata : inventoryMetadata;
+          if (selected.kind === "exact" && selected.verify) {
+            if (value.pageLimit !== 1 || value.cursor || value.anchor || value.knownRev || value.knownBaseline || value.resume) {
+              throw new SchemaError("constraint", ["collection.read"], "single selected review");
+            }
+            profileVersion = 4;
+            const key = selected.verify;
+            projection = refine(inventoryRow, "selected review", item => {
+              const pr = item.reviews?.[0];
+              return item.threadId === selected.selector.threadId && item.backend === selected.selector.backend
+                && item.reviews?.length === 1 && !!pr && pr.provider === key.provider && pr.org === key.org
+                && pr.repo === key.repo && pr.number === key.number;
+            });
+            metadata = reviewObservation;
+          }
         }
       } else if (key === Id.THREAD_QUEUE) {
         const entry = queueScope.parse(value.scope, "encode", []).value.kind === "entry";
@@ -1047,6 +1281,9 @@ function buildRegistry() {
       return {
         requiredGrantScopes, profileVersion,
         responseSchema: refine(collectionResponse(projection, metadata), "matching reuse revision", response => {
+          if (profileVersion === 4) {
+            return (navigationVersion ?? 0) >= 4 && response.kind === 3 && response.items.length === 1 && !response.nextCursor;
+          }
           if (response.kind === 1) return !!value.knownRev && sameValue(value.knownRev, response.collectionRev);
           if (response.kind === 2) {
             return !!value.knownBaseline && sameValue(value.knownBaseline.rangeRev, response.rangeRev);
@@ -1060,7 +1297,7 @@ function buildRegistry() {
   register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
   register("thread.history", 2, 3n, history, historyWindow);
   register("search.content", 1, 3n,
-    row({ scope: tagged("kind", 1, searchTargets), query: id, limit }), row({ count: u32 }), {
+    row({ scope: tagged("kind", 1, [["thread", threadScope], ["project", row({ kind: lit("project"), projectKey: id, backend: opt(id) })]] as const), query: id, limit }), row({ count: u32 }), {
       streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL,
       streamItemSchema: row({ thread: threadKey, turnId: id, itemId: id, excerpt: text(4096) }),
     });
@@ -1091,14 +1328,21 @@ function buildRegistry() {
       variant: tag, additionalProfiles,
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
+    function factoryGate(target: object) {
+      return tag === "turn.start" && "factoryAdmission" in target ? {
+        requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_FACTORY_OPERATE,
+        additionalProfiles: [[8, 1]] as const,
+      } : undefined;
+    }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
-      if (!attached(v.typedInput)) return {};
+      const gate = factoryGate(v.target);
+      if (!attached(v.typedInput)) return gate ?? {};
       return {
-        requiredGrantScopes: mask | 512n | (profileId === 7 ? 1n : 0n),
-        additionalProfiles: [...additionalProfiles, [2, 2]],
+        requiredGrantScopes: (gate?.requiredGrantScopes ?? mask) | 512n | (profileId === 7 ? 1n : 0n),
+        additionalProfiles: [...(gate?.additionalProfiles ?? additionalProfiles), [2, 2]],
       };
     });
-    register("command.receipt", profileId, mask, lookup, receipt, shared);
+    register("command.receipt", profileId, mask, lookup, receipt, shared, v => factoryGate(v.target) ?? {});
   }
 
   const bulk = { profileVersion: 2 };
@@ -1128,7 +1372,11 @@ function buildRegistry() {
       ...resourceGate(v.ref.purpose, !!v.verifiedOffset),
       responseSchema: refine(opened, "offset within resource", reply => reply.acceptedOffset <= v.ref.length),
     }));
-  for (const method of ["resource.status", "resource.commit", "resource.abort"]) {
+  // A normal abort preserves a committed receipt for recovery. A failed
+  // upload batch can explicitly surrender unclaimed staging reservations.
+  register("resource.abort", 2, 512n, row({ ref: resourceRef, release: opt(lit(true)) }), status, bulk,
+    v => resourceGate(v.ref.purpose));
+  for (const method of ["resource.status", "resource.commit"]) {
     register(method, 2, 512n, ref, method === "resource.commit" ? resourceRef : status, bulk,
       v => resourceGate(v.ref.purpose));
   }
@@ -1138,6 +1386,18 @@ function buildRegistry() {
     });
   }
 
+  register("events.subscribe", ProfileId.CONNECT, 3n,
+    refine(subscription("dashboard", dashboardScope), "direct dashboard", v => !v.route), ack, {
+      variant: "dashboard", lane: 3, streaming: "server_stream", profileVersion: 2, requiresConnectIngress: true,
+      additionalProfiles: [[ProfileId.NAVIGATION, 3]], allowedCallerRoles: [PeerRole.client],
+      streamItemSchema: dashboardBatch(dashboardChange),
+    }, request => {
+      const targets = new Set(request.scope.targets.map(pin => pin.owner));
+      return {
+        streamItemSchema: dashboardBatch(refine(dashboardChange, "matching dashboard", event =>
+          validDashboard(targets, event.metadata, event.upserts, event.order))),
+      };
+    });
   subscribe("thread", 2, 3n, threadKey, turn);
   subscribe("git", 5, 17n, directory, gitSummary, (scope, event) => event.dirId === scope.dirId);
   subscribe("terminal", 10, 64n, terminalScope, terminalState, (scope, event) => event.sessionId === scope.sessionId);
@@ -1164,8 +1424,14 @@ function buildRegistry() {
     register("events.subscribe", 1, 1n, subscription(topic, scope), ack, {
       variant: topic, lane: 3, streaming: "server_stream",
       streamItemSchema: eventBatch(union(...sources.map(op => op.responseSchema))),
-    }, v => {
-      const source = resolveOperation(method, encodeValue(scope, v.scope));
+    }, (v, navigationVersion) => {
+      const source = resolveOperation(method, encodeValue(scope, v.scope), v.route ? undefined : navigationVersion);
+      if (topic === "collection" && source.requiresConnectIngress) {
+        throw new SchemaError("constraint", [method], "use dashboard subscription");
+      }
+      if (topic === "collection" && source.profileId === ProfileId.NAVIGATION && source.profileVersion === 4) {
+        throw new SchemaError("constraint", [method], "verification is a one-shot read");
+      }
       return {
         profileId: source.profileId, profileVersion: source.profileVersion, additionalProfiles: source.additionalProfiles,
         requiredGrantScopes: source.requiredGrantScopes, allowedResponderRoles: source.allowedResponderRoles,
@@ -1195,7 +1461,7 @@ export const pwf3Operations = /* @__PURE__ */ allOperations();
 export function getPwf3Operation(method: string, variant: string | number): Operation | undefined;
 export function getPwf3Operation(method: string): {
   method: string; variants: Operation[]; requestSchema: Schema;
-  resolve: (request: DetCbor) => Operation;
+  resolve: (request: DetCbor, navigationVersion?: number) => Operation;
 } | undefined;
 export function getPwf3Operation(method: string, variant?: string | number) {
   const family = variants.get(method);
@@ -1208,7 +1474,7 @@ export function getPwf3Operation(method: string, variant?: string | number) {
     method, variants: entries,
     requestSchema: entries.length === 1 ? entries[0].requestSchema
       : tagged(name, key, entries.map(v => [v.variant!, v.requestSchema] as const)),
-    resolve: (request: DetCbor) => resolveOperation(method, request),
+    resolve: (request: DetCbor, navigationVersion?: number) => resolveOperation(method, request, navigationVersion),
   };
 }
 
@@ -1221,8 +1487,8 @@ function operationFor(method: string, request: DetCbor) {
   return op;
 }
 
-function resolveOperation(method: string, request: DetCbor) {
-  return operationFor(method, request).resolve(request);
+function resolveOperation(method: string, request: DetCbor, navigationVersion?: number) {
+  return operationFor(method, request).resolve(request, navigationVersion);
 }
 
 export function validatePwf3Request(method: "command.dispatch", request: DetCbor): Dispatch;
@@ -1251,9 +1517,9 @@ function sameValue(a: DetCbor, b: DetCbor): boolean {
 export function validatePwf3Response(
   method: "command.dispatch" | "command.receipt", request: DetCbor, response: DetCbor, features?: bigint,
 ): Receipt;
-export function validatePwf3Response(method: string, request: DetCbor, response: DetCbor, features?: bigint): unknown;
-export function validatePwf3Response(method: string, request: DetCbor, response: DetCbor, features = CORE_NATIVE) {
-  const op = resolveOperation(method, request);
+export function validatePwf3Response(method: string, request: DetCbor, response: DetCbor, features?: bigint, navigationVersion?: number): unknown;
+export function validatePwf3Response(method: string, request: DetCbor, response: DetCbor, features = CORE_NATIVE, navigationVersion?: number) {
+  const op = resolveOperation(method, request, navigationVersion);
   const result = decodeValue(op.responseSchema, response);
   if (request instanceof Map && response instanceof Map) {
     if (method === "command.dispatch" || method === "command.receipt") {
@@ -1278,27 +1544,38 @@ export function validatePwf3Response(method: string, request: DetCbor, response:
   return result;
 }
 
-export function validatePwf3StreamItem(method: string, request: DetCbor, item: DetCbor, features: bigint) {
-  const op = resolveOperation(method, request);
-  if (!op.streamItemSchema || (op.coreFeatureBits & ~features)) {
-    throw new SchemaError("constraint", [method], "negotiated stream");
-  }
-  const value = decodeValue(op.streamItemSchema, item);
-  if (op.lane === 3 && request instanceof Map && item instanceof Map) {
-    if (request.get(1) !== item.get(1)) throw new SchemaError("constraint", [method], "subscription ID");
-    if (op.variant === "collection" || op.variant === "command") {
-      const events = item.get(4);
-      if (Array.isArray(events)) for (const event of events) {
-        validatePwf3Response(op.variant === "collection" ? "collection.read" : "command.receipt",
-          request.get(3), event, features);
+export function validatePwf3StreamItem(method: string, request: DetCbor, item: DetCbor, features: bigint, navigationVersion?: number) {
+  return resolvePwf3Stream(method, request, features, navigationVersion).validate(item);
+}
+
+// Resolve immutable subscription scope once per open. Keep all wire checks
+// attached to that request, including the ID and nested response bindings.
+// Live authorization and grant revocation remain the session's responsibility.
+export function resolvePwf3Stream(method: string, request: DetCbor, features: bigint, navigationVersion?: number) {
+  const op = resolveOperation(method, request, navigationVersion);
+  function validate(item: DetCbor) {
+    if (!op.streamItemSchema || (op.coreFeatureBits & ~features)) {
+      throw new SchemaError("constraint", [method], "negotiated stream");
+    }
+    const value = decodeValue(op.streamItemSchema, item);
+    if (op.lane === 3 && request instanceof Map && item instanceof Map) {
+      if (request.get(1) !== item.get(1)) throw new SchemaError("constraint", [method], "subscription ID");
+      if (op.variant === "collection" || op.variant === "command") {
+        const events = item.get(4);
+        if (Array.isArray(events)) for (const event of events) {
+          validatePwf3Response(op.variant === "collection" ? "collection.read" : "command.receipt",
+            request.get(3), event, features, navigationVersion);
+        }
       }
     }
+    return value;
   }
-  return value;
+  return { operation: op, validate };
 }
 
 export function authorizePwf3Operation(
-  role: PeerRole, support: OperationSupport, grants: bigint, method: string, request: DetCbor,
+  role: PeerRole, support: OperationSupport & { authenticatedConnectIngress?: boolean },
+  grants: bigint, method: string, request: DetCbor,
   responder: PeerRole = PeerRole.owner,
   interest?: SubscriptionInterestPolicy,
   authenticatedOwner?: string,
@@ -1312,6 +1589,7 @@ export function authorizePwf3Operation(
     throw error;
   }
   if (!op.allowedCallerRoles.includes(role) || !op.allowedResponderRoles.includes(responder)) return E.ERR_SCOPE_DENIED;
+  if (op.requiresConnectIngress && !support.authenticatedConnectIngress) return E.ERR_SCOPE_DENIED;
   if ((op.coreFeatureBits & ~support.coreFeatureBits)
     || !((support.profiles.get(op.profileId) ?? 0) >= op.profileVersion)
     || op.additionalProfiles.some(([key, version]) => !((support.profiles.get(key) ?? 0) >= version))) {

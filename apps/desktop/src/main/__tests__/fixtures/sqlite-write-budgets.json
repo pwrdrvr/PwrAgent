@@ -118,7 +118,7 @@
   "assigned-reuse": {"commits": 4, "note": "Queue and complete a second turn on the same thread", "observedWalBytes": 61800, "rowsChanged": 4, "statements": 4},
   "assigned-first": {"commits": 6, "note": "Admit, restrict, bind and complete the first role turn", "observedWalBytes": 70040, "rowsChanged": 6, "statements": 6},
   "assigned-upsert": {"commits": 1, "note": "Register one profile singleton", "observedWalBytes": 12392, "rowsChanged": 1, "statements": 1},
-  "peer-parent-collapsed-project-thread-creation": {"commits": 5, "note": "A peer agent's new thread into a collapsed project, with its parent link and automatic pin. At 100 starts/day, about 7 MB/day. No idle writes.", "observedWalBytes": 74160, "rowsChanged": 5, "statements": 5},
+  "peer-parent-collapsed-project-thread-creation": {"commits": 6, "note": "A peer agent's new thread into a collapsed project, with its parent link, automatic pin and one pre-baseline creation record.", "observedWalBytes": 78280, "rowsChanged": 6, "statements": 6},
   "project-move-migrate": {"commits": 1, "note": "One project move migrates redirects, launchpad, directory overlay, git status, and thread overlays in a single SQLite transaction.", "observedWalBytes": 37080, "rowsChanged": 7, "statements": 8},
   "savings-evaluation": {"commits": 1, "note": "One scan seals completed studies together", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "savings-track": {"commits": 1, "note": "One operator-confirmed adoption baseline", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
@@ -293,7 +293,7 @@
   "settled-section-fold": {"commits": 1, "note": "Open one project's Settled section: one commit, as the Unpinned fold. ~8 KB WAL per toggle: at 50 toggles/day, ~0.4 MB/day; no idle writes.", "observedWalBytes": 8272, "rowsChanged": 1, "statements": 1},
   "thread-settle-actions": {"commits": 3, "note": "Settle one pinned thread, Settle Unpinned… over three, and two turn starts: one commit per action that changes state, none for a turn start on an unsettled thread. ~12 KB WAL per action: at 100 actions/day, ~1.2 MB/day; no idle writes.", "observedWalBytes": 37080, "rowsChanged": 5, "statements": 5},
   "antigravity-usage-reservation": {"commits": 2, "note": "one CLI attempt reserves a crash deadline, then records completion", "observedWalBytes": 4120, "rowsChanged": 2, "statements": 2},
-  "federated-launchpad-model-defaults": {"commits": 4, "note": "One peer launch with an explicit model choice, including the ordinary thread creation writes.", "observedWalBytes": 57680, "rowsChanged": 14, "statements": 10},
+  "federated-launchpad-model-defaults": {"commits": 5, "note": "One peer launch with an explicit model choice, including ordinary thread creation and one pre-baseline creation record.", "observedWalBytes": 61800, "rowsChanged": 15, "statements": 11},
   "acp-compaction-stop-failure-after-usage-flush": {"commits": 2, "note": "Two terminal commits after billing already flushed. The stop records timing, then the provider failure saves context without another usage line. The control without a fill commits once (4120 WAL bytes).", "observedWalBytes": 12360, "rowsChanged": 2, "statements": 2},
   "acp-compaction-unbilled-cancellation": {"commits": 1, "note": "One terminal commit retires a pending candidate after an unbilled ordinary prompt. The fill and stop acknowledgement make no writes.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "opencode-late-compaction-instruction-receipt": {"commits": 1, "note": "Five completion deliveries after prompt settlement clear one stored instruction receipt.", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},
@@ -377,7 +377,7 @@
   "messaging-agent-preset-picker-open": {"commits": 3, "note": "One picker open, 57,680 WAL bytes or 0.58 MB/day at 10 opens/day.", "observedWalBytes": 57680, "rowsChanged": 3, "statements": 3},
   "agent-preset-delete": {"commits": 1, "note": "One explicit delete. Listing and retrying the delete commit nothing.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "agent-preset-save": {"commits": 1, "note": "One explicit preset save.", "observedWalBytes": 8272, "rowsChanged": 1, "statements": 1},
-  "cold-collapsed-project-thread-creation": {"commits": 4, "note": "One new thread, including its automatic pin with no navigation snapshot. At 100 starts/day, about 5.4 MB/day. No idle writes.", "observedWalBytes": 53560, "rowsChanged": 4, "statements": 4},
+  "cold-collapsed-project-thread-creation": {"commits": 5, "note": "One new thread with its automatic pin from a saved fold and one pre-baseline creation record.", "observedWalBytes": 57680, "rowsChanged": 5, "statements": 5},
   "navigation-remove-project-retain-case-alias-drafts": {"commits": 1, "note": "Removing a project hides the case aliases and retains their drafts in one commit. At 100 removals/day and 12,360 bytes/commit, about 1.24 MB/day; zero idle writes.", "observedWalBytes": 12360, "rowsChanged": 3, "statements": 3},
   "thread-todo-ci-approval-settled": {"commits": 1, "note": "The owner saw an approval card's gate cleared (approved anywhere) or its run end: the card is marked done.", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},
   "thread-todo-ci-approval-still-waiting": {"commits": 0, "note": "One reconciler check of an approval card's run that is still held at its gate.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
@@ -433,7 +433,7 @@
   "navigation-remove-project-retain-unregistered-worktree-draft": {"commits": 1, "note": "Removing an empty project leaves its hidden worktree draft recoverable in one commit. At 100 removals/day and 8 KiB/commit, this is about 0.8 MB/day.", "observedWalBytes": 0, "rowsChanged": 2, "statements": 2},
   "navigation-remove-project-retain-registered-worktree-draft": {"commits": 1, "note": "Removing an empty project leaves its hidden worktree draft recoverable in one commit. At 100 removals/day and 8 KiB/commit, this is about 0.8 MB/day.", "observedWalBytes": 0, "rowsChanged": 3, "statements": 3},
   "navigation-remove-project-worktree-registration": {"commits": 1, "note": "Removing an empty project also removes its legacy worktree registration in the same commit. At 100 removals/day and 8 KiB/commit, this is about 0.8 MB/day.", "observedWalBytes": 0, "rowsChanged": 3, "statements": 3},
-  "child-launch-with-automatic-pin-and-turn": {"commits": 5, "note": "Materialize a child, set its parent, pin it in the collapsed project and start its first turn.", "observedWalBytes": 74192, "rowsChanged": 6, "statements": 6},
+  "child-launch-with-automatic-pin-and-turn": {"commits": 6, "note": "Record a pre-baseline child creation, set its parent, pin it in the collapsed project and start its first turn.", "observedWalBytes": 78312, "rowsChanged": 7, "statements": 7},
   "automation-throttle-marker-burst": {"commits": 3, "note": "100 inbound messages dropped by the hourly run cap within one minute, then one more a minute later: the marker's creation, one count write for the minute and one for the later drop. A channel flooding past the cap costs at most one commit a minute per automation (~1,440 commits, ~57 MB/day at the ~40 KB a commit measured here) instead of one per message (~86,400 commits, ~3.4 GB/day at one message a second).", "observedWalBytes": 119480, "rowsChanged": 6, "statements": 6},
   "messaging-streamed-final-reply-receipt": {"commits": 25, "note": "Five streamed final replies to one binding, each with several partial edits. Partials write nothing; the final edit costs a pending marker and one settle commit.", "observedWalBytes": 391400, "rowsChanged": 30, "statements": 30},
   "automation-startup-resume-dispatch": {"commits": 2, "note": "One adopted run claims its lane and stores the provider acknowledgement.", "observedWalBytes": 49440, "rowsChanged": 2, "statements": 2},
@@ -569,13 +569,7 @@
     "rowsChanged": 7,
     "statements": 7
   },
-  "agent-created-codex-thread-token-miser-override": {
-    "commits": 4,
-    "note": "one agent-command Codex thread creation with an explicit Token Miser override; the override adds one commit to ordinary creation",
-    "observedWalBytes": 65920,
-    "rowsChanged": 4,
-    "statements": 4
-  },
+  "agent-created-codex-thread-token-miser-override": {"commits": 5, "note": "One pre-baseline agent-command Codex thread creation with an explicit Token Miser override. The override adds one commit to ordinary creation.", "observedWalBytes": 57680, "rowsChanged": 5, "statements": 5},
   "agent-designation-queue-apply": {
     "commits": 2,
     "note": "one queue commit plus one apply/error commit; 100 duplicate requests and 100 idle boundaries add no writes",
@@ -604,8 +598,8 @@
     "rowsChanged": 140,
     "statements": 140
   },
-  "agent-thread-named-environment-start": {"commits": 5, "note": "One agent-created thread with a named environment: thread start bookkeeping, setup hydration and runtime persistence; no per-event writes. ~74 KB per thread: ~7.4 MB/day at 100 agent-created threads/day, 0 MB/day idle.", "observedWalBytes": 74160, "rowsChanged": 5, "statements": 5},
-  "all-pinned-project-thread-creation": {"commits": 4, "note": "One new thread including its automatic pin: 4 commits, ~0.054 MB/thread and ~5.4 MB/day at 100 starts/day; 0 MB/day idle.", "observedWalBytes": 53560, "rowsChanged": 4, "statements": 4},
+  "agent-thread-named-environment-start": {"commits": 6, "note": "One agent-created thread with a named environment, including setup hydration, runtime persistence and one pre-baseline creation record.", "observedWalBytes": 65952, "rowsChanged": 6, "statements": 6},
+  "all-pinned-project-thread-creation": {"commits": 5, "note": "One new thread with its automatic pin and a pre-baseline creation record. The startup record adds about 0.41 MB per 100 starts before initialization.", "observedWalBytes": 57680, "rowsChanged": 5, "statements": 5},
   "archive-cleanup-130-checkpoint-recover-drain": {"commits": 3, "note": "130 jobs: one quit checkpoint writing one row per intent, one recovery claim, one drained deletion; 3 commits per quit/restart cycle, no per-item or timer writes. At 10 cycles/day and about 210 KB WAL per cycle, about 2.1 MB/day; idle is 0 MB/day.", "observedWalBytes": 210152, "rowsChanged": 520, "statements": 520},
   "archive-cleanup-16-terminal-recovery": {"commits": 18, "note": "Recover 15 absent and one external checkout: one claim and one drained deletion plus 16 existing archive-overlay commits; no per-item checkpoint or idle writes. At 10 launches/day and about 272 KB WAL per launch, about 2.72 MB/day.", "observedWalBytes": 271920, "rowsChanged": 64, "statements": 64},
   "archive-cleanup-read-only-inventory": {
@@ -695,7 +689,7 @@
   "claude-steer": {"commits": 1, "note": "one steer with agent origin plus one idempotent retry; 1 commit, measured 12,360 bytes (~1.24 MB/day at 100 steers/day), zero idle writes", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},
   "claude-subagent-cards": {"commits": 2, "note": "one Claude sub-agent's start and end, then a late report: 2 commits per sub-agent, ~24.7 KB WAL each; ~1 MB/day at 20 sub-agents/day, ~10 MB/day at 200; zero idle", "observedWalBytes": 49472, "rowsChanged": 2, "statements": 2},
   "claude-subagent-progress": {"commits": 0, "note": "20 progress reports from one running Claude sub-agent; progress stays in memory, zero commits", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
-  "claude-thread-creation": {"commits": 3, "note": "one thread creation through the registry; SDK transcripts and resume metadata use files", "observedWalBytes": 49440, "rowsChanged": 3, "statements": 3},
+  "claude-thread-creation": {"commits": 4, "note": "One Claude thread creation through the registry, including one pre-baseline creation record. SDK transcripts and resume metadata use files.", "observedWalBytes": 45352, "rowsChanged": 4, "statements": 4},
   "cleanup-expired-gc-pass": {"commits": 1, "note": "one whole cleanupExpired GC pass doing real work in both composer sweeps: ageing out 20 drafts past 180 days AND collapsing a 30-row journal prefix chain to 1. commits is the assertion that matters (every sweep rides one transaction); statements/rows legitimately move when a sweep is added, so re-record rather than reading it as a composer regression", "observedWalBytes": 65920, "rowsChanged": 49, "statements": 45},
   "codex-environment-action-output": {
     "commits": 2,
@@ -1303,6 +1297,7 @@
     "rowsChanged": 4,
     "statements": 4
   },
+  "navigation-unread-startup-creation": {"commits": 1, "note": "One keyed write for an accepted creation before the profile baseline. One 4,120-byte WAL page per accepted start, approximately 0.41 MB per 100 pre-baseline creations. Zero recurring writes once initialized.", "observedWalBytes": 4152, "rowsChanged": 1, "statements": 1},
   "navigation-unread-initial-baseline": {
     "commits": 1,
     "note": "One profile-lifetime startup commit for 1,000 initial seen versions; no periodic writes or query writes; 0 MB/day recurring WAL",

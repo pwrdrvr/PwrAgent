@@ -28,6 +28,7 @@ import { UsageSignals, groupSignals } from "./UsageSignals";
 import { USAGE_CUSTOM_RANGE_DEBOUNCE_MS, USAGE_SERIES, usageBucketBounds, usageBucketLabel, usageCompletionBuckets, usageDimensionValue, type UsageDimension, usageNotCountedReason, usageSpendStrip, usageMoney as money, usageCount as compact, usageClock } from "./usage-activity-presentation";
 import { buildLimitAccounts, fiveHourSeries, limitLabel, projectLimit, seriesStart, sinceResetSeries, type LimitAccount, type LimitSeries } from "./usage-limits";
 import { accountTokenUsageAccountKey, buildAccountTokenAccounts, type AccountTokenAccount } from "./usage-account-tokens";
+import { PendingSpinner } from "../../components/PendingSpinner";
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { summarizeUsageActivity, type OwnedUsageRow, type UsageGroup } from "./usage-activity-summary";
@@ -358,7 +359,7 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
     owner: source.label, target: source.target, observations: source.data!.accountTokenUsage,
   })));
 
-  const refresh = async () => {
+  const readSelection = async () => {
     if (!desktopApi?.readUsageActivity) return;
     const seq = ++readSeq.current;
     const now = Date.now();
@@ -376,7 +377,9 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
       : known ?? end - (preset === "five" ? 5 * 3_600_000 : 8 * DAY);
     if (preset !== "custom") start = Math.max(start, end - MAX_WINDOW);
     if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end || end - start > MAX_WINDOW) {
-      setError("Choose a start before the end, within 90 days."); return;
+      // This supersedes any read in flight, which then returns without
+      // clearing the busy state, so clear it here.
+      setPending(false); setError("Choose a start before the end, within 90 days."); return;
     }
     // A refresh of the same selection keeps what the operator was looking at.
     const sameQuery = snapshot?.queryKey === queryKey;
@@ -421,6 +424,19 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
         .filter((row) => row.line.completedAt === undefined || row.line.completedAt >= start)
         .map((row) => ({ ...row, owner: source.label, target: source.target }))) });
     setPending(false);
+  };
+  // A read that throws while building the page stops being busy and says so,
+  // unless a later read has superseded it. readSelection takes its sequence
+  // number before its first await, so it is current here.
+  const refresh = async () => {
+    const reading = readSelection();
+    const seq = readSeq.current;
+    try {
+      await reading;
+    } catch (cause) {
+      if (!mounted.current || seq !== readSeq.current) return;
+      setPending(false); setError(`Could not read usage: ${plainError(cause)}`);
+    }
   };
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
@@ -771,7 +787,7 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
         <label className="usage-date">To <input type="datetime-local" value={to} onChange={(event) => setTo(event.target.value)} /></label></> : null}
       <span className="usage-controls__spacer" />
       <span className="usage-controls__asof">{snapshot ? `Read ${usageClock(snapshot.readAt)}` : LOCAL_TIME_ZONE}</span>
-      <button type="button" className="usage-button" disabled={pending || !desktopApi?.readUsageActivity} onClick={() => void refresh()}>{pending ? "Reading…" : "Refresh"}</button>
+      <button type="button" className="usage-button" disabled={pending || !desktopApi?.readUsageActivity} onClick={() => void refresh()}>{pending ? <><PendingSpinner pairing="paired" size="sm" />Reading…</> : "Refresh"}</button>
     </div>
     {error ? <p role="alert" className="usage-error">{error}</p> : null}
     {coverage.length && coverageKey !== dismissedCoverage ? <div className="usage-coverage" role="status"><span className="usage-status-dot is-partial" aria-hidden="true" />

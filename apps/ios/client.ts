@@ -1,23 +1,20 @@
-import { fields, inventory, openViewer, readHistory, selectedRow, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
+import { WireErrorCode } from "../../packages/shared/src/contracts/pwf3";
+import { ReadError, fields, inventory, openViewer, readHistory, selectedReview, selectedRow, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import { connectAuthor, connectKey, hostId } from "../../packages/federation/src/connect";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
+
+import type { Offer } from "../../packages/federation/src/pwf3-transport/connect-channel";
 
 type Pending = { id: string; created: number; text: string; thread: Thread; device: string; host: string };
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 type Cursor = string | Uint8Array;
 
-function phoneGrantReduced(changed: () => void) {
-  return (scopes: number, close: () => void) => {
-    if ((scopes & 3) !== 3) return close();
-    changed();
-  };
-}
-
 declare global {
   interface Window {
     webkit: { messageHandlers: { phone: { postMessage(body: Record<string, string>): Promise<string> } } };
     pairPhone(url: string): Promise<void>;
+    storageAvailable(): void;
   }
 }
 
@@ -102,6 +99,54 @@ const watched = new Set<string>();
 const watchButton = byId("watch") as HTMLButtonElement;
 const dirtyLocal = new Map<Computer, ReturnType<typeof setTimeout>>();
 const localReady = new WeakSet<Computer>();
+// Cache presentation separately from pairing records. A label never selects
+// the pin, Access address, local vault slot or command target.
+const ownerNames = new WeakMap<Computer, string>();
+const displayNames = new WeakMap<Computer, string>();
+
+function safeName(value: unknown) {
+  return typeof value === "string" && value.length <= 64 && value.trim() && !/[\p{Cc}\p{Cf}]/u.test(value)
+    ? value.trim() : undefined;
+}
+
+function pairingName(host: Computer) {
+  const name = safeName(host.label);
+  return name && !/\.local\.?$/i.test(name) ? name : "Computer";
+}
+
+function displayName(host: Computer) {
+  return displayNames.get(host) ?? pairingName(host);
+}
+
+// At most 32 paired computers. Resolve collisions once per name change,
+// independent of the number of threads and reviews on screen.
+function refreshNames() {
+  const nameKey = (name: string) => name.replace(/\s+/gu, " ").toLocaleLowerCase("en-US");
+  const groups = new Map<string, Computer[]>();
+  for (const host of computers) {
+    const name = ownerNames.get(host) ?? pairingName(host);
+    displayNames.set(host, name);
+    const key = nameKey(name);
+    const group = groups.get(key) ?? [];
+    group.push(host);
+    groups.set(key, group);
+  }
+  // A real name can itself look like a disambiguated one. Reserve all
+  // original names before assigning any suffix, including the picker reset.
+  const reset = nameKey("All computers");
+  const reserved = new Set([reset, ...groups.keys()]);
+  for (const [key, group] of groups) {
+    if (group.length < 2 && key !== reset) continue;
+    const keys = new Set(group.map(host => nameKey(host.key.slice(0, 6))));
+    for (const host of group) {
+      const suffix = keys.size === group.length ? host.key.slice(0, 6) : host.id;
+      let label = displayName(host) + " · " + suffix;
+      while (reserved.has(nameKey(label))) label += " · " + host.id;
+      reserved.add(nameKey(label));
+      displayNames.set(host, label);
+    }
+  }
+}
 
 async function loadLocal(host: Computer, signal: AbortSignal) {
   if (localReady.has(host)) return;
@@ -109,6 +154,11 @@ async function loadLocal(host: Computer, signal: AbortSignal) {
   if (signal.aborted) return;
   const local = raw ? JSON.parse(raw) : undefined;
   if (local?.device === host.device) {
+    const name = safeName(local.ownerName);
+    if (name) {
+      ownerNames.set(host, name);
+      refreshNames();
+    }
     const keys: string[] = local.watched.filter((key: string) => JSON.parse(key)[0] === host.id);
     const entries: [string, string][] = local.drafts.filter(([key]: [string, string]) => JSON.parse(key)[0] === host.id);
     for (const key of keys) watched.add(key);
@@ -126,11 +176,16 @@ function saveLocal(host: Computer) {
   clearTimeout(dirtyLocal.get(host));
   dirtyLocal.delete(host);
   const belongs = (key: string) => JSON.parse(key)[0] === host.id;
-  const data = JSON.stringify({
+  const local = {
     device: host.device,
     watched: [...watched].filter(belongs),
     drafts: [...drafts].filter(([key]) => belongs(key)),
-  });
+  };
+  const ownerName = ownerNames.get(host);
+  let data = JSON.stringify({ ...local, ownerName });
+  // Mirror Vault.write's UTF-8 limit. A display cache must never take
+  // space needed by watches, draft edits or delivery transitions.
+  if (ownerName && new TextEncoder().encode(data).byteLength > 131072) data = JSON.stringify(local);
   return vault("writeLocal", host.id, data);
 }
 
@@ -174,6 +229,7 @@ function begin(name: string, previous?: () => void) {
   document.body.classList.toggle("dashboard", !previous);
   title.textContent = name;
   status.textContent = "";
+  byId("page-update").textContent = "";
   back.textContent = "Back";
   back.hidden = !previous;
   back.onclick = previous ?? null;
@@ -187,12 +243,27 @@ function begin(name: string, previous?: () => void) {
 async function remember(next: Computer[]) {
   await vault("write", "hosts", JSON.stringify(next));
   computers = next;
+  refreshNames();
 }
 
 type Tab = "Attention" | "Threads" | "Reviews" | "Settings";
+type Observation = { review: Review; observed: number; baseline: string };
+// Compare only fields shared by inventory and detail. The selected review
+// also carries a head, refs and other fields absent from inventory.
+function reviewBaseline(pr: Review) {
+  return JSON.stringify([pr.title, pr.checks, pr.lifecycle, pr.review, pr.merge, pr.running, pr.queueState]);
+}
+const reviewKey = (pr: Review) => JSON.stringify([pr.provider, pr.org, pr.repo, pr.number]);
+
+function accessDenied(error: unknown) {
+  return error instanceof ReadError && (error.code === WireErrorCode.ERR_SCOPE_DENIED
+    || error.code === WireErrorCode.ERR_AUTH_FAILED || error.code === WireErrorCode.ERR_PEER_REVOKED);
+}
+
 type Owner = {
+  observations: Map<string, Observation>;
   host: Computer;
-  state: "Connecting" | "Live" | "Offline" | "Sign in" | "Identity changed" | "Storage unavailable" | "Stale";
+  state: "Connecting" | "Live" | "Offline" | "Sign in" | "Identity changed" | "Storage unavailable" | "Access removed";
   items: Map<string, Work>;
   next?: Cursor;
   updated?: number;
@@ -201,14 +272,18 @@ type Owner = {
   load?: (cursor?: Cursor) => Promise<void>;
   busy?: boolean;
   coverage?: "checking" | "degraded";
-  paged?: boolean;
-  refreshPending?: boolean;
+  depth: number;
+  issue?: "activity" | "expired" | "more" | "refresh";
+  reconnect?: () => void;
+  available?: () => void;
+  deny?: () => void;
 };
 
 let tab: Tab = "Attention";
 let scope = "All";
 let filter = "";
 let redraw: (() => void) | undefined;
+const activeRoutes = new WeakMap<Computer, Computer>();
 const tabs = byId("tabs");
 const filters = byId("filters");
 const latest = byId("latest");
@@ -222,16 +297,23 @@ function home() {
   }
   const signal = begin(tab);
   let selection = "";
-  const owners: Owner[] = computers.map(host => ({ host, state: "Connecting", items: new Map() }));
+  let picker: HTMLSelectElement | undefined;
+  const owners: Owner[] = computers.map(host => ({ host, state: "Connecting", depth: 0, items: new Map(), observations: new Map() }));
   const byHost = new Map(owners.map(owner => [owner.host, owner]));
   const mounted = new Map<string, HTMLElement>();
   const versions = new WeakMap<HTMLElement, string>();
   let selectionId = 0;
+  let detail: { owner: Owner; viewer: Viewer; item: Work; key: string; baseline: string } | undefined;
   const reviewRows = new Map<string, HTMLButtonElement>();
-  const reviewVersions = new WeakMap<Review, { key: string; signature: string }>();
+  const reviewVersions = new WeakMap<Review, { key: string; signature: string; displayed: Review }>();
   const threadVersions = new WeakMap<Work, string>();
   // Tick only the timestamp text. Keep focus and the current page intact.
   function refreshAges() {
+    for (const stamp of content.querySelectorAll<HTMLElement>("[data-loaded]")) {
+      const relative = age(Number(stamp.dataset.loaded));
+      const label = relative === "Now" ? "Loaded just now" : "Loaded " + relative + " ago";
+      if (stamp.textContent !== label) stamp.textContent = label;
+    }
     for (const stamp of content.querySelectorAll<HTMLTimeElement>("time[data-updated]")) {
       const relative = age(Number(stamp.dataset.updated));
       if (stamp.textContent !== relative) stamp.textContent = relative;
@@ -242,9 +324,15 @@ function home() {
   const all = () => owners.flatMap(owner => [...owner.items.values()]);
   rejoin = home;
   tabs.hidden = refresh.hidden = false;
-  refresh.onclick = home;
+  refresh.onclick = () => {
+    for (const owner of owners) {
+      if (owner.viewer) void owner.load?.();
+      else owner.reconnect?.();
+    }
+  };
   for (const node of tabs.querySelectorAll("button")) {
     node.onclick = () => {
+      if (detail) leaveReview();
       tab = node.textContent as Tab;
       scope = "All";
       filter = "";
@@ -253,8 +341,137 @@ function home() {
     };
   }
 
+  function leaveReview() {
+    detail = undefined;
+    selectionId++;
+    document.body.classList.add("dashboard");
+    tabs.hidden = refresh.hidden = false;
+    back.hidden = true;
+    back.onclick = null;
+  }
+
+  async function checkReview(owner: Owner, item: Work, pr: Review) {
+    const viewer = owner.viewer;
+    if (!viewer) return;
+    const key = reviewKey(pr);
+    const request = ++selectionId;
+    const link = owner.items.get(route(owner.host, item))?.reviews.find(review => reviewKey(review) === key);
+    if (!link) return;
+    const baseline = reviewBaseline(link);
+    detail = { owner, viewer, item, key, baseline };
+    const current = () => request === selectionId && !signal.aborted && viewer === owner.viewer;
+    const previous = owner.observations.get(key);
+    const show = (selected: Work, review: Review, state: Verification, observed?: number) => {
+      reviewDetail(selected, review, state, observed, () => { leaveReview(); render(); },
+        viewer.navigation === 4 && state !== "checking" ? () => void checkReview(owner, selected, review) : undefined);
+    };
+    const verifying = viewer.navigation === 4;
+    show(item, previous?.review ?? pr, verifying ? "checking" : "reading", previous?.observed);
+    try {
+      const result = await selectedReview(viewer, item, pr);
+      if (!current()) return;
+      const selected = result && work(owner.host, result.row);
+      const match = selected?.reviews.find(link => reviewKey(link) === key);
+      if (!result || !selected || !match) {
+        owner.observations.delete(key);
+        const id = route(owner.host, item);
+        const currentItem = owner.items.get(id);
+        if (currentItem) owner.items.set(id, {
+          ...currentItem, reviews: currentItem.reviews.filter(link => reviewKey(link) !== key),
+        });
+        leaveReview();
+        render();
+        status.textContent = "Review changed · Refresh";
+        return;
+      }
+      if (result.observed && (!previous || result.observed > previous.observed)) {
+        // Store a whole observation. Never combine checks with a different head.
+        if (owner.observations.size >= 100 && !previous) {
+          owner.observations.delete(owner.observations.keys().next().value!);
+        }
+        owner.observations.set(key, { review: match, observed: result.observed, baseline });
+        show(selected, match, "checked", result.observed);
+      } else {
+        show(selected, previous?.review ?? match, verifying ? "failed" : "unknown", previous?.observed);
+      }
+    } catch (error) {
+      if (owner.viewer === viewer && accessDenied(error)) return owner.deny?.();
+      if (current()) show(item, previous?.review ?? pr, verifying ? "failed" : "unavailable", previous?.observed);
+    }
+  }
+
+  let recovery: HTMLElement | undefined;
+  let recoveryKey = "";
+  let announced = new Set<Owner>();
+  const observer = window.ResizeObserver && new window.ResizeObserver(([entry]) => {
+    if (entry && recovery && entry.target === recovery) {
+      recovery.classList.toggle("unpinned", entry.contentRect.height > window.innerHeight * 0.3);
+    }
+  });
+  signal.addEventListener("abort", () => observer?.disconnect());
+
+  function recoveryPanel(included: Owner[]) {
+    const affected = included.filter(owner => owner.issue);
+    const updated = included.filter(o => announced.has(o) && !o.issue && o.depth && o.state === "Live");
+    if (updated.length) {
+      byId("page-update").textContent = updated.map(o =>
+        displayName(o.host) + " updated, " + o.items.size + (o.items.size === 1 ? " thread" : " threads")).join(". ");
+    }
+    announced = new Set(affected);
+    const key = JSON.stringify(affected.map(o => [o.host.id, displayName(o.host), o.issue, o.busy, o.updated]));
+    if (key === recoveryKey) return recovery;
+    recoveryKey = key;
+    observer?.disconnect();
+    recovery = undefined;
+    if (!affected.length) return;
+    const panel = element("section", "", "recovery");
+    const groups = affected.length > 2 ? [affected] : affected.map(owner => [owner]);
+    for (const group of groups) {
+      const owner = group[0]!;
+      const name = displayName(owner.host);
+      const busy = group.some(item => item.busy);
+      const retry = owner.issue === "more" || owner.issue === "refresh";
+      const message = group.length > 1
+        ? group.length + (group.every(o => o.issue === "activity") ? " computers have new activity" : " lists need a refresh")
+        : owner.issue === "activity" ? name + " has new activity"
+          : owner.issue === "expired" ? name + "’s list changed"
+            : owner.issue === "more" ? "Couldn’t load more from " + name : "Couldn’t refresh " + name;
+      const action = group.length > 1 ? "Refresh all " + group.length : retry ? "Try again" : "Refresh " + name;
+      const line = element("div", "", "notice");
+      const info = element("div", "");
+      info.append(element("h2", message));
+      if (group.length === 1 && owner.updated) {
+        const stamp = element("small", "");
+        stamp.dataset.loaded = String(owner.updated);
+        info.append(stamp);
+      }
+      const recover = button(busy ? "Refreshing…" : action, () => {
+        for (const target of group) void target.load?.(target.issue === "more" ? target.next : undefined);
+      });
+      recover.disabled = busy;
+      recover.setAttribute("aria-label", action + ". " + message);
+      line.append(info, recover);
+      panel.append(line);
+    }
+    const announcement = byId("page-update");
+    const summary = [...panel.querySelectorAll("button")].map(b => b.getAttribute("aria-label")).join(". ");
+    if (affected.some(o => o.busy)) announcement.textContent = "";
+    else if (announcement.textContent !== summary) announcement.textContent = summary;
+    observer?.observe(panel);
+    recovery = panel;
+    return panel;
+  }
+
   function render() {
     if (signal.aborted) return;
+    if (detail) {
+      const { owner, viewer, item, key } = detail;
+      const live = owner.items.get(route(item.host, item));
+      const link = live?.reviews.find(review => reviewKey(review) === key);
+      if (owner.viewer === viewer && link && reviewBaseline(link) === detail.baseline) return;
+      owner.observations.delete(key);
+      leaveReview();
+    }
     title.textContent = tab;
     for (const node of tabs.querySelectorAll("button")) {
       if (node.textContent === tab) node.setAttribute("aria-current", "page");
@@ -263,8 +480,17 @@ function home() {
     const live = owners.filter(owner => owner.state === "Live");
     const problems = owners.filter(owner => owner.state !== "Live");
     const overview = live.length + (live.length === 1 ? " computer live" : " computers live");
-    const message = [overview, ...problems.map(owner => owner.host.label + " · " + owner.state
-      + (owner.updated ? " · last update " + age(owner.updated) : ""))].join("   ·   ");
+    const message = [overview, ...problems.map(owner => {
+      const name = displayName(owner.host);
+      if (owner.state === "Access removed") return name + " removed access";
+      if (owner.state === "Sign in") return name + " needs sign-in";
+      if (owner.state === "Offline" && owner.host.via) {
+        const gateway = owners.find(candidate => candidate.host.id === owner.host.via);
+        return name + " · Can’t reach" + (gateway ? " through " + displayName(gateway.host) : "");
+      }
+      return name + " · " + owner.state + (owner.state === "Offline" ? " · retrying" : "")
+        + (owner.updated ? " · last seen " + age(owner.updated) : "");
+    })].join(" · ");
     if (status.textContent !== message) status.textContent = message;
     const items = all();
     const visible = filter ? items.filter(item => item.host.id === filter) : items;
@@ -283,29 +509,38 @@ function home() {
       filters.hidden = true;
       return;
     }
-    let picker: HTMLSelectElement | undefined;
-    if (owners.length > 1) {
+    if (owners.length > 1 && !picker) {
       const select = element("select", "");
       select.setAttribute("aria-label", "Filter by computer");
       select.append(new window.Option("All computers", ""));
-      for (const { host } of owners) select.append(new window.Option(host.label, host.id));
+      for (const { host } of owners) select.append(new window.Option(displayName(host), host.id));
       select.value = filter;
       select.onchange = () => { filter = select.value; render(); };
       picker = select;
+    } else if (picker) {
+      if (picker.value !== filter) picker.value = filter;
+      // The owner order is fixed for the lifetime of this dashboard.
+      for (const [index, owner] of owners.entries()) {
+        const option = picker.options[index + 1];
+        const name = displayName(owner.host);
+        if (option.text !== name) option.text = name;
+      }
     }
+    const included = owners.filter(owner => !filter || filter === owner.host.id);
+    const panel = recoveryPanel(included);
+    if (panel) nodes.push(panel);
     for (const owner of pending) {
       const item = owner.pending!;
-      nodes.push(button("Check delivery · " + owner.host.label + " · " + item.thread.title,
+      nodes.push(button("Check delivery · " + displayName(owner.host) + " · " + item.thread.title,
         () => connect(owner.host, item.thread), "notice"));
     }
     for (const owner of problems) {
-      if (owner.state === "Sign in") nodes.push(button("Sign in · " + owner.host.label, () => connect(owner.host), "notice"));
+      if (owner.state === "Sign in") nodes.push(button("Sign in · " + displayName(owner.host), () => connect(owner.host), "notice"));
     }
-    const included = owners.filter(owner => !filter || filter === owner.host.id);
     for (const owner of included) {
       if (owner.coverage) {
         const warning = owner.coverage === "checking" ? "Providers are still updating." : "Some providers are unavailable.";
-        nodes.push(element("p", owner.host.label + " · " + warning));
+        nodes.push(element("p", displayName(owner.host) + " · " + warning));
       }
     }
     const ids = new Set<string>(), duplicates = new Set<string>();
@@ -316,11 +551,8 @@ function home() {
     const start = nodes.length;
     const append = (item: Work) => {
       const key = route(item.host, item);
-      // A paged snapshot already names its owner in the refresh prompt.
-      // Don't replace every retained focus target just to add that label.
-      const owner = byHost.get(item.host)!;
-      const label = duplicates.has(item.id) || filter || (owner.state !== "Live" && !owner.paged)
-        ? item.host.label : "";
+      const label = duplicates.has(item.id) || filter
+        ? displayName(item.host) : "";
       let version = threadVersions.get(item);
       if (!version) {
         version = JSON.stringify([item.title, item.state, item.project, item.updated, item.summary, item.unread]);
@@ -362,68 +594,72 @@ function home() {
       choices(["All", "Needs action"]);
       const seen = new Set<string>();
       for (const item of visible) {
-        for (const pr of item.reviews) {
+        const owner = byHost.get(item.host)!;
+        for (const link of item.reviews) {
+          const observation = owner.observations.get(reviewKey(link));
+          const pr = observation?.review ?? link;
           const needsAction = pr.checks === "failing" || pr.merge === "conflicting"
             || pr.queueState === "removed" || pr.queueState === "unmergeable";
           if (scope !== "All" && (!needsAction || pr.lifecycle === "closed" || pr.lifecycle === "merged")) continue;
           // Each projection owns fresh review objects. Cache the comparison
           // across appends, including the head and the linked thread route.
-          let version = reviewVersions.get(pr);
-          if (!version) {
+          let version = reviewVersions.get(link);
+          if (version?.displayed !== pr) {
             version = {
+              displayed: pr,
               key: JSON.stringify([item.host.id, pr.provider, pr.org, pr.repo, pr.number]),
-              signature: JSON.stringify([item.backend, item.id, item.title, pr]),
+              signature: JSON.stringify([item.backend, item.id, item.title, pr, observation?.observed]),
             };
-            reviewVersions.set(pr, version);
+            reviewVersions.set(link, version);
           }
           const { key, signature } = version;
           if (seen.has(key)) continue;
           seen.add(key);
           let row = reviewRows.get(key);
           if (!row || versions.get(row) !== signature) {
-            const owner = byHost.get(item.host)!;
-            row = button(pr.title || item.title, async () => {
-              const viewer = owner.viewer;
-              if (!viewer) return;
-              const request = ++selectionId;
-              const current = () => request === selectionId && !signal.aborted && row?.isConnected && viewer === owner.viewer;
-              status.textContent = "Reading review…";
-              try {
-                const selected = work(owner.host, await selectedRow(viewer, item, "summary"));
-                if (!current()) return;
-                const match = selected.reviews.find(link => link.provider === pr.provider && link.org === pr.org
-                  && link.repo === pr.repo && link.number === pr.number);
-                if (!match) { status.textContent = "Review changed · Refresh"; return; }
-                reviewDetail(selected, match);
-              } catch {
-                if (current()) status.textContent = "Review unavailable · Try again";
-              }
-            }, "review");
-            row.append(element("small", repository(pr)), element("small", reviewStatus(pr)));
+            row = button(pr.title || item.title, () => void checkReview(owner, item, pr), "review");
+            row.append(element("small", repository(pr)), element("small", reviewStatus(pr)),
+              element("small", checkedAt(observation?.observed)));
+            row.dataset.key = key;
             versions.set(row, signature);
             reviewRows.set(key, row);
           }
           nodes.push(row);
         }
-        if (item.omitted > 0) nodes.push(element("small", item.title + " · " + item.omitted + " more on " + item.host.label));
+        if (item.omitted > 0) nodes.push(element("small", item.title + " · " + item.omitted + " more on " + displayName(item.host)));
       }
       for (const key of reviewRows.keys()) if (!seen.has(key)) reviewRows.delete(key);
     }
     if (tab !== "Reviews") reviewRows.clear();
     if (nodes.length === start && !included.some(owner => owner.coverage)) {
-      nodes.push(element("p", included.some(owner => owner.state === "Live")
-        ? "No matches in the loaded threads." : "Waiting for a live computer…"));
+      const name = included.length === 1 ? displayName(included[0]!.host) : undefined;
+      const removed = included.every(owner => owner.state === "Access removed");
+      let empty: string;
+      if (removed) empty = name ? name + " removed this iPhone’s access." : "Access removed on all computers.";
+      else if (included.every(o => o.state === "Offline")) empty = name
+        ? name + " is offline. Its threads return when it reconnects." : "Threads return when your computers reconnect.";
+      else if (!included.some(o => o.state === "Live")) empty = included.some(o => o.state === "Connecting")
+        ? (name ? "Connecting to " + name + "…" : "Connecting…") : "Check the connection in Settings.";
+      else if (included.some(o => o.state === "Live" && !o.depth)) empty = panel ? "" : "Loading threads…";
+      else if (included.some(o => o.next || o.issue || o.state !== "Live")) empty = "Nothing here in the loaded threads.";
+      else {
+        const label = scope === "Needs you" ? "Nothing needs you" : scope === "All"
+          ? (tab === "Reviews" ? "No reviews" : "No threads") : "Nothing in " + scope;
+        empty = label + (filter && name ? " on " + name : " right now") + ".";
+      }
+      if (empty) nodes.push(element("p", empty));
+      if (removed) nodes.push(button("Open Settings", () => { tab = "Settings"; render(); }));
     }
     for (const owner of included) {
-      if (owner.refreshPending) {
-        const reload = button("New activity · Refresh " + owner.host.label, () => void owner.load?.(), "notice");
-        reload.disabled = !!owner.busy;
-        nodes.push(reload);
-      } else if (owner.next) {
-        const more = button("More threads · " + owner.host.label, () => void owner.load?.(owner.next));
-        more.disabled = !!owner.busy;
-        nodes.push(more);
-      }
+      if (!owner.next || owner.issue) continue;
+      const cursor = owner.next;
+      const more = button(owner.busy ? "Loading…" : "More threads · " + displayName(owner.host), () => {
+        more.disabled = true;
+        more.textContent = "Loading…";
+        void owner.load?.(cursor);
+      });
+      more.disabled = !!owner.busy;
+      nodes.push(more);
     }
     filters.hidden = false;
     // Keep filters in place while events arrive, including an open picker.
@@ -434,6 +670,7 @@ function home() {
       filters.replaceChildren(...controls);
     }
     // Leave unchanged rows attached, including the VoiceOver focus target.
+    const restore = preservePosition(content);
     const retained = new Set(nodes);
     for (const node of [...content.children]) if (!retained.has(node as HTMLElement)) node.remove();
     let current = content.firstElementChild;
@@ -442,6 +679,7 @@ function home() {
       else current = current.nextElementSibling;
     }
     refreshAges();
+    restore?.();
     const keys = new Set(items.map(item => route(item.host, item)));
     for (const key of mounted.keys()) if (!keys.has(key)) mounted.delete(key);
   }
@@ -449,11 +687,46 @@ function home() {
   redraw = render;
   render();
   // Bound concurrent handshakes. A slow gateway cannot serialize every owner.
-  const queue = [...owners];
+  const queue = [...owners].sort((a, b) => Number(!!a.host.via) - Number(!!b.host.via));
+  const gateways = new Map(owners.map(owner => [owner.host.id, owner]));
+  const changed = (host: Computer) => {
+    if (signal.aborted) return;
+    for (const item of owners) if (item.host.via === host.id) item.available?.();
+    if (tab === "Settings") render();
+  };
   const worker = async () => {
-    while (!signal.aborted && queue.length) await watch(queue.shift()!, signal, render);
+    while (!signal.aborted && queue.length) {
+      const owner = queue.shift()!;
+      await watch(owner, signal, render, gateways.get(owner.host.via ?? ""), () => changed(owner.host));
+    }
   };
   for (let i = 0; i < Math.min(4, owners.length); i++) void worker();
+}
+
+// Measure at commit time so scrolling during a slow refresh wins. Use the
+// next surviving row if the first visible thread has left the snapshot.
+function preservePosition(list: HTMLElement) {
+  const focused = list.contains(document.activeElement) ? document.activeElement as HTMLElement : undefined;
+  if (!list.scrollTop && !focused) return;
+  const visibleTop = () => {
+    const top = list.getBoundingClientRect().top;
+    return Math.max(top, list.querySelector(".recovery")?.getBoundingClientRect().bottom ?? top);
+  };
+  const visible = visibleTop();
+  const old = [...list.querySelectorAll<HTMLElement>("[data-key]")];
+  const first = list.scrollTop ? old.findIndex(row => row.getBoundingClientRect().top >= visible) : -1;
+  const offset = first < 0 ? 0 : old[first]!.getBoundingClientRect().top - visible;
+  const scroll = list.scrollTop;
+  return () => {
+    const current = new Map([...list.querySelectorAll<HTMLElement>("[data-key]")].map(row => [row.dataset.key, row]));
+    let anchor: HTMLElement | undefined;
+    for (let i = first; i >= 0 && i < old.length && !anchor; i++) anchor = current.get(old[i]!.dataset.key);
+    if (anchor) list.scrollTop += anchor.getBoundingClientRect().top - visibleTop() - offset;
+    else list.scrollTop = scroll;
+    if (focused && document.activeElement !== focused) {
+      (current.get(focused.dataset.key) ?? anchor)?.focus({ preventScroll: true });
+    }
+  };
 }
 
 function workButton(item: Work, label: string) {
@@ -494,15 +767,39 @@ function checks(pr: Review) {
 }
 
 function reviewStatus(pr: Review) {
-  return [pr.lifecycle, pr.review.replaceAll("_", " "), pr.merge, "Checks · " + checks(pr), pr.queue]
+  return [pr.lifecycle, pr.review.replaceAll("_", " "), pr.lifecycle === "open" ? pr.merge : "",
+    (pr.kind === "gitlab" ? "Pipeline · " : "Checks · ") + checks(pr), pr.queue]
     .filter(Boolean).join(" · ");
 }
 
-function reviewDetail(item: Work, pr: Review) {
-  begin("Review", home);
-  rejoin = home;
+function checkedAt(observed?: number) {
+  return observed ? "Last checked " + new Date(observed).toLocaleString() : "Last check unknown";
+}
+
+type Verification = "checking" | "checked" | "failed" | "reading" | "unavailable" | "unknown";
+
+function reviewDetail(item: Work, pr: Review, state: Verification, observed: number | undefined,
+  close: () => void, retry?: () => void) {
+  // Keep the authenticated dashboard session alive. Its disconnect or
+  // removal of the attachment immediately dismisses this detail.
+  content.replaceChildren();
+  content.scrollTop = 0;
+  document.body.classList.remove("dashboard");
+  tabs.hidden = filters.hidden = refresh.hidden = true;
+  title.textContent = "Review";
+  back.hidden = false;
+  back.onclick = close;
   back.textContent = "‹ Reviews";
-  status.textContent = item.host.label + " · Snapshot " + new Date().toLocaleTimeString();
+  const forge = pr.kind === "gitlab" ? "GitLab" : pr.kind === "github" ? "GitHub" : "forge";
+  const messages: Record<Verification, string> = {
+    reading: "Reading saved review…",
+    unavailable: "Couldn’t read saved review",
+    checking: "Checking with " + forge + "…",
+    failed: "Couldn’t verify with " + forge,
+    checked: pr.lifecycle + " on " + forge,
+    unknown: "",
+  };
+  status.textContent = [displayName(item.host), messages[state]].filter(Boolean).join(" · ");
   const kind = pr.kind === "gitlab" ? "GitLab MR" : pr.kind === "github" ? "GitHub PR" : "Review";
   const summary = element("section", "", "facts");
   const add = (label: string, value: string | undefined, mono = false) => {
@@ -512,43 +809,74 @@ function reviewDetail(item: Work, pr: Review) {
     summary.append(field);
   };
   add("State", [pr.lifecycle, pr.review.replaceAll("_", " ")].filter(Boolean).join(" · "));
-  add("Checks", checks(pr));
+  add(pr.kind === "gitlab" ? "Pipeline" : "Checks", checks(pr));
   add("Changes", pr.changes);
   add("Head", [pr.head, pr.sha].filter(Boolean).join(" · "), true);
   add("Base", [pr.base, pr.baseSha].filter(Boolean).join(" · "), true);
-  add("Mergeability", pr.merge);
+  if (pr.lifecycle === "open") add("Mergeability", pr.merge);
   add("Queue", pr.queue);
-  add("Repository merge methods", pr.methods);
+  if (pr.lifecycle === "open") add("Repository merge methods", pr.methods);
   content.append(element("h2", kind), element("h1", pr.title || item.title),
-    element("p", repository(pr)), summary, element("h2", "Thread"),
+    element("p", repository(pr)), element("p", checkedAt(observed)));
+  if (retry) content.append(button(state === "failed" ? "Try again" : "Check now", retry));
+  content.append(summary, element("h2", "Thread"),
     button(item.title + " ›", () => connect(item.host,
       { id: item.id, title: item.title, backend: item.backend }), "notice"));
 }
 
-async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
+async function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: Owner | undefined, changedRoutes: () => void) {
   const { host } = owner;
   let failures = 0;
+  let preferBackup = false;
+  const offered = () => !!gateway?.viewer?.offers?.some(o => o.id === host.id && o.key === host.key);
+  activeRoutes.delete(host);
   let retry: ReturnType<typeof setTimeout> | undefined;
   let update: ReturnType<typeof setTimeout> | undefined;
   signal.addEventListener("abort", () => { clearTimeout(retry); clearTimeout(update); });
   async function dial() {
     if (signal.aborted) return;
-    const socket = new PhoneSocket(host, signal);
+    const via = !!host.via && (!host.hostname || preferBackup && offered());
+    const direct = via ? undefined : new PhoneSocket(host, signal);
+    let socket: ViewerSocket | undefined = direct;
+    owner.available = undefined;
     let stopped = false, dirty = false;
+    let appending = false, refreshRequested = false;
     function offline(state: Owner["state"] = "Offline") {
       if (signal.aborted || stopped) return;
       stopped = true;
       clearTimeout(update);
       update = undefined;
       owner.viewer = owner.next = owner.pending = undefined;
-      owner.busy = owner.paged = owner.refreshPending = false;
+      owner.busy = false;
+      owner.depth = 0;
+      owner.issue = owner.load = owner.deny = undefined;
       owner.coverage = undefined;
       owner.items.clear();
+      owner.observations.clear();
       owner.state = state;
-      socket.close();
+      socket?.close();
+      changedRoutes();
       render();
       if (state === "Offline" || state === "Storage unavailable") {
-        retry = setTimeout(() => void dial(), Math.min(30000, 2000 * 2 ** failures++));
+        const reconnect = () => {
+          if (signal.aborted || owner.reconnect !== reconnect) return;
+          clearTimeout(retry);
+          owner.reconnect = undefined;
+          owner.state = "Connecting";
+          render();
+          void dial();
+        };
+        owner.reconnect = reconnect;
+        preferBackup = !via && state === "Offline";
+        if (host.via && (!host.hostname || preferBackup)) {
+          owner.available = () => { if (offered()) reconnect(); };
+        }
+        const alternate = via ? !!host.hostname : preferBackup && offered();
+        const delay = alternate && failures === 0 ? 0 : Math.min(30000, 2000 * 2 ** failures);
+        failures++;
+        if (host.hostname || offered()) {
+          retry = setTimeout(reconnect, delay);
+        }
       }
     }
     function changed() {
@@ -559,44 +887,96 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
         update = undefined;
         if (signal.aborted || stopped) return;
         if (owner.busy) { dirty = true; return; }
-        // Cursors are revision-bound. Replacing only page one would lose
-        // older work. Let the operator decide when to leave a paged snapshot.
-        if (owner.paged) {
-          if (!owner.refreshPending) {
-            owner.refreshPending = true;
-            owner.state = "Stale";
+        if (owner.depth > 1 || owner.issue) {
+          if (!owner.issue || owner.issue === "more") {
+            owner.issue = "activity";
             render();
           }
         } else void load();
       }, 650);
     }
+
     async function load(cursor?: Cursor) {
-      if (signal.aborted || stopped || owner.busy || !owner.viewer) return;
+      const viewer = owner.viewer;
+      if (signal.aborted || stopped || !viewer) return;
+      if (owner.busy) {
+        if (!cursor && appending) refreshRequested = true;
+        return;
+      }
+      if (cursor && (cursor !== owner.next || (owner.issue && owner.issue !== "more"))) return;
+      // A fresh page one covers earlier invalidations. An append does not.
+      if (!cursor) {
+        clearTimeout(update);
+        update = undefined;
+      }
       owner.busy = true;
+      appending = !!cursor;
+      const recovering = !!owner.issue;
+      const target = cursor ? 1 : Math.max(1, owner.depth);
+      if (!owner.depth || recovering) render();
       try {
-        const page = await owner.viewer.read("collection.read", inventory(cursor));
-        if (signal.aborted || stopped) return;
-        const rows = page.get(6);
-        check(Array.isArray(rows));
-        const incoming = rows.map(row => work(host, row));
-        const metadata = page.get(10);
+        // Follow only cursors from this revision. Keep the last committed
+        // range visible until every requested page has arrived.
+        const incoming: Work[] = [];
+        let next = cursor, depth = 0;
+        let metadata;
+        do {
+          const page = await viewer.read("collection.read", inventory(next));
+          if (signal.aborted || stopped) return;
+          const rows = page.get(6);
+          check(Array.isArray(rows));
+          for (const row of rows) incoming.push(work(host, row));
+          if (!depth) metadata = page.get(10);
+          next = page.get(7) as Cursor | undefined;
+          depth++;
+        } while (next && depth < target);
+        const name = metadata instanceof Map && (viewer.navigation ?? 0) >= 3 ? safeName(metadata.get(2)) : undefined;
+        if (name !== ownerNames.get(host)) {
+          if (name) ownerNames.set(host, name);
+          else ownerNames.delete(host);
+          refreshNames();
+          void saveLocal(host).catch(storageFailure);
+        }
         const coverage = metadata instanceof Map ? metadata.get(1) : undefined;
         owner.coverage = coverage === "checking" || coverage === "degraded" ? coverage : undefined;
         if (!cursor) owner.items.clear();
-        owner.paged = !!cursor;
-        owner.refreshPending = false;
-        for (const item of incoming) owner.items.set(route(host, item), item);
-        owner.next = page.get(7) as Cursor | undefined;
-        owner.state = "Live";
+        owner.depth = cursor ? owner.depth + 1 : depth;
+        owner.issue = undefined;
+        for (const item of incoming) {
+          // Replaying the inventory that preceded a check cannot supersede
+          // it. A changed live status invalidates the whole dated result.
+          if (owner.observations.size) {
+            for (const link of item.reviews) {
+              const key = reviewKey(link);
+              const prior = owner.observations.get(key);
+              if (prior && prior.baseline !== reviewBaseline(link)) owner.observations.delete(key);
+            }
+          }
+          owner.items.set(route(host, item), item);
+        }
+        owner.next = next;
         owner.updated = Date.now();
         failures = 0;
-      } catch {
-        if (!signal.aborted && !stopped) owner.state = "Stale";
+      } catch (error) {
+        if (signal.aborted || stopped) return;
+        if (accessDenied(error)) return offline("Access removed");
+        owner.issue = !cursor ? "refresh"
+          : error instanceof ReadError && error.code === WireErrorCode.ERR_CURSOR_EXPIRED ? "expired" : "more";
       } finally {
         if (!signal.aborted && !stopped) {
-          owner.busy = false;
+          owner.busy = appending = false;
+          if (refreshRequested) {
+            // The append has now committed or failed. Reload the resulting
+            // depth once, including any invalidations received while busy.
+            refreshRequested = dirty = false;
+            void load();
+          } else if (dirty) {
+            dirty = false;
+            if (cursor || target > 1 || recovering) {
+              if (!owner.issue || owner.issue === "more") owner.issue = "activity";
+            } else if (!owner.issue) changed();
+          }
           render();
-          if (dirty) { dirty = false; changed(); }
         }
       }
     }
@@ -611,29 +991,126 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
     } catch { return offline("Storage unavailable"); }
     try {
       if (signal.aborted) return;
-      if (!await socket.open(false)) return offline("Sign in");
-      const viewer = await openViewer(host, {
-        socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))),
-      }, signal, changed, () => offline(), phoneGrantReduced(changed));
+      if (direct) {
+        if (!await direct.open(false)) return offline("Sign in");
+      } else {
+        const source = gateway?.viewer;
+        if (!source?.offers?.some(o => o.id === host.id && o.key === host.key)) return offline();
+        socket = await source.openOwner(host);
+        if (signal.aborted || source !== gateway?.viewer) { socket.close(); return offline(); }
+      }
+      check(socket);
+      const viewer = await openViewer(via ? { ...host, hostname: gateway!.host.hostname } : host, {
+        socket, key: from64(key), onOffers: direct ? changedRoutes : undefined, sign: async data => from64(await vault("sign", host.id, to64(data))),
+      }, signal, changed, () => offline(), scopes => {
+        if ((scopes & 3) !== 3) offline("Access removed");
+        else if (!stopped && !signal.aborted) render();
+      });
       if (signal.aborted || stopped) return;
+      if ((viewer.scopes & 3) !== 3) return offline("Access removed");
       let pending: Pending | undefined;
       try { pending = await readPending(host); }
       catch { return offline("Storage unavailable"); }
       if (signal.aborted || stopped) return;
       if ((viewer.scopes & 7) === 7) owner.pending = pending;
       owner.viewer = viewer;
+      if (via) activeRoutes.set(host, gateway!.host);
+      else activeRoutes.delete(host);
+      changedRoutes();
       owner.load = load;
+      owner.deny = () => offline("Access removed");
+      owner.state = "Live";
       await load();
     } catch { offline(); }
   }
   await dial();
 }
 
+function addOwner(gateway: Computer, offer: Offer, existing?: Computer) {
+  const label = safeName(offer.label) ?? "Computer";
+  const signal = begin("Add computer", home);
+  const heading = element("h1", "Add " + label + "?");
+  heading.tabIndex = -1;
+  const ask = async () => {
+    const { id, key, nonce, expires } = offer;
+    const device = token(await vault("public", id));
+    if (signal.aborted) return;
+    if (existing) {
+      check(existing.key === key && existing.device === device);
+      await remember(computers.map(item => item === existing ? { ...item, via: gateway.id } : item));
+      if (!signal.aborted) home();
+      return;
+    }
+    if (!nonce || !expires || expires <= Date.now() || expires > Date.now() + 300000) {
+      status.textContent = "Pairing expired. Start pairing again on " + label + ".";
+      return;
+    }
+    const digest = await crypto.subtle.digest("SHA-256",
+      new TextEncoder().encode("PwrAgent pairing v3/" + nonce + "/" + device + "/" + key));
+    const code = Array.from(new Uint8Array(digest).slice(0, 4), b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+    if (signal.aborted) return;
+    const host: Computer = { id, key, device, label, hostname: "", team: "", via: gateway.id, protocol: 3, provisioned: true };
+    connect(host, undefined, { expires, nonce, code });
+  };
+  const actions = element("div", "", "row");
+  actions.append(button(existing ? "Use as backup" : "Ask " + label, () => void ask().catch(storageFailure), "primary"),
+    button("Cancel", home));
+  content.append(heading, element("p", label + " decides what this phone can see and do. " + displayName(gateway)
+    + " forwards encrypted messages."), element("small", "Through " + displayName(gateway) + " · Key " + offer.key.slice(0, 8)),
+    actions);
+  heading.focus();
+}
+
+function availableOwners(owners: Owner[]) {
+  const area = byId("available-owners");
+  if (!area) return;
+  const sources = owners.filter(owner => owner.viewer && owner.host.hostname && !activeRoutes.has(owner.host));
+  const signature = JSON.stringify(sources.map(({ host, viewer }) => [host.id, displayName(host), viewer?.forwarding, viewer?.offers]));
+  if (area.dataset.signature === signature) return;
+  area.dataset.signature = signature;
+  area.replaceChildren();
+  for (const { host, viewer } of sources) {
+    const gateway = displayName(host);
+    if (!viewer?.offers?.length) {
+      area.append(element("p", viewer?.forwarding
+        ? "To find computers through " + gateway + ", allow other computers for this phone in PwrAgent Connect on " + gateway + "."
+        : "Update PwrAgent on " + gateway + " to reach other computers through it."));
+      continue;
+    }
+    const section = element("section", "");
+    for (const offer of viewer.offers) {
+      if (offer.id === host.id) continue;
+      const existing = computers.find(item => item.id === offer.id);
+      const name = safeName(offer.label) ?? "Computer";
+      if (existing && existing.key !== offer.key) {
+        section.append(element("p", "Identity changed for " + displayName(existing) + ". This path is blocked."));
+        continue;
+      }
+      if (existing?.via) continue;
+      const row = element("div", "", "row");
+      row.append(element("span", name));
+      if (!existing && computers.length >= 32) row.append(element("small", "Computer limit reached"));
+      else if (existing || offer.nonce) {
+        const add = button(existing ? "Also reach through " + gateway : "Add", () => addOwner(host, offer, existing));
+        add.setAttribute("aria-label", "Add " + name + " through " + gateway);
+        row.append(add);
+      } else row.append(element("small", "Choose Pair through a gateway on " + name));
+      section.append(row);
+    }
+    if (section.childElementCount) area.append(element("h2", "Available through " + gateway), section);
+  }
+}
+
 function settings(owners: Owner[], signal: AbortSignal) {
   if (content.querySelector("#pairing")) {
+    availableOwners(owners);
     for (const owner of owners) {
       const label = byId("computer-" + owner.host.id);
-      if (label) label.textContent = connectionInfo(owner);
+      if (label) {
+        label.textContent = connectionInfo(owner);
+        const name = label.previousElementSibling;
+        if (name) name.textContent = displayName(owner.host);
+      }
     }
     return;
   }
@@ -642,7 +1119,7 @@ function settings(owners: Owner[], signal: AbortSignal) {
   for (const owner of owners) {
     const host = owner.host;
     const row = element("div", "", "row");
-    const choose = button(host.label, () => {
+    const choose = button("", () => {
       if (owner.state === "Sign in") connect(host);
       else {
         tab = "Threads";
@@ -653,10 +1130,15 @@ function settings(owners: Owner[], signal: AbortSignal) {
     });
     const info = element("small", connectionInfo(owner));
     info.id = "computer-" + host.id;
-    choose.append(info);
-    choose.append(element("small", host.device.slice(0, 8) + " · " + host.hostname));
+    const details = (host.hostname || "Through " + displayName(owners.find(o => o.host.id === host.via)?.host ?? host)) + " · Key " + host.key.slice(0, 6) + " · Phone " + host.device.slice(0, 8);
+    choose.append(element("span", displayName(host)), info, element("small", details));
     const forget = async () => {
-      await remember(computers.filter(item => item.id !== host.id));
+      if (computers.some(item => item.via === host.id && !item.hostname)) {
+        status.textContent = "Forget computers using this gateway first.";
+        return;
+      }
+      await remember(computers.filter(item => item.id !== host.id)
+        .map(item => item.via === host.id ? { ...item, via: undefined } : item));
       await vault("forget", host.id);
       for (const key of watched) if (JSON.parse(key)[0] === host.id) watched.delete(key);
       for (const key of drafts.keys()) if (JSON.parse(key)[0] === host.id) drafts.delete(key);
@@ -664,17 +1146,25 @@ function settings(owners: Owner[], signal: AbortSignal) {
       if (!signal.aborted) home();
     };
     const remove = button("Forget", () => {
-      row.replaceChildren(button("Cancel", home),
+      row.replaceChildren(element("p", displayName(host) + " · " + details), button("Cancel", home),
         button("Forget and clear drafts, watches and pending reply", () => void forget().catch(storageFailure)));
     });
+    remove.className = "forget";
     row.append(choose, remove);
     content.append(row);
   }
+  const area = element("section", "");
+  area.id = "available-owners";
+  content.append(area);
+  availableOwners(owners);
   invitation();
 }
 
 function connectionInfo(owner: Owner) {
-  return owner.state + (owner.viewer ? ((owner.viewer.scopes & 7) === 7 ? " · Read and reply" : " · Read only") : "");
+  const hint = owner.viewer?.navigation === 2 ? " · Update PwrAgent on this computer for current names" : "";
+  const via = activeRoutes.get(owner.host);
+  return owner.state + hint + (via ? " · Through " + displayName(via) : "") + (owner.viewer ? ((owner.viewer.scopes & 7) === 7 ? " · Read and reply" : " · Read only") : "")
+    + (owner.issue ? " · list needs refresh" : "");
 }
 
 function invitation() {
@@ -689,17 +1179,114 @@ function invitation() {
 }
 
 function storageFailure() {
-  status.textContent = "Couldn’t access device storage. Unlock your iPhone and try again.";
+  status.textContent = "Couldn’t access device storage. Try again.";
 }
 
-const loaded = vault("read", "hosts").then(value => {
-  computers = JSON.parse(value || "[]") as Computer[];
-  home();
-});
-void loaded.catch(storageFailure);
+const accessTeam = /^[a-z0-9-]+\.cloudflareaccess\.com$/;
+const accessHost = (name: string) => name.length <= 253 && /^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(name);
+
+function savedComputers(value: string): Computer[] {
+  if (value === "") return []; // The bridge found no hosts item.
+  check(typeof value === "string");
+  const hosts = JSON.parse(value);
+  check(Array.isArray(hosts) && hosts.length <= 32);
+  const ids = new Set<string>();
+  const direct = new Set<string>();
+  for (const host of hosts) {
+    check(host && typeof host.id === "string" && hostId.test(host.id) && !ids.has(host.id)
+      && typeof host.key === "string" && connectKey.test(host.key)
+      && typeof host.device === "string" && connectKey.test(host.device)
+      && host.protocol === 3 && host.provisioned === true && typeof host.label === "string"
+      && typeof host.hostname === "string" && typeof host.team === "string");
+    ids.add(host.id);
+    if (host.hostname) {
+      check(accessHost(host.hostname) && accessTeam.test(host.team));
+      direct.add(host.id);
+    } else check(host.team === "" && host.via);
+  }
+  for (const host of hosts) {
+    if (host.via !== undefined) check(host.via !== host.id && direct.has(host.via));
+  }
+  return hosts;
+}
+
+// Do not enter the dashboard or pairing flow until the entire list is
+// readable. Retry only the read, never a write or a malformed result.
+const startupDelays = [200, 500, 1000];
+let startupTimer: ReturnType<typeof setTimeout> | undefined;
+let startup: "waiting" | "reading" | "ready" = "waiting";
+let wokeDuringRead = false;
+let invitationLink: string | undefined;
+
+function startupFailure(heading: string, detail: string) {
+  startup = "waiting";
+  status.textContent = "";
+  const message = element("h1", heading);
+  message.tabIndex = -1;
+  content.replaceChildren(message, element("p", detail), button("Retry", () => void start(), "primary"));
+  message.focus();
+}
+
+async function start(attempt = 0) {
+  if (startup !== "waiting" || document.hidden) return;
+  clearTimeout(startupTimer);
+  startup = "reading";
+  wokeDuringRead = false;
+  if (!attempt) {
+    content.replaceChildren();
+    status.textContent = "Opening your computers…";
+  }
+  let value: string;
+  try {
+    value = await vault("read", "hosts");
+  } catch (error) {
+    startup = "waiting";
+    if (document.hidden) return;
+    if (wokeDuringRead) return void start();
+    if (attempt < startupDelays.length) {
+      startupTimer = setTimeout(() => void start(attempt + 1), startupDelays[attempt]);
+      return;
+    }
+    const reason = error instanceof Error ? error.message : error;
+    if (reason === "protected-data-unavailable") {
+      startupFailure("Waiting for device storage", "PwrAgent will try again when iOS makes storage available.");
+    } else {
+      startupFailure("Couldn’t load your computers", "PwrAgent couldn’t read device storage. No changes were made.");
+    }
+    return;
+  }
+  if (document.hidden) {
+    startup = "waiting";
+    return;
+  }
+  try {
+    computers = savedComputers(value);
+  } catch {
+    startupFailure("Couldn’t load your computers", "The saved list has an unexpected format. No changes were made.");
+    return;
+  }
+  startup = "ready";
+  refreshNames();
+  const link = invitationLink;
+  invitationLink = undefined;
+  if (link) reviewLink(link, true);
+  else home();
+}
+
+window.storageAvailable = () => {
+  if (startup === "reading") wokeDuringRead = true;
+  else if (startup === "waiting") void start();
+};
 
 window.pairPhone = async link => {
-  await loaded;
+  if (startup !== "ready") {
+    invitationLink = link;
+    return;
+  }
+  reviewLink(link);
+};
+
+function reviewLink(link: string, initial = false) {
   try {
     const url = new URL(link);
     check(link.length <= 2048 && url.protocol === "pwragent-mobile:" && url.host === "pair");
@@ -708,18 +1295,16 @@ window.pairPhone = async link => {
     const expires = Number(get("expires"));
     check(hostId.test(id) && connectKey.test(key) && /^[\w-]{32}$/.test(nonce));
     const team = get("team");
-    check(get("access") === "oauth" && /^[a-z0-9-]+\.cloudflareaccess\.com$/.test(team));
-    check(hostname.length <= 253
-      && /^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(hostname));
+    check(get("access") === "oauth" && accessTeam.test(team) && accessHost(hostname));
     check(expires > Date.now() && expires <= Date.now() + 600000);
     const previous = computers.find(item => item.id === id);
-    if (previous && (previous.key !== key || previous.hostname !== hostname || previous.team !== team)) {
+    if (previous && (previous.key !== key || (previous.hostname && (previous.hostname !== hostname || previous.team !== team)))) {
       begin("Identity changed", home);
-      content.append(element("h1", previous.label), element("p", "The saved key or Access address differs. Verify this change on the computer before forgetting it and pairing again."));
+      content.append(element("h1", displayName(previous)), element("p", "The saved key or Access address differs. Verify this change on the computer before forgetting it and pairing again."));
       return;
     }
     check(!!previous || computers.length < 32);
-    const label = get("name").slice(0, 64) || hostname;
+    const label = safeName(get("name")) ?? "Computer";
     const signal = begin("Pair computer", home);
     const pair = async () => {
       const device = token(await vault("public", id));
@@ -731,19 +1316,25 @@ window.pairPhone = async link => {
         new TextEncoder().encode("PwrAgent pairing v3/" + nonce + "/" + device));
       const code = Array.from(new Uint8Array(digest).slice(0, 4), b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
       if (signal.aborted) return;
-      const host = { id, key, hostname, team, device, label, protocol: 3, provisioned: true };
+      const host = { id, key, hostname, team, device, label, protocol: 3, provisioned: true, via: previous?.via };
       connect(host, undefined, { expires, nonce, code });
     };
-    content.append(element("h1", label), element("p", hostname),
+    content.append(element("h1", hostname), element("p", "Pairing with " + label),
       element("p", "Sign in through Cloudflare Access, then compare the code on both screens."),
       button("Sign in and pair", () => void pair().catch(storageFailure), "primary"));
   } catch {
+    if (initial) {
+      // The dashboard owns the status line once it starts connecting.
+      // Keep a rejected launch link visible until the user leaves pairing.
+      begin("Pair computer", home);
+      invitation();
+    }
     status.textContent = "Invalid, expired or changed link. Scan a new code on your computer.";
   }
-};
+}
 
 function connect(host: Computer, selected?: Thread, invite?: { expires: number; nonce: string; code: string }) {
-  const signal = begin(selected?.title ?? host.label, home);
+  const signal = begin(selected?.title ?? displayName(host), home);
   if (selected) back.textContent = "‹ " + tab;
   else back.textContent = "Back";
   let viewer: Viewer | undefined;
@@ -751,8 +1342,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let retry: ReturnType<typeof setTimeout> | undefined;
   let update: ReturnType<typeof setTimeout> | undefined;
   let pending: Pending | undefined;
-  let resolving = false, stale = false;
+  let resolving = false, stale = true, denied = false;
   let pairing = invite;
+  const backup = computers.find(item => item.id === host.via && item.hostname);
+  let ingressVia = activeRoutes.get(host) ?? (!host.hostname ? backup : undefined);
   const displayed = new Set<string>();
   let more: HTMLButtonElement | undefined;
   const draftKey = (thread: Thread) => route(host, thread);
@@ -781,20 +1374,20 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (!signal.aborted) { updateWatch(); watchButton.disabled = false; }
     };
   }
-  if (invite) content.append(element("h1", "Compare on your computer"), element("code", invite.code),
+  if (invite) content.append(element("h1", host.via && !host.hostname ? "Compare on " + displayName(host) : "Compare on your computer"), element("code", invite.code),
     element("p", "Approve this iPhone only if the codes match."));
   signal.addEventListener("abort", () => { clearTimeout(retry); clearTimeout(update); });
   rejoin = () => connect(host, selected, pairing);
-  const online = () => { status.textContent = "Encrypted · " + host.label; };
+  const online = () => { status.textContent = "Encrypted · " + displayName(host); };
 
   function showPending(outcome?: "failed" | "cancelled") {
     if (!pending) return;
     resolving = false;
     send.disabled = true;
     const label = outcome ? "Turn " + outcome : "Unconfirmed reply";
-    receipt.replaceChildren(element("span", label + " · " + pending.thread.title),
-      button("Check delivery", () => void checkDelivery()),
-      button("Resolve", () => resolvePending(outcome)));
+    receipt.replaceChildren(element("span", denied ? label : label + " · " + pending.thread.title));
+    if (!denied) receipt.append(button("Check delivery", () => void checkDelivery()));
+    receipt.append(button("Resolve", () => resolvePending(outcome)));
   }
 
   function resolvePending(outcome?: "failed" | "cancelled") {
@@ -868,7 +1461,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         : tuple("turn.start", host.id, item.id, target);
       if (signal.aborted || session !== viewer || (session.scopes & 7) !== 7) return;
       const result = await session.read(submit ? "command.dispatch" : "command.receipt", params);
-      if (signal.aborted || !viewer || (viewer.scopes & 7) !== 7) return;
+      if (signal.aborted || viewer !== session || (session.scopes & 7) !== 7) return;
       check(result.get(1) === item.id);
       const state = result.get(4), outcome = result.get(10);
       if (state === "completed" && (outcome === "failed" || outcome === "cancelled")) {
@@ -922,12 +1515,21 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     dirty = false;
     const version = ++revision;
     const thread = selected;
+    const session = viewer;
+    // Promise.all reports only the first rejection. A later refusal from
+    // either read still revokes this snapshot, even after a transient error.
+    function handleRefusal(error: unknown): never {
+      if (version === revision && session === viewer && accessDenied(error)) {
+        denyRead(error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED);
+      }
+      throw error;
+    }
     const wasBottom = content.scrollHeight - content.scrollTop - content.clientHeight < 70;
     const top = content.scrollTop, height = content.scrollHeight;
     try {
       const [header, page] = await Promise.all([
-        cursor ? undefined : selectedRow(viewer, thread, "compact"),
-        readHistory(viewer, thread, cursor),
+        cursor ? undefined : selectedRow(session, thread, "compact").catch(handleRefusal),
+        readHistory(session, thread, cursor).catch(handleRefusal),
       ]);
       if (signal.aborted || revision !== version) return;
       const rows = transcriptItems(page.get(1));
@@ -968,12 +1570,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       else content.scrollTop = top;
       if (!footer.hidden && pending && same(pending.thread)) void checkDelivery();
       if (stale) status.textContent = "New activity · Refresh for latest";
-      else if (footer.hidden) status.textContent = "Read only · " + host.label;
+      else if (footer.hidden) status.textContent = "Read only · " + displayName(host);
       else online();
     } catch {
       if (!signal.aborted && version === revision) {
         stale = send.disabled = true;
-        status.textContent = "Stale · Unable to read this page. Try refreshing.";
+        status.textContent = "Couldn’t load these messages · Try again";
       }
     } finally {
       loading = false;
@@ -1002,9 +1604,28 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
   latest.onclick = () => { content.scrollTop = content.scrollHeight; void load(); };
   refresh.onclick = () => void load();
+  function denyRead(threadOnly = false) {
+    if (denied || signal.aborted) return;
+    denied = true;
+    clearUpdate();
+    clearTimeout(retry);
+    revision++;
+    dirty = false;
+    stale = send.disabled = true;
+    footer.hidden = refresh.hidden = latest.hidden = watchButton.hidden = true;
+    receipt.replaceChildren();
+    clearPage();
+    title.textContent = displayName(host);
+    status.textContent = threadOnly ? "No access to this thread" : displayName(host) + " removed access";
+    // A thread refusal must not strand this device's local receipt and
+    // block replies on every other thread. No network actions remain.
+    if (threadOnly && pending && same(pending.thread) && viewer && (viewer.scopes & 7) === 7) showPending();
+    viewer?.close();
+    viewer = undefined;
+  }
   function offline() {
     // A failed Keychain read can close the socket and also reject dial().
-    if (signal.aborted || retry !== undefined) return;
+    if (signal.aborted || denied || retry !== undefined) return;
     clearUpdate();
     revision++;
     viewer = undefined;
@@ -1012,6 +1633,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     send.disabled = true;
     receipt.replaceChildren();
     if (!pairing) clearPage();
+    // Only transport loss can switch paths. A refusal ends the read, and
+    // reconnecting recovers an outstanding receipt without submitting again.
+    if (selected && !pairing && host.hostname && backup) ingressVia = ingressVia ? undefined : backup;
     status.textContent = pairing ? "Waiting for approval…" : "Offline · Reconnecting…";
     retry = setTimeout(() => {
       retry = undefined;
@@ -1021,7 +1645,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function signInRequired() {
     if (signal.aborted) return;
     status.textContent = "Cloudflare sign-in required";
-    content.replaceChildren(element("p", host.hostname), button("Sign in", () => {
+    content.replaceChildren(element("p", (ingressVia ?? host).hostname), button("Sign in", () => {
       content.replaceChildren();
       if (pairing) content.append(element("h1", "Compare on your computer"), element("code", pairing.code));
       void dial(true);
@@ -1033,11 +1657,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       status.textContent = "Pairing expired. Scan a new code.";
       return;
     }
-    if (!host.team) {
+    const gateway = ingressVia;
+    const ingress = gateway ?? host;
+    if (!ingress.team) {
       status.textContent = "This link needs Cloudflare Access. Forget this computer and pair again.";
       return;
     }
-    const socket = new PhoneSocket(host, signal);
+    const socket = new PhoneSocket(ingress, signal);
     try {
       const key = await vault("public", host.id);
       check(token(key) === host.device);
@@ -1057,16 +1683,51 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         status.textContent = "Pairing expired. Scan a new code.";
         return;
       }
+      let channel: ViewerSocket = socket;
+      if (gateway) {
+        const outerKey = await vault("public", gateway.id);
+        check(token(outerKey) === gateway.device);
+        const outer = await openViewer(gateway, {
+          socket, key: from64(outerKey), onOffers: () => {},
+          sign: async data => from64(await vault("sign", gateway.id, to64(data))),
+        }, signal, () => {}, () => {});
+        channel = await outer.openOwner(host);
+        channel.addEventListener("close", () => outer.close(), { once: true });
+      }
       const identity: PhoneIdentity = {
-        socket,
+        socket: channel,
         key: from64(key),
         sign: async data => from64(await vault("sign", host.id, to64(data))),
         pairingNonce: attempts++ % 4 === 0 ? pairing?.nonce : undefined,
       };
       if (signal.aborted) return;
-      viewer = await openViewer(host, identity, signal, changed, offline, phoneGrantReduced(changed));
-      if (signal.aborted) return;
+      viewer = await openViewer(gateway ? { ...host, hostname: gateway.hostname } : host, identity, signal, changed, offline, scopes => {
+        if ((scopes & 3) !== 3) denyRead();
+        else changed();
+      });
+      if (signal.aborted || denied) return;
+      if ((viewer.scopes & 3) !== 3) return denyRead();
       if (pairing) {
+        if (gateway) {
+          const authorized = viewer;
+          const expires = pairing.expires;
+          const confirm = async () => {
+            if (signal.aborted || authorized !== viewer || expires <= Date.now()) return;
+            await remember([...computers.filter(item => item.id !== host.id), host]);
+            if (signal.aborted) return;
+            tab = "Attention";
+            scope = "All";
+            filter = "";
+            home();
+          };
+          status.textContent = "Check the code on " + displayName(host);
+          const actions = element("div", "", "row");
+          actions.append(button("Codes match · Add computer", () => void confirm().catch(storageFailure), "primary"), button("Cancel", home));
+          content.replaceChildren(element("h1", "Compare on " + displayName(host)), element("code", pairing.code),
+            element("p", "Only add this computer if you saw the same code on its screen."),
+            actions);
+          return;
+        }
         await remember([...computers.filter(item => item.id !== host.id), host]);
         if (signal.aborted) return;
         pairing = undefined;
@@ -1087,7 +1748,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           receipt.replaceChildren(button("Resolve reply in " + target.title, () => connect(host, target)));
         }
       }
-      send.disabled = !!pending;
+      stale = send.disabled = true;
       attempts = 0;
       refresh.hidden = false;
       online();
@@ -1106,6 +1767,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 }
 
 document.addEventListener("visibilitychange", () => {
+  if (startup !== "ready") {
+    if (document.hidden) clearTimeout(startupTimer);
+    else window.storageAvailable();
+    return;
+  }
   // The system sign-in sheet can briefly background the bundled page.
   if (document.hidden && rejoin && signingIn !== lifetime.signal) {
     flushDrafts();
@@ -1117,3 +1783,5 @@ document.addEventListener("visibilitychange", () => {
   }
   else if (!document.hidden && lifetime.signal.aborted) rejoin?.();
 });
+
+void start();

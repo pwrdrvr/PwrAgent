@@ -39,7 +39,8 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
       const row = panel.locator(".model-settings__toggles");
       const blue = panel.getByRole("button", { name: "Daybreak Blue", exact: true });
       const checkCompact = async () => {
-        expect(Math.round((await panel.boundingBox())!.height)).toBe(367);
+        // The 320px grid, the search field over it (36px) and the panel's frame.
+        expect(Math.round((await panel.boundingBox())!.height)).toBe(403);
         await expect(grid).toHaveCSS("height", "320px");
         await expect(row).toHaveCSS("height", "30px");
         await expect(panel).toBeInViewport({ ratio: 1 });
@@ -86,6 +87,61 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
       await page.keyboard.press("Escape");
       await expect(panel).toBeHidden();
       await expect(pill).toBeFocused();
+    }
+  });
+
+  test("the provider rail keeps every name on one line, dims one that cannot run in place, and names a cut one in its tooltip", async ({ page }) => {
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+    for (const theme of ["dark", "light"] as const) {
+      await page.setViewportSize({ width: 900, height: 760 });
+      await page.evaluate((theme) => window.uiInvariantsWorkbench!.mount({
+        theme, composerMode: "launchpad", namedProviders: true, sidebarHidden: true,
+      }), theme);
+      await page.getByTestId("composer-model-settings").click();
+      const panel = page.getByTestId("composer-model-settings-panel");
+      const rail = panel.locator(".model-settings__rail");
+      await expect(rail.getByRole("button", { name: "Unavailable" })).toHaveCount(0);
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      const rows = await rail.locator(".model-settings__option").evaluateAll((nodes) =>
+        nodes.map((node) => {
+          const label = node.querySelector<HTMLElement>(".model-settings__option-label")!;
+          const lineHeight = parseFloat(getComputedStyle(label).lineHeight);
+          return {
+            name: label.textContent,
+            lines: Math.round(label.getBoundingClientRect().height / lineHeight),
+            cut: label.scrollWidth > label.clientWidth,
+            tooltip: node.getAttribute("data-tooltip"),
+            color: getComputedStyle(node).color,
+          };
+        }));
+      expect(rows.map((row) => row.name)).toEqual([
+        "OpenAI", "Workstation llama.cpp Qwen3 Coder", "Flint", "Lab Inference Cluster East", "Claude",
+      ]);
+      // A wrapped name broke mid-word ("Unavailabl" over "e") and a long one
+      // took three lines.
+      for (const row of rows) expect(row, row.name ?? "").toMatchObject({ lines: 1 });
+      // A provider that cannot run keeps its place, drawn in the muted color.
+      const color = (name: string) => rows.find((row) => row.name === name)!.color;
+      const muted = await page.evaluate(() => {
+        const probe = document.createElement("span");
+        probe.style.color = "var(--text-muted)";
+        document.querySelector(".model-settings__panel")!.append(probe);
+        const value = getComputedStyle(probe).color;
+        probe.remove();
+        return value;
+      });
+      expect([color("Flint"), color("Lab Inference Cluster East")]).toEqual([muted, muted]);
+      expect(color("Workstation llama.cpp Qwen3 Coder")).not.toBe(muted);
+      for (const row of rows.filter((row) => row.cut)) {
+        expect(row.tooltip, row.name ?? "").toMatch(new RegExp(`^${row.name} — `));
+      }
+      expect(rows.filter((row) => row.cut).map((row) => row.name)).toContain("Workstation llama.cpp Qwen3 Coder");
+      // A name shown whole is not repeated in its tooltip, which says why.
+      expect(rows.find((row) => row.name === "Flint")!.tooltip).toMatch(/^Runs on Codex · offline\. Flint did not answer/);
+      const axe = await runAxeAudit(page, ".model-settings__panel");
+      expect(axe.violations.map((v) => v.id)).toEqual([]);
+      await page.keyboard.press("Escape");
     }
   });
 

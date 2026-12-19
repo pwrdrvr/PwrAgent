@@ -66196,7 +66196,43 @@ button.composer__subthread-source-parent:hover {
 }
 
 .model-settings__panel--rail {
-  width: 512px;
+  width: 464px;
+}
+
+/* The search field heads a panel with a provider rail; its placeholder is
+   the panel's only title. */
+.model-settings__search {
+  display: flex;
+  height: 30px;
+  box-sizing: border-box;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
+  padding: 0 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-muted);
+}
+
+.model-settings__search:focus-within {
+  border-color: var(--accent-border);
+}
+
+.model-settings__search-input {
+  min-width: 0;
+  flex: 1 1 auto;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.model-settings__search-input::placeholder {
+  color: var(--text-muted);
 }
 
 /* Portalled under a card or a Settings field; placed from the trigger. */
@@ -66212,7 +66248,7 @@ button.composer__subthread-source-parent:hover {
 .model-settings__grid {
   display: grid;
   height: 320px;
-  grid-template-columns: 156px minmax(0, 1fr);
+  grid-template-columns: 132px minmax(0, 1fr);
 }
 
 .model-settings__rail {
@@ -66354,12 +66390,6 @@ button.composer__subthread-source-parent:hover {
   color: var(--danger-text);
 }
 
-.model-settings__quick {
-  margin-bottom: 4px;
-  padding-bottom: 4px;
-  border-bottom: 1px solid var(--border-subtle);
-}
-
 .model-settings__head {
   display: flex;
   align-items: baseline;
@@ -66466,11 +66496,54 @@ button.composer__subthread-source-parent:hover {
 }
 
 .model-settings__recent {
+  display: flex;
   min-height: 0;
   flex: 1 1 auto;
+  flex-direction: column;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
+}
+
+/* The Recent tab's current setting, with its effort and speed under it,
+   stays put while the rows under it scroll. */
+.model-settings__current {
+  flex: none;
+}
+
+.model-settings__current-row {
+  display: flex;
+  min-height: 30px;
+  box-sizing: border-box;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px 5px 6px;
+  border-radius: 6px;
+  background: var(--bg-row-active);
+  font-size: 13px;
+  line-height: 1.3;
+}
+
+.model-settings__current-row .model-settings__check {
+  color: var(--accent);
+}
+
+.model-settings__recent-rows {
+  min-height: 0;
+  flex: 1 1 auto;
+  margin-top: 4px;
+  padding-top: 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--border-subtle);
+  scrollbar-width: thin;
+}
+
+.model-settings__empty {
+  margin: 0;
+  padding: 12px 10px;
+  color: var(--text-muted);
+  font-size: 12.5px;
 }
 
 /* The chosen row keeps its own paint under the pointer and the focus ring. */
@@ -66602,6 +66675,20 @@ button.composer__subthread-source-parent:hover {
 
 .model-settings__disclosure-mark.is-open {
   transform: rotate(90deg);
+}
+
+/* The rail is 132px: a provider's name stays on one line and, cut short,
+   leads its tooltip. A wrapped name broke mid-word ("Unavailabl / e"). */
+.model-settings__rail .model-settings__option-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A provider that cannot run now keeps its place, dimmed; its tooltip says
+   why. Disabled rows (no model to pick) are already muted. */
+.model-settings__rail .model-settings__option.is-unavailable {
+  color: var(--text-muted);
 }
 
 .model-settings__check {
@@ -74496,6 +74583,7 @@ details.launchpad-pending__output > summary .launchpad-pending__command-label {
 .usage-controls { display: flex; flex: none; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 10px 18px; border-bottom: 1px solid var(--border-subtle); }
 .usage-workspace .select-trigger, .usage-workspace input, .usage-button { min-height: 28px; border: 1px solid var(--border-subtle); border-radius: 4px; background: var(--bg-input); color: var(--text-primary); padding: 4px 8px; }
 .usage-workspace .select-trigger { max-width: 240px; font-size: 11px; }
+.usage-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .usage-button:hover, .usage-workspace .select-trigger:hover { border-color: var(--border-strong); background: var(--bg-panel-hover); }
 .usage-controls__spacer { flex: 1; }
 .usage-controls__asof { color: var(--text-muted); font-family: var(--font-mono); font-size: 10px; }

@@ -1,11 +1,23 @@
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import { CODEX_THREAD_DISCOVERY_PAGE_SIZE } from "@pwragent/owner-core/codex-app-server/client";
 
-type ArchiveEvidence = { generation: number; threadIds: ReadonlySet<string> };
+type ArchiveMembership = {
+  threadIds: ReadonlySet<string>;
+  coveredThreadIds?: ReadonlySet<string>;
+  isCurrent?: () => boolean;
+};
+type ArchiveEvidence = ArchiveMembership & { generation: number };
+type PendingRead = {
+  generation: number;
+  candidates: Set<string>;
+  started: boolean;
+  result: Promise<ArchiveEvidence | undefined>;
+};
 type Scope = {
   generation: number;
   expiresAt: number;
   evidence?: ArchiveEvidence;
-  pending?: { generation: number; result: Promise<ArchiveEvidence> };
+  pending?: PendingRead;
 };
 
 /** Archive membership has a different lifetime from turn/display metadata. */
@@ -39,10 +51,10 @@ export class ArchiveCleanupReadPool {
   }
 
   isCurrent(backend: AppServerBackendKind, evidence: ArchiveEvidence): boolean {
-    return this.scope(backend).generation === evidence.generation;
+    return this.scope(backend).generation === evidence.generation && (evidence.isCurrent?.() ?? true);
   }
 
-  supersededRead(backend: AppServerBackendKind): Promise<ArchiveEvidence> | undefined {
+  supersededRead(backend: AppServerBackendKind): Promise<ArchiveEvidence | undefined> | undefined {
     const { generation, pending } = this.scope(backend);
     if (pending && pending.generation !== generation) return pending.result;
     return undefined;
@@ -50,31 +62,68 @@ export class ArchiveCleanupReadPool {
 
   async read(
     backend: AppServerBackendKind,
-    load: () => Promise<ReadonlySet<string>>,
+    candidates: ReadonlySet<string>,
+    load: (candidates: ReadonlySet<string>) => Promise<ArchiveMembership | undefined>,
   ): Promise<ArchiveEvidence> {
     const scope = this.scope(backend);
+    const coversCandidates = (coveredThreadIds?: ReadonlySet<string>) => {
+      if (coveredThreadIds) {
+        for (const id of candidates) if (!coveredThreadIds.has(id)) return false;
+      }
+      return true;
+    };
     // Background cleanup has no user cancellation owner. Bound retries under
-    // sustained archive mutations; a later active refresh can try again.
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (scope.evidence && scope.expiresAt > this.now()) return scope.evidence;
+    // sustained archive mutations. Waiting for another scope costs no attempt.
+    let attempts = 0;
+    while (attempts < 3) {
+      if (scope.evidence && scope.expiresAt > this.now()
+        && this.isCurrent(backend, scope.evidence) && coversCandidates(scope.evidence.coveredThreadIds)) return scope.evidence;
       if (!scope.pending) {
         const generation = scope.generation;
-        const pending = Promise.resolve().then(load).then((threadIds) => {
-          const evidence = { generation, threadIds };
-          if (scope.generation === generation) {
-            scope.evidence = evidence;
-            scope.expiresAt = this.now() + this.reuseWindowMs;
+        const pending: PendingRead = {
+          generation,
+          candidates: new Set(candidates),
+          started: false,
+          result: Promise.resolve().then(async () => {
+            pending.started = true;
+            const membership = await load(pending.candidates);
+            if (!membership) return undefined;
+            const evidence = { generation, ...membership };
+            if (this.isCurrent(backend, evidence)) {
+              scope.evidence = evidence;
+              scope.expiresAt = this.now() + this.reuseWindowMs;
+            }
+            return evidence;
+          }).finally(() => {
+            if (scope.pending === pending) scope.pending = undefined;
+          }),
+        };
+        scope.pending = pending;
+      } else if (backend === "codex" && !scope.pending.started && scope.pending.generation === scope.generation) {
+        // Callers released from the previous physical read can share the next
+        // page before it starts. Keep a small scope on the indexed path.
+        const batch = scope.pending.candidates;
+        if (candidates.size <= CODEX_THREAD_DISCOVERY_PAGE_SIZE && batch.size < CODEX_THREAD_DISCOVERY_PAGE_SIZE) {
+          const additional = [...candidates].filter(id => !batch.has(id));
+          if (batch.size + additional.length <= CODEX_THREAD_DISCOVERY_PAGE_SIZE) {
+            for (const id of additional) batch.add(id);
           }
-          return evidence;
-        }).finally(() => {
-          if (scope.pending?.result === pending) scope.pending = undefined;
-        });
-        scope.pending = { generation, result: pending };
+        }
       }
-      const evidence = await scope.pending.result;
-      if (this.isCurrent(backend, evidence)) return evidence;
+      const { generation, result, candidates: batch } = scope.pending;
+      let coverage: ReadonlySet<string> | undefined = batch;
+      try {
+        const evidence = await result;
+        if (evidence) {
+          coverage = evidence.coveredThreadIds;
+          if (this.isCurrent(backend, evidence) && coversCandidates(coverage)) return evidence;
+        }
+      } catch (error) {
+        if (scope.generation === generation && coversCandidates(batch)) throw error;
+      }
+      if (coversCandidates(coverage)) attempts += 1;
     }
-    throw new Error("Archive membership changed during three cleanup reads; retry on the next refresh.");
+    throw new Error("Could not settle archive membership within three cleanup reads; retry on the next refresh.");
   }
 
   private scope(backend: AppServerBackendKind): Scope {

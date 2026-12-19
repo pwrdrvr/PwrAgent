@@ -111,10 +111,10 @@ export class ProductionPolicy {
     if (applicationLanes.some(lane => this.handlers.has(lane))) throw new Error("Lane already registered");
   }
 
-  attachStreams(deliver: Parameters<typeof realtimeBridge>[0], open: ConstructorParameters<typeof BlobBridge>[0],
+  attachStreams(deliver: Parameters<typeof realtimeBridge>[0],
     forward?: Parameters<typeof realtimeBridge>[1]) {
     if (this.handlers.has(4) || this.handlers.has(5)) throw new Error("Streams already attached");
-    const blobs = new BlobBridge(open);
+    const blobs = new BlobBridge();
     const removeIo = this.registerPwf3LaneHandler(4, realtimeBridge(deliver, forward));
     const removeBlob = this.registerPwf3LaneHandler(5, blobs.handle);
     return { blobs, dispose() { removeIo(); removeBlob(); } };
@@ -157,7 +157,8 @@ export class ProductionPolicy {
   }
 
   build(settings: Settings, id: string, directory: string, hosts: string[],
-    restrict: (pin: Pin) => Pin, trustedPeers?: () => Map<string, Pin | undefined>) {
+    restrict: (pin: Pin) => Pin, trustedPeers?: () => Map<string, Pin | undefined>,
+    options?: { compressionEnabled?: boolean }) {
     const state = settings.readSecretStorageState?.();
     if (!state?.available || !state.encrypted || (state.backend !== "safeStorage" && state.backend !== "file-key")) return;
     const root = join(directory, createHash("sha256").update(id).digest("hex"));
@@ -219,7 +220,8 @@ export class ProductionPolicy {
           return Pwf3IdentityKeyStore.fromPem(id, pair.privateKeyPem);
         },
       },
-      features: 168n | Pwf3CoreFeature.CORE_NATIVE,
+      features: 168n | Pwf3CoreFeature.CORE_NATIVE
+        | (options?.compressionEnabled !== false ? Pwf3CoreFeature.CORE_ZSTD : 0n),
       profiles: new Map(Object.values(Pwf3ProfileId).map(profile => [profile, profile === Pwf3ProfileId.THREADS_CORE ? 2 : 1])),
       supportsNative: method => method === "relay.pty" || method === "relay.tcp",
       role: Pwf3PeerRole.dual, receiveScopes: ceiling, scopes: ceiling,

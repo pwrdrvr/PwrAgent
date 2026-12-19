@@ -5,7 +5,7 @@ import type { DurableTurnPayload, DurableTurnReceipt, SubmitDurableTurnRequest, 
 import { connectOrigin, hostId } from "@pwragent/federation/connect";
 import { resolveCheckState, resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
 import { isNavigationThreadInAttention, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
-import { buildThreadIdentityKey, isNavigationThreadRunning, navigationThreadInAttentionScope, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, isNavigationThreadRunning, navigationThreadInAttentionScope, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerReadThreadRequest, AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
 import { CborSizeError, encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import { encodeWireError } from "@pwragent/federation/pwf3/codec";
@@ -15,6 +15,7 @@ import { body, record, string, tuple } from "@pwragent/federation/pwf3-navigatio
 import { fields, type Options, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
+import { prSummariesEqual } from "../app-server/thread-pull-request-summaries";
 import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { createCollectionService, MAX_PWF3_PROJECTION_BYTES, projectCollection } from "../app-server/pwf3-collection-service";
 
@@ -27,7 +28,12 @@ for (const id of Object.values(Id)) {
   };
 }
 
+type Observation = { pr: PrSummary; fetchedAt: number };
+
 interface Owner {
+  canonicalReview(pr: PrSummary, signal: AbortSignal): Promise<PrSummary | undefined>;
+  verify?(thread: NavigationThreadSummary, pr: PrSummary, signal: AbortSignal): Promise<Observation | undefined>;
+  ownerName?(): string;
   replies?: {
     ownerId(): string;
     submit(scope: string, submission: SubmitDurableTurnRequest, digest: string): Promise<DurableTurnReceipt>;
@@ -119,7 +125,22 @@ function project(index: Inventory, seq: bigint) {
   return projectCollection(attentionRows.concat(otherRows), seq, undefined, { scope: inventoryScope, metadata });
 }
 
+function sameReview(left: PrSummary, right: PrSummary) {
+  return left.url === right.url && left.provider === right.provider && left.org === right.org
+    && left.repo === right.repo && left.number === right.number;
+}
+
+function sameStatus(left: PrSummary, right: PrSummary) {
+  return left.baseSha === right.baseSha && prSummariesEqual([left], [right]);
+}
+
+function attachment(thread: NavigationThreadSummary, key: ReturnType<typeof record>) {
+  return thread.prs?.slice(0, 8).find(pr => pr.provider === key.get(1) && pr.org === key.get(2)
+    && pr.repo === key.get(3) && pr.number === key.get(4));
+}
+
 export class ConnectReads {
+  private readonly verifying = new Map<string, { pr: PrSummary; result: Promise<Observation | undefined> }>();
   private readonly projections = new WeakMap<object, ReturnType<typeof project>>();
   private readonly collections = createCollectionService();
   private readonly rpc = new CollectionRpc(() => { throw new Error("Owner cannot initiate viewer requests"); });
@@ -135,13 +156,50 @@ export class ConnectReads {
     return index;
   }
 
-  private dashboard(index: Inventory) {
+  // A selection can only refresh a URL already attached by this owner.
+  // Coalesce duplicate taps across phones. Keep a slot until the provider
+  // settles even if a viewer times out or leaves the screen.
+  private async verify(thread: NavigationThreadSummary, pr: PrSummary, signal: AbortSignal) {
+    const key = JSON.stringify([thread.source, thread.id, pr.url]);
+    const active = this.verifying.get(key);
+    // A second viewer must not join a lookup started against older status.
+    if (active && !sameStatus(active.pr, pr)) return;
+    let pending = active?.result;
+    if (!pending) {
+      if (!this.owner.verify || this.verifying.size >= 4) return;
+      pending = this.owner.verify(thread, pr, AbortSignal.timeout(7000))
+        .catch(() => undefined).finally(() => this.verifying.delete(key));
+      this.verifying.set(key, { pr, result: pending });
+    }
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(7000)]);
+    return new Promise<Observation | undefined>(resolve => {
+      const finish = () => resolve(undefined);
+      deadline.addEventListener("abort", finish, { once: true });
+      void pending.then(result => {
+        deadline.removeEventListener("abort", finish);
+        resolve(result);
+      });
+    });
+  }
+
+  private dashboard(index: Inventory, session: Session) {
     let value = this.projections.get(index);
     if (!value) {
       value = project(index, this.sequence);
       if (value.backingBytes <= MAX_PWF3_PROJECTION_BYTES) this.projections.set(index, value);
     }
-    return value;
+    // Keep one row projection across versions and renames. Bind the small
+    // metadata overlay to the revision used for cursors and known-rev reads.
+    if ((session.profiles?.get(1) ?? 0) < 3 || !this.owner.ownerName) return value;
+    const metadata = tuple(index.coverage?.state ?? "complete", this.owner.ownerName());
+    const revision = createHash("sha256").update(value.revision).update(encodeCbor(metadata)).digest();
+    return { ...value, metadata, revision };
+  }
+
+  invalidateOwnerName() {
+    for (const [session, events] of this.feeds) {
+      if (!events.thread && (session.profiles?.get(1) ?? 0) >= 3) events.log.rotate();
+    }
   }
 
   invalidate(changed?: ReadonlySet<string>) {
@@ -193,9 +251,34 @@ export class ConnectReads {
           const key = record(scope.get(3));
           const thread = findLocalNavigationThread(index, string(key.get(2)), string(key.get(1)));
           if (!thread) return failure(E.ERR_SCOPE_DENIED);
-          const row = threadRow(thread, index, index.evaluatedAt ?? Date.now(), scope.get(2) === "compact" ? "compact" : "exact");
-          snapshot = projectCollection([row], this.sequence);
-        } else snapshot = this.dashboard(index);
+          if (scope.has(4)) {
+            const selector = record(scope.get(4));
+            const linked = attachment(thread, selector);
+            if (!linked || !session.peer?.startsWith("device-") || (session.profiles?.get(1) ?? 0) < 4) {
+              return failure(E.ERR_SCOPE_DENIED);
+            }
+            // The navigation index can stay unchanged across registry updates.
+            const before = await this.owner.canonicalReview(linked, abort);
+            abort.throwIfAborted();
+            if (before && !sameReview(before, linked)) return failure(E.ERR_SCOPE_DENIED);
+            const observation = before && await this.verify(thread, before, abort);
+            const latest = await this.inventory(abort);
+            const current = findLocalNavigationThread(latest, thread.source, thread.id);
+            const attached = current && attachment(current, selector);
+            if (!current || !attached || attached.url !== linked.url) return failure(E.ERR_SCOPE_DENIED);
+            const after = await this.owner.canonicalReview(attached, abort);
+            if (after && !sameReview(after, attached)) return failure(E.ERR_SCOPE_DENIED);
+            const valid = observation && before && after && sameStatus(before, after)
+              && sameReview(observation.pr, after);
+            const row = threadRow({ ...current, prs: [valid ? observation.pr : after ?? attached] }, latest,
+              latest.evaluatedAt ?? Date.now(), "exact");
+            snapshot = projectCollection([row], this.sequence, undefined,
+              valid ? { scope, metadata: tuple(observation.fetchedAt) } : undefined);
+          } else {
+            const row = threadRow(thread, index, index.evaluatedAt ?? Date.now(), scope.get(2) === "compact" ? "compact" : "exact");
+            snapshot = projectCollection([row], this.sequence);
+          }
+        } else snapshot = this.dashboard(index, session);
         session.refresh();
         abort.throwIfAborted();
         return this.collections.read("connect:" + session.peer, request, {

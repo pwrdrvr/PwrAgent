@@ -153,8 +153,19 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
         { type: "agentMessage", text: JSON.stringify({ title: OwnerConformanceCodexTransport.helperTitle }) },
       ] } };
     } else if (request.method === "model/list") {
-      result = { data: [{ id: "fixture-model", model: "fixture-model", displayName: "Fixture model", isDefault: true,
-        supportedReasoningEfforts: [] }], nextCursor: null };
+      if (process.env.PWRAGENT_TEST_CODEX_MODEL_LIST_FAILURE === "1") {
+        this.handler(JSON.stringify({ jsonrpc: "2.0", id: request.id,
+          error: { code: -32603, message: "Fixture model discovery failed" } }));
+        return;
+      }
+      result = { data: [
+        { id: "fixture-model", model: "fixture-model", displayName: "Fixture model", isDefault: true, hidden: false,
+          supportedReasoningEfforts: [], defaultReasoningEffort: "medium", inputModalities: ["text"], additionalSpeedTiers: [], serviceTiers: [],
+          availableAccessPrograms: { cyber: ["standard"] } },
+        { id: "gpt-5.5", model: "gpt-5.5", displayName: "GPT-5.5", isDefault: false, hidden: false,
+          supportedReasoningEfforts: [{ reasoningEffort: "medium", description: "Medium" }, { reasoningEffort: "high", description: "High" }],
+          defaultReasoningEffort: "medium", inputModalities: ["text"], additionalSpeedTiers: [], serviceTiers: [] },
+      ], nextCursor: null };
     } else if (request.method === "thread/start") {
       const now = Math.floor(Date.now() / 1000);
       const thread: FixtureThread = { id: `thread-${++OwnerConformanceCodexTransport.sequence}`, cwd: String(params.cwd),
@@ -163,6 +174,22 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
       result = { thread: wire(thread), model: "fixture-model", modelProvider: "openai", cwd: thread.cwd,
         approvalPolicy: "never", sandbox: { type: "workspaceWrite" }, reasoningEffort: null };
       followUp = { method: "thread/started", params: { thread: wire(thread) } };
+    } else if (request.method === "thread/fork") {
+      const source = threads.get(String(params.threadId))!;
+      const now = Math.floor(Date.now() / 1000);
+      const thread = { ...source, id: `thread-${++OwnerConformanceCodexTransport.sequence}`,
+        cwd: String(params.cwd ?? source.cwd), createdAt: now, updatedAt: now };
+      threads.set(thread.id, thread);
+      result = { thread: wire(thread) };
+      followUp = { method: "thread/started", params: { thread: wire(thread) } };
+    } else if (request.method === "thread/metadata/update") {
+      const port = process.env.PWRAGENT_TEST_CODEX_FORK_METADATA_PORT;
+      if (port) {
+        void holdOwnerFixtureBoundary(port, this.gates).then(released => {
+          if (released) this.handler(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {} }));
+        });
+        return;
+      }
     } else if (request.method === "thread/resume" || request.method === "thread/read") {
       const thread = threads.get(String(params.threadId));
       if (!thread) {

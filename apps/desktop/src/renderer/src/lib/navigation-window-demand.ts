@@ -175,7 +175,9 @@ export function buildNavigationWindowDemand(params: {
       ...(params.browseMode === "directories" ? { ancestryScope: "directory" as const } : {}) }, 100));
   }
   const loadedDirectoryKeys = params.indexedDirectoryKeys ?? new Set(params.directories.map((directory) => directory.key));
-  const missingSelectedDirectories = (params.selectedDirectoryKeys ?? []).filter((key) => !loadedDirectoryKeys.has(key) && !params.removedDirectoryKeys?.includes(key));
+  const removedKeys = new Set(params.removedDirectoryKeys);
+  const selectedKeys = new Set(params.selectedDirectoryKeys);
+  const missingSelectedDirectories = (params.selectedDirectoryKeys ?? []).filter((key) => !loadedDirectoryKeys.has(key) && !removedKeys.has(key));
   if (missingSelectedDirectories.length) {
     demand.set("selected-directories", request({ kind: "directory-index", keys: missingSelectedDirectories }, 100));
   }
@@ -187,20 +189,26 @@ export function buildNavigationWindowDemand(params: {
     const filterDirectories = params.filterDirectories ?? [];
     const matched = filterDirectories.length === 0 ? undefined : directoryFilterMatchedKeys(filterDirectories);
     for (const directory of matched ? filterDirectories : params.directories) {
-      if (params.removedDirectoryKeys?.includes(directory.key)) continue;
+      if (removedKeys.has(directory.key)) continue;
       const expanded = matched ? matched.has(directory.key)
-        : params.expandedByKey[directory.key] ?? params.selectedDirectoryKeys?.includes(directory.key) ?? false;
+        : params.expandedByKey[directory.key] ?? selectedKeys.has(directory.key);
       if (!expanded) continue;
       demand.set(`directory-pins:${directory.key}`, request({ kind: "directory", directoryKey: directory.key, roots: "pinned", threadFilter }));
       demand.set(`directory:${directory.key}`, request({ kind: "directory", directoryKey: directory.key, roots: "unpinned", threadFilter }));
     }
   } else if (params.browseMode === "directories") {
-    const orderedDirectories = [...params.directories].sort((left, right) => Number(params.selectedDirectoryKeys?.includes(right.key) ?? false) - Number(params.selectedDirectoryKeys?.includes(left.key) ?? false));
-    for (const directory of orderedDirectories) {
-      if (params.removedDirectoryKeys?.includes(directory.key)) continue;
-      const expanded = params.expandedByKey[directory.key] ?? params.selectedDirectoryKeys?.includes(directory.key) ?? false;
-      if (!expanded) continue;
-      const selectedDirectory = params.selectedDirectoryKeys?.includes(directory.key);
+    // Keep the owner's order within each priority without searching the
+    // selection from a sort comparator for every pair of projects.
+    const selected: NavigationDirectoryRow[] = [];
+    const others: NavigationDirectoryRow[] = [];
+    for (const directory of params.directories) {
+      if (removedKeys.has(directory.key)) continue;
+      const isSelected = selectedKeys.has(directory.key);
+      if (!(params.expandedByKey[directory.key] ?? isSelected)) continue;
+      (isSelected ? selected : others).push(directory);
+    }
+    for (const directory of [...selected, ...others]) {
+      const selectedDirectory = selectedKeys.has(directory.key);
       // An explicit disclosure owns its pages independently of selection.
       // Withdrawing them while the next exact selection loads loses every
       // accumulated continuation, including a multi-selection's rows.

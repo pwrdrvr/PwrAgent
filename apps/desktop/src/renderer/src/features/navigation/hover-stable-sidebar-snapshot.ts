@@ -9,6 +9,7 @@ export type HoverStableSidebarSnapshot = {
   order: NavigationPresentationOrder;
   visibleKeys: string[];
   directories: NavigationDirectorySummary[];
+  directoryIndexReady?: boolean;
   threads: NavigationPresentedThread[];
   /**
    * The Directories filter's members and open projects, while one is shown.

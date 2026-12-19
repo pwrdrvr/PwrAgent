@@ -1,7 +1,7 @@
 import { fields, type Machine } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 
-export type Computer = Machine & { device: string; team: string };
+export type Computer = Machine & { device: string; team: string; via?: string };
 export type Thread = { id: string; backend: string; title: string };
 export type Review = {
   provider: string; org: string; repo: string; number: number; title: string;

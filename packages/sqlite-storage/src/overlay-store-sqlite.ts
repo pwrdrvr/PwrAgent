@@ -1,4 +1,5 @@
 import { threadCyberProgram, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { NAVIGATION_UNREAD_BASELINE_KEY } from "./navigation-unread-schema";
 import { FACTORY_WORKTREE_SNAPSHOT_REF_PREFIX } from "@pwragent/shared/factory-delivery-loop";
 import type {
   PrAutoDispatchPendingRecord,
@@ -1022,7 +1023,6 @@ function stripFederationStamp(
   return rest;
 }
 
-const NAVIGATION_UNREAD_BASELINE_KEY = "navigation-unread-baseline-v2";
 type NavigationLiveNativeSubAgent = Pick<CodexNativeSubAgentSummary, "threadId" | "threadStatus" | "createdAt" | "updatedAt">;
 type NavigationThreadInputs = {
   measureRow?: (key: string, bytes: number) => void;
@@ -1350,23 +1350,47 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
 
   /** Owner startup initializes this once; ordinary navigation reads never persist a baseline. */
   initializeNavigationUnreadBaseline(threads: readonly NavigationThreadSummary[]): boolean {
-    if (this.readNavigationUnreadBaseline()) return false;
-    const legacy = this.getBackend("all");
-    const baseline: NavigationUnreadBaseline = legacy?.lastSnapshotHash
-      ? { seenUpdatedAt: {}, knownThreadKeys: legacy.knownThreadKeys }
-      : { seenUpdatedAt: Object.fromEntries(threads.map((thread) => [
-          buildThreadIdentityKey(thread.source, thread.id), thread.updatedAt ?? 0,
-        ])), knownThreadKeys: [] };
-    const serialized = JSON.stringify(baseline);
-    if (Buffer.byteLength(serialized, "utf8") > 8 * 1024 * 1024) {
-      throw new Error("Initial navigation unread baseline exceeds its 8 MiB metadata budget.");
-    }
-    // A concurrent process sharing this profile must not replace the first
-    // owner's baseline with later provider versions and clear unread work.
-    const result = this.stateDb.raw.prepare("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)")
-      .run(NAVIGATION_UNREAD_BASELINE_KEY, serialized);
-    this.navigationUnreadBaseline = result.changes ? baseline : this.readNavigationUnreadBaseline();
-    return result.changes > 0;
+    if (this.hasNavigationUnreadBaseline()) return false;
+    // Freeze creation exclusions and the provider observations in one
+    // transaction so another process sharing the profile cannot split them.
+    const baseline = this.stateDb.raw.transaction((): NavigationUnreadBaseline | undefined => {
+      if (this.hasNavigationUnreadBaseline()) return undefined;
+      const legacy = this.readBackendForProjection("all");
+      const rows = this.stateDb.raw.prepare("SELECT thread_key FROM navigation_unread_startup_creations").all() as { thread_key: string }[];
+      const created = new Set(rows.map(row => row.thread_key));
+      const seenUpdatedAt: Record<string, number> = {};
+      if (!legacy?.lastSnapshotHash) {
+        for (const thread of threads) {
+          const key = buildThreadIdentityKey(thread.source, thread.id);
+          if (!created.has(key)) seenUpdatedAt[key] = thread.updatedAt ?? 0;
+        }
+      }
+      const result: NavigationUnreadBaseline = { seenUpdatedAt,
+        knownThreadKeys: legacy?.lastSnapshotHash ? legacy.knownThreadKeys : [] };
+      const serialized = JSON.stringify(result);
+      if (Buffer.byteLength(serialized, "utf8") > 8 * 1024 * 1024) {
+        throw new Error("Initial navigation unread baseline exceeds its 8 MiB metadata budget.");
+      }
+      this.stateDb.raw.prepare("INSERT INTO meta(key, value) VALUES (?, ?)")
+        .run(NAVIGATION_UNREAD_BASELINE_KEY, serialized);
+      return result;
+    }).immediate();
+    if (baseline) this.navigationUnreadBaseline = baseline;
+    return baseline !== undefined;
+  }
+
+  recordNavigationStartupCreation(identity: OwnerThreadIdentity): void {
+    if (this.hasNavigationUnreadBaseline()) return;
+    // The insert rechecks readiness after acquiring the write lock.
+    this.stateDb.raw.prepare(`
+      INSERT OR IGNORE INTO navigation_unread_startup_creations (thread_key)
+      SELECT ? WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key = ?)
+    `).run(buildThreadIdentityKey(identity.backend, identity.threadId), NAVIGATION_UNREAD_BASELINE_KEY);
+  }
+
+  private hasNavigationUnreadBaseline(): boolean {
+    return this.navigationUnreadBaseline !== undefined || this.stateDb.raw.prepare("SELECT 1 FROM meta WHERE key = ?")
+      .get(NAVIGATION_UNREAD_BASELINE_KEY) !== undefined;
   }
 
   private readNavigationUnreadBaseline(): NavigationUnreadBaseline | undefined {
@@ -1376,6 +1400,30 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     if (Buffer.byteLength(value, "utf8") > 8 * 1024 * 1024) throw new Error("Navigation unread baseline exceeds its metadata budget.");
     this.navigationUnreadBaseline = JSON.parse(value) as NavigationUnreadBaseline;
     return this.navigationUnreadBaseline;
+  }
+
+  private readNavigationUnreadProjection(scope: AppServerBackendScope) {
+    const baseline = this.readNavigationUnreadBaseline();
+    const backendState = baseline ? undefined : this.readBackendForProjection(scope);
+    const known = this.navigationKnownThreadKeys(baseline?.knownThreadKeys ?? backendState?.knownThreadKeys);
+    return { baseline, firstSnapshot: !baseline && !backendState?.lastSnapshotHash, previousKnownThreadKeys: known ?? [] };
+  }
+
+  private navigationKnownThreadKeys(keys?: string[]): ReadonlySet<string> | undefined {
+    if (!keys) return undefined;
+    let known = this.knownNavigationKeys.get(keys);
+    if (!known) this.knownNavigationKeys.set(keys, known = new Set(keys));
+    return known;
+  }
+
+  private withNavigationUnreadBaseline(
+    thread: AppServerThreadSummary,
+    overlay: ThreadOverlayState | undefined,
+    seenUpdatedAt: number | undefined,
+  ): ThreadOverlayState | undefined {
+    if (seenUpdatedAt === undefined || overlay?.lastSeenUpdatedAt !== undefined) return overlay;
+    return { backend: thread.source, threadId: thread.id, executionMode: thread.executionMode ?? "default",
+      extraLinkedDirectories: [], ...overlay, lastSeenUpdatedAt: seenUpdatedAt };
   }
 
   /** Seek one observed turn per requested identity. Turns without a fill and
@@ -1413,8 +1461,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
 
   readNavigationQueryThreads(params: NavigationThreadInputs): { threads: NavigationThreadSummary[]; inputBytes: number } {
     const measured = params.measureRow ? new Map<string, number>() : undefined;
-    const baseline = this.readNavigationUnreadBaseline();
-    const backendState = baseline ? undefined : this.readBackendForProjection(params.backend);
+    const { baseline, firstSnapshot, previousKnownThreadKeys } = this.readNavigationUnreadProjection(params.backend);
     const managed = this.listManagedSubAgentThreadKeys();
     params.managedMembership?.(managed);
     // Explicit projection before materialization prevents provider additions
@@ -1543,17 +1590,11 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       }
     }
     const activePrAutoDispatchKeys = this.attachNavigationPrAutoDispatchClaims(overlays);
-    for (const thread of providerRows) {
+    for (const thread of baseline ? providerRows : []) {
       const key = buildThreadIdentityKey(thread.source, thread.id);
-      const seenUpdatedAt = baseline?.seenUpdatedAt[key];
-      if (seenUpdatedAt !== undefined && overlays[key]?.lastSeenUpdatedAt === undefined) {
-        overlays[key] = { backend: thread.source, threadId: thread.id, executionMode: thread.executionMode ?? "default",
-          extraLinkedDirectories: [], ...overlays[key], lastSeenUpdatedAt: seenUpdatedAt };
-      }
+      const overlay = this.withNavigationUnreadBaseline(thread, overlays[key], baseline?.seenUpdatedAt[key]);
+      if (overlay) overlays[key] = overlay;
     }
-    const knownKeys = baseline?.knownThreadKeys ?? backendState?.knownThreadKeys;
-    let previousKnownThreadKeys = knownKeys && this.knownNavigationKeys.get(knownKeys);
-    if (knownKeys && !previousKnownThreadKeys) this.knownNavigationKeys.set(knownKeys, previousKnownThreadKeys = new Set(knownKeys));
     const withContext = this.withNavigationContextWindows(providerRows, (thread, bytes) => {
       inputBytes += bytes;
       if (inputBytes > NAVIGATION_INDEX_MAX_INPUT_BYTES) throw new Error("Owner navigation context readings exceed the metadata admission budget.");
@@ -1564,17 +1605,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     });
     const threads = materializeNavigationThreads({ threads: withContext, overlayByThreadKey: overlays, workspaceRoots: params.workspaceRoots,
       now: params.inboxClock?.now,
-      firstSnapshot: !baseline && !backendState?.lastSnapshotHash,
-      previousKnownThreadKeys: previousKnownThreadKeys ?? [] }).map((thread) => {
+      firstSnapshot, previousKnownThreadKeys, parentResolution: "immediate" }).map((thread) => {
         const key = buildThreadIdentityKey(thread.source, thread.id);
-        const overlay = overlays[key];
-        // Legacy snapshot materialization flattens a tray to its local root.
-        // Query consumers traverse and mutate the actual tree: retaining the
-        // immediate parent keeps archive admission and descendant order in
-        // agreement with the saved relationships.
-        return { ...thread, parentThreadId: overlay?.parentThreadId,
-          parentThreadBackend: overlay?.parentThreadBackend, parentThreadInstanceId: overlay?.parentThreadInstanceId,
-          nativeSubAgentCount: nativeCounts.get(key) ?? 0,
+        return { ...thread, nativeSubAgentCount: nativeCounts.get(key) ?? 0,
           ...(activePrAutoDispatchKeys.has(key) ? { prAutoDispatchActive: true as const } : {}) };
       });
     if (measured) for (const [key, bytes] of measured) params.measureRow!(key, bytes);
@@ -2038,12 +2071,17 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }): Promise<NavigationThreadSummary> {
     const thread = params.thread;
     const threadKey = buildThreadIdentityKey(thread.source, thread.id);
-    const backend = this.getBackend(thread.source);
-    const overlay = this.getThread(threadKey);
+    const initialized = this.hasNavigationUnreadBaseline();
+    const baseline = initialized ? this.stateDb.raw.prepare(
+      "SELECT seen_updated_at FROM navigation_unread_baseline_threads WHERE thread_key = ?",
+    ).get(threadKey) as { seen_updated_at: number | null } | undefined : undefined;
+    const legacy = initialized ? undefined : this.readBackendForProjection("all");
+    const known = this.navigationKnownThreadKeys(legacy?.knownThreadKeys);
+    const overlay = this.withNavigationUnreadBaseline(thread, this.getThread(threadKey), baseline?.seen_updated_at ?? undefined);
     const queue = params.queuedExecutionMode;
     return materializeNavigationThreads({
-      firstSnapshot: !backend?.lastSnapshotHash,
-      previousKnownThreadKeys: backend?.knownThreadKeys ?? [],
+      firstSnapshot: !initialized && !legacy?.lastSnapshotHash,
+      previousKnownThreadKeys: known ?? (baseline ? [threadKey] : []),
       messagingBindingsByThreadKey: params.messagingBindingsByThreadKey,
       overlayByThreadKey: { [threadKey]: queue ? {
         backend: thread.source, threadId: thread.id,
@@ -7684,6 +7722,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     // Any saved direct mount can become relevant through live peer data, even
     // if its saved parent points elsewhere. Compare all direct identities and
     // the saved fields that affect membership and order, without hydrating rows.
+    const hash = createHash("sha256");
     const rows = this.stateDb.raw.prepare(`
       WITH pins AS (
         SELECT instance_id, backend, thread_id, added_at, mount_token,
@@ -7700,7 +7739,6 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         json_type(data, '$.summary.codexNativeSubAgent') AS native_worker
       FROM pins ORDER BY instance_id, backend, thread_id
     `).raw().iterate();
-    const hash = createHash("sha256");
     for (const row of rows) hash.update(JSON.stringify(row));
     return hash.digest("hex");
   }
@@ -7719,6 +7757,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const version = this.stateDb.raw.inTransaction ? undefined : this.readNavigationSourceVersion();
     if (version && this.remotePinNavigationCache?.version === version
       && this.remotePinNavigationCache.expires > Date.now()) return this.remotePinNavigationCache.projection;
+    const projection: RemotePinNavigationProjection = { rows: [], pins: [] };
+    let retainedBytes = 2;
     const rows = this.stateDb.raw.prepare(`
       WITH pins AS (
         SELECT instance_id, backend, thread_id, added_at, mount_token,
@@ -7759,8 +7799,6 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       FROM projected ORDER BY added_at DESC
     `).iterate(NAVIGATION_QUERY_MAX_RESULT_BYTES) as Iterable<{ instance_id: string; backend: string; thread_id: string; added_at: number;
       mount_token: string; directory_count: number; compact: string | null }>;
-    const projection: RemotePinNavigationProjection = { rows: [], pins: [] };
-    let retainedBytes = 2;
     for (const row of rows) {
       if (row.directory_count > 100 || row.compact === null) {
         throw new Error("A pinned thread exceeds the navigation index row budget. Reduce its linked directories or cached metadata before refreshing.");
@@ -10389,16 +10427,38 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     /** Passes over an eligible thread the caller rules out, such as one whose project narrows Auto-fix. */
     accepts?: (candidate: { backend: ThreadOverlayState["backend"]; threadId: string }) => boolean | Promise<boolean>;
   }): Promise<PrAutoDispatchCandidate | undefined> {
-    const rows = this.prAutoDispatchElection(params.prKey);
-    for (const row of rows) {
+    // Seek from the last checked position after each checkout. A later
+    // candidate may have left and rejoined while the checkout was pending.
+    // Each get releases its cursor before calling out to the verifier.
+    type Position = { backend: ThreadOverlayState["backend"]; thread_id: string; eligible_since: number };
+    const select = "SELECT backend, thread_id, eligible_since FROM pr_auto_dispatch_candidates WHERE pr_key = ?";
+    const order = " ORDER BY eligible_since, backend, thread_id LIMIT 1";
+    const next = (after?: Position) => (after
+      ? prepareSqliteRead(this.stateDb.raw, select + " AND (eligible_since, backend, thread_id) > (?, ?, ?)" + order)
+        .get(params.prKey, after.eligible_since, after.backend, after.thread_id)
+      : prepareSqliteRead(this.stateDb.raw, select + order).get(params.prKey)) as Position | undefined;
+    const checked = new Set<string>();
+    for (let row = next(); row; row = next(row)) {
       const identity = { backend: row.backend, threadId: row.thread_id };
       const key = buildThreadIdentityKey(identity.backend, identity.threadId);
-      if (!isPrAutoDispatchCandidateEligible(this.getThread(key))) continue;
-      // A checkout check may yield while another operation locks or disables
-      // the thread. Read its current eligibility before returning a winner.
-      if (params.accepts && (!await params.accepts(identity)
-        || !isPrAutoDispatchCandidateEligible(this.getThread(key)))) continue;
-      return { ...identity, eligibleSince: row.eligible_since, prKey: row.pr_key };
+      // Don't repeatedly verify a thread that churns during its own checkout.
+      if (checked.has(key)) continue;
+      checked.add(key);
+      if (!isPrAutoDispatchCandidateEligible(this.readThreadPayload(key))) continue;
+      if (params.accepts) {
+        if (!await params.accepts(identity)) continue;
+        // Checkout verification can outlive the attachment. A thread that
+        // rejoins behind another owner cannot keep its old place in line.
+        const current = prepareSqliteRead(this.stateDb.raw, `
+          SELECT payload FROM threads WHERE thread_id = ? AND EXISTS (
+            SELECT 1 FROM pr_auto_dispatch_candidates
+            WHERE pr_key = ? AND backend = ? AND thread_id = ? AND eligible_since = ?
+          )
+        `).get(encodeThreadIdentityKeyForStorage(key), params.prKey, row.backend, row.thread_id, row.eligible_since) as
+          { payload: string } | undefined;
+        if (!current || !isPrAutoDispatchCandidateEligible(JSON.parse(current.payload))) continue;
+      }
+      return { ...identity, eligibleSince: row.eligible_since, prKey: params.prKey };
     }
     return undefined;
   }
@@ -10416,8 +10476,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const eligibility = new Map<string, boolean>();
     const eligible = (row: CandidateRow): boolean => {
       const key = buildThreadIdentityKey(row.backend, row.thread_id);
+      // An election cursor is live here. Hydrating through getThread can
+      // write legacy arrays back on the same connection during an upgrade.
       if (!eligibility.has(key)) eligibility.set(key,
-        accepts?.({ backend: row.backend, threadId: row.thread_id }) !== false && isPrAutoDispatchCandidateEligible(this.getThread(key)));
+        accepts?.({ backend: row.backend, threadId: row.thread_id }) !== false && isPrAutoDispatchCandidateEligible(this.readThreadPayload(key)));
       return eligibility.get(key)!;
     };
     const candidate = (row: CandidateRow): PrAutoDispatchCandidate => ({
@@ -10447,11 +10509,11 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       }
       return candidates;
     }
+    const candidates: PrAutoDispatchCandidate[] = [];
     const rows = this.stateDb.raw.prepare(
       `SELECT pr_key, backend, thread_id, eligible_since FROM pr_auto_dispatch_candidates
        ORDER BY pr_key, eligible_since, backend, thread_id`,
     ).iterate() as Iterable<CandidateRow>;
-    const candidates: PrAutoDispatchCandidate[] = [];
     for (const row of rows) if (eligible(row)) candidates.push(candidate(row));
     return candidates;
   }
@@ -13813,20 +13875,23 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     );
   }
 
-  private readStoredThread(threadKey: string): ThreadOverlayState | undefined {
-    const storageKey = encodeThreadIdentityKeyForStorage(threadKey);
+  private readThreadPayload(threadKey: string): (ThreadOverlayState & LegacyOverlayArrays) | undefined {
     const row = this.stateDb.raw
       .prepare("SELECT payload FROM threads WHERE thread_id = ?")
-      .get(storageKey) as { payload: string } | undefined;
-    if (!row) return undefined;
-    const parsed = JSON.parse(row.payload) as ThreadOverlayState & LegacyOverlayArrays;
+      .get(encodeThreadIdentityKeyForStorage(threadKey)) as { payload: string } | undefined;
+    return row ? JSON.parse(row.payload) as ThreadOverlayState & LegacyOverlayArrays : undefined;
+  }
+
+  private readStoredThread(threadKey: string): ThreadOverlayState | undefined {
+    const parsed = this.readThreadPayload(threadKey);
+    if (!parsed) return undefined;
     // First touch of a row a one-time move has not reached yet.
     if (parsed.subAgents !== undefined) {
-      this.subAgentTable.moveLegacyCards(storageKey);
+      this.subAgentTable.moveLegacyCards(encodeThreadIdentityKeyForStorage(threadKey));
       delete parsed.subAgents;
     }
     if (parsed.immutableUsageActivities !== undefined) {
-      this.usageActivityTable.moveLegacyActivities(storageKey);
+      this.usageActivityTable.moveLegacyActivities(encodeThreadIdentityKeyForStorage(threadKey));
       delete parsed.immutableUsageActivities;
     }
     const overlay = normalizeThreadOverlayState(parsed);

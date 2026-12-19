@@ -104,6 +104,8 @@ const SEARCH_ALIASES: Record<string, string> = {
   move_thread_workspace: "move project folder checkout worktree",
   register_thread_worktree: "register authorize adopt ownership external existing outside checkout worktree maintenance snapshot cleanup revoke unregister",
   list_federation_instances: "federation local machines computers hosts instances load capacity",
+  get_federation_telemetry: "federation pwf3 telemetry diagnostics observability bytes traffic wire bandwidth compression zstd top talkers sub_reset resets refusals otlp metrics charts graphs troubleshoot",
+  configure_federation_observability: "federation pwf3 observability otlp opentelemetry enable disable toggle configure settings endpoint aspire dashboard grafana lgtm jaeger charts graphs metrics logs troubleshoot bandwidth traffic",
   list_instance_projects: "federation local remote machine projects folders backend backends provider providers model models modelOptions available runtime subscription",
   create_instance_thread: "attach file files attachments federation run work another remote machine computer",
   list_attention_threads: "attention needs waiting unread running review queue summarize overview",
@@ -115,6 +117,7 @@ const SEARCH_ALIASES: Record<string, string> = {
   send_private_response: "telegram discord slack line lark feishu mattermost message private reply dm",
   send_messaging_file: "telegram discord slack line lark feishu mattermost send attachment file",
   list_messaging_attachments: "telegram discord slack line lark feishu mattermost received original attachment file pdf list save copy download",
+  export_thread_message: "save download copy file workspace full exact original text markdown long transcript reply answer truncated",
   export_messaging_attachment: "telegram discord slack line lark feishu mattermost received original attachment file pdf save copy download export bytes folder",
   // Registered OpenAI Decisions. People ask for "a decision model", "a
   // classifier" or "a rubric", in the singular, rather than for the tool names.

@@ -3902,6 +3902,8 @@ export function useThreadNavigation(
    * carry yet. The rows take a page one render after it lands.
    */
   pagesAwaitingRows: readonly string[];
+  /** The displayed directory rows include an accepted index, not just selection reads. */
+  directoryIndexReady: boolean;
   selectedLaunchpadConfigurationReady: boolean;
   selectedLaunchpadConfigurationError?: string;
   refreshSelectedLaunchpadConfiguration: () => Promise<void>;
@@ -12579,6 +12581,7 @@ export function useThreadNavigation(
     contextWindows,
     pagedNavigation: boundedNavigation,
     pagesAwaitingRows,
+    directoryIndexReady: acceptedPages.has("directory-index"),
     selectedLaunchpadConfigurationReady: Boolean(activeFederatedLaunchpad) || launchpadConfiguration.ready,
     selectedLaunchpadConfigurationError: activeFederatedLaunchpad ? undefined : launchpadConfiguration.error,
     refreshSelectedLaunchpadConfiguration,

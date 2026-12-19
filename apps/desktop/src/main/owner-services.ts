@@ -76,7 +76,8 @@ import {
 import { wireOwnerFactoryTools } from "./factory/factory-owner-tools-wiring";
 import { createFactoryLaunchOwner } from "./factory-launch-owner";
 import { factoryLaunchAuthority } from "./factory/factory-launch-authority";
-import { createFactoryLaunchSpendStorage } from "./storage/factory-admission-storage";
+import { createFactoryLaunchSpendStorage, onFactoryWorkflowRevision } from "./storage/factory-admission-storage";
+import { observeFactoryRevisions } from "./federation/pwf3-desktop-event-publisher";
 import { readFactoryDeliveryRemote } from "./factory/factory-branch-evidence";
 import { pushFactoryLaunchHead } from "./factory-launch-git";
 import { createRecoveryClassifier } from "./factory-recovery-classifier";
@@ -3303,6 +3304,11 @@ export function wireAppServerOwnerServices(): void {
       }
     }
   });
+  ownerSubscriptions.add(observeFactoryRevisions(
+    onFactoryWorkflowRevision,
+    listener => getDesktopConfigStore().subscribe(["factory"], listener),
+    kind => getDesktopFederationRuntime().factoryRevision(kind),
+  ));
   getDesktopFederationRuntime().setFactoryPeerHandler({
     readPeerLocalItems: async (request) => await appServerService.readFactoryPeerLocalItemsForFederation(request),
     readPeerPrStates: async (request) => await appServerService.readFactoryPeerPrStatesForFederation(request),

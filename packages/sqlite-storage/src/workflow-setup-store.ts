@@ -354,9 +354,9 @@ export class WorkflowSetupStore {
   }
 
   next() {
+    let earliest = Infinity;
     const rows = this.state.raw.prepare(`SELECT * FROM workflow_bindings
       WHERE next_at IS NOT NULL ORDER BY next_at`).iterate() as Iterable<WorkflowDelivery>;
-    let earliest = Infinity;
     for (const row of rows) {
       if (row.next_at! >= earliest) break;
       const retry = this.retries.get(this.retryKey(row));
@@ -368,9 +368,9 @@ export class WorkflowSetupStore {
 
   due(now: number) {
     for (const [key, until] of this.retries) if (until <= now) this.retries.delete(key);
+    const batch: WorkflowDelivery[] = [];
     const rows = this.state.raw.prepare(`SELECT * FROM workflow_bindings
       WHERE next_at <= ? ORDER BY next_at`).iterate(now) as Iterable<WorkflowDelivery>;
-    const batch: WorkflowDelivery[] = [];
     for (const row of rows) {
       if (!this.retries.has(this.retryKey(row))) batch.push(row);
       if (batch.length === 32) break;

@@ -1,3 +1,4 @@
+import { FACTORY_ADMISSION_CALLER_SCOPE } from "@pwragent/shared/contracts/durable-turn-requests";
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { body } from "@pwragent/federation/pwf3-navigation/wire";
@@ -203,7 +204,9 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
             // Device IDs are key-bound by enrollment. Only a verified transit
             // path may attest a namespace on behalf of another origin.
             const callerNamespace = source.startsWith("device-") ? "phone:" + source
-              : path.length > 1 ? route?.delegatedCaller : undefined;
+              : path.length > 1 ? route?.delegatedCaller
+                : call.method !== "domain.read" && call.request.tag === "turn.start" && call.request.target.factoryAdmission
+                  && (grants & Pwf3GrantScope.SCOPE_FACTORY_OPERATE) ? FACTORY_ADMISSION_CALLER_SCOPE : undefined;
             return { authenticatedOrigin: source, callerNamespace, grants, role };
           },
           next(target) {

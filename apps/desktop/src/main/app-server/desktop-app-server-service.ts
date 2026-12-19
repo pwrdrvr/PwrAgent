@@ -4635,7 +4635,7 @@ class DesktopAppServerService {
         if (!isCurrent()) continue;
         if (index.coverage?.state === "checking") return;
         if (!index.coverage || index.coverage.state === "complete") {
-          this.getOverlayStore().initializeNavigationUnreadBaseline(index.threads);
+          getDesktopBackendRegistry().initializeNavigationUnreadBaseline?.(index.threads);
         }
         await Promise.all([this.loadPrStatusRegistry(), this.threadPullRequestLookup.loadPrLookupRegistry()]);
         if (!isCurrent()) continue;
@@ -9667,10 +9667,14 @@ class DesktopAppServerService {
     const threadId = thread.id;
     // Snapshot reads must not call rememberPrStatuses: it publishes transitions.
     const observations = new Map<string, { pr: PrSummary; fetchedAt: number }>();
-    const persisted = this.prStatusRegistryLoaded ? [] : Object.values(await this.getOverlayStore().readPrStatusCache());
-    for (const entry of [...attached.map((pr) => ({ pr, fetchedAt: overlay?.prsFetchedAt ?? 0 })), ...persisted, ...this.prStatusRegistry.values()]) {
-      const key = getPrStatusKey(entry.pr);
-      if (!observations.has(key) || observations.get(key)!.fetchedAt < entry.fetchedAt) observations.set(key, { pr: entry.pr, fetchedAt: entry.fetchedAt });
+    // Explicit provider reads never consume cached observations. In
+    // particular, checking one attached review must not scan every PR.
+    if (!args.refresh) {
+      const persisted = this.prStatusRegistryLoaded ? [] : Object.values(await this.getOverlayStore().readPrStatusCache());
+      for (const entry of [...attached.map((pr) => ({ pr, fetchedAt: overlay?.prsFetchedAt ?? 0 })), ...persisted, ...this.prStatusRegistry.values()]) {
+        const key = getPrStatusKey(entry.pr);
+        if (!observations.has(key) || observations.get(key)!.fetchedAt < entry.fetchedAt) observations.set(key, { pr: entry.pr, fetchedAt: entry.fetchedAt });
+      }
     }
     const enabled = (provider: "github" | "gitlab") => getDesktopSettingsService().isForgeEnabled(provider);
     const service = new ForgeReadService({

@@ -354,20 +354,25 @@ export async function describeThread(owner: AuthorizedInventory, request: Descri
   return result;
 }
 
+export function queueRow(entry: ThreadQueuedTurnSummary) {
+  const { queueEntryId, origin, displayText, createdAt, position, paused, model, manualReleaseRequired, holdReason,
+    pauseRevision, concurrencyWait, title } = entry;
+  const options = queueOptions.parse(defined({ model, manualReleaseRequired, holdReason, pauseRevision, concurrencyWait,
+    title, explicitPause: paused === false ? true : undefined }), "encode", []);
+  const fields = { queueEntryId, origin, displayText, createdAtMs: BigInt(createdAt), position, paused: !!paused };
+  const digest = revision(encodeCbor(tuple(queueEntryId, origin, displayText, createdAt, position, !!paused, options.wire)));
+  return { ...fields, options: options.value, revision: digest.subarray(0, 16) };
+}
+
 function queueProjection(owner: AuthorizedInventory, thread: NavigationThreadSummary, key: ThreadKey,
   seq: bigint, signal: AbortSignal) {
   const rows = new BoundedRows();
   const anchors = new Map<string, number>();
   for (const entry of owner.queue?.(thread) ?? thread.queuedTurns ?? []) {
     signal.throwIfAborted();
-    const { queueEntryId, origin, displayText, createdAt, position, paused, model, manualReleaseRequired, holdReason,
-      pauseRevision, concurrencyWait, title } = entry;
-    const options = queueOptions.parse(defined({ model, manualReleaseRequired, holdReason, pauseRevision, concurrencyWait,
-      title, explicitPause: paused === false ? true : undefined }), "encode", []);
-    const fields = { queueEntryId, origin, displayText, createdAtMs: BigInt(createdAt), position, paused: !!paused };
-    const digest = revision(encodeCbor(tuple(queueEntryId, origin, displayText, createdAt, position, !!paused, options.wire)));
+    const { queueEntryId } = entry;
     anchors.set(queueEntryId, rows.values.length);
-    rows.add(encodeValue(collections[Id.THREAD_QUEUE].item, { ...fields, options: options.value, revision: digest.subarray(0, 16) }));
+    rows.add(encodeValue(collections[Id.THREAD_QUEUE].item, queueRow(entry)));
   }
   const mode = owner.queueMode?.(thread);
   const metadata = queueMetadata.parse(defined({ queuedExecutionMode: mode?.mode, queuedNativeMode: mode?.nativeMode }), "encode", []);

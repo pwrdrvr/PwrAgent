@@ -260,6 +260,7 @@ export type BackendClient = {
     onIncompletePageWalk?: () => void,
   ): Promise<AppServerThreadSummary[]>;
   listArchiveCleanupThreadsPage?: CodexAppServerClient["listArchiveCleanupThreadsPage"];
+  readArchivedThreadMembership?: CodexAppServerClient["readArchivedThreadMembership"];
   /** The listing above honors `sortKey: "updated_at"`. */
   archiveCleanupRecencyReads?: boolean;
   readArchiveCleanupThreadSummary?: CodexAppServerClient["readArchiveCleanupThreadSummary"];
@@ -1542,6 +1543,8 @@ export type BackendRegistryOverlayStoreLike = OverlayStoreLike & Partial<Pick<Ow
     DesktopOwnerStorage,
     | "acknowledgeThreadEnvironmentFailure"
     | "adoptLegacyRemoteDirectoryLaunchpad"
+    | "initializeNavigationUnreadBaseline"
+    | "recordNavigationStartupCreation"
     | "readThreadGitWorkingStateCache"
     | "markStackUpdateUnread"
     | "completeThreadUsageTurn"

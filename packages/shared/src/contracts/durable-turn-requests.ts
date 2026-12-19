@@ -14,6 +14,7 @@ export function durableFederationCallerScope(sourceInstanceId: string, callerSco
 }
 
 export const DURABLE_TURN_REQUEST_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export const FACTORY_ADMISSION_CALLER_SCOPE = "factory-admission-v1";
 export const FACTORY_BUILDER_ISOLATION = "local-only-v1" as const;
 export type BoundedDurableTurnStart = { before: number; worktreePath: string; repository: string };
 export type DurableTurnPayload = Omit<StartTurnRequest, "queueEntryId" | "federationTarget"> & {

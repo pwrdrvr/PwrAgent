@@ -80,6 +80,8 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
   const feeds = new Map<string, Feed>();
   let disposed = false;
 
+  const checkoutScopes = new Map<string, number>();
+  const factoryScopes = new Map<string, number>();
   const interests = new Map<string, Map<string, Set<Feed>>>();
   function index(topic: string, viewer: string, feed: Feed) {
     let viewers = interests.get(topic);
@@ -143,6 +145,18 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       if (feeds.get(id)?.close !== close) return;
       signal.removeEventListener("abort", close);
       if (unindex) unindex();
+      if (target.topic === "factory") {
+        const { projectKey } = target.scope;
+        const remaining = factoryScopes.get(projectKey)! - 1;
+        if (remaining) factoryScopes.set(projectKey, remaining);
+        else factoryScopes.delete(projectKey);
+      }
+      if (target.topic === "checkout") {
+        const { resourceId } = target.scope;
+        const remaining = checkoutScopes.get(resourceId)! - 1;
+        if (remaining) checkoutScopes.set(resourceId, remaining);
+        else checkoutScopes.delete(resourceId);
+      }
       feeds.delete(id);
       if (feed.capture) {
         const group = captures.get(viewer);
@@ -167,6 +181,14 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         throw error;
       }
     } };
+    if (target.topic === "checkout") {
+      const { resourceId } = target.scope;
+      checkoutScopes.set(resourceId, (checkoutScopes.get(resourceId) ?? 0) + 1);
+    }
+    if (target.topic === "factory") {
+      const { projectKey } = target.scope;
+      factoryScopes.set(projectKey, (factoryScopes.get(projectKey) ?? 0) + 1);
+    }
     feeds.set(id, feed);
     const unindex = topic && index(topic, viewer, feed);
     signal.addEventListener("abort", close, { once: true });
@@ -513,7 +535,17 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     operatorChanged,
     notificationsChanged,
     factoryChanged,
+    factoryRevision(kind: "items" | "policies") {
+      // Workflow runs are keyed by thread and settings revisions span projects.
+      // Send only invalidations to active, authorized project scopes.
+      for (const key of [...factoryScopes.keys()]) factoryChanged(undefined, key, kind);
+    },
     checkoutChanged,
+    checkoutRevision() {
+      // The authority emits a catalog revision. Invalidate only live
+      // projections, with no resource data in the marker.
+      for (const id of checkoutScopes.keys()) checkoutChanged(undefined, id, "status");
+    },
     command(viewer: string, lookup: Lookup, signal: AbortSignal, read: (viewer: string, lookup: Lookup) => Receipt) {
       signal.throwIfAborted();
       if (!viewer || viewer === owner || lookup.owner !== owner || !authorized(viewer, { topic: "command", scope: lookup })) {
@@ -552,4 +584,12 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       for (const feed of feeds.values()) feed.close();
     },
   };
+}
+
+type SubscribeRevision = (listener: () => void) => () => void;
+export function observeFactoryRevisions(items: SubscribeRevision, policies: SubscribeRevision,
+  notify: (kind: "items" | "policies") => void) {
+  const stopItems = items(() => notify("items"));
+  const stopPolicies = policies(() => notify("policies"));
+  return () => { stopItems(); stopPolicies(); };
 }

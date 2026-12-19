@@ -5,6 +5,7 @@ import {
 import { reset, sessionRole, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
+import { assemble, packetValue, unpackPacket, writeRecord, type Offer, type Packet } from "../src/pwf3-transport/connect-channel";
 import { connectKey, hostId } from "../src/connect";
 
 export interface Machine {
@@ -76,7 +77,26 @@ export function inventory(cursor?: string | Uint8Array) {
 export async function selectedRow(viewer: Awaited<ReturnType<typeof openViewer>>,
   thread: { id: string; backend: string }, projection: "compact" | "summary") {
   const scope = tuple("exact", projection, tuple(thread.id, thread.backend));
-  const page = await viewer.read("collection.read", tuple(1, scope, undefined, 1));
+  return exactRow(await viewer.read("collection.read", tuple(1, scope, undefined, 1)), thread);
+}
+
+export async function selectedReview(viewer: Awaited<ReturnType<typeof openViewer>>,
+  thread: { id: string; backend: string }, review: { provider: string; org: string; repo: string; number: number }) {
+  const verify = viewer.navigation === 4 ? tuple(review.provider, review.org, review.repo, review.number) : undefined;
+  const scope = tuple("exact", "summary", tuple(thread.id, thread.backend), verify);
+  let page: Fields;
+  try {
+    page = await viewer.read("collection.read", tuple(1, scope, undefined, 1));
+  } catch (error) {
+    if (error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED) return;
+    throw error;
+  }
+  const metadata = page.get(10);
+  const observed = verify && metadata instanceof Map ? metadata.get(1) : undefined;
+  return { row: exactRow(page, thread), observed: typeof observed === "number" ? observed : undefined };
+}
+
+function exactRow(page: Fields, thread: { id: string; backend: string }) {
   const rows = page.get(6);
   check(Array.isArray(rows) && rows.length === 1);
   const row = fields(rows[0]);
@@ -135,6 +155,7 @@ export interface PhoneIdentity {
   key: Uint8Array;
   sign(data: Uint8Array): Promise<Uint8Array>;
   pairingNonce?: string;
+  onOffers?: () => void;
 }
 
 async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) {
@@ -144,9 +165,14 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const ephemeral = await subtle.generateKey("X25519", false, ["deriveBits"]) as CryptoKeyPair;
   const pub = await raw(ephemeral.publicKey);
   const nonce = crypto.getRandomValues(new Uint8Array(32));
-  const profiles = Uint8Array.of(0, 2, 0, 1, 0, 2, 0, 2, 0, 1);
+  const offered = "sign" in identity ? 4 : 2;
+  const gateway = "sign" in identity && !!identity.onOffers;
+  const profiles = (navigation: number, routes: boolean) => Uint8Array.of(
+    0, routes ? 3 : 2, 0, 1, 0, navigation, 0, 2, 0, 1, ...routes ? [0, 13, 0, 1] : []);
+  const request = tuple(offered, 1);
+  if (gateway) request.set(13, 1);
   return {
-    init: encodeBytes(tuple(3, pub, nonce, features, tuple(2, 1), scopes)),
+    init: encodeBytes(tuple(3, pub, nonce, features, request, scopes)),
     async accept(bytes: Uint8Array) {
       check(bytes.length <= PWF3_PRE_AUTH_BYTES);
       const msg = unpack(bytes);
@@ -155,7 +181,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const serverNonce = binary(msg.get(3), 32);
       const sealed = binary(msg.get(5));
       const th = await digest(join("PWF3-transcript-v3\0", Uint8Array.of(3), pub, nonce, u64(features),
-        profiles, u64(scopes), remote, serverNonce, u64(features)));
+        profiles(offered, gateway), u64(scopes), remote, serverNonce, u64(features)));
       const server = await subtle.importKey("raw", remote, "X25519", false, []);
       const secret = await subtle.deriveBits({ name: "X25519", public: server }, ephemeral.privateKey, 256);
       const ikm = await subtle.importKey("raw", secret, "HKDF", false, ["deriveKey", "deriveBits"]);
@@ -170,11 +196,14 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const auth = unpack(new Uint8Array(await subtle.decrypt(algorithm, await derive("hs-s2c", "decrypt"), sealed)));
       const key = binary(auth.get(2), 32);
       const selected = fields(auth.get(3));
+      const navigation = selected.get(1);
+      check(navigation === 2 || (offered === 4 && (navigation === 3 || navigation === 4)));
+      const routes = gateway && selected.get(13) === 1;
       check(auth.size === 5 && auth.get(1) === host.id && base64url(key) === host.key && auth.get(4) === scopes
-        && selected.size === 2 && selected.get(1) === 2 && selected.get(2) === 1);
+        && selected.size === (routes ? 3 : 2) && selected.get(2) === 1);
       const pin = await subtle.importKey("raw", key, "Ed25519", false, ["verify"]);
       check(await subtle.verify("Ed25519", pin, binary(auth.get(5), 64),
-        join("PWF3-handshake-server-v3\0", th, lp(host.id), key, profiles, u64(scopes))));
+        join("PWF3-handshake-server-v3\0", th, lp(host.id), key, profiles(navigation, routes), u64(scopes))));
       const full = await digest(join(th, sealed));
       const device = "sign" in identity ? identity.key : await raw(identity.publicKey);
       const id = "sign" in identity && identity.pairingNonce
@@ -186,7 +215,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
         encodeBytes(tuple(id, device, new Uint8Array(signature))));
       return {
         finish: encodeBytes(tuple(new Uint8Array(finish))),
-        scopes,
+        scopes, navigation, routes,
         tx: await application("app-c2s", "encrypt"), rx: await application("app-s2c", "decrypt"),
       };
     },
@@ -262,7 +291,12 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   let feedCredit = 0, stream = 0, waiting = 0, outbound = 0;
   let sending = Promise.resolve(), receiving = Promise.resolve();
   let partial = new Uint8Array();
+  let offers: Offer[] = [], nextChannel = 0;
+  const directory = Promise.withResolvers<void>();
+  const channels = new Map<number, { close(): void; receive: ReturnType<typeof assemble> }>();
   const pending = new Map<number, (reply?: Fields, error?: Error) => void>();
+  const expired = new Set<number>();
+  let probe: { timestamp: number; timeout: ReturnType<typeof setTimeout> } | undefined;
   const ready = Promise.withResolvers<void>();
   const timer = setTimeout(close, 15000);
   function close() {
@@ -271,7 +305,10 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     keys = undefined;
     signal.removeEventListener("abort", close);
     clearTimeout(timer);
+    clearTimeout(probe?.timeout);
     ws.close();
+    directory.resolve();
+    for (const channel of channels.values()) channel.close();
     for (const finish of pending.values()) finish();
     if (!established) ready.reject(new Error("Could not authenticate computer"));
     else if (!signal.aborted) disconnected();
@@ -341,6 +378,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       keys.scopes = Number(receiveScopes);
       established = true;
       clearTimeout(timer);
+      if (!keys.routes) directory.resolve();
       ready.resolve();
       return;
     }
@@ -356,8 +394,27 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       return;
     }
     partial = new Uint8Array();
+    if (lane === 4) {
+      check(type === Pwf3FrameType.RealtimeIo.CONNECT && id === 1 && keys.routes && "sign" in pair);
+      const packet = unpackPacket(frame.subarray(16));
+      if (packet.kind === 1) {
+        offers = packet.offers;
+        directory.resolve();
+        pair.onOffers?.();
+      } else if (packet.kind === 5) channels.get(packet.channel)?.receive(packet.bytes, packet.more);
+      else if (packet.kind === 6) channels.get(packet.channel)?.close();
+      else throw new Error("Unexpected gateway frame");
+      if (!stopped) send(1, 6, 0, tuple(lane, id, length));
+      return;
+    }
     const body = unpack(frame.subarray(16));
     if (lane === 1) {
+      if (type === Pwf3FrameType.Control.PONG) {
+        check(id === 0 && probe && body.get(1) === probe.timestamp);
+        clearTimeout(probe.timeout);
+        probe = undefined;
+        return;
+      }
       check(id === 0 && (type === 3 || type === 6 || type === 10));
       if (type === 10) {
         const next = body.get(1);
@@ -390,14 +447,23 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           acknowledged = true;
         } else {
           check(acknowledged && type === 1);
-          validatePwf3StreamItem(method, feed, body, Pwf3CoreFeature.CORE_NATIVE);
+          validatePwf3StreamItem(method, feed, body, Pwf3CoreFeature.CORE_NATIVE, keys.navigation);
           changed();
         }
       }
     } else {
       const finish = pending.get(id);
-      check(lane === 2 && finish && (type === 2 || type === 3));
-      if (type === 2) finish(fields(body.get(1)));
+      check(lane === 2 && (type === 2 || type === 3));
+      if (!finish) {
+        // Return credit for one reply that crossed CANCEL. Never install
+        // a subscription from it or silently discard a late access denial.
+        check(expired.delete(id));
+        if (type === 3) {
+          const code = body.get(1);
+          check(code !== WireErrorCode.ERR_SCOPE_DENIED && code !== WireErrorCode.ERR_AUTH_FAILED
+            && code !== WireErrorCode.ERR_PEER_REVOKED);
+        }
+      } else if (type === 2) finish(fields(body.get(1)));
       else finish(undefined, new ReadError(Number(body.get(1))));
     }
     // Only lane 3 stream 0 persists. Even a maximum frame fits the
@@ -427,19 +493,68 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   await ready.promise;
   return {
     close,
+    get navigation() { return keys?.navigation; },
+    get offers() { return offers; },
+    get forwarding() { return keys?.routes; },
+    async openOwner(target: Machine): Promise<ViewerSocket> {
+      check(keys?.routes && !stopped);
+      const timer = setTimeout(close, 10000);
+      await directory.promise;
+      clearTimeout(timer);
+      const match = offers.find(item => item.id === target.id && item.key === target.key);
+      check(!stopped && match && channels.size < 32);
+      const channel = ++nextChannel;
+      const transmit = (value: Packet) => send(4, Pwf3FrameType.RealtimeIo.CONNECT, 1, packetValue(value));
+      const retire = () => {
+        if (channels.delete(channel)) socket.dispatchEvent(new Event("close"));
+      };
+      const socket = Object.assign(new EventTarget(), {
+        protocol: "pwragent-fed.v3",
+        get bufferedAmount() { return ws.bufferedAmount; },
+        send(bytes: Uint8Array) {
+          check(channels.has(channel));
+          writeRecord(transmit, 3, channel, bytes);
+        },
+        close() {
+          if (!channels.has(channel)) return;
+          retire();
+          if (!stopped) transmit({ kind: 4, channel });
+        },
+      });
+      transmit({ kind: 2, channel, id: match.id, key: match.key, grant: match.grant });
+      channels.set(channel, { close: retire, receive: assemble(bytes =>
+        socket.dispatchEvent(new MessageEvent("message", { data: bytes.buffer }))) });
+      return socket;
+    },
     get scopes() { return keys?.scopes ?? 0; },
     read(method: string, params: Fields) {
       return new Promise<Fields>((resolve, reject) => {
         check(!stopped && pending.size < 8);
         validatePwf3Request(method, params);
         const id = ++stream;
-        const timeout = setTimeout(close, 10000);
+        const deadline = 10000;
+        const phoneRead = "sign" in pair && (method === "collection.read" || method === "thread.history");
+        // Session can abort a read silently at its deadline. Allow an error
+        // to cross the wire, then cancel just this RPC and probe liveness
+        // separately. Concurrent timeouts share one outstanding PING.
+        const timeout = phoneRead ? setTimeout(() => {
+          pending.get(id)?.(undefined, new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED));
+          if (expired.size >= 32) expired.delete(expired.values().next().value!);
+          expired.add(id);
+          try {
+            send(2, Pwf3FrameType.InteractiveRpc.RPC_CANCEL, id, tuple(WireErrorCode.ERR_CANCELLED));
+            if (!probe) {
+              probe = { timestamp: Math.floor(performance.now()), timeout: setTimeout(close, 20000) };
+              send(1, Pwf3FrameType.Control.PING, 0, tuple(probe.timestamp));
+            }
+          } catch { close(); }
+        }, deadline + 5000) : setTimeout(close, deadline);
         pending.set(id, (reply, error) => {
           clearTimeout(timeout);
           pending.delete(id);
           if (!reply) return reject(error ?? new Error("Disconnected"));
           try {
-            validatePwf3Response(method, params, reply);
+            validatePwf3Response(method, params, reply, Pwf3CoreFeature.CORE_NATIVE, keys?.navigation);
             const history = method === "thread.history";
             if ((history || (method === "collection.read" && fields(params.get(2)).get(1) === "lens")) && !params.has(3)) {
               // Subscribe to exactly the snapshot we received. A missed
@@ -453,7 +568,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
             resolve(reply);
           } catch (cause) { reject(cause); close(); }
         });
-        try { send(2, 1, id, tuple(method, 10000, params, method === "command.dispatch" ? params.get(3) : undefined)); } catch { close(); }
+        try { send(2, 1, id, tuple(method, deadline, params, method === "command.dispatch" ? params.get(3) : undefined)); } catch { close(); }
       });
     },
   };

@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import { randomBytes } from "node:crypto";
 import { basename, join, relative, sep } from "node:path";
 import { readCodexEnvironmentActionRuns } from "@pwragent/shared/codex-environment-action-runs";
@@ -20,7 +21,7 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { OwnerContext, QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { DesktopOwnerStorage } from "../storage/desktop-overlay-store";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
-import { local, page, revision, type DesktopServices, type PlatformReads, type PlatformWrites } from "./pwf3-desktop-domain-adapter";
+import { local, page, revision, omitUndefinedFields, type DesktopServices, type PlatformReads, type PlatformWrites } from "./pwf3-desktop-domain-adapter";
 import { runReviewedTodoStart, type ReviewedTodoWorkflow } from "./pwf3-todo-start";
 import type { ChangeTarget, createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
 import type { FederationPtyService } from "./federation-pty-service";
@@ -77,6 +78,7 @@ export interface DesktopPlatformServices extends DesktopServices {
   launchpadConfig?(selector: Selector<"navigation.launchpad">, caller: Read): Promise<QueryResult<"navigation.launchpad">>;
   searchMetadata?(selector: Selector<"search.metadata">, caller: Read): Promise<QueryResult<"search.metadata">>;
   stampOrigin?(viewer: string, created: ThreadKey): void;
+  replaceQueuedMessage?: import("./federation-backend-bridge").FederationBackendOperations["replaceQueuedMessage"];
   launchpadInput?(caller: Write, dirId: string, text: string, refs: NonNullable<Input<"launchpad.materialize">["resources"]>):
     Promise<AppServerTurnInputItem[]>;
   filePush?(caller: Write, ref: Input<"file.push">["ref"]): Promise<Result<"file.push">>;
@@ -110,8 +112,8 @@ export interface DesktopPlatformServices extends DesktopServices {
     attach: ThreadChange<"directory.attach">;
     detach: ThreadChange<"directory.detach">;
     materialize(request: Omit<Input<"launchpad.materialize">, "resources" | "messageOrigin"> & {
-      dirId: string; messageOrigin?: AppServerThreadMessageOrigin; resolveInput?(): Promise<AppServerTurnInputItem[]>;
-    }, caller: Write): Promise<Thread | false>;
+      dirId: string; messageOrigin?: AppServerThreadMessageOrigin; resolveInput?: () => Promise<AppServerTurnInputItem[]>;
+    }, caller: Write): Promise<Result<"launchpad.materialize"> | false>;
     manage: BranchChange<"launchpad.manage">;
     available(dirId: string, caller: Read): Promise<boolean>;
   };
@@ -121,7 +123,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     restore: ThreadChange<"thread.restore">;
     undoArchive: ThreadChange<"thread.undoArchive">;
     react: ThreadChange<"thread.reaction">;
-    pin: Change<Thread & { pinned: boolean }>;
+    pin: Change<Thread & { pinned: boolean; rank?: string }>;
     undo: ThreadChange<"thread.undoPlacement">;
     reorderThreads: ProjectChange<"thread.reorderPins">;
     reorderDirectories: Change<Input<"directory.reorderPins">>;
@@ -228,9 +230,9 @@ export interface DesktopPlatformServices extends DesktopServices {
     manage: ThreadChange<"notifications.manage">;
   };
   handoff: {
-    prepare(thread: Thread, destination: string, caller: Write): Promise<Result<"handoff.prepare">>;
-    send: ThreadChange<"handoff.send">;
-    import(input: Input<"handoff.import">, caller: Write): Promise<Thread>;
+    prepare(input: Input<"handoff.prepare">, caller: Write): Promise<Result<"handoff.prepare">>;
+    send(input: Thread & Input<"handoff.send">, caller: Write): Promise<Result<"handoff.send">>;
+    import(input: Input<"handoff.import">, caller: Write): Promise<Result<"handoff.import">>;
   };
   messaging: {
     originals?(selector: Selector<"messaging.originals">, caller: Read): Promise<QueryResult<"messaging.originals">>;
@@ -306,7 +308,7 @@ function status({ id, status, version }: Status) {
   return { id, status, revision: revision([id, status, version]) };
 }
 
-function policy({ enabled, version }: Policy) {
+export function policy({ enabled, version }: Policy) {
   return { enabled, revision: revision([enabled, version]) };
 }
 
@@ -335,19 +337,35 @@ async function memory(d: DesktopPlatformServices, thread: Thread) {
   return value;
 }
 
+// Large ANSI scrollback cannot be byte-sliced. Fall back to the latest
+// complete UTF-8 text after removing terminal controls, retaining the parser tail.
+export function terminalScreen(data: string, pendingEscape?: string) {
+  const pending = Buffer.byteLength(pendingEscape ?? "");
+  const limit = 131072 - pending;
+  if (limit < 0) reject(E.ERR_ITEM_TOO_LARGE);
+  if (Buffer.byteLength(data) <= limit) return { screen: Buffer.from(data), clipped: false };
+  const text = Buffer.from(stripVTControlCharacters(data));
+  let start = Math.max(0, text.length - limit);
+  while (start < text.length && (text[start] & 0xc0) === 0x80) start++;
+  return { screen: text.subarray(start), clipped: true };
+}
+
 async function terminalSnapshot(d: DesktopPlatformServices, viewer: string, sessionId: string, lease: string, last: bigint) {
   if (!d.pty.owns(viewer, sessionId, lease)) reject();
   const result = await d.pty.service.snapshot(viewer, { sessionId });
   if (!d.pty.owns(viewer, sessionId, lease) || result.sessionId !== sessionId) reject();
   if (!result.snapshot) reject(E.ERR_RESOURCE_NOT_FOUND);
-  const { cols, rows, seq, data, pendingEscape } = result.snapshot;
+  const { cols, rows, seq, data, pendingEscape, timestamp, truncated } = result.snapshot;
   const outputSeq = BigInt(seq);
-  const screen = Buffer.from(data + (pendingEscape ?? ""));
-  if (screen.length > 131072) reject(E.ERR_ITEM_TOO_LARGE);
-  return { session: { sessionId, lease, columns: cols, rows, outputSeq }, screen, reset: last !== outputSeq };
+  const { screen, clipped } = terminalScreen(data, pendingEscape);
+  return {
+    session: omitUndefinedFields({ sessionId, lease, columns: cols, rows, outputSeq, cwd: result.cwd,
+      shell: result.shell, foregroundCommand: result.foregroundCommand, status: result.status }),
+    screen, reset: last !== outputSeq, timestamp, truncated: clipped || truncated, ...(pendingEscape !== undefined && { pendingEscape }),
+  };
 }
 
-function boundedBody(value: string) {
+export function boundedBody(value: string) {
   const limit = 32768;
   if (Buffer.byteLength(value) <= limit) return value;
   let end = 0;
@@ -360,7 +378,7 @@ function boundedBody(value: string) {
   return value.slice(0, end);
 }
 
-function operatorText({ method, params }: ListOperatorRequestsResponse["serverRequests"][number]["notification"]) {
+export function operatorText({ method, params }: ListOperatorRequestsResponse["serverRequests"][number]["notification"]) {
   const lines = params.prompt ? [params.prompt] : [];
   if (method === "mcpServer/elicitation/request" && typeof params.message === "string" && params.message !== params.prompt) {
     lines.push(params.message);
@@ -480,10 +498,12 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     }),
     async directoryBrowse(s, c) {
       const viewer = c.authenticatedOrigin;
-      const result = await d.projects.handle(viewer, "browse", { action: "browse", location: await location(d, viewer, s.path) });
+      const result = await d.projects.handle(viewer, "browse", { action: "browse",
+        location: await location(d, viewer, s.path), filter: s.filter,
+      });
       if (result.action !== "browse") reject(E.ERR_INTERNAL);
-      if (result.truncated) reject(E.ERR_ITEM_TOO_LARGE);
-      return page(result.folders.map(name => ({ name, path: join(s.path, name), length: 0n })), s);
+      const folders = result.folders.map(name => ({ name, path: join(s.path, name), length: 0n }));
+      return { ...page(folders, s), truncated: result.truncated };
     },
     directoryLaunchpad: (s, c) => d.workspace.launchpad(s.dirId, c),
     async threadSkills(s, c) {
@@ -682,11 +702,14 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     threadRestore: (t, i, c, w) => confirm(placement.restore({ ...local(t), ...i }, { ...c, ...w })),
     threadUndoArchive: (t, i, c, w) => confirm(placement.undoArchive({ ...local(t), ...i }, { ...c, ...w })),
     threadReaction: (t, i, c, w) => confirm(placement.react({ ...local(t), ...i }, { ...c, ...w })),
-    async threadHibernate(t, { enabled }) {
-      const response = await registry.setThreadCheckoutHibernation({ ...local(t), keepAwake: !enabled });
-      return response.keepAwake === !enabled ? completed : failed;
+    async threadHibernate(t, { enabled, restore }) {
+      const response = await registry.setThreadCheckoutHibernation({
+        ...local(t), ...(enabled !== undefined && { keepAwake: !enabled }), ...(restore !== undefined && { restore }),
+      });
+      const { hibernated, keepAwake, restoreError } = response;
+      return { ...completed, result: { hibernated, keepAwake, ...(restoreError && { restoreError }) } };
     },
-    threadPin: (t, i, c, w) => confirm(placement.pin({ ...local(t), pinned: i.enabled }, { ...c, ...w })),
+    threadPin: (t, i, c, w) => confirm(placement.pin({ ...local(t), pinned: i.enabled, ...(i.rank && { rank: i.rank }) }, { ...c, ...w })),
     directorySettle: (t, i, c, w) => confirm(workspace.settle({ ...t, ...i }, { ...c, ...w })),
     threadUndoPlacement: (t, i, c, w) => confirm(placement.undo({ ...local(t), ...i }, { ...c, ...w })),
     threadReorderPins: (t, i, c, w) => confirm(placement.reorderThreads({ projectKey: t.projectKey, ...i }, { ...c, ...w })),
@@ -697,6 +720,18 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     threadCollapse: (t, i, c, w) => confirm(placement.collapse({ ...local(t), ...i }, { ...c, ...w })),
     turnRestart: (t, i, c, w) => confirm(turns.restart({ ...local(t), ...i }, { ...c, ...w })),
     queueEdit: (t, i, c) => editQueue(t, async () => {
+      if ("replacement" in i) {
+        const messageOrigin = authenticateMessageOrigin({ messageOrigin: i.replacement, sourceInstanceId: c.authenticatedOrigin });
+        if (!d.replaceQueuedMessage || messageOrigin?.kind !== "agent" || !messageOrigin.sourceThread) return failed;
+        const input = i.resources?.length ? await d.input(c, t, i.input, i.resources) : [{ type: "text" as const, text: i.input }];
+        // The agent replacement service checks the sender's ownership again after
+        // attachment resolution. It can assign a new FIFO entry and position.
+        const { backend, threadId, queueStatus, turnError, ...result } = await d.replaceQueuedMessage({
+          ...local(t), messageOrigin, input, queueEntryId: i.queueEntryId,
+        });
+        if (backend !== t.backend || threadId !== t.threadId || queueStatus !== "queued" || turnError) return failed;
+        return { ...completed, result: omitUndefinedFields(result) };
+      }
       if (!queued(t, i)) return failed;
       const items = i.resources?.length ? await d.input(c, t, i.input, i.resources) : [{ type: "text" as const, text: i.input }];
       if (!queued(t, i)) return failed;
@@ -822,9 +857,8 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
         ...(resources?.length && resolve && { resolveInput: () => resolve(caller, dirId, settings.input ?? "", resources) }),
       }, caller);
       if (!created) return failed;
-      const result = local(created);
-      d.stampOrigin(c.authenticatedOrigin, result);
-      return { ...completed, result };
+      d.stampOrigin(c.authenticatedOrigin, local(created));
+      return { ...completed, result: created };
     },
     launchpadManage: (t, i, c, w) => confirm(workspace.manage({ ...t, ...i }, { ...c, ...w })),
     filesRecord: (t, i, c, w) => confirm(d.files.record({ ...local(t), ...i }, { ...c, ...w })),
@@ -867,7 +901,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     },
     async ptyReattach(t, i, c, w) {
       const viewer = c.authenticatedOrigin;
-      if (!pty.owns(viewer, t.sessionId, i.lease) || !await pty.reattach({ ...t, ...i }, { ...c, ...w })) return failed;
+      if (!i.lease || !pty.owns(viewer, t.sessionId, i.lease) || !await pty.reattach({ ...t, ...i }, { ...c, ...w })) return failed;
       return { ...completed, result: await terminalSnapshot(d, viewer, t.sessionId, i.lease, i.lastOutputSeq) };
     },
     async tcpOpen(t, i, c, w) {
@@ -897,9 +931,13 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     notificationsSeen: (t, i, c, w) => confirm(d.notifications.seen({ ...local(t), ...i }, { ...c, ...w })),
     notificationsDismiss: (t, i, c, w) => confirm(d.notifications.dismiss({ ...local(t), ...i }, { ...c, ...w })),
     notificationsManage: (t, i, c, w) => confirm(d.notifications.manage({ ...local(t), ...i }, { ...c, ...w })),
-    handoffPrepare: async (t, i, c, w) => ({ ...completed, result: await d.handoff.prepare(local(t), i.destination, { ...c, ...w }) }),
-    handoffSend: (t, i, c, w) => confirm(d.handoff.send({ ...local(t), ...i }, { ...c, ...w })),
-    handoffImport: async (_, i, c, w) => ({ ...completed, result: await d.handoff.import(i, { ...c, ...w }) }),
+    handoffPrepare: async (_, i, c, w) => ({ ...completed, result: await d.handoff.prepare(i, { ...c, ...w }) }),
+    handoffSend: async (t, i, c, w) => ({ ...completed, result: await d.handoff.send({ ...local(t), ...i }, { ...c, ...w }) }),
+    handoffImport: async (_, i, c, w) => {
+      const result = await d.handoff.import(i, { ...c, ...w });
+      d.stampOrigin!(c.authenticatedOrigin, { backend: result.backend, threadId: result.threadId });
+      return { ...completed, result };
+    },
     messagingDeliver: (t, i, c, w) => confirm(d.messaging.deliver({ ...t, ...i }, { ...c, ...w })),
     async messagingExportOriginal(t, i, c, w) {
       local(t.thread);

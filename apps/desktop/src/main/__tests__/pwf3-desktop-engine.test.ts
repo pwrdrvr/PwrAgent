@@ -1,192 +1,27 @@
-import { createHash, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
-import { body } from "@pwragent/federation/pwf3-navigation/wire";
-import { Session } from "@pwragent/federation/pwf3-transport/session";
-import type { FederationCapability } from "@pwragent/shared/contracts/federation";
-import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
-import { StateDb } from "@pwragent/sqlite-storage/state-db";
-import { attachSqliteWriteMetrics, measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
-import { canonicalDurableSteerRequest } from "@pwragent/shared/durable-turn-request";
 import * as navigation from "../app-server/navigation-query-source";
+import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
+import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
-import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "../federation/pwf3-desktop-engine";
+import { DesktopRemoteBackend, DesktopThreadServices } from "../federation/pwf3-desktop-engine";
 import { FederationRemoteBackendClient } from "../federation/federation-backend-bridge";
-import { FederationFilePullReader, pullDesktopMarkdown } from "../federation/federation-file-pull";
-import { TurnInputViewers } from "../federation/turn-input-viewers";
-import { ProductionPolicy, trustedPeerPin } from "../federation/pwf3-production-policy";
-import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
+import { RemoteProjectService } from "../federation/remote-project-service";
+import { pushFederationFile } from "../federation/federation-file-push";
+import { pullDesktopMarkdown } from "../federation/federation-file-pull";
+import { snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
+import { network } from "./helpers/pwf3-desktop-network";
+import * as factoryStorage from "../storage/factory-admission-storage";
+import * as events from "../federation/pwf3-desktop-event-publisher";
 
-type Host = Parameters<typeof bindDesktopEngine>[2];
 const thread = { backend: "codex", threadId: "t" } as const;
 const target = { kind: "thread", thread } as const;
 const bytes = Buffer.from([0, 0xff, 12, 235]);
 const signal = new AbortController().signal;
-
-async function network(routed: boolean, queued = false, factoryGrant?: boolean) {
-  const root = mkdtempSync(join(tmpdir(), "pwf3-engine-"));
-  const db = StateDb.open(join(root, "db"));
-  attachSqliteWriteMetrics({ db: db.raw, dbPath: db.raw.name });
-  const methods: string[] = [];
-  const received = vi.fn(async () => true);
-  const submitTurn = vi.fn(async (_request: { input: { text: string; data: string }[] }) => queued ? { status: "queued" } : { status: "started", turnId: "next" });
-  const renameThread = vi.fn();
-  const legacy = vi.fn(() => { throw new Error("Unexpected legacy traffic"); });
-  const close: (() => void)[] = [];
-  onTestFinished(() => {
-    for (const dispose of close) dispose();
-    db.close();
-    rmSync(root, { recursive: true, force: true });
-  });
-  function node(local: string) {
-    const policy = new ProductionPolicy();
-    const carrier = policy.build({
-      readSecretStorageState: () => ({ available: true, encrypted: true, backend: "file-key" }),
-    } as Parameters<typeof policy.build>[0], local, root, [], pin => pin)!;
-    const { privateKey } = generateKeyPairSync("ed25519");
-    const pem = createPublicKey(privateKey).export({ type: "spki", format: "pem" }).toString();
-    const key = createPublicKey(privateKey).export({ type: "spki", format: "der" }).subarray(-32);
-    const identity = { id: local, scopes: 4095n, key, sign: (data: Uint8Array) => sign(null, data, privateKey) };
-    const caps: FederationCapability[] = [
-      "gateway_relay", "thread_navigation", "thread_detail", "turn_control", "remote_project_management_v1",
-      "federated_search", "turn_input_blobs", "messaging_route", "messaging_files", "file_pull", "file_push",
-    ];
-    if (factoryGrant !== undefined && (local === "owner" || factoryGrant)) caps.push("factory_federation_v2");
-    const permissions = { filePull: true, filePullOutsideThreadDirectories: false, filePush: false, portForwarding: false, remoteShells: false };
-    const threadExists = vi.fn(async () => true);
-    const services = new DesktopThreadServices({
-      instanceId: local, allowForwarding: () => permissions.portForwarding, threadExists,
-    });
-    close.push(() => services.dispose());
-    const routes = new Map<string, string>();
-    type Listener = Parameters<Host["desktop"]["registry"]["onEvent"]>[0];
-    const listeners = new Set<Listener>();
-    const turnViewers = new TurnInputViewers();
-    const reads = new Map<string, Promise<void>>();
-    const entries: unknown[] = [{ id: "msg", type: "message", text: "needle", role: "assistant", turn: { id: "old" } }];
-    const preview = new FederationFilePullReader({
-      permissions: () => permissions,
-      resolveThread: async () => ({ linkedDirectories: [], projectKey: root } as never),
-    });
-    const screen = { cols: 80, rows: 24, seq: 1, data: "hello" };
-    const terminal = async () => ({ sessionId: "term", cwd: root, shell: "sh", status: "running", snapshot: { ...screen } });
-    const pty = {
-      open: terminal, snapshot: terminal, detachRawOutput() {},
-      resize(_viewer: string, { cols, rows }: { cols: number; rows: number }) { Object.assign(screen, { cols, rows }); },
-    } as unknown as ReturnType<Host["pty"]>;
-    const desktop = {
-      turnViewers, preview,
-      backend: {
-        listMcpConnections: async () => ({ connections: [] }),
-        listRecentFileReferences: async () => ({ files: [{ path: join(root, "example.txt") }] }),
-      },
-      overlay: { readThreadPricing: async () => ({ lines: [
-        { inputTokens: 3, outputTokens: 4, totalCostMicros: 5 }, { inputTokens: 7, outputTokens: 8, totalCostMicros: 9 },
-      ] }) },
-      checkoutCatalog: (viewer: string, offset: number) => ({
-        version: 1, generation: "v1", more: offset === 0, views: [{ resource: { resourceId: viewer + offset, displayName: "CPU" } }],
-      }),
-      questions: {
-        list: () => ({ questions: [{ ...thread, messageId: "q", createdAt: 10, questions: [{ title: "Continue?" }] }] }),
-        listPending: () => [],
-      },
-      notices: async () => ({ ok: true, snapshot: { unread: [{ ...thread, id: "n", title: "Ready", deliveredAt: 11 }],
-        scheduled: [], earlier: [] } }),
-      reviews: { listReviews: () => ({ reviews: [{ ...thread, id: "r", updatedAt: 1, status: "open" }] }) },
-      research: { listMathosSwarms: async () => ({ ok: true, swarms: [{ session: "s", swarm: "alpha" }] }) },
-      factoryProjects: async () => ({ projects: [{ ownerProjectKey: "pr", label: "Example" }] }),
-      messagingPlatforms: async () => [{ platform: "slack", health: "connected", changedAt: 12 }],
-      recents: { listModelSettingsRecents: () => [{ backend: "codex", model: "model" }] },
-      projects: {
-        handle: async (_viewer: string, action: string) => action === "listRoots"
-          ? { action, roots: [root] }
-          : action === "register" ? { action, project: { directoryKey: "persisted" } }
-            : { action, folders: ["src", "test"], truncated: false },
-      },
-      inbox: join(root, local, "inbox"), store: new SqliteCommandReceiptStore(db),
-      registry: {
-        getLocalFilePrivateStorageRoots: () => [],
-        describeThreadMcpConnections: async () => ({ connections: [{ connectionId: "conn", displayName: "Local" }] }),
-        accessAgentMemorySettings: async () => ({ content: "memory", revision: "rev" }),
-        renameThread, submitTurn, onEvent: (fn: Listener) => { listeners.add(fn); return () => listeners.delete(fn); },
-        steerTurn: async () => ({ turnId: "active" }),
-        getActiveTurnForThread: () => ({ turnId: "active" }),
-        resolveThread: async () => ({ id: "t", source: "codex", linkedDirectories: [{ path: root }] }),
-        readThread: async ({ threadId }: { threadId: string }) => {
-          if (reads.has(threadId)) await reads.get(threadId);
-          return { ...thread, threadId, replay: { entries, messages: [], pagination: { hasPreviousPage: false } } };
-        },
-      },
-      receiveAttachment: received,
-    } as unknown as Host["desktop"];
-    // The viewer created this thread before switching to a gateway.
-    if (local === "owner") {
-      mkdirSync(join(root, local));
-      const name = createHash("sha256").update(JSON.stringify([thread.backend, thread.threadId])).digest("hex");
-      writeFileSync(join(root, local, name), "viewer");
-    }
-    const engine = bindDesktopEngine(policy, carrier, {
-      desktop, originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
-      full: () => true, capabilities: () => caps, permissions: () => permissions,
-      routing: { local, next: peer => routes.get(peer), revoked: () => false,
-        source: (peer, via) => routes.get(peer) === via ? caps : undefined },
-      callbacks: () => ({ onEnvelope: legacy }), connected() {}, disconnected() {},
-      todos: async () => [], dependencies: async () => [], commit: legacy,
-      services: () => services, pty: () => pty, output: legacy,
-    });
-    close.push(() => engine.dispose());
-    return { identity, pem, engine, services, threadExists, screen, desktop, carrier, routes, permissions, listeners, caps, entries, turnViewers, reads };
-  }
-
-  type Node = ReturnType<typeof node>;
-  async function link(a: Node, b: Node) {
-    function connect(here: Node, there: Node, remote: () => Session, dial = false) {
-      here.routes.set(there.identity.id, there.identity.id);
-      const trusted = trustedPeerPin(there.identity.id, there.pem, "full", here.caps, here.permissions);
-      const grants = factoryGrant === undefined ? undefined : desktopGatewayGrants(trusted.scopes, 0n);
-      const pin = !grants ? there.identity : dial ? { ...trusted, scopes: grants.pinScopes } : trusted;
-      return new Session({
-        pause() {}, resume() {}, close() {},
-        write(data, done) { queueMicrotask(() => { remote().receive(data); done(); }); },
-      }, {
-        ...here.carrier, identity: here.identity, pins: () => [pin],
-        scopes: dial && grants ? grants.requestScopes : here.carrier.scopes, receiveScopes: here.carrier.receiveScopes,
-        async handle(frame, abort, session) {
-          if (frame.lane === 3) methods.push(here.identity.id + ":" + frame.frameType);
-          if (frame.lane === 2 && frame.frameType === 1) methods.push(String(body(frame.payload).get(1)));
-          await here.carrier.handle(frame, abort, session);
-        },
-        ready(session) {
-          if (dial) here.carrier.adaptClient!(session, { onEnvelope: legacy });
-          here.carrier.ready!(session);
-        },
-      }, dial ? there.identity : undefined);
-    }
-    const server: Session = connect(b, a, () => client);
-    const client: Session = connect(a, b, () => server, true);
-    await new Promise<void>(resolve => setImmediate(resolve));
-    return { server, client, pin: a.identity, send: vi.spyOn(client, "sendStream") };
-  }
-  const viewer = node("viewer");
-  const owner = node("owner");
-  const gateway = routed ? node("gateway") : undefined;
-  const last = await link(gateway ?? viewer, owner);
-  const first = gateway ? await link(viewer, gateway) : last;
-  if (gateway) {
-    viewer.routes.set("owner", "gateway");
-    owner.routes.set("viewer", "gateway");
-  }
-  const native = () => viewer.engine.client("owner");
-  const openBackend = () => new DesktopRemoteBackend(native, () => [], new FederationRpcEndpoint({
-    localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: legacy,
-  }), async response => response);
-  resetPwf3Telemetry();
-  return { backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
-}
 
 it.each([false, true])("pins the command payload at dispatch across hashing and replay (gateway %s)", async routed => {
   const { backend, renameThread, legacy } = await network(routed);
@@ -277,37 +112,144 @@ it("bounds owner inventory probes for actual TCP lease dispatches", async () => 
   }
 });
 
-it("rejects an oversized project receipt before registration", async () => {
-  const { backend, owner, root, methods, legacy } = await network(false);
-  const register = vi.spyOn(owner.desktop.projects!, "handle");
-  const size = 505 - Buffer.byteLength(root) - 3;
-  const part = "a".repeat(Math.floor(size / 3));
-  const segments = [part, part, "c".repeat(size - 2 * part.length)];
-  expect(Buffer.byteLength(join(root, ...segments))).toBe(505);
-  await expect(backend.remoteProject({ action: "register", location: { root, segments } }))
-    .rejects.toMatchObject({ code: E.ERR_ITEM_TOO_LARGE });
-  expect(methods).not.toContain("command.dispatch");
-  await expect(backend.dispatchDesktop({
-    tag: "directory.register", target: { owner: "owner" }, requestId: "oversized", createdAtMs: BigInt(Date.now()),
-    typedInput: { path: join(root, ...segments), name: segments[2] },
-  })).rejects.toMatchObject({ code: E.ERR_ITEM_TOO_LARGE });
-  expect(register).not.toHaveBeenCalled();
+it.each([false, true])("returns the registered clone and cancels only the caller's active clone (gateway %s)", async routed => {
+  const { backend, owner, gateway, root, legacy } = await network(routed);
+  owner.caps.push("thread_git_actions_v1");
+  gateway?.caps.push("thread_git_actions_v1");
+  const dir = realpathSync(root);
+  const started = Promise.withResolvers<void>();
+  const register = vi.fn(async () => {});
+  const clone = vi.fn(async ({ cwd, branch, signal }: { cwd: string; branch?: string; signal: AbortSignal }) => {
+    if (branch === "slow") {
+      started.resolve();
+      await new Promise<void>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    }
+    writeFileSync(join(cwd, "marker"), "checkout");
+  });
+  const projects = new RemoteProjectService({ roots: () => [dir], register, clone, canManageProjects: id => id === "viewer" });
+  owner.desktop.projects!.handle = projects.handle.bind(projects);
+  const request = { action: "clone" as const, root: dir, url: "https://example.org/org/demo.git",
+    branch: "main", folderName: "custom", requestId: "copy-1" };
+  const response = await backend.remoteProject(request);
+  expect(response).toMatchObject({ action: "clone", project: { directoryPath: join(dir, "custom"), directoryLabel: "custom" } });
+  expect(readFileSync(join(dir, "custom", "marker"), "utf8")).toBe("checkout");
+  await expect(backend.remoteProject(request)).resolves.toEqual(response);
+  expect(clone).toHaveBeenCalledTimes(1);
+  const cancel = (requestId: string) => backend.remoteProject({ action: "cancelClone", requestId });
+  await expect(cancel("copy-1")).resolves.toEqual({ action: "cancelClone", requested: false });
+  const pending = backend.remoteProject({ ...request, folderName: "other", requestId: "copy-2", branch: "slow" });
+  const cancelled = expect(pending).rejects.toThrow("Cloning was cancelled.");
+  await started.promise;
+  await expect(cancel("copy-2")).resolves.toEqual({ action: "cancelClone", requested: true });
+  await cancelled;
+  expect(register).toHaveBeenCalledTimes(1);
   expect(legacy).not.toHaveBeenCalled();
 });
 
-async function terminalFixture() {
-  const { viewer, owner, client, legacy } = await network(false);
+it.each([false, true])("filters before the folder limit and preserves partial results (gateway %s)", async routed => {
+  const { backend, root, owner, legacy } = await network(routed);
+  const dir = join(realpathSync(root), "projects");
+  mkdirSync(dir);
+  const names = Array.from({ length: 101 }, (_, i) => "folder-" + String(i).padStart(3, "0"));
+  for (const name of names) mkdirSync(join(dir, name));
+  const projects = new RemoteProjectService({ roots: () => [dir], register: async () => {}, canManageProjects: () => true });
+  owner.desktop.projects!.handle = projects.handle.bind(projects);
+  const location = { root: dir, segments: [] };
+  const page = await backend.remoteProject({ action: "browse", location });
+  if (page.action !== "browse") throw new Error("Missing browse page");
+  expect(page.truncated).toBe(true);
+  expect(page.folders).toHaveLength(100);
+  const missing = names.find(name => !page.folders.includes(name))!;
+  await expect(backend.remoteProject({ action: "browse", location, filter: missing.toUpperCase() }))
+    .resolves.toEqual({ action: "browse", folders: [missing], truncated: false });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("registers a 4096-byte owner path and returns the full key (gateway %s)", async routed => {
+  const { backend, root, owner, legacy } = await network(routed);
+  const segments = Array<string>(16).fill("a".repeat(239));
+  segments.push("b".repeat(4096 - Buffer.byteLength(join(root, ...segments)) - 1));
+  const directoryKey = "directory:" + join(root, ...segments).replaceAll("\\", "/");
+  vi.spyOn(owner.desktop.projects!, "handle").mockImplementation(async (_, action) => action === "listRoots"
+    ? { action, roots: [root] }
+    : { action: "register", project: { directoryKey, directoryPath: join(root, ...segments), directoryLabel: segments.at(-1)! } });
+  await expect(backend.remoteProject({ action: "register", location: { root, segments } }))
+    .resolves.toMatchObject({ project: { directoryKey } });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("admits only enabled native file pushes and persists verified bytes (gateway %s)", async routed => {
+  const { client, owner, methods, legacy } = await network(routed);
+  await expect(pushFederationFile(client, bytes, "test.bin")).rejects.toThrow();
+  expect(methods).not.toContain("resource.open");
+  owner.permissions.filePush = true;
+  const result = await pushFederationFile(client, bytes, "test.bin");
+  expect(readFileSync(result.path)).toEqual(bytes);
+  expect(owner.desktop.push!.onCompleted).toHaveBeenCalledExactlyOnceWith("viewer", result);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it("releases a routed messaging attachment when dispatch rejects before claiming it", async () => {
+  const { owner, client, legacy } = await network(true);
+  owner.permissions.filePush = true;
+  const commit = vi.spyOn(client.resources, "commit");
+  vi.spyOn(client, "command").mockRejectedValueOnce(new Error("dispatch rejected"));
+  const destination = { platform: "original", channelId: "r", bindingId: "a" };
+  await expect(client.sendAttachment(destination, bytes, "application/octet-stream", new AbortController().signal))
+    .rejects.toThrow("dispatch rejected");
+  expect(commit).toHaveBeenCalledOnce();
+  expect(await client.resources.status(commit.mock.calls[0][0])).toEqual({ state: "aborted", verifiedOffset: 0n });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+async function terminalFixture(routed = false) {
+  const { viewer, owner, client, gateway, legacy, first } = await network(routed);
+  if (gateway) {
+    gateway.permissions.remoteShells = true;
+    gateway.caps.push("remote_pty");
+  }
   owner.permissions.remoteShells = true;
   owner.caps.push("remote_pty");
   const control = viewer.engine.remotePty("owner", () => ({
-    open: request => owner.engine.openRaw("viewer", request),
+    open: legacy,
     resize: legacy, input: legacy, close: legacy, ack: legacy,
   }));
-  await control.open({ ...thread, cols: 80, rows: 24 });
+  const opened = await control.open({ ...thread, cols: 80, rows: 24 });
+  expect(opened).toMatchObject({ sessionId: "term", shell: "sh", snapshot: owner.screen });
+  expect(legacy).not.toHaveBeenCalled();
+  await expect(control.snapshot!({ sessionId: opened.sessionId })).resolves.toEqual(opened);
+  await expect(control.list!(thread)).resolves.toEqual([{
+    sessionId: "term", threadKey: "codex:t", cwd: opened.cwd, shell: "sh", status: "running", panelHidden: false, createdAt: 1234,
+  }]);
   const list = () => client.read({ tag: "pty.list", selector: {} });
   const { sessionId, lease } = (await list()).items[0];
-  return { owner, client, control, list, scope: { sessionId, lease } };
+  return { owner, client, control, list, first, scope: { sessionId, lease } };
 }
+
+it.each([false, true])("credits ordered live PTY output only on its original binding (gateway %s)", async routed => {
+  const { owner, control, scope, first } = await terminalFixture(routed);
+  const { sessionId } = scope;
+  owner.writers[0](sessionId, 2, Buffer.from("abc"));
+  owner.writers[0](sessionId, 3, Buffer.from("de"));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(owner.ack.mock.calls).toEqual([
+    ["viewer", { sessionId, bytes: 3 }], ["viewer", { sessionId, bytes: 2 }],
+  ]);
+  const receive = first.server.receive.bind(first.server);
+  const held: Buffer[] = [];
+  const pause = vi.spyOn(first.server, "receive").mockImplementation(data => { held.push(Buffer.from(data)); });
+  owner.writers[0](sessionId, 4, Buffer.from("late"));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(held.length).toBeGreaterThan(0);
+  // Retire before the return credit reaches the owner.
+  owner.engine.terminalExited("viewer", sessionId, "owner", 0);
+  pause.mockRestore();
+  for (const data of held) receive(data);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(owner.ack).toHaveBeenCalledTimes(2);
+  await control.ack({ sessionId, bytes: 4 });
+  expect(owner.ack).toHaveBeenCalledTimes(2);
+});
 
 it("lists live terminal output and Lane 4 geometry", async () => {
   const { owner, client, control, list, scope } = await terminalFixture();
@@ -320,7 +262,7 @@ it("lists live terminal output and Lane 4 geometry", async () => {
 });
 
 it("keeps terminal exit replayable after stream teardown", async () => {
-  const { owner, client, list, scope } = await terminalFixture();
+  const { owner, client, control, list, scope } = await terminalFixture();
   const changed = vi.fn();
   const failed = vi.fn();
   const sub = client.subscribeTerminal(scope, changed, failed);
@@ -332,6 +274,9 @@ it("keeps terminal exit replayable after stream teardown", async () => {
   expect(failed).not.toHaveBeenCalled();
   expect((await list()).items).toEqual([]);
   await expect(client.read({ tag: "pty.state", selector: scope })).resolves.toMatchObject({ typedState: exit });
+  await control.list!(thread);
+  await control.rename!({ sessionId: scope.sessionId, name: "archived" });
+  expect(owner.pty.rename).toHaveBeenCalledOnce();
   sub.suspend();
   owner.permissions.remoteShells = false;
   await expect(client.read({ tag: "pty.state", selector: scope })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
@@ -420,40 +365,49 @@ it.each([false, true])("preserves typed desktop projections and lease identity (
   for (const method of ["federation.envelope", "backend.readThread", "blob_chunk"]) expect(emissions[method]).toBeUndefined();
 });
 
-// Publisher replay contract only. The four list queries do not yet carry atomic snapshots.
-it.each([false, true])("replays authorized changes from preinstalled owner feeds (gateway %s)", async routed => {
-  const { owner, gateway, client, last, legacy } = await network(routed);
-  owner.caps.push("agent_notifications", "operator_requests", "factory_federation_v2");
+it.each([false, true])("replays changes from production atomic owner reads (gateway %s)", async routed => {
+  const { owner, gateway, client, legacy } = await network(routed);
+  owner.caps.push("agent_notifications", "operator_requests", "pending_request_control", "factory_federation_v2");
   gateway?.caps.push("factory_federation_v2");
   const { publisher } = owner.engine;
   const changes = vi.fn();
   const failed = vi.fn();
-  const signal = last.server.signal;
-  const feeds = [
-    publisher.operator("viewer", signal), publisher.notifications("viewer", signal),
-    publisher.factory("viewer", "project", signal), publisher.checkout("viewer", "cpu", signal),
-  ];
+  const install = vi.fn();
+  const inventory = vi.spyOn(navigation, "loadLocalNavigationQueryIndex").mockResolvedValue({ threads: [] } as never);
+  onTestFinished(() => inventory.mockRestore());
   const interests = [{ topic: "operator" }, { topic: "notifications" },
-    { topic: "factory", projectKey: "project" }, { topic: "checkout", resourceId: "cpu" }] as const;
-  const subscriptions = interests.map((interest, i) =>
-    client.subscribeChanges(interest, async () => feeds[i].cursor(), changes, failed));
+    { topic: "factory", projectKey: "pr" }, { topic: "checkout", resourceId: "viewer0" }] as const;
+  const race = vi.spyOn(owner.desktop, "notices");
+  const original = owner.desktop.notices;
+  race.mockImplementationOnce(async (...args) => {
+    publisher.notificationsChanged(undefined, thread);
+    return original(...args);
+  });
+  await expect(client.read({ tag: "notifications.state", selector: { owner: "owner" } }))
+    .rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  const subscriptions = interests.map(interest =>
+    client.subscribeChanges(interest, install, changes, failed));
   await Promise.all(subscriptions.map(sub => sub.resume()));
   const flush = () => new Promise<void>(resolve => setImmediate(resolve));
   await flush();
+  expect(install).toHaveBeenCalledTimes(4);
+  expect(install).toHaveBeenCalledWith(expect.objectContaining({ items: [expect.objectContaining({ requestId: "q" })] }));
+  expect(install).toHaveBeenCalledWith(expect.objectContaining({ items: [expect.objectContaining({ requestId: "n" })] }));
+  expect(install).toHaveBeenCalledWith(expect.objectContaining({ resource: { id: "viewer0", name: "CPU" } }));
+  expect(install).toHaveBeenCalledWith(expect.objectContaining({ items: [expect.objectContaining({ step: "review" })] }));
   publisher.operatorChanged(undefined, "seen", thread);
   publisher.notificationsChanged(undefined, thread);
   publisher.factoryChanged(undefined, "other", "policies");
-  publisher.factoryChanged(undefined, "project", "items");
-  publisher.checkoutChanged(undefined, "cpu", "discovery");
+  publisher.factoryChanged(undefined, "pr", "items");
+  publisher.checkoutRevision();
   await flush();
-  expect(changes.mock.calls.map(([event]) => event.kind).sort()).toEqual(["discovery", "items", "seen", "updated"]);
+  expect(changes.mock.calls.map(([event]) => event.kind).sort()).toEqual(["items", "seen", "status", "updated"]);
   expect(failed).not.toHaveBeenCalled();
   owner.caps.splice(owner.caps.indexOf("agent_notifications"), 1);
   publisher.notificationsChanged(undefined, thread);
   await flush();
   expect(changes).toHaveBeenCalledTimes(4);
   for (const sub of subscriptions) sub.suspend();
-  for (const feed of feeds) feed.close();
   expect(legacy).not.toHaveBeenCalled();
 });
 
@@ -661,20 +615,9 @@ it("does not join a retiring read after the same gateway route is restored", asy
 
 // A shape outside the native schema must reach the full owner operation
 // unchanged. Never turn an error from native dispatch into a second write.
-const input = [{ type: "text", text: "review" }];
 it.each([
-  ["startTurn", { ...thread, input, fastMode: false, executionMode: "auto", model: "x", reasoningEffort: "high" }],
-  ["startTurn", { ...thread, input, messageOrigin: { kind: "agent" } }],
-  ["startTurn", { ...thread, input, mountCreatedThreads: false }],
-  ["steerTurn", { ...thread, input, expectedTurnId: "stale", fallback: { input } }],
   ["readThread", { ...thread, display: { kind: "pricing" } }],
   ["readThread", { ...thread, includeEvaluation: true, includeAccounting: true }],
-  ["submitTurnRequest", { request: { ...thread, input, boundedStart: true, factoryBuilderIsolation: true },
-    clientRequest: { id: "factory" }, callerScope: "builder" }],
-  ["searchThreadContent", { searchId: "p", request: { query: "needle", limit: 1,
-    filters: { backend: "codex", projectKeys: ["project"] } } }],
-  ["setThreadTokenMiser", { ...thread, enabled: null }],
-  ["renameThread", { ...thread, name: "previous", expectedName: "current" }],
 ] as const)("preserves owner semantics for %s %j", async (method, request) => {
   const { backend, methods } = await network(true);
   const marker = new Error("owner response");
@@ -683,6 +626,52 @@ it.each([
   await expect(backend[method](request as never)).rejects.toBe(marker);
   expect(operation).toHaveBeenCalledWith(request);
   expect(methods).not.toContain("command.dispatch");
+});
+
+it.each([false, true])("preserves composer settings, attribution and mount opt-out (gateway %s)", async routed => {
+  const { backend, owner, submitTurn, legacy } = await network(routed);
+  const settings = { fastMode: false, executionMode: "auto", model: "x", reasoningEffort: "high",
+    delivery: "new_turn", acpRuntime: { configValues: { project: "x" }, currentModeId: "mode", updatedAt: 10 } } as const;
+  await backend.startTurn({ ...thread, input: [{ type: "text", text: "review" }], ...settings,
+    messageOrigin: { kind: "agent", sourceThread: { ...thread, instanceId: "spoof" } }, mountCreatedThreads: false });
+  expect(submitTurn.mock.calls[0][0]).toMatchObject({ ...settings, messageOrigin: {
+    kind: "agent", sourceThread: { ...thread, instanceId: "viewer" },
+  } });
+  expect(owner.turnViewers.viewers({ ...thread, turnId: "next" })).toEqual([]);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("returns owner placement and checkout results without a second read (gateway %s)", async routed => {
+  const { owner, backend, legacy } = await network(routed);
+  await expect(backend.setThreadPin({ ...thread, pinned: true })).resolves.toEqual({ ...thread, pinnedRank: "rank" });
+  await expect(backend.setThreadReaction({ ...thread, emoji: "👍", present: true }))
+    .resolves.toEqual({ ...thread, reactions: ["👍"] });
+  await expect(backend.setThreadCheckoutHibernation({ ...thread, keepAwake: true, restore: true }))
+    .resolves.toEqual({ ...thread, keepAwake: true, hibernated: false });
+  expect(owner.desktop.registry.setThreadCheckoutHibernation).toHaveBeenCalledWith({ ...thread, keepAwake: true, restore: true });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("stamps the requesting viewer on thread creation and fork (gateway %s)", async routed => {
+  const { owner, backend, legacy } = await network(routed);
+  const createdAtMs = BigInt(Date.now());
+  await expect(backend.dispatchDesktop({ tag: "thread.create", target: { owner: "owner" },
+    requestId: "create", createdAtMs, typedInput: { backend: "codex" } })).resolves.toMatchObject({ outcome: "completed" });
+  await expect(backend.dispatchDesktop({ tag: "thread.fork", target: thread,
+    requestId: "fork", createdAtMs, typedInput: { turnId: "old" } })).resolves.toMatchObject({ outcome: "completed" });
+  expect(owner.engine.origins.get("codex", "created")).toBe("viewer");
+  expect(owner.engine.origins.get("codex", "fork")).toBe("viewer");
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("keeps conditional rename and inherited Token Miser native (gateway %s)", async routed => {
+  const { backend, owner, renameThread, legacy } = await network(routed);
+  const rename = { ...thread, name: "previous", expectedName: "current" };
+  await backend.renameThread(rename);
+  expect(renameThread).toHaveBeenCalledWith(rename);
+  await expect(backend.setThreadTokenMiser({ ...thread, enabled: null })).resolves.toEqual(thread);
+  expect(owner.desktop.registry.setThreadTokenMiser).toHaveBeenCalledWith({ ...thread, enabled: null });
+  expect(legacy).not.toHaveBeenCalled();
 });
 
 it("never projects reasoning as an assistant reply", async () => {
@@ -778,15 +767,36 @@ it("aborts the whole batch when the second Lane 5 upload fails", async () => {
   await expect(backend.startTurn({ ...thread, input: Array(8).fill(file) })).resolves.toMatchObject({ turnId: "next" });
 });
 
-it("counts a project thread once even with multiple matching items", async () => {
-  const { backend, owner, legacy } = await network(true);
+it.each([false, true])("releases a partially committed batch and recovers a lost commit reply (gateway %s)", async routed => {
+  const { root, backend, client, submitTurn } = await network(routed);
+  const path = join(root, "file.txt");
+  writeFileSync(path, bytes);
+  const file = { type: "localFile" as const, path, name: "a.txt", sizeBytes: bytes.length };
+  const commit = client.resources.commit.bind(client.resources);
+  const fault = vi.spyOn(client.resources, "commit").mockImplementationOnce(commit)
+    .mockRejectedValueOnce(new Error("commit failed"));
+  await expect(backend.startTurn({ ...thread, input: [file, file] })).rejects.toThrow("commit failed");
+  expect(submitTurn).not.toHaveBeenCalled();
+  fault.mockImplementationOnce(async (...args) => {
+    await commit(...args);
+    throw new Error("reply lost");
+  });
+  // All eight per-caller reservations must be available immediately.
+  await expect(backend.startTurn({ ...thread, input: Array(8).fill(file) })).resolves.toMatchObject({ turnId: "next" });
+  expect(submitTurn).toHaveBeenCalledOnce();
+  expect(fault).toHaveBeenCalledTimes(10);
+});
+
+it.each([false, true])("filters project candidates before counting distinct threads (gateway %s)", async routed => {
+  const { backend, owner, legacy } = await network(routed);
   const inventory = vi.spyOn(navigation, "loadLocalNavigationQueryIndex").mockResolvedValue({
-    threads: ["first", "second"].map(id => ({ source: "codex", id, projectKey: "p" })),
+    threads: [{ source: "claude", id: "other", projectKey: "p" },
+      ...["first", "second"].map(id => ({ source: "codex", id, projectKey: "p" }))],
   } as never);
   onTestFinished(() => inventory.mockRestore());
   owner.entries.push({ id: "again", type: "message", role: "user", text: "needle", turn: { id: "old" } });
   const result = await backend.searchThreadContent({
-    searchId: "two", request: { query: "needle", filters: { projectKeys: ["p"] }, limit: 2 },
+    searchId: "two", request: { query: "needle", filters: { projectKeys: ["p"], backend: "codex" }, limit: 2 },
   });
   expect(result.results.map(row => row.threadId)).toEqual(["first", "second"]);
   expect(legacy).not.toHaveBeenCalled();
@@ -805,4 +815,259 @@ it("recovers both steer digests and mounts children on the authenticated sender"
     payloadHash: clientRequest.payloadHash, nativePayloadHash: initial.nativePayloadHash,
   });
   expect(owner.turnViewers.viewers({ ...thread, turnId: "active" })).toEqual(["viewer"]);
+});
+
+it.each([false, true])("admits isolated Factory work once at the owner and recovers its receipt (gateway %s)", async routed => {
+  const environment = await network(routed, false, true);
+  const { backend, submitTurn, legacy, openBackend } = environment;
+  const clientRequest = { id: "61d449db-b067-4e51-a408-a5a9763767db", createdAt: Date.now(), version: 1 as const, payloadHash: "" };
+  const request = {
+    ...thread, input: [{ type: "text" as const, text: "build" }], delivery: "new_turn" as const,
+    boundedStart: { before: clientRequest.createdAt + 60000, worktreePath: "/project", repository: "org/repo" },
+    factoryBuilderIsolation: "local-only-v1" as const, executionMode: "auto" as const,
+    approvalPolicy: "never" as const, sandbox: "workspace-write",
+  };
+  const submission = { request, clientRequest, callerScope: "factory-admission-v1" };
+  clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest("owner", submission)).digest("hex");
+  const initial = await backend.submitTurnRequest(submission);
+  expect(initial.result?.turnId).toBe("next");
+  await openBackend().submitTurnRequest(submission);
+  expect(submitTurn).toHaveBeenCalledTimes(1);
+  expect(submitTurn.mock.calls[0][0]).toMatchObject({ ...request, origin: "manual" });
+  await expect(openBackend().getTurnRequest({ ...thread, id: clientRequest.id, callerScope: "factory-admission-v1" }))
+    .resolves.toMatchObject({ payloadHash: clientRequest.payloadHash, nativePayloadHash: initial.nativePayloadHash });
+  const key = { ...thread, id: clientRequest.id, callerScope: "factory-admission-v1" };
+  const { owner } = environment;
+  const index = owner.caps.indexOf("factory_federation_v2");
+  owner.caps.splice(index, 1);
+  await expect(openBackend().getTurnRequest(key)).rejects.toThrow();
+  owner.caps.push("factory_federation_v2");
+  request.sandbox = "danger-full-access";
+  clientRequest.id = "61d449db-b067-4e51-a408-a5a9763767dc";
+  clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest("owner", submission)).digest("hex");
+  await expect(backend.submitTurnRequest(submission)).rejects.toThrow();
+  expect(submitTurn).toHaveBeenCalledTimes(1);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("routes desktop create and fork through native receipts (gateway %s)", async routed => {
+  const { owner, backend, legacy } = await network(routed);
+  const acpRuntime = { currentModelId: "model", configValues: { mode: "custom" } };
+  await expect(backend.startThread({ backend: "codex", executionMode: "auto", acpRuntime }))
+    .resolves.toEqual({ backend: "codex", threadId: "created", executionMode: "default" });
+  expect(owner.desktop.registry.startThread).toHaveBeenCalledWith(expect.objectContaining({ acpRuntime, executionMode: "auto" }));
+  await expect(backend.forkThread({ backend: "codex", sourceThreadId: "created", lastTurnId: "old" }))
+    .resolves.toEqual({ backend: "codex", sourceThreadId: "created", threadId: "fork", executionMode: "default", workMode: "local" });
+  expect(owner.desktop.registry.forkThread).toHaveBeenCalledWith(expect.objectContaining({ sourceThreadId: "created", lastTurnId: "old" }));
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("binds native handoff import to the verified sender and stamps its result (gateway %s)", async routed => {
+  const { owner, gateway, client, legacy } = await network(routed);
+  for (const node of [owner, gateway]) node?.caps.push("thread_handoff", "environment_actions");
+  const handoffId = "61d449db-b067-4e51-a408-a5a9763767db";
+  const imported = {
+    handoffId, sourceThreadId: "t", instanceId: "owner", backend: "codex", threadId: "copy",
+    directoryPath: "/new", sourceArchived: false, warnings: [],
+  };
+  const receive = vi.fn(async () => imported);
+  const prepare = vi.fn(async () => ({ version: 2, platform: "linux" }));
+  Object.assign(owner.desktop, { handoff: () => ({ receive, prepare }) });
+  const target = { owner: client.peer };
+  const base = { ...target, target, requestId: handoffId, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32) };
+  const preflight = { ...base, tag: "handoff.prepare", typedInput: {} } as const;
+  await expect(client.command(preflight)).rejects.toThrow();
+  expect(prepare).not.toHaveBeenCalled();
+  owner.permissions.filePush = true;
+  await expect(client.command(preflight)).resolves.toMatchObject({ result: { version: 2, platform: "linux" } });
+  const file = await pushFederationFile(client, bytes, "test.pwragent-handoff");
+  const command = { ...base, requestId: "import", tag: "handoff.import", typedInput: { handoffId, file } } as const;
+  await expect(client.command(command)).resolves.toMatchObject({ result: imported });
+  await expect(client.command(command)).resolves.toMatchObject({ result: imported });
+  expect(receive).toHaveBeenCalledExactlyOnceWith("viewer", { handoffId, file });
+  expect(owner.engine.origins.get("codex", "copy")).toBe("viewer");
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("recovers one owner-held follow-up for a stale steer (gateway %s)", async routed => {
+  const { backend, owner, gateway, legacy, openBackend } = await network(routed);
+  const fallback = { displayText: "retry", turn: { input: [{ type: "text" as const, text: "next" }], model: "m" } };
+  const request = { ...thread, expectedTurnId: "stale", requestId: "fallback", fallback, input: [{ type: "text" as const, text: "now" }] };
+  const action = {
+    ...thread, ...fallback, id: "held", status: "held", manualReleaseRequired: true, kind: "turn", origin: "desktop",
+    createdAt: 20, updatedAt: 20, scheduledFor: 20,
+  };
+  const steer = vi.fn(async () => ({ ...thread, turnId: "stale", disposition: "held", scheduledAction: action, holdReason: "stale" }));
+  Object.assign(owner.desktop.backend, { steerTurn: steer });
+  await expect(backend.steerTurn(request)).rejects.toThrow();
+  expect(steer).not.toHaveBeenCalled();
+  for (const node of [owner, gateway]) node?.caps.push("scheduled_actions");
+  for (const viewer of [backend, openBackend()]) {
+    await expect(viewer.steerTurn(request)).resolves.toMatchObject({ disposition: "held", holdReason: "stale", scheduledAction: action });
+  }
+  expect(steer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fallback, expectedTurnId: "stale" }), "federation");
+  expect(owner.turnViewers.viewers({ ...thread, turnId: "stale" })).toEqual([]);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("replaces the sender's queued input with a verified file (gateway %s)", async routed => {
+  const { owner, backend, legacy, root } = await network(routed);
+  const file = join(root, "replacement.txt");
+  writeFileSync(file, "replacement body");
+  const response = { ...thread, queueStatus: "queued", queueEntryId: "new", turnId: "new", position: 3 };
+  const replace = vi.fn(async (_input: { input: { text: string }[] }) => response);
+  Object.assign(owner.desktop.backend, { replaceQueuedMessage: replace });
+  await expect(backend.replaceQueuedMessage({
+    ...thread, queueEntryId: "old", messageOrigin: { kind: "agent", sourceThread: { ...thread, instanceId: "spoof" } },
+    input: [{ type: "text", text: "change" }, { type: "localFile", path: file, mimeType: THREAD_FILE_MIME, name: "replacement.txt" }],
+  })).resolves.toEqual(response);
+  expect(replace.mock.calls[0][0]).toMatchObject({ queueEntryId: "old", messageOrigin: {
+    kind: "agent", sourceThread: { ...thread, instanceId: "viewer" },
+  } });
+  const received = JSON.parse(replace.mock.calls[0][0].input[0].text.split("\n").at(-1)!);
+  expect(readFileSync(received.path, "utf8")).toBe("replacement body");
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it("requires turn control for hibernation and fences other origins after full access is revoked", async () => {
+  const { backend, owner, last } = await network(false);
+  const toggle = () => backend.setThreadCheckoutHibernation({ ...thread, keepAwake: true });
+  owner.caps.splice(owner.caps.indexOf("turn_control"), 1);
+  await expect(toggle()).rejects.toThrow();
+  expect(owner.desktop.registry.setThreadCheckoutHibernation).not.toHaveBeenCalled();
+  owner.caps.push("turn_control");
+  const local = { ...thread, threadId: "local", keepAwake: true };
+  await expect(backend.setThreadCheckoutHibernation(local)).resolves.toMatchObject(local);
+  last.pin.scopes = last.server.receiveScopes & ~(Pwf3GrantScope.SCOPE_THREAD_OPERATE | Pwf3GrantScope.SCOPE_PEER_ADMIN);
+  last.server.refresh();
+  owner.engine.origins.stamp("another-viewer", thread.backend, "foreign");
+  for (const threadId of ["local", "foreign"]) {
+    await expect(backend.setThreadCheckoutHibernation({ ...local, threadId })).rejects.toMatchObject({ code: E.ERR_LINK_ORIGIN_FENCED });
+  }
+  expect(owner.desktop.registry.setThreadCheckoutHibernation).toHaveBeenCalledOnce();
+  await expect(toggle()).resolves.toMatchObject(thread);
+});
+
+it("refreshes an outstanding change subscription through a replacement route", async () => {
+  const { first, reconnect, owner, client } = await network(false);
+  owner.caps.push("agent_notifications");
+  const installed = vi.fn();
+  const sub = client.subscribeChanges({ topic: "notifications" }, installed, vi.fn(), vi.fn());
+  first.client.close();
+  first.server.close();
+  await reconnect();
+  await sub.resume();
+  expect(installed).toHaveBeenCalledOnce();
+  sub.suspend();
+});
+
+it("lists terminals without acquiring their output or serializing scrollback", async () => {
+  const { owner, control, list } = await terminalFixture();
+  vi.mocked(owner.pty.snapshot).mockClear();
+  await control.list!(thread);
+  await list();
+  expect(owner.pty.snapshot).not.toHaveBeenCalled();
+});
+
+it("keeps large terminal snapshots usable and bounded", async () => {
+  const { owner, client, scope } = await terminalFixture();
+  owner.screen.data = "\x1b[32m" + "界".repeat(50000) + "tail";
+  const snapshot = await client.read({ tag: "pty.snapshot", selector: { ...scope, lastOutputSeq: 0n } });
+  expect(snapshot.truncated).toBe(true);
+  expect(snapshot.screen.length).toBeLessThanOrEqual(131072);
+  expect(Buffer.from(snapshot.screen).toString()).toMatch(/tail$/);
+});
+
+it("uses the long dispatch budget for checkout restoration", async () => {
+  const { client } = await network(false);
+  const dispatch = vi.spyOn(client.domain, "dispatch");
+  await client.dispatch({ tag: "thread.hibernate", target: thread, typedInput: { restore: true },
+    requestId: "restore", createdAtMs: BigInt(Date.now()) }, AbortSignal.timeout(600000));
+  expect(dispatch.mock.calls[0][1]).toBe(600000);
+});
+
+it("returns only schedule metadata for a deferred launchpad", async () => {
+  const { owner, backend } = await network(false);
+  owner.caps.push("launchpad_metadata", "scheduled_actions");
+  const scheduledFor = Date.now() + 60000;
+  const scheduledAction = { ...thread, id: "deferred", kind: "turn", status: "scheduled", origin: "desktop",
+    scheduledFor, createdAt: 1, updatedAt: 1, displayText: "private prompt", turn: { input: [] } };
+  Object.assign(owner.desktop.backend, { materializeDirectoryLaunchpad: async () => ({
+    ...thread, executionMode: "auto", workMode: "local", scheduledAction,
+  }) });
+  const result = await backend.materializeDirectoryLaunchpad({ directoryKey: "dir", operationId: "op", scheduledFor });
+  expect(result.scheduledAction).toMatchObject({ id: "deferred", scheduledFor });
+  expect(JSON.stringify(result)).not.toContain("private prompt");
+});
+
+it.each(["queue", "launchpad"])("releases unclaimed uploads when the owner refuses %s", async kind => {
+  const { client, backend, root } = await network(false);
+  const path = join(root, "image.txt");
+  writeFileSync(path, "secret");
+  const input = [{ type: "localFile" as const, path, name: "image.txt", mimeType: "text/plain" }];
+  const commit = vi.spyOn(client.resources, "commit");
+  const send = kind === "queue"
+    ? backend.replaceQueuedMessage({ ...thread, queueEntryId: "old", input,
+      messageOrigin: { kind: "agent", sourceThread: { ...thread, instanceId: "viewer" } } })
+    : backend.materializeDirectoryLaunchpad({ directoryKey: "dir", operationId: "bad", input });
+  await expect(send).rejects.toThrow();
+  expect(commit).toHaveBeenCalledOnce();
+  expect(await client.resources.status(commit.mock.calls[0][0])).toMatchObject({ state: "aborted" });
+});
+
+it("reattaches raw PTY output on a reconnect snapshot before any user input", async () => {
+  const { viewer, owner, first, reconnect, legacy } = await network(false);
+  owner.permissions.remoteShells = true;
+  owner.caps.push("remote_pty");
+  const control = viewer.engine.remotePty("owner", legacy);
+  const { sessionId } = await control.open({ ...thread, cols: 80, rows: 24 });
+  first.client.close();
+  first.server.close();
+  await reconnect();
+  await viewer.engine.recoverTerminal("owner", sessionId);
+  expect(owner.writers).toHaveLength(2);
+  owner.writers[1](sessionId, 2, Buffer.from("new"));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(owner.ack).toHaveBeenCalledExactlyOnceWith("viewer", { sessionId, bytes: 3 });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it("publishes Factory changes from owner workflow writes and config revisions", async () => {
+  const { db, owner, client } = await network(false);
+  owner.caps.push("factory_federation_v2");
+  const changed = vi.fn();
+  const inventory = vi.spyOn(navigation, "loadLocalNavigationQueryIndex").mockResolvedValue({ threads: [] } as never);
+  onTestFinished(() => inventory.mockRestore());
+  const installed = vi.fn();
+  const failed = vi.fn();
+  const sub = client.subscribeChanges({ topic: "factory", projectKey: "pr" }, installed, changed, failed);
+  await sub.resume();
+  expect(failed).not.toHaveBeenCalled();
+  expect(installed).toHaveBeenCalledOnce();
+  let notify = () => {};
+  const stop = events.observeFactoryRevisions(factoryStorage.onFactoryWorkflowRevision, listener => {
+    notify = listener;
+    return () => { notify = () => {}; };
+  }, kind => owner.engine.publisher.factoryRevision(kind));
+  onTestFinished(stop);
+  const store = factoryStorage.createFactoryWorkflowRunStorage(db);
+  const run = { ...thread, workflowId: "w", done: [], resumedGates: [], updatedAt: 100 };
+  store.upsert(run);
+  store.upsert(run);
+  notify();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(changed.mock.calls.map(([event]) => event.kind).sort()).toEqual(["items", "policies"]);
+  sub.suspend();
+});
+
+it.each([false, true])("allows role: full peers to operate on locally created threads without an origin file (gateway %s)", async routed => {
+  const { backend, renameThread, submitTurn, legacy } = await network(routed);
+  const localThread = { backend: "codex" as const, threadId: "local_only_thread" };
+  await expect(backend.renameThread({ ...localThread, name: "Renamed remotely" })).resolves.toMatchObject(localThread);
+  await expect(backend.startTurn({
+    ...localThread, input: [{ type: "text", text: "Hello locally created thread" }],
+  })).resolves.toMatchObject({ ...localThread, queueStatus: "started", turnId: "next" });
+  expect(renameThread).toHaveBeenCalledWith(expect.objectContaining({ ...localThread, name: "Renamed remotely" }));
+  expect(submitTurn).toHaveBeenCalledOnce();
+  expect(legacy).not.toHaveBeenCalled();
 });

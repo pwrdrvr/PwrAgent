@@ -497,7 +497,9 @@ describe("resource checkout tool gate", () => {
       rmSync(root, { recursive: true, force: true });
     });
     let enabled = false;
+    const resourceCheckoutRevision = vi.fn();
     const service = await initializeResourceCheckouts({
+      resourceCheckoutRevision,
       resourceCheckoutInstanceId: () => "studio", resourceCheckoutPeers: () => new Map(),
       setResourceCheckoutHandler() {}, setFactoryCpuHandler() {}, onPeerStatusChanged: () => () => {},
     } as unknown as Parameters<typeof initializeResourceCheckouts>[0], undefined, false, undefined, () => enabled);
@@ -537,7 +539,9 @@ describe("resource checkout tool gate", () => {
     expect((await publish(threadId)).isError).toBe(true);
     expect(existsSync(store)).toBe(false);
     enabled = true;
+    resourceCheckoutRevision.mockClear();
     expect(await call("resource_checkout_publish", args)).toMatchObject({ outcome: "accepted" });
+    expect(resourceCheckoutRevision).toHaveBeenCalled();
     expect(existsSync(store)).toBe(true);
     expect(JSON.stringify(await call("resource_checkout_discover", {}))).toContain(resourceId);
     const grant = await call("resource_checkout_acquire", { resourceId, purpose: "Render", expectedDurationMs: 60_000 });

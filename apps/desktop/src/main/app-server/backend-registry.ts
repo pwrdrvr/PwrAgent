@@ -2962,6 +2962,7 @@ export class DesktopBackendRegistry {
       get resolveSpendAlertPolicyFn() { return current().resolveSpendAlertPolicyFn; },
       get resolveTaskMonitorModelsFn() { return current().resolveTaskMonitorModelsFn; },
       resolveThread: (...args: Parameters<typeof this.resolveThread>) => this.resolveThread(...args),
+      resolveThreadWorkspaceCwd: (...args: Parameters<typeof this.resolveThreadWorkspaceCwd>) => this.resolveThreadWorkspaceCwd(...args),
       resolveThreadEnvironmentCwd: (...args: Parameters<typeof this.resolveThreadEnvironmentCwd>) => this.resolveThreadEnvironmentCwd(...args),
       resolveThreadMcpRootDirectories: (...args: Parameters<ThreadMcpConnections["resolveThreadMcpRootDirectories"]>) => this.threadMcpConnections.resolveThreadMcpRootDirectories(...args),
       get resolveTokenMiserDefaultEnabledFn() { return current().resolveTokenMiserDefaultEnabledFn; },
@@ -7217,6 +7218,10 @@ export class DesktopBackendRegistry {
 
   getStartupProviderRefreshStatus(): Readonly<StartupProviderRefreshStatus> | undefined {
     return this.startupProviderRefreshStatus;
+  }
+
+  initializeNavigationUnreadBaseline(threads: readonly NavigationThreadSummary[]): void {
+    this.overlayStore.initializeNavigationUnreadBaseline?.(threads);
   }
 
   private async publishRefreshedProviderThreadsToCache(
@@ -12339,6 +12344,7 @@ export class DesktopBackendRegistry {
         () => stackWorktree ? stackWorktree.admit(submit) : submit(),
       ),
       rejection: (error) => userActionableMcpConnectionConfigError(error, mcpConnectionRegistrations),
+      recordAcceptance: (identity) => this.overlayStore.recordNavigationStartupCreation?.(identity),
       bindPdf: ({ threadId }) => { pdfMcpRegistration?.bindThread(threadId); },
       rememberPending: async ({ threadId }) => {
         const pendingThreadKey = buildThreadIdentityKey(backend, threadId);
@@ -12904,7 +12910,10 @@ export class DesktopBackendRegistry {
         throw error;
       }
     }
-    if (backend === "claude" || isAcpBackendId(backend)) await pending?.land(result.threadId, codexEnvironmentStartupFailure);
+    if (backend === "claude" || isAcpBackendId(backend)) {
+      this.recordForkStartupCreation(backend, result.threadId);
+      await pending?.land(result.threadId, codexEnvironmentStartupFailure);
+    }
     const pendingThreadKey = buildThreadIdentityKey(backend, result.threadId);
     this.pendingCreationPlacement.add(pendingThreadKey);
     let gitBranch: string | undefined;
@@ -13101,8 +13110,6 @@ export class DesktopBackendRegistry {
     pending?: PendingThreadStartReporter,
     failure?: CodexEnvironmentStartupFailure,
   ): Promise<{ threadId: string }> {
-    if (!pending) return await client.forkThread!(request);
-
     let activeForks = this.reportedCodexForks.get(client);
     if (!activeForks) {
       activeForks = new Set();
@@ -13112,12 +13119,24 @@ export class DesktopBackendRegistry {
     activeForks.add(announced.promise);
     try {
       const result = await client.forkThread!(request);
-      await pending.land(result.threadId, failure);
+      // Provider inventory can include the fork once this barrier releases.
+      this.recordForkStartupCreation("codex", result.threadId);
+      await pending?.land(result.threadId, failure);
       return result;
     } finally {
       activeForks.delete(announced.promise);
       if (activeForks.size === 0) this.reportedCodexForks.delete(client);
       announced.resolve();
+    }
+  }
+
+  private recordForkStartupCreation(backend: AppServerBackendKind, threadId: string): void {
+    try {
+      this.overlayStore.recordNavigationStartupCreation?.({ backend, threadId });
+    } catch (error) {
+      backendRegistryLog.warn("failed to record accepted fork for startup unread", {
+        backend, threadId, error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
@@ -24204,6 +24223,7 @@ export class DesktopBackendRegistry {
   private handleCodexAppServerGenerationPromoted(
     event: CodexAppServerGenerationPromotion,
   ): void {
+    this.threadArchiveCoordinator.invalidateArchiveCleanupReads("codex", undefined, false);
     this.codexSummaryBroadcastBaseline ??= JSON.stringify(this.readCodexBackendSummary());
     this.invalidateCodexModelCatalog();
     this.tokenMiserServerCapabilities.delete(this.codexClient);

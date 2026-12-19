@@ -194,7 +194,7 @@ function validateSelection(offer: Negotiation, selection: Negotiation): void {
   );
   if (error) throw new NegotiationError(error);
   for (const [id, version] of selection.profiles) {
-    check(Number.isInteger(id) && id >= ProfileId.NAVIGATION && id <= ProfileId.RESOURCE_CHECKOUTS);
+    check(Number.isInteger(id) && id >= ProfileId.NAVIGATION && id <= ProfileId.CONNECT);
     check(Number.isInteger(version));
   }
 }

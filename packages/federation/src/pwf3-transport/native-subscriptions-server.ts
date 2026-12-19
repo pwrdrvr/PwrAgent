@@ -1,6 +1,6 @@
 import { Pwf3FrameType, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
-  getPwf3Operation, PeerRole, validatePwf3Request, validatePwf3StreamItem,
+  PeerRole, resolvePwf3Stream, validatePwf3Request,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { encodeCbor } from "../pwf3/cbor";
@@ -101,7 +101,7 @@ export class NativeSubscriptionServer {
     const method = subscriptionMethod(topic);
     const request = validatePwf3Request(method, params) as SubscriptionOpen;
     const { subId, scope, resume, route } = request;
-    const op = getPwf3Operation(method, topic)!.resolve(params);
+    const { operation: op, validate } = resolvePwf3Stream(method, params, session.features, session.profiles?.get(1));
     const required = op.requiredGrantScopes;
     const { localId } = this.policy;
     const owner = route?.destination ?? localId;
@@ -189,7 +189,7 @@ export class NativeSubscriptionServer {
     const send = (type: number, value: DetCbor) => {
       if (!check()) return;
       try {
-        if (type === EVENT_BATCH) validatePwf3StreamItem(method, params, value, session.features);
+        if (type === EVENT_BATCH) validate(value);
         const reply = eventFrame(type, value);
         if (reply.payload.length > 65536) return reset(E.ERR_ITEM_TOO_LARGE);
         if (type === SUB_RESET) {

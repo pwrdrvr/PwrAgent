@@ -103,6 +103,35 @@ const minute = 60_000;
 const receipt = (status = "accepted") => ({ ...source, version: "1.3.7", distTag: "latest", integrity,
   status, attemptedAt: 0 });
 
+test("next reconciliation can wait through npm's recorded publication visibility delay", async () => {
+  let time = 0;
+  const reads = [];
+  const writes = [];
+  await reconcileNextAfterPublish(input(), { ...receipt(), nextCheckAt: 5 * minute }, {
+    now: () => time,
+    wait: async (ms) => { time += ms; },
+    readTags: async () => {
+      reads.push(time);
+      return { latest: time < 5 * minute ? "1.3.6" : "1.3.7", next: writes.at(-1) ?? "1.3.6" };
+    },
+    setNext: async (version) => { writes.push(version); },
+  });
+  assert.deepEqual(reads, [0, 5 * minute, 5 * minute]);
+  assert.deepEqual(writes, ["1.3.7"]);
+});
+
+test("verification returns a pending receipt without waiting on a busy runner", async () => {
+  const attempt = { ...receipt(), nextCheckAt: 5 * minute };
+  const now = () => minute;
+  const result = await verifyRelease(input(), attempt, {
+    now,
+    wait: async () => assert.fail("must release the runner"),
+    readRegistry: async () => assert.fail("cache deadline is still in the future"),
+  });
+  assert.equal(result.status, "verification-pending");
+  assert.equal(result.nextCheckAt, 5 * minute);
+});
+
 test("stable publication advances next by SemVer and a retry leaves it in place", async () => {
   for (const [next, shouldWrite] of [["1.3.0-prerelease.6", true], ["1.3.7-rc.10", true],
     ["1.3.7", false], ["1.3.7+other", false], ["1.3.8-alpha.1", false], [undefined, false]]) {
@@ -120,12 +149,56 @@ test("stable publication advances next by SemVer and a retry leaves it in place"
 
 test("the tag write waits for the published latest and never replays a saved target", async () => {
   const snapshots = [{ latest: "1.3.6", next: "1.3.6" }, { latest: "1.3.7", next: "1.3.8-alpha.1" }];
-  let waits = 0;
+  let time = 0;
   await reconcileNextAfterPublish(input(), receipt(), { readTags: async () => snapshots.shift(),
-    wait: async () => { waits++; }, setNext: async () => assert.fail("newer next must survive") });
-  assert.equal(waits, 1);
-  await reconcileNextAfterPublish(input(), receipt(), { readTags: async () => ({ latest: "1.4.0", next: "1.3.6" }),
-    setNext: async () => assert.fail("superseded publication must not retag") });
+    now: () => time, wait: async (ms) => { time += ms; }, setNext: async () => assert.fail("newer next must survive") });
+  assert.equal(time, 15_000);
+
+  const tags = { latest: "1.4.0", next: "1.3.6" };
+  const writes = [];
+  await reconcileNextAfterPublish(input(), receipt(), { readTags: async () => ({ ...tags }), setNext: async (version) => {
+    writes.push(version);
+    tags.next = version;
+  } });
+  assert.deepEqual(writes, ["1.4.0"], "a retained receipt must use the currently published latest");
+});
+
+test("a distant registry deadline defers the write without sleeping or lowering next", async () => {
+  const nextCheckAt = 20 * minute;
+  await assert.rejects(reconcileNextAfterPublish(input(), { ...receipt(), nextCheckAt }, {
+    now: () => 0,
+    readTags: async () => ({ latest: "1.3.6", next: "1.3.5" }),
+    wait: async () => assert.fail("must release the runner"),
+    setNext: async () => assert.fail("must wait for current latest"),
+  }), /retry the failed job after 1970-01-01T00:20:00.000Z/);
+});
+
+test("reconciliation stops after the visibility budget when npm still serves an older latest", async () => {
+  let time = 0;
+  await assert.rejects(reconcileNextAfterPublish(input(), { ...receipt(), nextCheckAt: 5 * minute }, {
+    now: () => time,
+    readTags: async () => ({ latest: "1.3.6", next: "1.3.5" }),
+    wait: async (ms) => { time += ms; },
+    setNext: async () => assert.fail("must wait for current latest"),
+  }), /retry the failed job after 1970-01-01T00:06:15.000Z/);
+  assert.equal(time, 6 * minute);
+});
+
+test("late tag confirmation performs more reads without repeating the write", async () => {
+  let time = 0;
+  const writes = [];
+  const reads = [];
+  await reconcileNextAfterPublish(input(), receipt(), {
+    now: () => time,
+    wait: async (ms) => { time += ms; },
+    readTags: async () => {
+      reads.push(time);
+      return { latest: "1.3.7", next: time >= 15_000 ? "1.3.7" : "1.3.6" };
+    },
+    setNext: async (version) => { writes.push(version); },
+  });
+  assert.deepEqual(writes, ["1.3.7"]);
+  assert.deepEqual(reads, [0, 0, 15_000]);
 });
 
 test("channel writes require a tag response that bypassed the edge cache", async () => {
@@ -163,14 +236,11 @@ test("maintenance and uncertain submissions cannot reconcile public next", async
 });
 
 function verifier(documents, startedAt = 0) {
-  let time = startedAt;
-  const waits = [];
   const reads = [];
-  return { waits, reads, deps: {
-    now: () => time,
-    wait: async (ms) => { waits.push(ms); time += ms; },
+  return { reads, deps: {
+    now: () => startedAt,
     readRegistry: async () => {
-      reads.push(time);
+      reads.push(startedAt);
       const next = documents.shift();
       assert.ok(next, "unexpected extra registry read");
       return next.document ? next : { document: next };
@@ -189,7 +259,7 @@ function withChannels(latest, next) {
 test("reports stale public next from the same verified registry snapshot", async () => {
   const harness = verifier([withChannels("1.6.27", "1.6.0-prerelease.6")]);
   const result = await verifyRelease(input(), receipt(), harness.deps);
-  assert.deepEqual(harness.reads, [30 * minute]);
+  assert.deepEqual(harness.reads, [0]);
   assert.equal(result.status, "verified-existing");
   assert.deepEqual(result.nextChannelDrift, { latest: "1.6.27", next: "1.6.0-prerelease.6" });
 });
@@ -241,18 +311,21 @@ test("omits drift if next is missing, unresolved or invalid, or publication is u
   }
 });
 
-test("the first read is gated by submission time and all retained deadlines", async () => {
+test("verification reads only at or after all retained deadlines", async () => {
   for (const status of ["accepted", "publish-uncertain", "verification-required"]) {
     for (const elapsed of [0, 1, 29, 30, 31, 90]) {
       for (const savedDeadline of [0, 25, 30, 37]) {
         const startedAt = elapsed * minute;
-        const harness = verifier([published()], startedAt);
-        const attempt = receipt(status);
+        const attempt = { ...receipt(status), nextCheckAt: 5 * minute };
         const previousVerification = { ...attempt, status: "verification-pending", nextCheckAt: savedDeadline * minute };
+        const nextCheckAt = Math.max(attempt.nextCheckAt, previousVerification.nextCheckAt);
+        const due = startedAt >= nextCheckAt;
+        const harness = verifier(due ? [published()] : [], startedAt);
         const result = await verifyRelease(input(), attempt, { ...harness.deps, previousVerification });
-        assert.deepEqual(harness.reads, [Math.max(elapsed, 30, savedDeadline) * minute],
+        assert.deepEqual(harness.reads, due ? [startedAt] : [],
           JSON.stringify({ status, elapsed, savedDeadline }));
-        assert.equal(result.status, "verified-existing");
+        assert.equal(result.status, due ? "verified-existing" : "verification-pending");
+        if (!due) assert.equal(result.nextCheckAt, nextCheckAt);
         assert.equal(result.publicationStatus, status);
       }
     }
@@ -262,15 +335,14 @@ test("the first read is gated by submission time and all retained deadlines", as
 test("a stale first read persists its deadline and a fresh runner resumes when due", async () => {
   const first = verifier([{ document: registry(), retryAfterMs: 60 * minute }]);
   const pending = await verifyRelease(input(), receipt(), first.deps);
-  assert.deepEqual(first.reads, [30 * minute]);
+  assert.deepEqual(first.reads, [0]);
   assert.equal(pending.status, "verification-pending");
   assert.equal(pending.publicationStatus, "accepted");
   assert.equal(pending.integrity, integrity);
-  assert.equal(pending.nextCheckAt, 90 * minute + 1000);
+  assert.equal(pending.nextCheckAt, 60 * minute + 1000);
 
   const early = verifier([], 31 * minute);
   assert.deepEqual(await verifyRelease(input(), receipt(), { ...early.deps, previousVerification: pending }), pending);
-  assert.deepEqual(early.waits, []);
   assert.deepEqual(early.reads, []);
 
   const due = verifier([published()], pending.nextCheckAt);
@@ -278,7 +350,6 @@ test("a stale first read persists its deadline and a fresh runner resumes when d
   assert.equal(result.status, "verified-existing");
   assert.equal(result.publicationStatus, "accepted");
   assert.equal(result.verifiedAt, pending.nextCheckAt);
-  assert.deepEqual(due.waits, []);
 });
 
 test("pre-submit cache hints survive acceptance and can postpone the first verification", async () => {
@@ -316,7 +387,7 @@ test("missing metadata stays pending across runs until provenance and channel be
     const harness = verifier([document], startedAt);
     pending = await verifyRelease(input(), attempt, { ...harness.deps, previousVerification: pending });
     assert.equal(pending.status, "verification-pending");
-    assert.deepEqual(harness.reads, [Math.max(startedAt, 30 * minute)]);
+    assert.deepEqual(harness.reads, [startedAt]);
     assert.equal(pending.nextCheckAt, harness.reads[0] + 20 * minute);
     assert.equal(pending.publicationStatus, "accepted");
     startedAt = pending.nextCheckAt;
@@ -336,7 +407,7 @@ test("verification fails immediately for conflicting bytes/source, invalid owner
     change(document);
     const harness = verifier([document]);
     await assert.rejects(verifyRelease(input(), receipt(), harness.deps), error);
-    assert.deepEqual(harness.reads, [30 * minute]);
+    assert.deepEqual(harness.reads, [0]);
   }
 });
 

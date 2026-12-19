@@ -23,7 +23,9 @@ export interface ConnectRegistration {
   hostname: string;
   // Absent on early direct-tunnel registrations. Never reconnect those.
   gateway?: { applicationId: string; audience: string; team: string };
-  devices: { key: string; send: boolean }[];
+  viaOnly?: boolean;
+  share?: boolean;
+  devices: { key: string; send: boolean; forward?: boolean }[];
   privateKeyPem: string;
 }
 

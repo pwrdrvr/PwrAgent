@@ -12,6 +12,7 @@ import type {
   FederationJumpSearchProgress,
   FederationJumpSearchRequest,
   FederationJumpSearchResponse,
+  NavigationRow,
   NavigationSnapshot,
   NavigationThreadSummary,
   RemoteThreadPin,
@@ -222,6 +223,7 @@ type CachedSummaryRows = {
 export class RemoteThreadSummaryCache {
   private readonly cache = new Map<string, CachedSummaryRows>();
   private readonly noticeMembership = new WeakMap<CachedSummaryRows, ReadonlySet<string>>();
+  private readonly workingStateNoticePaths = new WeakMap<NavigationThreadSummary[], ReadonlySet<string>>();
   private readonly inFlight = new Map<
     string,
     {
@@ -414,8 +416,7 @@ export class RemoteThreadSummaryCache {
           thread.homeProject?.directoryKey === directoryKey)) return;
       }
       if (sourceMethod === "navigation/threadGitWorkingState/updated" && typeof params?.worktreePath === "string"
-        && this.hasCompletePinnedMembership(instanceId)
-        && !this.cache.get(instanceId)?.threads.some((thread) => navigationWorkingStatePath(thread) === params.worktreePath)) return;
+        && this.excludesWorkingStatePath(instanceId, params.worktreePath)) return;
       if (sourceMethod === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD) {
         const rows = readNavigationSidebarEnrichmentRows(params?.sidebarEnrichmentRows);
         if (rows) {
@@ -1455,19 +1456,24 @@ export class RemoteThreadSummaryCache {
       return;
     }
     const previous = this.publishedPinnedRows.get(instanceId);
-    const next: PublishedSummaryRows = new Map(threads.map((thread) => [
-      summaryKey(thread), JSON.stringify(thread),
-    ]));
+    // The viewer supplies its own rank, and the owner's row revision hashes
+    // the owner's rank. Compare the viewer fields and keep the full summary.
+    const viewerRows = threads.map(({ pinnedRank: _ownerRank, rowRevision: _ownerRevision, ...thread }:
+      NavigationThreadSummary & Partial<Pick<NavigationRow, "rowRevision">>) => thread);
+    const next: PublishedSummaryRows = new Map(viewerRows.map((thread) => [summaryKey(thread), JSON.stringify(thread)]));
     // Compare to publication, not cache commitment: archive verification can
     // be superseded after committing rows but before notifying the viewer.
     // A later identical read still owes every change since the last notice.
     let rowChanges: SummaryRowChanges | undefined;
     if (!broad && previous && next.size === threads.length && previous.size === next.size
       && [...next.keys()].every((key) => previous.has(key))) {
-      const changed = threads.filter((thread) => {
+      const changed = viewerRows.filter((thread) => {
         const key = summaryKey(thread);
         return previous.get(key) !== next.get(key);
       });
+      // Preserve publication when a peer changes the order of its rows.
+      // A rank-only edit with the same ordered viewer rows owes no notice.
+      if (!changed.length && [...previous.keys()].every((key, index) => key === summaryKey(viewerRows[index]!))) return;
       // Unchanged rows already carry the same proof. Inspect placement only
       // for changed rows, rather than serializing every membership again.
       const sameMembership = changed.every((thread) => summaryMembership(thread) === summaryMembership(
@@ -2010,9 +2016,23 @@ export class RemoteThreadSummaryCache {
     return [...new Set([...this.pinnedByInstanceId.keys(), ...this.watchedByInstanceId.keys()])];
   }
 
-  private hasCompletePinnedMembership(instanceId: string): boolean {
-    return !this.uncertainPinnedMembership.has(instanceId) && !this.cache.get(instanceId)?.missingPinnedRoots?.length
-      && this.hasRetainedPinnedMembership(instanceId);
+  private excludesWorkingStatePath(instanceId: string, worktreePath: string): boolean {
+    const snapshot = this.cache.get(instanceId);
+    // Require the same current membership proof as scoped row notices.
+    if (!snapshot || !this.noticeMemberKeys(instanceId)) return false;
+    const { threads } = snapshot;
+    let paths = this.workingStateNoticePaths.get(threads);
+    if (!paths) {
+      const indexed = new Set<string>();
+      for (const thread of threads) {
+        const path = navigationWorkingStatePath(thread);
+        if (path) indexed.add(path);
+      }
+      // Pruning a mount replaces the row array, just as a fresh read does.
+      this.workingStateNoticePaths.set(threads, indexed);
+      paths = indexed;
+    }
+    return !paths.has(worktreePath);
   }
 
   private hasRetainedPinnedMembership(instanceId: string): boolean {

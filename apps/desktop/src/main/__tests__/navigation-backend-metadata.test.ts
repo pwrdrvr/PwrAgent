@@ -34,6 +34,64 @@ const thread = { id: "selected", source: "codex" as const, title: "Selected",
   titleSource: "explicit" as const, linkedDirectories: [] };
 
 describe("bounded backend navigation metadata", () => {
+  it("seeks one startup watermark in a cold store regardless of baseline size", async () => {
+    const file = useFile();
+    const inventory = [thread, ...Array.from({ length: 4096 }, (_, i) => ({ ...thread, id: `initial-${i}` }))];
+    expect(store.initializeNavigationUnreadBaseline(inventory.map(row => ({
+      ...row, updatedAt: 1, inbox: { inInbox: false },
+    })))).toBe(true);
+    stateDb.close();
+    stateDb = StateDb.open(file);
+    const cold = new SqliteOverlayStore(stateDb);
+    const plan = stateDb.raw.prepare(`
+      EXPLAIN QUERY PLAN SELECT seen_updated_at FROM navigation_unread_baseline_threads WHERE thread_key = ?
+    `).get("codex:selected") as { detail: string };
+    expect(plan.detail).toContain("USING PRIMARY KEY");
+    const readMeta = vi.spyOn(stateDb, "getMeta");
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      const detail = await cold.projectNavigationThreadDetail({ thread: { ...thread, updatedAt: 2 } });
+      expect(detail.inbox).toMatchObject({ inInbox: true, reason: "updated-since-seen", lastSeenUpdatedAt: 1 });
+      expect(readMeta).not.toHaveBeenCalledWith("navigation-unread-baseline-v2");
+      expect(Math.max(0, ...parse.mock.calls.map(([value]) => value.length))).toBeLessThan(1024);
+    } finally { parse.mockRestore(); }
+  });
+
+  it("indexes a v2 baseline during database open and retains legacy membership", async () => {
+    const file = useFile();
+    stateDb.raw.exec(`
+      DROP TRIGGER index_navigation_unread_baseline;
+      DROP TABLE navigation_unread_baseline_threads;
+      DROP TABLE navigation_unread_startup_creations;
+    `);
+    stateDb.setMeta("navigation-unread-baseline-v2", JSON.stringify({
+      seenUpdatedAt: { "codex:selected": 1 }, knownThreadKeys: ["codex:legacy"],
+    }));
+    stateDb.close();
+    stateDb = StateDb.open(file);
+    const cold = new SqliteOverlayStore(stateDb);
+    const read = (id: string) => cold.projectNavigationThreadDetail({ thread: { ...thread, id, updatedAt: 2 } });
+    expect((await read("selected")).inbox).toMatchObject({ inInbox: true, lastSeenUpdatedAt: 1 });
+    expect((await read("legacy")).inbox).toMatchObject({ inInbox: true, reason: "updated-since-seen" });
+    expect((await read("new")).inbox).toMatchObject({ inInbox: true, reason: "new-thread" });
+  });
+
+  it("budgets one startup creation write and no writes after the baseline commits", async () => {
+    useFile();
+    const { writes } = await measureSqliteWrites(() => {
+      store.recordNavigationStartupCreation({ backend: "codex", threadId: "startup" });
+    });
+    expectSqliteWriteBudget({ scenario: "navigation-unread-startup-creation", writes,
+      note: "One keyed write for an accepted creation before the profile baseline. One 4,120-byte WAL page per accepted start, approximately 0.41 MB per 100 pre-baseline creations. Zero recurring writes once initialized." });
+    expect(store.initializeNavigationUnreadBaseline([])).toBe(true);
+    expect(stateDb.raw.prepare("SELECT thread_key FROM navigation_unread_startup_creations").all()).toEqual([]);
+    const { writes: after } = await measureSqliteWrites(() => {
+      new SqliteOverlayStore(stateDb).recordNavigationStartupCreation({ backend: "codex", threadId: "normal" });
+    });
+    expect(after.commits).toBe(0);
+    expect(after.preparedDmlAttempts).toBe(0);
+  });
+
   it("does not parse a legacy multi-megabyte snapshot to read known identities", () => {
     stateDb.raw.prepare("INSERT INTO backends VALUES (?, ?)").run("codex", JSON.stringify({
       knownThreadKeys: ["codex:selected"], lastSnapshotHash: "x".repeat(9_300_000),

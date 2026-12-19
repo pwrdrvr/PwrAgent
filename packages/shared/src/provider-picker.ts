@@ -234,12 +234,11 @@ export function buildProviderPickerEntries(
 }
 
 /**
- * The picker's entries split into the main list and its Unavailable
- * submenu. A Codex model provider goes to the submenu when its last catalog
- * read failed (a local model server that is not started, or a wrong key) or
- * when it offers no model. It stays reachable there, in registered order, so
- * a stopped provider does not look deleted. Backends always stay in the
- * main list.
+ * The picker's entries split by whether they can run now. A model provider
+ * cannot when its last catalog read failed (a local model server that is
+ * not started, or a wrong key) or when it offers no model. The picker keeps
+ * it in its place, dimmed, so a stopped provider does not look deleted.
+ * Backends can always run.
  */
 export function partitionProviderPickerEntries(entries: readonly ProviderPickerEntry[]): {
   available: ProviderPickerEntry[];

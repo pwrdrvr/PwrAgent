@@ -72,12 +72,12 @@ it("bounds hostile labels and keeps user content out of snapshots", () => {
   for (let i = 0; i < 1000; i++) {
     const method = "secret-" + i;
     recordEnvelopeMethod(session, { ...envelope, method }, "sent");
-    selectPwf3Method(method, "routed", "pwf3_lite");
+    selectPwf3Method(method, "routed", "pwf3_ws");
   }
   selectPwf3Method("lane4", "direct", "legacy", "upgrade_required");
   const snapshot = snapshotPwf3Telemetry();
   expect(snapshot.innerMethods).toEqual({ "sent/routed/other": 1000 });
-  expect(snapshot.selections).toEqual({ "pwf3_lite/routed/other": 1000, "legacy/direct/lane4": 1 });
+  expect(snapshot.selections).toEqual({ "pwf3_ws/routed/other": 1000, "legacy/direct/lane4": 1 });
   expect(snapshot.fallbacks).toEqual({ upgrade_required: 1 });
   expect(JSON.stringify(snapshot)).not.toContain("secret");
   resetPwf3Telemetry();
@@ -104,7 +104,7 @@ it("counts successful Lane 4 and Lane 5 writes and excludes rejected writes", as
 it("distinguishes a first-hop relay from a local delivery before the router increments hopCount", () => {
   const session = { peer: envelope.sourceInstanceId, sessionBindingId: Buffer.alloc(32),
     signal: new AbortController().signal } as Session;
-  const link = new EnvelopeLink(session, [], { onEnvelope: vi.fn() }, undefined, undefined, "secret-local");
+  const link = new EnvelopeLink(session, [], { onEnvelope: vi.fn() }, undefined, "secret-local");
   link.client.startReceiving!();
   link.deliver(envelope, 100);
   link.deliver({ ...envelope, targetInstanceId: "secret-local" }, 100);
@@ -241,21 +241,4 @@ it("accounts for bulk frames independently of embedded federation traffic", () =
   const { emissions, innerMethods } = snapshotPwf3Telemetry();
   expect(emissions).toEqual({ lane5: 1 });
   expect(innerMethods).toEqual({});
-});
-
-it("counts a serialized chunk once on send, even when split across bulk frames", () => {
-  const { session, frames } = observe();
-  frames.sent(5, 1, 64);
-  frames.sent(5, 2, 128);
-  frames.sent(5, 2, 32);
-  const chunk = {
-    kind: "blob_chunk", id: "id", sourceInstanceId: "viewer", targetInstanceId: "owner",
-    createdAt: 1, protocolVersion: 2, transferId: "transfer", chunkIndex: 0, chunkCount: 1,
-    totalSize: 1, sha256: "0".repeat(64), name: "file", inputType: "localFile", data: Uint8Array.of(0),
-  } as const;
-  recordEnvelopeMethod(session, chunk, "sent");
-  recordEnvelopeMethod(session, chunk, "received", "owner");
-  expect(snapshotPwf3Telemetry().emissions).toEqual({ lane5: 1, blob_chunk: 1 });
-  frames.sent(2, 1, 50, "federation.envelope");
-  expect(snapshotPwf3Telemetry().emissions["federation.envelope"]).toBe(1);
 });

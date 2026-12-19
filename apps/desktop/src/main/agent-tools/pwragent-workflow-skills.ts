@@ -5,6 +5,7 @@ import waitingOnWork from "./skills/waiting-on-work/SKILL.md?raw";
 import toolGuide from "./skills/tool-guide/SKILL.md?raw";
 import outpostSecurityResearch from "./skills/outpost-security-research/SKILL.md?raw";
 import providerTuning from "./skills/provider-tuning/SKILL.md?raw";
+import federationObservability from "./skills/federation-observability/SKILL.md?raw";
 import outpostDockerfile from "./skills/outpost-security-research/Dockerfile?raw";
 import outpostCompose from "./skills/outpost-security-research/compose.yaml?raw";
 import outpostComposeEnv from "./skills/outpost-security-research/compose.env.example?raw";
@@ -110,6 +111,7 @@ function bundledSkill(source: string, supportingFiles: readonly BundledSkillFile
 
 const FACTORY_PROJECT_SETUP_SKILL = bundledSkill(factoryProjectSetup);
 const PROVIDER_TUNING_SKILL = bundledSkill(providerTuning);
+const FEDERATION_OBSERVABILITY_SKILL = bundledSkill(federationObservability);
 
 const WORKFLOW_SKILLS = [
   bundledSkill(waitingOnWork),
@@ -133,6 +135,7 @@ export const PWRAGENT_WORKFLOW_SKILLS = [
   OUTPOST_SECURITY_RESEARCH_SKILL,
   FACTORY_PROJECT_SETUP_SKILL,
   PROVIDER_TUNING_SKILL,
+  FEDERATION_OBSERVABILITY_SKILL,
 ];
 
 /**

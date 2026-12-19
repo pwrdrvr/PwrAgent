@@ -344,7 +344,7 @@ Carrier B carries the **exact same `PWF3` 16-byte frames and lanes** over QUIC v
 | **`Control`** | `0x01` | Det. CBOR | **64 KiB** (`65,536` B; `4 KiB` pre-auth) | 1 (Highest, preemptive) | `0x01 HELLO`, `0x02 HELLO_ACK`, `0x03 PING`, `0x04 PONG`, `0x05 ERROR`, `0x06 WINDOW_UPDATE`, `0x07 KEY_UPDATE`, `0x08 PEER_DIR_DELTA`, `0x09 CLOSE`, `0x0A GRANT_RENEW`, `0x0B SESSION_ROLE` |
 | **`InteractiveRpc`** | `0x02` | Det. CBOR | **256 KiB** (`262,144` B) | 2 (Interactive) | `0x01 RPC_REQ`, `0x02 RPC_OK`, `0x03 RPC_ERR`, `0x04 RPC_CANCEL`, `0x05 RPC_STREAM_ITEM` |
 | **`EventStream`** | `0x03` | Det. CBOR | **64 KiB** (`65,536` B) | 3 (Live updates) | `0x01 EVENT_BATCH`, `0x02 SUB_OPEN`, `0x03 SUB_ACK`, `0x04 SUB_CLOSE`, `0x05 SUB_RESET` |
-| **`RealtimeIo`** | `0x04` | **Raw binary** | **64 KiB** (`65,536` B) | 2 (Latency-sensitive, bounded quota) | `0x01 PTY_DATA`, `0x02 PTY_RESIZE`, `0x03 TCP_OPEN`, `0x04 TCP_DATA`, `0x05 TCP_CLOSE`, `0x06 PTY_RESET` |
+| **`RealtimeIo`** | `0x04` | **Raw binary** | **64 KiB** (`65,536` B) | 2 (Latency-sensitive, bounded quota) | `0x01 PTY_DATA`, `0x02 PTY_RESIZE`, `0x03 TCP_OPEN`, `0x04 TCP_DATA`, `0x05 TCP_CLOSE`, `0x06 PTY_RESET`, `0x07 CONNECT` (§11.3.1) |
 | **`BulkBlob`** | `0x05` | **Raw binary** | **256 KiB** (`262,144` B) | 4 (Background) | `0x01 BLOB_OPEN`, `0x02 BLOB_CHUNK` (`u64_be(offset) \|\| bytes`), `0x03 BLOB_ACK`, `0x04 STREAM_BARRIER`, `0x05 BLOB_ABORT` |
 
 **Payload accounting (P0-9).** After authentication the table limits apply to `PayloadLen` and to the decoded payload, including any routing prefix. The fixed 16-byte header is additional and counts toward flow-control credit. Before authentication the 4 KiB limit includes the header. Large responses MUST stream within these limits. Lane 2 streams typed history items. Lane 5 carries raw resource bytes after the eight-byte offset. Its barrier orders data before owner commit (§8.7).
@@ -546,7 +546,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 
 This section describes the desktop compatibility transport. The desktop still uses this encoding for thread files during the native rollout. The resource contract in §8.7 supersedes it when the resource methods are implemented.
 
-**1.6.x production offer.** The desktop host offers `0x1a8` (`CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL`, `CORE_STREAM_RELAY` and `CORE_NATIVE`) and version 1 of profiles 1 through 12 except for profile 2 (THREADS_CORE), which offers version 2. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
+**1.6.x production offer.** The desktop host offers `0x1a8` (`CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL`, `CORE_STREAM_RELAY` and `CORE_NATIVE`) and version 1 of profiles 1 through 13 except for profile 2 (THREADS_CORE), which offers version 2. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
 
 **Route admission.** Profile key `0x0002` offers version 2 (DetCBOR singleton profile map `a1 02 02`). Apply §6.2 independently on every hop. The selected version MUST be ≥2 and the live grant MUST include `SCOPE_BLOB_WRITE` (bit 9, mask `0x0200`) for both file data and the subsequent references. The owner must advertise `turn_input_blobs` and each receiving router requires that capability from its incoming peer. Normal origin, relay, target and turn authorization still apply. Recheck the current grant after renewal. Peer directory advertisements cannot substitute for session negotiation.
 
@@ -607,6 +607,8 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 |---|---|---:|---|---|---|
 | 1 NAVIGATION | 2 for deltas | 1 | `collection.read` | R→O for lists and projects, R→G for directory | §§8.1–8.2 → CollectionResponse |
 | 1 NAVIGATION v2 | 2 for deltas | 1 | `collection.read` and corresponding collection subscription | R→O | THREAD_LIST `summary` (§8.1) |
+| 1 NAVIGATION v3 | 2 for deltas | 1 | inventory summary metadata | R→O | Optional owner display name (§8.1) |
+| 1 NAVIGATION v4 | — | 1 | selected review verification | R→O | One-shot exact summary (§8.1) |
 | 1 NAVIGATION | 3 | 1 | directory topic | G→interested peer | §8.4 PeerDirDelta |
 | 1 NAVIGATION | 5 | 3 | `search.content` | R→O | §8.2 scoped query → hits, end |
 | 1 NAVIGATION | — | 1 / 8 | Q / D | R→O | directory reads / placement and attention commands |
@@ -626,6 +628,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
 | 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
+| 13 CONNECT | — | 3 or 7 plus explicit consent | Lane 4 CONNECT, v2 also Lanes 2–3 | client↔gateway↔owner | private circuits (§11.3.1), optional trusted dashboard (§11.3.2) |
 | 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
@@ -711,7 +714,7 @@ export type Pwf3IpcResult<T> =
    - Start with the compact fields. Require 18 attention reason (`recent`, `approval`, `input`, `question`, `failed`, `held`, `blocked`, `running` or `review`) and 19 inbox membership (bool). Localize labels on the viewer. Optional fields are 20 project label (100 UTF-16 units), 21 linked reviews (1–8), 22 total reviews (u32, present exactly with 21 and at least its length), 23 preview (160 units), 25 pinned (true only) and 27 creation time (u64 milliseconds). Omit 24 and 26. Truncate only at a Unicode scalar boundary.
    - Each link requires 1 provider, 2 organization, 3 repository, 4 positive u32 number, 6 check state and 7 lifecycle. Allow 5 title (160 units), 8 review state, 11 merge state, 13 forge kind, 14 checks running and 16 queue state. Use the closed enums and bounds in [the registry](../../packages/shared/src/contracts/pwf3-registry.ts).
    - Only an exact selection for the authorized ThreadKey may also carry 9–10 base and head ref names, 12 head SHA, 15 queue kind, 17 removal reason, 18–21 file, addition, deletion and commit counts, 22 base SHA, 23 allowed merge methods and 24 queue position. The source is the owner's cached navigation snapshot. No forge URL, paths, commit lists, logs, live Git queries or merge authority. `THREAD_PRS` and Git operations keep their own profile and grants. A one-shot selection never advances or replaces the live list or history subscription.
-   - A device using this projection negotiates NAVIGATION v2 and THREADS_CORE v1. Its list window requests at most 50 rows. Read an updated title with `exact/compact`. `thread.history` remains keys 1–4. A device's authenticated receive grant at the owner must include all of mask 7 to submit a text turn. The owner rechecks policy at dispatch.
+   - A device using this projection negotiates at least NAVIGATION v2 and THREADS_CORE v1. Its list window requests at most 50 rows. Read an updated title with `exact/compact`. `thread.history` remains keys 1–4. A device's authenticated receive grant at the owner must include all of mask 7 to submit a text turn. The owner rechecks policy at dispatch.
 
 2. **`ThreadDetailHeader` (Selected Thread Header — Guaranteed Bounded Regardless of Repo Count!):**
    - Core thread runtime metadata, active model/mode, provider session state, active lock/lease, compact **`workspace_summary_count: u16`**, inline **`WorkspaceGitSummary[]`** (at most **16** compact summaries inline; if `> 16`, additional repos load via `CollectionId.WORKSPACE_DIRS`!), and a **`collection_manifest: Map<CollectionId, CollectionSummary { count, rev }>`** for lazy-loaded panels (PRs, sub-agents, audit logs, queue, scheduled actions, todos, dependencies).
@@ -790,7 +793,15 @@ CollectionId: u16 =
      - `Insert(item: Item)` = `[2, item]`.
      - Strict validator enforces `0 <= prior_idx < prior.length` and rejects invalid references fail-closed in one shared `applyCollectionDelta()` function in `packages/federation`.
 
-Response key 10 is optional scope-specific metadata on any variant. For `summary` the only permitted shape is `{1: coverageState}` with `checking`, `degraded` or `complete`. The inventory owner includes coverage even on empty pages and includes it in the collection revision. Never repeat coverage on each row.
+Response key 10 is optional scope-specific metadata on any variant. For inventory `summary`, NAVIGATION v2 permits only `{1: coverageState}` with `checking`, `degraded` or `complete`. The inventory owner includes coverage even on empty pages. Include all returned metadata in the collection revision. Never repeat metadata on each row.
+
+**NAVIGATION profile 1, version 3.** On a direct authenticated inventory read the owner MAY add key 2 to that metadata for its resolved display name (nonempty trimmed text, at most 64 UTF-16 units, no control or format characters). Connect uses the federation short name, falling back to the instance label. A rename invalidates the summary through the existing subscription. Omit key 2 for older sessions. A name confers no authority and cannot replace a pinned identity, select a route or key any data. No new operation, directory access or grant is required.
+
+**NAVIGATION profile 1, version 4.** A Connect device MAY add scope key 4 `{1: provider, 2: org, 3: repo, 4: number}` to the direct `exact/summary` selection for a ThreadKey. The key uses the review identity in link fields 1–4. Request a single row with page limit 1. Reject subscriptions, routes, cursors, anchors and reuse hints. Older peers keep the ordinary exact selection.
+
+The owner must match the key to a visible attachment of this local thread before looking up its owner-held URL. Recheck access and attachment after the lookup. The owner enforces existing forge read policy and request budgets. This selection grants no general forge access or merge capability. Neither credentials nor URLs cross this boundary.
+
+Return one Page with one matching thread and one matching link. Only a successful provider observation may include response metadata `{1: observedAtMs}` (positive Unix milliseconds from the owner). Include it in the revision. Missing metadata denotes an unverified fallback. An inventory read or an ordinary exact selection never triggers a provider request or supplies this timestamp. A viewer must never substitute its screen clock or reuse checks across heads.
 
 Key 8 on **both Page and Delta** is optional `total_hint`, an unsigned integer in `0..4294967295`. Zero is present. Reject overflow, negative and noninteger values. One shared decoder MUST preserve this field through budget encoding, RPC, relay, IPC, cache and mobile. Never re-decode and patch it. On Unchanged or RangeUnchanged reject key 8. Request key 8 is a different field.
 
@@ -812,6 +823,14 @@ Key 8 on **both Page and Delta** is optional `total_hint`, an unsigned integer i
 Tags are text literals. Ordered field lists use consecutive positive map keys from 1. List selectors are closed by kind. `lens` takes `{1: lensId, 2?: filter, 3?: attentionLease}`, `project` takes `{1: projectKey, 2?: group}`, `exact` takes one ThreadKey, `archive` takes 1–200 ThreadKeys and `search` takes `{1: query, 2?: projectKey, 3?: lensId}`. Use registered filters, groups and owner ordering, including pins and attention leases. Preserve view-only archive lookup. Apply authorization and filtering **before** ranking, totals and paging. Unsupported selectors, projections or combinations MUST return `ERR_INVALID_REQUEST` without enumerating a broader inventory. A valid absent anchor returns `ERR_ANCHOR_NOT_FOUND`.
 
 Content search uses `search.content {1: ThreadKey or project scope, 2: query, 3: limit (1..200)}`. Stream ordered Lane 2 items `{1: ThreadKey, 2: turnId, 3: itemId, 4: excerpt}` and end with RPC_OK carrying the hit count. Propagate RPC_CANCEL through every hop and stop owner work.
+
+#### 8.2.1 Trusted Connect dashboard
+
+The gateway owns one explicitly requested THREAD_LIST projection. Only direct Connect phone ingress with NAVIGATION ≥3, CONNECT ≥2 and mask 3 may use it. Reject route metadata, ordinary federation requests and older versions. In the following closed maps, fields are numbered from 1 in the order shown.
+
+* Scope = {kind: "gateway", projection: "summary", targets: Pin[1..32]}. Pin = {owner: Connect UUID, key: base64url Connect public key}. Require strictly increasing owner IDs and unique keys. Include the gateway only when selected. This list selects previously approved machines and conveys no authority.
+* Request a Page of 1–50 items, optionally with the opaque continuation. Omit anchor, known revision, baseline and resume. The live window starts at the head. Qualify each item as {owner, summary: inventory list row}. Order by attention membership first (all reasons except `recent`), descending update time (absent means zero), then owner, backend and thread ID in ordinal order. Bind the continuation to the authenticated gateway, phone, grants and their revisions, scope, sort, projection and snapshot revision. Reject stale continuation before reading rows. On expiry replace the loaded range atomically around the surviving local anchor.
+* Require metadata key 10 = {coverage: Coverage[], graceSeconds: 90}. Coverage = {owner, state}, with state included, catching-up, not-responding or needs-update. Only return authorized targets. Missing targets have no visible rows, names or counts. Pending requests and removal notices use local identities only. Include coverage in the revision. Do not claim a complete empty list during partial coverage.
 
 ### 8.3 Single-Boundary `O(k)` Byte Budget Invariant (Fixing P0-3 & P0-10 Bailouts)
 
@@ -861,6 +880,8 @@ For each topic backed by `domain.read`, its registered snapshot result is `{1: t
 1. Send SUB_OPEN with the applied cursor at key 4. The owner MUST reject a different epoch, a future sequence or unavailable replay range with SUB_RESET (`reason_code = 0x0401 ERR_CURSOR_EXPIRED`) before sending any events. Otherwise acknowledge with SUB_ACK and replay every scoped update strictly after the supplied cursor, including changes during the snapshot round trip, then follow live updates without a gap. ACK and RESET carry the current high-water mark for diagnostics only.
 2. Validate each EVENT_BATCH in full. Check key 6 against the applied epoch **before** duplicate suppression. Within that epoch require `base_seq < new_seq`. Ignore wholly applied duplicates (`new_seq <= applied.seq`). Otherwise require `base_seq == applied.seq` and apply the contiguous updates in `(base_seq, new_seq]` once in owner order. Commit projection, revision and `{epoch, new_seq}` together. Cancellation, failure or a superseded view leaves prior state and cursor intact.
 3. On epoch mismatch, overlap, gap, invalidation or SUB_RESET, stop applying, retire the subscription ID, discard late frames and fetch a fresh snapshot before reopening with a new ID. The owner MUST reset live subscribers if continuity is lost. SUB_CLOSE releases interest. Neither pagination nor an earlier-turn anchor substitutes for replay.
+
+**Trusted dashboard stream.** Use one direct events.subscribe topic `dashboard` with §8.2.1 scope and the applied cursor at SUB_OPEN key 4. Require the same profiles and grant. Reject generic collection subscriptions for this scope. Coalesce before numbering. Each dashboard change consumes one sequence number, so require `new_seq - base_seq == events.length` before applying any part of a batch. Each event is {collectionRev: bstr32, order: Key[0..50], upserts: qualified item[0..50], metadata, nextCursor?: bstr≤64}. Key = {owner, backend, threadId}. Order is the complete new head membership in §8.2.1 order. Upserts may arrive in any order. Check their relative rank using the ordered keys and verify the full order against the reconstructed rows before commit. Remove absent keys, apply only unique matching upserts, require every ordered key to resolve, and commit coverage, continuation, revision and cursor atomically. Discard later pages on revision change and repair the loaded range. This membership event requires neither Delta nor cancellation. Ordinary Delta and RPC_CANCEL retain their feature gates. On loss of authority purge affected data and reset before any further delivery. Never replay prior-grant history.
 
 ### 8.6 Commands and durable receipts
 
@@ -1150,7 +1171,7 @@ Expect Delta, epoch 7, seq 1, Keep(0) against one prior row and total 4294967295
 
 For two rows with thread ID `t`, the complete request key 5 and value are `05 a2 01 61 74 02 65 636f646578` for codex and `05 a2 01 61 74 02 66 636c61756465` for claude. Anchor each independently in both projections and resume each subscription. Expect distinct rows, cache entries, receipts and independently tracked cursors. With the same caller, scope, projection, order rule and two-row window, refresh revision A at revision B using the retained A baseline. Reversing the rows uses `[Keep(1), Keep(0)]` (`82 82 01 01 82 01 00`). A stale A continuation instead returns `0x0401`. Changing projection invalidates the baseline and requires a Page. Reject `05 61 74` and an unsupported list scope with `0x0404`. An absent well-formed anchor yields `0x0403`.
 
-With profile 1 v1, reject `{1:1,2:{1:"lens",2:"summary",3:{1:"inventory"}},4:50}` and its SUB_OPEN. With v2, require the same row and metadata validation for Page, Delta inserts and events. Reject a link with key 12 in this list. Accept it only in the corresponding exact summary. Reject summary fields under `compact` and keys 5 or 6 on history in both versions.
+With profile 1 v1, reject `{1:1,2:{1:"lens",2:"summary",3:{1:"inventory"}},4:50}` and its SUB_OPEN. With v4, test successful and failed selected verification, a detached link and rejection of verification subscriptions. With v3, test a rename on an empty inventory and omission of the name when negotiating down to v2. With v2, require the same row and metadata validation for Page, Delta inserts and events. Reject a link with key 12 in this list. Accept it only in the corresponding exact summary. Reject summary fields under `compact` and keys 5 or 6 on history in both versions.
 
 ### Vector 14 — Snapshot race, restart and closed events
 
@@ -1206,6 +1227,50 @@ Track eligible paths by owner and authenticated next-hop session. Select one pre
 **Realtime streams.** Require `CORE_STREAM_RELAY` on each link for Lane 2 `relay.pty` (PTY scope) or `relay.tcp` (TCP scope). Require profiles 10 and 11 respectively. Use the route above and params `{1: link_stream_id}`. IDs in `0x40000000..0x7fffffff` are reserved for relays. The low bit is 1 for the connection initiator and 0 for the responder. Each gateway pairs the incoming ID with a fresh outgoing ID. The success map `{1: owner_link_stream_id}` returns the final ID through the chain. Limit each session to 64 relay bindings. The setup budget starts at 5000 ms.
 
 Bind the returned ID to §8.8 control, source and final gateway. Forward bytes unchanged, rewriting only the link stream ID. Await downstream credit before releasing inbound credit. PTY_RESET, TCP_CLOSE, scope loss or disconnect retires the binding and signals the surviving leg. Drop late frames. Rebind a live shell only through a fresh authorized snapshot. Resources likewise use independent hop credit, ACKs and aborts with the §8.7 barrier.
+
+#### 11.3.1 Connect phone circuits
+
+A phone can share one Cloudflare Access protected connection to a paired gateway across its own inventory and multiple independently paired owners. Ordinary §11.3 forwarding terminates encryption at each hop. For private mobile access the gateway instead carries complete **encrypted PWF3 sessions**. The phone initiates the same native handshake with each target and validates the target's Connect key. Each target checks its own device pin. Existing inventory, history, subscription, reply and receipt methods run unchanged inside that session. Neither outer session may supply a caller namespace or author an inner operation.
+
+Both adjacent links MUST negotiate profile 13 v1. A peer without it retains direct operation. Only an authenticated phone admitted through Access can request a circuit. Forwarding is off by default per phone. Target advertising requires separate opt-in. The live, full federation peer link must permit relay, navigation and transcript reads. A gateway selects exactly one direct connected peer advertising the requested id and key. It checks that same link on return. A peer can terminate a circuit locally only. No arbitrary socket address, TCP grant, indirect destination or legacy fallback is supported.
+
+Lane 4 type 7, stream 1, flags zero carries a closed deterministic CBOR map. This frame type has its own channel numbers independent of PTY and TCP. Credit is charged on the outer stream as usual. Key 1 selects the following variants.
+
+| Kind | Direction | Remaining keys |
+|---|---|---|
+| 1 | Target to gateway, gateway to phone | 2 offers (complete replacement, at most one from a peer and 32 to a phone) |
+| 2 | Toward target | 2 channel, 3 Connect UUID, 4 pinned key, 5 grant ceiling |
+| 3 / 5 | Toward target / toward phone | 2 channel, 3 opaque bytes, 4 more (boolean) |
+| 4 / 6 | Toward target / toward phone | 2 channel to close |
+
+An offer has keys 1 Connect UUID, 2 base64url public key, 3 short name (at most 256 UTF-8 bytes), 4 grant ceiling, and optional 5 pairing nonce and 6 expiry in Unix milliseconds during a local invitation. A gateway cannot enroll a device. For a new routed pairing the eight hex digits compare the first four SHA-256 bytes of the UTF-8 string `PwrAgent pairing v3/<nonce>/<device key>/<owner key>` using unpadded base64url. Both users confirm the match on the two endpoints. An invitation never grants a read. Existing directly pinned keys must match exactly.
+
+Each leg allocates strictly increasing nonzero u32 channels. The gateway rewrites them and caps active circuits at 32 per phone and 64 per peer link. Transfer a single handshake or encrypted record (1–65559 bytes) in order, with at most one leading fragment of exactly 60000 bytes and one final fragment of 1–60000 bytes. The gateway sees routing, length and timing metadata. It cannot read enclosed thread data. Discard data after close. Close on withdrawal, loss of consent, link replacement or insufficient grants. The effective scope is the intersection of both links, gateway policy and target pin, limited to read (3) or read and reply (7). A new route requires a fresh owner session. Resolve a lost dispatch by the original owner's receipt only.
+
+#### 11.3.2 Trusted Connect dashboard (CONNECT v2)
+
+Negotiate independently on both links. Version 2 retains every v1 packet. Keep private circuits as the default. Explicitly explain that the selected gateway terminates phone encryption behind verified Cloudflare Access, can read requested content including forwarded replies, and may monitor summaries for 90 seconds after disconnect. Use existing pinned PWF3 Lite sessions only. Never enable disclosure from an offer, forwarding flag, old grant or fallback. Never open private circuits automatically to compensate for a failed trusted read.
+
+The phone has distinct keys per pairing. Request owner consent over the existing private authenticated owner session. Bind its authenticated device key to the chosen gateway Connect UUID and key, gateway-side device key, authenticated federation peer, local owner identity, grant revision, lifetime and allowed operations. Require local owner confirmation. Reject ambiguous mappings. Limit this projection to reading summaries, intersecting the enrolled device grant, the gateway ingress grant, forwarding and sharing policy, both federation directions and current owner authorization. Local gateway rows require the device's own local read grant. No inherited desktop authority. Neither dashboard scope nor monitoring authorizes history or dispatch. Preserve private identities and §8.6 receipts. Changing gateway or enrollment invalidates prior state.
+
+Use the existing encrypted Lane 4 CONNECT channel between direct peers for scoped owner monitoring. Version 2 adds these closed packet kinds (keys start at 2 after kind). Reject them on v1. Channels are link-local, never transferable.
+
+| Kind | Direction | Fields |
+|---|---|---|
+| 7 | Paired phone → owner | gateway Pin, gateway device key, enable boolean, requested mask (3 or 7), maximum lifetime days (0, 1, 7 or 30) |
+| 8 | Gateway → owner | channel, gateway Pin, gateway device key, owner Pin, limit 1–50, optional continuation |
+| 9 | Owner → gateway | channel, status (included, catching-up, removed, needs-update, not-responding), bounded CBOR inventory page bytes if authorized |
+| 10 | Gateway → owner | channel to release |
+| 11 | Owner → gateway | channel invalidated |
+| 12 | Gateway → adjacent owner | optional gateway Pin, omitted on withdrawal |
+
+Kind 7 takes the local pairing proof from the authenticated phone handshake on this owner's own session. Never accept a packet field naming the local phone. Disabling withdraws that mapping immediately. Zero lifetime means until removed. On approval, clamp mask and lifetime to the request and local policy and retain an absolute expiry. A send ceiling never grants a dashboard mutation. Resolve the gateway Pin against exactly one live kind 12 announcement. Record the actual authenticated federation ID and public key from that link. A changed or missing binding suspends access. An announcement alone cannot create a grant. Use fresh channels for subsequent reads. Kind 9 includes a page only for included or catching-up. Removed is terminal and has no content. A grant change invalidates the corresponding monitor even without a navigation change.
+
+Check the presenting peer against the approved binding before serving each page and on changes. Serialize delivery with credit. Keep responses below the 64 KiB frame limit. Invalidate on owner revision change, and close and purge on grant loss, pin replacement or withdrawal. Revalidate after any gap. Deduplicate equivalent paths and fail closed on conflicts. No transit. Do not log payloads.
+
+Use at most four concurrent upstream reads, 32 owners per view and eight retained views per gateway. Limit retained encoded state to 2 MiB per view including up to 128 replay records, 256 KiB and 90 seconds of history. Keep at most one event write in flight per view and reset on overflow. Coalesce invalidations before assigning sequence numbers. Reset for pruned, future, discontinuous or more expensive than snapshot replay. A current valid cursor needs only ACK. Recheck authority before reattachment, including during grace. Drop session authority on disconnect immediately. Only independently approved read monitoring may survive. Fence the 90-second expiry by attachment generation and release all mobile-only resources on expiry, eviction, revocation or shutdown.
+
+The comparison with T3 Code's `shell.ts`, `steadyShells.ts`, `ShellStream.ts` and mobile wakeups informs applied-sequence recovery, bounded replay and retained visible rows. Here the bounded merge lives at the gateway. Its epoch belongs to this view and never replaces an owner's own cursor.
 
 ### 11.4 Graph acceptance gate
 

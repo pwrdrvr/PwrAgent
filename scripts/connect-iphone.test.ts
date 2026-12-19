@@ -15,7 +15,9 @@ import { buildThreadIdentityKey } from "../packages/shared/src/contracts/navigat
 import { ConnectReads } from "../apps/desktop/src/main/federation/connect-reads";
 import { PhonePairing } from "../apps/desktop/src/main/federation/connect-pairing";
 import { Pwf3IdentityKeyStore } from "../apps/desktop/src/main/federation/pwf3-identity-key-store";
-import { createConnectRoute, federationSocketPath } from "../packages/federation/src/pwf3-transport/connect-host";
+import { ConnectBridge } from "../packages/federation/src/pwf3-transport/connect-bridge";
+import { Session } from "../packages/federation/src/pwf3-transport/session";
+import { createConnectRoute, federationSocketPath, phoneOptions } from "../packages/federation/src/pwf3-transport/connect-host";
 import { generateFederationIdentityKeyPair } from "../packages/federation/src/federation-identity";
 import { DurableTurnRequestService } from "../packages/owner-core/src/durable-turn-request-service";
 import { durableFederationCallerScope } from "../packages/shared/src/contracts/durable-turn-requests";
@@ -40,7 +42,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   const identity = Pwf3IdentityKeyStore.fromPem(id, generateFederationIdentityKeyPair().privateKeyPem);
   const pair = new PhonePairing();
   const qr = pair.begin();
-  const params = new URLSearchParams({ id, name: "Studio", host: "gateway.example.com",
+  const params = new URLSearchParams({ id, name: "Mac-Mini.local", host: "gateway.example.com",
     access: "oauth", team: "fixture.cloudflareaccess.com",
     key: Buffer.from(identity.key).toString("base64url"), nonce: qr.nonce, expires: String(qr.expires) });
   const secondIdentity = Pwf3IdentityKeyStore.fromPem(randomUUID(), generateFederationIdentityKeyPair().privateKeyPem);
@@ -90,6 +92,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   const rotationStarted = Promise.withResolvers<void>();
   const resumeRotation = Promise.withResolvers<void>();
   const service = new ConnectReads({
+    canonicalReview: async pr => pr,
+    ownerName: () => "Studio",
     index: async () => {
       listed = true;
       return { threads: [{
@@ -139,7 +143,47 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       },
     },
   });
+  const bridge = new ConnectBridge(), target = new ConnectBridge();
+  const remote = Pwf3IdentityKeyStore.fromPem(randomUUID(), generateFederationIdentityKeyPair().privateKeyPem);
+  const remoteKey = Buffer.from(remote.key).toString("base64url");
+  const remotePair = new PhonePairing(), invite = remotePair.begin();
+  let allowed: string | undefined;
+  const routed = new ConnectReads({
+    canonicalReview: async pr => pr, ownerName: () => "Build Box",
+    index: async () => ({ threads: [{ id: "a", title: "Prepare the release", source: "codex", updatedAt: Date.now(),
+      inbox: { inInbox: true }, summary: "The simulator checks passed." }] }),
+    read: async () => ({ replay: { messages: [{ id: "0", role: "assistant", text: "Read through Studio." }],
+      pagination: { hasPreviousPage: false } } }),
+  });
+  const local = {
+    pins: () => allowed ? [{ id: "device-" + allowed, key: Buffer.from(allowed, "base64url"), scopes: 3n }] : [],
+    pairing: () => !!remotePair.current,
+    observe: (peer: Parameters<PhonePairing["observe"]>[0]) => remotePair.observe(peer, remoteKey),
+    subscribe: () => () => {},
+  };
+  const ownerOptions = phoneOptions({ identity: remote, signal: lifetime.signal, origin: "null", handle: routed.handle, local }, local.pins);
+  target.activate({
+    owner: ownerOptions, forward: () => false,
+    offer: () => ({ id: remote.id, key: remoteKey, label: "Build Box", grant: 7,
+      ...remotePair.current ? { nonce: invite.nonce, expires: invite.expires } : {} }),
+  }, lifetime.signal);
+  bridge.activate({ owner: ownerOptions, forward: () => true, offer: () => undefined }, lifetime.signal);
+  const wire = (destination: () => Session) => ({
+    pause() {}, resume() {}, close() {},
+    write(bytes: Buffer, done: () => void) { queueMicrotask(() => { destination().receive(bytes); done(); }); },
+  });
+  const link = { features: 0x120n, profiles: new Map([[1, 1], [13, 1]]), scopes: 7n, receiveScopes: 7n,
+    now: () => performance.now(), async handle() { throw new Error("Unexpected call"); } };
+  const remotePin = { id: remote.id, key: remote.key, scopes: 7n };
+  const incoming: Session = new Session(wire(() => outgoing), {
+    ...link, identity: remote, pins: () => [{ id, key: identity.key, scopes: 7n }], ready: session => target.peer(session, () => 7),
+  });
+  const outgoing: Session = new Session(wire(() => incoming), {
+    ...link, identity, pins: () => [remotePin], ready: session => bridge.peer(session, () => 7),
+  }, remotePin);
+  t.after(() => { incoming.close(); outgoing.close(); });
   const route = createConnectRoute({
+    connected: bridge.phone,
     identity, signal: lifetime.signal, origin: "null", handle: service.handle, closed: service.closed,
     local: {
       pins: () => approved ? [{ id: "device-" + approved, key: Buffer.from(approved, "base64url"), scopes: 7n }] : [],
@@ -149,17 +193,28 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     },
   }, { hostname: "gateway.example.com", verify: async (_, token) => token === "edge-assertion" });
   // The read-only computer has the same backend and thread id.
+  const updatedAt = Date.now();
   const second = new ConnectReads({
+    canonicalReview: async pr => pr,
+    ownerName: () => "Office",
+    verify: async (_, pr) => ({
+      pr: { ...pr, state: "merged", lifecycleState: "merged", checkState: "passing" },
+      fetchedAt: Date.UTC(2026, 11, 19, 0, 15),
+    }),
     index: async () => ({
       threads: [
-        { id: "a", title: "Verify the checkout", source: "codex", updatedAt: Date.now(), inbox: { inInbox: true },
+        { id: "a", title: "Verify the checkout", source: "codex", updatedAt, inbox: { inInbox: true },
           checkoutProject: { label: "Workspace", key: "workspace" },
           prs: [{ provider: "gitlab.example.com", org: "mobile", repo: "ios", number: 16, title: "Refine checkout",
             url: "https://gitlab.example.com/mobile/ios/-/merge_requests/16",
             changedFiles: 3, additions: 43, deletions: 6, commitCount: 2, headSha: "1234567890abcdef".repeat(2) + "12345678",
             baseRefName: "main", headRefName: "checkout", state: "passing" }] },
         { id: "b", title: "Run the integration suite", source: "claude", threadStatus: "active",
-          inbox: { inInbox: false }, updatedAt: Date.now(), summary: "The first 12 tests passed." },
+          inbox: { inInbox: false }, updatedAt, summary: "The first 12 tests passed." },
+        // Recent threads give Office a second page outside Attention.
+        ...Array.from({ length: 49 }, (_, i) => ({
+          id: "recent-" + i, source: "codex" as const, title: "Recent thread " + i, updatedAt,
+        })),
       ],
       approvalRequestThreadKeys: new Set([buildThreadIdentityKey("codex", "a")]),
     }),
@@ -254,6 +309,11 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   proxy.on("upgrade", (request, socket, head) => {
     if (request.url?.startsWith("/test/")) {
       const event = request.url.slice(6);
+      // Keep the review on screen until simctl has captured it.
+      if (event === "review" || event === "locked" || event === "storage") capture(event);
+      if (event === "routes" || event === "add" || event === "federation") capture(event);
+      if (event === "activity") second.invalidate();
+      if (event === "paged") capture("paged");
       if (event === "switch-owner") {
         void rotationStarted.promise.then(() => socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
         return;
@@ -275,8 +335,14 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         assert.notEqual(key, approved);
         secondApproved = secondPair.consume(secondQr.nonce, key);
       }
+      if (event.startsWith("code/") && remotePair.current?.candidate) {
+        const { code, key } = remotePair.current.candidate;
+        assert.equal(event.slice(5), code);
+        assert.notEqual(key, approved);
+        allowed = remotePair.consume(invite.nonce, key);
+        target.refresh();
+      }
       if (event === "dashboard") capture("dashboard");
-      if (event === "review") capture("review");
       if (event === "sent") {
         capture("sent");
         approved = undefined;
@@ -354,32 +420,122 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   assert.ok(swift.includes(endpoint + federationSocketPath));
   assert.ok(!swift.includes("let browser = ASWebAuthenticationSession"));
   writeFileSync(join(app, "Access.swift"), swift);
+  // Simulate the OSStatus at the Keychain boundary only in the disposable
+  // target. Exercise the real Swift error mapping and WKWebView rejection.
+  const phone = readFileSync("apps/ios/PwrAgent.swift", "utf8")
+    .replace("enum Vault {", "enum Vault {\n  static var hostFailure: OSStatus? = errSecInteractionNotAllowed")
+    .replace("let status = SecItemCopyMatching(q as CFDictionary, &item)", `
+      let status = (name == "hosts" ? hostFailure : nil) ?? SecItemCopyMatching(q as CFDictionary, &item)
+      // After the explicit Retry, require one quiet retry on an active phone.
+      if name == "hosts" && hostFailure == errSecNotAvailable { hostFailure = nil }
+    `)
+    .replace("replyHandler(try Vault.handle(input), nil)", `
+      if input["action"] == "simulateUnlock" {
+        Vault.hostFailure = errSecDecode
+        NotificationCenter.default.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        replyHandler("", nil)
+        return
+      }
+      if input["action"] == "simulateRetry" {
+        Vault.hostFailure = errSecNotAvailable
+        replyHandler("", nil)
+        return
+      }
+      replyHandler(try Vault.handle(input), nil)
+    `);
+  assert.ok(phone.includes("? hostFailure : nil") && phone.includes("simulateUnlock") && phone.includes("simulateRetry"));
+  writeFileSync(join(app, "PwrAgent.swift"), phone);
   buildSync({ entryPoints: ["apps/ios/client.ts"], bundle: true, platform: "browser", target: "safari18",
     outfile: join(app, "Web/client.js"), banner: { js: `
       const RealSocket = WebSocket;
       window.WebSocket = class { constructor() { throw Error("Unexpected browser socket"); } };
       function notify(event) { new RealSocket("${endpoint}/test/" + event); }
-      window.onerror = (message, file, line) => notify("error/" + line + "/" + encodeURIComponent(message));
+      window.onerror = (_, file, line) => notify("error/" + line);
     ` }, footer: { js: `
       window.pairPhone("pwragent-mobile://pair?${params}");
-      let step = 0, sent = false, paired = false, readOnly = false, reviewed = false;
+      // Scene activation can race the initial Keychain read. A second
+      // read must still be locked until the explicit unlock notification.
+      window.storageAvailable();
+      let step = 0, sent = false, paired = false, readOnly = false, reviewed = false, capturing = false;
+      let unlocked = false, repeatedDecode = false, retried = false;
       setInterval(() => {
         const q = s => document.querySelector(s);
         const action = name => [...document.querySelectorAll("#receipt button")].find(b => b.textContent === name);
+        if (capturing) return;
+        if (!retried && /unlock/i.test(document.body.textContent)) return notify("error/unlock-instruction");
+        if (q("#main .primary")?.textContent === "Retry") {
+          const waiting = q("#main h1")?.textContent === "Waiting for device storage";
+          if (unlocked) {
+            if (retried) return notify("error/storage");
+            // The native notification can arrive after the bridge reply.
+            if (waiting) return;
+            if (q("#main h1")?.textContent !== "Couldn’t load your computers") return notify("error/decode");
+            if (!repeatedDecode) {
+              repeatedDecode = true;
+              capturing = true;
+              const gate = new RealSocket("${endpoint}/test/storage");
+              gate.onclose = () => { capturing = false; window.storageAvailable(); };
+              return;
+            }
+            const retry = q("#main .primary");
+            // Queue the transition on the same bridge just before the
+            // production click handler posts its read, without yielding.
+            retry.addEventListener("click", () => {
+              retried = true;
+              window.webkit.messageHandlers.phone.postMessage({ action: "simulateRetry" });
+            }, { capture: true, once: true });
+            retry.click();
+            return;
+          }
+          if (!waiting) return notify("error/locked");
+          capturing = true;
+          const gate = new RealSocket("${endpoint}/test/locked");
+          gate.onclose = async () => {
+            await window.webkit.messageHandlers.phone.postMessage({ action: "simulateUnlock" });
+            unlocked = true;
+            capturing = false;
+          };
+          return;
+        }
+        if (q("#main .primary") && !retried) return notify("error/missing-retry");
+        if (window.adding && q("#main .primary")?.textContent.startsWith("Ask")) {
+          capturing = true;
+          const gate = new RealSocket("${endpoint}/test/add");
+          gate.onclose = () => { capturing = false; q("#main .primary").click(); };
+          return;
+        }
         if (q("#main .primary")) q("#main .primary").click();
         if (q("code")) notify("code/" + q("code").textContent);
+        if (window.adding && q("#available-owners button")) {
+          capturing = true;
+          const gate = new RealSocket("${endpoint}/test/routes");
+          gate.onclose = () => { capturing = false; q("#available-owners button").click(); };
+          return;
+        }
+        if (q("article")?.textContent.includes("Read through Studio")) {
+          if (!q("footer").hidden) return notify("error/routed-grant");
+          window.routed = true;
+          q("#back").click();
+          return;
+        }
         if (q(".review")) {
-          if (q("#status").textContent !== "Reading review…") q(".review").click();
+          if (!reviewed) q(".review").click();
           return;
         }
         if (q("#title").textContent === "Review" && !reviewed) {
+          if (q("#status").textContent.includes("Checking with")) return;
           if (!q("#main").textContent.includes("gitlab.example.com/mobile/ios !16")
+            || !q("#main").textContent.includes("Last checked")
+            || !q("#main").textContent.includes("merged")
             || !q("#main").textContent.includes("passing")) return notify("error/review");
-          reviewed = true; notify("review");
+          capturing = true;
+          const gate = new RealSocket("${endpoint}/test/review");
+          gate.onclose = () => { reviewed = true; capturing = false; };
           return;
         }
         if (q("#title").textContent === "Review") {
           q("#back").click();
+          if (!q(".review")?.textContent.includes("merged")) return notify("error/review-list");
           q("#tabs button").click();
           return;
         }
@@ -388,16 +544,58 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
             paired = true;
             const gate = new RealSocket("${endpoint}/test/switch-owner");
             gate.onclose = () => window.pairPhone("pwragent-mobile://pair?${secondParams}");
-            q("#refresh").click();
+            // Opening a thread starts a new connection. Dashboard refresh
+            // now keeps the authenticated socket and cannot trigger rotation.
+            q(".thread").click();
             return;
           }
           const rows = [...document.querySelectorAll(".thread")];
-          if (rows.length !== 3) return;
+          if (readOnly && !window.adding) {
+            window.adding = true;
+            q("#tabs button:last-child").click();
+            return;
+          }
+          if (rows.length !== (window.adding ? 4 : 3)) return;
+          if (window.adding && !window.routed) {
+            const target = rows.find(row => row.textContent.includes("Build Box"));
+            if (!target || q("#status").textContent !== "3 computers live") return notify("error/routing");
+            capturing = true;
+            const gate = new RealSocket("${endpoint}/test/federation");
+            gate.onclose = () => { capturing = false; target.click(); };
+            return;
+          }
           const office = rows.find(row => row.textContent.includes("Office"));
           const studio = rows.find(row => row.textContent.includes("Studio"));
           if (!studio || !office) return notify("error/owner-collision");
           if (!window.dashboardSeen) { window.dashboardSeen = true; notify("dashboard"); return; }
-          if (!reviewed) { q("#tabs button:nth-child(3)").click(); return; }
+          if (!window.paging) {
+            window.paging = true;
+            q("#main > button:last-child").click();
+            return;
+          }
+          if (!window.invalidated) {
+            if (q("#main").textContent.includes("Loading") || q("#main").textContent.includes("More threads")) return;
+            window.invalidated = true;
+            notify("activity");
+            return;
+          }
+          if (!window.refreshed) {
+            const recover = q(".recovery button");
+            if (!recover) return;
+            if (!q("#main").textContent.includes("Office has new activity")
+              || q("#status").textContent !== "2 computers live"
+              || recover.getBoundingClientRect().height < 44) return notify("error/freshness");
+            capturing = true;
+            const gate = new RealSocket("${endpoint}/test/paged");
+            gate.onclose = () => { window.refreshed = true; capturing = false; recover.click(); };
+            return;
+          }
+          if (!reviewed) {
+            if (q(".recovery button:disabled")) return;
+            if (q(".recovery") || q("#main").textContent.includes("More threads")) return notify("error/range");
+            q("#tabs button:nth-child(3)").click();
+            return;
+          }
           (readOnly ? studio : office).click();
         }
         if (!readOnly && q("article")?.textContent.includes("Read-only office")) {
@@ -469,9 +667,12 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     sim("terminate", device, bundleId);
     raw.close();
   }
+  assert.ok(seen.has("locked"));
+  assert.ok(seen.has("storage"));
   assert.ok(origins >= 3);
   assert.equal(refused, 1);
   assert.equal(signIns, 3);
+  assert.ok(allowed);
   assert.ok(refreshes >= 2);
   assert.equal(sends, 1);
   assert.equal(missing, 1);
