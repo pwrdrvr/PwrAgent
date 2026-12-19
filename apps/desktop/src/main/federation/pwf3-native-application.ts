@@ -214,6 +214,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
             if (rechecking || onward || call.method === "domain.read") return caller;
             // The last hop can narrow a route grant, never restore an upstream bit.
             const effective = grants & (route?.effectiveScopeMask ?? grants);
+            const dispatchGrants = call.method === "command.dispatch" ? required : 0n;
             const full = current.direct.includes("turn_control") && current.caps.includes("turn_control");
             const factory = callerNamespace === FACTORY_ADMISSION_CALLER_SCOPE
               && call.request.tag === "turn.start" && call.request.target.factoryAdmission;
@@ -225,14 +226,17 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
             });
             return {
               ...caller, threadAuthority: authority,
-              currentCapabilities() {
-                // Recheck this exact path before executing accepted work. A
-                // replacement session cannot lend the original caller rights.
+              currentAccess() {
+                // Keep the exact ingress and never widen the admitted route.
+                // The in-flight lookup pins all grants above. Later receipt reads
+                // check the saved command's requirements against this live mask.
                 const live = access(link, path, target, reviewed);
-                if (!live || (required & ~live.grants)
-                  || (full && (effective & Pwf3GrantScope.SCOPE_THREAD_OPERATE)
-                    && (!(live.grants & Pwf3GrantScope.SCOPE_THREAD_OPERATE) || !live.direct.includes("turn_control")))) return [];
-                return live.caps;
+                if (!live || live.onward !== onward) return;
+                const remaining = effective & live.grants;
+                if (dispatchGrants & ~remaining) return;
+                const lostThreadAccess = full && (effective & Pwf3GrantScope.SCOPE_THREAD_OPERATE)
+                  && (!(remaining & Pwf3GrantScope.SCOPE_THREAD_OPERATE) || !live.direct.includes("turn_control"));
+                return { caps: live.caps, grants: remaining, threadAuthority: lostThreadAccess ? undefined : authority };
               },
             };
           },

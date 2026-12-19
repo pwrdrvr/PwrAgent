@@ -49,6 +49,12 @@ export type FederationRouterConnection = {
   ) => Promise<void>;
 };
 
+/** Local hooks run inside the owner's deduplicated creation operation. */
+export interface FederationThreadCreation {
+  authorizeParent(backend: string, threadId: string): void;
+  onThreadMaterialized(thread: { backend: string; threadId: string }): void;
+}
+
 export type FederationRequestHandler = (
   envelope: FederationRequestEnvelope,
   /**
@@ -59,6 +65,7 @@ export type FederationRequestHandler = (
    * peer-asserted.
    */
   sourcePeerId?: FederationInstanceId,
+  creation?: FederationThreadCreation,
 ) => Promise<unknown> | unknown;
 
 /**
@@ -100,7 +107,7 @@ export class FederationRouter {
       isDraining?: () => boolean;
       methodCapabilities?: Record<string, FederationCapability>;
       authorizeRequest?: (request: FederationRequestEnvelope, peer: string, capability?: FederationCapability)
-        => ((result: unknown) => void) | undefined;
+        => ((result: unknown) => void) | FederationThreadCreation | undefined;
       additionalRequiredCapabilities?: (
         envelope: FederationRequestEnvelope,
       ) => readonly FederationCapability[];
@@ -418,11 +425,13 @@ export class FederationRouter {
     }
 
     try {
-      const complete = params.sourcePeerId ? this.options.authorizeRequest?.(
+      const admission = params.sourcePeerId ? this.options.authorizeRequest?.(
         params.envelope, params.sourcePeerId, this.options.methodCapabilities?.[params.envelope.method],
       ) : undefined;
-      const result = await handler(params.envelope, params.sourcePeerId);
-      complete?.(result);
+      const result = typeof admission === "object"
+        ? await handler(params.envelope, params.sourcePeerId, admission)
+        : await handler(params.envelope, params.sourcePeerId);
+      if (typeof admission === "function") admission(result);
       const response: FederationResponseEnvelope = {
         id: `${params.envelope.id}:response`,
         kind: "response",

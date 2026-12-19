@@ -18,7 +18,11 @@ type Method<K extends string> = K extends `${infer Domain}.${infer Action}` ? `$
 
 export interface OwnerContext extends CommandCaller {
   readonly threadAuthority?: ThreadAuthority;
-  currentCapabilities?(): readonly FederationCapability[];
+  currentAccess?(): {
+    caps: readonly FederationCapability[];
+    grants: bigint;
+    threadAuthority?: ThreadAuthority;
+  } | undefined;
   role: PeerRole;
 }
 

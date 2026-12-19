@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { linkSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
+import type { FederationThreadCreation } from "@pwragent/federation/federation-router";
 import type { ThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import { THREAD_HANDOFF_METHODS } from "@pwragent/federation/thread-instance-handoff-service";
 import { guardOrigins, hasOriginField } from "./pwf3-thread-authority";
@@ -126,17 +127,23 @@ export class ThreadOrigins {
     if (authority.creationOrigin !== undefined) this.persist(this.key(backend, threadId), authority.creationOrigin);
   }
 
-  guardCreation(authority: ThreadAuthority, backend: string, input: Parent, sourceId?: string, launchpad?: Parent) {
-    if (sourceId === undefined && !input.parentThreadId && !launchpad?.parentThreadId) return;
+  guardCreation(authority: ThreadAuthority, backend: string, input: Parent, sourceId?: string) {
+    if (sourceId === undefined && !input.parentThreadId) return;
     guardOrigins(authority, () => {
       const origins: Array<string | undefined> = [];
       if (sourceId !== undefined) origins.push(sourceId ? this.get(backend, sourceId) : undefined);
-      for (const parent of [input, launchpad]) {
-        if (!parent?.parentThreadId) continue;
-        origins.push(this.get(parent.parentThreadBackend ?? parent.parentBackend ?? backend, parent.parentThreadId));
-      }
+      if (input.parentThreadId) origins.push(this.get(input.parentThreadBackend ?? input.parentBackend ?? backend, input.parentThreadId));
       return origins;
     });
+  }
+
+  // The owner resolves the draft and invokes both hooks inside the operation.
+  // A retry only receives the original promise, even when no stamp was needed.
+  launchpad(authority: ThreadAuthority): FederationThreadCreation {
+    return {
+      authorizeParent: (backend, id) => guardOrigins(authority, () => [this.get(backend, id)]),
+      onThreadMaterialized: thread => this.created(authority, thread.backend, thread.threadId),
+    };
   }
 
   private persist(key: string, owner: string) {
@@ -159,21 +166,25 @@ export class ThreadOrigins {
     this.peers.set(key, owner);
   }
 
-  authorize(bridge: Pwf3NavigationBridge, request: FederationRequestEnvelope, capability?: string, verifiedOrigin?: string) {
+  authorize(bridge: Pick<Pwf3NavigationBridge, "authority">, request: FederationRequestEnvelope, capability?: string, verifiedOrigin?: string) {
     if (!request.params || typeof request.params !== "object") return;
     const patch = request.params as Record<string, unknown>;
     if (hasOriginField(patch)) throw new Error("Origin is owner assigned");
     const launchpad = request.method === "backend.materializeDirectoryLaunchpad"
       && patch.launchpad && typeof patch.launchpad === "object" ? patch.launchpad as Record<string, unknown> : undefined;
     if (launchpad && hasOriginField(launchpad)) throw new Error("Origin is owner assigned");
-    const backend = typeof patch.backend === "string" ? patch.backend
-      : typeof launchpad?.backend === "string" ? launchpad.backend : "codex";
+    if (request.method === "backend.materializeDirectoryLaunchpad") {
+      const authority = bridge.authority(request.sourceInstanceId, verifiedOrigin);
+      if (launchpad && typeof launchpad.backend === "string") this.guardCreation(authority, launchpad.backend, launchpad);
+      return this.launchpad(authority);
+    }
+    const backend = typeof patch.backend === "string" ? patch.backend : "codex";
     if (request.method === "backend.startThread" || request.method === "backend.forkThread"
-      || request.method === "backend.materializeDirectoryLaunchpad" || request.method === THREAD_HANDOFF_METHODS.import) {
+      || request.method === THREAD_HANDOFF_METHODS.import) {
       const authority = bridge.authority(request.sourceInstanceId, verifiedOrigin);
       const source = request.method === "backend.forkThread"
         ? typeof patch.sourceThreadId === "string" ? patch.sourceThreadId : "" : undefined;
-      this.guardCreation(authority, backend, patch, source, launchpad);
+      this.guardCreation(authority, backend, patch, source);
       return (result: unknown) => {
         if (!result || typeof result !== "object" || !("threadId" in result) || typeof result.threadId !== "string") {
           throw new Error("Missing created thread identity");

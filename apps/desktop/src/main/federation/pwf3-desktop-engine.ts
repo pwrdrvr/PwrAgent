@@ -287,7 +287,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const leaseTarget = new AsyncLocalStorage<string>();
   let acknowledge: ReturnType<typeof createDesktopPlatformHandlers>["acknowledgePty"];
   function dispatcher() {
-    const ports = platformServices(host, terminals.ports, leaseTarget, (caller, thread, text, refs) =>
+    const ports = platformServices(host, app.origins, terminals.ports, leaseTarget, (caller, thread, text, refs) =>
       refs.every(ref => ref.purpose === "threadFile") ? inbox(caller, thread, text, refs) : turn(caller, thread, text, refs),
     async ({ ref, ...destination }, caller) => {
       if (!host.permissions().filePush) return false;
@@ -414,7 +414,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if (request.tag.startsWith("pty.") && !host.permissions().remoteShells) return false;
         if (request.tag.startsWith("tcp.") && !host.permissions().portForwarding) return false;
         if (request.tag.startsWith("handoff.")) {
-          if (context.callerNamespace || !desktop.handoff() || !caps.includes("turn_control") || !caps.includes("environment_actions")
+          if ((request.tag === "handoff.import" && !context.threadAuthority)
+            || context.callerNamespace || !desktop.handoff() || !caps.includes("turn_control") || !caps.includes("environment_actions")
             || (request.tag !== "handoff.send" && !filePushEnabled(context.authenticatedOrigin, caps))) return false;
         }
         if (request.tag === "file.push" && !filePushEnabled(context.authenticatedOrigin, caps)) return false;
@@ -440,7 +441,12 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             || (launchpad?.parentThreadInstanceId && launchpad.parentThreadInstanceId !== viewer)
             || (launchpad?.directoryPath && !checkHostFilePathSafety(launchpad.directoryPath).ok)) return false;
           if (!authority) return false;
-          app.origins.guardCreation(authority, launchpad?.backend ?? "codex", request.typedInput, undefined, launchpad);
+          // Keep checking explicit draft references, even when the outer request
+          // overrides one. The owner checks the final pair after loading defaults.
+          if (launchpad) app.origins.guardCreation(authority, launchpad.backend, launchpad);
+          if (request.typedInput.parentThreadId && (launchpad || request.typedInput.parentThreadBackend)) {
+            app.origins.guardCreation(authority, launchpad?.backend ?? "codex", request.typedInput);
+          }
         }
         if ((request.tag === "thread.create" || request.tag === "thread.fork") && "typedInput" in request) {
           const input = request.typedInput;
@@ -1355,7 +1361,7 @@ function handoffService(desktop: Services, input: { automatedInitiator?: boolean
   return service;
 }
 
-function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"],
+function platformServices(host: DesktopHost, origins: Application["origins"], pty: DesktopPlatformServices["pty"],
   leaseTarget: AsyncLocalStorage<string>, input: DesktopServices["input"],
   upload: DesktopPlatformServices["messaging"]["upload"]): DesktopPlatformServices {
   const { desktop } = host;
@@ -1421,6 +1427,7 @@ function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"]
     workspace: { launchpad: unsupported, remove: unsupported, archive: unsupported, seen: unsupported,
       settle: unsupported, ensure: unsupported, attach: unsupported, detach: unsupported,
       async materialize({ dirId, launchpad, input, messageOrigin, resolveInput, clearDeveloperInstructions, collaborationMode, ...settings }, caller) {
+        if (!caller.threadAuthority) throw new CommandError(E.ERR_SCOPE_DENIED);
         const { clearSkillProfile, ...draft } = launchpad ?? {};
         const sourceInstanceId = caller.authenticatedOrigin;
         const text = input === undefined ? undefined : [{ type: "text" as const, text: input }];
@@ -1439,6 +1446,7 @@ function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"]
             ...(clearSkillProfile && { codexSkillProfileId: null }),
           },
         }, {
+          ...origins.launchpad(caller.threadAuthority),
           sourceInstanceId, messageOrigin, resolveInput: resolveInput ?? (text && (async () => text)),
           turnInputSource: federationTurnInputSource(sourceInstanceId, messageOrigin, true),
         });

@@ -692,6 +692,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     const start = { id: "create", protocolVersion: 1, kind: "request" as const, sourceInstanceId: "client_one",
       method: "backend.startThread", params: { backend: "codex" }, createdAt: Date.now() };
     const created = gateway.application.origins.authorize(owner, start, "turn_control")!;
+    if (typeof created !== "function") throw new Error("Expected a creation completion");
     created({ backend: "codex", threadId: "created" });
     const recovered = new ThreadOrigins(join(mocks.profile, "state/pwf3/thread-origins"));
     const mutation = { ...start, method: "backend.renameThread", params: { backend: "codex", threadId: "created" } };

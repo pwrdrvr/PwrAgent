@@ -302,7 +302,7 @@ it("projects the workflow elicitation message within the operator body budget", 
   expect(Buffer.byteLength(items[0]!.text)).toBeLessThanOrEqual(32768);
 });
 
-it("defers launchpad bytes until owner registration and stamps the resulting thread", async () => {
+it("defers launchpad bytes and origin recording to the registered owner operation", async () => {
   const threadAuthority = decideThreadAuthority({ actor: "alice", directAdmin: false, fullThreadAccess: false, canOperate: true });
   const recordCreation = vi.fn();
   const launchpadInput = vi.fn().mockResolvedValue([{ type: "text", text: "go" }]);
@@ -320,7 +320,8 @@ it("defers launchpad bytes until owner registration and stamps the resulting thr
     resources, input: "go", messageOrigin: { kind: "agent", sourceThread: thread },
   }, { ...caller, threadAuthority }, work)).resolves.toMatchObject({ result: thread });
   expect(launchpadInput).toHaveBeenCalledExactlyOnceWith({ ...caller, threadAuthority, ...work }, "p", "go", resources);
-  expect(recordCreation).toHaveBeenCalledExactlyOnceWith(threadAuthority, thread);
+  expect(materialize).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ threadAuthority }));
+  expect(recordCreation).not.toHaveBeenCalled();
 });
 
 it("gates PTY acknowledgements and rename by viewer, session, lease and bound stream", async () => {

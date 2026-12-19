@@ -845,7 +845,10 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   const target = read ? request.selector : request.target;
   const mask = read ? queries[request.tag].mask : commands[request.tag].mask;
   const capability = read ? queryBindings[request.tag][1] : commandBindings[request.tag][1];
-  const caps = context.currentCapabilities?.() ?? options.capabilities(viewer);
+  const live = context.currentAccess?.();
+  if (context.currentAccess && !live) deny();
+  if (live) context = { ...context, grants: context.grants & live.grants, threadAuthority: live.threadAuthority };
+  const caps = live?.caps ?? options.capabilities(viewer);
   if (("owner" in request && request.owner !== options.owner)
     || !viewer || viewer === options.owner || (mask & ~context.grants)
     || ("owner" in target && target.owner !== options.owner)
@@ -871,6 +874,7 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
         || "sandbox" in input.launchpad || "approvalPolicy" in input.launchpad)))
       && !options.allowExecutionOverrides?.(context, request, caps)) deny();
   }
+  return context;
 }
 
 function unsupported(): never {
@@ -1011,7 +1015,7 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
     override async dispatch(request: Dispatch, context: OwnerContext) {
       check(options, context, request);
       if (!writes[commandBindings[request.tag][0]]) unsupported();
-      if ((request.tag === "thread.create" || request.tag === "thread.fork" || request.tag === "launchpad.materialize" || request.tag === "handoff.import")
+      if ((request.tag === "thread.create" || request.tag === "thread.fork" || request.tag === "handoff.import")
         && (!options.recordCreation || !context.threadAuthority)) unsupported();
       if (request.tag === "file.push" && (request.typedInput.ref.owner !== options.owner
         || request.typedInput.ref.purpose !== "filePush")) deny();
@@ -1034,8 +1038,9 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
       // Admission is asynchronous. Revalidate the stored copy immediately
       // before execution, including all target-specific revision checks.
       return this.receipts.dispatch(context, request, (work, command) => {
+        let admitted: OwnerContext;
         try {
-          check(options, context, command);
+          admitted = check(options, context, command);
         } catch {
           return Promise.resolve(failed);
         }
@@ -1048,14 +1053,13 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
         // Only widen at the correlated table lookup, as in DomainDispatcher.
         const handle = commandHandlers[command.tag] as (services: OwnerCommands, input: Dispatch,
           caller: OwnerContext, work: CommandWork) => Promise<CommandProgress>;
-        const caller = { ...context, requestId: command.requestId };
+        const caller = { ...admitted, requestId: command.requestId };
         return handle(actions, command, caller, work);
       });
     }
 
     override receipt(request: Lookup, context: OwnerContext) {
-      check(options, context, request);
-      return super.receipt(request, context);
+      return super.receipt(request, check(options, context, request));
     }
   }
 

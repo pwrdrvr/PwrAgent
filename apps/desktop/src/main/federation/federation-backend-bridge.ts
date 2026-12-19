@@ -2782,7 +2782,7 @@ export function registerFederationBackendHandlers(params: {
   }
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.materializeDirectoryLaunchpad,
-    async (envelope) => {
+    async (envelope, _peer, creation) => {
       const {
         messageOrigin: claimedMessageOrigin,
         input: wireInput,
@@ -2802,6 +2802,7 @@ export function registerFederationBackendHandlers(params: {
           ...(input ? { input } : {}),
         },
         {
+          ...creation,
           ...(wireInput ? { resolveInput: () => resolveFederationTurnInput(
             params.resolveTurnInput,
             wireInput,

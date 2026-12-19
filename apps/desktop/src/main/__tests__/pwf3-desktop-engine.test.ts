@@ -3,6 +3,9 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
+import type { FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
+import { FederationRouter } from "@pwragent/federation/federation-router";
+import { THREAD_HANDOFF_METHODS } from "@pwragent/federation/thread-instance-handoff-service";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import * as navigation from "../app-server/navigation-query-source";
 import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
@@ -251,6 +254,19 @@ it.each([false, true])("credits ordered live PTY output only on its original bin
   expect(owner.ack).toHaveBeenCalledTimes(2);
   await control.ack({ sessionId, bytes: 4 });
   expect(owner.ack).toHaveBeenCalledTimes(2);
+});
+
+it.each([false, true])("keeps an admitted PTY command when only thread access narrows (gateway %s)", async routed => {
+  const { owner, control, scope } = await terminalFixture(routed);
+  const store = owner.desktop.store!;
+  const write = store.write.bind(store);
+  const accepted = vi.spyOn(store, "write").mockImplementationOnce((key, saved) => {
+    write(key, saved);
+    owner.caps.splice(owner.caps.indexOf("turn_control"), 1);
+  });
+  await control.rename!({ sessionId: scope.sessionId, name: "retained" });
+  expect(accepted.mock.calls[0][1].receipt.state).toBe("accepted");
+  expect(owner.pty.rename).toHaveBeenCalledOnce();
 });
 
 it("lists live terminal output and Lane 4 geometry", async () => {
@@ -571,6 +587,36 @@ it.each([false, true])("publishes each queued receipt transition once (yield bet
   expect(failed).not.toHaveBeenCalled();
 });
 
+it.each([false, true])("keeps a queued receipt live only while its own grants hold (gateway %s)", async routed => {
+  const { owner, client, backend } = await network(routed, true);
+  const admission = await backend.startTurn({ ...thread, queueEntryId: "watch", input: [{ type: "text", text: "hold" }] });
+  const observed: string[] = [];
+  const failed = vi.fn();
+  const sub = client.subscribeCommand({ owner: "owner", tag: "turn.start", target: thread, requestId: "watch" },
+    receipt => observed.push(receipt.state), failed);
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  const advance = async (status: "started" | "terminal") => {
+    for (const listener of owner.listeners) {
+      await listener({ backend: "codex", notification: { method: "thread/turnQueue/updated", params: {
+        threadId: "t", origin: "manual", queueEntryId: admission.queueEntryId!, status, turnId: "watch-turn",
+        ...(status === "terminal" && { terminalStatus: "turn/completed" }),
+      } } });
+    }
+    await flush();
+  };
+  await sub.resume();
+  await flush();
+  expect(sub.current?.state.state).toBe("accepted");
+  owner.permissions.filePull = false;
+  await advance("started");
+  expect(observed).toEqual(["dispatched"]);
+  expect(failed).not.toHaveBeenCalled();
+  owner.caps.splice(owner.caps.indexOf("turn_control"), 1);
+  await advance("terminal");
+  expect(observed).toEqual(["dispatched"]);
+  sub.suspend();
+});
+
 it("starts a fresh feed after visibility loss detached its producer on the same session", async () => {
   const { owner, client } = await network(true);
   const snapshot = async () => {
@@ -706,6 +752,60 @@ it.each([false, true])("fences full-peer creations after the originating grant n
   expect(legacy).not.toHaveBeenCalled();
 });
 
+async function deliveredRequest({ owner, last }: Awaited<ReturnType<typeof network>>, method: string, params: object) {
+  const delivered = Promise.withResolvers<FederationRequestEnvelope>();
+  owner.receiveEnvelope.mockImplementationOnce(envelope => {
+    if (envelope.kind === "request") delivered.resolve(envelope);
+    else delivered.reject(new Error("Expected request"));
+  });
+  last.transport.sendEnvelope({
+    kind: "request", method, protocolVersion: 1, id: method, sourceInstanceId: "viewer",
+    targetInstanceId: "owner", createdAt: Date.now(), params,
+  });
+  return delivered.promise;
+}
+
+it("rejects a held envelope after replacing its receiving session with another full session", async () => {
+  const graph = await network(false);
+  const { owner, last, reconnect } = graph;
+  const held = await deliveredRequest(graph, "backend.startThread", { backend: "codex" });
+  last.client.close();
+  last.server.close();
+  const fresh = await deliveredRequest({ ...graph, last: await reconnect() }, held.method, held.params as object);
+  expect(owner.engine.authorizeEnvelope(fresh, "viewer", "turn_control")).toBeTypeOf("function");
+  expect(() => owner.engine.authorizeEnvelope(held, "viewer", "turn_control")).toThrow("Invalid request session");
+});
+
+it("checks compatibility handoff sources before dispatch and retains a restricted import across reload", async () => {
+  const graph = await network(false);
+  const { owner, last, root } = graph;
+  last.pin.scopes = last.server.receiveScopes & ~Pwf3GrantScope.SCOPE_THREAD_OPERATE;
+  last.server.refresh();
+  const router = new FederationRouter({
+    localInstanceId: "owner", authorizeRequest: owner.engine.authorizeEnvelope,
+    methodCapabilities: { [THREAD_HANDOFF_METHODS.send]: "thread_handoff", [THREAD_HANDOFF_METHODS.import]: "thread_handoff" },
+  });
+  router.registerConnection({ peerId: "viewer", capabilities: ["thread_handoff"], sendEnvelope() {} });
+  const send = vi.fn();
+  const receive = vi.fn(() => ({ backend: "claude", threadId: "imported" }));
+  router.registerHandler(THREAD_HANDOFF_METHODS.send, send);
+  router.registerHandler(THREAD_HANDOFF_METHODS.import, receive);
+  const route = async (method: string, params: object) => router.routeEnvelope({
+    envelope: await deliveredRequest(graph, method, params), sourcePeerId: "viewer",
+  });
+  await expect(route(THREAD_HANDOFF_METHODS.send, { sourceBackend: "claude", sourceThreadId: "t" }))
+    .resolves.toMatchObject({ status: "rejected", message: "Thread origin mismatch" });
+  expect(send).not.toHaveBeenCalled();
+  await expect(route(THREAD_HANDOFF_METHODS.send, { sourceBackend: "codex", sourceThreadId: "t" }))
+    .resolves.toMatchObject({ status: "handled" });
+  expect(send).toHaveBeenCalledOnce();
+  await expect(route(THREAD_HANDOFF_METHODS.import, { handoffId: "incoming" })).resolves.toMatchObject({ status: "handled" });
+  expect(receive).toHaveBeenCalledOnce();
+  const recovered = new ThreadOrigins(join(root, "owner"));
+  expect(recovered.get("claude", "imported")).toBe("viewer");
+  expect(recovered.get("codex", "imported")).toBeUndefined();
+});
+
 it.each([false, true])("matches native and compatibility creation with verified inheritance %s", async inherited => {
   const { owner, last, backend, legacy, root } = await network(true);
   if (inherited) owner.inheritedOrigin.mockImplementation((actor, via) => via === "gateway" ? actor : undefined);
@@ -720,8 +820,8 @@ it.each([false, true])("matches native and compatibility creation with verified 
     try {
       if (envelope.kind !== "request") throw new Error("Expected request");
       const complete = owner.engine.authorizeEnvelope(envelope, "gateway", "turn_control");
-      expect(complete).toBeTypeOf("function");
-      complete!({ backend: "codex", threadId: "compatibility" });
+      if (typeof complete !== "function") throw new Error("Expected a creation completion");
+      complete({ backend: "codex", threadId: "compatibility" });
       delivered.resolve();
     } catch (error) {
       delivered.reject(error);

@@ -849,7 +849,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     async launchpadMaterialize({ dirId }, { resources, messageOrigin, ...settings }, c, w) {
       const caller = { ...c, ...w };
       const resolve = d.launchpadInput?.bind(d);
-      if (!d.recordCreation || !c.threadAuthority || (resources?.length && !resolve)) return failed;
+      if (!c.threadAuthority || (resources?.length && !resolve)) return failed;
       // Register the operation before resolving its single-use attachments.
       const created = await workspace.materialize({
         ...settings, dirId,
@@ -857,7 +857,6 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
         ...(resources?.length && resolve && { resolveInput: () => resolve(caller, dirId, settings.input ?? "", resources) }),
       }, caller);
       if (!created) return failed;
-      d.recordCreation(c.threadAuthority, local(created));
       return { ...completed, result: created };
     },
     launchpadManage: (t, i, c, w) => confirm(workspace.manage({ ...t, ...i }, { ...c, ...w })),
