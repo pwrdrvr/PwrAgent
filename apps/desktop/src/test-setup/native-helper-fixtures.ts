@@ -29,6 +29,7 @@ const consumers = {
     "git-runtime.test.ts",
     "git-working-state-service.test.ts",
     "git-workspace-handoff-service.test.ts",
+    "gitlab-stack-publish.test.ts",
     "maintenance-workspace-git.property.test.ts",
     "sidebar-checkout-launch-storm.property.test.ts",
     "stack-reader.property.test.ts",
