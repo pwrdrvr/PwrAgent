@@ -235,15 +235,72 @@ const baseListScope = tagged("kind", 1, [
 ]);
 const reviewKey = row({ provider: id, org: id, repo: id, number: integer(1, 0xffffffff) });
 const reviewObservation = row({ observedAtMs: integer(1, 8640000000000000) });
+const connectOwner = refine(text(36), "Connect UUID",
+  v => /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(v));
+// The last base64url digit of a 32-byte key carries four bits. Reject
+// alternative spellings before comparing pins or binding a device.
+export const dashboardPublicKey = refine(text(43), "Connect key",
+  value => /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value));
+export const dashboardPin = row({ owner: connectOwner, key: dashboardPublicKey });
+export const dashboardScope = row({
+  kind: lit("gateway"), projection: lit("summary"),
+  targets: refine(array(dashboardPin, 32, 1), "canonical pins", pins =>
+    pins.every((pin, i) => !i || pins[i - 1]!.owner < pin.owner)
+    && new Set(pins.map(pin => pin.key)).size === pins.length),
+});
+export type DashboardScope = Infer<typeof dashboardScope>;
 const listScope = union(baseListScope,
   row({ kind: lit("lens"), projection: lit("summary"), selector: row({ lensId: lit("inventory") }) }),
   row({ kind: lit("exact"), projection: lit("summary"), selector: threadKey, verify: opt(reviewKey) }),
+  dashboardScope,
 );
 const inventoryLinkRow = refine(inventoryRow, "list links omit review details", item =>
   !item.reviews || item.reviews.every(pr => pr.baseRefName === undefined && pr.headRefName === undefined
     && pr.headSha === undefined && pr.baseSha === undefined && pr.allowedMergeMethods === undefined
     && pr.mergeQueueKind === undefined && pr.mergeQueueRemovedReason === undefined && pr.mergeQueuePosition === undefined
     && pr.changedFiles === undefined && pr.commitCount === undefined && pr.additions === undefined && pr.deletions === undefined));
+const dashboardKey = row({ owner: connectOwner, backend: id, threadId: id });
+export const dashboardItem = row({ owner: connectOwner, summary: inventoryLinkRow });
+export type DashboardItem = Infer<typeof dashboardItem>;
+export const dashboardMetadata = row({
+  coverage: array(row({
+    owner: connectOwner, state: one("included", "catching-up", "not-responding", "needs-update"),
+  }), 32),
+  graceSeconds: lit(90),
+});
+export const dashboardChange = row({
+  collectionRev: digest, order: array(dashboardKey, 50), upserts: array(dashboardItem, 50),
+  metadata: dashboardMetadata, nextCursor: opt(cursor),
+});
+export type DashboardChange = Infer<typeof dashboardChange>;
+
+function validDashboard(scope: DashboardScope, metadata: Infer<typeof dashboardMetadata>,
+  items: DashboardItem[], order?: DashboardChange["order"]) {
+  const targets = new Set(scope.targets.map(pin => pin.owner));
+  const covered = new Set<string>();
+  for (const { owner, state } of metadata.coverage) {
+    if (!targets.delete(owner)) return false;
+    if (state === "included" || state === "catching-up") covered.add(owner);
+  }
+  const keys = new Set<string>();
+  for (const { owner, backend, threadId } of order ?? []) {
+    const key = JSON.stringify([owner, backend, threadId]);
+    if (!covered.has(owner) || keys.has(key)) return false;
+    keys.add(key);
+  }
+  for (const { owner, summary } of items) {
+    const key = JSON.stringify([owner, summary.backend, summary.threadId]);
+    if (!covered.has(owner)) return false;
+    if (order) {
+      if (!keys.delete(key)) return false;
+    } else {
+      if (keys.has(key)) return false;
+      keys.add(key);
+    }
+  }
+  return true;
+}
+
 const queueScope = tagged("kind", 2, [
   ["summary", row({ thread: threadKey, kind: lit("summary") })],
   ["entry", row({ thread: threadKey, kind: lit("entry"), queueEntryId: id })],
@@ -1073,6 +1130,7 @@ export function replayDecision(applied: ReplayCursor | undefined, batch: { epoch
 
 type Streaming = "unary" | "server_stream" | "duplex_lane4" | "bulk_lane5";
 interface Gate {
+  requiresConnectIngress?: boolean;
   profileId: ProfileId;
   profileVersion: number;
   additionalProfiles: readonly (readonly [ProfileId, number])[];
@@ -1107,7 +1165,8 @@ function buildRegistry() {
 
   function register<T>(
     method: string, profileId: ProfileId, mask: bigint, requestSchema: Schema<T>, responseSchema: Schema,
-    options: Options = {}, specialize?: (request: T, navigationVersion?: number) => Partial<Gate & Pick<Operation, "responseSchema" | "streamItemSchema">>,
+    options: Options = {}, specialize?: (request: T, navigationVersion?: number) =>
+      Partial<Gate & Pick<Operation, "responseSchema" | "streamItemSchema" | "allowedCallerRoles">>,
   ) {
     const operation: Operation = {
       method, lane: 2, streaming: "unary", profileId, profileVersion: 1, additionalProfiles: [],
@@ -1153,6 +1212,19 @@ function buildRegistry() {
       let requiredGrantScopes = mask;
       if (key === Id.THREAD_LIST) {
         const selected = listScope.parse(value.scope, "encode", []).value;
+        if (selected.kind === "gateway") {
+          if ((value.pageLimit ?? 50) > 50 || value.anchor || value.knownRev || value.knownBaseline || value.resume) {
+            throw new SchemaError("constraint", ["collection.read"], "bounded dashboard page");
+          }
+          return {
+            requiredGrantScopes: 3n, profileVersion: 3, additionalProfiles: [[ProfileId.CONNECT, 2]] as const,
+            allowedCallerRoles: [PeerRole.client], requiresConnectIngress: true,
+            responseSchema: refine(collectionResponse(dashboardItem, dashboardMetadata), "authorized dashboard", response =>
+              response.kind === 3 && response.items.length <= (value.pageLimit ?? 50)
+              && response.totalHint === undefined && response.stringTable === undefined && !!response.metadata
+              && validDashboard(selected, response.metadata, response.items)),
+          };
+        }
         projection = selected.projection === "full" ? fullRow : compactRow;
         if (selected.projection === "summary") {
           profileVersion = 2;
@@ -1290,6 +1362,15 @@ function buildRegistry() {
     });
   }
 
+  register("events.subscribe", ProfileId.CONNECT, 3n,
+    refine(subscription("dashboard", dashboardScope), "direct dashboard", v => !v.route), ack, {
+      variant: "dashboard", lane: 3, streaming: "server_stream", profileVersion: 2, requiresConnectIngress: true,
+      additionalProfiles: [[ProfileId.NAVIGATION, 3]], allowedCallerRoles: [PeerRole.client],
+      streamItemSchema: eventBatch(dashboardChange),
+    }, request => ({
+      streamItemSchema: eventBatch(refine(dashboardChange, "matching dashboard", event =>
+        validDashboard(request.scope, event.metadata, event.upserts, event.order))),
+    }));
   subscribe("thread", 2, 3n, threadKey, turn);
   subscribe("git", 5, 17n, directory, gitSummary, (scope, event) => event.dirId === scope.dirId);
   subscribe("terminal", 10, 64n, terminalScope, terminalState, (scope, event) => event.sessionId === scope.sessionId);
@@ -1318,6 +1399,9 @@ function buildRegistry() {
       streamItemSchema: eventBatch(union(...sources.map(op => op.responseSchema))),
     }, (v, navigationVersion) => {
       const source = resolveOperation(method, encodeValue(scope, v.scope), v.route ? undefined : navigationVersion);
+      if (topic === "collection" && source.requiresConnectIngress) {
+        throw new SchemaError("constraint", [method], "use dashboard subscription");
+      }
       if (topic === "collection" && source.profileId === ProfileId.NAVIGATION && source.profileVersion === 4) {
         throw new SchemaError("constraint", [method], "verification is a one-shot read");
       }
@@ -1453,7 +1537,8 @@ export function validatePwf3StreamItem(method: string, request: DetCbor, item: D
 }
 
 export function authorizePwf3Operation(
-  role: PeerRole, support: OperationSupport, grants: bigint, method: string, request: DetCbor,
+  role: PeerRole, support: OperationSupport & { authenticatedConnectIngress?: boolean },
+  grants: bigint, method: string, request: DetCbor,
   responder: PeerRole = PeerRole.owner,
   interest?: SubscriptionInterestPolicy,
   authenticatedOwner?: string,
@@ -1467,6 +1552,7 @@ export function authorizePwf3Operation(
     throw error;
   }
   if (!op.allowedCallerRoles.includes(role) || !op.allowedResponderRoles.includes(responder)) return E.ERR_SCOPE_DENIED;
+  if (op.requiresConnectIngress && !support.authenticatedConnectIngress) return E.ERR_SCOPE_DENIED;
   if ((op.coreFeatureBits & ~support.coreFeatureBits)
     || !((support.profiles.get(op.profileId) ?? 0) >= op.profileVersion)
     || op.additionalProfiles.some(([key, version]) => !((support.profiles.get(key) ?? 0) >= version))) {
