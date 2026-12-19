@@ -20,11 +20,19 @@ export interface Port {
   close(code: E): void;
 }
 
+export interface FrameMeta {
+  uncompressedBytes?: number;
+  compressed?: boolean;
+  method?: string;
+  error?: E;
+  latencyMs?: number;
+}
+
 // Only transport metadata crosses this boundary. No payload or endpoint identifiers.
 export interface FrameObserver {
   selected(method: string, routed?: boolean): void;
-  sent(lane: number, frameType: number, bytes: number, method?: string): void;
-  received(lane: number, frameType: number, bytes: number, error?: E): void;
+  sent(lane: number, frameType: number, bytes: number, method?: string, meta?: FrameMeta): void;
+  received(lane: number, frameType: number, bytes: number, error?: E, meta?: FrameMeta): void;
 }
 
 export interface Options extends crypto.Negotiation {
@@ -77,6 +85,27 @@ function rpcRule(method: DetCbor | undefined, params: DetCbor | undefined) {
   if (!base || !(params instanceof Map) || (method !== "navigation.read" && method !== "collection.subscribe")) return base;
   const collection = collectionRule(params.get(1));
   return collection ? [collection[0], collection[1], 1] as const : base;
+}
+
+function boundMethodLabel(value: unknown): string {
+  return typeof value === "string" && (methods.has(value) || registeredMethod(value)) ? value : "other";
+}
+
+function uncompressedFrameSize(frame: Pwf3Frame): number {
+  return PWF3_HEADER_BYTES + (frame.route ? frame.route.length : 0) + frame.payload.length;
+}
+
+function extractSubResetError(payload: Uint8Array): E | undefined {
+  const decoded = decodeCbor(payload);
+  if (!decoded.ok || !(decoded.value instanceof Map)) return undefined;
+  const code = decoded.value.get(3);
+  return typeof code === "number" && Number.isInteger(code) ? (code as E) : undefined;
+}
+
+function extractInboundRpcMethod(payload: Uint8Array): string | undefined {
+  const decoded = decodeCbor(payload);
+  if (!decoded.ok || !(decoded.value instanceof Map)) return undefined;
+  return boundMethodLabel(decoded.value.get(1));
 }
 
 const blobScope = 512n;
@@ -170,7 +199,9 @@ export class Session {
   private readonly dataTasks = new Map<bigint, AbortController>();
   private readonly reverseTasks = new Map<bigint, AbortController>();
   private lifetime = new AbortController();
-  private pendingRpc = new Map<number, { remove: () => void; required: bigint; native?: NativeCall }>();
+  private pendingRpc = new Map<number, {
+    remove: () => void; required: bigint; native?: NativeCall; startedAt: number; method: string;
+  }>();
   private timer: ReturnType<typeof setInterval>;
   private selected = 0n;
   private localGrant = 0n;
@@ -446,7 +477,9 @@ export class Session {
       signal.removeEventListener("abort", cancel);
       this.pendingRpc.delete(streamId);
     };
-    this.pendingRpc.set(streamId, { remove, required, native });
+    this.pendingRpc.set(streamId, {
+      remove, required, native, startedAt: this.options.now(), method: boundMethodLabel(method),
+    });
     this.send({ lane: 2, frameType: 1, streamId, flags: 0, payload });
   }
 
@@ -624,6 +657,7 @@ export class Session {
     const item = this.mux.take();
     if (!item) return;
     const { frame } = item;
+    let encodedFrame = frame;
     let bytes = item.bytes;
     let method: string | undefined;
     if (frame.lane === 2 && frame.frameType === 1) {
@@ -635,6 +669,7 @@ export class Session {
         return;
       }
       if (updated.changed) {
+        encodedFrame = updated.frame;
         bytes = unwrap(Pwf3Codec.encode(updated.frame, this.codec));
         if (bytes.length > item.bytes.length && !this.mux.credit.allows(frame.lane, frame.streamId, bytes.length)) {
           this.mux.requeueFront({
@@ -648,7 +683,23 @@ export class Session {
           return;
         }
       }
-      method = typeof updated.method === "string" && (methods.has(updated.method) || registeredMethod(updated.method)) ? updated.method : "other";
+      method = boundMethodLabel(updated.method);
+    }
+    let sentMeta: FrameMeta | undefined;
+    if (this.observer) {
+      let error: E | undefined;
+      if (frame.lane === 2 && frame.frameType === 3) {
+        const decoded = decodeWireError(frame.payload);
+        error = decoded.ok ? decoded.value.code : E.ERR_PROTOCOL_VIOLATION;
+      } else if (frame.lane === 3 && frame.frameType === Pwf3FrameType.EventStream.SUB_RESET) {
+        error = extractSubResetError(frame.payload);
+      }
+      sentMeta = {
+        uncompressedBytes: uncompressedFrameSize(encodedFrame),
+        compressed: bytes.length >= PWF3_HEADER_BYTES && (bytes[6] & Pwf3Flag.COMPRESSED_ZSTD) !== 0,
+        ...(method ? { method } : {}),
+        ...(error !== undefined ? { error } : {}),
+      };
     }
     if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, bytes.length);
     this.writing = true;
@@ -668,7 +719,7 @@ export class Session {
       if (record) this.port.write(record, write);
       else {
         this.writing = false;
-        this.observer?.sent(frame.lane, frame.frameType, size, method);
+        this.observer?.sent(frame.lane, frame.frameType, size, method, sentMeta);
         item.complete?.(true);
         this.scheduleFlush();
       }
@@ -713,12 +764,36 @@ export class Session {
       }
       const frame = unwrap(Pwf3Codec.decode(data, this.codec));
       if (!this.remoteRole && (frame.lane !== 1 || frame.frameType !== Pwf3FrameType.Control.SESSION_ROLE)) throw protocol;
-      if (frame.lane === 1) this.onControl(frame);
-      else {
+      if (frame.lane === 1) {
+        if (this.observer && frame.frameType === Pwf3FrameType.Control.PEER_DIR_DELTA) {
+          this.observer.received(frame.lane, frame.frameType, data.length, undefined, {
+            uncompressedBytes: uncompressedFrameSize(frame),
+            compressed: (frame.flags & Pwf3Flag.COMPRESSED_ZSTD) !== 0,
+          });
+        }
+        this.onControl(frame);
+      } else {
         if (this.observer) {
-          const error = frame.lane === 2 && frame.frameType === 3 ? decodeWireError(frame.payload) : undefined;
-          this.observer.received(frame.lane, frame.frameType, data.length,
-            error && (error.ok ? error.value.code : E.ERR_PROTOCOL_VIOLATION));
+          const wireErr = frame.lane === 2 && frame.frameType === 3 ? decodeWireError(frame.payload) : undefined;
+          const error = wireErr
+            ? (wireErr.ok ? wireErr.value.code : E.ERR_PROTOCOL_VIOLATION)
+            : frame.lane === 3 && frame.frameType === Pwf3FrameType.EventStream.SUB_RESET
+              ? extractSubResetError(frame.payload)
+              : undefined;
+          const pending = frame.lane === 2 && (frame.frameType === 2 || frame.frameType === 3)
+            ? this.pendingRpc.get(frame.streamId)
+            : undefined;
+          const method = frame.lane === 2 && frame.frameType === 1
+            ? extractInboundRpcMethod(frame.payload)
+            : pending?.method;
+          const latencyMs = pending ? Math.max(0, this.options.now() - pending.startedAt) : undefined;
+          this.observer.received(frame.lane, frame.frameType, data.length, error, {
+            uncompressedBytes: uncompressedFrameSize(frame),
+            compressed: (frame.flags & Pwf3Flag.COMPRESSED_ZSTD) !== 0,
+            ...(method ? { method } : {}),
+            ...(error !== undefined ? { error } : {}),
+            ...(latencyMs !== undefined ? { latencyMs } : {}),
+          });
         }
         this.deliver(frame, data.length);
       }

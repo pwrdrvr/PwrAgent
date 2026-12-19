@@ -10,6 +10,7 @@ import type {
   FederationInstanceId,
   FederationInstanceRole,
   FederationLoadStatus,
+  FederationTransferStats,
 } from "./federation";
 import type {
   DirectorySummaryKind,
@@ -39,6 +40,8 @@ export const PWRAGENT_FEDERATION_OPERATION_NAMES = [
   "list_attention_threads",
   "push_instance_file",
   "handoff_instance_thread",
+  "get_federation_telemetry",
+  "configure_federation_observability",
 ] as const;
 
 export type PwrAgentFederationOperationName =
@@ -116,6 +119,12 @@ export type FederationInstanceDescriptor = {
    * requests to operate other instances.
    */
   assignedRoleMismatch?: FederationAssignedRoleMismatch;
+  /** Active wire protocol version observed on the direct link (e.g. `3` for PWF3, `1` for legacy). */
+  protocolVersion?: number;
+  /** Active transport protocol on the direct link (`pwf3` or `legacy`). */
+  transportProtocol?: "pwf3" | "legacy";
+  /** Negotiated PWF3 core features (e.g. `["zstd", "native"]`) on an active direct PWF3 session. */
+  pwf3Features?: string[];
 };
 
 export type ListFederationInstancesToolArgs = {
@@ -400,6 +409,133 @@ export type ListAttentionThreadsResult = {
   }>;
 };
 
+export type GetFederationTelemetryToolArgs = {
+  /** Optional peer instanceId filter. Omit to inspect all connected/observed peers. */
+  peerId?: FederationInstanceId;
+  /** Maximum top-talker rows from the rolling 60s window (1-50, default 20). */
+  topTalkersLimit?: number;
+  /** Include the PWF3 telemetry counter breakdown maps. Defaults to true. */
+  includeCounters?: boolean;
+};
+
+export type FederationTelemetryPeerCompression = {
+  wireBytesSent: number;
+  uncompressedBytesSent: number;
+  wireBytesReceived: number;
+  uncompressedBytesReceived: number;
+  compressedFramesSent: number;
+  compressedFramesReceived: number;
+  savedBytesSent: number;
+  savedBytesReceived: number;
+};
+
+export type FederationTelemetryPeerSummary = {
+  peerId: FederationInstanceId;
+  label?: string;
+  status: FederationConnectionState;
+  protocol: "pwf3" | "legacy" | "relayed" | "disconnected";
+  protocolVersion?: number;
+  direction?: "incoming" | "outgoing";
+  appVersion?: string;
+  connectedAt?: number;
+  uptimeMs?: number;
+  zstdEnabled?: boolean;
+  pwf3Features?: string[];
+  pwf3Profiles?: Record<string, number>;
+  transfer?: FederationTransferStats;
+  compression?: FederationTelemetryPeerCompression;
+};
+
+export type FederationTelemetryTopTalker = {
+  peerId: string;
+  protocol: "pwf3" | "legacy";
+  direction: "sent" | "received";
+  lane: string;
+  frameType: string;
+  method?: string;
+  count: number;
+  wireBytes: number;
+  uncompressedBytes?: number;
+  compressedCount?: number;
+};
+
+export type FederationTelemetryWindowSummary = {
+  windowMs: number;
+  capturedAt: number;
+  recordCount: number;
+  capacityDropped: number;
+  totalWireBytesSent: number;
+  totalWireBytesReceived: number;
+  totalUncompressedBytesSent: number;
+  totalUncompressedBytesReceived: number;
+  topTalkers: FederationTelemetryTopTalker[];
+  truncated: boolean;
+};
+
+export type Pwf3TelemetryCounterSnapshot = {
+  selections: Record<string, number>;
+  emissions: Record<string, number>;
+  innerMethods: Record<string, number>;
+  profiles: Record<string, number>;
+  fallbacks: Record<string, number>;
+  outcomes: Record<string, number>;
+  sentBytes: Record<string, number>;
+  receivedBytes: Record<string, number>;
+};
+
+export type FederationOtlpConfigSource = "runtime" | "env" | "disabled";
+
+export type ConfigureFederationObservabilityToolArgs = {
+  /** Enable or disable live loopback OTLP/HTTP JSON export on this running instance. Omit to read current settings. */
+  otlpEnabled?: boolean;
+  /** Loopback OTLP/HTTP base URL (e.g. http://127.0.0.1:18889 or http://127.0.0.1:4318). */
+  otlpEndpoint?: string;
+  /** Export interval in milliseconds (1000-300000, default 15000). */
+  otlpIntervalMs?: number;
+  /** Trigger an immediate OTLP flush after applying changes. */
+  flushNow?: boolean;
+};
+
+export type ConfigureFederationObservabilityResult = {
+  localInstanceId?: FederationInstanceId;
+  otlpSource: FederationOtlpConfigSource;
+  otlpExporter: GetFederationTelemetryResult["otlpExporter"];
+  envVars: {
+    endpoint: string;
+    intervalMs: string;
+    allowRemote: string;
+  };
+  flushed?: boolean;
+};
+
+export type GetFederationTelemetryResult = {
+  capturedAt: number;
+  federationEnabled: boolean;
+  localInstanceId?: FederationInstanceId;
+  localAppVersion?: string;
+  otlpExporter: {
+    enabled: boolean;
+    source?: FederationOtlpConfigSource;
+    endpoint?: string;
+    intervalMs?: number;
+    exportedBatches?: number;
+    failedBatches?: number;
+    lastExportAt?: number;
+    lastErrorAt?: number;
+  };
+  peers: FederationTelemetryPeerSummary[];
+  peersTruncated: boolean;
+  pwf3Counters?: Pwf3TelemetryCounterSnapshot;
+  resetsAndRefusals: {
+    subResetsSent: number;
+    subResetsReceived: number;
+    subResetsByReason: Record<string, number>;
+    refusalsTotal: number;
+    refusalsByReason: Record<string, number>;
+  };
+  recentTraffic60s: FederationTelemetryWindowSummary;
+};
+
 export type PwrAgentFederationToolArgs<
   TOperation extends PwrAgentFederationOperationName,
 > = {
@@ -413,6 +549,8 @@ export type PwrAgentFederationToolArgs<
   create_instance_thread: CreateInstanceThreadToolArgs;
   search_federation_threads: SearchFederationThreadsToolArgs;
   list_attention_threads: ListAttentionThreadsToolArgs;
+  get_federation_telemetry: GetFederationTelemetryToolArgs;
+  configure_federation_observability: ConfigureFederationObservabilityToolArgs;
 }[TOperation];
 
 export type PwrAgentFederationRequest<
@@ -439,7 +577,9 @@ export type PwrAgentFederationResponse =
         | ListInstanceProjectsResult
         | CreateInstanceThreadResult
         | SearchFederationThreadsResult
-        | ListAttentionThreadsResult;
+        | ListAttentionThreadsResult
+        | GetFederationTelemetryResult
+        | ConfigureFederationObservabilityResult;
     }
   | {
       ok: false;
