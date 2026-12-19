@@ -45,6 +45,7 @@ function enterFixture(root: string): void {
   vi.stubEnv("PWRAGENT_CODEX_HOME", path.join(root, "codex"));
   vi.stubEnv("CODEX_HOME", path.join(root, "codex"));
   vi.stubEnv("PWRAGENT_TEST_DATA", path.join(root, "fixture"));
+  vi.stubEnv("PWRAGENT_TEST_CODEX_MODEL_LIST_FAILURE", "1");
   vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(root, "claude"));
   vi.stubEnv("PWRAGENT_DEV_SQLITE_WRITE_METRICS", "1");
   vi.useFakeTimers({ now: Date.UTC(2026, 10, 10, 12) });
@@ -202,8 +203,8 @@ async function assertLifecycleBudget(
       ({ writes: shutdown } = await owner.measureSqliteWrites(() => owner.shutdownHeadlessHost("idle-budget")));
     });
     signal.throwIfAborted();
-    // The fixture's executable cannot list Codex threads. An incomplete
-    // inventory must leave baseline initialization to a later complete read.
+    // Model discovery failed, so the startup inventory is incomplete.
+    // A later complete read owns baseline initialization.
     const finalDb = owner.StateDb.open(dbPath);
     try {
       expect(finalDb.getMeta("navigation-unread-baseline-v2")).toBeUndefined();

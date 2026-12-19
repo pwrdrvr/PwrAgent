@@ -6,6 +6,7 @@ import { openInMemoryStateDb } from "./sqlite-test-utils";
 import { LocalOwnerNavigationTransport } from "../federation/local-owner-navigation-transport";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import { type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import * as navigationState from "@pwragent/shared/navigation-state";
 
 const mocks = vi.hoisted(() => ({
   store: undefined as unknown as SqliteOverlayStore,
@@ -164,4 +165,43 @@ it("preserves unread state when initializing a profile with a legacy baseline", 
     const after = await loadLocalNavigationQueryIndex({ callerReason: "modern-baseline" });
     expect(after.threads[0]?.inbox).toEqual(before.threads[0]?.inbox);
   } finally { db.close(); }
+});
+
+it("projects the immediate parents of a deep owner tray with one overlay lookup per thread", async () => {
+  const db = openInMemoryStateDb();
+  mocks.store = new SqliteOverlayStore(db);
+  const materialize = navigationState.materializeNavigationThreads;
+  let lookups = 0;
+  const projection = vi.spyOn(navigationState, "materializeNavigationThreads").mockImplementation(params =>
+    materialize({ ...params, overlayByThreadKey: new Proxy(params.overlayByThreadKey, {
+      get(overlays, key) {
+        lookups += 1;
+        return Reflect.get(overlays, key);
+      },
+    }) }));
+  try {
+    const sizes = [64, 128, 256];
+    const lookupCounts: number[] = [];
+    for (const count of sizes) {
+      mocks.threads = Array.from({ length: count }, (_, i) => ({ source: "codex", id: `tray-${i}`,
+        title: String(i), titleSource: "explicit", linkedDirectories: [], updatedAt: i + 1, inbox: { inInbox: false } }));
+      db.raw.transaction(() => {
+        for (const [i, thread] of mocks.threads.entries()) {
+          mocks.store["putThread"](`codex:${thread.id}`, {
+            backend: "codex", threadId: thread.id, executionMode: "default", extraLinkedDirectories: [],
+            parentThreadId: mocks.threads[i - 1]?.id,
+          });
+        }
+      })();
+      lookups = 0;
+      const index = await loadLocalNavigationQueryIndex({ callerReason: "deep-owner-tray" });
+      const parents = new Map(index.threads.map(thread => [thread.id, thread.parentThreadId]));
+      expect(mocks.threads.map(thread => parents.get(thread.id))).toEqual(mocks.threads.map((_, i) => mocks.threads[i - 1]?.id));
+      lookupCounts.push(lookups);
+    }
+    expect(lookupCounts).toEqual(sizes);
+  } finally {
+    projection.mockRestore();
+    db.close();
+  }
 });

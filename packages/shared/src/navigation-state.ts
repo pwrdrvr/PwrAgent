@@ -282,6 +282,8 @@ export function compactNavigationProviderRow(thread: AppServerThreadSummary): Ap
 export function materializeNavigationThreads(params: {
   firstSnapshot: boolean;
   now?: number;
+  /** Bounded owner navigation keeps the actual tree. Legacy trays use the local root. */
+  parentResolution?: "immediate";
   overlayByThreadKey: Record<string, ThreadOverlayState | undefined>;
   /**
    * Active messaging bindings per thread, keyed by thread identity key.
@@ -312,12 +314,15 @@ export function materializeNavigationThreads(params: {
     });
     const gitBranch = resolveNavigationGitBranch({ overlay, thread });
     const observedGitBranch = resolveNavigationObservedBranch({ overlay, thread });
-    const parentThread = resolveNavigationParentThread({
-      overlay,
-      overlayByThreadKey: params.overlayByThreadKey,
-      source: thread.source,
-      threadId: thread.id,
-    });
+    const parentThread = params.parentResolution === "immediate"
+      ? { parentThreadId: overlay?.parentThreadId, parentThreadBackend: overlay?.parentThreadBackend,
+          parentThreadInstanceId: overlay?.parentThreadInstanceId }
+      : resolveNavigationParentThread({
+          overlay,
+          overlayByThreadKey: params.overlayByThreadKey,
+          source: thread.source,
+          threadId: thread.id,
+        });
     const messagingBindings = params.messagingBindingsByThreadKey?.[threadKey];
     const automationSummary = params.automationsByThreadKey?.[threadKey];
 

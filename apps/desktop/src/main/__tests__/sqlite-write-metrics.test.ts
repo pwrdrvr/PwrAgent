@@ -587,7 +587,7 @@ describe("sqlite write metrics", () => {
     try {
       const { result, writes: creation } = await measureSqliteWrites(async () =>
         await registry.startThread({ backend: "claude", cwd: tempDir, executionMode: "default" }));
-      expectSqliteWriteBudget({ scenario: "claude-thread-creation", note: "one thread creation through the registry; SDK transcripts and resume metadata use files", writes: creation });
+      expectSqliteWriteBudget({ scenario: "claude-thread-creation", note: "One Claude thread creation through the registry, including one pre-baseline creation record. SDK transcripts and resume metadata use files.", writes: creation });
       const target = { backend: "claude" as const, threadId: result.threadId, executionMode: "auto" as const };
       const { writes } = await measureSqliteWrites(async () => {
         await registry.setThreadExecutionMode(target);
@@ -2252,7 +2252,7 @@ describe("sqlite write metrics", () => {
         });
       });
       expectSqliteWriteBudget({
-        note: "One agent-created thread with a named environment: thread start bookkeeping, setup hydration and runtime persistence; no per-event writes. ~74 KB per thread: ~7.4 MB/day at 100 agent-created threads/day, 0 MB/day idle.",
+        note: "One agent-created thread with a named environment, including setup hydration, runtime persistence and one pre-baseline creation record.",
         scenario: "agent-thread-named-environment-start",
         writes,
       });
@@ -2452,15 +2452,13 @@ describe("sqlite write metrics", () => {
         });
       });
 
-      // This is one write per explicit thread-creation command, never a timer
-      // or streamed-event path. At an intentionally heavy 100 creations/day,
-      // the measured 65,920-byte total projects to 6.6 MB/day. The one-commit
-      // Token Miser increment is about 1.65 MB/day at that same rate.
+      // Both commands record their creation before the baseline. The
+      // explicit Token Miser override costs one further commit.
       expect(withOverride.writes.commits).toBe(baseline.writes.commits + 1);
       expectSqliteWriteBudget({
         note:
-          "one agent-command Codex thread creation with an explicit Token "
-          + "Miser override; the override adds one commit to ordinary creation",
+          "One pre-baseline agent-command Codex thread creation with an explicit Token "
+          + "Miser override. The override adds one commit to ordinary creation.",
         scenario: "agent-created-codex-thread-token-miser-override",
         writes: withOverride.writes,
       });

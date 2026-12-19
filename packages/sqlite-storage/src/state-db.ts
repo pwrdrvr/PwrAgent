@@ -22,6 +22,7 @@ import { FACTORY_WORK_ITEM_DAG_SCHEMA } from "./factory-work-item-dag-store";
 import { removeUsageActivityIndex } from "./usage-activity-index";
 import { hasSubthreadGroupIndexes, SUBTHREAD_GROUP_INDEXES } from "./subthread-group-sqlite";
 import { ensureSettledTrayDescendantsBackfilled } from "./settled-tray-backfill";
+import { ensureNavigationUnreadSchema } from "./navigation-unread-schema";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -2438,6 +2439,7 @@ export class StateDb {
         }).immediate();
       }
       ensureThreadUsageIndexCleanupV90(db);
+      if (tableExists(db, "meta")) ensureNavigationUnreadSchema(db);
       db.exec(TURN_ROUTING_SCHEMA);
       db.exec(OWNER_JOB_SCHEMA);
       // Converge a profile whose v79 or v80 came from another branch. On a
