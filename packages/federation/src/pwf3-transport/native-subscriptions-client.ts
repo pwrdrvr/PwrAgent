@@ -1,6 +1,6 @@
 import { Pwf3FrameType, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import {
-  replayCursor, replayDecision, reset, selectTranscript, validatePwf3StreamItem,
+  replayCursor, replayDecision, reset, resolvePwf3Stream, selectTranscript,
   type SubscriptionInterestPolicy, type ThreadKey,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
@@ -72,6 +72,7 @@ export class NativeSubscriptionClient<S, T> {
       const route = session.peer === owner ? undefined : {
         destination: owner, path: [this.view.caller], effectiveScopeMask: session.peerReceiveScopes,
       };
+      let stream: ReturnType<typeof resolvePwf3Stream> | undefined;
       watchSubscription(session, {
         topic, scope, resume: this.applied.cursor, ...(route && { route }),
       }, signal, (type, fields, params) => {
@@ -82,7 +83,8 @@ export class NativeSubscriptionClient<S, T> {
           reason = reasonCode;
         } else {
           try {
-            const batch = validatePwf3StreamItem(subscriptionMethod(topic), params, fields, session.features, session.profiles?.get(1)) as Batch<T>;
+            stream ??= resolvePwf3Stream(subscriptionMethod(topic), params, session.features, session.profiles?.get(1));
+            const batch = stream.validate(fields) as Batch<T>;
             const prior = this.applied!;
             const decision = replayDecision(prior.cursor, batch);
             if (decision === "duplicate") return;

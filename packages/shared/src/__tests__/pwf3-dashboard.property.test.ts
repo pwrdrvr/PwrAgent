@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { expect, it } from "vitest";
 import { WireErrorCode as E, type DetCbor } from "../contracts/pwf3";
 import { authorizePwf3Operation, CORE_NATIVE, PeerRole, validatePwf3Response, validatePwf3StreamItem } from "../contracts/pwf3-registry";
@@ -87,4 +88,63 @@ it("allows a coverage-only event and rejects an upsert absent from the new order
     tuple(1, 1, 2, [tuple(rev, [], rows, coverage)], undefined, 17), CORE_NATIVE, 3);
   expect(apply([])).toMatchObject({ subId: 1 });
   expect(() => apply([qualified])).toThrow(SchemaError);
+});
+
+const second = "00000000-0000-4000-8000-000000000002";
+const both = tuple(1, tuple("gateway", "summary", [pin, tuple(second, "E".repeat(43))]));
+const included = tuple([tuple(owner, "included"), tuple(second, "included")], 90);
+type Row = [string, string, string, boolean, number];
+
+function checkOrder(rows: Row[]) {
+  // Model the display order as lexicographic ranks. No locale collation.
+  const rank = ([machine, backend, thread, attention, time]: Row) =>
+    [attention ? "0" : "1", String(99 - time).padStart(2, "0"), machine, backend, thread].join("\0");
+  const ranks = rows.map(rank);
+  const valid = ranks.join("|") === [...ranks].sort().join("|");
+  const items = rows.map(([machine, backend, thread, attention, time]) =>
+    tuple(machine, new Map(summary).set(1, thread).set(8, time).set(17, backend).set(18, attention ? "review" : "recent")));
+  const accept = () => validatePwf3Response("collection.read", both, page(items, included), CORE_NATIVE, 3);
+  if (valid) expect(accept).not.toThrow();
+  else expect(accept).toThrow(SchemaError);
+}
+
+it("rejects a page that places a newer Recent before an Attention row", () => {
+  checkOrder([[owner, "a", "t", false, 2], [second, "a", "t", true, 1]]);
+});
+
+it("rejects a Recent page that puts an older update first", () => {
+  checkOrder([[owner, "a", "a", false, 0], [owner, "a", "b", false, 1]]);
+});
+
+it("breaks equal-time ties by owner, backend and thread in ordinal order", () => {
+  checkOrder([[second, "a", "t", true, 1], [owner, "a", "t", true, 1]]);
+  checkOrder([[owner, "a", "t", true, 1], [owner, "Z", "t", true, 1]]);
+  checkOrder([[owner, "a", "z", true, 1], [owner, "a", "a", true, 1]]);
+});
+
+it("matches the dashboard rank oracle on owner-qualified pages", () => {
+  const row = fc.tuple(fc.constantFrom(owner, second), fc.constantFrom("a", "Z"),
+    fc.constantFrom("a", "b", "z"), fc.boolean(), fc.nat(3));
+  fc.assert(fc.property(fc.uniqueArray(row, {
+    selector: r => r.slice(0, 3).join("/"), minLength: 2, maxLength: 6, size: "max",
+  }), checkOrder), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
+it("checks the relative rank of changed rows in head order, independent of upsert order", () => {
+  const key = tuple(owner, "codex", "same");
+  const newerKey = tuple(owner, "codex", "new");
+  const newer = tuple(owner, new Map(summary).set(1, "new").set(8, 43));
+  const apply = (order: DetCbor[]) => validatePwf3StreamItem("events.subscribe", open,
+    tuple(1, 1, 2, [tuple(rev, order, [qualified, newer], coverage)], undefined, 17), CORE_NATIVE, 3);
+  expect(() => apply([newerKey, key])).not.toThrow();
+  expect(() => apply([key, newerKey])).toThrow(SchemaError);
+});
+
+it("requires one dashboard change per sequence in a multi-change batch", () => {
+  const change = tuple(rev, [], [], coverage);
+  const apply = (end: number) => validatePwf3StreamItem("events.subscribe", open,
+    tuple(1, 1, end, [change, change], undefined, 17), CORE_NATIVE, 3);
+  expect(() => apply(3)).not.toThrow();
+  expect(() => apply(2)).toThrow(SchemaError);
+  expect(() => apply(4)).toThrow(SchemaError);
 });

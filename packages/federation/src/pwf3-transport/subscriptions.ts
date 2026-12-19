@@ -1,7 +1,7 @@
 import { Pwf3FrameType, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
-  authorizePwf3Operation, close, getPwf3Operation, PeerRole, reset, route, validatePwf3StreamItem,
-  type Operation, type ReplayCursor,
+  authorizePwf3Operation, close, getPwf3Operation, PeerRole, reset, resolvePwf3Stream, route,
+  type ReplayCursor,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, SchemaError, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { decodeCbor, encodeCbor } from "../pwf3/cbor";
@@ -11,7 +11,8 @@ import { authorizeNative } from "./native-rpc";
 import type { Session } from "./session";
 
 const { SUB_OPEN, SUB_ACK, EVENT_BATCH, SUB_CLOSE, SUB_RESET } = Pwf3FrameType.EventStream;
-type Feed = { operation: Operation; task: AbortController; session: Session; request: Map<number, DetCbor> };
+type Stream = ReturnType<typeof resolvePwf3Stream>;
+type Feed = Stream & { task: AbortController; session: Session };
 
 export function subscriptionReset(subId: number, reasonCode: E, current = { epoch: 0n, seq: 0n }): Pwf3Frame {
   return { lane: 3, frameType: SUB_RESET, streamId: 0, flags: 0,
@@ -68,8 +69,8 @@ export class NativeSubscriptions {
       if (local && supportsNative && !supportsNative(method)) return { error: E.ERR_PROFILE_UNSUPPORTED };
       if (feed) return { error: E.ERR_INVALID_REQUEST };
       if (feeds.size >= 4096) return { error: E.ERR_OVERLOADED_BUSY };
-      const operation = getPwf3Operation(method, topic)!.resolve(map, session.profiles?.get(1));
-      feed = { operation, session, request: map, task: new AbortController() };
+      const stream = resolvePwf3Stream(method, map, session.features, session.profiles?.get(1));
+      feed = { ...stream, session, task: new AbortController() };
       feeds.set(id, feed);
     } else if (!feed) {
       if (local && type === SUB_CLOSE && this.resetIds.has(id)) return null;
@@ -90,7 +91,7 @@ export class NativeSubscriptions {
       decodeValue(feed.operation.responseSchema, map);
     } else {
       try {
-        validatePwf3StreamItem(feed.operation.method, feed.request, map, session.features, session.profiles?.get(1));
+        feed.validate(map);
       } catch (error) {
         if (!(error instanceof SchemaError)) throw error;
         return { invalidBatch: true } as const;

@@ -274,31 +274,49 @@ export const dashboardChange = row({
 });
 export type DashboardChange = Infer<typeof dashboardChange>;
 
-function validDashboard(scope: DashboardScope, metadata: Infer<typeof dashboardMetadata>,
+function dashboardBefore(a: DashboardItem, b: DashboardItem) {
+  const left = a.summary;
+  const right = b.summary;
+  if ((left.attention === "recent") !== (right.attention === "recent")) return right.attention === "recent";
+  const time = left.updatedAtMs ?? 0n;
+  const next = right.updatedAtMs ?? 0n;
+  if (time !== next) return time > next;
+  if (a.owner !== b.owner) return a.owner < b.owner;
+  if (left.backend !== right.backend) return left.backend < right.backend;
+  return left.threadId < right.threadId;
+}
+
+function validDashboard(targets: ReadonlySet<string>, metadata: Infer<typeof dashboardMetadata>,
   items: DashboardItem[], order?: DashboardChange["order"]) {
-  const targets = new Set(scope.targets.map(pin => pin.owner));
-  const covered = new Set<string>();
+  const coverage = new Map<string, boolean>();
   for (const { owner, state } of metadata.coverage) {
-    if (!targets.delete(owner)) return false;
-    if (state === "included" || state === "catching-up") covered.add(owner);
+    if (!targets.has(owner) || coverage.has(owner)) return false;
+    coverage.set(owner, state === "included" || state === "catching-up");
   }
-  const keys = new Set<string>();
-  for (const { owner, backend, threadId } of order ?? []) {
-    const key = JSON.stringify([owner, backend, threadId]);
-    if (!covered.has(owner) || keys.has(key)) return false;
-    keys.add(key);
-  }
-  for (const { owner, summary } of items) {
+  const changes = new Map<string, DashboardItem>();
+  for (const [i, item] of items.entries()) {
+    const { owner, summary } = item;
     const key = JSON.stringify([owner, summary.backend, summary.threadId]);
-    if (!covered.has(owner)) return false;
-    if (order) {
-      if (!keys.delete(key)) return false;
-    } else {
-      if (keys.has(key)) return false;
-      keys.add(key);
-    }
+    if (!coverage.get(owner) || changes.has(key)) return false;
+    if (!order && i && !dashboardBefore(items[i - 1]!, item)) return false;
+    changes.set(key, item);
   }
-  return true;
+  if (!order) return true;
+  // The receiver checks retained rows after reconstructing membership.
+  // Here we can already verify relative rank among the supplied rows.
+  const seen = new Set<string>();
+  let prior: DashboardItem | undefined;
+  for (const { owner, backend, threadId } of order) {
+    const key = JSON.stringify([owner, backend, threadId]);
+    if (!coverage.get(owner) || seen.has(key)) return false;
+    seen.add(key);
+    const item = changes.get(key);
+    if (!item) continue;
+    if (prior && !dashboardBefore(prior, item)) return false;
+    prior = item;
+    changes.delete(key);
+  }
+  return !changes.size;
 }
 
 const queueScope = tagged("kind", 2, [
@@ -1119,6 +1137,11 @@ export function eventBatch<T>(event: Schema<T>) {
   }), "increasing sequence", b => b.newSeq > b.baseSeq);
 }
 
+function dashboardBatch(event: Schema<DashboardChange>) {
+  return refine(eventBatch(event), "one dashboard change per sequence",
+    batch => batch.newSeq - batch.baseSeq === BigInt(batch.events.length));
+}
+
 // Only an applied snapshot or successfully committed batch advances the cursor.
 // Neither SUB_ACK nor SUB_RESET supplies a cursor.
 export function replayDecision(applied: ReplayCursor | undefined, batch: { epoch: bigint; baseSeq: bigint; newSeq: bigint }) {
@@ -1216,13 +1239,14 @@ function buildRegistry() {
           if ((value.pageLimit ?? 50) > 50 || value.anchor || value.knownRev || value.knownBaseline || value.resume) {
             throw new SchemaError("constraint", ["collection.read"], "bounded dashboard page");
           }
+          const targets = new Set(selected.targets.map(pin => pin.owner));
           return {
             requiredGrantScopes: 3n, profileVersion: 3, additionalProfiles: [[ProfileId.CONNECT, 2]] as const,
             allowedCallerRoles: [PeerRole.client], requiresConnectIngress: true,
             responseSchema: refine(collectionResponse(dashboardItem, dashboardMetadata), "authorized dashboard", response =>
               response.kind === 3 && response.items.length <= (value.pageLimit ?? 50)
               && response.totalHint === undefined && response.stringTable === undefined && !!response.metadata
-              && validDashboard(selected, response.metadata, response.items)),
+              && validDashboard(targets, response.metadata, response.items)),
           };
         }
         projection = selected.projection === "full" ? fullRow : compactRow;
@@ -1366,11 +1390,14 @@ function buildRegistry() {
     refine(subscription("dashboard", dashboardScope), "direct dashboard", v => !v.route), ack, {
       variant: "dashboard", lane: 3, streaming: "server_stream", profileVersion: 2, requiresConnectIngress: true,
       additionalProfiles: [[ProfileId.NAVIGATION, 3]], allowedCallerRoles: [PeerRole.client],
-      streamItemSchema: eventBatch(dashboardChange),
-    }, request => ({
-      streamItemSchema: eventBatch(refine(dashboardChange, "matching dashboard", event =>
-        validDashboard(request.scope, event.metadata, event.upserts, event.order))),
-    }));
+      streamItemSchema: dashboardBatch(dashboardChange),
+    }, request => {
+      const targets = new Set(request.scope.targets.map(pin => pin.owner));
+      return {
+        streamItemSchema: dashboardBatch(refine(dashboardChange, "matching dashboard", event =>
+          validDashboard(targets, event.metadata, event.upserts, event.order))),
+      };
+    });
   subscribe("thread", 2, 3n, threadKey, turn);
   subscribe("git", 5, 17n, directory, gitSummary, (scope, event) => event.dirId === scope.dirId);
   subscribe("terminal", 10, 64n, terminalScope, terminalState, (scope, event) => event.sessionId === scope.sessionId);
@@ -1518,22 +1545,32 @@ export function validatePwf3Response(method: string, request: DetCbor, response:
 }
 
 export function validatePwf3StreamItem(method: string, request: DetCbor, item: DetCbor, features: bigint, navigationVersion?: number) {
+  return resolvePwf3Stream(method, request, features, navigationVersion).validate(item);
+}
+
+// Resolve immutable subscription scope once per open. Keep all wire checks
+// attached to that request, including the ID and nested response bindings.
+// Live authorization and grant revocation remain the session's responsibility.
+export function resolvePwf3Stream(method: string, request: DetCbor, features: bigint, navigationVersion?: number) {
   const op = resolveOperation(method, request, navigationVersion);
-  if (!op.streamItemSchema || (op.coreFeatureBits & ~features)) {
-    throw new SchemaError("constraint", [method], "negotiated stream");
-  }
-  const value = decodeValue(op.streamItemSchema, item);
-  if (op.lane === 3 && request instanceof Map && item instanceof Map) {
-    if (request.get(1) !== item.get(1)) throw new SchemaError("constraint", [method], "subscription ID");
-    if (op.variant === "collection" || op.variant === "command") {
-      const events = item.get(4);
-      if (Array.isArray(events)) for (const event of events) {
-        validatePwf3Response(op.variant === "collection" ? "collection.read" : "command.receipt",
-          request.get(3), event, features, navigationVersion);
+  function validate(item: DetCbor) {
+    if (!op.streamItemSchema || (op.coreFeatureBits & ~features)) {
+      throw new SchemaError("constraint", [method], "negotiated stream");
+    }
+    const value = decodeValue(op.streamItemSchema, item);
+    if (op.lane === 3 && request instanceof Map && item instanceof Map) {
+      if (request.get(1) !== item.get(1)) throw new SchemaError("constraint", [method], "subscription ID");
+      if (op.variant === "collection" || op.variant === "command") {
+        const events = item.get(4);
+        if (Array.isArray(events)) for (const event of events) {
+          validatePwf3Response(op.variant === "collection" ? "collection.read" : "command.receipt",
+            request.get(3), event, features, navigationVersion);
+        }
       }
     }
+    return value;
   }
-  return value;
+  return { operation: op, validate };
 }
 
 export function authorizePwf3Operation(
