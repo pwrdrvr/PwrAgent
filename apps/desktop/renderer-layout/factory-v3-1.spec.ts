@@ -209,65 +209,165 @@ test("queue rail section headers hold their controls and cover scrolled rows", a
   expect(result.failures, `${result.failureCount} failures; first ${result.failures.length} shown`).toEqual([]);
 });
 
-// Rule: at Factory's 420px minWidth (and wider), every visible titlebar
-// control stays inside the viewport — especially Linux's painted Minimize /
-// Maximize / Close buttons, which are a frameless window's only window
-// controls, and macOS/Windows controls that must clear OS chrome gutters.
-for (const platform of ["linux", "darwin", "win32"] as const) {
-  test(`Factory titlebar keeps all controls inside the viewport on ${platform} down to 420px`, async ({ page }) => {
-    await page.setViewportSize({ width: 420, height: 760 });
-    await page.goto(`/factory-v3-1.html?theme=dark&platform=${platform}&voice=connecting`);
-    await expect(page.getByTestId("factory-autopilot-pill")).toBeVisible();
+// Rule: at Factory's 420px minWidth and across every responsive breakpoint,
+// every visible titlebar control and identity label stays inside the viewport,
+// avoids overlap, clears OS chrome gutters in the top 40px strip (macOS
+// traffic lights on the left, Windows WCO caption buttons on the right), and
+// keeps Linux's painted Minimize / Maximize / Close buttons reachable — under
+// both loaded bundled fonts and fallback system fonts.
+async function measureFactoryTitlebar(page: Page, platform: "linux" | "darwin" | "win32") {
+  return page.evaluate((currentPlatform) => {
+    const header = document.querySelector<HTMLElement>("header.activity-titlebar")!;
+    const headerRect = header.getBoundingClientRect();
+    const viewportWidth = window.innerWidth;
+    const chromeBandHeight = 40;
+    const controls = [...header.querySelectorAll<HTMLElement>("button")].filter(
+      (button) => button.getClientRects().length > 0,
+    );
+    const violations: string[] = [];
+    if (header.scrollWidth > header.clientWidth + 0.5) {
+      violations.push(`titlebar overflows horizontally (${header.scrollWidth} > ${header.clientWidth})`);
+    }
+    const checkChromeGutter = (label: string, rect: DOMRect) => {
+      if (rect.left < -0.5 || rect.right > viewportWidth + 0.5) {
+        violations.push(`${label} extends [${rect.left.toFixed(1)}, ${rect.right.toFixed(1)}] past viewport [0, ${viewportWidth}]`);
+      }
+      if (
+        currentPlatform === "win32"
+        && rect.top < chromeBandHeight - 0.5
+        && rect.right > viewportWidth - 140 + 0.5
+      ) {
+        violations.push(`${label} extends [${rect.left.toFixed(1)}, ${rect.right.toFixed(1)}] into win32 caption gutter [${viewportWidth - 140}, ${viewportWidth}]`);
+      }
+      if (
+        currentPlatform === "darwin"
+        && rect.top < chromeBandHeight - 0.5
+        && rect.left < 95.5
+      ) {
+        violations.push(`${label} extends [${rect.left.toFixed(1)}, ${rect.right.toFixed(1)}] into darwin traffic-light gutter [0, 96]`);
+      }
+      if (rect.top < headerRect.top - 0.5 || rect.bottom > headerRect.bottom + 0.5) {
+        violations.push(`${label} vertical [${rect.top.toFixed(1)}, ${rect.bottom.toFixed(1)}] outside titlebar [${headerRect.top.toFixed(1)}, ${headerRect.bottom.toFixed(1)}]`);
+      }
+    };
 
-    const metrics = await page.evaluate((currentPlatform) => {
-      const header = document.querySelector<HTMLElement>("header.activity-titlebar")!;
-      const headerRect = header.getBoundingClientRect();
-      const viewportWidth = window.innerWidth;
-      const rightLimit = currentPlatform === "win32" ? viewportWidth - 140 : viewportWidth;
-      const controls = [...header.querySelectorAll<HTMLElement>("button")].filter(
-        (button) => button.getClientRects().length > 0,
-      );
-      const violations: string[] = [];
-      for (const button of controls) {
-        const rect = button.getBoundingClientRect();
-        const label = button.getAttribute("aria-label") || button.textContent?.trim() || button.className;
-        if (rect.left < 0 || rect.right > rightLimit + 0.5) {
-          violations.push(`${label} extends [${rect.left.toFixed(1)}, ${rect.right.toFixed(1)}] past allowed [0, ${rightLimit}]`);
-        }
-        if (rect.top < headerRect.top - 0.5 || rect.bottom > headerRect.bottom + 0.5) {
-          violations.push(`${label} vertical [${rect.top.toFixed(1)}, ${rect.bottom.toFixed(1)}] outside titlebar [${headerRect.top.toFixed(1)}, ${headerRect.bottom.toFixed(1)}]`);
-        }
-        const cx = Math.min(viewportWidth - 1, Math.max(0, rect.left + rect.width / 2));
-        const cy = rect.top + rect.height / 2;
-        const hit = document.elementFromPoint(cx, cy);
-        if (!hit || !button.contains(hit)) {
-          violations.push(`${label} hit-test at (${cx.toFixed(1)}, ${cy.toFixed(1)}) landed on ${hit?.className || hit?.tagName || "nothing"}`);
+    const boxes: Array<{ label: string; rect: DOMRect }> = [];
+    const brand = header.querySelector<HTMLElement>(".brand-lockup");
+    const brandRect = brand?.getBoundingClientRect();
+    if (brandRect) {
+      checkChromeGutter("BrandLockup", brandRect);
+      boxes.push({ label: "BrandLockup", rect: brandRect });
+    }
+    const eyebrow = header.querySelector<HTMLElement>(".activity-titlebar__eyebrow");
+    const breadcrumb = eyebrow?.parentElement;
+    if (eyebrow && breadcrumb) {
+      const eyebrowRect = eyebrow.getBoundingClientRect();
+      const breadcrumbRect = breadcrumb.getBoundingClientRect();
+      if (eyebrowRect.left < breadcrumbRect.left - 0.5 || eyebrowRect.right > breadcrumbRect.right + 0.5) {
+        violations.push(
+          `Factory label [${eyebrowRect.left.toFixed(1)}, ${eyebrowRect.right.toFixed(1)}] overflows breadcrumb [${breadcrumbRect.left.toFixed(1)}, ${breadcrumbRect.right.toFixed(1)}]`,
+        );
+      }
+      checkChromeGutter("Factory label", eyebrowRect);
+      boxes.push({ label: "Factory label", rect: eyebrowRect });
+    }
+
+    const spend = header.querySelector<HTMLElement>(".factory-titlebar-spend");
+    if (spend && spend.getClientRects().length > 0) {
+      const spendRect = spend.getBoundingClientRect();
+      checkChromeGutter("Spend", spendRect);
+      boxes.push({ label: "Spend", rect: spendRect });
+    }
+
+    for (const button of controls) {
+      const rect = button.getBoundingClientRect();
+      const label = button.getAttribute("aria-label") || button.textContent?.trim() || button.className;
+      checkChromeGutter(label, rect);
+      boxes.push({ label, rect });
+      const cx = Math.min(viewportWidth - 1, Math.max(0, rect.left + rect.width / 2));
+      const cy = rect.top + rect.height / 2;
+      const hit = document.elementFromPoint(cx, cy);
+      if (!hit || !button.contains(hit)) {
+        violations.push(`${label} hit-test at (${cx.toFixed(1)}, ${cy.toFixed(1)}) landed on ${hit?.className || hit?.tagName || "nothing"}`);
+      }
+    }
+
+    for (let i = 0; i < boxes.length; i += 1) {
+      for (let j = i + 1; j < boxes.length; j += 1) {
+        const a = boxes[i]!;
+        const b = boxes[j]!;
+        if (
+          a.rect.left < b.rect.right - 0.5
+          && b.rect.left < a.rect.right - 0.5
+          && a.rect.top < b.rect.bottom - 0.5
+          && b.rect.top < a.rect.bottom - 0.5
+        ) {
+          violations.push(`${a.label} overlaps ${b.label}`);
         }
       }
-      const captionCount = header.querySelectorAll(".app-titlebar__control").length;
-      const brandLeft = header.querySelector<HTMLElement>(".brand-lockup")?.getBoundingClientRect().left ?? -1;
-      return {
-        currentPlatform,
-        viewportWidth,
-        headerScrollWidth: header.scrollWidth,
-        headerClientWidth: header.clientWidth,
-        captionCount,
-        brandLeft,
-        violations,
-      };
-    }, platform);
+    }
 
-    if (platform === "linux") {
-      expect(metrics.captionCount).toBe(3);
-    } else {
-      expect(metrics.captionCount).toBe(0);
+    const captionCount = header.querySelectorAll(".app-titlebar__control").length;
+    const brandLeft = brandRect?.left ?? -1;
+    return {
+      currentPlatform,
+      viewportWidth,
+      headerScrollWidth: header.scrollWidth,
+      headerClientWidth: header.clientWidth,
+      captionCount,
+      brandLeft,
+      violations,
+    };
+  }, platform);
+}
+
+for (const platform of ["linux", "darwin", "win32"] as const) {
+  test(`Factory titlebar keeps all controls inside the viewport on ${platform} down to 420px`, async ({ page }) => {
+    for (const autopilot of ["off", "semi-auto"] as const) {
+      await page.setViewportSize({ width: 420, height: 760 });
+      await page.goto(`/factory-v3-1.html?theme=dark&platform=${platform}&voice=connecting&autopilot=${autopilot}`);
+      const autopilotPill = page.getByTestId("factory-autopilot-pill");
+      await expect(autopilotPill).toBeVisible();
+      await expect(autopilotPill).toHaveText(autopilot === "semi-auto" ? /Semi-auto/ : /Off/);
+
+      for (const width of [210, 280, 340, 341, 420, 480, 481, 520, 521, 620, 621, 900, 901]) {
+        await page.setViewportSize({ width, height: 760 });
+        if (platform === "linux" || width > 480) {
+          await expect(page.getByTestId("factory-setup-pill")).toBeVisible();
+        }
+        if (autopilot === "semi-auto" && width > 620) {
+          await expect(page.getByTestId("factory-titlebar-spend")).toBeVisible();
+        }
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const metrics = await measureFactoryTitlebar(page, platform);
+
+        if (platform === "linux") {
+          expect(metrics.captionCount, `${platform} ${autopilot} ${width}px captions`).toBe(3);
+        } else {
+          expect(metrics.captionCount, `${platform} ${autopilot} ${width}px captions`).toBe(0);
+        }
+        if (platform === "darwin" && width > 340) {
+          expect(metrics.brandLeft, `${platform} ${autopilot} ${width}px brandLeft`).toBeGreaterThanOrEqual(95.5);
+        }
+        expect(metrics.violations, `${platform} ${autopilot} ${width}px titlebar`).toEqual([]);
+      }
     }
-    if (platform === "darwin") {
-      expect(metrics.brandLeft).toBeGreaterThanOrEqual(95.5);
-    }
-    expect(metrics.violations).toEqual([]);
   });
 }
+
+test("Factory titlebar stays inside the win32 viewport at 420px even with fallback fonts", async ({ page }) => {
+  await page.route(/\.(woff2?|ttf|otf)(\?.*)?$/i, (route) => route.abort());
+  for (const autopilot of ["off", "semi-auto"] as const) {
+    await page.setViewportSize({ width: 420, height: 760 });
+    await page.goto(`/factory-v3-1.html?theme=dark&platform=win32&voice=connecting&autopilot=${autopilot}`);
+    const autopilotPill = page.getByTestId("factory-autopilot-pill");
+    await expect(autopilotPill).toBeVisible();
+    await expect(autopilotPill).toHaveText(autopilot === "semi-auto" ? /Semi-auto/ : /Off/);
+    await page.evaluate(() => window.factoryInvariants!.waitSettled());
+    const metrics = await measureFactoryTitlebar(page, "win32");
+    expect(metrics.violations, `win32 fallback fonts (${autopilot}) at 420px`).toEqual([]);
+  }
+});
 
 type IconButtonMetrics = {
   label: string;
