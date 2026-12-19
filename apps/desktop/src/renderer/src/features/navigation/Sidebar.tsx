@@ -491,6 +491,7 @@ type SidebarProps = {
   pagedNavigation?: ReturnType<typeof useBoundedNavigationWindow>;
   /** Paged resources whose landed page `threads` and `directories` lack. */
   pagesAwaitingRows?: readonly string[];
+  directoryIndexReady?: boolean;
   selectedThreadDirectoryKeys?: readonly string[];
   recentThreads?: NavigationThreadSummary[];
   /**
@@ -1741,6 +1742,7 @@ function SidebarContent(props: SidebarProps) {
   const directoryFilterMatcher = directoryFilterView.matcher;
   const sidebarSnapshot = useSidebarSnapshot({
     directories: sidebarDirectories,
+    directoryIndexReady: props.directoryIndexReady ?? Boolean(directoryIndexResource?.state.page),
     threads: props.threads,
     pageState: sidebarPageState,
     matcher: directoryFilterMatcher,

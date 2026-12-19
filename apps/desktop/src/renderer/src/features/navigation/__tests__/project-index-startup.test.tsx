@@ -12,10 +12,13 @@ afterEach(() => {
 });
 
 it.each([
-  ["local", "inbox"],
-  ["remote", "inbox"],
-  ["local", "directories"],
-] as const)("shows the first %s project pins without waiting for %s to reorder", async (scope, browseMode) => {
+  ["local", "inbox", 0],
+  ["remote", "inbox", 1],
+  ["local", "directories", 0],
+  ["local", "directories", 1],
+  ["remote", "directories", 1],
+  ["remote", "inbox", 2],
+] as const)("shows the first %s project pins in %s after %i selected projects", async (scope, browseMode, selected) => {
   // Exercise the production pace window. The owner can deliver the lens and
   // the directory index in separate renders, in either kind of window.
   setListChoreographyTimingOverride(undefined);
@@ -28,6 +31,7 @@ it.each([
     key: `directory:/${label}`, kind: "directory" as const, label, path: `/${label}`,
     pinnedRank: i === 0 ? undefined : String(3 - i),
   }));
+  const selectedKeys = projects.slice(0, selected).map((project) => project.key);
   const threads = [{
     id: "one", source: "codex" as const, title: "One", titleSource: "explicit" as const,
     linkedDirectories: [], inbox: { inInbox: true },
@@ -43,7 +47,7 @@ it.each([
   function Window() {
     navigation = useBoundedNavigationWindow({
       desktopApi, target, browseMode, enabled: true, visible: true,
-      selectedDirectoryKeys: target ? [projects[0]!.key] : undefined,
+      selectedDirectoryKeys: selectedKeys,
       attentionView: { id: "window", promoteOnTurnEnd: true },
       expandedByKey: {}, unpinnedExpandedByKey: {},
     });
@@ -75,11 +79,29 @@ it.each([
       now += paceMs + 1;
       await act(async () => lens.resolve());
       expect(navigation.resources.get("lens")?.state.page).toBeDefined();
-      if (target) expect(navigation.directories).toHaveLength(1);
+    } else if (selected) {
+      await act(async () => {});
+    }
+    if (selected) {
+      // An exact selection can supply even several projects before the index.
+      expect(navigation.directories).toHaveLength(selected);
+    }
+    // Hovering a provisional header still protects its position. The index
+    // may append rows, but cannot move those pins above it until release.
+    const provisional = target && browseMode === "directories"
+      ? view.container.querySelector('[data-hover-stable-row="directory"]') : undefined;
+    if (target && browseMode === "directories") {
+      expect(provisional).toBeTruthy();
+      fireEvent.pointerOver(provisional!);
     }
     now += 10;
     await act(async () => index.resolve());
     expect(navigation.directories).toHaveLength(3);
+    if (provisional) {
+      expect(view.container.querySelector('[data-hover-stable-row="directory"]')).toBe(provisional);
+      expect(pinned()).toEqual([]);
+      fireEvent.pointerLeave(provisional);
+    }
     const firstOrder = pinned();
     const rows = browseMode === "directories" ? "directory" : "thread";
     const row = view.container.querySelector(`[data-hover-stable-row="${rows}"]`)!;

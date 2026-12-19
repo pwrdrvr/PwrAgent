@@ -100,10 +100,14 @@ export function useSidebarListChoreography(params: {
   const choreography = useMemo((): HoverStableChoreography<HoverStableSidebarSnapshot> => ({
     // The lens can land before the project index. Give the first visible
     // projects their owner ranks and freeze those ranks for later updates.
-    admitArrivals: (shown, latest) => {
-      return shown.directories !== latest.directories
-        && !showsProjects(shown, directoriesLens) && showsProjects(latest, directoriesLens)
-        ? { ...shown, directories: latest.directories }
+    admitArrivals: (shown, latest, held) => {
+      // A selection can supply several descriptors before the first index.
+      // Replace that provisional order only when no visible rows are held.
+      const firstIndex = !shown.directoryIndexReady && latest.directoryIndexReady && !latest.filter;
+      const firstVisible = shown.directories !== latest.directories
+        && !showsProjects(shown, directoriesLens) && showsProjects(latest, directoriesLens);
+      return firstVisible || (firstIndex && !held)
+        ? { ...shown, directories: latest.directories, directoryIndexReady: latest.directoryIndexReady }
         : shown;
     },
     sameStructure: sameSidebarStructure,
@@ -130,11 +134,12 @@ export function useSidebarListChoreography(params: {
  */
 export function useSidebarSnapshot(params: {
   directories: HoverStableSidebarSnapshot["directories"];
+  directoryIndexReady: boolean;
   threads: HoverStableSidebarSnapshot["threads"];
   pageState: Pick<HoverStableSidebarSnapshot, "visibleKeys" | "order">;
   matcher: DirectoryThreadMatcher | undefined;
 }): HoverStableSidebarSnapshot {
-  const { directories, threads, pageState, matcher } = params;
+  const { directories, directoryIndexReady, threads, pageState, matcher } = params;
   const filter = useMemo((): HoverStableSidebarFilter | undefined => matcher ? {
     membership: new Set(threads.filter(matcher.matches).map(threadSummaryIdentityKey)),
     ...(matcher.openKeys ? { openKeys: matcher.openKeys } : {}),
@@ -142,11 +147,12 @@ export function useSidebarSnapshot(params: {
   const { visibleKeys, order } = pageState;
   return useMemo(() => ({
     directories,
+    directoryIndexReady,
     threads,
     visibleKeys,
     order,
     ...(filter ? { filter } : {}),
-  }), [directories, threads, visibleKeys, order, filter]);
+  }), [directories, directoryIndexReady, threads, visibleKeys, order, filter]);
 }
 
 /**

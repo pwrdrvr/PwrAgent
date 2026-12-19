@@ -26,7 +26,7 @@ function closestHoverStableRow(target: EventTarget | null): Element | null {
  */
 export type HoverStableChoreography<T> = {
   /** Seed newly visible structure without releasing or reordering the rest of the list. */
-  admitArrivals?: (shown: T, latest: T) => T;
+  admitArrivals?: (shown: T, latest: T, held: boolean) => T;
   sameStructure: (a: T, b: T) => boolean;
   /** Rows `shown` holds that `latest` no longer does. */
   leavingKeys: (shown: T, latest: T) => string[];
@@ -390,7 +390,9 @@ export function useHoverStableSnapshot<T>(params: {
 
   if (choreography) {
     const latest = params.value;
-    const shown = choreography.admitArrivals?.(shownValueRef.current, latest) ?? shownValueRef.current;
+    const held = hoveringRowRef.current || focusHeldRef.current;
+    const shown = choreography.admitArrivals?.(shownValueRef.current, latest,
+      held || clockRef.current.departingUntil !== undefined) ?? shownValueRef.current;
     shownValueRef.current = shown;
     const nextLeavingKeys = choreography.leavingKeys(shown, latest);
     const previousLeavingKeys = leavingKeysRef.current;
@@ -402,7 +404,6 @@ export function useHoverStableSnapshot<T>(params: {
     const keptSticky = new Set(leavingKeys.filter((key) => choreography.stickyKeys.has(key)));
     const target = keptSticky.size > 0 ? choreography.withSticky(shown, latest, keptSticky) : latest;
     let value: T;
-    const held = hoveringRowRef.current || focusHeldRef.current;
     if (!held && isImmediateListChoreographyTiming(choreography.timing)) {
       // Nothing to wait for and nothing to animate: commit in this render.
       shownValueRef.current = target;
