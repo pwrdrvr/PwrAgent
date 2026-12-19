@@ -157,11 +157,19 @@ test("picks dispatch settings with the keyboard and remembers them on the raisin
     expect(menuBox!.x).toBeGreaterThanOrEqual(8);
     expect(menuBox!.x + menuBox!.width).toBeLessThanOrEqual(viewportWidth - 8 + 0.5);
     await menu.screenshot({ path: testInfo.outputPath("todo-dispatch-popover.png"), animations: "disabled" });
-    await readyRows.first().press("ArrowDown");
+    // This thread's own setting is Current, above the rows, with its effort
+    // under it; the rows start at the newest recent.
+    const current = menu.getByRole("region", { name: "Current" });
+    await expect(current).toContainText("This thread");
+    await expect(current.getByRole("slider", { name: "Effort" })).toHaveAttribute("aria-valuetext", "high");
     await expect(recentXhigh).toBeFocused();
-    await app.window.keyboard.press("Enter");
-    await expect(menu).not.toBeVisible();
+    await recentXhigh.press("Enter");
+    // A row becomes Current and the panel stays open for its effort.
     await expect(chip).toHaveAccessibleName(/GPT-5.5, xhigh effort/);
+    await expect(menu).toBeVisible();
+    await expect(current.getByRole("slider", { name: "Effort" })).toHaveAttribute("aria-valuetext", "xhigh");
+    await app.window.keyboard.press("Escape");
+    await expect(menu).not.toBeVisible();
     await expect(stack).toContainText("Picked for this card");
     await stack.getByRole("heading", { name: "Cache the signing-key lookup", exact: true }).click();
     await expect(app.window.locator(".data-tooltip-layer")).not.toBeVisible();

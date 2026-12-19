@@ -51,6 +51,30 @@ export function captureRunnerLabel(
     ?? (isCaptureRunner(backend) ? RUNNER_FALLBACK_LABELS[backend] : backend);
 }
 
+/**
+ * The runner rail's rows, in CAPTURE_RUNNERS order. A runner that is not
+ * connected keeps its place, dimmed, with the reason; only the chosen one of
+ * those can still be picked, so a saved choice is never stuck.
+ */
+export function captureRunnerChoices(
+  chosen: string,
+  backends: readonly BackendSummary[],
+): { value: string; label: string; disabled?: boolean; unavailable?: boolean; description?: string }[] {
+  return CAPTURE_RUNNERS.map((runner) => {
+    const label = captureRunnerLabel(runner, backends);
+    if (backends.some((backend) => backend.kind === runner && backend.available)) {
+      return { value: runner, label };
+    }
+    return {
+      value: runner,
+      label,
+      ...(runner === chosen ? {} : { disabled: true }),
+      unavailable: true,
+      description: "Not connected",
+    };
+  });
+}
+
 export type TokenMiserModelChoices = {
   gate: DesktopSettingsValue<TokenMiserGateProvider>;
   summarizer: DesktopSettingsValue<TokenMiserSummarizerMode>;
