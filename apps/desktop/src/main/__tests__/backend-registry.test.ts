@@ -5610,7 +5610,7 @@ describe("DesktopBackendRegistry", () => {
       const { result: response, writes } = await measureSqliteWrites(() => registry.startThread({ backend, cwd: directoryPath, parentThreadId: parentId,
         ...(explicitParentBackend || parentBackend !== backend ? { parentThreadBackend: parentBackend } : {}) }));
       if (checkBudget) expectSqliteWriteBudget({ scenario: "all-pinned-project-thread-creation", writes,
-        note: "A rejected parent port leaves the ordinary root-creation budget, including the visibility pin, unchanged." });
+        note: "One new thread with its automatic pin and a pre-baseline creation record. The startup record adds about 0.41 MB per 100 starts before initialization." });
       const saved = await overlayStore.getThreadOverlayState({ backend, threadId });
       const parent = await overlayStore.getThreadOverlayState({ backend: parentBackend, threadId: parentId });
       // Storage owns the relationship. A root needs its own pin; a saved child
@@ -5863,7 +5863,7 @@ describe("DesktopBackendRegistry", () => {
       const { result, writes } = await measureSqliteWrites(() => registry.startThread({ backend: "codex", cwd: directoryPath }));
       expect(result).toMatchObject({ pinnedRank: "0" });
       expectSqliteWriteBudget({ scenario: "all-pinned-project-thread-creation", writes,
-        note: "One new thread including its automatic pin: 4 commits, ~0.054 MB/thread and ~5.4 MB/day at 100 starts/day; 0 MB/day idle." });
+        note: "One new thread with its automatic pin and a pre-baseline creation record. The startup record adds about 0.41 MB per 100 starts before initialization." });
     } finally {
       await registry.close();
     }

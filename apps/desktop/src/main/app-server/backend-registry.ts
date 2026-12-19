@@ -7150,6 +7150,10 @@ export class DesktopBackendRegistry {
     return this.startupProviderRefreshStatus;
   }
 
+  initializeNavigationUnreadBaseline(threads: readonly NavigationThreadSummary[]): void {
+    this.overlayStore.initializeNavigationUnreadBaseline?.(threads);
+  }
+
   private async publishRefreshedProviderThreadsToCache(
     refreshes: readonly StartupProviderThreadRefresh[],
     observationSequence = this.reserveThreadInfoObservation(),
@@ -12270,6 +12274,7 @@ export class DesktopBackendRegistry {
         () => stackWorktree ? stackWorktree.admit(submit) : submit(),
       ),
       rejection: (error) => userActionableMcpConnectionConfigError(error, mcpConnectionRegistrations),
+      recordAcceptance: (identity) => this.overlayStore.recordNavigationStartupCreation?.(identity),
       bindPdf: ({ threadId }) => { pdfMcpRegistration?.bindThread(threadId); },
       rememberPending: async ({ threadId }) => {
         const pendingThreadKey = buildThreadIdentityKey(backend, threadId);
@@ -12835,7 +12840,10 @@ export class DesktopBackendRegistry {
         throw error;
       }
     }
-    if (backend === "claude" || isAcpBackendId(backend)) await pending?.land(result.threadId, codexEnvironmentStartupFailure);
+    if (backend === "claude" || isAcpBackendId(backend)) {
+      this.recordForkStartupCreation(backend, result.threadId);
+      await pending?.land(result.threadId, codexEnvironmentStartupFailure);
+    }
     const pendingThreadKey = buildThreadIdentityKey(backend, result.threadId);
     this.pendingCreationPlacement.add(pendingThreadKey);
     let gitBranch: string | undefined;
@@ -13032,8 +13040,6 @@ export class DesktopBackendRegistry {
     pending?: PendingThreadStartReporter,
     failure?: CodexEnvironmentStartupFailure,
   ): Promise<{ threadId: string }> {
-    if (!pending) return await client.forkThread!(request);
-
     let activeForks = this.reportedCodexForks.get(client);
     if (!activeForks) {
       activeForks = new Set();
@@ -13043,12 +13049,24 @@ export class DesktopBackendRegistry {
     activeForks.add(announced.promise);
     try {
       const result = await client.forkThread!(request);
-      await pending.land(result.threadId, failure);
+      // Provider inventory can include the fork once this barrier releases.
+      this.recordForkStartupCreation("codex", result.threadId);
+      await pending?.land(result.threadId, failure);
       return result;
     } finally {
       activeForks.delete(announced.promise);
       if (activeForks.size === 0) this.reportedCodexForks.delete(client);
       announced.resolve();
+    }
+  }
+
+  private recordForkStartupCreation(backend: AppServerBackendKind, threadId: string): void {
+    try {
+      this.overlayStore.recordNavigationStartupCreation?.({ backend, threadId });
+    } catch (error) {
+      backendRegistryLog.warn("failed to record accepted fork for startup unread", {
+        backend, threadId, error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 

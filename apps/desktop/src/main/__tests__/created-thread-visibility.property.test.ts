@@ -312,7 +312,7 @@ async function assertPeerParentPlacement(parentPinnedHere: boolean): Promise<voi
     if (!parentPinnedHere) {
       expectSqliteWriteBudget({
         scenario: "peer-parent-collapsed-project-thread-creation",
-        note: "A peer agent's new thread into a collapsed project, with its parent link and automatic pin. At 100 starts/day, about 7 MB/day. No idle writes.",
+        note: "A peer agent's new thread into a collapsed project, with its parent link, automatic pin and one pre-baseline creation record.",
         writes,
       });
     }
@@ -453,7 +453,7 @@ it("budgets a cold start into a project with a saved collapsed fold", async () =
     expect(result.pinnedRank).toBe("0");
     expectSqliteWriteBudget({
       scenario: "cold-collapsed-project-thread-creation",
-      note: "One new thread, including its automatic pin with no navigation snapshot. At 100 starts/day, about 5.4 MB/day. No idle writes.",
+      note: "One new thread with its automatic pin from a saved fold and one pre-baseline creation record.",
       writes,
     });
   } finally {
