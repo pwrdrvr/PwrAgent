@@ -287,6 +287,25 @@ it("points to the repair while gateway checks keep pairing closed", async () => 
   expect(screen.queryByRole("button")).toBeNull();
 });
 
+it("keeps forwarding controls in place without allowing new grants during a gateway check", async () => {
+  const status: CloudflareSetupStatus = { ...off, connect: {
+    linked: true, state: "online", share: true,
+    devices: [{ key: "first", send: true }, { key: "second", send: false, forward: true }],
+    invite: { nonce: "test-nonce", expires: Date.now() + 300_000, url: "pwragent-mobile://pair?example" },
+  } };
+  const api = { configureFederationCloudflare: async () => status } as DesktopApi;
+  const view = render(<ConnectSetup api={api} />);
+  const allow = await screen.findByRole("button", { name: "Allow other computers" });
+  expect(allow).toBeEnabled();
+  view.rerender(<ConnectSetup api={api} checking enabled={false} />);
+  expect(allow).toBeInTheDocument();
+  expect(allow).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Stop forwarding" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Pair through a gateway" })).toBeNull();
+  view.rerender(<ConnectSetup api={api} />);
+  expect(allow).toBeEnabled();
+});
+
 it.each([false, true])("pauses an open phone invitation on failed checks and keeps management available (candidate %s)", async candidate => {
   const status: CloudflareSetupStatus = { ...off, connect: {
     linked: true, state: "online", devices: [{ key: "paired-phone", send: false }],

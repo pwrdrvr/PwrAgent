@@ -199,7 +199,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
 
   const button = (label: string, request: Request, primary = false) => (
     <button type="button" className={primary ? "button button--primary" : "button button--secondary"}
-      disabled={!configure || !status || !!busy}
+      disabled={!configure || !status || !!busy || (request.action === "connect-forward" && request.enabled && !enabled)}
       aria-busy={busy === request.action || undefined} onClick={() => void run(request)}>{label}</button>
   );
   const invite = enabled || status?.invite?.routed ? status?.invite : undefined;
@@ -304,14 +304,14 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
           <div className="settings-button-row">
             {button(status.share ? "Stop offering this computer" : "Offer through trusted gateways",
               { action: "connect-share", enabled: !status.share })}
-            {status.share && !invite && button("Pair through a gateway", { action: "connect-route-pair" })}
+            {status.share && !status.invite && button("Pair through a gateway", { action: "connect-route-pair" })}
             {status.viaOnly && enabled && button("Enable direct access", { action: "connect-gateway" })}
           </div>
         </>}
         {status.devices?.length ? <div className="connect-devices">
           {status.devices.map(({ key, send, forward }) => <div key={key} className="cloudflare-setup__client">
             <span>iPhone · {key.slice(0, 8)} · {send ? "Read and send" : "Read only"}</span>
-            {!status.viaOnly && (enabled || forward) && button(forward ? "Stop forwarding" : "Allow other computers",
+            {!status.viaOnly && (enabled || checking || forward) && button(forward ? "Stop forwarding" : "Allow other computers",
               { action: "connect-forward", key, enabled: !forward })}
             {button("Revoke " + key.slice(0, 8), { action: "connect-revoke", key })}
           </div>)}
