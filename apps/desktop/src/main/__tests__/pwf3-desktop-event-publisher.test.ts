@@ -10,6 +10,7 @@ import { PeerRole, validatePwf3StreamItem, type Receipt, type ReplayCursor } fro
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { OperatorRequestService } from "../operator-requests/operator-request-service";
 import type { OwnerQueueEvents } from "../owner-queue-services";
+import { createDesktopPlatformHandlers, type DesktopPlatformServices } from "../federation/pwf3-desktop-platform-handlers";
 import { createDesktopEventPublisher } from "../federation/pwf3-desktop-event-publisher";
 
 const { SUB_OPEN, SUB_RESET, EVENT_BATCH, SUB_ACK } = Pwf3FrameType.EventStream;
@@ -796,5 +797,102 @@ it("fails closed on a throwing source at open and refresh without skipping later
   expect(a.reasons()).toEqual([E.ERR_SCOPE_DENIED]);
   expect(b.reasons()).toEqual([E.ERR_SCOPE_DENIED]);
   expect((await open("a", first.cursor())).reasons()).toEqual([E.ERR_SCOPE_DENIED]);
+  publisher.dispose();
+});
+
+it.each([undefined, 0, 7])("encodes empty and segmented transcript batches with gap %s", async gapAfterOffset => {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("viewer", thread, signal);
+  const cursor = feed.cursor();
+  const live = await watch("viewer", "thread", thread, cursor);
+  const item = { itemId: "id", content: "a", role: "assistant" as const, origin: "owner", offset: 0 };
+  const second = { ...item, itemId: "next" };
+  const gap = gapAfterOffset === undefined ? {} : { gapAfterOffset };
+  publisher.transcript("viewer", thread, { turnId: "empty", items: [], ...gap });
+  publisher.transcript("viewer", thread, { turnId: "t", items: [item, second], ...gap });
+  const replay = await watch("viewer", "thread", thread, cursor);
+  for (const receiver of [live, replay]) {
+    await vi.waitFor(() => expect(receiver.types().length).toBeGreaterThan(1));
+    expect(receiver.reasons()).toEqual([]);
+    await vi.waitFor(() => expect(receiver.batches()).toHaveLength(3));
+    expect(receiver.batches()).toMatchObject([
+      { events: [{ turnId: "empty", items: [], ...gap }] },
+      { events: [{ turnId: "t", items: [item] }] },
+      { events: [{ turnId: "t", items: [second], ...gap }] },
+    ]);
+    expect(receiver.batches()[1]).not.toHaveProperty("events.0.gapAfterOffset");
+  }
+  publisher.dispose();
+});
+
+it.each(["operator", "notifications", "factory", "checkout"] as const)(
+  "pairs %s state only with a stable, registered viewer cursor", async topic => {
+    const { publisher, watch, authorized, signal } = fixture();
+    const link = new AbortController();
+    const caller = { authenticatedOrigin: "a", grants: 8191n, role: PeerRole.client, signal };
+    const owner = "owner";
+    const scope = { owner, ...(topic === "factory" && { projectKey: "p" }), ...(topic === "checkout" && { resourceId: "r" }) };
+    const change = (viewer: string) => {
+      switch (topic) {
+        case "operator": return publisher.operatorChanged(viewer, "requests");
+        case "notifications": return publisher.notificationsChanged(viewer);
+        case "factory": return publisher.factoryChanged(viewer, "p", "items");
+        case "checkout": return publisher.checkoutChanged(viewer, "r", "status");
+      }
+    };
+    const pending = vi.fn(async () => {});
+    const state = topic === "factory" ? { items: [], policies: [], prStates: [] }
+      : topic === "checkout" ? { resource: { id: "r", name: "CPU" }, allocations: [] } : { items: [] };
+    const { reads } = createDesktopPlatformHandlers({ snapshots: {
+      publisher, lifetime: () => link.signal, [topic]: async () => { await pending(); return state; },
+    } } as unknown as DesktopPlatformServices);
+    function read() {
+      switch (topic) {
+        case "operator": return reads.operatorState({ owner }, caller);
+        case "notifications": return reads.notificationsState({ owner }, caller);
+        case "factory": return reads.factoryState({ owner, projectKey: "p" }, caller);
+        case "checkout": return reads.checkoutState({ owner, resourceId: "r" }, caller);
+      }
+    }
+    const first = await read();
+    expect(first.typedState).toEqual(state);
+    expect(first.snapshot.seq).toBe(0n);
+    change("a");
+    const open = (resume: ReplayCursor) => watch("a", topic, scope, resume);
+    const live = await open(first.snapshot);
+    expect(live.types()).toEqual([SUB_ACK, EVENT_BATCH]);
+    pending.mockImplementationOnce(async () => change("b"));
+    expect((await read()).snapshot.seq).toBe(1n);
+    pending.mockImplementationOnce(async () => change("a"));
+    await expect(read()).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+    for (let i = 0; i < 65; i++) change("a");
+    expect((await open(first.snapshot)).types()).toEqual([SUB_RESET]);
+    const recovered = await read();
+    expect(recovered.snapshot.seq).toBe(67n);
+    const fresh = await open(recovered.snapshot);
+    expect(fresh.types()).toEqual([SUB_ACK]);
+    pending.mockImplementationOnce(async () => { authorized.mockReturnValue(false); });
+    await expect(read()).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+    expect(fresh.reasons()).toEqual([E.ERR_SCOPE_DENIED]);
+    authorized.mockReturnValue(true);
+    const next = await read();
+    expect(next.snapshot.epoch).not.toEqual(first.snapshot.epoch);
+    link.abort();
+    expect((await open(next.snapshot)).types()).toEqual([SUB_RESET]);
+    publisher.dispose();
+  });
+
+it("uses the already registered change log and isolates the returned snapshot from later mutations", async () => {
+  const { publisher, signal } = fixture();
+  const feed = publisher.operator("a", signal);
+  publisher.operatorChanged("a", "requests");
+  const rows = ["one"];
+  const captured = await publisher.capture("a", { topic: "operator", scope: { owner: "owner" } },
+    signal, signal, async () => rows);
+  expect(captured.snapshot).toEqual(feed.cursor());
+  rows.push("two");
+  publisher.operatorChanged("a", "questions");
+  expect(captured.typedState).toEqual(["one"]);
+  expect(captured.snapshot.seq).toBe(1n);
   publisher.dispose();
 });

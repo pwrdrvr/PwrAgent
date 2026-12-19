@@ -1,17 +1,26 @@
 import { pathToFileURL } from "node:url";
 import { createHash, generateKeyPairSync, Hash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { link } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import { Pwf3CoreFeature, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { pushFederationFile } from "../federation/federation-file-push";
+import { createDesktopEventPublisher } from "../federation/pwf3-desktop-event-publisher";
+import type { Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import { bindApplication } from "../federation/pwf3-application";
 import type { DesktopDomainOptions } from "../federation/pwf3-desktop-domain-adapter";
 import {
-  createDesktopResourceAdapter, desktopHistoryMedia, desktopMessagingAttachment, desktopThreadFileInput, desktopTransfers, desktopTurnInput,
+  createDesktopResourceAdapter, desktopFilePush, desktopHistoryMedia, desktopLaunchpadInput, desktopMessagingAttachment, desktopThreadFileInput, desktopTransfers, desktopTurnInput,
 } from "../federation/pwf3-desktop-resource-adapter";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
+
+vi.mock(import("node:fs/promises"), async original => {
+  const fs = await original();
+  return { ...fs, link: vi.fn(fs.link) };
+});
 
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest();
 const data = Buffer.from("deadbeef", "hex");
@@ -31,17 +40,20 @@ async function endpoint(local: string, next: string) {
       publicKeyPem: pem,
     }),
   }, local, originRoot, [], pin => pin)!;
-  const grants = ["turn_input_blobs", "file_pull", "gateway_relay", "messaging_files"];
+  const grants = ["thread_navigation", "thread_detail", "turn_input_blobs", "file_pull", "gateway_relay", "messaging_files", "file_push"];
   const permissions = { filePull: true, filePush: false };
   const revoked = new Set<string>();
   const replay = vi.fn();
+  const retainedMedia = vi.fn();
+  const receiving = { enabled: false };
   const app = bindApplication(policy, carrier, {
     originRoot, full: () => true, capabilities: () => grants, directory: () => [],
     resourceCheckoutProtocol: () => undefined, connected() {}, disconnected() {},
     callbacks: () => ({ onEnvelope() {} }),
     permissions: () => permissions,
     resources: createDesktopResourceAdapter({
-      inbox, canRead: (viewer, thread) => viewer === "viewer" && thread.threadId === "t",
+      filePushEnabled: () => receiving.enabled,
+      inbox, retainedMedia, canRead: (viewer, thread) => viewer === "viewer" && thread.threadId === "t",
       registry: {
         resolveThread: vi.fn().mockResolvedValue({ id: "t", source: "codex", linkedDirectories: [{ path: originRoot }] }),
         readThreadTurnReplay: replay, getThreadTranscriptImageRoots: async () => [originRoot],
@@ -50,7 +62,7 @@ async function endpoint(local: string, next: string) {
     routing: { local, next: () => next, source: () => grants, revoked: (peer: string) => revoked.has(peer) },
   } as unknown as Parameters<typeof bindApplication>[2]);
   onTestFinished(() => { app.dispose(); rmSync(originRoot, { recursive: true, force: true }); });
-  return { originRoot, permissions, revoked, replay, app, carrier, pem, identity: await carrier.keys.loadOrCreate(), grants, inbox };
+  return { originRoot, receiving, permissions, revoked, replay, retainedMedia, app, carrier, pem, identity: await carrier.keys.loadOrCreate(), grants, inbox };
 }
 type Endpoint = Awaited<ReturnType<typeof endpoint>>;
 
@@ -351,4 +363,156 @@ it("rejects empty images before claiming inbox files and accepts empty ordinary 
   const [prompt, attachment] = await resolve(viewer, target.thread, "Review", [inbox, file]);
   expect(prompt).toMatchObject({ text: expect.stringContaining(hash(data).toString("hex")) });
   expect(attachment).toEqual({ type: "file", name: "empty.txt", mimeType: "text/plain", data: "", sizeBytes: 0 });
+});
+
+it.each([1, 3])("delivers one owner-selected file over %i hop(s) and binds the exact receipt", async hops => {
+  const { owner, resources, links } = await topology(hops);
+  const transfers = desktopTransfers(resources, "owner");
+  const viewer = { authenticatedOrigin: "viewer" };
+  const directory = join(realpathSync(owner.originRoot), "downloads");
+  const onCompleted = vi.fn();
+  const deliver = desktopFilePush(owner.app.resources, () => links.at(-1)!.server, { directory: () => directory, onCompleted });
+  const stage = () => transfers.filePush("item.bin", data);
+  await expect(stage()).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  owner.permissions.filePush = true;
+  owner.receiving.enabled = true;
+  await expect(transfers.filePush("../outside", data)).rejects.toMatchObject({ code: E.ERR_INVALID_REQUEST });
+  const ref = await stage();
+  await expect(deliver({ authenticatedOrigin: "other" }, ref)).rejects.toThrow();
+  await expect(deliver(viewer, { ...ref, digest: new Uint8Array(32) })).rejects.toThrow();
+  await expect(deliver(viewer, await transfers.turnInput(target.thread, "a", "text/plain", data))).rejects.toThrow();
+  const claims = await Promise.allSettled([deliver(viewer, ref), deliver(viewer, ref)]);
+  expect(claims.map(c => c.status)).toEqual(["fulfilled", "rejected"]);
+  await expect(deliver(viewer, ref)).rejects.toThrow();
+  expect(onCompleted).toHaveBeenCalledExactlyOnceWith("viewer", {
+    path: join(directory, "item.bin"), sizeBytes: data.length, sha256: hash(data).toString("hex"),
+  });
+  expect(readFileSync(join(directory, "item.bin"))).toEqual(data);
+  const next = await pushFederationFile({
+    peer: "owner", transfers,
+    async command(request) {
+      if (request.tag !== "file.push") throw new Error("wrong command");
+      const result = await deliver(viewer, request.typedInput.ref);
+      return { ...request, outcome: "completed", result } as unknown as Receipt;
+    },
+  }, data, "item.bin");
+  expect(next.path).toBe(join(directory, "item (1).bin"));
+  const revoked = await stage();
+  owner.permissions.filePush = false;
+  await expect(deliver(viewer, revoked)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(readdirSync(directory).sort()).toEqual(["item (1).bin", "item.bin"]);
+  expect(onCompleted).toHaveBeenCalledTimes(2);
+});
+
+it.each([1, 2])("delivers transcript() without a gap across bindApplication over %i hop(s)", async hops => {
+  const { owner, viewer, links } = await topology(hops);
+  const publisher = createDesktopEventPublisher({
+    owner: "owner", server: owner.app.subscriptions, authorized: id => id === "viewer",
+  });
+  const feed = publisher.thread("viewer", target.thread, links.at(-1)!.server.signal);
+  const failed = vi.fn();
+  const read = vi.fn(async () => ({ cursor: feed.cursor(), state: null }));
+  const turns: unknown[] = [];
+  const subscription = viewer.app.subscriptions.create<null, unknown>({
+    owner: "owner", topic: "thread", scope: target.thread, failed, read,
+    apply(_, batch) { turns.push(...batch.events); return null; },
+  });
+  await subscription.resume();
+  const empty = { turnId: "empty", items: [] };
+  const update = { turnId: "live", items: [{ itemId: "i", content: "text", origin: "message", role: "assistant" as const, offset: 0 }] };
+  publisher.transcript("viewer", target.thread, empty);
+  publisher.transcript("viewer", target.thread, update);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(failed).not.toHaveBeenCalled();
+  expect(read).toHaveBeenCalledOnce();
+  expect(turns).toEqual([empty, update]);
+  subscription.suspend();
+  publisher.dispose();
+});
+
+it("claims launchpad attachments for the authenticated project and resolves retained transcript URLs", async () => {
+  const { owner, resources, links } = await topology(2);
+  const transfers = desktopTransfers(resources, "owner");
+  const claim = desktopLaunchpadInput(owner.app.resources, () => links.at(-1)!.server);
+  const viewer = { authenticatedOrigin: "viewer" };
+  const stage = () => transfers.launchpadInput("project", "a.bin", "application/octet-stream", data);
+  await expect(claim(viewer, "other", "", [await stage()])).rejects.toThrow();
+  const ref = await stage();
+  expect(await claim(viewer, "project", "read", [ref])).toEqual([
+    { type: "text", text: "read" },
+    { type: "file", name: "a.bin", mimeType: "application/octet-stream", data: data.toString("base64"), sizeBytes: data.length },
+  ]);
+  await expect(claim(viewer, "project", "again", [ref])).rejects.toThrow();
+  const selector = { kind: "image" as const, url: "pwragent-image://file/retained" };
+  owner.retainedMedia.mockResolvedValue({ name: "img", bytes: png, mediaType: "image/png" });
+  expect((await transfers.transcriptUrl(target.thread, selector)).bytes).toEqual(png);
+  expect(owner.retainedMedia).toHaveBeenCalledExactlyOnceWith("viewer", target.thread, selector);
+});
+
+it.each([1, 4])("bounds exclusive publish attempts with %i concurrent writers of the same filename", async writers => {
+  const { owner, resources, links } = await topology(1);
+  owner.permissions.filePush = true;
+  owner.receiving.enabled = true;
+  const transfers = desktopTransfers(resources, "owner");
+  const directory = join(realpathSync(owner.originRoot), "downloads");
+  let attempts = 0;
+  const deliver = desktopFilePush({
+    deliverFilePush(session, caller, ref, publish) {
+      return owner.app.resources.deliverFilePush(session, caller, ref, (bytes, authorize) =>
+        publish(bytes, () => { authorize(); attempts++; }));
+    },
+  }, () => links[0].server, { directory: () => directory, onCompleted() {} });
+  const paths: string[] = [];
+  const sizes = [8, 16, 32];
+  const work: number[] = [];
+  for (const size of sizes) {
+    while (paths.length < size) {
+      const refs = [];
+      for (let i = 0; i < writers; i++) {
+        refs.push(await transfers.filePush("report.bin", Buffer.from([paths.length + i])));
+      }
+      const results = await Promise.all(refs.map(ref => deliver(viewer, ref)));
+      paths.push(...results.map(result => result.path));
+    }
+    work.push(attempts);
+  }
+  expect(readdirSync(directory)).toHaveLength(paths.length);
+  paths.forEach((file, i) => expect(readFileSync(file)).toEqual(Buffer.from([i])));
+  for (const [i, size] of sizes.entries()) expect(work[i], JSON.stringify(work)).toBeLessThanOrEqual(4 * size);
+});
+
+it.each([1, 2])("refuses unsupported file delivery before staging over %i hop(s)", async hops => {
+  const { owner, resources } = await topology(hops);
+  owner.permissions.filePush = true;
+  const upload = vi.spyOn(resources, "upload");
+  const send = () => desktopTransfers(resources, "owner").filePush("file.bin", data);
+  for (let i = 0; i < 9; i++) await expect(send()).rejects.toMatchObject({ code: E.ERR_PROFILE_UNSUPPORTED });
+  expect(upload).not.toHaveBeenCalled();
+  owner.receiving.enabled = true;
+  await expect(send()).resolves.toMatchObject({ purpose: "filePush" });
+});
+
+it("receives on a volume without hard links without replacing an existing destination", async () => {
+  const { owner, resources, links } = await topology(1);
+  owner.permissions.filePush = true;
+  owner.receiving.enabled = true;
+  const directory = realpathSync(owner.originRoot);
+  const onCompleted = vi.fn();
+  const deliver = desktopFilePush(owner.app.resources, () => links[0].server, { directory: () => directory, onCompleted });
+  const existing = join(directory, "item.bin");
+  writeFileSync(existing, "existing");
+  const stage = () => desktopTransfers(resources, "owner").filePush("item.bin", data);
+  const ref = await stage();
+  const unsupported = Object.assign(new Error("link unsupported"), { code: "ENOTSUP" });
+  vi.mocked(link).mockRejectedValueOnce(unsupported).mockRejectedValueOnce(unsupported);
+  const result = await deliver(viewer, ref);
+  expect(result.path).toEqual(join(directory, "item (1).bin"));
+  expect(readFileSync(existing, "utf8")).toBe("existing");
+  expect(readFileSync(result.path)).toEqual(data);
+  expect(onCompleted).toHaveBeenCalledExactlyOnceWith("viewer", result);
+  const next = await stage();
+  vi.mocked(link).mockRejectedValueOnce(Object.assign(new Error("disk failure"), { code: "EIO" }));
+  await expect(deliver(viewer, next)).rejects.toMatchObject({ code: "EIO" });
+  expect(onCompleted).toHaveBeenCalledOnce();
+  expect(readdirSync(directory).filter(name => name.startsWith(".pwragent-transfer-"))).toEqual([]);
 });

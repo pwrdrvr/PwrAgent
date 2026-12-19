@@ -31,7 +31,7 @@ type Page<K extends Collection> = Infer<ReturnType<typeof collectionResponse<Inf
 type Terminal = { sessionId: string; lease: string };
 type Research = QueryResult<"research.readItem">;
 type Inbox = "operator" | "notifications";
-type ChangeTarget =
+export type ChangeTarget =
   | { topic: Inbox; scope: { owner: string }; thread?: ThreadKey }
   | { topic: "factory"; scope: { owner: string; projectKey: string } }
   | { topic: "checkout"; scope: { owner: string; resourceId: string } };
@@ -69,7 +69,14 @@ function key(viewer: string, target: Target) {
 // Register interest at the producer. There is no traversal of connections,
 // threads or even other projections of the same collection on publication.
 export function createDesktopEventPublisher({ owner, server, authorized, registry, queueEvents }: Options) {
-  type Feed = { close(): void; emit(value: unknown): void };
+  type Capture = {
+    lifetime: AbortSignal;
+    stopped: AbortController;
+    users: number;
+    opened: boolean;
+    cursor(): ReplayCursor;
+  };
+  type Feed = { capture?: Capture; deny(): void; close(): void; emit(value: unknown): void };
   const feeds = new Map<string, Feed>();
   let disposed = false;
 
@@ -120,6 +127,11 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           && (event === undefined || !visible || visible(event));
       },
       follow(after, abort, ack, deliver, expired) {
+        const capture = feed.capture;
+        if (capture && !abort.aborted) {
+          capture.users++;
+          abort.addEventListener("abort", () => { capture.users--; }, { once: true });
+        }
         return source.follow(after, abort, ack, deliver, expired);
       },
     });
@@ -132,9 +144,15 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       signal.removeEventListener("abort", close);
       if (unindex) unindex();
       feeds.delete(id);
+      if (feed.capture) {
+        const group = captures.get(viewer);
+        group?.delete(id);
+        if (!group?.size) captures.delete(viewer);
+        feed.capture.stopped.abort(new CommandError(reason));
+      }
       unregister(reason);
     }
-    const feed: Feed = { close, emit(value) {
+    const feed: Feed = { close, deny: () => detach(E.ERR_SCOPE_DENIED), emit(value) {
       if (feeds.get(id) !== feed) return;
       try {
         if (!authorized(viewer, target)) return detach(E.ERR_SCOPE_DENIED);
@@ -174,9 +192,10 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       if ("items" in change) {
         const { turnId, gapAfterOffset } = change;
         const items = historySegments(change.items);
-        if (!items.length) log.append({ turnId, items: [], gapAfterOffset });
+        const gap = gapAfterOffset === undefined ? {} : { gapAfterOffset };
+        if (!items.length) log.append({ turnId, items: [], ...gap });
         for (const item of items) {
-          log.append({ turnId, items: [item], ...(item === items.at(-1) && { gapAfterOffset }) });
+          log.append({ turnId, items: [item], ...(item === items.at(-1) && gap) });
         }
         return;
       }
@@ -263,18 +282,87 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     }
   }
 
-  function changes(viewer: string, target: ChangeTarget, signal: AbortSignal) {
+  function changes(viewer: string, target: ChangeTarget, signal: AbortSignal, explicit = true) {
     type Marker = SubscriptionChange[keyof SubscriptionChange];
     const log = new ReplayLog<Marker, null>(null, () => null, 64);
     const visible = (event: Marker) => !("thread" in event) || !event.thread
       || ((target.topic === "operator" || target.topic === "notifications")
         && authorized(viewer, { ...target, thread: event.thread }));
-    return install<Marker, Marker>(viewer, target, signal, log, event => {
+    const registered = install<Marker, Marker>(viewer, target, signal, log, event => {
       if (!visible(event)) return;
       // Validate before committing a cursor, including while disconnected.
       encodeValue<Marker>(subscriptionChanges[target.topic], event);
       log.append(event);
     }, visible);
+    // An explicitly registered source stays pinned until its owner closes it.
+    const feed = feeds.get(key(viewer, target))!;
+    feed.capture = {
+      lifetime: signal, stopped: new AbortController(), users: explicit ? 1 : 0, opened: explicit, cursor: registered.cursor,
+    };
+    return registered;
+  }
+
+  // Keep idle logs across the gap between Lane 2 and SUB_OPEN. A read or
+  // active follower pins its exact viewer/scope until it releases the log.
+  const captures = new Map<string, Map<string, Feed>>();
+  async function capture<T>(viewer: string, target: ChangeTarget, lifetime: AbortSignal,
+    signal: AbortSignal, read: () => Promise<T>) {
+    signal.throwIfAborted();
+    lifetime.throwIfAborted();
+    if (target.scope.owner !== owner) throw new CommandError(E.ERR_SCOPE_DENIED);
+    const id = key(viewer, target);
+    let feed = feeds.get(id);
+    if (!authorized(viewer, target)) {
+      feed?.deny();
+      throw new CommandError(E.ERR_SCOPE_DENIED);
+    }
+    if (feed?.capture && feed.capture.lifetime !== lifetime) {
+      feed.close();
+      feed = undefined;
+    }
+    const group = captures.get(viewer) ?? new Map<string, Feed>();
+    if (!feed) {
+      if (group.size >= 32) {
+        const idle = [...group.values()].find(entry => !entry.capture?.users);
+        if (!idle) throw new CommandError(E.ERR_OVERLOADED_BUSY);
+        idle.close();
+      }
+      changes(viewer, target, lifetime, false);
+      feed = feeds.get(id)!;
+    }
+    const handle = feed.capture;
+    if (!handle) throw new CommandError(E.ERR_CONFLICT);
+    group.delete(id);
+    group.set(id, feed);
+    captures.set(viewer, group);
+    handle.users++;
+    const snapshot = handle.cursor();
+    // A port may keep working after cancellation. Release just this read's
+    // pin even if the port never replies, and observe any late rejection.
+    const stop = AbortSignal.any([signal, handle.stopped.signal]);
+    const cancelled = Promise.withResolvers<never>();
+    const cancel = () => cancelled.reject(stop.reason);
+    try {
+      const pending = read();
+      if (stop.aborted) cancel();
+      else stop.addEventListener("abort", cancel, { once: true });
+      const state = await Promise.race([pending, cancelled.promise]);
+      stop.throwIfAborted();
+      if (!authorized(viewer, target)) {
+        feed.deny();
+        throw new CommandError(E.ERR_SCOPE_DENIED);
+      }
+      const typedState = structuredClone(state);
+      const after = handle.cursor();
+      if (feeds.get(id) !== feed || snapshot.epoch !== after.epoch || snapshot.seq !== after.seq) {
+        throw new CommandError(E.ERR_CURSOR_EXPIRED);
+      }
+      handle.opened = true;
+      return { typedState, snapshot };
+    } finally {
+      stop.removeEventListener("abort", cancel);
+      if (!--handle.users && !handle.opened) feed.close();
+    }
   }
 
   function operatorChanged(viewer: string | undefined, kind: SubscriptionChange["operator"]["kind"], thread?: ThreadKey) {
@@ -403,6 +491,10 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     },
     collectionChanged(viewer: string, request: CollectionScope<Collection>) {
       feeds.get(key(viewer, { topic: "collection", scope: request }))?.emit(undefined);
+    },
+    capture,
+    visible(viewer: string, target: ChangeTarget) {
+      return target.scope.owner === owner && authorized(viewer, target);
     },
     operator(viewer: string, signal: AbortSignal) {
       return changes(viewer, { topic: "operator", scope: { owner } }, signal);

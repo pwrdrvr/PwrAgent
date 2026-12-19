@@ -24,12 +24,13 @@ import { remainingBudget, validPath, type Routing } from "./pwf3-stream-relay";
 
 export const resourceMethods = ["resource.prepare", "resource.open", "resource.status", "resource.commit", "resource.abort"];
 type Target = { kind: "thread"; thread: ThreadKey } | { kind: "project"; projectKey: string } | { kind: "owner"; owner: string };
-type UploadPurpose = "turnInput" | "messagingAttachment";
+type UploadPurpose = "filePush" | "turnInput" | "messagingAttachment";
 type Download = {
   direction: "download";
   purpose: "filePull" | "preview" | "transcriptMedia";
   target: Target;
-  selector: { path: string } | { turnId: string; itemId: string };
+  selector: { path: string } | { turnId: string; itemId: string }
+    | { url: string; kind: "image" | "audio" | "pdf" | "pdfCover" };
 };
 type Prepare = Download | (Pick<ResourceRef, "name" | "digest" | "mediaType" | "length"> & {
   direction: "upload";
@@ -60,7 +61,12 @@ export interface ResourceHost {
   routing?: Routing;
   full(peer: string): boolean;
   permissions(): { filePush: boolean; filePull?: boolean };
-  resources?: { inbox?: string; download?(request: Download, caller: string): Promise<Source> };
+  resources?: {
+    inbox?: string;
+    download?(request: Download, caller: string): Promise<Source>;
+    // Opt in only when file.push is enabled and its owner delivery port is bound.
+    filePushEnabled?(caller: string): boolean;
+  };
   session(peer: string): Session | undefined;
   capabilities(session: Session): FederationCapability[] | undefined;
 }
@@ -409,8 +415,13 @@ export class ResourceRpc {
     const owner = this.host.routing!.local;
     const target = request.target;
     if ((target.kind === "owner" && target.owner !== owner)
-      || ((request.purpose === "threadFile" || request.purpose === "turnInput") && target.kind !== "thread")) fail();
+      || (request.purpose === "filePush" && target.kind !== "owner")
+      || (request.purpose === "threadFile" && target.kind !== "thread")
+      || (request.purpose === "turnInput" && target.kind === "owner")) fail();
     const upload = request.direction === "upload";
+    if (request.purpose === "filePush" && !this.host.resources?.filePushEnabled?.(caller)) {
+      fail(E.ERR_PROFILE_UNSUPPORTED);
+    }
     const size = upload ? Number(request.length) : maxBytes;
     if (size > maxBytes || (upload && !request.requestedLifetime)) fail(E.ERR_INVALID_REQUEST);
     const count = this.reservations.get(caller) ?? 0;
@@ -422,7 +433,7 @@ export class ResourceRpc {
       const source = upload ? undefined : await (this.host.resources?.download?.(request, caller) ?? readSource(request));
       signal.throwIfAborted();
       check();
-      const grant = request.purpose === "turnInput" || request.purpose === "messagingAttachment"
+      const grant = request.purpose === "filePush" || request.purpose === "turnInput" || request.purpose === "messagingAttachment"
         ? this.stageGrant(session, call.operation.requiredGrantScopes) : undefined;
       const bytes = source?.bytes ?? Buffer.alloc(size);
       if (bytes.length > size) fail(E.ERR_ITEM_TOO_LARGE);
@@ -432,7 +443,7 @@ export class ResourceRpc {
       const ref: ResourceRef = {
         owner, transferId: randomUUID(), purpose: request.purpose, lifetime: BigInt(Date.now() + duration),
         digest: upload ? request.digest : prefix.digest(), length: BigInt(bytes.length),
-        name: sanitizeTurnAttachmentName(upload ? request.name : source!.name),
+        name: request.purpose === "filePush" ? request.name : sanitizeTurnAttachmentName(upload ? request.name : source!.name),
         mediaType: upload ? request.mediaType : source!.mediaType,
       };
       wireRef(ref);
@@ -616,8 +627,26 @@ export class ResourceRpc {
     return { entry, bytes };
   }
 
+  // Pin the reservation through disk staging. Only the original authenticated
+  // session may publish it, and no second invocation can enter while it awaits.
+  async deliverFilePush<T>(session: Session, caller: string, ref: ResourceRef,
+    publish: (bytes: Buffer, authorize: () => void) => Promise<T>) {
+    const entry = this.uploadReceipt(session, caller, { kind: "owner", owner: ref.owner }, "filePush", ref);
+    entry.claim = "verifying";
+    try {
+      const { bytes } = this.verifiedUpload(entry);
+      return await publish(bytes, () => {
+        if (!entry.stage || entry.ref.lifetime <= BigInt(Date.now())) fail(E.ERR_RESOURCE_NOT_FOUND);
+        entry.stage.authorize();
+      });
+    } finally {
+      entry.claim = "claimed";
+      this.discard(entry, "committed");
+    }
+  }
+
   // No await between checking, taking ownership and dropping the reservation.
-  redeemUpload(session: Session, caller: string, target: Target, purpose: UploadPurpose, ref: ResourceRef) {
+  redeemUpload(session: Session, caller: string, target: Target, purpose: Exclude<UploadPurpose, "filePush">, ref: ResourceRef) {
     try {
       const { entry, bytes } = this.verifiedUpload(this.uploadReceipt(session, caller, target, purpose, ref));
       entry.claim = "claimed";
@@ -625,6 +654,29 @@ export class ResourceRpc {
       return bytes;
     } catch (error) {
       this.discardUploads(session, caller, [ref]);
+      throw error;
+    }
+  }
+
+  // A launchpad has no thread until the owner creates it. Claim the entire
+  // batch against its project, never against a guessed future thread ID.
+  redeemLaunchpad(session: Session, caller: string, projectKey: string, refs: ResourceRef[]) {
+    try {
+      if (!refs.length || refs.length > 8 || new Set(refs.map(r => r.transferId)).size !== refs.length) fail();
+      let remaining = maxBytes;
+      const batch = refs.map(ref => {
+        if ((remaining -= Number(ref.length)) < 0) fail(E.ERR_ITEM_TOO_LARGE);
+        const mime = ref.mediaType.trim().toLowerCase();
+        if (!mime || mime === THREAD_FILE_MIME || (!ref.length && MCP_RESOURCE_IMAGE_MIME_TYPES.has(mime))) fail();
+        return this.verifiedUpload(this.uploadReceipt(session, caller, { kind: "project", projectKey }, "turnInput", ref));
+      });
+      return batch.map(({ entry, bytes }) => {
+        entry.claim = "claimed";
+        this.discard(entry, "committed");
+        return { ref: entry.ref, bytes };
+      });
+    } catch (error) {
+      this.discardUploads(session, caller, refs);
       throw error;
     }
   }
