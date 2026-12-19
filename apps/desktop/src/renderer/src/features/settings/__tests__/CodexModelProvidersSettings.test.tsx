@@ -929,7 +929,7 @@ describe("CodexModelProvidersSettings", () => {
     expect(slugifyProviderId("42 Bonsai!")).toBe("bonsai");
   });
 
-  it("renders OpenCode harness mode with OC rows, vault rows, Make a provider, skipped keys, and no Outposts", async () => {
+  it("shares a provider from an OpenCode vault key without enabling Codex", async () => {
     const onSave = vi.fn(async () => true);
     const onRefresh = vi.fn(async () => undefined);
     const onManageApiKeys = vi.fn();
@@ -1000,7 +1000,7 @@ describe("CodexModelProvidersSettings", () => {
             name: "MathOS personal",
             fingerprint: "nuc_…0001",
             valueSha256Prefix: "11111111",
-            allowedFeatures: ["codex_model_provider"],
+            allowedFeatures: ["codex_model_provider", "outpost_model_proxy"],
             createdAt: "2026-01-01T00:00:00.000Z",
             updatedAt: "2026-01-01T00:00:00.000Z",
             secretStored: true,
@@ -1019,7 +1019,10 @@ describe("CodexModelProvidersSettings", () => {
       models: { codex: { providers: [refuseless] } },
     } as unknown as DesktopSettingsSnapshot;
     const desktopApi = {
-      readFederationHealth: async () => ({ health: { peers: [], outpostModelProxies: [] } }),
+      readFederationHealth: async () => ({ health: { peers: [
+        { id: "outpost", label: "Build runner", canRevoke: true, status: "connected", host: { outpost: { kind: "outpost" } } },
+        { id: "sibling", label: "Relayed runner", canRevoke: false, status: "connected", host: { outpost: { kind: "outpost" } } },
+      ], outpostModelProxies: [] } }),
       testCodexModelProvider,
     } as unknown as DesktopApi;
 
@@ -1053,19 +1056,32 @@ describe("CodexModelProvidersSettings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Replace key…" }));
     expect(onReplaceVaultKey).toHaveBeenCalledWith("ak_or01");
 
-    // Promote vault row into a full provider draft; Outposts stays hidden on OpenCode.
     fireEvent.click(screen.getByRole("button", { name: "Make a provider" }));
     // The form says which key it came from; "New provider" alone hid that.
     expect(screen.getByText("New provider from “MathOS personal”")).toBeInTheDocument();
     expect(screen.getByRole("textbox", { name: "Provider name" })).toHaveValue("MathOS");
     expect(screen.getByRole("textbox", { name: "Base URL" })).toHaveValue("https://os.openmathmodel.org/v1");
-    expect(screen.queryByText("Share with Outposts")).not.toBeInTheDocument();
+    const sharing = screen.getByRole("radiogroup", { name: "Share with Outposts" });
+    const runsOn = screen.getByRole("radiogroup", { name: "Runs on" });
+    expect(within(runsOn).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(within(sharing).getByRole("radio", { name: "Selected" }));
+    fireEvent.click(await screen.findByRole("switch", { name: /Build runner/u }));
+    expect(screen.queryByRole("switch", { name: /Relayed runner/u })).not.toBeInTheDocument();
+    expect(onSave).not.toHaveBeenCalled();
 
     // Connection test displays /chat/completions and verdict line.
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
     await waitFor(() => expect(screen.getByText(/reasoning_content streamed/u)).toBeInTheDocument());
     expect(screen.getByText("/chat/completions")).toBeInTheDocument();
     expect(screen.getByText(/Works on OpenCode as OC MathOS/u)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add and reconnect" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledExactlyOnceWith(
+      [expect.objectContaining({ id: refuseless.id }), expect.objectContaining({
+        id: "mathos", apiKeyId: "ak_mathos01", harnesses: ["opencode"],
+      })],
+      [expect.objectContaining({ codexProviderId: "mathos", authorizedPeerId: "outpost" })],
+    ));
   });
 
   it("Setup's Add provider opens a new draft and focuses its Name field", () => {

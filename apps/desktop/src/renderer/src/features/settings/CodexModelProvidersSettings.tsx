@@ -611,7 +611,7 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
         {!isOpenCode && vaultOpenCodeEntries.length > 0 && !draft ? (
           <p className="settings-field__help">
             {vaultOpenCodeEntries.length} API {vaultOpenCodeEntries.length === 1 ? "key runs" : "keys run"} only on OpenCode:{" "}
-            {vaultOpenCodeEntries.map((entry) => entry.label).join(", ")}. Use Make a provider on the OpenCode screen to run one on Codex too.
+            {vaultOpenCodeEntries.map((entry) => entry.label).join(", ")}. Use Make a provider on the OpenCode screen to share a provider with Outposts or enable it on Codex.
           </p>
         ) : null}
         {!draft ? (
@@ -1108,7 +1108,7 @@ function ProviderEditor(props: {
           />
         )}
       />
-      {props.harness === "codex" && props.desktopApi?.readFederationHealth && props.snapshot?.federation?.memberRole?.value === "full" ? (
+      {props.desktopApi?.readFederationHealth && props.snapshot?.federation?.memberRole?.value === "full" ? (
         <ProviderOutposts
           api={props.desktopApi}
           federationMode={props.snapshot?.federation?.mode?.value}
@@ -1741,6 +1741,9 @@ function draftFromVaultKey(
     apiKeyId: entry.apiKeyId ?? record?.id,
     discoverModels: true,
     toolDiscovery: undefined,
+    // Keep the vault provider's existing harness until the operator changes it.
+    harnesses: ["opencode"],
+    harnessesEdited: true,
     ...(entry.apiKeyName ?? record?.name ? { fromApiKeyName: entry.apiKeyName ?? record?.name } : {}),
   };
 }
