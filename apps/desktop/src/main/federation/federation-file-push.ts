@@ -20,7 +20,8 @@ type Endpoint = Parameters<typeof legacyPush>[0];
 // Pass the connected desktop client when available. Never retry a native
 // delivery over the standalone protocol after an ambiguous acknowledgement.
 export async function pushFederationFile(rpc: Endpoint | NativePeer, source: string | Uint8Array,
-  name?: string, options: PushFederationFileOptions = {}): Promise<FilePushResult> {
+  name?: string, options: PushFederationFileOptions = {},
+  reconnect?: (signal: AbortSignal) => Promise<void>): Promise<FilePushResult> {
   if (!("transfers" in rpc)) return legacyPush(rpc, source, name, options);
   const { signal, onProgress, onTransferProgress } = options;
   signal?.throwIfAborted();
@@ -29,12 +30,17 @@ export async function pushFederationFile(rpc: Endpoint | NativePeer, source: str
     ? (await readSafeRegularFileBounded(source, { maxBytes: MAX_TURN_INPUT_ATTACHMENT_BYTES })).bytes : source;
   const filename = name ?? (typeof source === "string" ? basename(source) : "file");
   const size = bytes.length;
-  const progress = (sent: number, committed: number) => {
+  let resumedFromBytes: number | undefined;
+  const progress = (sent: number, committed: number, resumed?: number) => {
+    resumedFromBytes = resumed ?? resumedFromBytes;
     onProgress?.(sent, size);
-    onTransferProgress?.({ bytesCommitted: committed, bytesSent: sent, bytesTotal: size, link: "connected", transport: "single_shot" });
+    onTransferProgress?.({
+      bytesCommitted: committed, bytesSent: sent, bytesTotal: size, resumedFromBytes,
+      link: "connected", transport: reconnect ? "resumable" : "single_shot",
+    });
   };
   progress(0, 0);
-  const ref = await rpc.transfers.filePush(filename, bytes, signal);
+  const ref = await rpc.transfers.filePush(filename, bytes, signal, { progress, reconnect });
   const sha256 = createHash("sha256").update(bytes).digest("hex");
   if (ref.owner !== rpc.peer || ref.purpose !== "filePush" || ref.name !== filename
     || ref.length !== BigInt(size) || Buffer.from(ref.digest).toString("hex") !== sha256) {

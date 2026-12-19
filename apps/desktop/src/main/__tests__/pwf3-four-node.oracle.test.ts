@@ -193,9 +193,13 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
     call<T>(viewer, "backend", { id: ids[owner], method, params });
   const path = [["B", "A"], ["A", "C"], ["C", "D"]] as const;
   const counters = () => Promise.all(path.map(([, to]) => call<Record<string, number>>(to, "frames")));
-  const assertHops = async (before: Awaited<ReturnType<typeof counters>>, keys: string[]) => {
+  const assertHops = async (before: Awaited<ReturnType<typeof counters>>, keys: string[], absent: string[] = []) => {
     const after = await counters();
     path.forEach(([from, to], i) => {
+      for (const key of absent) {
+        const field = ids[from] + "/" + key;
+        expect(after[i][field] ?? 0, from + " → " + to + " " + key).toBe(before[i][field] ?? 0);
+      }
       for (const key of keys) {
         const field = ids[from] + "/" + key;
         expect((after[i][field] ?? 0) - (before[i][field] ?? 0), from + " → " + to + " " + key).toBeGreaterThan(0);
@@ -429,7 +433,8 @@ topologyTest("relays binary traffic on every PWF3 route and retains terminals ac
     const audit = await call<{ events: unknown[] }>(owner, "audit");
     expect(audit.events).toContainEqual(expect.objectContaining({ peerId: ids[viewer], sessionId }));
     if (before) await assertHops(before, ["2/relay.pty/plain", "4/1/relay", "4/2/relay",
-      "5/1/plain", "5/2/plain", "5/4/plain"]);
+      "2/resource.prepare/plain", "2/resource.open/plain", "2/resource.commit/plain",
+      "5/2/plain", "5/4/plain"], ["5/1/plain"]);
     return ref;
   }
 

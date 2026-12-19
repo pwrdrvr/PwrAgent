@@ -57,6 +57,11 @@ type Receipt = Prepared & {
   stage?: { session: Session; authorize(): void; detach(): void };
 };
 
+export interface UploadProgress {
+  progress(sent: number, committed: number, resumed?: number): void;
+  reconnect?(signal: AbortSignal): Promise<void>;
+}
+
 export interface ResourceHost {
   routing?: Routing;
   full(peer: string): boolean;
@@ -235,9 +240,34 @@ export class ResourceRpc {
     return await this.request(ref.owner, "resource.abort", { ref, release: true }, signal) as Status;
   }
 
-  async upload(ref: ResourceRef, bytes: Uint8Array, start = 0, signal?: AbortSignal) {
+  async upload(ref: ResourceRef, bytes: Uint8Array, start = 0, signal?: AbortSignal, report?: UploadProgress) {
     if (BigInt(bytes.length) !== ref.length) fail(E.ERR_INVALID_REQUEST);
-    await this.transfer(ref, "upload", bytes, start, signal);
+    if (!report || ref.purpose !== "filePush") return this.transfer(ref, "upload", bytes, start, signal);
+    const checkpoint = 1024 * 1024;
+    let committed = start;
+    let resumed: number | undefined;
+    for (;;) {
+      const link = this.next(ref.owner);
+      try {
+        return await this.transfer(ref, "upload", bytes, committed, signal, offset => {
+          const sent = Number(offset);
+          committed = sent - sent % checkpoint;
+          report.progress(sent, committed, resumed);
+        });
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (!link.signal.aborted || !committed || !report.reconnect) throw error;
+        const timeout = AbortSignal.timeout(30000);
+        const wait = signal ? AbortSignal.any([timeout, signal]) : timeout;
+        await report.reconnect(wait);
+        const status = await this.status(ref, wait);
+        if (status.state !== "transferring" || status.verifiedOffset < BigInt(committed)) fail(E.ERR_CONFLICT);
+        // Re-open the same reference. The owner verifies the digest of the
+        // prefix before accepting more bytes, including after a route change.
+        resumed = committed;
+        report.progress(committed, committed, resumed);
+      }
+    }
   }
 
   async download(ref: ResourceRef, prefix = Buffer.alloc(0), signal?: AbortSignal) {
@@ -248,7 +278,8 @@ export class ResourceRpc {
     return bytes;
   }
 
-  private async transfer(ref: ResourceRef, direction: Open["direction"], bytes: Uint8Array, start: number, signal?: AbortSignal) {
+  private async transfer(ref: ResourceRef, direction: Open["direction"], bytes: Uint8Array, start: number, signal?: AbortSignal,
+    progress?: (offset: bigint) => void) {
     const session = this.next(ref.owner);
     const id = session.allocateBulkId();
     const open: Open = { ref, direction, streamId: id, verifiedOffset: BigInt(start),
@@ -259,7 +290,7 @@ export class ResourceRpc {
         || !this.host.capabilities(session)?.includes(capability[ref.purpose])) fail();
     };
     const binding = this.blobs.bind(session, id, call.operation.requiredGrantScopes, false, {
-      check, start: open.verifiedOffset, length: ref.length,
+      check, start: open.verifiedOffset, length: ref.length, progress,
       consume: direction === "download" ? async frame => {
         if (frame.frameType === 2) bytes.set(frame.payload.subarray(8), Number(Buffer.from(frame.payload).readBigUInt64BE()));
         else if (!hash(bytes).equals(ref.digest)) fail(E.ERR_CONFLICT);
@@ -463,11 +494,7 @@ export class ResourceRpc {
           entry.timer = setTimeout(() => this.receipts.delete(ref.transferId), 30000).unref();
         }, duration).unref(),
       };
-      if (grant) {
-        const abort = () => this.discard(entry, "aborted");
-        grant.addEventListener("abort", abort, { once: true });
-        entry.stage = { session, authorize: check, detach: () => grant.removeEventListener("abort", abort) };
-      }
+      if (grant) this.stage(entry, session, grant, check);
       this.reserved -= size - bytes.length;
       this.receipts.set(ref.transferId, entry);
       return { ref, status };
@@ -477,6 +504,22 @@ export class ResourceRpc {
     } finally {
       this.preparing--;
     }
+  }
+
+  private stage(entry: Receipt, session: Session, grant: AbortSignal, authorize: () => void) {
+    const abort = () => {
+      // Only interrupted file pushes can retain an unclaimed prefix. The
+      // original idle timer still bounds the reservation during reconnect.
+      if (session.signal.aborted && entry.ref.purpose === "filePush" && !entry.claim
+        && entry.status.state === "transferring" && entry.status.verifiedOffset >= 1048576n) {
+        entry.stage = undefined;
+        entry.stream?.abort();
+        return;
+      }
+      this.discard(entry, "aborted");
+    };
+    grant.addEventListener("abort", abort, { once: true });
+    entry.stage = { session, authorize, detach: () => grant.removeEventListener("abort", abort) };
   }
 
   private lookup(caller: string, ref: ResourceRef) {
@@ -512,6 +555,7 @@ export class ResourceRpc {
     if (status.state === "aborted") fail(E.ERR_CONFLICT);
     if (call.method === "resource.commit") {
       if (status.state === "committed") return ref;
+      if (ref.purpose === "filePush" && !entry.stage) fail(E.ERR_CONFLICT);
       // On a download, Lane 2 can overtake the relayed final Lane 5 ACK.
       // Never commit on the strength of the last chunk acknowledgement.
       if (entry.request.direction === "download" && entry.stream) {
@@ -533,6 +577,10 @@ export class ResourceRpc {
       || (upload && start > status.verifiedOffset)) fail(E.ERR_CONFLICT);
     const state = prefix.at(bytes, Number(start));
     if (start && !state.copy().digest().equals(open.prefixDigest!)) fail(E.ERR_CONFLICT);
+    if (ref.purpose === "filePush" && !entry.stage) {
+      if (!start || !this.host.resources?.filePushEnabled?.(caller)) fail();
+      this.stage(entry, session, this.stageGrant(session, call.operation.requiredGrantScopes), authorize);
+    }
     const progress = (offset: bigint, barrier: boolean) => {
       entry.idle.refresh();
       status.verifiedOffset = offset;

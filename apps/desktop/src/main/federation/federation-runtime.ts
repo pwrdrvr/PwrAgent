@@ -4852,7 +4852,11 @@ export class DesktopFederationRuntime {
     if (!peer?.capabilities.includes("file_push")) throw new Error("The target does not support file push.");
     if (peer.receiverPermissions?.filePush !== true) throw new Error("The target does not allow incoming files.");
     const native = this.application?.client(target.instanceId);
-    if (native) return pushFederationFile(native, sourcePath, name, options);
+    if (native) {
+      const signal = options?.signal ? AbortSignal.any([options.signal, this.blobLifetime.signal]) : this.blobLifetime.signal;
+      return pushFederationFile(native, sourcePath, name, { ...options, signal },
+        this.resumableBlobTransport(target, true).waitForReconnect);
+    }
     if (this.supportsResumableBlobs(target.instanceId)) {
       const signal = options?.signal ? AbortSignal.any([options.signal, this.blobLifetime.signal]) : this.blobLifetime.signal;
       return await pushResumableBlob(this.resumableBlobTransport(target), sourcePath, name, { ...options, signal });
@@ -4885,7 +4889,7 @@ export class DesktopFederationRuntime {
       || this.visiblePeers().some((peer) => peer.id === gateway && peer.capabilities.includes("resumable_blobs"));
   }
 
-  private resumableBlobTransport(target: FederationRemoteTarget): ResumableBlobTransport {
+  private resumableBlobTransport(target: FederationRemoteTarget, native = false): ResumableBlobTransport {
     // The PWF3 session aborts before the carrier's closed promise removes the
     // upstream route and rejects outstanding RPCs. A send in that interval
     // still belongs to the link being replaced and must resume from a checkpoint.
@@ -4901,7 +4905,8 @@ export class DesktopFederationRuntime {
         if (this.stopping) throw new Error("Federation stopped.");
         const peer = this.visiblePeers().find((candidate) => candidate.id === target.instanceId);
         if (peer?.status === "revoked") throw new Error("The receiving peer was revoked.");
-        if (peer?.status === "connected" && !upstreamSignal()?.aborted && this.supportsResumableBlobs(target.instanceId)) return;
+        if (peer?.status === "connected" && !upstreamSignal()?.aborted
+          && (native ? this.application?.client(target.instanceId) : this.supportsResumableBlobs(target.instanceId))) return;
         await new Promise<void>((resolve, reject) => {
           const cleanup = (): void => {
             this.peerStatusListeners.delete(done);

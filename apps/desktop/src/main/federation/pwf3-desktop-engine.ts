@@ -707,7 +707,11 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
       const request = structuredClone(input);
       if (request.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
       const payloadHash = await commandHash(request, encodeCbor);
-      const result = await domain.dispatch({ ...request, payloadHash }, 60000, signal);
+      // File staging may have crossed a reconnect. Resolve the authorized
+      // route once before dispatch, then recover only by receipt.
+      const route = request.tag === "file.push" ? app.domain(peer) : domain;
+      if (!route) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+      const result = await route.dispatch({ ...request, payloadHash }, 60000, signal);
       if (result.ok) return result.value;
       if (result.error.retryable && !signal.aborted) {
         const { owner, tag, target, requestId, callerScope } = request;

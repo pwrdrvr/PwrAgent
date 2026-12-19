@@ -162,7 +162,7 @@ async function verifiedCommit(client: Client, ref: ResourceRef, bytes: Uint8Arra
 // the bytes as a string or accepts a filename as an inbox destination.
 export function desktopTransfers(client: Client, owner: string) {
   async function upload(request: Pick<Upload, "purpose" | "target" | "name" | "mediaType">,
-    bytes: Uint8Array, signal?: AbortSignal) {
+    bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
     signal?.throwIfAborted();
     if (bytes.length > maxBytes) fail(E.ERR_ITEM_TOO_LARGE);
     if (request.purpose === "threadFile" && request.target.kind !== "thread") fail();
@@ -175,7 +175,7 @@ export function desktopTransfers(client: Client, owner: string) {
       if (ref.owner !== owner || ref.purpose !== request.purpose || ref.name !== name || ref.mediaType !== request.mediaType) {
         fail(E.ERR_CONFLICT);
       }
-      await client.upload(ref, bytes, 0, signal);
+      await client.upload(ref, bytes, 0, signal, report);
       return await verifiedCommit(client, ref, bytes, signal);
     } catch (error) {
       await client.abort(ref).catch(() => {});
@@ -214,8 +214,8 @@ export function desktopTransfers(client: Client, owner: string) {
     transcriptUrl(thread: ThreadKey, selector: Extract<Download["selector"], { url: string }>, signal?: AbortSignal) {
       return download({ purpose: "transcriptMedia", target: { kind: "thread", thread }, selector }, signal);
     },
-    filePush(name: string, bytes: Uint8Array, signal?: AbortSignal) {
-      return upload({ purpose: "filePush", target: { kind: "owner", owner }, name, mediaType: "application/octet-stream" }, bytes, signal);
+    filePush(name: string, bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
+      return upload({ purpose: "filePush", target: { kind: "owner", owner }, name, mediaType: "application/octet-stream" }, bytes, signal, report);
     },
     turnInput(thread: ThreadKey, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal) {
       return upload({ purpose: "turnInput", target: { kind: "thread", thread }, name, mediaType }, bytes, signal);
