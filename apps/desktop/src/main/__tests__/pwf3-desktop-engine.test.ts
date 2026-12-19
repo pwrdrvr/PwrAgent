@@ -11,7 +11,7 @@ import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/p
 import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { attachSqliteWriteMetrics, measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
-import { canonicalDurableSteerRequest } from "@pwragent/shared/durable-turn-request";
+import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import * as navigation from "../app-server/navigation-query-source";
 import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
 import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "../federation/pwf3-desktop-engine";
@@ -748,8 +748,6 @@ it.each([
   ["steerTurn", { ...thread, input, expectedTurnId: "stale", fallback: { input } }],
   ["readThread", { ...thread, display: { kind: "pricing" } }],
   ["readThread", { ...thread, includeEvaluation: true, includeAccounting: true }],
-  ["submitTurnRequest", { request: { ...thread, input, boundedStart: true, factoryBuilderIsolation: true },
-    clientRequest: { id: "factory" }, callerScope: "builder" }],
 ] as const)("preserves owner semantics for %s %j", async (method, request) => {
   const { backend, methods } = await network(true);
   const marker = new Error("owner response");
@@ -947,4 +945,37 @@ it("recovers both steer digests and mounts children on the authenticated sender"
     payloadHash: clientRequest.payloadHash, nativePayloadHash: initial.nativePayloadHash,
   });
   expect(owner.turnViewers.viewers({ ...thread, turnId: "active" })).toEqual(["viewer"]);
+});
+
+it.each([false, true])("admits isolated Factory work once at the owner and recovers its receipt (gateway %s)", async routed => {
+  const environment = await network(routed, false, true);
+  const { backend, submitTurn, legacy, openBackend } = environment;
+  const clientRequest = { id: "61d449db-b067-4e51-a408-a5a9763767db", createdAt: Date.now(), version: 1 as const, payloadHash: "" };
+  const request = {
+    ...thread, input: [{ type: "text" as const, text: "build" }], delivery: "new_turn" as const,
+    boundedStart: { before: clientRequest.createdAt + 60000, worktreePath: "/project", repository: "org/repo" },
+    factoryBuilderIsolation: "local-only-v1" as const, executionMode: "auto" as const,
+    approvalPolicy: "never" as const, sandbox: "workspace-write",
+  };
+  const submission = { request, clientRequest, callerScope: "factory-admission-v1" };
+  clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest("owner", submission)).digest("hex");
+  const initial = await backend.submitTurnRequest(submission);
+  expect(initial.result?.turnId).toBe("next");
+  await openBackend().submitTurnRequest(submission);
+  expect(submitTurn).toHaveBeenCalledTimes(1);
+  expect(submitTurn.mock.calls[0][0]).toMatchObject({ ...request, origin: "manual" });
+  await expect(openBackend().getTurnRequest({ ...thread, id: clientRequest.id, callerScope: "factory-admission-v1" }))
+    .resolves.toMatchObject({ payloadHash: clientRequest.payloadHash, nativePayloadHash: initial.nativePayloadHash });
+  const key = { ...thread, id: clientRequest.id, callerScope: "factory-admission-v1" };
+  const { owner } = environment;
+  const index = owner.caps.indexOf("factory_federation_v2");
+  owner.caps.splice(index, 1);
+  await expect(openBackend().getTurnRequest(key)).rejects.toThrow();
+  owner.caps.push("factory_federation_v2");
+  request.sandbox = "danger-full-access";
+  clientRequest.id = "61d449db-b067-4e51-a408-a5a9763767dc";
+  clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest("owner", submission)).digest("hex");
+  await expect(backend.submitTurnRequest(submission)).rejects.toThrow();
+  expect(submitTurn).toHaveBeenCalledTimes(1);
+  expect(legacy).not.toHaveBeenCalled();
 });

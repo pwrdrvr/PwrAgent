@@ -8,6 +8,7 @@ import {
   tagged, text, u8, u16, u32, u64, union, type Infer, type Schema,
 } from "./pwf3-schema";
 
+import { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import { QUEUED_DISPLAY_TEXT_MAX_RAW } from "../queued-display-text";
 import { selection, selectionRequest } from "./pwf3-selected-detail";
 import { backend as nativeBackend, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
@@ -681,6 +682,10 @@ function buildCommands() {
       configValues: opt(array(row({ key: id, value: label }), 128)), currentModeId: opt(id),
       currentModelId: opt(id), reasoningEffort: opt(id), updatedAt: opt(integer(0, Number.MAX_SAFE_INTEGER)),
     })),
+    boundedStart: opt(row({
+      before: integer(1, Number.MAX_SAFE_INTEGER), worktreePath: text(4096, 1), repository: text(140, 1),
+    })),
+    factoryBuilderIsolation: opt(lit(FACTORY_BUILDER_ISOLATION)),
   });
   const queued = { queueEntryId: id, expectedRevision: revision };
   const scheduled = { actionId: id, expectedRevision: revision };
@@ -741,7 +746,7 @@ function buildCommands() {
     "thread.parent": manage(threadKey, row({ parent: opt(threadKey), revision })),
     "thread.order": manage(threadKey, order),
     "thread.collapse": manage(threadKey, flag),
-    "turn.start": submit(threadKey, turnInput, row({ turnId: id })),
+    "turn.start": submit(row({ threadId: id, backend: id, factoryAdmission: opt(lit(true)) }), turnInput, row({ turnId: id })),
     "turn.steer": submit(threadKey, row({
       ...message, ...expected, fallback: one("none", "queue", "start"), delivery: opt(one("next", "now")), messageOrigin: opt(attribution), mountCreatedThreads: opt(lit(false)),
     }), row({ turnId: id })),
@@ -1101,14 +1106,21 @@ function buildRegistry() {
       variant: tag, additionalProfiles,
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
+    function factoryGate(target: object) {
+      return tag === "turn.start" && "factoryAdmission" in target ? {
+        requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_FACTORY_OPERATE,
+        additionalProfiles: [[8, 1]] as const,
+      } : undefined;
+    }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
-      if (!attached(v.typedInput)) return {};
+      const gate = factoryGate(v.target);
+      if (!attached(v.typedInput)) return gate ?? {};
       return {
-        requiredGrantScopes: mask | 512n | (profileId === 7 ? 1n : 0n),
-        additionalProfiles: [...additionalProfiles, [2, 2]],
+        requiredGrantScopes: (gate?.requiredGrantScopes ?? mask) | 512n | (profileId === 7 ? 1n : 0n),
+        additionalProfiles: [...(gate?.additionalProfiles ?? additionalProfiles), [2, 2]],
       };
     });
-    register("command.receipt", profileId, mask, lookup, receipt, shared);
+    register("command.receipt", profileId, mask, lookup, receipt, shared, v => factoryGate(v.target) ?? {});
   }
 
   const bulk = { profileVersion: 2 };

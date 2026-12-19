@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
-import { DURABLE_TURN_REQUEST_RETENTION_MS } from "@pwragent/shared/contracts/durable-turn-requests";
+import { DURABLE_TURN_REQUEST_RETENTION_MS, FACTORY_ADMISSION_CALLER_SCOPE } from "@pwragent/shared/contracts/durable-turn-requests";
 import { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
 import { resolveTurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import { revision as wireRevision } from "@pwragent/federation/pwf3/cbor";
@@ -574,7 +574,9 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       };
       const { turnInputSource, messageOrigin } = attribution(context, claimed);
       const origin: "manual" | "automation" = turnInputSource === "federation" ? "manual" : "automation";
-      if (queuePolicy === "reject") {
+      // Bounded work must go through submitTurn's checkout verification,
+      // provider isolation and submit-if-idle fence, even with reject policy.
+      if (queuePolicy === "reject" && !message.boundedStart) {
         // The idle path forwards the queue entry directly, unlike submitTurn
         // which translates queueEntryId and takes the source separately.
         const entry = { ...settings, ...target, messageOrigin, input: items, origin, id: work.workId, turnInputSource };
@@ -586,7 +588,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         return { state: "dispatched", result: { turnId: result.turnId } };
       }
       const result = await track(work, target, false, () => registry.submitTurn({
-        ...settings, ...target, messageOrigin, input: items, origin, queueEntryId: work.workId,
+        ...settings, ...target, messageOrigin, input: items, origin: message.boundedStart ? "manual" : origin, queueEntryId: work.workId,
       }, turnInputSource));
       return result.status === "queued" ? { state: "accepted" }
         : { state: "dispatched", result: { turnId: result.turnId } };
@@ -797,6 +799,20 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
     || !options.capabilities(viewer).includes(capability) || !options.authorize(context, request)) deny();
   if ("typedInput" in request) {
     const input = request.typedInput;
+    if (request.tag === "turn.start") {
+      const m = request.typedInput;
+      const bounds = m.boundedStart;
+      if (bounds || m.factoryBuilderIsolation || request.target.factoryAdmission || context.callerNamespace === FACTORY_ADMISSION_CALLER_SCOPE) {
+        if (!request.target.factoryAdmission || context.callerNamespace !== FACTORY_ADMISSION_CALLER_SCOPE) deny();
+        if (!bounds || !m.factoryBuilderIsolation || request.target.backend !== "codex" || m.queuePolicy !== "reject"
+          || m.delivery !== "new_turn" || m.executionMode !== "auto" || m.approvalPolicy !== "never"
+          || m.sandbox !== "workspace-write" || m.resources || m.messageOrigin || m.model || m.collaborationMode
+          || m.acpRuntime || m.reviewFix || !isAbsolute(bounds.worktreePath)
+          || !/^[a-z0-9-]{1,39}\/[a-z0-9_.-]{1,100}$/.test(bounds.repository)
+          || BigInt(bounds.before) <= request.createdAtMs
+          || BigInt(bounds.before) > request.createdAtMs + BigInt(DURABLE_TURN_REQUEST_RETENTION_MS)) deny();
+      }
+    }
     if (("executionMode" in input || "sandbox" in input || "approvalPolicy" in input
       || ("launchpad" in input && input.launchpad && ("executionMode" in input.launchpad
         || "sandbox" in input.launchpad || "approvalPolicy" in input.launchpad)))
@@ -952,7 +968,8 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
       if (request.tag === "turn.start" || request.tag === "turn.queue" || request.tag === "turn.steer") {
         const { backend } = local(request.target);
         assertDesktopProviderAutomationAllowed({
-          provider: backend, callerOrigin: resolveDurableFederationCallerOrigin({ callerScope: context.callerNamespace }),
+          provider: backend, callerOrigin: request.tag === "turn.start" && request.typedInput.boundedStart
+              ? "factory" : resolveDurableFederationCallerOrigin({ callerScope: context.callerNamespace }),
         });
       }
       // Admission is asynchronous. Revalidate the stored copy immediately

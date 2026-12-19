@@ -13,7 +13,7 @@ import { CommandError, commandHash, type CommandReceiptStore } from "@pwragent/o
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import {
-  DURABLE_TURN_REQUEST_RETENTION_MS, DurableTurnRequestError, durableFederationCallerScope,
+  FACTORY_ADMISSION_CALLER_SCOPE, DURABLE_TURN_REQUEST_RETENTION_MS, DurableTurnRequestError, durableFederationCallerScope,
   type DurableSteerReceipt, type DurableTurnReceipt,
 } from "@pwragent/shared/contracts/durable-turn-requests";
 import type { FederationCapability, FederationReceiverPermissions } from "@pwragent/shared/contracts/federation";
@@ -326,7 +326,10 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       store: observe(desktop.store ?? createPwf3CommandReceiptStore()),
       allowExecutionOverrides(context, request) {
         if (request.tag !== "turn.start" || !("typedInput" in request)) return false;
-        const { executionMode, sandbox, approvalPolicy } = request.typedInput;
+        const { executionMode, sandbox, approvalPolicy, boundedStart } = request.typedInput;
+        if (boundedStart) return !!(context.grants & Pwf3GrantScope.SCOPE_FACTORY_OPERATE)
+          && capabilities(context.authenticatedOrigin).includes("factory_federation_v2")
+          && executionMode === "auto" && sandbox === "workspace-write" && approvalPolicy === "never";
         return executionMode !== "full-access" && sandbox === undefined && approvalPolicy === undefined
           && !context.callerNamespace && capabilities(context.authenticatedOrigin).includes("turn_control");
       },
@@ -1246,7 +1249,7 @@ function composerSettings(request: Input<"startTurn">) {
 
 function nativeDurable({ request }: Durable, steer: boolean) {
   const [item] = request.input;
-  return representable(request, "input", "expectedTurnId") && steer === ("expectedTurnId" in request)
+  return steer === ("expectedTurnId" in request)
     && request.input.length === 1 && item?.type === "text" && Object.keys(item).every(key => key === "type" || key === "text");
 }
 
@@ -1325,7 +1328,9 @@ class SubmissionDigests {
 }
 
 function durableLookup(client: Client, key: RequestKey, tag: TurnReceipt["tag"]): Lookup {
-  return { tag, requestId: key.id, target: identity(key), owner: client.peer,
+  return { tag, requestId: key.id, target: {
+    ...identity(key), ...(tag === "turn.start" && key.callerScope === FACTORY_ADMISSION_CALLER_SCOPE && { factoryAdmission: true as const }),
+  }, owner: client.peer,
     ...(key.callerScope !== undefined && { callerScope: key.callerScope }) };
 }
 
@@ -1384,11 +1389,17 @@ async function submitDurable(client: Client, submission: Durable) {
     : canonicalDurableTurnRequest(client.peer, { clientRequest, request });
   if (Buffer.byteLength(canonical) > 65536) throw new DurableTurnRequestError("request_too_large");
   if (createHash("sha256").update(canonical).digest("hex") !== payloadHash) throw new DurableTurnRequestError("request_hash_mismatch");
-  const key = { ...admission(client, id), createdAtMs: BigInt(createdAt), target: identity(request),
+  const key = { ...admission(client, id), createdAtMs: BigInt(createdAt), target: {
+    ...identity(request), ...(callerScope === FACTORY_ADMISSION_CALLER_SCOPE && { factoryAdmission: true as const }),
+  },
     ...(callerScope !== undefined && { callerScope }) };
   const command: Dispatch = "expectedTurnId" in request
     ? { ...key, tag: "turn.steer", typedInput: { input: item.text, expectedTurnId: request.expectedTurnId, fallback: "none" } }
-    : { ...key, tag: "turn.start", typedInput: { input: item.text, queuePolicy: "queue" } };
+    : { ...key, tag: "turn.start", typedInput: {
+      ...composerSettings(request), input: item.text, queuePolicy: request.boundedStart ? "reject" : "queue",
+      ...(request.boundedStart && { boundedStart: request.boundedStart }),
+      ...(request.factoryBuilderIsolation && { factoryBuilderIsolation: request.factoryBuilderIsolation }),
+    } };
   try {
     const record = client.digests.key(command);
     const result = await client.digests.run(record, payloadHash, async () => {

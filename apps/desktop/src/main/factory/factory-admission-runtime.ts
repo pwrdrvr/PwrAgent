@@ -1,7 +1,7 @@
 import path from "node:path";
 import { FactoryAdmission, type FactoryAdmissionPorts, type FactoryOwner } from "@pwragent/owner-core/factory-admission";
 import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
-import { FACTORY_BUILDER_ISOLATION } from "@pwragent/shared/contracts/durable-turn-requests";
+import { FACTORY_ADMISSION_CALLER_SCOPE, FACTORY_BUILDER_ISOLATION } from "@pwragent/shared/contracts/durable-turn-requests";
 import type { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { matchesFactoryOrigin } from "./factory-repository";
 import type { DesktopResourceCheckoutService } from "../resource-checkouts/resource-checkout-service";
@@ -10,7 +10,7 @@ import { createFactoryAdmissionStorage } from "../storage/factory-admission-stor
 import { createFactoryCheckout } from "./factory-checkout";
 import { localFactoryOwner, registeredFactoryProject } from "./factory-local-authority";
 
-export const FACTORY_ADMISSION_CALLER_SCOPE = "factory-admission-v1";
+export { FACTORY_ADMISSION_CALLER_SCOPE };
 const CALLER = FACTORY_ADMISSION_CALLER_SCOPE;
 
 export function createOwnerFactoryAdmission(options: {
