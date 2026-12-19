@@ -6836,6 +6836,7 @@ export class DesktopFederationRuntime {
       }
     }
 
+    let gatewayConnection: Promise<void> | undefined;
     if (mode === "client" || mode === "dual") {
       const configured = config.gatewayEndpoints;
       // Last line of defense before anything is dialed: the config file is
@@ -6853,14 +6854,17 @@ export class DesktopFederationRuntime {
             ? "No federation gateway endpoint has a valid hostname and supported ws://, wss://, or ssh:// scheme."
             : "Federation gateway URL is not configured.";
       } else {
-        await this.connectToGateway().catch((error) => {
+        const connection = this.connectToGateway().catch((error) => {
           this.handleClientConnectionFailure(error);
         });
+        if (mode === "dual") gatewayConnection = connection;
+        else await connection;
       }
     }
-    if (!startupAborted()) {
-      await this.outpostModelProxyManager.reconcile();
-    }
+    // Dual hosts can serve their directly enrolled Outposts while the upstream
+    // gateway is unreachable. Keep the local listener off the outbound dial's path.
+    const localProxies = startupAborted() ? undefined : this.outpostModelProxyManager.reconcile();
+    await Promise.all([localProxies, gatewayConnection]);
   }
 
   // One reconnect cycle: walk the endpoints in configured order and
