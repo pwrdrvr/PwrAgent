@@ -157,6 +157,7 @@ export function buildPwrAgentThreadToolRouter(
 /** Operations advertised only in the unified namespace, never the frozen
  * pwragent_threads one. */
 export const PWRAGENT_ONLY_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionOperationName> = new Set([
+  "export_thread_message",
   "detach_thread_pull_request",
   "manage_thread_reactions",
   "manage_thread_dependencies",
@@ -257,7 +258,9 @@ function descriptionForOperation(
     case "search_threads":
       return "Find PwrAgent threads. Set contentMode=metadata for titles and routing without transcript reads. Connected peers contribute metadata. Use instanceId for one peer or includeRemote=false for local search. Omit query for recent threads. Results may include pending handoffs and workspace moves. Do not retry a pending operation.";
     case "read_thread":
-      return "Page through a thread's transcript and activity. Find threadId via search_threads. Pass instanceId if known. In Code Mode, parse JSON text for read.status, read.lastError and read.lastAssistantMessage. Failed activities carry turn.error even without a reply. Token Miser may condense full transcripts. Set includeEvaluation=true only for bounded aggregate pricing and Token Miser evidence. Quote threadLink or messageLink verbatim.";
+      return "Page through a thread's transcript and activity. Find threadId via search_threads. Pass instanceId if known. In Code Mode, parse JSON text for read.status, read.lastError and read.lastAssistantMessage. Failed activities carry turn.error even without a reply. Token Miser may condense full transcripts. Set includeEvaluation=true only for bounded aggregate pricing and Token Miser evidence. Quote threadLink or messageLink verbatim. Use export_thread_message for full Markdown by message ID.";
+    case "export_thread_message":
+      return "Save one message’s full text as UTF-8 without returning its contents. Use read_thread with a small maxCharsPerEntry to find messages[].id. Repeat the same before and limit for older pages. Pass instanceId for a remote source. Use a new relative path in your own workspace, then read only the sections you need.";
     case "get_thread_status":
       return "Read thread status, directories, repo groups, PRs, automation, pending handoffs, moves and approvals. On a local target, thread.pendingMessages lists your replaceable queueEntryIds in order. Check thread.lastError and its turnId for failures or refusals even when idle. Follow pendingApprovalGuidance and prAutomation.guidance. Omit backend and threadId for the current thread. Pass instanceId for a known peer. Reading this status does not start or convert an Auto-fix repair turn. autoFixActive only reports whether the inspected thread owns automatic monitoring. Monitoring ownership does not mean another agent is repairing the PR. The current turn is a repair turn only when PwrAgent started it with an Auto-fix PR event. During such a turn, continue only the reported repair and ignore unrelated prior context unless the user added it. When autoFixActive is true without such an event, avoid duplicate polling and follow the returned guidance. When it is false, do not assume PwrAgent will dispatch a repair turn.";
     case "attach_thread_pull_request":
@@ -653,6 +656,21 @@ function inputSchemaForOperation(
             description:
               "Whether to resolve the thread across connected Federation peers after checking locally. Defaults to true.",
           },
+        },
+      };
+    case "export_thread_message":
+      return {
+        type: "object",
+        additionalProperties: false,
+        required: ["backend", "threadId", "messageId", "path"],
+        properties: {
+          backend: { type: "string" },
+          threadId: { type: "string" },
+          instanceId: { type: "string", description: "Source instance. Defaults to local only." },
+          before: { type: "string", description: "The cursor used to read the source page." },
+          limit: { type: "integer", minimum: 1, maximum: 20 },
+          messageId: { type: "string", description: "Exact ID from read.messages[].id." },
+          path: { type: "string", description: "New workspace-relative file, e.g. .local/review.md. No traversal, symlinks or overwrites." },
         },
       };
     case "read_thread":

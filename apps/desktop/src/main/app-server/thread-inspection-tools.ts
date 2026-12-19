@@ -1,4 +1,5 @@
 import { latestRecordedFailure, latestReplayError, recordedTurnError, threadTurnError, type ThreadTurnError } from "@pwragent/shared/turn-error";
+import { exportThreadMessage, type ThreadMessageExportHost } from "./thread-message-export";
 import type { RegistryHostPorts } from "./registry-host-ports";
 import { randomUUID } from "node:crypto";
 import { parseManageThreadReactionsToolArgs } from "@pwragent/agent-tools/pwragent-thread-reaction-tools";
@@ -169,7 +170,7 @@ export interface ThreadInspectionToolsDependencies {
  * call. The registry's construction ports satisfy it; this module never
  * imports the registry.
  */
-export interface ThreadInspectionToolsHost extends Pick<RegistryHostPorts,
+export interface ThreadInspectionToolsHost extends ThreadMessageExportHost, Pick<RegistryHostPorts,
   "dynamicToolPermissionDenied" | "isReviewFixTurn" | "listThreads" | "ownerRelativeInstanceId" | "readCausalMessagingContext"
   | "readThread" | "renameThread" | "resolveAgentCallerExecutionMode"
   | "threadHasActiveTurn"
@@ -239,7 +240,7 @@ export interface ThreadInspectionToolsHost extends Pick<RegistryHostPorts,
  * resolves this instance's own id itself.
  */
 const ROUTED_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionRequest["operation"]> = new Set([
-  "search_threads", "get_thread_status", "read_thread", "manage_thread_reactions", "mutate_thread",
+  "search_threads", "get_thread_status", "read_thread", "export_thread_message", "manage_thread_reactions", "mutate_thread",
 ]);
 
 /**
@@ -549,8 +550,8 @@ export class ThreadInspectionTools {
       );
     }
 
-    if (request.operation === "read_thread") {
-      return await this.handleReadThreadInspectionRequest(request.args);
+    if (request.operation === "read_thread" || request.operation === "export_thread_message") {
+      return await this.handleReadThreadInspectionRequest(request);
     }
 
     if (request.operation === "attach_thread_pull_request") {
@@ -3232,8 +3233,9 @@ export class ThreadInspectionTools {
   }
 
   private async handleReadThreadInspectionRequest(
-    args: ReadThreadToolArgs,
+    request: PwrAgentThreadInspectionRequest<"read_thread" | "export_thread_message">,
   ): Promise<PwrAgentThreadInspectionResponse> {
+    const args: ReadThreadToolArgs = request.args;
     if (!isAppServerBackendKind(args.backend)) {
       return {
         ok: false,
@@ -3254,7 +3256,8 @@ export class ThreadInspectionTools {
       };
     }
     const instanceId = args.instanceId?.trim();
-    const includeRemote = args.includeRemote !== false;
+    const includeRemote = request.operation === "export_thread_message"
+      ? Boolean(instanceId) : args.includeRemote !== false;
     if (Object.hasOwn(args, "instanceId") && !instanceId) {
       return threadInspectionFailure(
         "invalid_arguments",
@@ -3278,7 +3281,7 @@ export class ThreadInspectionTools {
       DEFAULT_THREAD_INSPECTION_READ_ENTRY_CHARS,
       MAX_THREAD_INSPECTION_READ_ENTRY_CHARS,
     );
-    const includeAccounting = args.includeEvaluation === true;
+    const includeAccounting = request.operation === "read_thread" && args.includeEvaluation === true;
 
     let response: AppServerReadThreadResponse | undefined;
     let remote: PwrAgentFederatedThreadInspectionResult | undefined;
@@ -3333,6 +3336,11 @@ export class ThreadInspectionTools {
 
     try {
       const replay = response.replay;
+      // Only the source read crosses Federation. Extra fields on a read-only
+      // read_thread call can never select the write path.
+      if (request.operation === "export_thread_message") {
+        return await exportThreadMessage(request, replay.messages, host);
+      }
       const status = response.threadStatus ?? replay.threadStatus;
       const lastError = inspectionError(response, maxCharsPerEntry);
       const title = remote?.summary?.title ?? remote?.thread.title;
