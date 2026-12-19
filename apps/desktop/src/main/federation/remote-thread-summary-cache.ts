@@ -1455,19 +1455,23 @@ export class RemoteThreadSummaryCache {
       return;
     }
     const previous = this.publishedPinnedRows.get(instanceId);
-    const next: PublishedSummaryRows = new Map(threads.map((thread) => [
-      summaryKey(thread), JSON.stringify(thread),
-    ]));
+    // The viewer supplies its own rank for mounted rows and strips the
+    // owner's rank from watched rows. Keep the full summary in the cache.
+    const viewerRows = threads.map(({ pinnedRank: _ownerRank, ...thread }) => thread);
+    const next: PublishedSummaryRows = new Map(viewerRows.map((thread) => [summaryKey(thread), JSON.stringify(thread)]));
     // Compare to publication, not cache commitment: archive verification can
     // be superseded after committing rows but before notifying the viewer.
     // A later identical read still owes every change since the last notice.
     let rowChanges: SummaryRowChanges | undefined;
     if (!broad && previous && next.size === threads.length && previous.size === next.size
       && [...next.keys()].every((key) => previous.has(key))) {
-      const changed = threads.filter((thread) => {
+      const changed = viewerRows.filter((thread) => {
         const key = summaryKey(thread);
         return previous.get(key) !== next.get(key);
       });
+      // Preserve publication when a peer changes the order of its rows.
+      // A rank-only edit with the same ordered viewer rows owes no notice.
+      if (!changed.length && [...previous.keys()].every((key, index) => key === summaryKey(viewerRows[index]!))) return;
       // Unchanged rows already carry the same proof. Inspect placement only
       // for changed rows, rather than serializing every membership again.
       const sameMembership = changed.every((thread) => summaryMembership(thread) === summaryMembership(

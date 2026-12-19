@@ -86,7 +86,7 @@ function thread(id: string, directory: number): NavigationThreadSummary {
       kind: "local", path: `/fixture/project-${directory}`, label: `project-${directory}` }] };
 }
 
-async function fixture(n: number, pooled = false) {
+async function fixture(n: number, pooled = false, scopedPinPublications = false) {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const db = openInMemoryStateDb();
   const store = current.store = new SqliteOverlayStore(db);
@@ -108,7 +108,8 @@ async function fixture(n: number, pooled = false) {
   const listeners = new Set<(event: AgentEvent) => void>();
   let connected = false;
   let published = 0;
-  let publish = () => {};
+  type PinRows = NonNullable<Extract<AgentEvent["notification"], { method: "navigation/remoteThreadPins/changed" }>["params"]["rowChanges"]>;
+  let publish = (_rowChanges?: PinRows) => {};
   let ownerRows = Array.from({ length: n }, (_, i): NavigationThreadSummary => ({ ...thread(`remote-${i}`, i),
     pinnedRank: `owner-${i}`, federation: { ref: buildFederatedThreadRef({ backend: "codex", instanceId: "peer", threadId: `remote-${i}` }),
       instanceLabel: "Peer", peerStatus: "connected" } }));
@@ -136,7 +137,7 @@ async function fixture(n: number, pooled = false) {
     peers: () => connected ? [{ target: { scope: "remote", instanceId: "peer" }, label: "Peer", capabilities: ["thread_navigation"] }] : [],
     fetchSnapshot: vi.fn(), fetchPinnedSnapshot,
     fetchArchivedThreads: async () => [], peerStatus: () => ({ status: connected ? "connected" : "disconnected", label: "Peer" }),
-    onPinnedSummariesRefreshed: () => { published++; publish(); },
+    onPinnedSummariesRefreshed: (_instanceId, rowChanges) => { published++; publish(rowChanges); },
   });
   const resolve = vi.spyOn(cache, "resolvePinnedThreads");
   const snapshots = vi.spyOn(store, "updateRemoteThreadPinSnapshots");
@@ -159,7 +160,8 @@ async function fixture(n: number, pooled = false) {
     if (pooled) getDesktopNavigationQueryPool().invalidateQueryOwner(event.federationTarget, undefined, undefined, event);
     queries.invalidate(undefined, undefined, event);
   };
-  publish = () => emit({ backend: "codex", notification: { method: "navigation/remoteThreadPins/changed", params: { instanceId: "peer" } } });
+  publish = (rowChanges) => emit({ backend: "codex", notification: { method: "navigation/remoteThreadPins/changed",
+    params: { instanceId: "peer", ...(scopedPinPublications && rowChanges ? { rowChanges } : {}) } } });
   const idle = () => [...queries.getSnapshot().resources.values()].every((r) => !r.loading);
   const reset = () => { read.mockClear(); resolve.mockClear(); snapshots.mockClear(); materialize.mockClear(); provider.mockClear(); hydrate.mockClear(); };
   const mountVerified = async () => {
@@ -167,6 +169,15 @@ async function fixture(n: number, pooled = false) {
     await geometryReady.promise;
     await queries.refresh();
     await until(idle);
+  };
+  const observeRemoteOwner = async (event?: AgentEvent) => {
+    const reads = fetchPinnedSnapshot.mock.calls.length;
+    const scheduler = ownerReadScheduler = fc.schedulerFor([1]);
+    try {
+      cache.invalidate("peer", event);
+      await scheduler.waitIdle();
+    } finally { ownerReadScheduler = undefined; }
+    expect(fetchPinnedSnapshot).toHaveBeenCalledTimes(reads + 1);
   };
   return { db, store, cache, resolve, snapshots, materialize, provider, hydrate, requests, queries, read, emit, idle, reset, mountVerified,
     disconnect: () => {
@@ -181,16 +192,15 @@ async function fixture(n: number, pooled = false) {
       connected = true;
       ownerRows = ownerRows.map((row, j) => j === i ? { ...row, title, threadStatus } : row);
       const before = published;
-      const reads = fetchPinnedSnapshot.mock.calls.length;
       // Completion of an owner read does not imply a publication: identical
       // rows stay silent. Control the read and drain its reachable work.
-      const scheduler = ownerReadScheduler = fc.schedulerFor([1]);
-      try {
-        cache.invalidate("peer");
-        await scheduler.waitIdle();
-      } finally { ownerReadScheduler = undefined; }
-      expect(fetchPinnedSnapshot).toHaveBeenCalledTimes(reads + 1);
+      await observeRemoteOwner();
       expect(published - before).toBe(changed ? 1 : 0);
+    },
+    reorderRemotePins: async () => {
+      ownerRows = ownerRows.map((row, index) => ({ ...row, pinnedRank: `owner-${n - index}` }));
+      await observeRemoteOwner({ backend: "codex", federationTarget: { scope: "remote", instanceId: "peer" },
+        notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/pin/reordered" } } });
     },
     change: (i: number) => { rows = rows.map((row) => row.id === `root-${i}` ? { ...row, threadStatus: "idle" } : row); },
     close: () => { queries.dispose(); cache.dispose(); for (const listener of [...listeners]) listener({ backend: "codex",
@@ -257,6 +267,27 @@ it("refreshes only dependent sidebar pages when background checkout validation a
     expect(reads.every((query) => query.kind === "children" && query.parent.threadId === "root-0"
       || query.kind === "directory" && query.directoryKey === "directory:/fixture/project-0")).toBe(true);
   } finally { validation.resolve(); f.close(); }
+});
+
+it("keeps expanded viewer pages current when the peer changes only its own pin ranks", async () => {
+  const f = await fixture(4, true, true);
+  let publications = 0;
+  const unsubscribe = f.queries.subscribe(() => { publications++; });
+  try {
+    await f.mountVerified();
+    await f.remote(0, "Mounted", false);
+    await f.queries.refresh(undefined, undefined, true);
+    const before = [...f.queries.getSnapshot().resources.values()].map(({ state }) => state.page?.entries);
+    f.reset();
+    publications = 0;
+
+    await f.reorderRemotePins();
+    await f.queries.refresh(undefined, undefined, true);
+
+    expect(f.cache.cachedRemoteThreads().find(({ id }) => id === "remote-0")?.pinnedRank).toBe("owner-4");
+    expect([...f.queries.getSnapshot().resources.values()].map(({ state }) => state.page?.entries)).toEqual(before);
+    expect({ reads: f.read.mock.calls.length, publications }).toEqual({ reads: 0, publications: 0 });
+  } finally { unsubscribe(); f.close(); }
 });
 
 it("admits births from a mounted owner outside the visible page and fences a newly mounting owner", async () => {
