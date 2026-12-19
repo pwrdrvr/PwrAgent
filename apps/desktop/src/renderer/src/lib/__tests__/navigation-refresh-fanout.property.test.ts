@@ -1116,3 +1116,46 @@ it("indexes childRowDependencies for O(1) lookup across partial trays without li
     expect(linearVisits).toBe(0);
   } finally { queries.dispose(); }
 });
+
+it("indexes complete child trays once across a burst of unrelated mounted row changes", async () => {
+  const trays = 4;
+  const children = 16;
+  let rowVisits = 0;
+  let revision = "0";
+  const read = vi.fn(async (sent: NavigationQueryRequest): Promise<NavigationQueryPage> => {
+    const result = page(sent, revision);
+    const entry = result.entries[0]!;
+    return { ...result, counts: { total: children, active: 0, unread: 0, review: 0 }, entries: Array.from({ length: children }, (_, index) => {
+      const id = `${entry.row.id}-${index}`;
+      return { ...entry, orderKey: String(index).padStart(2, "0"), row: { ...entry.row, id, title: index === 0 ? revision : "0", ref: {
+        ownerInstanceId: "peer", backend: "codex", get threadId() { rowVisits++; return id; },
+      } } };
+    }) };
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  const publishChangedRows = (ids: string[]) => queries.invalidate(undefined, [{ scope: "local" }], {
+    backend: "codex", notification: { method: "navigation/remoteThreadPins/changed", params: { instanceId: "peer",
+      rowChanges: ids.map((threadId) => ({ backend: "codex", ownerInstanceId: "peer", threadId })),
+    } },
+  });
+  try {
+    queries.setDemand(new Map(Array.from({ length: trays }, (_, i) => [`tray-${i}`, { ...request(i), inventory: "viewer" }])));
+    await until(() => idle(queries));
+    const before = queries.getSnapshot();
+    read.mockClear();
+    rowVisits = 0;
+    for (let batch = 0; batch < 4; batch++) {
+      publishChangedRows(Array.from({ length: 8 }, (_, row) => `unrelated-${batch}-${row}`));
+    }
+    await queries.refresh(undefined, undefined, true);
+    expect(queries.getSnapshot()).toBe(before);
+    expect(read).not.toHaveBeenCalled();
+    expect(rowVisits).toBeLessThanOrEqual(trays * children);
+
+    revision = "1";
+    publishChangedRows(["parent-0-child-0"]);
+    await queries.refresh(undefined, undefined, true);
+    expect(read.mock.calls.map(([sent]) => sent.query)).toEqual([request(0).query]);
+    expect(queries.getSnapshot().resources.get("tray-0")?.state.page?.entries[0]?.row.title).toBe("1");
+  } finally { queries.dispose(); }
+});
