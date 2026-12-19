@@ -15,7 +15,6 @@ import { getMainLogger } from "../log";
 import type { OpenAIDecisionsService } from "../openai-decisions/openai-decisions-service";
 import { readDecisionProvidersReadiness } from "../openai-decisions/decision-provider-targets";
 import type { OwnerHostServices } from "../owner-host";
-import { readFactoryMergeRequirements } from "./factory-merge-requirements";
 import { mergeFactoryGithubHead } from "./factory-pull-request-actions";
 import { getDesktopConfigStore } from "../settings/desktop-settings-singleton";
 import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-storage";
@@ -592,11 +591,14 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
             settledReviews: coverageResolution.settledReviews,
             ready: readyForRiskAssessment && !agentRunning,
           });
+          // Keep the GitHub response schemas and Zod out of headless startup.
           const requirements = headOid && baseOid && readyForRiskAssessment
-            ? await readFactoryMergeRequirements({
+            ? await import("./factory-merge-requirements")
+              .then(({ readFactoryMergeRequirements }) => readFactoryMergeRequirements({
                 repository: gate.repository, prNumber: gate.prNumber, headOid, baseOid,
                 requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
-              }).catch(() => ({ requirementsError: "Unable to verify required checks, repository rules or approvals. Check GitHub access and refresh the PR." }))
+              }))
+              .catch(() => ({ requirementsError: "Unable to verify required checks, repository rules or approvals. Check GitHub access and refresh the PR." }))
             : undefined;
           return {
             lifecycle,
