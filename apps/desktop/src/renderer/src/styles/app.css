@@ -66685,29 +66685,9 @@ button.composer__subthread-source-parent:hover {
   white-space: nowrap;
 }
 
-/* Unavailable heads the providers that cannot run now, in the rail's
-   PROVIDER heading type, so it fits the rail and is not read as a provider. */
-.model-settings__disclosure--heading {
-  min-height: 26px;
-  padding: 6px 10px 3px;
-  gap: 6px;
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-}
-
-.model-settings__disclosure--heading:hover {
-  color: var(--text-secondary);
-}
-
-.model-settings__disclosure--heading .model-settings__disclosure-mark {
-  margin-left: 0;
-}
-
-[data-model-settings-list="provider-unavailable"] .model-settings__option:not([aria-selected="true"]) {
+/* A provider that cannot run now keeps its place, dimmed; its tooltip says
+   why. Disabled rows (no model to pick) are already muted. */
+.model-settings__rail .model-settings__option.is-unavailable {
   color: var(--text-muted);
 }
 

@@ -90,7 +90,7 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
     }
   });
 
-  test("the provider rail keeps every name on one line and names a cut one in its tooltip", async ({ page }) => {
+  test("the provider rail keeps every name on one line, dims one that cannot run in place, and names a cut one in its tooltip", async ({ page }) => {
     await page.goto("/ui-invariants-workbench.html");
     await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
     for (const theme of ["dark", "light"] as const) {
@@ -101,10 +101,9 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
       await page.getByTestId("composer-model-settings").click();
       const panel = page.getByTestId("composer-model-settings-panel");
       const rail = panel.locator(".model-settings__rail");
-      await rail.getByRole("button", { name: "Unavailable" }).click();
-      await expect(rail.getByRole("listbox", { name: "Provider: Unavailable" })).toBeVisible();
+      await expect(rail.getByRole("button", { name: "Unavailable" })).toHaveCount(0);
       await page.evaluate(() => document.fonts.ready.then(() => undefined));
-      const rows = await rail.locator(".model-settings__option, .model-settings__disclosure").evaluateAll((nodes) =>
+      const rows = await rail.locator(".model-settings__option").evaluateAll((nodes) =>
         nodes.map((node) => {
           const label = node.querySelector<HTMLElement>(".model-settings__option-label")!;
           const lineHeight = parseFloat(getComputedStyle(label).lineHeight);
@@ -113,20 +112,33 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
             lines: Math.round(label.getBoundingClientRect().height / lineHeight),
             cut: label.scrollWidth > label.clientWidth,
             tooltip: node.getAttribute("data-tooltip"),
+            color: getComputedStyle(node).color,
           };
         }));
       expect(rows.map((row) => row.name)).toEqual([
-        "OpenAI", "Workstation llama.cpp Qwen3 Coder", "Claude", "Unavailable", "Flint", "Lab Inference Cluster East",
+        "OpenAI", "Workstation llama.cpp Qwen3 Coder", "Flint", "Lab Inference Cluster East", "Claude",
       ]);
-      // A wrapped name broke mid-word: "Unavailabl" over "e".
+      // A wrapped name broke mid-word ("Unavailabl" over "e") and a long one
+      // took three lines.
       for (const row of rows) expect(row, row.name ?? "").toMatchObject({ lines: 1 });
-      expect(rows.find((row) => row.name === "Unavailable")).toMatchObject({ cut: false });
+      // A provider that cannot run keeps its place, drawn in the muted color.
+      const color = (name: string) => rows.find((row) => row.name === name)!.color;
+      const muted = await page.evaluate(() => {
+        const probe = document.createElement("span");
+        probe.style.color = "var(--text-muted)";
+        document.querySelector(".model-settings__panel")!.append(probe);
+        const value = getComputedStyle(probe).color;
+        probe.remove();
+        return value;
+      });
+      expect([color("Flint"), color("Lab Inference Cluster East")]).toEqual([muted, muted]);
+      expect(color("Workstation llama.cpp Qwen3 Coder")).not.toBe(muted);
       for (const row of rows.filter((row) => row.cut)) {
         expect(row.tooltip, row.name ?? "").toMatch(new RegExp(`^${row.name} — `));
       }
       expect(rows.filter((row) => row.cut).map((row) => row.name)).toContain("Workstation llama.cpp Qwen3 Coder");
-      // A name shown whole is not repeated in its tooltip.
-      expect(rows.find((row) => row.name === "Flint")!.tooltip).not.toMatch(/^Flint/);
+      // A name shown whole is not repeated in its tooltip, which says why.
+      expect(rows.find((row) => row.name === "Flint")!.tooltip).toMatch(/^Runs on Codex · offline\. Flint did not answer/);
       const axe = await runAxeAudit(page, ".model-settings__panel");
       expect(axe.violations.map((v) => v.id)).toEqual([]);
       await page.keyboard.press("Escape");

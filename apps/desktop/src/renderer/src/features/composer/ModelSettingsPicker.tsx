@@ -49,6 +49,8 @@ export type ModelSettingsChoice = {
   /** One muted line under the label. */
   description?: string;
   disabled?: boolean;
+  /** Cannot run now, so drawn dimmed in its place; `tooltip` says why. */
+  unavailable?: boolean;
   /** What the closed pill shows when this row is chosen. Defaults to `label`. */
   selectedLabel?: string;
   trailing?: ReactNode;
@@ -98,8 +100,6 @@ export type ModelSettingsPickerProps = {
     /** A rail of providers to choose from. Without it the provider is fixed. */
     choices?: {
       options: ModelSettingsChoice[];
-      unavailable?: ModelSettingsChoice[];
-      unavailableLabel?: string;
       value: string;
       onChange: (value: string) => void;
     };
@@ -992,7 +992,7 @@ function ChoiceOption(props: {
       aria-description={props.choice.tooltip}
       aria-disabled={props.choice.disabled ? true : undefined}
       aria-selected={selected}
-      className={`model-settings__option${tooltip ? " tooltip-target" : ""}`}
+      className={`model-settings__option${props.choice.unavailable ? " is-unavailable" : ""}${tooltip ? " tooltip-target" : ""}`}
       data-tooltip={tooltip}
       role="option"
       tabIndex={props.choice.value === props.tabbableValue ? 0 : -1}
@@ -1077,14 +1077,7 @@ function ChoiceListbox(props: {
 }
 
 /** A row that shows more rows in place: Other models, Unavailable providers. */
-function Disclosure(props: {
-  label: string;
-  hint?: ReactNode;
-  children: ReactNode;
-  startOpen?: boolean;
-  /** Drawn as a section heading over its rows, not as one of them. */
-  heading?: boolean;
-}) {
+function Disclosure(props: { label: string; hint?: ReactNode; children: ReactNode; startOpen?: boolean }) {
   const [expanded, setExpanded] = useState(Boolean(props.startOpen));
   useEffect(() => {
     if (props.startOpen) setExpanded(true);
@@ -1093,11 +1086,11 @@ function Disclosure(props: {
     <>
       <button
         aria-expanded={expanded}
-        className={`model-settings__disclosure${props.heading ? " model-settings__disclosure--heading" : ""}`}
+        className="model-settings__disclosure"
         type="button"
         onClick={() => setExpanded(!expanded)}
       >
-        {props.heading ? null : <span aria-hidden="true" className="model-settings__check" />}
+        <span aria-hidden="true" className="model-settings__check" />
         <span className="model-settings__option-label">{props.label}</span>
         {props.hint}
         <span aria-hidden="true" className={`model-settings__disclosure-mark${expanded ? " is-open" : ""}`}>
@@ -1118,8 +1111,6 @@ function ProviderRail({ choices, recent, searching, onActivate }: {
   /** A click on any provider row, the chosen one's included, shows its editor. */
   onActivate: () => void;
 }) {
-  const unavailable = choices.unavailable ?? [];
-  const unavailableLabel = choices.unavailableLabel ?? "Unavailable";
   // The rail is narrow: a provider's details ("Runs on Codex · 9 models",
   // or why it cannot run) are its tooltip, not a second line.
   const toRailChoice = (choice: ModelSettingsChoice): ModelSettingsChoice => choice.description ? {
@@ -1156,26 +1147,6 @@ function ProviderRail({ choices, recent, searching, onActivate }: {
         onActivate={onActivate}
         onPick={choices.onChange}
       />
-      {unavailable.length > 0 ? (
-        <>
-          <div aria-hidden="true" className="model-settings__separator" />
-          <Disclosure
-            heading
-            label={unavailableLabel}
-            startOpen={unavailable.some((choice) => choice.value === choices.value)}
-          >
-            <ChoiceListbox
-              clip
-              groups={[{ choices: unavailable.map(toRailChoice) }]}
-              label={`Provider: ${unavailableLabel}`}
-              list="provider-unavailable"
-              value={choices.value}
-              onActivate={onActivate}
-              onPick={choices.onChange}
-            />
-          </Disclosure>
-        </>
-      ) : null}
     </div>
   );
 }

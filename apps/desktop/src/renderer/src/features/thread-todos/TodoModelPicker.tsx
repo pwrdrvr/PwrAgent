@@ -163,8 +163,6 @@ export function TodoModelPicker(props: MachinePickerProps) {
         showInPill: true,
         choices: {
           options: providerChoices.options,
-          unavailable: providerChoices.otherOptions,
-          unavailableLabel: providerChoices.otherLabel,
           value: providerPickerValue(selection.settings.backend, selection.settings.model),
           onChange: (value) => {
             const entry = providerEntries.find((candidate) => candidate.value === value);

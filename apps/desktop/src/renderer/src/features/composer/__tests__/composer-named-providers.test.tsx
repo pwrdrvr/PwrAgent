@@ -115,11 +115,6 @@ function openDropdown(label: "Provider" | "Model"): HTMLElement {
   return within(openModelSettings()).getByRole("listbox", { name: label });
 }
 
-function openUnavailableProviders(): HTMLElement {
-  fireEvent.click(within(openModelSettings()).getByRole("button", { name: "Unavailable" }));
-  return screen.getByRole("listbox", { name: "Provider: Unavailable" });
-}
-
 function renderLaunchpad(
   backend: BackendSummary = codex,
   startingLaunchpad: NavigationLaunchpadDraft = initialLaunchpad,
@@ -150,16 +145,20 @@ describe("named Codex model providers in the composer", () => {
   it("lists each provider by its own name in the Provider picker, and says why one offers nothing", () => {
     renderLaunchpad();
     const list = openDropdown("Provider");
-    // The rail holds the providers that work now. The rest wait behind an
-    // Unavailable disclosure at its end.
-    expect(composerDropdownOptionLabels(list)).toEqual(["OpenAI", "MathOS"]);
-    // The rail is narrow: an available provider's details are its tooltip.
+    // Every provider keeps the owner's order. One that cannot run now stays
+    // in its place, dimmed: a stopped provider does not look deleted.
+    expect(composerDropdownOptionLabels(list)).toEqual(["OpenAI", "MathOS", "Refuseless", "Acme Lab", "Flint"]);
+    expect(within(openModelSettings()).queryByRole("button", { name: "Unavailable" })).toBeNull();
+    const dimmed = within(list).getAllByRole("option")
+      .filter((option) => option.classList.contains("is-unavailable"))
+      .map((option) => option.textContent);
+    expect(dimmed).toEqual(["Refuseless", "Acme Lab", "Flint"]);
+    // The rail is narrow: a provider's details are its tooltip.
     const mathos = within(list).getByRole("option", { name: /MathOS/ });
     expect(mathos).not.toHaveTextContent("Runs on Codex");
     expect(mathos.getAttribute("aria-description")).toContain("Runs on Codex · 301 models");
-    const unavailable = openUnavailableProviders();
-    expect(composerDropdownOptionLabels(unavailable)).toEqual(["Refuseless", "Acme Lab", "Flint"]);
     // So is why an unavailable one cannot run.
+    const unavailable = list;
     const refuseless = within(unavailable).getByRole("option", { name: /Refuseless/ });
     expect(refuseless).not.toHaveTextContent("catalog unavailable");
     expect(refuseless.getAttribute("aria-description"))
@@ -300,8 +299,7 @@ describe("named Codex model providers in the composer", () => {
 
   it("keeps Refuseless's identical model id apart from MathOS's", async () => {
     const patches = renderLaunchpad();
-    fireEvent.click(within(openUnavailableProviders())
-      .getByRole("option", { name: /Refuseless/ }));
+    fireEvent.click(within(openDropdown("Provider")).getByRole("option", { name: /Refuseless/ }));
     await waitFor(() => {
       expect(patches.at(-1)).toMatchObject({ backend: "codex", model: "@refuseless/gpt-oss-120b" });
     });

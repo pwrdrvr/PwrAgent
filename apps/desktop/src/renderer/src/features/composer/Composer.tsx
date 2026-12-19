@@ -16032,8 +16032,6 @@ function useComposerController(props: ComposerProps) {
         showInPill: true,
         choices: {
           options: reviewerProviderChoices.options,
-          unavailable: reviewerProviderChoices.otherOptions,
-          unavailableLabel: reviewerProviderChoices.otherLabel,
           value: reviewerBackend
             ? providerPickerValue(reviewerBackend, reviewerSelection.model?.id)
             : "",
@@ -16290,8 +16288,7 @@ function useComposerController(props: ComposerProps) {
       : undefined;
     const providerValue = props.launchpad ? navigationLaunchpadProviderKey(props.launchpad) : undefined;
     const providerLabel = props.launchpad
-      ? [...providerChoices?.options ?? [], ...providerChoices?.otherOptions ?? []]
-        .find((option) => option.value === providerValue)?.label
+      ? providerChoices?.options.find((option) => option.value === providerValue)?.label
         ?? formatBackendLabel(backend.kind, props.backends)
       : formatOwnerProviderLabel(props.thread?.source ?? backend.kind, props.thread?.model, props.backends);
     const { stops, hasModelDefault } = splitEffortChoices(efforts);
@@ -16392,8 +16389,6 @@ function useComposerController(props: ComposerProps) {
         ...(providerChoices && providerValue !== undefined ? {
           choices: {
             options: providerChoices.options,
-            unavailable: providerChoices.otherOptions,
-            unavailableLabel: providerChoices.otherLabel,
             value: providerValue,
             onChange: onProviderChange,
           },
