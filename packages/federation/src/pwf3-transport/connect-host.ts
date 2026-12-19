@@ -157,7 +157,11 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
       if (stopped || signal.aborted || (!pins().length && !options.local?.pairing()) || sessions.size >= 16 || socket.destroyed) return socket.destroy();
       socket.setTimeout(0);
       sockets.handleUpgrade(request, socket, head, ws => {
-        const session = bindSocket(ws, phoneOptions(options, pins));
+        // Set this only after Access verification. Private circuits also
+        // use phoneOptions and must never inherit the gateway ingress.
+        const session = bindSocket(ws, {
+          ...phoneOptions(options, pins), verifiedConnectIngress: !!access && !!options.local,
+        });
         sessions.add(session);
         ws.once("close", () => {
           sessions.delete(session);

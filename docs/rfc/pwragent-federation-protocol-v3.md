@@ -628,7 +628,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
 | 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
-| 13 CONNECT | — | 3 or 7 plus explicit consent | Lane 4 CONNECT | client↔gateway↔owner | encrypted phone circuits (§11.3.1) |
+| 13 CONNECT | — | 3 or 7 plus explicit consent | Lane 4 CONNECT, v2 also Lanes 2–3 | client↔gateway↔owner | private circuits (§11.3.1), optional trusted dashboard (§11.3.2) |
 | 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
@@ -824,6 +824,14 @@ Tags are text literals. Ordered field lists use consecutive positive map keys fr
 
 Content search uses `search.content {1: ThreadKey or project scope, 2: query, 3: limit (1..200)}`. Stream ordered Lane 2 items `{1: ThreadKey, 2: turnId, 3: itemId, 4: excerpt}` and end with RPC_OK carrying the hit count. Propagate RPC_CANCEL through every hop and stop owner work.
 
+#### 8.2.1 Trusted Connect dashboard
+
+The gateway owns one explicitly requested THREAD_LIST projection. Only direct Connect phone ingress with NAVIGATION ≥3, CONNECT ≥2 and mask 3 may use it. Reject route metadata, ordinary federation requests and older versions. In the following closed maps, fields are numbered from 1 in the order shown.
+
+* Scope = {kind: "gateway", projection: "summary", targets: Pin[1..32]}. Pin = {owner: Connect UUID, key: base64url Connect public key}. Require strictly increasing owner IDs and unique keys. Include the gateway only when selected. This list selects previously approved machines and conveys no authority.
+* Request a Page of 1–50 items, optionally with the opaque continuation. Omit anchor, known revision, baseline and resume. The live window starts at the head. Qualify each item as {owner, summary: inventory list row}. Order by attention membership first (all reasons except `recent`), descending update time (absent means zero), then owner, backend and thread ID in ordinal order. Bind the continuation to the authenticated gateway, phone, grants and their revisions, scope, sort, projection and snapshot revision. Reject stale continuation before reading rows. On expiry replace the loaded range atomically around the surviving local anchor.
+* Require metadata key 10 = {coverage: Coverage[], graceSeconds: 90}. Coverage = {owner, state}, with state included, catching-up, not-responding or needs-update. Only return authorized targets. Missing targets have no visible rows, names or counts. Pending requests and removal notices use local identities only. Include coverage in the revision. Do not claim a complete empty list during partial coverage.
+
 ### 8.3 Single-Boundary `O(k)` Byte Budget Invariant (Fixing P0-3 & P0-10 Bailouts)
 
 1. **Reserved Header Headroom:** `Pwf3Codec.encodeCollectionPage()` reserves `4,096 B` (`4 KiB`) out of the `256 KiB` Lane 2 frame ceiling for outer frame header, `baseline_token`, `next_cursor`, `collection_rev`, and `string_table` metadata. Adding delta metadata can **NEVER** push a near-budget page over the ceiling or cause a baseline bailout!
@@ -872,6 +880,8 @@ For each topic backed by `domain.read`, its registered snapshot result is `{1: t
 1. Send SUB_OPEN with the applied cursor at key 4. The owner MUST reject a different epoch, a future sequence or unavailable replay range with SUB_RESET (`reason_code = 0x0401 ERR_CURSOR_EXPIRED`) before sending any events. Otherwise acknowledge with SUB_ACK and replay every scoped update strictly after the supplied cursor, including changes during the snapshot round trip, then follow live updates without a gap. ACK and RESET carry the current high-water mark for diagnostics only.
 2. Validate each EVENT_BATCH in full. Check key 6 against the applied epoch **before** duplicate suppression. Within that epoch require `base_seq < new_seq`. Ignore wholly applied duplicates (`new_seq <= applied.seq`). Otherwise require `base_seq == applied.seq` and apply the contiguous updates in `(base_seq, new_seq]` once in owner order. Commit projection, revision and `{epoch, new_seq}` together. Cancellation, failure or a superseded view leaves prior state and cursor intact.
 3. On epoch mismatch, overlap, gap, invalidation or SUB_RESET, stop applying, retire the subscription ID, discard late frames and fetch a fresh snapshot before reopening with a new ID. The owner MUST reset live subscribers if continuity is lost. SUB_CLOSE releases interest. Neither pagination nor an earlier-turn anchor substitutes for replay.
+
+**Trusted dashboard stream.** Use one direct events.subscribe topic `dashboard` with §8.2.1 scope and the applied cursor at SUB_OPEN key 4. Require the same profiles and grant. Reject generic collection subscriptions for this scope. Coalesce before numbering. Each dashboard change consumes one sequence number, so require `new_seq - base_seq == events.length` before applying any part of a batch. Each event is {collectionRev: bstr32, order: Key[0..50], upserts: qualified item[0..50], metadata, nextCursor?: bstr≤64}. Key = {owner, backend, threadId}. Order is the complete new head membership in §8.2.1 order. Upserts may arrive in any order. Check their relative rank using the ordered keys and verify the full order against the reconstructed rows before commit. Remove absent keys, apply only unique matching upserts, require every ordered key to resolve, and commit coverage, continuation, revision and cursor atomically. Discard later pages on revision change and repair the loaded range. This membership event requires neither Delta nor cancellation. Ordinary Delta and RPC_CANCEL retain their feature gates. On loss of authority purge affected data and reset before any further delivery. Never replay prior-grant history.
 
 ### 8.6 Commands and durable receipts
 
@@ -1236,6 +1246,31 @@ Lane 4 type 7, stream 1, flags zero carries a closed deterministic CBOR map. Thi
 An offer has keys 1 Connect UUID, 2 base64url public key, 3 short name (at most 256 UTF-8 bytes), 4 grant ceiling, and optional 5 pairing nonce and 6 expiry in Unix milliseconds during a local invitation. A gateway cannot enroll a device. For a new routed pairing the eight hex digits compare the first four SHA-256 bytes of the UTF-8 string `PwrAgent pairing v3/<nonce>/<device key>/<owner key>` using unpadded base64url. Both users confirm the match on the two endpoints. An invitation never grants a read. Existing directly pinned keys must match exactly.
 
 Each leg allocates strictly increasing nonzero u32 channels. The gateway rewrites them and caps active circuits at 32 per phone and 64 per peer link. Transfer a single handshake or encrypted record (1–65559 bytes) in order, with at most one leading fragment of exactly 60000 bytes and one final fragment of 1–60000 bytes. The gateway sees routing, length and timing metadata. It cannot read enclosed thread data. Discard data after close. Close on withdrawal, loss of consent, link replacement or insufficient grants. The effective scope is the intersection of both links, gateway policy and target pin, limited to read (3) or read and reply (7). A new route requires a fresh owner session. Resolve a lost dispatch by the original owner's receipt only.
+
+#### 11.3.2 Trusted Connect dashboard (CONNECT v2)
+
+Negotiate independently on both links. Version 2 retains every v1 packet. Keep private circuits as the default. Explicitly explain that the selected gateway terminates phone encryption behind verified Cloudflare Access, can read requested content including forwarded replies, and may monitor summaries for 90 seconds after disconnect. Use existing pinned PWF3 Lite sessions only. Never enable disclosure from an offer, forwarding flag, old grant or fallback. Never open private circuits automatically to compensate for a failed trusted read.
+
+The phone has distinct keys per pairing. Request owner consent over the existing private authenticated owner session. Bind its authenticated device key to the chosen gateway Connect UUID and key, gateway-side device key, authenticated federation peer, local owner identity, grant revision, lifetime and allowed operations. Require local owner confirmation. Reject ambiguous mappings. Limit this projection to reading summaries, intersecting the enrolled device grant, the gateway ingress grant, forwarding and sharing policy, both federation directions and current owner authorization. Local gateway rows require the device's own local read grant. No inherited desktop authority. Neither dashboard scope nor monitoring authorizes history or dispatch. Preserve private identities and §8.6 receipts. Changing gateway or enrollment invalidates prior state.
+
+Use the existing encrypted Lane 4 CONNECT channel between direct peers for scoped owner monitoring. Version 2 adds these closed packet kinds (keys start at 2 after kind). Reject them on v1. Channels are link-local, never transferable.
+
+| Kind | Direction | Fields |
+|---|---|---|
+| 7 | Paired phone → owner | gateway Pin, gateway device key, enable boolean, requested mask (3 or 7), maximum lifetime days (0, 1, 7 or 30) |
+| 8 | Gateway → owner | channel, gateway Pin, gateway device key, owner Pin, limit 1–50, optional continuation |
+| 9 | Owner → gateway | channel, status (included, catching-up, removed, needs-update, not-responding), bounded CBOR inventory page bytes if authorized |
+| 10 | Gateway → owner | channel to release |
+| 11 | Owner → gateway | channel invalidated |
+| 12 | Gateway → adjacent owner | optional gateway Pin, omitted on withdrawal |
+
+Kind 7 takes the local pairing proof from the authenticated phone handshake on this owner's own session. Never accept a packet field naming the local phone. Disabling withdraws that mapping immediately. Zero lifetime means until removed. On approval, clamp mask and lifetime to the request and local policy and retain an absolute expiry. A send ceiling never grants a dashboard mutation. Resolve the gateway Pin against exactly one live kind 12 announcement. Record the actual authenticated federation ID and public key from that link. A changed or missing binding suspends access. An announcement alone cannot create a grant. Use fresh channels for subsequent reads. Kind 9 includes a page only for included or catching-up. Removed is terminal and has no content. A grant change invalidates the corresponding monitor even without a navigation change.
+
+Check the presenting peer against the approved binding before serving each page and on changes. Serialize delivery with credit. Keep responses below the 64 KiB frame limit. Invalidate on owner revision change, and close and purge on grant loss, pin replacement or withdrawal. Revalidate after any gap. Deduplicate equivalent paths and fail closed on conflicts. No transit. Do not log payloads.
+
+Use at most four concurrent upstream reads, 32 owners per view and eight retained views per gateway. Limit retained encoded state to 2 MiB per view including up to 128 replay records, 256 KiB and 90 seconds of history. Keep at most one event write in flight per view and reset on overflow. Coalesce invalidations before assigning sequence numbers. Reset for pruned, future, discontinuous or more expensive than snapshot replay. A current valid cursor needs only ACK. Recheck authority before reattachment, including during grace. Drop session authority on disconnect immediately. Only independently approved read monitoring may survive. Fence the 90-second expiry by attachment generation and release all mobile-only resources on expiry, eviction, revocation or shutdown.
+
+The comparison with T3 Code's `shell.ts`, `steadyShells.ts`, `ShellStream.ts` and mobile wakeups informs applied-sequence recovery, bounded replay and retained visible rows. Here the bounded merge lives at the gateway. Its epoch belongs to this view and never replaces an owner's own cursor.
 
 ### 11.4 Graph acceptance gate
 
