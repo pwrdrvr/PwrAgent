@@ -449,8 +449,12 @@ describe("Claude SDK backend", () => {
         yield success;
       });
       const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
-      const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Look up example" }] });
-      await vi.waitFor(() => expect(f.backend.liveSessionThreadIds()).toEqual([]));
+      const closed = Promise.withResolvers<void>();
+      const { turnId } = await f.backend.startTurn({
+        threadId, input: [{ type: "text", text: "Look up example" }], onSessionClosed: closed.resolve,
+      });
+      await closed.promise;
+      expect(f.backend.liveSessionThreadIds()).toEqual([]);
       const methods = f.events.map((e) => e.notification.method);
       const completions = f.events.filter((e) => e.notification.method === "item/completed"
         && (e.notification.params.item as { id: string }).id === "web");
@@ -968,15 +972,23 @@ describe("Claude SDK backend", () => {
   });
 
   it("preserves an operator rename while a native title request is pending", async () => {
+    const requested = Promise.withResolvers<void>();
     const pending = Promise.withResolvers<string>();
-    const generateSessionTitle = vi.fn(() => pending.promise);
+    const generateSessionTitle = vi.fn(() => {
+      requested.resolve();
+      return pending.promise;
+    });
     const f = await fixture(undefined, { generateSessionTitle });
     const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
-    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Investigate title behavior" }] });
-    await vi.waitFor(() => expect(generateSessionTitle).toHaveBeenCalledOnce());
-    await f.backend.renameThread(threadId, "Operator wins");
-    pending.resolve("Generated title");
+    try {
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Investigate title behavior" }] });
+      await requested.promise;
+      await f.backend.renameThread(threadId, "Operator wins");
+    } finally {
+      pending.resolve("Generated title");
+    }
     await f.waitForTurn();
+    expect(generateSessionTitle).toHaveBeenCalledOnce();
     expect((await f.store.read(threadId)).thread).toMatchObject({ title: "Operator wins", titleSource: "explicit" });
   });
 
