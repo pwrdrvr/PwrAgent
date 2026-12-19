@@ -181,7 +181,7 @@ export function buildPwrAgentFactoryToolDefinitions(
 function descriptionForOperation(operation: PwrAgentFactoryOperationName): string {
   switch (operation) {
     case "read_factory_project_setup":
-      return "Inspect local policy, owner, tracking, eligible threads, approval gates, model plan, skills and tracker readiness. Ordinary threads can inspect and direct the operator to Factory setup.";
+      return "Inspect a project's local Factory setup and workflow policy. Includes the owner, tracking, eligible threads, approval gates, configured model plan, skills and tracker readiness. Ordinary threads can inspect and direct the operator to Factory setup.";
     case "configure_factory_project_workflow":
       return "Authorized full-access Agent only. Use assign_workflow with preview and expectedRevision from setup. Only the local Factory operator can raise authority or attest costs. Assign a workflow, enroll in dry run, adopt issues from this thread, resize the pool, or purge cached checkouts. Set Linear or Jira intake scope. Existing live enrollment stays live. Use factory-project-setup for repository policy PRs.";
     case "read_factory_state":
