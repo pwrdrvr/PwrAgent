@@ -10393,11 +10393,20 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     for (const row of rows) {
       const identity = { backend: row.backend, threadId: row.thread_id };
       const key = buildThreadIdentityKey(identity.backend, identity.threadId);
-      if (!isPrAutoDispatchCandidateEligible(this.getThread(key))) continue;
-      // A checkout check may yield while another operation locks or disables
-      // the thread. Read its current eligibility before returning a winner.
-      if (params.accepts && (!await params.accepts(identity)
-        || !isPrAutoDispatchCandidateEligible(this.getThread(key)))) continue;
+      if (!isPrAutoDispatchCandidateEligible(this.readThreadPayload(key))) continue;
+      if (params.accepts) {
+        if (!await params.accepts(identity)) continue;
+        // Checkout verification can outlive the attachment. A thread that
+        // rejoins behind another owner cannot keep its old place in line.
+        const current = prepareSqliteRead(this.stateDb.raw, `
+          SELECT payload FROM threads WHERE thread_id = ? AND EXISTS (
+            SELECT 1 FROM pr_auto_dispatch_candidates
+            WHERE pr_key = ? AND backend = ? AND thread_id = ? AND eligible_since = ?
+          )
+        `).get(encodeThreadIdentityKeyForStorage(key), row.pr_key, row.backend, row.thread_id, row.eligible_since) as
+          { payload: string } | undefined;
+        if (!current || !isPrAutoDispatchCandidateEligible(JSON.parse(current.payload))) continue;
+      }
       return { ...identity, eligibleSince: row.eligible_since, prKey: row.pr_key };
     }
     return undefined;
@@ -10416,8 +10425,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const eligibility = new Map<string, boolean>();
     const eligible = (row: CandidateRow): boolean => {
       const key = buildThreadIdentityKey(row.backend, row.thread_id);
+      // An election cursor is live here. Hydrating through getThread can
+      // write legacy arrays back on the same connection during an upgrade.
       if (!eligibility.has(key)) eligibility.set(key,
-        accepts?.({ backend: row.backend, threadId: row.thread_id }) !== false && isPrAutoDispatchCandidateEligible(this.getThread(key)));
+        accepts?.({ backend: row.backend, threadId: row.thread_id }) !== false && isPrAutoDispatchCandidateEligible(this.readThreadPayload(key)));
       return eligibility.get(key)!;
     };
     const candidate = (row: CandidateRow): PrAutoDispatchCandidate => ({
@@ -13813,20 +13824,23 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     );
   }
 
-  private readStoredThread(threadKey: string): ThreadOverlayState | undefined {
-    const storageKey = encodeThreadIdentityKeyForStorage(threadKey);
+  private readThreadPayload(threadKey: string): (ThreadOverlayState & LegacyOverlayArrays) | undefined {
     const row = this.stateDb.raw
       .prepare("SELECT payload FROM threads WHERE thread_id = ?")
-      .get(storageKey) as { payload: string } | undefined;
-    if (!row) return undefined;
-    const parsed = JSON.parse(row.payload) as ThreadOverlayState & LegacyOverlayArrays;
+      .get(encodeThreadIdentityKeyForStorage(threadKey)) as { payload: string } | undefined;
+    return row ? JSON.parse(row.payload) as ThreadOverlayState & LegacyOverlayArrays : undefined;
+  }
+
+  private readStoredThread(threadKey: string): ThreadOverlayState | undefined {
+    const parsed = this.readThreadPayload(threadKey);
+    if (!parsed) return undefined;
     // First touch of a row a one-time move has not reached yet.
     if (parsed.subAgents !== undefined) {
-      this.subAgentTable.moveLegacyCards(storageKey);
+      this.subAgentTable.moveLegacyCards(encodeThreadIdentityKeyForStorage(threadKey));
       delete parsed.subAgents;
     }
     if (parsed.immutableUsageActivities !== undefined) {
-      this.usageActivityTable.moveLegacyActivities(storageKey);
+      this.usageActivityTable.moveLegacyActivities(encodeThreadIdentityKeyForStorage(threadKey));
       delete parsed.immutableUsageActivities;
     }
     const overlay = normalizeThreadOverlayState(parsed);
