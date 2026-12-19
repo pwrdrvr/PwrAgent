@@ -12,15 +12,16 @@ export const MAX_RETAINED_PWF3_PROJECTION_BYTES = 16 * 1024 * 1024;
 const MAX_RETAINED_PWF3_PROJECTIONS = 256;
 
 export type Pwf3CollectionProjection = CollectionSnapshot & { backingBytes: number };
+type RankBacking = { ranks: Float64Array; seq: bigint; backingBytes: number };
 
 // A single byte budget across every authorized viewer and owner observation.
 // The per-viewer keys carry no backing and never share a peer's snapshot.
-const retainedProjections = new Map<symbol, Pwf3CollectionProjection>();
+const retainedProjections = new Map<symbol, Pwf3CollectionProjection | RankBacking>();
 let retainedBytes = 0;
 
 export function retainedPwf3ProjectionBytes() { return retainedBytes; }
 
-export function readRetainedProjection(key: symbol) {
+function readBacking(key: symbol) {
   const projection = retainedProjections.get(key);
   if (projection) {
     retainedProjections.delete(key);
@@ -29,7 +30,22 @@ export function readRetainedProjection(key: symbol) {
   return projection;
 }
 
-export function retainProjection(key: symbol, projection: Pwf3CollectionProjection) {
+export function readRetainedProjection(key: symbol) {
+  const entry = readBacking(key);
+  return entry && !("ranks" in entry) ? entry : undefined;
+}
+
+export function readRetainedRanks(key: symbol) {
+  const entry = readBacking(key);
+  return entry && "ranks" in entry ? entry.ranks : undefined;
+}
+
+export function retainRanks(key: symbol, ranks: Float64Array) {
+  const backingBytes = 64 + ranks.byteLength;
+  if (backingBytes <= MAX_PWF3_PROJECTION_BYTES) retainProjection(key, { ranks, backingBytes, seq: 0n });
+}
+
+export function retainProjection(key: symbol, projection: Pwf3CollectionProjection | RankBacking) {
   if (projection.backingBytes > MAX_PWF3_PROJECTION_BYTES) throw new RangeError("Invalid collection backing size");
   const previous = retainedProjections.get(key);
   if (previous && previous.seq > projection.seq) return;

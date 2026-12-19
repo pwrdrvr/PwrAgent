@@ -19,8 +19,22 @@ import { FederationNavigationPageDeltas } from "./federation-navigation-page-del
 export type NavigationBackendRequestOptions = FederationRpcRequestOptions & {
   /** Native transport demand. Never read from a request's serialized params. */
   localConsumerId?: string;
-  sidebarContext?: SidebarContext;
+  sidebarContext?: SidebarContext & { connectionId: number };
 };
+
+// Stable for overlapping requests on one authenticated connection, including
+// routed requests. A replacement must never join its predecessor's load.
+const connectionIds = new WeakMap<object, number>();
+let nextConnectionId = 0;
+
+function connectionId(connection: object) {
+  let id = connectionIds.get(connection);
+  if (id === undefined) {
+    id = ++nextConnectionId;
+    connectionIds.set(connection, id);
+  }
+  return id;
+}
 
 export type NavigationBackendOperations = {
   getNavigationQueryPage?(request: NavigationQueryRequest, options?: NavigationBackendRequestOptions): Promise<NavigationQueryPage>;
@@ -58,6 +72,7 @@ export function registerNavigationBackendHandlers(params: {
         const principal = envelope.sourceInstanceId;
         const session = params.sidebarAuthority?.(envelope, sourcePeerId);
         access.sidebarContext = {
+          connectionId: connectionId(connection),
           owner: params.router.localInstanceId, principal, deadlineAt: envelope.deadlineAt,
           route: principal === sourcePeerId ? [principal] : [principal, sourcePeerId],
           current: () => ({

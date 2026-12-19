@@ -249,8 +249,36 @@ async function desktopWindow(routed: boolean) {
     ok: true, value: await ownerNavigationTransport.request(request, consumer!) as T,
   }));
   const target = { scope: "remote", instanceId: "owner" } as const;
-  return { desktop, target };
+  return { desktop, target, runtime, viewer };
 }
+
+it("keeps legacy baseline repair on its original engine until the next viewer read", async () => {
+  const { desktop, target, runtime, viewer } = await desktopWindow(false);
+  const request = { ...inboxRequest, federationTarget: target };
+  const frames = vi.spyOn(Session.prototype, "request");
+  const legacy = vi.fn(async ({ params }: { params: { ownerPageBase?: string } }) => {
+    expect(params.ownerPageBase).toBe("");
+    if (legacy.mock.calls.length === 1) {
+      // Native becomes available while the viewer is repairing an unprovable acknowledgment.
+      Object.assign(runtime, { application: viewer.app });
+      return { unchanged: true };
+    }
+    return getDesktopNavigationQueryStore().readPage({ request: inboxRequest, scopeKey: "legacy",
+      loadIndex: async () => ({ directories: [], threads: [] }) });
+  });
+  Object.assign(runtime, {
+    application: undefined, rpcFor: () => ({ request: legacy }),
+    assertRemoteNavigationQueryProtocol: () => {}, remoteTargetSupportsCapability: () => true,
+  });
+  const repaired = await desktop.getNavigationQueryPage(request, "repair");
+  expect(legacy).toHaveBeenCalledTimes(2);
+  expect(repaired.entries).toHaveLength(0);
+  expect(frames).not.toHaveBeenCalled();
+  const next = await desktop.getNavigationQueryPage(request, "repair");
+  expect(next.entries).toHaveLength(2);
+  expect(frames.mock.calls.map(call => call[1])).toEqual(["collection.read"]);
+  expect(legacy).toHaveBeenCalledTimes(2);
+});
 
 it("keeps a codec-admitted sidebar page across window IPC and viewer expansion without a smaller second read", async () => {
   const { desktop, target } = await desktopWindow(true);
@@ -654,11 +682,13 @@ it.each([false, true])("resolves live PR statuses despite a stable owner index (
   const client = new Pwf3DesktopNavigation(reader, "owner");
   const observation = await index() as NavigationQueryIndex;
   Object.assign(observation.threads[1], { prs: [attachment] });
+  order.mockClear();
   const page = await client.page(inboxRequest);
   canonical.mockResolvedValue([{ ...attachment, state: "passing" }]);
   const current = await client.page({ ...inboxRequest, completeBaselineRevision: page.countsRevision });
   expect(current.entries.find(entry => entry.row.source === "codex")?.row.prs?.[0].state).toBe("passing");
   expect(current.countsRevision).not.toBe(page.countsRevision);
+  expect(order).toHaveBeenCalledOnce();
 });
 
 it("asks for backend-specific inventory before projecting membership and counts", async () => {
@@ -680,6 +710,7 @@ it.each([false, true])("uses the authenticated caller's independent Attention vi
     threadStatus: "idle", linkedDirectories: [], inbox: { inInbox: true }, updatedAt: 1 }));
   index.mockResolvedValue({ threads, directories: [] });
   const views = [false, true].map(promoteOnTurnEnd => ({ id: `window-${routed}-${promoteOnTurnEnd}`, promoteOnTurnEnd }));
+  order.mockClear();
   const read = (attentionView: typeof views[number]) =>
     client.page({ ...inboxRequest, query: { kind: "lens", lens: "attention" }, attentionView });
   for (const attentionView of views) {
@@ -688,6 +719,7 @@ it.each([false, true])("uses the authenticated caller's independent Attention vi
       scopeKey: "federation:client", request: expect.objectContaining({ attentionView }),
     }));
   }
+  expect(order).not.toHaveBeenCalled();
   const event = (threadId: string, method: string) => getDesktopNavigationQueryStore().observeAttentionEvent({
     backend: "codex", notification: { method, params: { threadId, turnId: "turn-" + threadId } },
   } as AgentEvent);
@@ -792,6 +824,33 @@ it.each([3, 4, 5])("drops late TCP bytes and close but rejects a fresh open (fra
   expect(socket.destroyed).toBe(true);
   await new Promise(resolve => setImmediate(resolve));
   expect(client.closeCode).toBe(frameType === 3 ? E.ERR_SCOPE_DENIED : undefined);
+});
+
+it("relays and returns an admitted Page over IPC without encoding the response again", async () => {
+  const { reader, client } = await topology(true);
+  const wire = await import("@pwragent/federation/pwf3-navigation/wire");
+  const cbor = await import("@pwragent/federation/pwf3/cbor");
+  const map = vi.spyOn(wire, "responseMap");
+  const encode = vi.spyOn(cbor, "encodeCbor");
+  const pages = () => encode.mock.calls.filter(([value]) => {
+    if (!(value instanceof Map)) return false;
+    const page = value.get(1) instanceof Map ? value.get(1) : value;
+    return page.get(1) === 3 && Array.isArray(page.get(6));
+  });
+  const bytes = encodeCbor(requestMap(list));
+  const result = await reader.read(list, 2000, client.signal);
+  if (!result.ok || result.value.kind !== "Page") throw new Error("Expected a routed Page");
+  expect(map).not.toHaveBeenCalled();
+  expect(pages()).toHaveLength(0);
+  const admitted = await readRemoteCollectionIpc(bytes, async () => result);
+  expect(admitted.ok).toBe(true);
+  expect(map).not.toHaveBeenCalled();
+  expect(pages()).toHaveLength(0);
+  // A detached response has no association with the admitted byte buffer.
+  const fallback = await readRemoteCollectionIpc(bytes, async () => ({ ok: true, value: { ...result.value } }));
+  expect(fallback).toEqual(admitted);
+  expect(map).toHaveBeenCalledOnce();
+  expect(pages()).toHaveLength(1);
 });
 
 it("charges scoped sidebar backing and reuses encoded rows for a warm page", async () => {

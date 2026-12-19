@@ -171,6 +171,8 @@ export class NavigationQueryPool {
     consumerId: string;
     /** Authenticated owner-side request scope; never taken from query payloads. */
     scopeKey?: string;
+    /** Only partitions in-flight work. Cursor and Attention scope stay bound to the principal. */
+    connectionId?: number;
     request: NavigationQueryRequest;
     summaryRevision?: number;
     load: Load<NavigationQueryPage>;
@@ -194,7 +196,7 @@ export class NavigationQueryPool {
         navigationQueryShowsStacks(params.request.query, params.request.consumer),
         isArchivePlanningQuery(params.request),
         navigationQueryKey(params.request)]),
-      operationKey: JSON.stringify([params.request.cursor ?? null, params.request.anchor ?? null,
+      operationKey: JSON.stringify([params.connectionId ?? null, params.request.cursor ?? null, params.request.anchor ?? null,
         params.request.completeBaselineRevision ?? null, params.request.retainedRange ?? null, params.request.pageSize ?? 100]),
       deadlineAt: params.request.deadlineAt,
     }));

@@ -21,7 +21,7 @@ import type { ThreadDependency } from "@pwragent/shared/contracts/thread-depende
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import {
   MAX_PWF3_PROJECTION_BYTES, projectCollection, projectWorkspaceBranches, projectWorkspaceDirs,
-  readRetainedProjection, retainProjection, type Pwf3CollectionProjection,
+  readRetainedProjection, readRetainedRanks, retainProjection, retainRanks, type Pwf3CollectionProjection,
 } from "./pwf3-collection-service";
 import { getDesktopNavigationDetailService, orderWorkspaceDirectories } from "./navigation-detail-service";
 import { getDesktopBackendRegistry } from "./backend-registry";
@@ -94,12 +94,12 @@ function unavailable(): never {
 type Projection = Pwf3CollectionProjection;
 // Ranks and scoped data belong to a single authorized viewer, even when
 // several viewers share an immutable owner index.
-type ListRows = { rows: Map<number, DetCbor>[]; anchors: Map<string, number> };
 type Observation = {
   // Handles alone survive eviction from the process-wide backing budget.
   lenses?: Map<string, symbol>;
   hasAttachments?: boolean;
-  pendingList?: { controller: AbortController; result: Promise<ListRows>; readers: number };
+  rankKey?: symbol;
+  pendingRanks?: { controller: AbortController; result: Promise<Float64Array>; readers: number };
   lookups: IndexLookups;
   scoped: WeakMap<NavigationThreadSummary, Map<Id, Projection>>;
   externalKeys: WeakMap<NavigationThreadSummary, Map<Id | "summary", symbol>>;
@@ -107,7 +107,8 @@ type Observation = {
 // Only raw lookup tables are intrinsic to the immutable index. A caller
 // must still acquire that exact index through its authorized inventory.
 type IndexLookups = {
-  threads?: Map<string, NavigationThreadSummary>;
+  positions?: Map<string, number>;
+  roots?: Map<number, string>;
   byPath?: Map<string | undefined, NavigationDirectorySummary>;
 };
 const indexLookups = new WeakMap<NavigationQueryIndex, IndexLookups>();
@@ -160,19 +161,34 @@ function gitProjection(index: NavigationQueryIndex, key: unknown, id: Id, seq: b
   return { ...projection };
 }
 
-// Share the paged rank walk and raw rows only within this viewer and index.
-// A cancelled reader must not abort work still needed by another request.
-function readThreadList(observation: Observation, signal: AbortSignal, build: (signal: AbortSignal) => Promise<ListRows>) {
-  if (!observation.pendingList) {
-    const controller = new AbortController();
-    observation.pendingList = { controller, result: build(controller.signal), readers: 0 };
+// Only ranks survive live page refreshes. Keep them indexed by position in
+// this immutable observation, independently of the encoded inventory size.
+async function buildRanks(owner: AuthorizedInventory, index: NavigationQueryIndex, key: symbol, signal: AbortSignal) {
+  const order = await owner.attentionOrder!(index, signal);
+  signal.throwIfAborted();
+  const ranks = new Float64Array(order.members.size ? index.threads.length : 0);
+  for (let i = 0; i < ranks.length; i++) {
+    ranks[i] = order.members.get(navigationAttentionIdentity(index.threads[i]))?.rank ?? 0;
   }
-  const pending = observation.pendingList;
+  retainRanks(key, ranks);
+  return ranks;
+}
+
+// A cancelled reader must not abort work still needed by another request.
+function readRanks(owner: AuthorizedInventory, index: NavigationQueryIndex, observation: Observation, signal: AbortSignal) {
+  const key = observation.rankKey ??= Symbol();
+  const cached = readRetainedRanks(key);
+  if (cached) return cached;
+  if (!observation.pendingRanks) {
+    const controller = new AbortController();
+    observation.pendingRanks = { controller, result: buildRanks(owner, index, key, controller.signal), readers: 0 };
+  }
+  const pending = observation.pendingRanks;
   pending.readers++;
-  return new Promise<ListRows>((resolve, reject) => {
+  return new Promise<Float64Array>((resolve, reject) => {
     const cancel = () => {
       if (--pending.readers === 0) {
-        observation.pendingList = undefined;
+        observation.pendingRanks = undefined;
         pending.controller.abort();
       }
       reject(signal.reason);
@@ -180,7 +196,7 @@ function readThreadList(observation: Observation, signal: AbortSignal, build: (s
     signal.addEventListener("abort", cancel, { once: true });
     const finish = () => {
       signal.removeEventListener("abort", cancel);
-      if (observation.pendingList === pending) observation.pendingList = undefined;
+      if (observation.pendingRanks === pending) observation.pendingRanks = undefined;
     };
     pending.result.then(
       projection => { finish(); resolve(projection); },
@@ -189,14 +205,40 @@ function readThreadList(observation: Observation, signal: AbortSignal, build: (s
   });
 }
 
-function authorizedThread(owner: AuthorizedInventory, index: NavigationQueryIndex, { backend, threadId: key }: ThreadKey) {
+function threadPositions(index: NavigationQueryIndex, lookups: IndexLookups) {
+  return lookups.positions ??= new Map(index.threads.map((t, i) => [buildThreadIdentityKey(t.source, t.id), i]));
+}
+
+function authorizedPosition(index: NavigationQueryIndex, lookups: IndexLookups, { backend, threadId: key }: ThreadKey) {
   if (!isAppServerBackendKind(backend)) return unavailable();
-  const { threads } = index;
-  const observation = observationFor(owner, index);
-  const byId = observation.lookups.threads ??= new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));
-  const thread = byId.get(buildThreadIdentityKey(backend, key)) ?? unavailable();
+  const position = threadPositions(index, lookups).get(buildThreadIdentityKey(backend, key)) ?? unavailable();
+  const thread = index.threads[position];
   if (thread.source !== backend || thread.id !== key) return unavailable();
-  return thread;
+  return position;
+}
+
+function authorizedThread(owner: AuthorizedInventory, index: NavigationQueryIndex, key: ThreadKey) {
+  return index.threads[authorizedPosition(index, observationFor(owner, index).lookups, key)];
+}
+
+function rootId(index: NavigationQueryIndex, lookups: IndexLookups, position: number) {
+  if (!index.threads[position].parentThreadId) return index.threads[position].id;
+  const roots = lookups.roots ??= new Map();
+  const cached = roots.get(position);
+  if (cached !== undefined) return cached;
+  const path = new Set<number>();
+  while (!roots.has(position) && !path.has(position)) {
+    const thread = index.threads[position];
+    if (!thread.parentThreadId) break;
+    path.add(position);
+    const parent = threadPositions(index, lookups).get(buildThreadIdentityKey(
+      thread.parentThreadBackend ?? thread.source, thread.parentThreadId));
+    if (parent === undefined) break;
+    position = parent;
+  }
+  const root = roots.get(position) ?? index.threads[position].id;
+  for (const child of path) roots.set(child, root);
+  return root;
 }
 
 // Explicit allowlist, including for future properties on the local contracts.
@@ -422,29 +464,23 @@ function listSelector(scope: DetCbor) {
 
 async function selectList(owner: AuthorizedInventory, index: NavigationQueryIndex,
   selector: ReturnType<typeof listSelector> | undefined, scope: DetCbor, seq: bigint, signal: AbortSignal,
-  continuation: boolean, service: OwnerNavigationService, context: SidebarContext, git: boolean,
-  build: (signal: AbortSignal) => Promise<ListRows>) {
+  continuation: boolean, service: OwnerNavigationService, context: SidebarContext, git: boolean) {
   const observation = observationFor(owner, index);
+  const { lookups } = observation;
   const cache = observation.lenses ??= new Map();
-  // Exact lookups share the authorized inventory instead of ranking and
-  // rebuilding every thread for each identity. Never retain one list per ID.
-  const key = JSON.stringify([git, selector?.kind === "lens" ? selector : null]);
-  const exact = selector?.kind === "exact" ? authorizedThread(owner, index, selector.selector) : undefined;
-  const live = selector?.kind === "lens" && owner.scopeKey && (selector.attentionView !== undefined
+  const lens = selector?.kind === "lens" ? selector : undefined;
+  const key = JSON.stringify([git, lens ?? null]);
+  const exact = selector?.kind === "exact" ? authorizedPosition(index, lookups, selector.selector) : undefined;
+  const live = lens && owner.scopeKey && (lens.attentionView !== undefined
     || (observation.hasAttachments ??= index.threads.some(thread => !!thread.prs?.length)));
-  function selected(result: Projection) {
-    if (!exact) return { ...result, seq };
-    const id = threadListAnchor(exact.source, exact.id);
-    const item = result.row(result.anchor?.(id) ?? unavailable()).item;
-    if (!(item instanceof Map)) return unavailable();
-    return projectCollection([item], seq, new Map([[id, 0]]));
-  }
   function cached() {
+    if (exact !== undefined || (live && !continuation)) return;
     const handle = cache.get(key);
-    if (handle && (continuation || !live)) return readRetainedProjection(handle);
+    const result = handle && readRetainedProjection(handle);
+    if (result) return { ...result, seq };
   }
   const prior = cached();
-  if (prior) return selected(prior);
+  if (prior) return prior;
   function retain(result: Projection) {
     if (result.backingBytes <= MAX_PWF3_PROJECTION_BYTES) {
       const slot = cache.get(key) ?? Symbol();
@@ -452,32 +488,47 @@ async function selectList(owner: AuthorizedInventory, index: NavigationQueryInde
       cache.set(key, slot);
       if (cache.size > 8) cache.delete(cache.keys().next().value!);
     }
-    return selected(result);
+    return result;
   }
-  const list = await readThreadList(observation, signal, build);
+  // The live store already supplies ranks for its own Attention view.
+  const ranks = !lens?.attentionView && owner.attentionOrder
+    ? await readRanks(owner, index, observation, signal) : undefined;
   service.authorize(context, git);
   const shared = cached();
-  if (shared) return selected(shared);
-  function visible(row: Map<number, DetCbor>) {
-    const item = new Map(row);
-    if (!git) item.delete(9);
+  if (shared) return shared;
+  function itemAt(position: number) {
+    const thread = index.threads[position];
+    const key = buildThreadIdentityKey(thread.source, thread.id);
+    const pending = index.inputRequestThreadKeys?.has(key) || index.approvalRequestThreadKeys?.has(key)
+      || index.userInputRequestThreadKeys?.has(key) || index.openQuestionThreadKeys?.has(key);
+    const item = tuple(thread.id, thread.parentThreadId, rootId(index, lookups, position), thread.title,
+      (thread.queueHeld ? 2 : 0) | Number(isNavigationThreadRunning(thread)), thread.source === "codex" ? 1 : thread.source === "claude" ? 2 : 3,
+      ranks?.[position] ?? 0, thread.updatedAt ?? 0, git ? thread.primaryGitRepository : undefined, thread.linkedDirectories.length,
+      Number(thread.inbox.inInbox), Number(!!pending), thread.prs?.length, thread.queuedTurns?.length ?? 0);
+    const origin = owner.origin?.(thread.source, thread.id);
+    if (origin) item.set(15, origin);
+    item.set(17, thread.source);
     return item;
   }
-  if (selector?.kind !== "lens") {
-    const rows = list.rows.map(row => {
-      const item = visible(row);
-      item.set(16, revision(encodeCbor(item)).subarray(0, 16));
-      return item;
-    });
-    return retain(projectCollection(rows, seq, list.anchors, undefined, true));
+  function inventoryItem(position: number) {
+    const item = itemAt(position);
+    item.set(16, revision(encodeCbor(item)).subarray(0, 16));
+    return item;
+  }
+  if (exact !== undefined) {
+    const thread = index.threads[exact];
+    return projectCollection([inventoryItem(exact)], seq, new Map([[threadListAnchor(thread.source, thread.id), 0]]));
+  }
+  if (!lens) {
+    return retain(projectCollection(index.threads.map((_, i) => inventoryItem(i)), seq,
+      threadPositions(index, lookups), undefined, true));
   }
   const anchors = new Map<string, number>();
-  function lookup(thread: NavigationThreadSummary | NavigationRow) {
-    const id = threadListAnchor(thread.source, thread.id);
-    return visible(list.rows[list.anchors.get(id) ?? unavailable()]);
+  function lookup(thread: NavigationRow) {
+    return itemAt(authorizedPosition(index, lookups, { backend: thread.source, threadId: thread.id }));
   }
   const request = {
-    protocol: 2, consumer: "main-sidebar", query: selector.query, backend: selector.backend, attentionView: selector.attentionView,
+    protocol: 2, consumer: "main-sidebar", query: lens.query, backend: lens.backend, attentionView: lens.attentionView,
   } as const;
   const projected = await service.collection(context, request, index, live ? owner.scopeKey : undefined);
   signal.throwIfAborted();
@@ -485,11 +536,11 @@ async function selectList(owner: AuthorizedInventory, index: NavigationQueryInde
   const metadata = lensMetadata.parse(defined({ counts, coverage, collectionSize, attentionReactionFacets,
     lensReactionFacets }), "encode", []).wire;
   const entries = projected.entries.map(entry => ({ entry, item: lookup(entry.row) }));
-  const attention = selector.query.lens === "attention";
-  if (attention && !selector.attentionView) entries.sort((a, b) => Number(b.item.get(7)) - Number(a.item.get(7)));
+  const attention = lens.query.lens === "attention";
+  if (attention && !lens.attentionView) entries.sort((a, b) => Number(b.item.get(7)) - Number(a.item.get(7)));
   const rows = entries.map(({ entry, item }, i) => {
     const { row, placement, orderKey, siblingOrder } = entry;
-    if (selector.attentionView) item.set(7, entry.attentionRank ?? 0);
+    if (lens.attentionView) item.set(7, entry.attentionRank ?? 0);
     if (row.prCount !== undefined) item.set(13, row.prCount);
     else if (live) item.delete(13);
     anchors.set(threadListAnchor(row.source, row.id), i);
@@ -520,53 +571,17 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   };
   const index = await owner.index(signal, selector?.kind === "lens" ? selector.backend : undefined);
   signal.throwIfAborted();
-  const { threads, directories } = index;
+  const { directories } = index;
   if (id === Id.THREAD_LIST) {
     try {
       const { git } = service.authorize(context);
-      const projection = await selectList(owner, index, selector, scope, seq, signal, !!request.cursor, service, context, git, buildList);
+      const projection = await selectList(owner, index, selector, scope, seq, signal, !!request.cursor, service, context, git);
       service.authorize(context, git);
       return projection;
     } catch (error) {
       if (error instanceof OwnerOperationError) return unavailable();
       throw error;
     }
-  }
-
-  async function buildList(sharedSignal: AbortSignal) {
-    const observation = observationFor(owner, index);
-    const order = await owner.attentionOrder?.(index, sharedSignal);
-    sharedSignal.throwIfAborted();
-    const byId = observation.lookups.threads ??= new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));
-    const roots = new Map<NavigationThreadSummary, string>();
-    function root(thread: NavigationThreadSummary) {
-      const path = new Set<NavigationThreadSummary>();
-      let current = thread;
-      while (!roots.has(current) && current.parentThreadId && !path.has(current)) {
-        path.add(current);
-        const parent = byId.get(buildThreadIdentityKey(current.parentThreadBackend ?? current.source, current.parentThreadId));
-        if (!parent) break;
-        current = parent;
-      }
-      const id = roots.get(current) ?? current.id;
-      for (const item of path) roots.set(item, id);
-      return id;
-    }
-    const rows = threads.map(thread => {
-      const key = buildThreadIdentityKey(thread.source, thread.id);
-      const pending = index.inputRequestThreadKeys?.has(key) || index.approvalRequestThreadKeys?.has(key)
-        || index.userInputRequestThreadKeys?.has(key) || index.openQuestionThreadKeys?.has(key);
-      const row = tuple(thread.id, thread.parentThreadId, root(thread), thread.title,
-        (thread.queueHeld ? 2 : 0) | Number(isNavigationThreadRunning(thread)), thread.source === "codex" ? 1 : thread.source === "claude" ? 2 : 3,
-        order?.members.get(navigationAttentionIdentity(thread))?.rank ?? 0, thread.updatedAt ?? 0,
-        thread.primaryGitRepository, thread.linkedDirectories.length,
-        Number(thread.inbox.inInbox), Number(!!pending), thread.prs?.length, thread.queuedTurns?.length ?? 0);
-      const origin = owner.origin?.(thread.source, thread.id);
-      if (origin) row.set(15, origin);
-      row.set(17, thread.source);
-      return row;
-    });
-    return { rows, anchors: new Map(threads.map((t, i) => [threadListAnchor(t.source, t.id), i])) };
   }
 
   if (id === Id.PROJECT_DIRS) {

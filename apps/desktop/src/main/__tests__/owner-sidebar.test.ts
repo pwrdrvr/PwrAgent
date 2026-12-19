@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
+import { FEDERATION_PROTOCOL_VERSION } from "@pwragent/shared/contracts/federation";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import * as registry from "../app-server/backend-registry";
 import * as source from "../app-server/navigation-query-source";
@@ -9,6 +10,38 @@ import { registerNavigationBackendHandlers } from "../federation/federation-navi
 import { legacyClient, network } from "./helpers/pwf3-desktop-network";
 
 const request = { protocol: 2, consumer: "main-sidebar", query: { kind: "lens", lens: "inbox" }, pageSize: 1 } as const;
+
+it("coalesces sidebar reads only on the same authenticated connection", async () => {
+  const graph = await network(false);
+  const { router, capabilities } = legacyClient(graph, false);
+  capabilities.splice(0, 1, "thread_navigation");
+  const runtime = new DesktopFederationRuntime();
+  vi.spyOn(registry, "getDesktopBackendRegistry").mockReturnValue(graph.owner.desktop.registry as registry.DesktopBackendRegistry);
+  registerNavigationBackendHandlers({ router, backend: runtime.localBackend() });
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const load = vi.spyOn(source, "loadSidebarNavigationQueryIndex").mockImplementation(async () => {
+    started.resolve();
+    await resume.promise;
+    return { threads: [], directories: [] };
+  });
+  const read = (id: string) => router.routeEnvelope({ sourcePeerId: "viewer", envelope: {
+    kind: "request", id, protocolVersion: FEDERATION_PROTOCOL_VERSION, createdAt: Date.now(),
+    sourceInstanceId: "viewer", targetInstanceId: "owner", method: "backend.getNavigationQueryPage", params: request,
+  } });
+  const stale = read("stale");
+  await started.promise;
+  router.registerConnection({ ...router.getConnection("viewer")! });
+  const fresh = [read("fresh"), read("overlap")];
+  // Drain admissions while the original load is still in flight.
+  await new Promise(resolve => setImmediate(resolve));
+  resume.resolve();
+  expect(await stale).toMatchObject({ status: "rejected", cause: { reason: "denied" } });
+  for (const result of await Promise.all(fresh)) {
+    expect(result).toMatchObject({ status: "handled", response: { result: { entries: [] } } });
+  }
+  expect(load).toHaveBeenCalledTimes(2);
+});
 
 it.each([false, true])("uses the same owner and one read per sidebar page across engines (gateway %s)", async routed => {
   const graph = await network(routed);
