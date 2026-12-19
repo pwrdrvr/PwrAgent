@@ -47,7 +47,11 @@ it("exports the selected local or peer message verbatim to the caller with a con
       const id = "export-" + ++call;
       const response = await client.emitRequest({ method: "item/tool/call", params: {
         threadId: "agent-thread", turnId: "caller", callId: id, requestId: id, namespace: "pwragent",
-        tool, arguments: { backend: "codex", threadId: "source", messageId: "audit", ...args },
+        tool, arguments: {
+          backend: "codex", threadId: "source",
+          ...(tool === "export_thread_message" ? { messageId: "audit" } : {}),
+          ...args,
+        },
       } } as AppServerPendingRequestNotification);
       return (response as { success: boolean; contentItems: Array<{ text: string }> });
     };
@@ -69,6 +73,23 @@ it("exports the selected local or peer message verbatim to the caller with a con
     expect((await invoke({ path: "missing.md", messageId: "unknown" })).success).toBe(false);
     await invoke({ path: "read.md" }, "read_thread");
     expect((await readdir(workspace)).sort()).toEqual(["notes", "remote.md"]);
+
+    // The owner can reuse a page-relative ID after the latest turn changes.
+    // Keep both the prefix and length identical so neither can serve as an identity check.
+    messages[0]!.id = "message-1";
+    const source = { instanceId: "pwr_remote", messageId: "message-1" };
+    const discovery = await invoke({
+      instanceId: source.instanceId, verbatim: true, includeEntries: false, maxCharsPerEntry: 200,
+    }, "read_thread");
+    const { messageSha256 } = JSON.parse(discovery.contentItems[0]!.text).read.messages[0];
+    expect(messageSha256).toMatch(/^[0-9a-f]{64}$/u);
+    messages[0]!.text = text.slice(0, -1) + "!";
+    expect((await invoke({ ...source, path: "wrong.md", messageSha256 })).success).toBe(false);
+    expect((await invoke({ ...source, path: "unguarded.md" })).success).toBe(false);
+    expect((await readdir(workspace)).sort()).toEqual(["notes", "remote.md"]);
+    messages[0]!.text = text;
+    expect((await invoke({ ...source, path: "verified.md", messageSha256 })).success).toBe(true);
+    expect(await readFile(path.join(workspace, "verified.md"), "utf8")).toBe(text);
   } finally {
     await registry.close();
     await rm(workspace, { recursive: true, force: true });

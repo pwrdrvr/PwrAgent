@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { threadTurnError } from "@pwragent/shared/turn-error";
 import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
@@ -116,6 +117,10 @@ export function readThreadMessagePage(
   return { ok: true, data: { read: { ...read, ...page } } };
 }
 
+export function threadMessageSha256(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
 export function toThreadReadMessageSummary(
   message: AppServerThreadMessage,
   maxCharsPerEntry: number,
@@ -125,9 +130,22 @@ export function toThreadReadMessageSummary(
     threadId: string;
   },
   title?: string,
-  textOffset = 0,
+  textOffset?: number,
   cursorFor?: IssueTextCursor,
+  entry?: AppServerThreadMessageEntry,
 ): ThreadReadMessageSummary {
+  const metadata = {
+    id: message.id,
+    role: message.role,
+    ...(message.origin ? { origin: message.origin } : {}),
+    ...(message.createdAt !== undefined ? { createdAt: message.createdAt } : {}),
+    ...buildThreadMessageLinks(threadLinkRef, message.id, title),
+  };
+  // Existing turns only know the whitespace-normalized summary contract.
+  if (textOffset === undefined) {
+    const summary = truncateThreadInspectionTextWithFlag(message.text, maxCharsPerEntry);
+    return { ...metadata, text: summary.value, ...(summary.truncated ? { truncated: true } : {}) };
+  }
   // A continuation must concatenate with the original prefix. Keep whitespace
   // and signal truncation out of band instead of appending a literal ellipsis.
   let end = Math.min(message.text.length, textOffset + maxCharsPerEntry);
@@ -136,13 +154,11 @@ export function toThreadReadMessageSummary(
     end += end === textOffset + 1 ? 1 : -1;
   }
   return {
-    id: message.id,
-    role: message.role,
-    ...(message.origin ? { origin: message.origin } : {}),
-    ...(message.createdAt !== undefined ? { createdAt: message.createdAt } : {}),
+    ...metadata,
     text: message.text.slice(textOffset, end),
-    ...buildThreadMessageLinks(threadLinkRef, message.id, title),
-    ...(end < message.text.length ? { truncated: true, nextTextOffset: end, textCursor: cursorFor?.(message) } : {}),
+    // Only messages are exportable. Don't rescan full text on each continuation.
+    ...(!entry && textOffset === 0 ? { messageSha256: threadMessageSha256(message.text) } : {}),
+    ...(end < message.text.length ? { truncated: true, nextTextOffset: end, textCursor: cursorFor?.(message, entry) } : {}),
   };
 }
 
@@ -155,17 +171,14 @@ export function toThreadReadEntrySummary(
     threadId: string;
   },
   title?: string,
-  textOffset = 0,
+  textOffset?: number,
   cursorFor?: IssueTextCursor,
 ): ThreadReadEntrySummary {
   switch (entry.type) {
     case "message": {
       return {
         type: "message",
-        ...toThreadReadMessageSummary(
-          entry, maxCharsPerEntry, threadLinkRef, title, textOffset,
-          cursorFor ? (message) => cursorFor(message, entry) : undefined,
-        ),
+        ...toThreadReadMessageSummary(entry, maxCharsPerEntry, threadLinkRef, title, textOffset, cursorFor, entry),
         ...(entry.phase ? { phase: entry.phase } : {}),
         ...(entry.turn ? { turn: entry.turn } : {}),
       };

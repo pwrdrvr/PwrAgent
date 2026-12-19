@@ -3399,7 +3399,7 @@ export class ThreadInspectionTools {
           ? { evaluation: remote?.evaluation ?? toThreadReadEvaluation(response) }
           : {}),
       };
-      const cursorFor = this.messageCursors.forRead(request.context, read);
+      const cursorFor = this.messageCursors.forRead(request.context, { ...read, status });
       if (args.itemId !== undefined) {
         return readThreadMessagePage(read, replay, args.itemId, args, cursorFor);
       }
@@ -3424,7 +3424,7 @@ export class ThreadInspectionTools {
                         maxCharsPerEntry,
                         threadLinkRef,
                         title,
-                        0,
+                        args.verbatim === true ? 0 : undefined,
                         cursorFor,
                       ),
                     ),
@@ -3440,7 +3440,7 @@ export class ThreadInspectionTools {
                         maxCharsPerEntry,
                         threadLinkRef,
                         title,
-                        0,
+                        args.verbatim === true ? 0 : undefined,
                         cursorFor,
                       ),
                     ),

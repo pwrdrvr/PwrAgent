@@ -144,7 +144,10 @@ describe("PwrAgent thread agent tools", () => {
     const mcpTools = router.buildMcpTools();
     expect(mcpTools.find((tool) => tool.name === "export_thread_message")).toMatchObject({
       annotations: { readOnlyHint: false },
-      inputSchema: { required: ["backend", "threadId", "messageId", "path"] },
+      inputSchema: {
+        required: ["backend", "threadId", "messageId", "path"],
+        properties: { messageSha256: { type: "string" } },
+      },
     });
     expect(mcpTools.find((tool) => tool.name === "apply_thread_maintenance")?.inputSchema)
       .toMatchObject({ required: ["scanId"] });
@@ -279,7 +282,10 @@ describe("PwrAgent thread agent tools", () => {
     const readThread = tools.find((tool) => tool.name === "read_thread");
     expect(readThread?.description).toContain("nextTextOffset");
     expect(readThread?.inputSchema).toMatchObject({
-      properties: { itemId: { type: "string" }, textCursor: { type: "string" }, textOffset: { type: "integer", minimum: 0 } },
+      properties: {
+        verbatim: { type: "boolean" }, itemId: { type: "string" },
+        textCursor: { type: "string" }, textOffset: { type: "integer", minimum: 0 },
+      },
     });
     expect(readThread?.description).toContain("read.status");
     expect(readThread?.description).toContain("read.lastAssistantMessage");

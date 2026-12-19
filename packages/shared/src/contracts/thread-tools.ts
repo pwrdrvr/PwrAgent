@@ -151,6 +151,8 @@ export type ExportThreadMessageToolArgs = Pick<
   ReadThreadToolArgs, "backend" | "threadId" | "instanceId" | "before" | "limit"
 > & {
   messageId: string;
+  /** Verify the full UTF-8 text before export. Required for page-relative IDs. */
+  messageSha256?: string;
   /** Relative to the invoking thread's workspace, never the source's. */
   path: string;
 };
@@ -171,6 +173,8 @@ export type ReadThreadToolArgs = {
    * Provider pagination cursor returned by a previous read_thread response.
    */
   before?: string;
+  /** Return exact message prefixes and continuation offsets instead of compact summaries. Implicit with itemId. */
+  verbatim?: boolean;
   /** Message ID on this history page. Return just its text page, preferring messages over entries. */
   itemId?: string;
   /** UTF-16 offset into the original message. Requires itemId and defaults to zero. */
@@ -1133,6 +1137,8 @@ export type ThreadReadMessageSummary = Pick<
   messageUrl: string;
   messageLink: string;
   truncated?: boolean;
+  /** Full UTF-8 text digest for export, returned on the first verbatim page of read.messages. */
+  messageSha256?: string;
   /** Continue this message with itemId=id and textOffset=nextTextOffset. Absent at the end. */
   nextTextOffset?: number;
   /** Pass back with nextTextOffset to stay on this version without reading history again. */

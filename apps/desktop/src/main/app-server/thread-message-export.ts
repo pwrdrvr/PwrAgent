@@ -5,7 +5,7 @@ import { resolveWritableLocalFilePath } from "@pwragent/agent-tools/local-file-a
 import type { AppServerBackendKind, AppServerThreadMessage } from "@pwragent/shared/contracts/normalized-app-server";
 import type { PwrAgentThreadInspectionRequest, PwrAgentThreadInspectionResponse } from "@pwragent/shared/contracts/thread-tools";
 import { checkHostFilePathSafety, isWindowsReservedDevicePath, resolveCanonicalPwragentRoots } from "../host-path-safety";
-import { threadInspectionFailure } from "./thread-inspection-summaries";
+import { threadInspectionFailure, threadMessageSha256 } from "./thread-inspection-summaries";
 
 export interface ThreadMessageExportHost {
   resolveThreadWorkspaceCwd(backend: AppServerBackendKind, threadId: string): Promise<string | undefined>;
@@ -43,6 +43,16 @@ export async function exportThreadMessage(
       "Expected one matching message. Use the message ID, instanceId, before and limit from the same read_thread page.");
   }
   const { text } = matches[0]!;
+  // Codex numbers messages without provider IDs from the start of each
+  // replay page. Even a unique ID can point to new content after a turn.
+  if (args.messageSha256 === undefined && /^message-\d+$/u.test(args.messageId)) {
+    return threadInspectionFailure("invalid_arguments",
+      "For page-relative IDs, pass messageSha256 from read_thread with verbatim=true.");
+  }
+  if (args.messageSha256 !== undefined && args.messageSha256 !== threadMessageSha256(text)) {
+    return threadInspectionFailure("invalid_arguments",
+      "Message content differs from the selected version. Repeat read_thread and select the message again.");
+  }
   const workspace = await host.resolveThreadWorkspaceCwd(context.backend, context.threadId);
   if (!workspace || !path.isAbsolute(workspace)) {
     return threadInspectionFailure("forbidden", "The calling thread has no assigned workspace.");

@@ -259,9 +259,9 @@ function descriptionForOperation(
     case "search_threads":
       return "Find PwrAgent threads. Set contentMode=metadata for titles and routing without transcript reads. Connected peers contribute metadata. Use instanceId for one peer or includeRemote=false for local search. Omit query for recent threads. Results may include pending handoffs and workspace moves. Do not retry a pending operation.";
     case "read_thread":
-      return "Read messages and activity. Continue with itemId=id, textCursor if returned, and textOffset=nextTextOffset until absent. Repeat instanceId for peers. In Code Mode parse JSON text for read.status, read.lastError and read.lastAssistantMessage. Check turn.error on failed activities. Token Miser may condense results. includeEvaluation adds bounded aggregate pricing. Quote threadLink or messageLink verbatim. For a full file use export_thread_message.";
+      return "Read summaries or verbatim=true for exact text. Continue with itemId=id, textCursor if present and textOffset=nextTextOffset. Repeat peer instanceId. Parse JSON text for read.status, read.lastError and read.lastAssistantMessage. Check turn.error. Token Miser may condense results. includeEvaluation adds bounded aggregate pricing. Quote threadLink or messageLink verbatim. Save via export_thread_message.";
     case "export_thread_message":
-      return "Save one message’s full text as UTF-8 without returning its contents. Use read_thread with a small maxCharsPerEntry to find messages[].id. Repeat the same before and limit for older pages. Pass instanceId for a remote source. Use a new relative path in your own workspace, then read only the sections you need.";
+      return "Save a full UTF-8 message in your workspace without returning the text. Use read_thread with verbatim=true, includeEntries=false and maxCharsPerEntry=200. Pass read.messages[].id as messageId and its messageSha256. Repeat instanceId, before and limit.";
     case "get_thread_status":
       return "Read thread status, directories, repo groups, PRs, automation, pending handoffs, moves and approvals. On a local target, thread.pendingMessages lists your replaceable queueEntryIds in order. Check thread.lastError and its turnId for failures or refusals even when idle. Follow pendingApprovalGuidance and prAutomation.guidance. Omit backend and threadId for the current thread. Pass instanceId for a known peer. Reading this status does not start or convert an Auto-fix repair turn. autoFixActive only reports whether the inspected thread owns automatic monitoring. Monitoring ownership does not mean another agent is repairing the PR. The current turn is a repair turn only when PwrAgent started it with an Auto-fix PR event. During such a turn, continue only the reported repair and ignore unrelated prior context unless the user added it. When autoFixActive is true without such an event, avoid duplicate polling and follow the returned guidance. When it is false, do not assume PwrAgent will dispatch a repair turn.";
     case "attach_thread_pull_request":
@@ -671,6 +671,7 @@ function inputSchemaForOperation(
           before: { type: "string", description: "The cursor used to read the source page." },
           limit: { type: "integer", minimum: 1, maximum: 20 },
           messageId: { type: "string", description: "Exact ID from read.messages[].id." },
+          messageSha256: { type: "string", description: "Verifies full text. Required for message-N IDs." },
           path: { type: "string", description: "New workspace-relative file, e.g. .local/review.md. No traversal, symlinks or overwrites." },
         },
       };
@@ -694,6 +695,7 @@ function inputSchemaForOperation(
             description:
               "Check peers if absent locally. Default true.",
           },
+          verbatim: { type: "boolean", description: "Exact message pages. Implied by itemId." },
           itemId: {
             type: "string",
             description: "Read just this message ID on the same page. Repeat instanceId, before and limit.",

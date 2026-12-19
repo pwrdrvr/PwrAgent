@@ -18,7 +18,8 @@ function fixture(tagged = false) {
     return {
       instanceId: "pwr_peer", instanceLabel: "Peer",
       thread: { id: source.threadId, title: "Source", titleSource: "explicit" as const, source: "codex" as const, linkedDirectories: [] },
-      read: { ...source, fetchedAt: 1, replay: {
+      evaluation: { tokenMiserEnabled: false, tokenMiserOverride: true },
+      read: { ...source, fetchedAt: 1, threadStatus: "idle" as const, replay: {
         messages: [
           ...Array.from({ length: history }, (_, i) => ({ id: String(i), role: "user" as const, text: "x".repeat(1000) })),
           { ...(tagged ? { type: "message" as const } : {}), id: "audit", role: "assistant" as const, text: current },
@@ -34,7 +35,7 @@ function fixture(tagged = false) {
       args: { ...source, instanceId: "pwr_peer", maxCharsPerEntry: 200, ...args },
     });
   async function page(args: Partial<ReadThreadToolArgs> = {}) {
-    const result = await invoke(args);
+    const result = await invoke({ verbatim: true, ...args });
     if (!result.ok || !("read" in result.data)) throw new Error(JSON.stringify(result));
     return result.data.read.messages!.at(-1)!;
   }
@@ -130,6 +131,40 @@ it("evicts old text at the memory budget and supports live offsets for oversized
     expect(third.textCursor).toBeUndefined();
     expect((await f.page({ itemId: third.id, textOffset: third.nextTextOffset })).text[0]).toBe("C");
     expect((await f.page({ itemId: second.id, textCursor: second.textCursor })).text[0]).toBe("B");
+  } finally {
+    await f.close();
+  }
+});
+
+it("keeps legacy summaries readable even when the raw first page is all whitespace", async () => {
+  const f = fixture();
+  try {
+    f.update(" ".repeat(250) + "first\n\tsecond  ");
+    const legacy = await f.invoke({});
+    expect(legacy).toMatchObject({ ok: true, data: { read: { messages: [{ text: "first second" }] } } });
+    expect(await f.page()).toMatchObject({ text: " ".repeat(200), nextTextOffset: 200 });
+  } finally {
+    await f.close();
+  }
+});
+
+it("projects the original status and evaluation according to each continuation request", async () => {
+  const f = fixture();
+  try {
+    const first = await f.page({ includeEvaluation: true, includeStatus: false });
+    const args = { itemId: first.id, textCursor: first.textCursor, textOffset: first.nextTextOffset };
+    const next = await f.invoke({ ...args, includeEvaluation: true });
+    expect(next).toMatchObject({ ok: true, data: { read: {
+      status: "idle", evaluation: { tokenMiserEnabled: false, tokenMiserOverride: true },
+    } } });
+    const compact = await f.invoke({ ...args, includeStatus: false });
+    if (!compact.ok || !("read" in compact.data)) throw new Error("Missing compact continuation");
+    expect(compact.data.read).not.toHaveProperty("status");
+    expect(compact.data.read).not.toHaveProperty("evaluation");
+    expect(f.peer).toHaveBeenCalledTimes(1);
+    const plain = await f.page();
+    expect(await f.invoke({ ...args, textCursor: plain.textCursor, includeEvaluation: true }))
+      .toMatchObject({ ok: false, error: { code: "invalid_arguments" } });
   } finally {
     await f.close();
   }

@@ -9,7 +9,7 @@ const source = { backend: "codex", threadId: "source" } as const;
 const message = { id: "audit", role: "assistant" as const, text: "" };
 
 it("preserves a message consisting of a single CRLF", () => {
-  expect(toThreadReadMessageSummary({ ...message, text: "\r\n" }, 2, source).text).toBe("\r\n");
+  expect(toThreadReadMessageSummary({ ...message, text: "\r\n" }, 2, source, undefined, 0).text).toBe("\r\n");
 });
 
 it("reassembles message pages without losing whitespace, adding ellipses or splitting Unicode", () => {
@@ -69,7 +69,14 @@ it.each(["local", "peer"])("continues just the selected message from a %s histor
       },
     });
   try {
-    const initial = await invoke({});
+    const legacy = await invoke({ maxCharsPerEntry: 200 });
+    if (!legacy.ok || !("read" in legacy.data)) throw new Error("Missing legacy read");
+    for (const item of [legacy.data.read.messages![0], legacy.data.read.entries![0]]) {
+      expect(item).toMatchObject({ text: "# Heading " + "a".repeat(187) + "...", truncated: true });
+      expect(item).not.toHaveProperty("nextTextOffset");
+      expect(item).not.toHaveProperty("textCursor");
+    }
+    const initial = await invoke({ verbatim: true });
     if (!initial.ok || !("read" in initial.data)) throw new Error("Missing thread read");
     const first = initial.data.read.messages![0]!;
     expect(first.nextTextOffset).toBe(19_999);

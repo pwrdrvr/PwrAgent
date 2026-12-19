@@ -51,13 +51,13 @@ export class ThreadMessageCursors {
       // don't retain the replay, attachment parts, or the invoking request.
       const {
         backend, threadId, instanceId, instanceLabel, tokenMiserEnabled, title,
-        threadUrl, threadLink, limit, before, maxCharsPerEntry, pagination,
+        threadUrl, threadLink, limit, before, maxCharsPerEntry, pagination, status, evaluation,
       } = read;
       this.snapshots.set(id, {
         caller: { backend: caller.backend, threadId: caller.threadId, turnId: caller.turnId },
         read: {
           backend, threadId, instanceId, instanceLabel, tokenMiserEnabled, title,
-          threadUrl, threadLink, limit, before, maxCharsPerEntry, pagination,
+          threadUrl, threadLink, limit, before, maxCharsPerEntry, pagination, status, evaluation,
         },
         message: { id: item.id, role: item.role, origin: item.origin, text: item.text, createdAt: item.createdAt },
         timeline: entry ? { phase: entry.phase, turn: entry.turn } : undefined,
@@ -82,8 +82,18 @@ export class ThreadMessageCursors {
       return threadInspectionFailure("not_found", "Text cursor expired or mismatched. Restart the message from offset zero.");
     }
     const { message, read, timeline } = snapshot;
+    const { status, evaluation, ...base } = read;
+    if (args.includeEvaluation === true && !evaluation) {
+      return threadInspectionFailure("invalid_arguments",
+        "Restart with includeEvaluation=true to capture accounting with the original message.");
+    }
     return readThreadMessagePage(
-      { ...read, maxCharsPerEntry },
+      {
+        ...base,
+        maxCharsPerEntry,
+        ...(args.includeStatus !== false && status ? { status } : {}),
+        ...(args.includeEvaluation === true ? { evaluation } : {}),
+      },
       timeline ? { messages: [], entries: [{ type: "message", ...message, ...timeline }] } : { messages: [message], entries: [] },
       message.id, args, () => id,
     );
