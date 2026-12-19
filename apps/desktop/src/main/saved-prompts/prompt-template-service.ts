@@ -8,7 +8,7 @@ import {
 } from "@pwragent/shared/prompt-template";
 import { isSavedPromptName, toSavedPromptName, type SavedPrompt, type SavedPromptSaveRequest } from "@pwragent/shared/saved-prompts";
 import { promptContextTokens, type PromptContext } from "./prompt-context-tokens";
-import { promptHistory, promptVersion, rejectLink } from "./prompt-history";
+import { MissingPromptRevision, promptHistory, promptVersion, rejectLink } from "./prompt-history";
 import {
   deleteSavedPrompt, listSavedPrompts, parseSavedPromptSaveRequest,
   promptConflict, resolveSavedPromptsDirectory, saveSavedPrompt,
@@ -167,6 +167,26 @@ export class PromptTemplateService {
     return { prompts: [...visible, ...defaults], errors };
   }
 
+  /** A workflow can reference the same prompt in many steps. Build each
+   * lookup index once per inspection and return only the winning identity. */
+  selectionReader() {
+    const indices = new Map<boolean, ReturnType<typeof this.index>>();
+    return async (name: string) => {
+      const trusted = !!factoryPrompt(name);
+      if (!indices.has(trusted)) indices.set(trusted, this.index(this.context, undefined, trusted));
+      const prompt = (await indices.get(trusted)!).find(name);
+      return { key: prompt.name, scope: prompt.scope, version: prompt.version!,
+        ...("mode" in prompt && prompt.mode === "skip" ? { skipped: true } : {}) };
+    };
+  }
+
+  builtinRevision(name: string, version?: string) {
+    const prompt = factoryPrompt(name);
+    const saved = prompt && builtin(prompt);
+    if (!saved || saved.name !== name || (version !== undefined && saved.version !== version)) throw new Error("Unknown built-in revision.");
+    return saved;
+  }
+
   async get(name: string, context = this.context, scope?: PromptScope): Promise<Selected> {
     const index = await this.index(context, undefined, !!factoryPrompt(name));
     if (!scope) return index.find(name);
@@ -221,6 +241,23 @@ export class PromptTemplateService {
     return { deleted: name };
   }
 
+  async revision(name: string, scope: PromptScope, version: string) {
+    const history = await this.history(name, scope);
+    try {
+      return await history.read(version);
+    } catch (error) {
+      if (!(error instanceof MissingPromptRevision) || scope !== "repository") throw error;
+      // Read-only checkout files never create personal history. A scoped
+      // lookup can prove the exact bytes are still available without a write.
+      const prompt = await this.get(name, this.context, scope);
+      if (prompt.name !== name || prompt.scope !== scope || prompt.source !== "repository"
+        || prompt.version !== version || prompt.updatedAt === undefined) throw error;
+      const { body, description, variables, mode } = prompt;
+      return { version, author: "Repository", reason: "Checked-in prompt", timestamp: prompt.updatedAt,
+        snapshot: { body, description, variables, mode } };
+    }
+  }
+
   async history(name: string, scope: PromptScope) {
     const { directory, projectPath } = this.location(scope);
     await rejectLink(this.directory);
@@ -242,7 +279,10 @@ export class PromptTemplateService {
     let skipped = false;
     function select(p: Selected) {
       if ("mode" in p && p.mode === "skip") skipped = true;
-      selections.set(p.name, { key: p.name, scope: p.scope, version: p.version! });
+      selections.set(p.name, {
+        key: p.name, scope: p.scope, version: p.version!,
+        ...(p.scope === "repository" && { project: context.projectPath ?? context.repo?.path }),
+      });
       return p;
     }
     const prompt = name ? select(find(name)) : undefined;

@@ -74,6 +74,12 @@ import {
   runTwoTierReviewTriage,
 } from "./factory/factory-review-triage-runtime";
 import { wireOwnerFactoryTools } from "./factory/factory-owner-tools-wiring";
+import { createFactoryLaunchOwner } from "./factory-launch-owner";
+import { factoryLaunchAuthority } from "./factory/factory-launch-authority";
+import { createFactoryLaunchSpendStorage } from "./storage/factory-admission-storage";
+import { readFactoryDeliveryRemote } from "./factory/factory-branch-evidence";
+import { pushFactoryLaunchHead } from "./factory-launch-git";
+import { createRecoveryClassifier } from "./factory-recovery-classifier";
 import {
   closeGithubPullRequest,
   createClientAutoMergeCoordinator,
@@ -94,6 +100,7 @@ import {
   explicitlyTrackedFactoryPath,
   isFactoryProjectTracked,
   localFactoryOwner,
+  registeredFactoryProject,
 } from "./factory/factory-local-authority";
 import { createOwnerFactoryBranchReview } from "./factory/factory-branch-review-runtime";
 import { createOwnerFactoryAdmission } from "./factory/factory-admission-runtime";
@@ -1806,7 +1813,28 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     }));
   }
   let factoryDeliveryLoop: FactoryDeliveryLoopRuntime | undefined;
+  const readLaunchSetup = (projectKey: string) => service.factoryProjectSetup({ projectKey });
+  const launchAuthority = factoryLaunchAuthority({
+    leaseHeld: factoryLeaseHeld,
+    store: createFactoryLaunchSpendStorage(),
+    readSetup: readLaunchSetup,
+    primaryRepository: async projectKey => {
+      const project = await registeredFactoryProject(projectKey);
+      if (!project) return;
+      const remote = await readFactoryDeliveryRemote(project);
+      if (remote?.host.toLowerCase() !== "github.com") return;
+      const repository = remote.owner + "/" + remote.repo;
+      const authority = await service.evaluateLocalFactoryRefineryAuthority(projectKey, { leaseHeld: factoryLeaseHeld() });
+      if (authority.authorized && authority.repositoryKey.toLowerCase() === "github.com/" + repository.toLowerCase()) {
+        return repository;
+      }
+    },
+  });
   factoryConditionalMergeRef = wireOwnerFactoryTools({
+    factoryLeaseHeld,
+    readPublicationAuthority: launchAuthority.readPublicationAuthority,
+    readRiskAutomation: launchAuthority.readRiskAutomation,
+    reserveSpend: launchAuthority.reserveSpend,
     host,
     registry,
     service,
@@ -1820,6 +1848,25 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     recordTerminalPrLifecycle,
     ownerSubscriptions,
   }).conditionalMerge;
+  const launch = createFactoryLaunchOwner({
+    registry,
+    evidenceDir: path.join(resolveActiveProfileDir(), "state", "factory-launch"),
+    authority: launchAuthority,
+    readSetup: readLaunchSetup,
+    publication: service.factoryLaunchPublicationPorts(),
+    observePublication: async publication => {
+      if (!factoryConditionalMergeRef) throw new Error("The pull request is published. Factory cannot observe its merge yet.");
+      return factoryConditionalMergeRef.observePublication(publication);
+    },
+  });
+  ownerSubscriptions.add(service.installFactoryLaunchRecovery({
+    readAutomation: launchAuthority.readAutomation,
+    reserveSpend: launchAuthority.reserveSpend,
+    classify: createRecoveryClassifier(decisionHandler, settings, launchAuthority.reserveSpend),
+    verify: launch.verifyRecovery,
+    push: input => pushFactoryLaunchHead(input),
+  }));
+  service.installFactoryLaunchOwner(launch.scheduler);
   const researchEnabled = () => getDesktopSettingsService().resolveResearchEnabled?.() === true;
   const readReadyDecisionProviders = async () =>
     readyDecisionProviders(await readDecisionProvidersReadiness(getDesktopSettingsService()));

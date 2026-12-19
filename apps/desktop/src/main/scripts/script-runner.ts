@@ -10,9 +10,12 @@ import { isSecretFieldName } from "@pwragent/shared/secret-field-names";
 import type { ScriptData, ScriptDefinition, ScriptRunRecord } from "@pwragent/shared/scripts";
 import { redactSecretStringValue } from "../util/redact-mcp-tool-args";
 import { resolveMainEntryPath } from "../runtime-resources";
-import { ScriptBridge, validScriptData, type ScriptError, type ScriptOperation, type ScriptViolation } from "./script-bridge";
+import { ScriptBridge, validScriptData, type ScriptError, type GuestOperation, type ScriptViolation } from "./script-bridge";
 import { callError, reservedTool, scriptDispatch } from "./script-dispatch";
 import { scriptQuarantine } from "./script-quarantine";
+import type { ScriptJournal } from "../workflows/workflow-script-journal";
+import { StepError } from "./script-step-error";
+import { scriptSteps } from "./script-steps";
 import { compileScript } from "./script-worker";
 
 function redact(value: string): string {
@@ -28,6 +31,14 @@ function clean(value: unknown): unknown {
   // Preserve JSON structure, including repeated references. Display truncation
   // would change script inputs and values read back from the cursor.
   return JSON.parse(JSON.stringify(value ?? null, redactField));
+}
+
+function stepValue(value: unknown): unknown {
+  // Bound and redact *before* persistence. Reserve the largest frame ID so
+  // the same value fits on replay even when siblings complete out of order.
+  const [, , code, data] = JSON.parse(ScriptBridge.encode(128, "ok", value, redactField));
+  if (code !== "ok") throw new StepError("OUTPUT_LIMIT");
+  return data;
 }
 
 const MAX_WORKERS = 8;
@@ -97,8 +108,9 @@ export function runScript(
   store?: RunStore,
   cancel?: AbortSignal,
   runTimeoutMs?: number,
+  journal?: ScriptJournal,
 ): Promise<ScriptRunRecord> {
-  return executeScript(script, input, caller, { store, cancel, runTimeoutMs });
+  return executeScript(script, input, caller, { store, cancel, runTimeoutMs, journal });
 }
 
 export function runScriptFixture(
@@ -109,7 +121,8 @@ export function runScriptFixture(
 
 async function executeScript(
   script: ScriptDefinition, input: ScriptData, caller: ScriptCaller,
-  { store, cancel, runTimeoutMs, fixture }: {
+  { store, cancel, runTimeoutMs, fixture, journal }: {
+    journal?: ScriptJournal;
     store?: RunStore; cancel?: AbortSignal; runTimeoutMs?: number; fixture?: boolean;
   },
 ): Promise<ScriptRunRecord> {
@@ -121,7 +134,7 @@ async function executeScript(
   const cursor = new ScriptCursor(scope, store);
   const record: ScriptRunRecord = {
     ...(caller.routes ? { routes: caller.routes } : {}),
-    runId: randomUUID(), ...(caller.parentRunId ? { parentRunId: caller.parentRunId } : {}), slug, version, status: "failed", durationMs: 0,
+    runId: journal?.runId ?? randomUUID(), ...(caller.parentRunId ? { parentRunId: caller.parentRunId } : {}), slug, version, status: "failed", durationMs: 0,
     logs: [], toolCallCount: 0, decisionCallCount: 0, agentPromptCount: 0,
   };
   const controller = new AbortController();
@@ -143,7 +156,8 @@ async function executeScript(
     reserved = true;
     if (cancel?.aborted) throw new Error("Script cancelled");
     const deadline = performance.now() + timeoutMs;
-    const dispatch = scriptDispatch(capabilities, caller, cursor, record, signal, deadline);
+    const dispatch = scriptSteps(capabilities, caller, record, signal, deadline,
+      scriptDispatch(capabilities, caller, cursor, record, signal, deadline), stepValue, journal);
     const quarantine = fixture ? undefined : scriptQuarantine(script.manifest, record.runId);
     if (quarantine?.blocked()) throw new Error("Script revision quarantined");
     const isolate = worker = startWorker(script, input, timeoutMs);
@@ -155,7 +169,7 @@ async function executeScript(
         if (error) record.error = redact(error).slice(0, 1024);
         clearTimeout(timer);
         cancel?.removeEventListener("abort", abort);
-        controller.abort();
+        controller.abort(journal && cancel?.aborted ? cancel.reason : undefined);
         resolve();
       }
       function violation(reason: ScriptViolation) {
@@ -195,7 +209,7 @@ async function executeScript(
           end("failed", "Script response failed");
         }
       }
-      async function respond(id: number, op: ScriptOperation, args: unknown) {
+      async function respond(id: number, op: GuestOperation, args: unknown) {
         try {
           const answer = await dispatch(op, args);
           // Dedicated render replies passed credential validation in dispatch.
@@ -208,7 +222,7 @@ async function executeScript(
             record.result = { skipped: true };
             return end("no_op");
           }
-          const code = callError(error);
+          const code = error instanceof StepError ? error.code : callError(error);
           if (code === "UNKNOWN_OPERATION") return violation(code);
           if (code === "VALIDATION_ERROR" && ++invalid >= 8) return violation("VALIDATION_LIMIT");
           const message = error instanceof Error && error.message.startsWith("Missing script fixture:")
@@ -227,6 +241,7 @@ async function executeScript(
           switch (frame.op) {
             case "failure": return end("failed", frame.args);
             case "result": {
+              journal?.verify();
               const value = frame.args;
               record.result = clean(value);
               return end(value && typeof value === "object" && "status" in value && value.status === "no_op"
@@ -259,6 +274,6 @@ async function executeScript(
   record.durationMs = Math.round(performance.now() - start);
   if (!record.agentPromptCount) record.frontierCostMicros = 0;
   if (caller.workflow) record.workflow = true;
-  store?.finish(scope, record, cursor.changes);
+  if (!journal || cancel?.reason !== "shutdown") store?.finish(scope, record, cursor.changes);
   return record;
 }

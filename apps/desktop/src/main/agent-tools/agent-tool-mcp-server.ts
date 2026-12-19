@@ -2,6 +2,7 @@ import { scriptDeclared, scriptOperationAllowed, scriptOperationSupported, type 
 import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
 import { FORGE_PR_TOOL_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
 import { describeScriptSdk } from "../scripts/script-sdk";
+import { WorkflowReadFailed, workflowRetryTools } from "@pwragent/shared/workflow-graph";
 import { ScriptToolError } from "@pwragent/shared/script-tools";
 import { scriptDecisionSchema, validateScriptArguments } from "../scripts/script-tool-schema";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
@@ -215,6 +216,7 @@ type JobMonitorCatalogListing = { scope: string; enabled?: boolean };
 
 export type AgentToolMcpServerLike = {
   callFromScript?: AgentToolMcpServer["callFromScript"];
+  desktopScriptTools?: AgentToolMcpServer["desktopScriptTools"];
   scriptCatalog?: AgentToolMcpServer["scriptCatalog"];
   registerClient(
     context: AgentToolMcpClientContext,
@@ -1170,6 +1172,18 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       && !await this.toolPermissionDenial(context, name, args, catalog.id));
   }
 
+  // Desktop authoring has no live turn. Use only local definitions and
+  // advertisement policy here. Dispatch still checks each call independently.
+  async desktopScriptTools(context: ResolvedAgentToolMcpCallContext, names?: string[]) {
+    const tools: AgentMcpTool[] = [];
+    for (const [name, binding] of await this.scriptOperations(context, names)) {
+      if (binding && scriptOperationSupported(name) && await this.isToolAdvertised(name, context)) {
+        tools.push(binding.tool);
+      }
+    }
+    return tools;
+  }
+
   async scriptCatalog(context: ResolvedAgentToolMcpCallContext, names?: string[]) {
     if (!this.options.authorizeToolCall || !this.options.discoverScriptTools) throw new ScriptToolError("CAPABILITY_DENIED");
     const bindings = await this.scriptOperations(context, names);
@@ -1215,10 +1229,15 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const schema = policy && name === "decisions_invoke" ? scriptDecisionSchema(tool.inputSchema) : tool.inputSchema;
     await validateScriptArguments(name, schema, args);
     await authorize();
+    const routing = policy?.scriptRouting ?? scriptRouting;
     const load = async () => {
       const response = await catalog.router.handleMcpToolCall({
         ...context, callId: randomUUID(), tool: name, args, signal, source: "script",
-        scriptProject: policy?.scriptProject, scriptRouting: policy?.scriptRouting ?? scriptRouting,
+        scriptProject: policy?.scriptProject,
+        scriptRouting: routing && { ...routing, recheck: async () => {
+          await routing.recheck?.();
+          await authorize();
+        } },
         ...(gateway ? { recheckScriptAccess: authorize } : {}),
       });
       if (response.isError) {
@@ -1229,6 +1248,9 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         if (code === "forbidden" || code === "unavailable" || code === "unsupported_operation") {
           throw new ScriptToolError("CAPABILITY_DENIED");
         }
+        const data = response.structuredContent?.data;
+        if (!policy && !signal.aborted && workflowRetryTools.includes(name) && data && typeof data === "object"
+          && "providerFailure" in data && data.providerFailure === true) throw new WorkflowReadFailed(Date.now());
         throw new Error("Script tool failed: " + name);
       }
       return response.structuredContent ?? response.content;

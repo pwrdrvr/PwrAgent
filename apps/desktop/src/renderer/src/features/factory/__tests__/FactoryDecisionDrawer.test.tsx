@@ -573,6 +573,27 @@ describe("FactoryDecisionDrawer actions say what they do", () => {
     };
   }
 
+  it.each(["Stale", "Unconfirmed"] as const)("marks retained evidence %s without fresh detail", (stamp) => {
+    const run = makeRun("semi_auto", "active");
+    run.conditionalMergeGate = {
+      id: "gate", publication: true, projectKey: run.projectKey, repository: run.repository, prNumber: 42,
+      prUrl: run.prUrl!, method: "squash", requestedSkills: [], instructions: "",
+      threadRef: "pwragent://thread/owner?backend=codex", threadBackend: "codex", threadId: "owner",
+      status: "waiting_review_and_ci", armedAt: 1, updatedAt: 2, reviewedHeadOid: HEAD,
+      recommendation: "merge", requiredHumanSeats: 2, filledHumanSeats: 1,
+      assessment: { status: "assessed", headOid: HEAD, baseOid: BASE, reason: "fixture",
+        files: [], reviews: [], tests: [], protectedPaths: [] },
+    };
+    const row = makeFixtureRow({ run });
+    row.pr!.revision = stamp === "Stale" ? { headOid: "a".repeat(40), baseOid: "b".repeat(40) } : undefined;
+    renderDrawer(row, { evidence: undefined });
+    fireEvent.click(screen.getByRole("tab", { name: /Evidence/ }));
+    expect(screen.getAllByText("· " + stamp, { exact: false })).toHaveLength(2);
+    expect(screen.getByText("Recommendation · Would merge")).toBeVisible();
+    expect(screen.getByText("Human approvals · 1 of 2")).toBeVisible();
+    expect(screen.getByText(/Reviewed commit ·/)).toHaveTextContent(HEAD);
+  });
+
   function greenEvidence(): FactoryEvidenceSnapshot {
     const evidence = makeEvidence();
     return {

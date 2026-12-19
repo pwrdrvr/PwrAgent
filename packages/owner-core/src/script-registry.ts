@@ -1,4 +1,5 @@
 import { SCRIPT_SCHEMA_REVISION_PATTERN, scriptConnectorGrant, scriptToolGrant } from "@pwragent/shared/script-tools";
+import { scriptServices } from "./script-actions";
 import { createHash } from "node:crypto";
 import type { ScriptCapabilities, ScriptData, ScriptDefinition, ScriptManifest, ScriptPin, ScriptRunRecord, ScriptScope } from "@pwragent/shared/scripts";
 import {
@@ -8,7 +9,11 @@ import {
 /** Owner-only merge of a staged cursor write with its latest committed value. */
 export type ScriptCursorMerge = (key: string, value: string, prior: string | undefined) => string;
 
+/** Internal accounting applies to the logical action, while each worker keeps a receipt. */
+export type ScriptReceipt = ScriptRunRecord & { suppressTurnCredit?: boolean };
+
 export type ScriptStorePort = {
+  services?: import("./script-services").ScriptObjectsPort;
   current(slug: string): ScriptManifest | undefined;
   latest(slug: string): ScriptManifest | undefined;
   hasLegacyProfile(slug: string): boolean;
@@ -19,8 +24,9 @@ export type ScriptStorePort = {
   publish(slug: string, build: (version: number, head?: ScriptManifest) => ScriptManifest): ScriptManifest;
   remove(slug: string, beforeRemove: (head: ScriptManifest) => void): void;
   read(scope: string, key: string): string | undefined;
-  finish(scope: string, record: ScriptRunRecord, changes: ReadonlyMap<string, string | null>, merge?: ScriptCursorMerge): void;
+  finish(scope: string, record: ScriptReceipt, changes: ReadonlyMap<string, string | null>, merge?: ScriptCursorMerge): void;
   runs(scope: string): ScriptRunRecord[];
+  scriptSavings?(runIds: string[]): import("./automation-savings-ledger").SavingsEvent[];
 };
 
 export type ScriptFiles = {
@@ -95,9 +101,14 @@ export function defineScript(args: ScriptData, source: string, version = 1): Scr
   }
   const inputSchema = scriptObject(args.inputSchema ?? {});
   if (JSON.stringify(inputSchema).length > 8192) throw new Error("Script schema too large");
+  const services = args.services === undefined ? undefined : scriptServices(args.services);
+  const grants = capabilities(args.capabilities ?? {});
+  if (services && (Object.keys(inputSchema).length || grants.kv || grants.scripts)) {
+    throw new Error("Use action schemas and object state for service scripts. KV and nested scripts are unavailable");
+  }
   return { source, manifest: {
     slug, name, description, timeoutMs, version, sourceHash: hash(source),
-    capabilities: capabilities(args.capabilities ?? {}), inputSchema,
+    capabilities: grants, inputSchema, ...(services ? { services } : {}),
   } };
 }
 

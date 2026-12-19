@@ -478,6 +478,22 @@ describe("ProviderConcurrencyScheduler property & model tests", () => {
     expect(scheduler.statusForProvider("acp:antigravity").queuedCount).toBe(0);
   });
 
+  it("binds a pending reservation without draining a waiter or releasing another turn", () => {
+    const scheduler = new ProviderConcurrencyScheduler();
+    scheduler.setCap("codex", 2);
+    scheduler.markInFlight("codex", "other");
+    scheduler.markInFlight("codex", "pending");
+    expect(scheduler.requestSlot({ provider: "codex", threadKey: "next", id: "q", tier: "interactive" }).decision).toBe("held");
+    expect(() => scheduler.markInFlight("codex", "other", "pending")).toThrow(/reservation/);
+    scheduler.markInFlight("codex", "worker", "pending");
+    scheduler.markInFlight("codex", "worker");
+    expect(() => scheduler.markInFlight("codex", "third", "pending")).toThrow(/reservation/);
+    expect(scheduler.statusForProvider("codex")).toMatchObject({ inFlightCount: 2, queuedCount: 1 });
+    expect(scheduler.releaseSlot("codex", "pending", "failed")).toHaveLength(0);
+    expect(scheduler.releaseSlot("codex", "worker", "completed")).toMatchObject([{ id: "q" }]);
+    expect(scheduler.isThreadInFlight("codex", "other")).toBe(true);
+  });
+
   it("holds all new turns when cap is 0, allows Start now override, and drains when cap rises", () => {
     const admittedLog: ProviderConcurrencyWaitEntry[] = [];
     const scheduler = new ProviderConcurrencyScheduler({

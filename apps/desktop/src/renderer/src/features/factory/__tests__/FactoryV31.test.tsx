@@ -474,8 +474,8 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     expect(screen.getByRole("button", { name: "Dispatch now" })).toBeVisible();
   });
 
-  it("handles review findings: mixed logic+docs low-risk label, GitHub-approval-only preset, no hardcoded PWR/LAB or 'this Mac', TOML preferred_backend, scoped Backlog/failures, and background PR jump", async () => {
-    const mixedLowRiskPr = makePr({
+  it("handles review findings: mixed logic+docs review requirement, GitHub-approval-only preset, no hardcoded PWR/LAB or 'this Mac', TOML preferred_backend, scoped Backlog/failures, and background PR jump", async () => {
+    const mixedSourcePr = makePr({
       number: 601,
       title: "chore: tiny helper and doc note",
       activity: {
@@ -590,11 +590,11 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
           return {
             projectKey: p.projectKey,
             ok: true as const,
-            projection: makeProjection(p.projectKey, p.projectKey === docsProject.key ? [docsSameNumberPr] : [mixedLowRiskPr, bgPipelinePr]),
+            projection: makeProjection(p.projectKey, p.projectKey === docsProject.key ? [docsSameNumberPr] : [mixedSourcePr, bgPipelinePr]),
           };
         })
       )),
-      readFactoryProject: vi.fn(async (req: { projectKey: string }) => makeProjection(req.projectKey, req.projectKey === docsProject.key ? [docsSameNumberPr] : [mixedLowRiskPr, bgPipelinePr])),
+      readFactoryProject: vi.fn(async (req: { projectKey: string }) => makeProjection(req.projectKey, req.projectKey === docsProject.key ? [docsSameNumberPr] : [mixedSourcePr, bgPipelinePr])),
       openFactoryThread: vi.fn(async () => {}),
       factoryAutopilot: autopilot,
       factoryDeliveryLoop,
@@ -629,8 +629,9 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
 
     render(<FactoryWindow />);
 
-    // Finding #6: mixed logic+docs PR #601 is Ready (low_risk) and NEVER displays "Docs only".
-    await screen.findByText(/Low-risk diff · review not required/);
+    // A source edit alongside documentation still needs review, even at nine changed lines.
+    await screen.findByText(/No managed review covers/);
+    expect(screen.queryByText(/Low-risk diff · review not required/)).toBeNull();
     expect(screen.queryByText(/Docs only/i)).toBeNull();
 
     // Finding #9: hiding ThirdRepo hides its failure banner AND its Backlog to-do.

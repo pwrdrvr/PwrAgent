@@ -502,6 +502,24 @@ describe("factory-local-threads main-process orchestration", () => {
     expect(attachPullRequest).not.toHaveBeenCalled();
   });
 
+  it("cancels a legacy PR when enrollment changes during forge admission", async () => {
+    let live = false;
+    const attachPullRequest = vi.fn();
+    await expect(openFactoryLocalPullRequest({
+      git: async (_, args) => args[0] === "symbolic-ref" ? "feature" : args[0] === "rev-parse" ? HEAD_A : "",
+      beforePublish: () => { if (live) throw new Error("PR Late"); },
+      requestGithub: async (_, request) => {
+        live = true;
+        request.beforeDispatch?.();
+        return { number: 9 };
+      },
+      attachPullRequest,
+      resolveWorktree: async () => ({ cwd: "/fixture", origin: { host: "github.com", owner: "example", repo: "fixture" },
+        title: "Fixture", baseBranch: "main", badges: [], rebaseRequired: true }),
+    }, { projectKey: PROJECT_KEY, backend: "codex", threadId: "t-1" })).rejects.toMatchObject({ code: "cancelled" });
+    expect(attachPullRequest).not.toHaveBeenCalled();
+  });
+
   it("validates branchName before git switch -c in openFactoryLocalPullRequest and appends badge checklist", async () => {
     const gitCalls: string[][] = [];
     const fakeGit = vi.fn(async (_cwd: string, args: string[]) => {
@@ -617,4 +635,50 @@ it("indexes every thread workspace once for a fleet of distinct projects", () =>
   })));
   expect(projects.map((path) => lookup(`directory:${path}`).length)).toEqual(projects.map(() => 1));
   expect(visits).toBe(projects.length);
+});
+
+it("reads PR Late base and counts from the delivery ref despite a different editor merge base", async () => {
+  const git = vi.fn(async (_cwd: string, args: string[]) => {
+    if (args[0] === "rev-parse" && args.at(-1) === "refs/remotes/origin/main") return HEAD_B;
+    if (args[0] === "rev-list" && args.at(-1) === HEAD_B + "..." + HEAD_A) return "3\t4";
+    throw new Error("Unexpected Git read");
+  });
+  const thread = makeThread({ ahead: 1 });
+  thread.gitWorkingState = { ...thread.gitWorkingState!, baseBranch: "other" };
+  const items = await collectFactoryLocalItems({
+    listThreads: () => [thread, { ...thread, id: "t-2" }], hasActiveTurn: () => false, isLiveReviewRunning: () => false,
+    iterateThreadReviews: () => [], readWorkflowRun: () => undefined, readDeliveryBaseBranch: () => "main",
+    readWorkflowLibrary: () => ({ workflows: [], snippets: [], assignments: { [PROJECT_KEY]: { workflowId: "pr-late" } } }),
+    readProjectAutopilotMode: () => "semi_auto", projectLabel: () => "Fixture", readHeadOid: () => HEAD_A,
+    git, readDeliveryRemoteName: async () => "origin",
+  }, [PROJECT_KEY]);
+  expect(items).toHaveLength(2);
+  expect(items[0]?.git).toMatchObject({ baseTipCommit: HEAD_B, baseBehindCommitCount: 3, baseAheadCommitCount: 4 });
+  expect(git).toHaveBeenCalledTimes(2);
+});
+
+it("replans after a base-only change using the shared owner observation without Git fanout", async () => {
+  const thread = makeThread({ ahead: 1 });
+  const git = vi.fn(async () => { throw new Error("Redundant Git read"); });
+  const ports: FactoryLocalItemsPorts = {
+    listThreads: () => [thread], hasActiveTurn: () => false, isLiveReviewRunning: () => false,
+    iterateThreadReviews: () => [], readWorkflowRun: () => undefined, readDeliveryBaseBranch: () => "main",
+    readWorkflowLibrary: () => ({ workflows: [], snippets: [], assignments: { [PROJECT_KEY]: { workflowId: "pr-late" } } }),
+    readProjectAutopilotMode: () => "semi_auto", projectLabel: () => "Fixture", readHeadOid: () => HEAD_A,
+    git, readLaunchBase: async () => ({ baseTipCommit: BASE_COMMIT, baseAheadCommitCount: 1, baseBehindCommitCount: 0 }),
+  };
+  const read = async () => (await collectFactoryLocalItems(ports, [PROJECT_KEY]))[0]!;
+  const { policyKey } = await read();
+  ports.readWorkflowRun = () => ({
+    workflowId: "pr-late", threadId: thread.id, backend: "codex", updatedAt: NOW, resumedGates: [],
+    done: [{ stepId: "investigate", at: NOW, headOid: HEAD_A, baseOid: BASE_COMMIT, policyKey }],
+  });
+  expect((await read()).disposition.nextStep?.step.id).toBe("review");
+  ports.readLaunchBase = async () => ({ baseTipCommit: HEAD_B, baseAheadCommitCount: 1, baseBehindCommitCount: 1 });
+  const stale = await read();
+  expect(stale.headOid).toBe(HEAD_A);
+  expect(stale.disposition.nextStep).toMatchObject({ step: { id: "investigate" }, stale: true });
+  ports.readLaunchBase = async () => undefined;
+  expect((await read()).disposition.nextStep?.status).toBe("blocked");
+  expect(git).not.toHaveBeenCalled();
 });

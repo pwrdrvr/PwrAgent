@@ -56,3 +56,18 @@ it("admits only the first single inference before cancellation, even across reje
     expect(record.agentPromptCount + record.decisionCallCount).toBe(expected.length);
   }), { numRuns: dstRunCount(25) });
 });
+
+it("denies both inference types when an earlier worker already consumed the workflow allowance", () => {
+  const record: ScriptRunRecord = {
+    runId: "method", slug: "counter", version: 2, status: "failed", durationMs: 0, logs: [],
+    agentPromptCount: 0, decisionCallCount: 0, toolCallCount: 0,
+  };
+  const unexpected = () => { throw Error("second admission"); };
+  const dispatch = scriptDispatch({ agentPrompt: true, decisions: true }, {
+    project: "project", workflow: true, workflowInferenceUsed: true, reportSpend: unexpected,
+    tool: unexpected, decision: unexpected, prompt: unexpected,
+  }, new ScriptCursor("test"), record, new AbortController().signal, Infinity);
+  expect(() => dispatch("agent.prompt", requests["agent.prompt"])).toThrow("capability denied");
+  expect(() => dispatch("decisions.invoke", requests["decisions.invoke"])).toThrow("capability denied");
+  expect(record.agentPromptCount + record.decisionCallCount).toBe(0);
+});

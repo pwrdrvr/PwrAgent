@@ -21,6 +21,7 @@ export type WorkerDefaults = (slug: string, projectKey?: string) =>
   Pick<FactoryDefaults, "repository" | "role"> & { binding?: Binding };
 export type SelectionPlan = {
   context: TurnRouteContext;
+  dispatch?: import("@pwragent/owner-core/ordered-model-dispatch").OrderedModelDispatch;
   binding?: Binding;
   selection: FactorySelection;
   report?: (decision: TurnRouteDecision) => void;
@@ -94,6 +95,7 @@ export async function resolveFactorySelection(
   if (declared && declared.kind !== "profile" && group) return blocked("Conflicting model group.");
   const candidates = declared?.kind === "group" ? declared.members
     : declared?.kind === "concrete" ? [declared.target] : group;
+  if (plan.dispatch && !plan.dispatch.matches(candidates)) return blocked("Model group changed during dispatch.");
   const restricted = (kind: Backend) => {
     if ((pinned && pinned !== kind) || (binding && binding.backend !== kind)) return "Backend is pinned to this worker.";
     if (prompt && kind !== "codex" && !hasAcpStructuredHelper(kind)) return "Backend does not support bounded prompts.";
@@ -113,7 +115,8 @@ export async function resolveFactorySelection(
   // only after model rules resolve the destination and its offered options.
   const targets = candidates?.map(targetOf) ?? [{ ...base, model: base.model ?? defaults.provider?.model }];
   let last: TurnRouteDecision | undefined;
-  for (const [index, target] of targets.entries()) {
+  for (let index = plan.dispatch?.next ?? 0; index < targets.length; index++) {
+    const target = targets[index]!;
     trace.hops.push(index);
     const input = { ...target, ...tags };
     // A group contributes one atomic tuple. Lower priority profile actions
@@ -131,8 +134,9 @@ export async function resolveFactorySelection(
       : matchingTurnRules(input, rules);
     const destination = turnRouteDestination(target, applicable);
     const kind = destination.backend;
-    const restriction = restricted(kind);
-    const options = restriction ? undefined : await load(kind);
+    const before = restricted(kind);
+    const options = before ? undefined : await load(kind);
+    const restriction = before ?? restricted(kind);
     const id = destination.apiKeyId;
     // A project can only lower a known ceiling. When the engine specified
     // neither model nor effort, derive that ceiling from the selected model.
@@ -174,6 +178,11 @@ export async function resolveFactorySelection(
       ...(effort && !decision.effective.reasoningEffort ? { reasoningEffort: effort } : {}),
       ...(decision.effective.backend === "codex" ? { fastMode } : {}),
     };
+    if (plan.dispatch?.tried(decision.effective)) {
+      trace.skipped.push({ index, target: candidates![index]!, reason: "Effective model already tried." });
+      last = decision;
+      continue;
+    }
     trace.chosenIndex = index;
     return structuredClone({ ...decision, trace });
   }

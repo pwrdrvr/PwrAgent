@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { CloseIcon } from "../../icons";
 import { useModalDialog } from "../../lib/useModalDialog";
 
@@ -12,7 +12,15 @@ export function FactorySlideover(props: {
   children: ReactNode;
 }) {
   const { title, titleId, testId, headerTabs, footer, onClose, children } = props;
-  const dialogRef = useModalDialog<HTMLElement>({ onClose });
+  const dialogRef = useModalDialog<HTMLDivElement>({ onClose });
+  const previousTitle = useRef(titleId);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (previousTitle.current !== titleId) {
+      previousTitle.current = titleId;
+      closeButton.current?.focus();
+    }
+  }, [titleId]);
 
   return (
     <div
@@ -21,7 +29,7 @@ export function FactorySlideover(props: {
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <aside
+      <div
         ref={dialogRef}
         className="factory-slideover"
         role="dialog"
@@ -32,6 +40,7 @@ export function FactorySlideover(props: {
         <header className="factory-slideover__head">
           <h2 id={titleId}>{title}</h2>
           <button
+            ref={closeButton}
             type="button"
             className="button button--ghost factory-icon-btn"
             aria-label="Close"
@@ -41,9 +50,9 @@ export function FactorySlideover(props: {
           </button>
         </header>
         {headerTabs ? <div className="factory-slideover__tabs">{headerTabs}</div> : null}
-        <div className="factory-slideover__body">{children}</div>
+        <div key={titleId} className="factory-slideover__body">{children}</div>
         {footer ? <footer className="factory-sheet__foot">{footer}</footer> : null}
-      </aside>
+      </div>
     </div>
   );
 }

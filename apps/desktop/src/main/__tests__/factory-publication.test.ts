@@ -552,6 +552,34 @@ it.each(["draft", "not_ready_label"] as const)("reuses a tracked GitHub pull req
   await expect(h.reconcile()).rejects.toThrow("this local owner");
 });
 
+it("blocks an armed CLI draft when the project enters live PR Late before dispatch", async () => {
+  const h = await fixture();
+  await h.clearReview();
+  await h.scaling(0);
+  const prepared = await h.prepare({ creation }, true);
+  const settings = await import("../settings/desktop-settings-singleton");
+  const read = vi.spyOn(settings, "getExistingDesktopConfigStore");
+  try {
+    h.setBeforeToken(() => {
+      read.mockReturnValue({
+        read: () => ({
+          tracking: { [h.projectKey]: true },
+          workflowLibrary: { assignments: {
+            [h.projectKey]: { workflowId: "pr-late", automation: { mode: "live", excludedThreadRefs: [] } },
+          } },
+        }),
+      } as unknown as ReturnType<typeof settings.getExistingDesktopConfigStore>);
+    });
+    expect(await h.arm(prepared.planId, false, { creation })).toMatchObject({
+      status: "blocked", reason: expect.stringContaining("PR Late"),
+    });
+    expect(h.post).not.toHaveBeenCalled();
+    expect(h.row()).toBeUndefined();
+  } finally {
+    read.mockRestore();
+  }
+});
+
 it("opens exactly one drafted PR through the owner CLI after the operator confirms the non-atomic effect", async () => {
   const h = await fixture();
   await h.clearReview();

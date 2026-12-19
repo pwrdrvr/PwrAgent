@@ -21,6 +21,9 @@ import {
   type FactoryWorkflowStep,
   type FactoryWorkflowStepKind,
 } from "@pwragent/shared/factory-workflow";
+import {
+  automationFields, projectAutomationFields, raisesProjectAutomation, readProjectAutomation,
+} from "./factory-project-automation";
 import type { TomlEdit, TomlEditScalar, TomlValue } from "./toml-editor";
 
 type TomlRow = Record<string, TomlEditScalar | string[]>;
@@ -182,8 +185,10 @@ export function readFactoryWorkflowLibrary(factoryTable: Record<string, TomlValu
     const overrideSteps = sortedStepsFor(projectKey);
     const overrideRevision = asPositiveInt(row.workflow_override_revision);
     const openPrAuthority = FACTORY_OPEN_PR_AUTHORITIES.find((authority) => authority === row.open_pr_authority);
-    if (!workflowId && !overrideSteps && !openPrAuthority) continue;
+    const automation = readProjectAutomation(row);
+    if (!workflowId && !overrideSteps && !openPrAuthority && !automation.automation) continue;
     assignments[projectKey] = {
+      ...automation,
       workflowId: workflowId ?? BUILTIN_PR_EARLY_WORKFLOW_ID,
       ...(openPrAuthority ? { openPrAuthority } : {}),
       ...(overrideSteps
@@ -200,9 +205,14 @@ export function factoryProjectWorkflowEdits(
   factoryTable: Record<string, TomlValue> | undefined,
   projectKey: string,
   assignment: FactoryProjectWorkflowAssignment,
+  operatorTracking?: boolean,
 ): TomlEdit[] {
   const library = readFactoryWorkflowLibrary(factoryTable);
-  if (raisesFactoryOpenPrAuthority(projectKey, library, assignment)) {
+  const before = library.assignments[projectKey];
+  if (operatorTracking === undefined && raisesProjectAutomation(before, assignment)) {
+    throw new Error("Only the local operator can raise Factory automation authority.");
+  }
+  if (operatorTracking === undefined && raisesFactoryOpenPrAuthority(projectKey, library, assignment)) {
     throw new Error(FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE);
   }
   const preset = allFactoryWorkflows(library.workflows).find((workflow) => workflow.id === assignment.workflowId);
@@ -211,12 +221,19 @@ export function factoryProjectWorkflowEdits(
     || override.steps.some((step) => step.snippetId && !resolvePromptSnippet(step.snippetId, projectKey, library.snippets))))) {
     throw new Error("The workflow preset or snippets changed. Inspect project setup again.");
   }
-  const project: TomlRow = { project_key: projectKey, workflow: assignment.workflowId };
+  const project: TomlRow = {
+    project_key: projectKey, workflow: assignment.workflowId,
+    ...projectAutomationFields(assignment),
+    ...(operatorTracking !== undefined ? { tracked: operatorTracking } : {}),
+  };
   if (assignment.openPrAuthority) project.open_pr_authority = assignment.openPrAuthority;
   if (override) project.workflow_override_revision = override.basedOnRevision;
   return [
     { op: "setTableArray", path: ["factory", "projects"], identityKey: "project_key",
-      replaceRowsWhere: { field: "project_key", equals: projectKey, ownedFields: ["workflow_override_revision", "workflow", "open_pr_authority"] },
+      replaceRowsWhere: { field: "project_key", equals: projectKey, ownedFields: [
+        "workflow_override_revision", "workflow", "open_pr_authority", ...automationFields,
+        ...(operatorTracking !== undefined ? ["tracked"] : []),
+      ] },
       value: [project] },
     { op: "setTableArray", path: ["factory", "workflow_steps"], identityKey: "step_key",
       replaceRowsWhere: { field: "owner", equals: projectKey },
@@ -236,12 +253,20 @@ export function factoryWorkflowLibraryEdits(
 
   // 1. Update `workflow` / `workflow_override_revision` on `[[factory.projects]]`.
   const projectRows = tableRows(factoryTable?.projects).map((row) => ({ ...row }));
+  const saved = readFactoryWorkflowLibrary(factoryTable);
   const seenProjects = new Set<string>();
   for (const row of projectRows) {
     const key = typeof row.project_key === "string" ? row.project_key : undefined;
     if (!key) continue;
     seenProjects.add(key);
     const assignment = next.assignments[key];
+    // The generic library form cannot edit an operator-bound project behind its revision check.
+    if (row.automation_mode !== undefined) {
+      const current = saved.assignments[key];
+      if (JSON.stringify(current) !== JSON.stringify(assignment)) {
+        throw new Error("Edit this project in Factory setup.");
+      }
+    }
     if (assignment) {
       row.workflow = assignment.workflowId;
       if (assignment.openPrAuthority) row.open_pr_authority = assignment.openPrAuthority;

@@ -53,11 +53,14 @@ function entryObservation(entry: Payload) {
 }
 
 /** Read the gate query's `data`. */
-export function parseGithubMergeQueueGate(data: unknown): GithubMergeQueueGate {
+export function parseGithubMergeQueueGate(data: unknown, strict = false): GithubMergeQueueGate {
   const pr = object(object(object(data).repository).pullRequest);
   const id = str(pr.id, 200);
   if (!id) throw new ForgeReadError("invalid_response", "GitHub did not return the pull request's node id.");
   const state = str(pr.state, 20);
+  if (strict && (typeof pr.isMergeQueueEnabled !== "boolean" || state !== "OPEN")) {
+    throw new ForgeReadError("invalid_response", "GitHub did not confirm the open pull request's merge queue policy.");
+  }
   const lifecycle = state === "MERGED" ? "merged" : state === "CLOSED" ? "closed" : "open";
   const entry = pr.mergeQueueEntry && typeof pr.mergeQueueEntry === "object" ? pr.mergeQueueEntry as Payload : null;
   const events = pr.queueEvents && typeof pr.queueEvents === "object" ? (pr.queueEvents as Payload).nodes : undefined;

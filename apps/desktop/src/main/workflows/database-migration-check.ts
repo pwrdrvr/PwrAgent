@@ -75,7 +75,9 @@ export async function checkDatabaseMigration(cwd: string, headSha: string, baseS
   }
   signal.throwIfAborted();
   if (!result || typeof result !== "object" || !("name" in result) || result.name !== "database-migration"
-    || !("headSha" in result) || result.headSha !== headSha || !("passed" in result) || result.passed !== true) {
-    throw new DatabaseMigrationError("stale");
+    || !("headSha" in result) || typeof result.headSha !== "string") {
+    throw new DatabaseMigrationError("failed");
   }
+  if (result.headSha !== headSha) throw new DatabaseMigrationError("stale");
+  if (!("passed" in result) || result.passed !== true) throw new DatabaseMigrationError("failed");
 }

@@ -1,4 +1,5 @@
 import fc from "fast-check";
+import { ModelStartRefused } from "@pwragent/owner-core/ordered-model-dispatch";
 import { expect, it } from "vitest";
 import type { FactorySelection, TurnRouteContext, TurnRouteDecision } from "@pwragent/shared/turn-routing";
 import { setProviderAutomationPoliciesResolver } from "../settings/provider-automation-policy-service";
@@ -43,6 +44,21 @@ it("rechecks the second choice after preview and blocks before spend when all ch
   expect(receipts[1]?.trace?.skipped).toHaveLength(3);
   expect(receipts[0]?.trace?.chosenIndex).toBe(2);
   expect(dry.structuredContent).toMatchObject({ trace: { chosenIndex: 1 } });
+});
+
+it("attempts each effective provider request once across fast and priority aliases", async () => {
+  const { service } = fixture(async () => [{ id: "m0", supportsFast: true }, { id: "m1" }], true);
+  const tags = { callerKind: "workflow" };
+  const first = await service.prepareSelection(tags, context, { model: { kind: "group", members: [
+    { ...members[0]!, serviceTier: "fast" }, { ...members[0]!, serviceTier: "priority" }, members[1]!,
+  ] } });
+  const attempts: (string | undefined)[] = [];
+  await service.startSelected(tags, "t", undefined, async () => {
+    const actual = await service.route({ backend: "codex", threadId: "t", routing: tags }, first);
+    attempts.push(actual.model);
+    if (actual.model === "m0") throw new ModelStartRefused("overloaded");
+  });
+  expect(attempts).toEqual(["m0", "m1"]);
 });
 
 it("rejects conflicting selectors and secret-like fields even in a tail member", async () => {

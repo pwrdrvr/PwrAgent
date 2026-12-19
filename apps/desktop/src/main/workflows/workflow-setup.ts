@@ -6,6 +6,7 @@ import {
   type WorkflowBinding, type WorkflowPreview,
 } from "@pwragent/shared/workflow-setup";
 import { createHash } from "node:crypto";
+import { testEvent } from "./workflow-event-match";
 import { eventRules } from "./workflow-events";
 import { posix, win32 } from "node:path";
 import type { WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
@@ -136,7 +137,9 @@ export function configureWorkflow(
   const version = workflowNumber(args.version);
   const graph = loadedGraph ?? store.get(slug, version);
   const schema = graph.setup ?? {};
-  const saved = store.setup.read(actor, slug, version);
+  const saved = store.setup.read(actor, slug, version, {
+    priorTriggers: args.action === "read" || args.action === "preview" || args.action === "validate",
+  });
   // Old profiles have no Agent or project selection. Seed editable values on
   // first setup only. Neither reading TOML nor resetting a setup arms a trigger.
   let source: WorkflowPreview["legacy"];
@@ -174,6 +177,7 @@ export function configureWorkflow(
     return { ...state, scope: "agent", schema, ...result, valid: !result.missing.length && !(pending && pending.invalid.length),
       ...(pending && { legacy: pending }), availability, latestVersion };
   };
+  workflowCheck(args.sample === undefined || action === "preview" || action === "validate", "sample requires preview");
   if (action === "read") return describe(saved);
   workflowCheck(args.revision === saved.revision, "setup conflict. Refresh before saving.");
   workflowCheck(!saved.priorBinding || action !== "patch", "pause the previous version’s trigger before editing");
@@ -249,11 +253,12 @@ export function configureWorkflow(
   workflowCheck(primary?.kind !== "turn_completed" || !primary.enabled || !next.triggers?.some(rule =>
     rule.enabled && rule.kind === "turn_completed" && rule.turnId === primary.turnId), "duplicate primary turn trigger");
   const preview = describe(next);
+  if (args.sample !== undefined) preview.eventTest = testEvent(graph, next.triggers ?? [], args.sample);
   if (previewing) return preview;
   workflowCheck(action === "reset" || !preview.missing.length || (action === "bind" && !next.binding?.enabled),
     "missing required setup: " + preview.missing.join(", "));
   const pause = action === "pause_all" || action === "bind" && !next.binding?.enabled && saved.activeVersion === version;
   store.setup.commit(actor, slug, next, pause ? "pause" : updatingEvents ? "patch" : String(action), Date.now());
   changed();
-  return describe(store.setup.read(actor, slug, version));
+  return describe(store.setup.read(actor, slug, version, { priorTriggers: true }));
 }

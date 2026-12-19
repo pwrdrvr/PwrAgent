@@ -1,0 +1,172 @@
+import { isAcceptableBranchName } from "./app-server/thread-git-action-rules";
+import { defaultThreadGitRunner, type ThreadGitRunner } from "./app-server/thread-git-actions";
+import { createScopedSshResolver, resolveGitHubFetchUrl, type GitHubRepoRef } from "./pr-status/git-remote";
+
+interface LaunchHead {
+  worktreePath: string;
+  branch: string;
+  headOid: string;
+  remote: string;
+  authorize(): Promise<void>;
+}
+
+export type FactoryLaunchTarget = LaunchHead & {
+  origin: GitHubRepoRef;
+  resolveSsh?: Parameters<typeof resolveGitHubFetchUrl>[1];
+  baseBranch: string;
+  baseOid: string;
+};
+
+const oid = /^[a-f0-9]{40}$/;
+const network = { timeoutMs: 60_000 };
+
+function checkRefs(input: LaunchHead): void {
+  if (!isAcceptableBranchName(input.branch) || !oid.test(input.headOid)
+    || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(input.remote)) {
+    throw new Error("Select an exact commit, local branch and named Git remote.");
+  }
+}
+
+async function cleanHead(input: LaunchHead, git: ThreadGitRunner): Promise<void> {
+  const status = await git(input.worktreePath, [
+    "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none",
+  ]);
+  const lines = status.trimEnd().split("\n");
+  if (!lines.includes(`# branch.oid ${input.headOid}`) || !lines.includes(`# branch.head ${input.branch}`)
+    || lines.some((line) => !line.startsWith("# "))) {
+    throw new Error("The branch, commit or worktree changed. Commit or preserve edits and repeat the checks.");
+  }
+}
+
+async function remoteHeads(input: LaunchHead, git: ThreadGitRunner, baseBranch?: string) {
+  const ref = `refs/heads/${input.branch}`;
+  const base = baseBranch && `refs/heads/${baseBranch}`;
+  const output = await git(input.worktreePath, [
+    "ls-remote", "--refs", "--", input.remote, ref, ...(base ? [base] : []),
+  ], network);
+  const refs = new Map<string, string>();
+  for (const line of output.trim().split("\n").filter(Boolean)) {
+    const [sha, name] = line.split("\t");
+    if (!name || !sha || !oid.test(sha) || (name !== ref && name !== base) || refs.has(name)) {
+      throw new Error("Could not confirm the remote branch identities.");
+    }
+    refs.set(name, sha);
+  }
+  return { head: refs.get(ref) ?? null, base: base ? refs.get(base) : undefined };
+}
+
+async function checkRemote(input: FactoryLaunchTarget, git: ThreadGitRunner) {
+  checkRefs(input);
+  if (!isAcceptableBranchName(input.baseBranch) || input.baseBranch === input.branch || !oid.test(input.baseOid)) {
+    throw new Error("Select a work branch with a confirmed delivery base.");
+  }
+  const resolve = createScopedSshResolver(input.resolveSsh);
+  for (const flags of [[], ["--push"]]) {
+    const urls = (await git(input.worktreePath, ["remote", "get-url", ...flags, "--all", input.remote])).trim().split("\n");
+    const repo = urls.length === 1 && await resolveGitHubFetchUrl(urls[0]!, resolve);
+    if (!repo || repo.host !== input.origin.host || repo.owner.toLowerCase() !== input.origin.owner.toLowerCase()
+      || repo.repo.toLowerCase() !== input.origin.repo.toLowerCase()) {
+      throw new Error("The delivery remote or its push destination changed. Confirm the project remote.");
+    }
+  }
+}
+
+export async function assertFactoryLaunchSignatures(input: FactoryLaunchTarget, git: ThreadGitRunner) {
+  const signatures = await git(input.worktreePath, [
+    "--no-replace-objects", "log", "--format=%G?", `${input.baseOid}..${input.headOid}`,
+  ]);
+  if (!signatures.trim() || signatures.trim().split("\n").some((value) => value !== "G")) {
+    throw new Error("Verify commit signing for every local commit before publishing.");
+  }
+}
+
+async function fetchBase(input: FactoryLaunchTarget, git: ThreadGitRunner) {
+  const ref = `refs/remotes/${input.remote}/${input.baseBranch}`;
+  await git(input.worktreePath, [
+    "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--", input.remote,
+    `+refs/heads/${input.baseBranch}:${ref}`,
+  ], network);
+  const base = (await git(input.worktreePath, ["rev-parse", "--verify", `${ref}^{commit}`])).trim();
+  if (!oid.test(base)) throw new Error("Could not confirm the refreshed delivery base.");
+  return base;
+}
+
+export async function readFactoryLaunchRemote(input: FactoryLaunchTarget, git: ThreadGitRunner) {
+  await checkRemote(input, git);
+  const { head, base } = await remoteHeads(input, git, input.baseBranch);
+  if (base !== input.baseOid) {
+    if (base) await fetchBase(input, git);
+    throw new Error("The delivery base changed. Repeat investigation, review and checks.");
+  }
+  await cleanHead(input, git);
+  return head;
+}
+
+// Refresh the configured remote even when the local tracking ref appears current.
+// Unrelated upstream changes invalidate evidence but do not justify rewriting the branch.
+export async function refreshFactoryLaunchBase(
+  input: FactoryLaunchTarget,
+  git: ThreadGitRunner = defaultThreadGitRunner,
+  beforeRebase?: () => Promise<void>,
+) {
+  await checkRemote(input, git);
+  await cleanHead(input, git);
+  await input.authorize();
+  const baseOid = await fetchBase(input, git);
+  const { worktreePath: cwd, headOid } = input;
+  if (baseOid !== input.baseOid) return { headOid, baseOid };
+  const fork = (await git(cwd, ["merge-base", headOid, baseOid])).trim();
+  if (fork === headOid || !oid.test(fork)) throw new Error("No work commits ahead of the delivery base.");
+  const paths = async (tip: string) => (await git(cwd, [
+    "diff", "--no-renames", "--name-only", "-z", fork, tip, "--",
+  ])).split("\0").filter(Boolean);
+  const changed = new Set(await paths(headOid));
+  if (!changed.size) throw new Error("There are no changes to publish on this branch.");
+  if (fork === baseOid) return { headOid, baseOid };
+  if (!(await paths(baseOid)).some((path) => changed.has(path))) return { headOid, baseOid };
+
+  // Do not re-sign unsigned work or silently discard merge resolutions.
+  await assertFactoryLaunchSignatures(input, git);
+  if ((await git(cwd, ["rev-list", "--merges", "--max-count=1", `${baseOid}..${headOid}`])).trim()) {
+    throw new Error("Preserve local merge resolutions by refreshing this branch manually.");
+  }
+  if (await readFactoryLaunchRemote(input, git)) {
+    throw new Error("This branch is already on the remote. Reconcile it before rewriting any commits.");
+  }
+  await input.authorize();
+  await beforeRebase?.();
+  await cleanHead(input, git);
+  try {
+    await git(cwd, [
+      "-c", "rebase.updateRefs=false", "rebase", "--no-autostash", "--gpg-sign", baseOid,
+    ], { timeoutMs: 120_000 });
+  } catch {
+    throw new Error("Local rebase stopped. Inspect signing and resolve or abort any conflicts before resuming.");
+  }
+  const after = (await git(cwd, ["rev-parse", "--verify", "HEAD"])).trim();
+  if (!oid.test(after) || after === baseOid) throw new Error("No work remains after refreshing the branch.");
+  await cleanHead({ ...input, headOid: after }, git);
+  return { headOid: after, baseOid };
+}
+
+export async function pushFactoryLaunchHead(
+  input: LaunchHead & { expectedRemoteOid: string | null },
+  git: ThreadGitRunner = defaultThreadGitRunner,
+): Promise<void> {
+  checkRefs(input);
+  const { head } = await remoteHeads(input, git);
+  if (head === input.headOid) return;
+  if (head !== input.expectedRemoteOid) throw new Error("The remote branch moved. Refresh the push lease.");
+  if (head) {
+    // A lease protects against races, not data loss. Publication and regression
+    // repair both require a descendant of the observed remote branch.
+    await git(input.worktreePath, ["merge-base", "--is-ancestor", head, input.headOid]);
+  }
+  await cleanHead(input, git);
+  await input.authorize();
+  const ref = `refs/heads/${input.branch}`;
+  await git(input.worktreePath, [
+    "push", "--no-follow-tags", "--recurse-submodules=no", `--force-with-lease=${ref}:${head ?? ""}`,
+    "--", input.remote, `${input.headOid}:${ref}`,
+  ], { timeoutMs: 120_000 });
+}

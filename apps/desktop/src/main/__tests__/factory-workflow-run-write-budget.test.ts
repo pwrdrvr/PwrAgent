@@ -228,7 +228,8 @@ tracked = true
 
     const reparsed = readFactoryWorkflowLibrary(parseTomlTables(nextToml, "config.toml").factory);
     expect(reparsed.workflows).toHaveLength(1);
-    expect(reparsed.workflows[0]?.steps.map((step) => step.id)).toEqual(["commit", "review", "bh", "rebase", "open_pr"]);
+    expect(reparsed.workflows[0]?.steps.map((step) => step.id)).toEqual(["commit", "investigate", "bh", "review", "rebase", "verify", "open_pr"]);
+    expect(reparsed.workflows[0]?.steps[1]?.text).toBe(BUILTIN_FACTORY_WORKFLOWS[1]!.steps[1]!.text);
     expect(reparsed.snippets).toHaveLength(2);
     expect(reparsed.assignments["directory:/Users/test/PwrAgnt"]?.workflowId).toBe("pr-late-bh");
   });

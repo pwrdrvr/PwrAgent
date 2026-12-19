@@ -28,10 +28,15 @@ const GITHUB_PR_LIVE_SNAPSHOT_QUERY = `query($owner: String!, $name: String!, $n
       commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
       mergeCommit { oid }
       baseRefOid
+      baseRef { target { oid } }
       mergeable
       mergeStateStatus
       reviewDecision
+      title
       body
+      additions
+      deletions
+      changedFiles
       files(first: 100) {
         pageInfo { hasNextPage }
         nodes { path }
@@ -88,6 +93,11 @@ export interface GithubPrLiveSnapshot {
   mergeableState: FactoryPrMergeableState;
   reviewDecision?: "approved" | "changes_requested" | "review_required";
   body?: string;
+  title?: string;
+  additions?: number;
+  deletions?: number;
+  fileCount?: number;
+  patchFiles?: FactoryPatchFile[];
   changedFiles: string[];
   changedFilesTruncated?: boolean;
   humanApprovals: FactoryApprovalRecord[];
@@ -100,11 +110,96 @@ export function parseGithubRepositorySlug(repository: string, host = "github.com
   return { provider: "github", host, owner: parts[0]!, repo: parts[1]! };
 }
 
+export interface FactoryPatchFile {
+  path: string;
+  previousPath?: string;
+  additions: number;
+  deletions: number;
+  status: string;
+  patch: string;
+}
+
+function count(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** A missing or shortened GitHub patch is not evidence of an empty diff. */
+function completePatch(patch: string, additions: number, deletions: number): boolean {
+  let oldLeft = 0;
+  let newLeft = 0;
+  let hunks = 0;
+  for (const line of patch.split("\n")) {
+    const header = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if (header) {
+      if (oldLeft || newLeft) return false;
+      oldLeft = Number(header[1] ?? 1);
+      newLeft = Number(header[2] ?? 1);
+      hunks++;
+    } else if (line.startsWith("+")) {
+      additions--;
+      newLeft--;
+    } else if (line.startsWith("-")) {
+      deletions--;
+      oldLeft--;
+    } else if (line.startsWith(" ")) {
+      oldLeft--;
+      newLeft--;
+    } else if (line !== "\\ No newline at end of file") {
+      return false;
+    }
+    if (oldLeft < 0 || newLeft < 0) return false;
+  }
+  return hunks > 0 && !oldLeft && !newLeft && !additions && !deletions;
+}
+
+async function readPatchFiles(
+  request: GithubRequestFn,
+  repo: ForgeRepository,
+  prNumber: number,
+  pr: Record<string, unknown>,
+  firstPage: string[],
+): Promise<FactoryPatchFile[] | undefined> {
+  if (!count(pr.changedFiles) || !pr.changedFiles || pr.changedFiles > 3000
+    || !count(pr.additions) || !count(pr.deletions)) return undefined;
+  const files: FactoryPatchFile[] = [];
+  const seen = new Set<string>();
+  let bytes = 0;
+  let additions = 0;
+  let deletions = 0;
+  for (let page = 1; files.length < pr.changedFiles; page++) {
+    const result = await request(repo, {
+      path: `repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/pulls/${prNumber}/files?per_page=100&page=${page}`,
+    });
+    if (!Array.isArray(result) || result.length !== Math.min(100, pr.changedFiles - files.length)) return undefined;
+    for (const raw of result) {
+      const path = raw?.filename;
+      const previousPath = raw?.previous_filename;
+      if (typeof path !== "string" || !path.trim() || seen.has(path)
+        || !["added", "modified", "removed", "renamed", "copied"].includes(raw.status)
+        || !count(raw.additions) || !count(raw.deletions) || raw.changes !== raw.additions + raw.deletions
+        || ((raw.status === "renamed" || raw.status === "copied") && !previousPath)
+        || (previousPath !== undefined && (typeof previousPath !== "string" || !previousPath.trim() || previousPath === path))) return undefined;
+      const patch = raw.patch ?? "";
+      if (typeof patch !== "string") return undefined;
+      bytes += Buffer.byteLength(patch) + Buffer.byteLength(path) + Buffer.byteLength(previousPath ?? "");
+      if (bytes > 256 * 1024) return undefined;
+      if (!(raw.status === "renamed" && !patch && raw.changes === 0)
+        && !completePatch(patch, raw.additions, raw.deletions)) return undefined;
+      seen.add(path);
+      additions += raw.additions;
+      deletions += raw.deletions;
+      files.push({ path, ...(previousPath ? { previousPath } : {}), additions: raw.additions, deletions: raw.deletions, status: raw.status, patch });
+    }
+  }
+  return additions === pr.additions && deletions === pr.deletions && firstPage.every((path) => seen.has(path)) ? files : undefined;
+}
+
 export async function fetchGithubPrLiveSnapshot(params: {
   requestGithub: GithubRequestFn;
   repository: string;
   prNumber: number;
   host?: string;
+  includePatch?: boolean;
 }): Promise<GithubPrLiveSnapshot | undefined> {
   const repo = parseGithubRepositorySlug(params.repository, params.host);
   if (!repo) return undefined;
@@ -116,6 +211,7 @@ export async function fetchGithubPrLiveSnapshot(params: {
       variables: { owner: repo.owner, name: repo.repo, number: params.prNumber },
     },
   });
+  if ((raw as { errors?: unknown[] } | undefined)?.errors?.length) return undefined;
   const data = (raw as { data?: { repository?: { id?: unknown; pullRequest?: Record<string, unknown> | null } | null } } | undefined)?.data;
   const pr = data?.repository?.pullRequest;
   if (!pr || typeof pr !== "object") return undefined;
@@ -132,7 +228,10 @@ export async function fetchGithubPrLiveSnapshot(params: {
   const commits = (pr.commits as { nodes?: Array<{ commit?: { oid?: string; statusCheckRollup?: { state?: string } } }> } | null)?.nodes;
   const commit = commits?.length === 1 ? commits[0]?.commit : undefined;
   const checksPassedAtHead = Boolean(headOid && commit?.oid === headOid && commit.statusCheckRollup?.state === "SUCCESS");
-  const baseOid = typeof pr.baseRefOid === "string" && pr.baseRefOid ? pr.baseRefOid : undefined;
+  // The recorded baseRefOid can lag a moving target branch on an open PR.
+  const target = (pr.baseRef as { target?: { oid?: unknown } } | null)?.target?.oid;
+  const base = lifecycle === "open" ? target : pr.baseRefOid;
+  const baseOid = typeof base === "string" && base ? base : undefined;
   const mergeableState = normalizeGithubMergeableState(
     typeof pr.mergeable === "string" ? pr.mergeable : undefined,
     typeof pr.mergeStateStatus === "string" ? pr.mergeStateStatus : undefined,
@@ -153,7 +252,10 @@ export async function fetchGithubPrLiveSnapshot(params: {
     .filter(Boolean);
   const changedFilesTruncated = !Array.isArray(filesPage?.nodes) || filesPage.pageInfo?.hasNextPage !== false
     || changedFiles.length !== filesNodes.length;
-  const body = typeof pr.body === "string" ? pr.body.slice(0, 65_536) : undefined;
+  const body = typeof pr.body === "string" ? pr.body : undefined;
+  const patchFiles = params.includePatch && headOid && baseOid
+    ? await readPatchFiles(params.requestGithub, repo, params.prNumber, pr, changedFiles).catch(() => undefined)
+    : undefined;
 
   const reviewNodes = ((pr.latestReviews as {
     nodes?: Array<{
@@ -236,8 +338,13 @@ export async function fetchGithubPrLiveSnapshot(params: {
       ? { mergeCommitSha: (pr.mergeCommit as { oid: string }).oid } : {}),
     reviewDecision,
     ...(body ? { body } : {}),
-    changedFiles,
-    ...(changedFilesTruncated ? { changedFilesTruncated } : {}),
+    ...(typeof pr.title === "string" ? { title: pr.title } : {}),
+    ...(count(pr.additions) ? { additions: pr.additions } : {}),
+    ...(count(pr.deletions) ? { deletions: pr.deletions } : {}),
+    ...(count(pr.changedFiles) ? { fileCount: pr.changedFiles } : {}),
+    ...(patchFiles ? { patchFiles } : {}),
+    changedFiles: patchFiles?.map((file) => file.path) ?? changedFiles,
+    ...(!patchFiles && (params.includePatch || changedFilesTruncated) ? { changedFilesTruncated: true } : {}),
     humanApprovals,
     reviewComments,
   };
@@ -274,6 +381,31 @@ export async function postGithubPrUndoComment(params: {
   });
 }
 
+export function readFactoryDecisionAnswers(raw: Record<string, unknown>) {
+  if (!Array.isArray(raw.answers) || raw.answers.length !== 3) return undefined;
+  const answers = new Map<string, Record<string, unknown>>();
+  for (const item of raw.answers) {
+    if (!item || typeof item.name !== "string" || answers.has(item.name)
+      || typeof item.confidence !== "number" || !Number.isFinite(item.confidence)
+      || item.confidence < 0.8 || item.confidence > 1) return undefined;
+    answers.set(item.name, item);
+  }
+  const impact = answers.get("impact");
+  const regression = answers.get("regression_risk");
+  const coverage = answers.get("evidence_coverage");
+  if (impact?.type !== "choice" || regression?.type !== "choice" || coverage?.type !== "score") return undefined;
+  const score = coverage.score;
+  if (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 3
+    || (impact.choice !== "limited" && impact.choice !== "disruptive" && impact.choice !== "severe")
+    || (regression.choice !== "low" && regression.choice !== "moderate" && regression.choice !== "high")) return undefined;
+  return {
+    impact: impact.choice,
+    regression_risk: regression.choice,
+    evidence_coverage: score >= 2.5 ? "comprehensive" : score >= 1.5 ? "substantial" : score >= 0.5 ? "partial" : "absent",
+    score,
+  } as const;
+}
+
 /**
  * Maps `FACTORY_PR_PRESET` answers (`impact`, `evidence_coverage`, `regression_risk`)
  * into `LandingRiskJevOverrides` (`alignment`, `errorDetection`) so `landingRisk`
@@ -284,7 +416,8 @@ export function mapFactoryPrAssessmentToJevOverrides(
   rawResponse: Record<string, unknown> | undefined,
 ): LandingRiskJevOverrides | undefined {
   if (!rawResponse || typeof rawResponse !== "object") return undefined;
-  const answers = (rawResponse.answers ?? rawResponse.result ?? rawResponse) as Record<string, unknown>;
+  const answers = (Array.isArray(rawResponse.answers) ? readFactoryDecisionAnswers(rawResponse)
+    : rawResponse.answers ?? rawResponse.result ?? rawResponse) as Record<string, unknown>;
   if (!answers || typeof answers !== "object") return undefined;
   const impact = readAnswerValue(answers.impact);
   const evidence = readAnswerValue(answers.evidence_coverage);
@@ -296,17 +429,17 @@ export function mapFactoryPrAssessmentToJevOverrides(
     if (impact === "severe" || (impact === "disruptive" && regression === "high")) {
       overrides.alignment = {
         points: 3,
-        reason: `Jev assessed ${impact} impact${regression ? ` and ${regression} regression risk` : ""}`,
+        reason: `Decision model assessed ${impact} impact${regression ? ` and ${regression} regression risk` : ""}`,
       };
     } else if (impact === "disruptive" || regression === "moderate" || regression === "high") {
       overrides.alignment = {
         points: 2,
-        reason: `Jev assessed ${impact} impact${regression ? ` and ${regression} regression risk` : ""}`,
+        reason: `Decision model assessed ${impact} impact${regression ? ` and ${regression} regression risk` : ""}`,
       };
     } else if (impact === "limited") {
       overrides.alignment = {
         points: 1,
-        reason: `Jev assessed limited impact${regression ? ` and ${regression} regression risk` : ""}`,
+        reason: `Decision model assessed limited impact${regression ? ` and ${regression} regression risk` : ""}`,
       };
     }
   }
@@ -315,17 +448,17 @@ export function mapFactoryPrAssessmentToJevOverrides(
     if (evidence === "absent" || regression === "high") {
       overrides.errorDetection = {
         points: 3,
-        reason: `Jev evidence coverage: ${evidence ?? "unrated"}${regression ? `, regression risk: ${regression}` : ""}`,
+        reason: `Decision model evidence coverage: ${evidence ?? "unrated"}${regression ? `, regression risk: ${regression}` : ""}`,
       };
     } else if (evidence === "comprehensive" && (!regression || regression === "low")) {
       overrides.errorDetection = {
         points: 1,
-        reason: `Jev evidence coverage: comprehensive${regression ? `, regression risk: ${regression}` : ""}`,
+        reason: `Decision model evidence coverage: comprehensive${regression ? `, regression risk: ${regression}` : ""}`,
       };
     } else if (evidence === "substantial" || evidence === "partial" || regression === "moderate" || regression === "low") {
       overrides.errorDetection = {
         points: 2,
-        reason: `Jev evidence coverage: ${evidence ?? "unrated"}${regression ? `, regression risk: ${regression}` : ""}`,
+        reason: `Decision model evidence coverage: ${evidence ?? "unrated"}${regression ? `, regression risk: ${regression}` : ""}`,
       };
     }
   }

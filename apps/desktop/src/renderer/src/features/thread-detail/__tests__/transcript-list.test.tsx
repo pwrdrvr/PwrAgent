@@ -22,6 +22,7 @@ import { ThreadLinkProvider } from "../../../lib/thread-links";
 import { withRendererSequence } from "../live-transcript-activity";
 import { buildPreviewSnapshot } from "../../resources/preview/resource-checkouts-preview";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import { useTranscriptWindow } from "../useTranscriptWindow";
 import { TranscriptList } from "../TranscriptList";
 
 const compactMarkdownTable = `| Key | Value |
@@ -7270,6 +7271,64 @@ Implementation notes remain in a readable bubble.`;
     // not scroll to it. The message it holds is what scrolls into view.
     expect(scrollIntoView.mock.contexts).toEqual([item.firstElementChild]);
     expect(onLinkedMessageHandled).toHaveBeenCalledTimes(1);
+  });
+
+  it("pages a receipt to its exact turn despite identical text and an entry with the same ID", async () => {
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
+    const load = vi.fn(async () => undefined);
+    const handled = vi.fn();
+    const view = (ids: string[]) => <TranscriptList
+      entries={ids.map(id => ({ type: "message", id, role: "assistant", text: "Same output",
+        turn: { id: id === "target-entry" ? "target-turn" : "other", status: "completed" } }))}
+      linkedTurnId="target-turn" linkedMessageRequestKey={5} threadId="codex:thread-1"
+      loading={false} loadingMore={false} onLinkedMessageHandled={handled} onLoadOlder={load}
+      pagination={{ supportsPagination: true, hasPreviousPage: true, previousCursor: "page" }} />;
+    const { rerender, container } = render(view(["target-turn"]));
+    await waitFor(() => expect(load).toHaveBeenCalledOnce());
+    expect(handled).not.toHaveBeenCalled();
+    rerender(view(["target-entry", "target-turn"]));
+    await waitFor(() => expect(handled).toHaveBeenCalledOnce());
+    expect(container.querySelector('[data-linked-message="true"]')?.getAttribute("data-entry-id")).toBe("target-entry");
+    expect(load).toHaveBeenCalledOnce();
+  });
+
+  it.each([undefined, "held-cursor"])("finds the linked turn behind local windows with cursor %s", async previousCursor => {
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
+    const load = vi.fn();
+    const handled = vi.fn();
+    const entries = Array.from({ length: 100 }, (_, i) => ({
+      type: "message" as const, id: "entry-" + i, role: "assistant" as const, text: "Output " + i,
+      turn: { id: "turn-" + i, status: "completed" as const },
+    }));
+    function Windowed() {
+      const visible = useTranscriptWindow({
+        entries, onLoadOlder: load, threadKey: "codex:thread-1",
+        pagination: { supportsPagination: true, hasPreviousPage: !!previousCursor, previousCursor },
+      });
+      return <TranscriptList entries={visible.visibleEntries} pagination={visible.visiblePagination}
+        linkedTurnId="turn-0" linkedMessageRequestKey={5} threadId="codex:thread-1"
+        loading={false} loadingMore={false} onLinkedMessageHandled={handled} onLoadOlder={visible.loadOlder} />;
+    }
+    render(<Windowed />);
+    await waitFor(() => expect(handled).toHaveBeenCalledOnce());
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  it("stops automatic turn lookup on a repeated server cursor and bounds a progressing server", async () => {
+    const load = vi.fn(async () => undefined);
+    const view = (cursor: string) => <TranscriptList
+      entries={[{ type: "message", id: "new", role: "assistant", text: "Output" }]}
+      linkedTurnId="unavailable" linkedMessageRequestKey={6} threadId="codex:thread-1"
+      loading={false} loadingMore={false} onLoadOlder={load}
+      pagination={{ supportsPagination: true, hasPreviousPage: true, previousCursor: cursor }} />;
+    const { rerender } = render(view("1"));
+    await screen.findByText("Search older turns");
+    expect(load).toHaveBeenCalledOnce();
+    for (let i = 2; i <= 6; i++) {
+      rerender(view(String(i)));
+      await waitFor(() => expect(load).toHaveBeenCalledTimes(Math.min(i, 5)));
+    }
+    expect(load).toHaveBeenCalledTimes(5);
   });
 
   it("loads older transcript pages while resolving a message deep link", async () => {

@@ -92,7 +92,7 @@ it("uses only eligible review routes after the common safety gates", () => {
   fc.assert(fc.property(fc.boolean(), fc.boolean(), fc.boolean(), (approved, fast, complete) => {
     const decision = classifyFactoryQueueBucket({
       ...green, reviewCoverage: undefined, reviewDecision: approved ? "approved" : undefined,
-      riskRouting: { allowLowRiskFastPath: fast }, changedFiles: ["docs/readme.md"], filesObserved: complete,
+      riskRouting: { allowLowRiskFastPath: fast }, changedFiles: ["docs/readme.md"], changedLines: 2, filesObserved: complete,
     });
     expect(decision.readyReason).toBe(!complete ? undefined : approved ? "github_approved" : fast ? "low_risk" : undefined);
   }));
@@ -119,7 +119,8 @@ it.each(["package.json", "nested/pnpm-lock.yaml", "bun.lockb"])("holds dependenc
 });
 
 it.each([
-  ["src/app.ts", 80, "low_risk"], ["src/app.ts", 81, undefined], ["docs/guide.md", 500, "low_risk"],
+  ["src/app.ts", 80, undefined], ["docs/guide.md", 80, "low_risk"], ["docs/guide.md", 81, undefined],
+  ["docs/policy.md", 1, undefined], ["tests/auth.test.ts", 1, undefined], ["docs/release.md", 1, undefined],
   ["package.json", 1, undefined], ["src/login.ts", 1, undefined], [".github/test.md", 1, undefined],
 ] as const)("routes %s with %i changed lines", (path, changedLines, reason) => {
   const input = { ...green, changedFiles: [path], changedLines, reviewCoverage: undefined };
@@ -217,4 +218,22 @@ it("uses cached mergeability only when inventory supplied no branch-rule result"
   const pr = { localState: { mergeable: "mergeable" } } as NonNullable<Parameters<typeof factoryMergeability>[0]>;
   expect(factoryMergeability(pr)).toBe("mergeable");
   expect(factoryMergeability({ ...pr, activity: { mergeable: "unknown" } })).toBe("unknown");
+});
+
+it("never expands the launch envelope via risk routing overrides", () => {
+  fc.assert(fc.property(fc.integer({ min: 1, max: 8 }), fc.integer({ min: 0, max: 100 }), (files, lines) => {
+    const decision = classifyFactoryQueueBucket({
+      ...green, reviewCoverage: undefined, filesObserved: true, changedLines: lines,
+      changedFiles: Array.from({ length: files }, (_, i) => `docs/${i}.md`),
+      riskRouting: { allowLowRiskFastPath: true, lowRiskMaxFiles: 100, lowRiskMaxLines: 500 },
+    });
+    expect(decision.readyReason === "low_risk").toBe(files <= 5 && lines <= 80);
+  }));
+});
+
+it("keeps six documentation files outside low risk even with no line changes", () => {
+  expect(classifyFactoryQueueBucket({
+    ...green, reviewCoverage: undefined, changedLines: 0,
+    changedFiles: Array.from({ length: 6 }, (_, i) => `docs/${i}.md`),
+  }).readyReason).toBeUndefined();
 });

@@ -81,7 +81,8 @@ it("shares one durable admission across live owners, a cold reopen, and an expli
     expectSqliteWriteBudget({ scenario: "workflow-forge-admission", note: "Admit once and complete one Forge script step", writes });
     expect(workflow).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ threadId: "author" }), "probe", {
       number: 8, head: "a".repeat(40), dry: false, limit: 0, project: "/b/repo",
-    }, expect.any(AbortSignal), undefined, undefined, event.context, expect.any(Function), expect.any(Function));
+    }, expect.any(AbortSignal), undefined, undefined, event.context, expect.any(Function), expect.any(Function),
+    false, undefined); // Ordinary Forge call, no journal for an unpinned script.
     second.close();
     second = open();
     const stale = delivery("b");
@@ -102,6 +103,26 @@ it("shares one durable admission across live owners, a cold reopen, and an expli
     const next = await second.owner.dispatchForge(delivery("b"));
     await vi.waitFor(() => expect(first.store.runs(actor, next!.id).runs[0]).toMatchObject({ exit: "done", setupRevision: 2 }));
     expect(workflow).toHaveBeenCalledTimes(2);
+    // Both directions must identify the admitted head even after a new
+    // delivery, an owner restart and changes to the current setup.
+    const { writes: reads } = await measureSqliteWrites(async () => {
+      const links = await second.owner.desktop({ operation: "workflow_pr_runs", args: { prKey: event.context.prKey } });
+      expect(links).toMatchObject([
+        { id: next!.id, headSha: "b".repeat(40) },
+        { id: first.store.forgeRun(key), headSha: event.pr.headSha },
+      ]);
+      const args = { runId: first.store.forgeRun(key) };
+      expect(await second.owner.desktop({ operation: "workflow_receipt_check", actor, args })).toBe(true);
+      expect(await second.owner.desktop({ operation: "workflow_receipt_check", actor: { ...actor, threadId: "other" }, args })).toBe(false);
+      expect(await second.owner.desktop({ operation: "workflow_runs", actor, args })).toMatchObject({
+        runs: [{ prKey: event.context.prKey, forgeHost: event.context.repository.host, headSha: event.pr.headSha, prOwner: event.context.owner }],
+      });
+      authorized = false;
+      expect(await second.owner.desktop({ operation: "workflow_pr_runs", args: { prKey: event.context.prKey } })).toEqual([]);
+      await expect(second.owner.desktop({ operation: "workflow_receipt_check", actor, args })).rejects.toThrow(/full-access/);
+      await expect(second.owner.desktop({ operation: "workflow_runs", actor, args })).rejects.toThrow(/full-access/);
+    });
+    expect(reads.commits).toBe(0);
     expect(workflow.mock.calls[1]).toContainEqual(expect.objectContaining({ head: "b".repeat(40), limit: 9 }));
   } finally {
     first.close();

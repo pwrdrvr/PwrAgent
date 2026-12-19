@@ -11,6 +11,18 @@ import {
 import { agentToolFailure, agentToolSuccess, type AgentToolCallContext, type AgentToolDefinition } from "./agent-tool-definition";
 import { formatOpenCodeCiRunText } from "./opencode-ci-run-text";
 
+// The public provider_error code also covers unclassified exceptions. Only
+// an explicit forge response can attest to the outcome of a read.
+export function forgeToolFailure(error: unknown, context: AgentToolCallContext, fallback: string) {
+  const known = error instanceof ForgeReadError;
+  return agentToolFailure({
+    code: known ? error.code : context.signal?.aborted ? "cancelled" : "provider_error",
+    message: known ? error.message : fallback,
+    data: context.source === "script" && !context.signal?.aborted && known
+      && (error.code === "provider_error" || error.code === "invalid_response") ? { providerFailure: true } : undefined,
+  });
+}
+
 export type ForgeReadHandler = (operation: ForgeReadOperation, args: ForgeReadArgs, context: AgentToolCallContext) => Promise<unknown>;
 const descriptions: Record<ForgeReadOperation, string> = {
   get_forge_status: "Read GitHub PR / GitLab MR metadata, checks and status from the PwrAgent forge cache. Results include fetched-at, freshness, source and errors. Cache-only unless refresh=true explicitly spends provider requests. Select the current thread, another thread (owner-routed), repository/branch or PR/MR URL. Does not attach, review, subscribe, poll or create repair turns. Follow prAutomation guidance. Do not duplicate an existing Auto-fix monitor.",
@@ -65,7 +77,8 @@ export function buildForgeReadToolDefinitions(handler?: ForgeReadHandler): Agent
         }
         return agentToolSuccess(result);
       } catch (error) {
-        return agentToolFailure({ code: error instanceof ForgeReadError ? error.code : context.signal?.aborted ? "cancelled" : "provider_error", message: error instanceof ForgeReadError ? error.message : "Forge read failed. Check provider login, repository access, connectivity, or the owning instance's version." });
+        return forgeToolFailure(error, context,
+          "Forge read failed. Check provider login, repository access, connectivity, or the owning instance's version.");
       }
     },
   }));

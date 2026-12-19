@@ -1,3 +1,4 @@
+import type { VisibleTranscriptPagination } from "./useTranscriptWindow";
 import { TranscriptResourceProvider } from "../resources/transcript-resource-context";
 import {
   useCallback,
@@ -19,7 +20,6 @@ import type {
   AppServerThreadPlanEntry,
   AppServerTransientThreadMessageEntry,
   AppServerSkillSummary,
-  AppServerThreadReplayPagination,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   DesktopApplicationsSnapshot,
@@ -248,6 +248,7 @@ type TranscriptListProps = {
   /** Re-reads the transcript when a cold open has stalled. */
   onRetryLoad?: () => void | Promise<void>;
   loadingMore: boolean;
+  linkedTurnId?: string;
   linkedMessageId?: string;
   linkedMessageRequestKey?: number;
   pendingActivityEntry?: AppServerThreadActivityEntry;
@@ -282,7 +283,7 @@ type TranscriptListProps = {
   /** First entry in the contiguous window when an earlier prompt is pinned. */
   prependAnchorId?: string;
   runningTurnUsageText?: string;
-  pagination?: AppServerThreadReplayPagination;
+  pagination?: VisibleTranscriptPagination;
   parentThreadId?: string;
   peerCapabilities?: readonly FederationCapability[];
   inspectionOnly?: boolean;
@@ -740,7 +741,12 @@ export function TranscriptList(props: TranscriptListProps) {
   );
   const loading = props.loading;
   const loadingMore = props.loadingMore;
-  const linkedMessageId = props.linkedMessageId;
+  // A workflow receipt identifies a turn, not a transcript entry. Resolve
+  // against this thread only. Never fall back to the newest message.
+  const linkedTurnId = props.linkedTurnId;
+  const linkedMessageId = useMemo(() => linkedTurnId
+    ? props.entries.find(entry => entry.type === "message" && entry.turn?.id === linkedTurnId)?.id
+    : props.linkedMessageId, [props.entries, props.linkedMessageId, linkedTurnId]);
   const linkedMessageRequestKey = props.linkedMessageRequestKey;
   const onLinkedMessageHandled = props.onLinkedMessageHandled;
   const onLoadOlder = props.onLoadOlder;
@@ -2003,6 +2009,28 @@ export function TranscriptList(props: TranscriptListProps) {
     };
   }, [highlightedMessageId]);
 
+  // Cap automatic history hydration even if the owner keeps returning
+  // different cursors for an absent turn. Permit explicit further paging.
+  const turnLookup = useRef<{ request: string; cursors: Set<string> } | undefined>(undefined);
+  const [turnMiss, setTurnMiss] = useState<string>();
+  const turnRequest = linkedTurnId && JSON.stringify([threadScope, linkedMessageRequestKey, linkedTurnId]);
+  useEffect(() => {
+    if (!turnRequest || linkedMessageId || loading || loadingMore) return;
+    if (turnLookup.current?.request !== turnRequest) {
+      turnLookup.current = { request: turnRequest, cursors: new Set() };
+    }
+    const { cursors } = turnLookup.current;
+    const hidden = props.pagination?.localHiddenCount;
+    const cursor = hidden ? "local:" + hidden : props.pagination?.previousCursor && "server:" + props.pagination.previousCursor;
+    if (!canLoadOlder || !cursor || cursors.size >= 5 || cursors.has(cursor)) {
+      if (!olderPageRequestPendingRef.current) setTurnMiss(turnRequest);
+      return;
+    }
+    if (requestOlderPage()) cursors.add(cursor);
+  }, [turnRequest, linkedMessageId, loading, loadingMore, canLoadOlder, props.pagination?.previousCursor,
+    props.pagination?.localHiddenCount,
+    requestOlderPage, olderPageRequestSettledKey]);
+
   useEffect(() => {
     const messageId = linkedMessageId;
     if (!messageId) {
@@ -2646,6 +2674,17 @@ export function TranscriptList(props: TranscriptListProps) {
       <ViewerQuestionDrafts.Provider value={questionDrafts}>
         <McpAppThread.Provider value={appThread}>
           <TranscriptResourceProvider read={props.desktopApi?.readResourceCheckouts} entries={props.entries} threadScope={threadScope}>
+            {turnRequest && turnMiss === turnRequest && !linkedMessageId && <div role="status">
+              {canLoadOlder ? "Linked turn hasn’t been found yet." : "Linked turn is unavailable."}
+              {canLoadOlder && <button type="button" className="button button--secondary" disabled={loadingMore}
+                onClick={() => {
+                  if (requestOlderPage()) {
+                    turnLookup.current = undefined;
+                    setTurnMiss(undefined);
+                  }
+                }}>Search older turns</button>}
+              <button type="button" className="button button--ghost" onClick={onLinkedMessageHandled}>Dismiss</button>
+            </div>}
             <PendingMessageBody.Provider value={pendingAssistantPreview}>{content}</PendingMessageBody.Provider>
           </TranscriptResourceProvider>
         </McpAppThread.Provider>

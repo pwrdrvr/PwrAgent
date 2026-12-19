@@ -94,7 +94,70 @@ export interface FactoryPromptSnippet {
   revision: number;
 }
 
+export type FactoryProjectModelRole = "decision" | "investigation" | "review" | "repair" | "fallback";
+
+export interface FactoryProjectAutomation {
+  mode: "observe" | "live";
+  paused: boolean;
+  excludedThreadRefs: string[];
+  repairAuthority: "ask" | "auto_push";
+  mergeAuthority: "observe" | "auto_low";
+  /** Operator-authorized daily ceiling in USD. Zero forbids spending. */
+  spendUsd: number;
+  /** Guaranteed per-invocation maximum. Absent when the cost is unknown. */
+  jevMaxUsd?: number;
+  /** Operator-attested upper bound per coding turn, including retries. */
+  turnMaxUsd?: number;
+  models: Partial<Record<FactoryProjectModelRole, string>>;
+}
+
+export function resolveFactoryProjectAutomation(assignment?: FactoryProjectWorkflowAssignment): FactoryProjectAutomation {
+  return assignment?.automation ?? {
+    mode: "observe", paused: false, excludedThreadRefs: [], repairAuthority: "ask",
+    mergeAuthority: "observe", spendUsd: 0, models: {},
+  };
+}
+
+export type FactoryProjectSetupRequest =
+  | { projectKey: string }
+  | {
+    projectKey: string;
+    action: "preview" | "save";
+    expectedRevision: string;
+    reattestCosts?: boolean;
+    expectedPlanDigest?: string;
+    assignment: FactoryProjectWorkflowAssignment;
+    tracked: boolean;
+  };
+
+/** Maximum daily admissions independent of cost or subscription. */
+export const FACTORY_LAUNCH_REQUEST_CEILINGS = {
+  threadsPerProjectDay: 24, turnsPerThreadDay: 8, decisionsPerThreadDay: 8,
+} as const;
+
+export interface FactoryProjectSetupSnapshot {
+  requestCeilings?: typeof FACTORY_LAUNCH_REQUEST_CEILINGS;
+  localPolicy?: import("./factory-autopilot").FactoryLocalProjectPolicy;
+  effectiveMode: FactoryAutopilotMode;
+  plan: { digest: string; summaries: string[]; holds: string[] };
+  projectKey: string;
+  revision: string;
+  tracked: boolean;
+  owner: { instanceId: string; label: string };
+  ownership: { complete: boolean; warnings: string[] };
+  eligibleThreadRefs: string[];
+  assignment: FactoryProjectWorkflowAssignment;
+  automation: FactoryProjectAutomation;
+  openPrAuthority: FactoryOpenPrAuthority;
+  workflow: ResolvedProjectWorkflow;
+  profileWorkflow: ResolvedProjectWorkflow;
+  preview: { stepId: string; automatic: boolean; reason: string }[];
+}
+
 export interface FactoryProjectWorkflowAssignment {
+  /** Set only by the owner after verifying an operator's cost attestation. */
+  attestedPlanDigest?: string;
+  automation?: FactoryProjectAutomation;
   workflowId: string;
   openPrAuthority?: FactoryOpenPrAuthority;
   override?: {
@@ -127,28 +190,73 @@ export function raisesFactoryOpenPrAuthority(
 
 export const FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE = "Raise Open PR authority from Factory's operator controls.";
 
+export interface FactoryVerificationEvidence {
+  claimId: string;
+  commands: Array<{ command: string; exitCode: number; outputDigest: string }>;
+  /** Owner-local receipt authenticating the exact checks, outputs and Git identities. */
+  signature: string;
+}
+
 export interface FactoryWorkflowCompletedStep {
   stepId: string;
   headOid: string;
   baseOid?: string;
   patchIds?: string[];
+  /** Hash of the effective owner policy, never prompt text. */
+  policyKey?: string;
+  /** Independent review verified through this commit, including signed repairs. */
+  reviewedHeadOid?: string;
+  verification?: FactoryVerificationEvidence;
   badge?: string;
   at: number;
+  turnId?: string;
+  reviewId?: string;
+  model?: string;
+  fallback?: string;
+  spendUsd?: number;
+  detail?: string;
+  prNumber?: number;
+  prUrl?: string;
 }
 
 export interface FactoryWorkflowRunningStep {
   stepId: string;
   startedAt: number;
   turnId?: string;
+  /** Local Commit or Abort Rebase is in progress. Never settle it from a turn notification. */
+  manualActionId?: string;
+  /** Only the claiming owner adapter can reconcile this effect, even on restart. */
+  claim?: {
+    claimId: string;
+    planDigest: string;
+    projectKey: string;
+    worktreePath: string;
+    branch: string;
+    baseBranch: string;
+    headOid: string;
+    baseOid: string;
+    policyKey: string;
+    approved?: boolean;
+  };
 }
 
 export interface FactoryWorkflowResumedGate {
+  baseOid?: string;
+  policyKey?: string;
   stepId: string;
   headOid: string;
   at: number;
 }
 
 export interface FactoryWorkflowLogEntry {
+  /** Keep the admission separate from the step receipt, which a signed repair can replace. */
+  attempt?: {
+    role: "investigation" | "review" | "repair";
+    turnId: string;
+    model: string;
+    reasoningEffort?: string;
+    reservedUsd: number;
+  };
   at: number;
   stepId: string;
   stepLabel: string;
@@ -164,7 +272,7 @@ export interface FactoryWorkflowRun {
   workflowId: string;
   done: FactoryWorkflowCompletedStep[];
   running?: FactoryWorkflowRunningStep;
-  failed?: { stepId: string; headOid?: string; reason: string; at: number };
+  failed?: { stepId: string; headOid?: string; baseOid?: string; policyKey?: string; reason: string; at: number };
   resumedGates: FactoryWorkflowResumedGate[];
   heldUntil?: number;
   log?: FactoryWorkflowLogEntry[];
@@ -182,6 +290,8 @@ export type FactoryPlannedStepStatus =
   | "pending";
 
 export interface FactoryPlannedStep {
+  /** Includes inferred checkpoints, which need no stored completion. */
+  pauseScope?: { baseOid: string; policyKey: string };
   step: FactoryWorkflowStep;
   phase: FactoryWorkflowStepPhase;
   status: FactoryPlannedStepStatus;
@@ -275,6 +385,7 @@ export interface FactoryLocalItem {
   review: FactoryLocalReviewState;
   workflowId: string;
   workflowName: string;
+  policyKey?: string;
   prMode: FactoryPrMode;
   localLandingWarning?: string;
   plan: FactoryPlannedStep[];
@@ -355,6 +466,8 @@ export interface FactoryAdvanceLocalStepRequestPayload {
   backend: AppServerBackendKind;
   threadId: string;
   stepId: string;
+  /** One local operator decision, bound to the displayed publication evidence. */
+  approval?: { headOid: string; baseOid: string; policyKey: string };
   override?: FactoryAdvanceLocalStepOverrideKind;
   commitMessage?: string;
   branchName?: string;
@@ -406,6 +519,12 @@ export const BUILTIN_PR_EARLY_WORKFLOW_ID = "pr-early";
 export const BUILTIN_PR_LATE_WORKFLOW_ID = "pr-late";
 export const BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID = "local-delivery";
 
+export const FACTORY_PR_LATE_SKILLS = [
+  "model-based-bug-hunt", "ge-deterministic-simulation-testing", "ge-scaling-audit",
+] as const;
+
+export const FACTORY_PR_LATE_INVESTIGATION_PROMPT = "Use `model-based-bug-hunt`, `ge-deterministic-simulation-testing` and `ge-scaling-audit` on this branch’s changes. Find and fix problems before publication. Test the rules against an independent model, replay credible async failures, and measure growing work at matched sizes where applicable. Record why any technique does not apply. Reproduce failures before fixing them, keep small named regressions, and commit signed fixes locally. Do not push or open a PR.";
+
 export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
   {
     id: BUILTIN_PR_EARLY_WORKFLOW_ID,
@@ -435,7 +554,7 @@ export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
     id: BUILTIN_PR_LATE_WORKFLOW_ID,
     name: "PR Late (Standard)",
     builtin: true,
-    revision: 1,
+    revision: 2,
     steps: [
       {
         id: "commit",
@@ -444,6 +563,16 @@ export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
         gate: "auto",
         enabled: true,
         autoCommitIdleMin: null,
+      },
+      {
+        id: "investigate",
+        kind: "prompt",
+        label: "Investigate",
+        badge: "Investigated",
+        gate: "auto",
+        enabled: true,
+        when: "always",
+        text: FACTORY_PR_LATE_INVESTIGATION_PROMPT,
       },
       {
         id: "review",
@@ -459,7 +588,15 @@ export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
         id: "rebase",
         kind: "rebase",
         label: "Rebase",
-        badge: "Rebased",
+        badge: "Base refreshed",
+        gate: "auto",
+        enabled: true,
+      },
+      {
+        id: "verify",
+        kind: "verify",
+        label: "Verify",
+        badge: "Verified",
         gate: "auto",
         enabled: true,
       },
@@ -474,6 +611,69 @@ export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
     ],
   },
 ];
+
+/**
+ * Canonical policy input for owner hashing. Includes prompt contents. Never persist
+ * this string or send it across the wire. The owner stores only its SHA-256 digest.
+ */
+export function factoryWorkflowPolicyKey(workflow: FactoryWorkflow | ResolvedProjectWorkflow): string {
+  const id = "id" in workflow ? workflow.id : workflow.workflowId;
+  const revision = "revision" in workflow ? workflow.revision : workflow.baseWorkflow?.revision;
+  return JSON.stringify([id, revision, workflow.steps.map((step) => [
+    step.id, step.kind, step.label, step.badge, step.gate, isStepEnabled(step),
+    step.when, step.text, step.snippetId, step.autoCommitIdleMin, step.resolveFindings, step.fixRounds, step.draft,
+  ])]);
+}
+
+/** Migrate saved overrides in memory. Mandatory gates retain their stable receipt ids. */
+export function normalizeFactoryPrLateSteps(steps: readonly FactoryWorkflowStep[]): FactoryWorkflowStep[] {
+  const template = BUILTIN_FACTORY_WORKFLOWS.find((workflow) => workflow.id === BUILTIN_PR_LATE_WORKFLOW_ID)!;
+  const reserved = new Set(template.steps.map((step) => step.id));
+  const saved = normalizeWorkflowSteps(steps.filter((step) => step.kind !== "land_local"));
+  const { prePr, postPr } = partitionWorkflowStepsByPhase(saved);
+  const extra = prePr.filter((step) => step.kind === "prompt" && !reserved.has(step.id));
+  const result: FactoryWorkflowStep[] = [];
+  for (const required of template.steps) {
+    const custom = saved.find((step) => step.kind === required.kind
+      && (step.kind !== "prompt" || (step.id === required.id && prePr.includes(step))));
+    const step = { ...required };
+    if (custom) {
+      step.label = custom.label;
+      step.badge = custom.badge;
+      if (custom.gate === "pause") step.gate = "pause";
+      if (step.kind === "prompt") {
+        if (custom.snippetId) {
+          step.snippetId = custom.snippetId;
+          // The owner binds the resolved text to this step before planning.
+          if (custom.text === undefined) delete step.text;
+          else step.text = custom.text;
+        } else if (custom.text?.trim()) {
+          step.text = custom.text;
+        }
+      }
+      if (step.kind === "review") {
+        if (custom.resolveFindings === false) step.resolveFindings = false;
+        if (Number.isInteger(custom.fixRounds)) step.fixRounds = Math.min(3, Math.max(1, custom.fixRounds!));
+      }
+      if (step.kind === "open_pr" && factoryOpenPrAuthority(custom) === "auto_ready") step.gate = "auto";
+    }
+    result.push(step);
+    if (step.kind === "prompt") result.push(...extra);
+  }
+  // Never move a prompt that acts on an existing PR into the launch pipeline.
+  const used = new Set(saved.map((step) => step.id));
+  for (const step of postPr) {
+    if (step.kind !== "prompt") continue;
+    let id = step.id;
+    if (reserved.has(id)) {
+      id = "post-" + id;
+      while (used.has(id)) id = "post-" + id;
+      used.add(id);
+    }
+    result.push({ ...step, id });
+  }
+  return result;
+}
 
 const LOCAL_DELIVERY_STEPS: FactoryWorkflowStep[] = [
   { id: "commit", kind: "commit", label: "Commit", gate: "auto" },
@@ -644,7 +844,9 @@ export function resolveEffectiveProjectWorkflow(
   const fallback = localOnly ? BUILTIN_LOCAL_DELIVERY_WORKFLOW_ID : BUILTIN_PR_EARLY_WORKFLOW_ID;
   const base = workflows.find((candidate) => candidate.id === (assignment?.workflowId ?? fallback))
     ?? workflows.find((candidate) => candidate.id === fallback)!;
-  const profileSteps = assignment?.override?.steps.length ? assignment.override.steps : base.steps;
+  const late = !localOnly && base.id === BUILTIN_PR_LATE_WORKFLOW_ID;
+  const profileSteps = assignment?.override?.steps.length ? assignment.override.steps
+    : localOnly && base.id === BUILTIN_PR_LATE_WORKFLOW_ID ? LOCAL_DELIVERY_STEPS : base.steps;
   const ceiling = assignment?.openPrAuthority ?? factoryOpenPrAuthority(profileSteps.find((step) => step.kind === "open_pr"));
   const byDeliveryMode = (input: FactoryWorkflowStep[]) => {
     if (localOnly) {
@@ -655,9 +857,12 @@ export function resolveEffectiveProjectWorkflow(
       }));
       return normalizeWorkflowSteps([requiredSteps[0]!, ...prompts, ...requiredSteps.slice(1)]);
     }
-    return normalizeWorkflowSteps(input.filter((step) => step.kind !== "land_local" && step.kind !== "verify"));
+    return late ? normalizeFactoryPrLateSteps(input)
+      : normalizeWorkflowSteps(input.filter((step) => step.kind !== "land_local"));
   };
-  if (repoWorkflow && repoWorkflow.steps.length > 0) {
+  // A default-branch workflow may restrict PR Late publication. It cannot
+  // replace the mandatory steps or introduce executable prompts.
+  if (!late && repoWorkflow && repoWorkflow.steps.length > 0) {
     const steps = byDeliveryMode(repoWorkflow.steps).map((step) => {
       if (step.kind !== "open_pr") return step;
       const requested = factoryOpenPrAuthority(step);
@@ -673,9 +878,13 @@ export function resolveEffectiveProjectWorkflow(
       libraryChangedSinceOverride: false,
     };
   }
-  const steps = byDeliveryMode(profileSteps).map((step) => step.kind === "open_pr" && assignment?.openPrAuthority
-    ? withFactoryOpenPrAuthority(step, assignment.openPrAuthority)
-    : step);
+  const repoAllowsReady = !repoWorkflow?.steps.length
+    || factoryOpenPrAuthority(repoWorkflow.steps.find((step) => step.kind === "open_pr")) === "auto_ready";
+  const steps = byDeliveryMode(profileSteps).map((step) => {
+    if (step.kind !== "open_pr") return step;
+    if (late) return withFactoryOpenPrAuthority(step, ceiling === "auto_ready" && repoAllowsReady ? "auto_ready" : "ask");
+    return assignment?.openPrAuthority ? withFactoryOpenPrAuthority(step, assignment.openPrAuthority) : step;
+  });
 
   if (assignment?.override && assignment.override.steps.length > 0) {
     return {
@@ -789,6 +998,9 @@ export function isFactoryLocalThread(
 }
 
 export interface LocalPlanThreadInput {
+  workflowId?: string;
+  policyKey?: string;
+  branchReady?: boolean;
   headOid?: string;
   agentRunning: boolean;
   git: FactoryLocalGitSummary;
@@ -817,14 +1029,30 @@ function findDoneRecord(
   return run?.done.find((entry) => entry.stepId === stepId);
 }
 
-function hasResumedGate(
+function pendingWorkflowPause(
+  plan: readonly FactoryPlannedStep[],
+  nextStep: FactoryPlannedStep,
   run: FactoryWorkflowRun | undefined,
-  stepId: string,
   headOid: string | undefined,
-): boolean {
+): FactoryPlannedStep | undefined {
   const head = normalizedOid(headOid);
-  if (!head || !run) return false;
-  return run.resumedGates.some((entry) => entry.stepId === stepId && normalizedOid(entry.headOid) === head);
+  let lastDone: FactoryPlannedStep | undefined;
+  let resumed: Map<string, FactoryWorkflowResumedGate> | undefined;
+  for (const entry of plan) {
+    if (entry === nextStep) break;
+    if (entry.status !== "done") continue;
+    lastDone = entry;
+    // A signed repair can complete investigation and review together on a
+    // new head. Neither receipt is consent to skip an earlier PR Late gate.
+    if (!entry.pauseScope) continue;
+    resumed ??= new Map(run?.resumedGates.map((gate) => [gate.stepId, gate]));
+    const gate = resumed.get(entry.step.id);
+    if (!head || !gate || normalizedOid(gate.headOid) !== head || gate.policyKey !== entry.pauseScope.policyKey
+      || gate.baseOid !== entry.pauseScope.baseOid) return entry;
+  }
+  // Other workflows pause only after the most recent completed step.
+  if (lastDone?.step.gate === "pause" && !lastDone.pauseScope && !(head && run?.resumedGates.some((gate) =>
+    gate.stepId === lastDone.step.id && normalizedOid(gate.headOid) === head && !gate.policyKey))) return lastDone;
 }
 
 /**
@@ -839,14 +1067,18 @@ export function deriveLocalPrePrPlan(
   allSteps: readonly FactoryWorkflowStep[],
   run?: FactoryWorkflowRun,
 ): { plan: FactoryPlannedStep[]; badges: FactoryLocalBadge[] } {
-  const { prePr } = partitionWorkflowStepsByPhase(normalizeWorkflowSteps(allSteps));
+  const local = factoryPrModeOf(allSteps) === "local";
+  const late = !local && (thread.workflowId ?? run?.workflowId) === BUILTIN_PR_LATE_WORKFLOW_ID;
+  const { prePr } = partitionWorkflowStepsByPhase(late ? normalizeFactoryPrLateSteps(allSteps) : normalizeWorkflowSteps(allSteps));
   const enabledSteps = prePr.filter(isStepEnabled);
   const clean = isWorkingTreeClean(thread.git);
   const head = normalizedOid(thread.headOid);
   const ahead = (thread.git.baseAheadCommitCount ?? 0) > 0 || (thread.git.unpushedCommits ?? 0) > 0;
   const behind = thread.git.baseBehindCommitCount ?? (thread.git.isBehindBase ? 1 : 0);
-  const local = factoryPrModeOf(allSteps) === "local";
   const base = normalizedOid(thread.git.baseTipCommit);
+  const failed = run?.failed;
+  const failureApplies = failed && (!late || ((!failed.policyKey || failed.policyKey === thread.policyKey)
+    && (!failed.baseOid || failed.baseOid === base) && (!failed.headOid || failed.headOid === head)));
   const changedFiles = thread.changedFiles ?? thread.git.changedFiles;
   if (local && thread.git.rebaseInProgress) {
     const plan: FactoryPlannedStep[] = enabledSteps.map((step) => step.kind === "rebase" ? {
@@ -859,13 +1091,33 @@ export function deriveLocalPrePrPlan(
   const badges: FactoryLocalBadge[] = [];
   let prevDone = true;
 
+  const records = new Map<string, FactoryWorkflowCompletedStep>();
+  const duplicate = new Set<string>();
+  for (const record of run?.done ?? []) {
+    const id = record.stepId;
+    if (records.has(id)) duplicate.add(id);
+    else records.set(id, record);
+  }
+  const badged = new Set<string>();
   for (const step of enabledSteps) {
-    const doneRecord = findDoneRecord(run, step.id);
+    const doneRecord = records.get(step.id);
+    const proof = doneRecord?.verification;
+    const exact = doneRecord && thread.policyKey && run?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+      && doneRecord.policyKey === thread.policyKey && doneRecord.headOid === head
+      && base && doneRecord.baseOid === base && !duplicate.has(step.id)
+      && (!failureApplies || failed.stepId !== step.id)
+      && (step.kind !== "review" || (doneRecord.reviewId?.trim() && doneRecord.reviewedHeadOid === head
+        && thread.review.status !== "running" && thread.review.open === 0))
+      && (step.kind !== "verify" || (doneRecord.reviewedHeadOid === head
+        && proof?.claimId && proof.signature && proof.commands?.length
+        && proof.commands.every((check) => check.exitCode === 0 && check.outputDigest)));
     const doneAtCurrentHead = Boolean(
-      doneRecord && head && normalizedOid(doneRecord.headOid) === head && clean,
+      doneRecord && head && normalizedOid(doneRecord.headOid) === head && clean
+        && (late ? exact : !doneRecord.policyKey && !doneRecord.verification),
     );
     const badgeLabel = step.badge?.trim() || doneRecord?.badge?.trim();
     if (doneRecord && badgeLabel) {
+      badged.add(step.id);
       badges.push({
         stepId: step.id,
         stepLabel: step.label,
@@ -892,7 +1144,16 @@ export function deriveLocalPrePrPlan(
 
     switch (step.kind) {
       case "commit": {
-        if (local && thread.git.localDeliveryBranchReady === false) {
+        if (late && thread.agentRunning) {
+          status = "running";
+          subLabel = "Waiting for the implementing turn to finish";
+        } else if (late && (!clean || !head || !base || !thread.policyKey || thread.branchReady === false
+          || !(thread.git.baseAheadCommitCount && thread.git.baseAheadCommitCount > 0)
+          || thread.git.rebaseInProgress || thread.git.conflictedFiles?.length)) {
+          status = "blocked";
+          blockedReason = !clean ? "Commit or set aside unfinished edits."
+            : "Wait for a clean work branch with commits ahead of a known base.";
+        } else if (local && thread.git.localDeliveryBranchReady === false) {
           status = "blocked";
           subLabel = "Delivery branch needed";
           blockedReason = "Switch to a delivery branch before committing.";
@@ -918,14 +1179,15 @@ export function deriveLocalPrePrPlan(
         const localReviewClean = thread.review.status === "clean" && clean && Boolean(head && base)
           && normalizedOid(thread.review.reviewedHeadOid) === head
           && (behind > 0 || normalizedOid(thread.review.baseOid) === base);
-        if (local ? localReviewClean : doneAtCurrentHead || reviewCleanAtHead) {
+        if (local ? localReviewClean : doneAtCurrentHead || (!late && reviewCleanAtHead)) {
           status = "done";
           subLabel = "0 open";
         } else if (thread.review.status === "running" || run?.running?.stepId === step.id) {
           status = "running";
           subLabel = "Reviewing";
         } else if (thread.review.status === "open" && thread.review.open > 0) {
-          const outOfRounds = step.resolveFindings === false || thread.review.rounds >= maxRounds;
+          // The launch adapter owns per-review repair counts. The summary counts unrelated reviews too.
+          const outOfRounds = step.resolveFindings === false || (!late && thread.review.rounds >= maxRounds);
           if (outOfRounds) {
             status = "blocked";
             blockedReason = `${thread.review.open} open ${thread.review.open === 1 ? "finding" : "findings"}`;
@@ -934,9 +1196,9 @@ export function deriveLocalPrePrPlan(
             status = "current";
             subLabel = `${thread.review.open} ${thread.review.open === 1 ? "finding" : "findings"}`;
           }
-        } else if (run?.failed?.stepId === step.id && (!head || normalizedOid(run.failed.headOid) === head)) {
+        } else if (failureApplies && failed.stepId === step.id && (!head || normalizedOid(failed.headOid) === head)) {
           status = "blocked";
-          blockedReason = run.failed.reason;
+          blockedReason = failed.reason;
           subLabel = "Review failed";
         } else {
           status = "current";
@@ -951,9 +1213,9 @@ export function deriveLocalPrePrPlan(
         } else if (run?.running?.stepId === step.id) {
           status = "running";
           subLabel = "Verifying";
-        } else if (run?.failed?.stepId === step.id && normalizedOid(run.failed.headOid) === head) {
+        } else if (failureApplies && failed.stepId === step.id && normalizedOid(failed.headOid) === head) {
           status = "blocked";
-          blockedReason = run.failed.reason;
+          blockedReason = failed.reason;
           subLabel = "Verify failed";
         } else {
           subLabel = doneRecord ? "Verification is stale" : "Not run";
@@ -979,9 +1241,9 @@ export function deriveLocalPrePrPlan(
         } else if (run?.running?.stepId === step.id) {
           status = "running";
           subLabel = "Running";
-        } else if (run?.failed?.stepId === step.id && (!head || normalizedOid(run.failed.headOid) === head)) {
+        } else if (failureApplies && failed.stepId === step.id && (!head || normalizedOid(failed.headOid) === head)) {
           status = "blocked";
-          blockedReason = run.failed.reason;
+          blockedReason = failed.reason;
           subLabel = "Step failed";
         } else {
           status = "current";
@@ -997,16 +1259,19 @@ export function deriveLocalPrePrPlan(
         } else if (thread.git.rebaseInProgress || run?.running?.stepId === step.id) {
           status = "running";
           subLabel = "Rebasing";
-        } else if (behind === 0) {
+        } else if (late && doneAtCurrentHead) {
+          status = "done";
+          subLabel = "Base refreshed";
+        } else if (!late && behind === 0) {
           status = "skipped";
           subLabel = "Up to date";
-        } else if (run?.failed?.stepId === step.id && (!head || normalizedOid(run.failed.headOid) === head)) {
+        } else if (failureApplies && failed.stepId === step.id && (!head || normalizedOid(failed.headOid) === head)) {
           status = "blocked";
-          blockedReason = run.failed.reason;
+          blockedReason = failed.reason;
           subLabel = "Conflicts";
         } else {
           status = "current";
-          subLabel = `↓${behind} behind`;
+          subLabel = behind > 0 ? `↓${behind} behind` : "Refresh base";
         }
         break;
       }
@@ -1014,9 +1279,9 @@ export function deriveLocalPrePrPlan(
         if (run?.running?.stepId === step.id) {
           status = "running";
           subLabel = "Opening PR";
-        } else if (run?.failed?.stepId === step.id && (!head || normalizedOid(run.failed.headOid) === head)) {
+        } else if (failureApplies && failed.stepId === step.id && (!head || normalizedOid(failed.headOid) === head)) {
           status = "blocked";
-          blockedReason = run.failed.reason;
+          blockedReason = failed.reason;
           subLabel = "Push failed";
         } else {
           status = "current";
@@ -1030,10 +1295,10 @@ export function deriveLocalPrePrPlan(
       ? { label: badgeLabel, stale: false, headOid: doneRecord?.headOid ?? head! }
       : undefined;
 
-    if (status === "current" && run?.failed?.stepId === step.id && normalizedOid(run.failed.headOid) === head) {
+    if (status === "current" && failureApplies && failed.stepId === step.id && normalizedOid(failed.headOid) === head) {
       status = "blocked";
       subLabel = `${step.label} failed`;
-      blockedReason = run.failed.reason;
+      blockedReason = failed.reason;
     }
     plan.push({
       step,
@@ -1042,6 +1307,8 @@ export function deriveLocalPrePrPlan(
       ...(subLabel ? { subLabel } : {}),
       ...(blockedReason ? { blockedReason } : {}),
       ...(doneRecord && !doneAtCurrentHead ? { stale: true } : {}),
+      ...(late && status === "done" && step.gate === "pause" && base && thread.policyKey
+        ? { pauseScope: { baseOid: base, policyKey: thread.policyKey } } : {}),
       ...(badgeApplied ? { badgeApplied } : {}),
     });
 
@@ -1052,7 +1319,7 @@ export function deriveLocalPrePrPlan(
 
   // Ensure badges for a review that passed via ThreadReview without a run record also appear.
   for (const planned of plan) {
-    if (planned.badgeApplied && !badges.some((b) => b.stepId === planned.step.id)) {
+    if (planned.badgeApplied && !badged.has(planned.step.id)) {
       badges.push({
         stepId: planned.step.id,
         stepLabel: planned.step.label,
@@ -1319,31 +1586,18 @@ export function disposeLocalThread(params: {
   const isSemiAuto = autopilotMode === "semi_auto" || autopilotMode === "enforce";
   const isHeld = Boolean(run?.heldUntil && run.heldUntil > now);
 
-  // 3. Check if the last done step before `nextStep` has a `pause` gate unresumed for this head.
-  const nextIndex = plan.indexOf(nextStep);
-  let lastDoneBefore: FactoryPlannedStep | undefined;
-  for (let i = nextIndex - 1; i >= 0; i--) {
-    if (plan[i]!.status === "done") {
-      lastDoneBefore = plan[i];
-      break;
-    }
-  }
-  if (
-    isSemiAuto
-    && !isHeld
-    && lastDoneBefore
-    && lastDoneBefore.step.gate === "pause"
-    && !hasResumedGate(run, lastDoneBefore.step.id, headOid)
-  ) {
+  // 3. Require consent for the current range before starting another step.
+  const pausedAfter = isSemiAuto && !isHeld ? pendingWorkflowPause(plan, nextStep, run, headOid) : undefined;
+  if (pausedAfter) {
     return {
       lane: "needs_you",
       reasonRank: 2,
       pill: "Paused",
       pillKind: "paused",
-      reasonLine: `Paused after ${lastDoneBefore.step.label} · next: ${nextStep.step.label}`,
+      reasonLine: `Paused after ${pausedAfter.step.label} · next: ${nextStep.step.label}`,
       auto: false,
       nextStep,
-      pausedAfter: lastDoneBefore,
+      pausedAfter,
     };
   }
 
@@ -1434,7 +1688,7 @@ export function carryBadgesAcrossRebase(
     if (!oldPatchIds[i] || oldPatchIds[i] !== newPatchIds[i]) return [...done];
   }
   return done.map((entry) =>
-    normalizedOid(entry.headOid) === oldHead
+    !entry.policyKey && normalizedOid(entry.headOid) === oldHead
       ? { ...entry, headOid: newHead, patchIds: [...newPatchIds] }
       : entry,
   );

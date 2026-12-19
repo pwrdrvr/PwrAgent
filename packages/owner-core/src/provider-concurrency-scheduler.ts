@@ -51,6 +51,7 @@ export type ProviderConcurrencyAction =
       type: "mark_in_flight";
       provider: AppServerBackendKind;
       threadKey: string;
+      replaceThreadKey?: string;
     }
   | {
       type: "request_slot";
@@ -380,10 +381,17 @@ export function transitionProviderConcurrencyState(
 
     case "mark_in_flight": {
       const current = state.inFlightByProvider.get(action.provider);
-      if (current?.has(action.threadKey)) {
+      // Bind a provisional worker slot atomically. A release followed by
+      // reacquisition could admit another waiter in the middle.
+      if (action.replaceThreadKey !== undefined) {
+        if (!current?.has(action.replaceThreadKey) || current.has(action.threadKey)) {
+          throw Error("Provider reservation cannot be transferred.");
+        }
+      } else if (current?.has(action.threadKey)) {
         return { state, admitted: [], changedProviders: [] };
       }
       const nextSet = new Set(current);
+      if (action.replaceThreadKey !== undefined) nextSet.delete(action.replaceThreadKey);
       nextSet.add(action.threadKey);
       return {
         state: {
@@ -680,8 +688,8 @@ export class ProviderConcurrencyScheduler {
     return this.dispatch({ type: "sync_caps", policies }).admitted;
   }
 
-  markInFlight(provider: AppServerBackendKind, threadKey: string): void {
-    this.dispatch({ type: "mark_in_flight", provider, threadKey });
+  markInFlight(provider: AppServerBackendKind, threadKey: string, replaceThreadKey?: string): void {
+    this.dispatch({ type: "mark_in_flight", provider, threadKey, replaceThreadKey });
   }
 
   requestSlot(params: {

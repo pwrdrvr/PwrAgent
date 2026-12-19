@@ -252,6 +252,8 @@ import {
   type JsonRpcObserverDiagnostics,
   type JsonRpcObserverEvent,
 } from "@pwrdrvr/agent-transport";
+import { ModelStartRefused } from "../ordered-model-dispatch";
+import { CodexStartRefusals } from "./start-refusals";
 import { withAgentSetupVariablePolicy } from "../agent-setup-variables";
 import {
   isCodexReviewPromptText,
@@ -9245,9 +9247,11 @@ export class CodexAppServerClient {
       },
       onUnexpectedExit: (exit) => this.handleUnexpectedExit(exit),
     });
+    const refusals = new CodexStartRefusals(extractRequestMetadata);
     const diagnosticsObserver = createCodexObserverWithConfigReadRedaction(options.connectionObserver);
     const observer: JsonRpcObserver = {
       onMessage: (event) => {
+        refusals.observe(event);
         // Read the lifecycle evidence in wire order, before an async diagnostic
         // observer can let the resume response overtake the unload notification.
         if (this.factorySessionReloads.size && event.direction === "inbound"
@@ -9307,7 +9311,10 @@ export class CodexAppServerClient {
           }
           effective = this.withSupportedPersistentEffort(prepared);
         }
-        const result = await requestBeforeSubscriptionTracking(method, effective, timeoutMs, diagnostics);
+        const starting = method === "turn/start" && extractRequestMetadata(effective).threadId;
+        const result = starting
+          ? await refusals.submit(starting, diagnostics, tag => requestBeforeSubscriptionTracking(method, effective, timeoutMs, tag))
+          : await requestBeforeSubscriptionTracking(method, effective, timeoutMs, diagnostics);
         this.observeThreadSubscription(method, prepared, result);
         return result;
       } catch (error) {
@@ -14498,6 +14505,7 @@ export class CodexAppServerClient {
           : {}),
       };
     } catch (error) {
+      if (params.requireExactModel && params.disableExecution && error instanceof ModelStartRefused) throw error;
       return {
         status: "failed",
         reason: error instanceof Error ? error.message : String(error),

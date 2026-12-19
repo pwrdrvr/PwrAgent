@@ -1478,6 +1478,29 @@ async function disposeAppServerIpcHandlers(): Promise<void> {
 }
 
 describe("app server ipc", () => {
+  it("releases Scripts results only to the same local main frame", async () => {
+    registerAppServerIpcHandlers();
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const handler = handlers.get("app-server:script-workbench")!;
+    const sender = { id: 44, mainFrame: {} };
+    const request = { op: "list", actor: { backend: "codex", threadId: "local" } };
+    const read = vi.spyOn(appServerService, "scriptWorkbench").mockResolvedValue({ op: "list", items: [] });
+    try {
+      for (const id of [999, 45]) {
+        await expect(handler({ sender: { ...sender, id }, senderFrame: sender.mainFrame }, request)).rejects.toThrow("local main");
+      }
+      await expect(handler({ sender, senderFrame: {} }, request)).rejects.toThrow("local main");
+      expect(read).not.toHaveBeenCalled();
+      await expect(handler({ sender, senderFrame: sender.mainFrame }, request)).resolves.toEqual({ op: "list", items: [] });
+      expect(read).toHaveBeenCalledWith(request);
+      const pending = handler({ sender, senderFrame: sender.mainFrame }, request);
+      sender.mainFrame = {};
+      await expect(pending).rejects.toThrow("window changed");
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   it("binds collection.read to the federation window's owner", async () => {
     registerAppServerIpcHandlers();
     const request = { collection_id: Pwf3CollectionId.THREAD_LIST, scope_params: null, page_limit: 12 };

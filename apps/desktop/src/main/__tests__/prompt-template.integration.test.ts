@@ -59,7 +59,7 @@ it("keeps the original rendered bytes across Desktop commands, MCP, QuickJS and 
   const second = await mcp("upsert", { name, body, scope: "global", expectedVersion: first.version, reason: "Add facts" });
   const receipt = { digest, selections: [
     { key: name, scope: "global", version: second.version },
-    { key: "facts", scope: "repository", version: fragment.version },
+    { key: "facts", scope: "repository", version: fragment.version, project },
   ] };
   const desktop = await promptCommand(owner().asOperator(), "full-access", "preview", { name, vars });
   expect(desktop).toMatchObject({ text: expected, receipt });

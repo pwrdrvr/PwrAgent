@@ -1182,6 +1182,8 @@ export type RemoveMcpConnectionRequest = {
  * discards the cache first.
  */
 export type ListMcpConnectionToolsRequest = {
+  /** Fresh definitions only. Skip Settings probes, caches and discovery writes. */
+  scriptCatalogOnly?: boolean;
   connectionId: McpConnectionId;
   refresh?: boolean;
   /**
@@ -1241,6 +1243,8 @@ export type McpConnectionAccess =
   };
 
 export type ListMcpConnectionToolsResponse = {
+  /** Durable script pins. An older broker may supply only tool names. */
+  scriptPins?: { toolName: string; schemaRevision: string }[];
   connectionId: McpConnectionId;
   /** Tool names, in the order the server listed them. */
   tools: string[];

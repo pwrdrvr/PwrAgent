@@ -12,6 +12,8 @@ export type ScriptCaller = {
   parentRunId?: string;
   nested?(args: ScriptData, parentRunId: string, signal: AbortSignal): Promise<unknown>;
   workflow?: boolean;
+  /** A prior execution within this workflow step already admitted an inference. */
+  workflowInferenceUsed?: boolean;
   /** Absolute usage for this step. Reserve on admission and replace with measured spend. */
   reportSpend?(usage: { estimatedMicros: number; measuredMicros: number; promptCacheSavedMicros?: number; tokens: number }): void;
   decisionsAvailable?(): boolean | Promise<boolean>;
@@ -19,7 +21,8 @@ export type ScriptCaller = {
   tool(name: string, args: ScriptData, signal: AbortSignal): Promise<unknown>;
   decision(args: ScriptData, signal: AbortSignal): Promise<unknown>;
   select?(spec: ScriptData, signal: AbortSignal): Promise<unknown>;
-  prompt(spec: ScriptPrompt, signal: AbortSignal, remainingMs: number, admit?: () => void): Promise<string>;
+  /** An owner-attested refusal before prompt submission releases the reservation. */
+  prompt(spec: ScriptPrompt, signal: AbortSignal, remainingMs: number, admit?: () => void | (() => void)): Promise<string>;
 };
 
 export function scriptScope(project: string, slug: string): string {

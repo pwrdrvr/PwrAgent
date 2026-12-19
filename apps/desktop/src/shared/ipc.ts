@@ -1206,6 +1206,7 @@ export const NAVIGATION_MARK_DIRECTORY_SEEN_CHANNEL = "navigation:mark-directory
 
 export const NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL = "navigation:release-attention-view";
 
+export const SCRIPT_WORKBENCH_CHANNEL = "app-server:script-workbench";
 export const WORKFLOW_CHANNEL = "app-server:workflow";
 export const DREAMING_CHANNEL = "usage-activity:dreaming";
 export const DREAMING_SCHEDULE_CHANNEL = "usage-activity:dreamingSchedule";
@@ -1235,6 +1236,7 @@ export const FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL = "factory:takeSettingsRestor
 /** Main → an already-open Factory window: a Settings place is ready to take (raising a window fires no focus event). */
 export const FACTORY_SETTINGS_RESTORE_READY_CHANNEL = "factory:settingsRestoreReady";
 export const FACTORY_PROJECTS_CHANNEL = "factory:projects";
+export const FACTORY_READ_STAGE_HISTORY_CHANNEL = "factory:readStageHistory";
 export const FACTORY_OPEN_THREAD_CHANNEL = "factory:openThread";
 export const FACTORY_UI_COMMAND_CHANNEL = "factory:uiCommand";
 export const FACTORY_UI_COMMAND_RESULT_CHANNEL = "factory:uiCommandResult";
@@ -1287,6 +1289,7 @@ export const FACTORY_ADVANCE_LOCAL_STEP_CHANNEL = "factory:advanceLocalStep";
 export const FACTORY_OPEN_LOCAL_PR_CHANNEL = "factory:openLocalPullRequest";
 export const FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL = "factory:controlThreadContinuation";
 export const FACTORY_LIST_PROJECT_SKILLS_CHANNEL = "factory:listProjectSkills";
+export const FACTORY_PROJECT_SETUP_CHANNEL = "factory:projectSetup";
 export const FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL = "factory:readWorkflowLibrary";
 export const FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL = "factory:saveWorkflowLibrary";
 export const FACTORY_READ_FEDERATION_POLICIES_CHANNEL = "factory:readFederationPolicies";

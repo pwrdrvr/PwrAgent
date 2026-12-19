@@ -168,7 +168,7 @@ import {
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../shared/ipc";
 import {
   FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL, FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL,
-  FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL,
+  FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_READ_STAGE_HISTORY_CHANNEL,
   FACTORY_MERGE_PR_CHANNEL,
   FACTORY_LIST_SNOOZES_CHANNEL,
   FACTORY_SNOOZE_PR_CHANNEL,
@@ -178,10 +178,11 @@ import {
   FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
   FACTORY_OPEN_SETTINGS_CHANNEL, FACTORY_READ_SETTINGS_RETURN_CHANNEL,
   FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
+  SCRIPT_WORKBENCH_CHANNEL,
   WORKFLOW_CHANNEL, DREAMING_CHANNEL, DREAMING_SCHEDULE_CHANNEL, AUTOMATION_SAVINGS_CHANNEL, FACTORY_UI_COMMAND_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
   FACTORY_READ_LOCAL_ITEMS_CHANNEL, FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
-  FACTORY_LIST_PROJECT_SKILLS_CHANNEL, FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL, FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
+  FACTORY_LIST_PROJECT_SKILLS_CHANNEL, FACTORY_PROJECT_SETUP_CHANNEL, FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL, FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_READ_FEDERATION_POLICIES_CHANNEL, FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, FACTORY_SET_REFINERY_HOST_CHANNEL,
 } from "../shared/ipc";
 import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
@@ -196,6 +197,8 @@ import type {
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
+  FactoryProjectSetupRequest,
+  FactoryProjectSetupSnapshot,
   FactoryListProjectSkillsRequestPayload,
   FactoryLocalItem,
   FactoryOpenLocalPrRequestPayload,
@@ -3266,6 +3269,8 @@ const desktopApi = Object.freeze({
       APP_SERVER_READ_THREAD_CHANNEL,
       request,
     ),
+  scriptWorkbench: (request: import("@pwragent/shared/script-workbench").ScriptWorkbenchRequest) =>
+    ipcRenderer.invoke(SCRIPT_WORKBENCH_CHANNEL, request),
   workflow: async (request: import("@pwragent/shared/workflow-setup").WorkflowDesktopRequest) => await ipcRenderer.invoke(WORKFLOW_CHANNEL, request),
   dreaming: async (request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
     await ipcRenderer.invoke(DREAMING_CHANNEL, request),
@@ -3307,6 +3312,8 @@ const desktopApi = Object.freeze({
     ipcRenderer.invoke(FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL, request),
   listFactoryProjectSkills: (request: FactoryListProjectSkillsRequestPayload): Promise<FactoryProjectSkillsResponse> =>
     ipcRenderer.invoke(FACTORY_LIST_PROJECT_SKILLS_CHANNEL, request),
+  factoryProjectSetup: (request: FactoryProjectSetupRequest): Promise<FactoryProjectSetupSnapshot> =>
+    ipcRenderer.invoke(FACTORY_PROJECT_SETUP_CHANNEL, request),
   readFactoryWorkflowLibrary: (): Promise<FactoryWorkflowLibrarySnapshot> =>
     ipcRenderer.invoke(FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL),
   saveFactoryWorkflowLibrary: (library: FactoryWorkflowLibrarySnapshot): Promise<FactoryWorkflowLibrarySnapshot> =>
@@ -3345,6 +3352,8 @@ const desktopApi = Object.freeze({
     };
   },
   listFactoryProjects: (): Promise<FactoryProjectOption[]> => ipcRenderer.invoke(FACTORY_PROJECTS_CHANNEL),
+  readFactoryStageHistory: (reference: string): Promise<import("@pwragent/shared/factory-workflow").FactoryWorkflowRun | undefined> =>
+    ipcRenderer.invoke(FACTORY_READ_STAGE_HISTORY_CHANNEL, reference),
   openFactoryThread: (reference: string): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_THREAD_CHANNEL, reference),
   onFactoryUiCommand: (
     callback: (command: import("@pwragent/shared/contracts/factory-tools").FactoryUiCommand) => void,

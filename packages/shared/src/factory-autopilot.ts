@@ -483,7 +483,41 @@ export type FactoryConditionalMergeStatus =
   | "aborted"
   | "cancelled";
 
+/** Owner-assessed evidence. A hold never confers a band or merge authority. */
+export interface FactoryMergeAssessment {
+  status: "assessed" | "hold";
+  headOid: string;
+  baseOid: string;
+  band?: FactoryRiskBand;
+  reason: string;
+  protectedPaths: string[];
+  files: Array<{ path: string; previousPath?: string; additions: number; deletions: number }>;
+  additions?: number;
+  deletions?: number;
+  intent?: string;
+  tests: string[];
+  reviews: string[];
+  provider?: string;
+  model?: string;
+  fallback?: string;
+  spendUsd?: number;
+  routeReason?: string;
+  reservedUsd?: number;
+  spendStatus?: "estimated" | "unavailable";
+  diffSha256?: string;
+}
+
 export interface FactoryConditionalMergeGate {
+  publication?: boolean;
+  /** Immutable publication identity, separate from the last observed base. */
+  publishedBaseOid?: string;
+  reviewedHeadOid?: string;
+  recommendation?: "hold" | "merge" | "human_review";
+  assessment?: FactoryMergeAssessment;
+  riskBand?: FactoryRiskBand;
+  requiredHumanSeats?: number;
+  filledHumanSeats?: number;
+  baseOid?: string;
   id: string;
   projectKey: string;
   repository: string;

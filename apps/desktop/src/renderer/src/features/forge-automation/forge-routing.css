@@ -1,0 +1,25 @@
+.forge-routing {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  margin-block: 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.forge-routing strong { color: var(--text-primary); }
+.forge-routing code { font: inherit; font-family: var(--font-mono); }
+.forge-routing__line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.forge-routing__line > :first-child { flex: 1 1 160px; min-width: 0; }
+.forge-routing .settings-select { max-width: 100%; min-width: 0; }
+.forge-routing .button { width: fit-content; font-size: 12px; }
+.forge-routing .button[aria-disabled="true"] { cursor: default; color: var(--text-muted); }
+.forge-route { border-top: 1px solid var(--border-subtle); }
+.forge-route > summary { cursor: pointer; padding: 6px 0; outline-offset: -2px; }
+.forge-route > summary:hover { background: var(--bg-panel-hover); }
+.forge-route__action { margin-inline-start: 10px; color: var(--text-secondary); }
+.forge-route__detail, .forge-route__warning { display: block; padding-inline-start: 14px; }
+.forge-route__warning { color: var(--danger-text); }
+.forge-route__checks { display: grid; gap: 5px; padding: 2px 0 8px 14px; }

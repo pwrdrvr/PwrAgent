@@ -314,7 +314,12 @@ export class DesktopAutomationService {
 
   start(): void {
     if (this.shuttingDown) return;
-    if (this.options.scripts) this.options.registry.scriptHandler = this.options.scripts.handle;
+    if (this.options.scripts) {
+      this.options.registry.scriptHandler = this.options.scripts.handle;
+      void this.options.scripts.startServices?.().catch(() => {
+        automationServiceLog.warn("Local script API listener unavailable");
+      });
+    }
     this.options.registry.setAutomationInspectionHandler?.(async (request) => {
       const agent = await this.options.registry.getThreadAgentMetadata({
         backend: request.context.backend,
@@ -487,6 +492,7 @@ export class DesktopAutomationService {
     }
     this.flushPendingRunTranscriptEvents();
     this.flushPendingRunUsage();
+    this.options.scripts?.stopServices?.();
     if (this.options.scripts) this.options.registry.scriptHandler = undefined;
     this.options.registry.setAutomationInspectionHandler?.(null);
   }

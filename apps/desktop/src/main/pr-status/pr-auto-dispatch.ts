@@ -110,6 +110,11 @@ export type MergeConflictDispatch = Identity & {
   baseSha: string;
   canAdmit: () => Promise<boolean>;
   isIdle: () => boolean;
+  recovery?: {
+    decide(definition: Record<string, unknown>, input: unknown, signal: AbortSignal): Promise<{ answers: unknown }>;
+    admitTurn(model: string, backend: AppServerBackendKind, fallback?: boolean): Promise<void>;
+    verify: (path: string, candidate: string, signal?: AbortSignal) => Promise<void>;
+  };
 };
 
 type MergeConflictWorkflow = {
@@ -148,6 +153,10 @@ export class PrAutoDispatchCoordinator {
     private readonly options: {
       store: PrAutoDispatchStorage;
       mergeConflictWorkflow?: MergeConflictWorkflow;
+      // The operator-selected recovery path consumes the same election, budget
+      // and lease as Auto-fix. A stop must never fall through to another wake.
+      recovery?: (owner: Identity, pr: PrSummary) =>
+        ((canAdmit: () => Promise<boolean>, claimWorkspace: () => Promise<boolean>) => Promise<string | undefined>) | undefined;
       // Resolve only on the winning thread. A bound CI workflow replaces the
       // wake for this incident. Its own isolated workers acquire provider slots.
       ciWorkflow?: (owner: Identity, pr: PrSummary) =>
@@ -659,10 +668,10 @@ export class PrAutoDispatchCoordinator {
     if (this.closed || !stillEligible()) return;
     // Workflow child turns acquire their own provider slots. Holding a slot
     // for the parent while waiting for those turns can deadlock a cap of one.
-    const ciWorkflow = currentPr && currentPr.mergeState !== "conflicting"
-      && currentEvent.eventKinds.includes("ci-failure")
+    const recovery = currentPr && this.options.recovery?.(identity, currentPr);
+    const ciWorkflow = !recovery && currentPr && allowsCiWorkflow(currentPr, currentEvent.eventKinds)
       ? this.options.ciWorkflow?.(identity, currentPr) : undefined;
-    const background = Boolean(currentEvent.conflict || ciWorkflow);
+    const background = Boolean(recovery || currentEvent.conflict || ciWorkflow);
     if (!background && this.options.providerConcurrency && !ownsSlot) {
       const slot = this.options.providerConcurrency.requestSlot({
         id: waitId,
@@ -817,7 +826,7 @@ export class PrAutoDispatchCoordinator {
     };
     const stopLeaseHeartbeat = this.startLeaseHeartbeat(identity, fingerprint, () => { leaseLost = true; });
     let submission: Awaited<ReturnType<PrAutoDispatchRegistry["submitTurnIfIdle"]>>
-      | { status: "silent"; receipt: string };
+      | { status: "silent"; receipt: string; warning?: boolean };
     let conflictFailure = begin.record.conflictFailure;
     try {
       const wakeOwner = () => this.options.registry.submitTurnIfIdle({
@@ -855,7 +864,22 @@ export class PrAutoDispatchCoordinator {
         },
       });
       const workflow = this.options.mergeConflictWorkflow;
-      if (ciWorkflow) {
+      const claimWorkspace = async () => {
+        if (!currentPr || !await canAdmit()) return false;
+        const workspace = JSON.stringify([currentEvent.prKey.split("#")[0], normalizeBranch(currentPr.headRefName)]);
+        return this.options.store.claimMergeConflictWorkflow({
+          ...identity, fingerprint, ownerId: this.ownerId, workspace,
+        });
+      };
+      if (recovery) {
+        if (begin.record.conflictWorkspace || conflictFailure) {
+          submission = { status: "silent", warning: true, receipt: conflictFailure
+            ?? "Interrupted conflict publication. Inspect workflow runs and remote head before taking action." };
+        } else {
+          const receipt = await recovery(canAdmit, claimWorkspace);
+          submission = receipt ? { status: "silent", receipt } : { status: "busy" };
+        }
+      } else if (ciWorkflow) {
         const receipt = await ciWorkflow(canAdmit);
         submission = receipt ? { status: "silent", receipt } : { status: "busy" };
       } else if (!currentEvent.conflict || !workflow || conflictFailure) {
@@ -865,26 +889,19 @@ export class PrAutoDispatchCoordinator {
         // expired heartbeat cannot prove a push failed, so never run it again.
         conflictFailure = "The previous workflow was interrupted and its push outcome is unknown. Inspect workflow runs and the remote head before taking action.";
         submission = await wakeOwner();
-      } else if (!currentPr || !await canAdmit()) {
+      } else if (!currentPr) {
         submission = { status: "busy" };
       } else {
         const branch = normalizeBranch(currentPr.headRefName);
-        const workspace = JSON.stringify([currentEvent.prKey.split("#")[0], branch]);
-        const claimed = await this.options.store.claimMergeConflictWorkflow({
-          ...identity, fingerprint, ownerId: this.ownerId, workspace,
-        });
+        const claimed = await claimWorkspace();
         if (!claimed) {
           submission = { status: "busy" };
         } else {
           const { baseRefName, baseSha } = currentEvent.conflict;
           try {
             const cwd = await workflow.directory(identity);
-            if (!cwd || !branch || !baseRefName || !baseSha) {
-              throw new Error("Missing workspace, PR branch or verified base tip. No rebase attempted.");
-            }
-            if (isForkConflict(currentPr, currentEvent.prKey)) {
-              throw new Error("Fork PR requires manual resolution. No rebase attempted.");
-            }
+            const blocked = conflictPrerequisite(currentPr, currentEvent.prKey, cwd, branch, baseRefName, baseSha);
+            if (blocked || !cwd) throw new Error(blocked);
             const receipt = await workflow.run({
               ...identity, prKey: currentEvent.prKey, prNumber: currentPr.number,
               headSha: currentEvent.headSha, cwd, branch, baseRefName, baseSha,
@@ -951,7 +968,7 @@ export class PrAutoDispatchCoordinator {
       status: "dispatched",
       now: this.now(),
     });
-    if (submission.status === "silent") activity(submission.receipt, "ok");
+    if (submission.status === "silent") activity(submission.receipt, submission.warning ? "warning" : "ok");
     else activity(`Repair started (attempt ${begin.attemptCount}/${MAX_PR_AUTO_DISPATCH_ATTEMPTS_PER_INCIDENT})`, "active");
     if (completion?.budget.paused) {
       await this.notifyBudgetStatus(completion.budget);
@@ -1208,12 +1225,25 @@ export function buildPrRepositoryKey(
 
 export { pullRequestMatchesRepositoryKey } from "@pwragent/shared/contracts/navigation";
 
+export function allowsCiWorkflow(pr: PrSummary, kinds: readonly ThreadPrAutoDispatchEventKind[]) {
+  return pr.mergeState !== "conflicting" && kinds.includes("ci-failure");
+}
+
+export function conflictPrerequisite(
+  pr: PrSummary, prKey: string, cwd: string | undefined, branch: string, baseRefName: string, baseSha: string,
+) {
+  if (!cwd || !branch || !baseRefName || !baseSha) {
+    return "Missing workspace, PR branch or verified base tip. No rebase attempted.";
+  }
+  if (isForkConflict(pr, prKey)) return "Fork PR requires manual resolution. No rebase attempted.";
+}
+
 function isForkConflict(pr: PrSummary, prKey: string): boolean {
   const source = resolvePullRequestIdentity(pr).sourceRepository;
   return Boolean(source && buildPrRepositoryKey(source.provider, source.org, source.repo) !== prKey.split("#")[0]);
 }
 
-function normalizeBranch(ref: string | undefined): string {
+export function normalizeBranch(ref: string | undefined): string {
   return ref?.trim().replace(/^refs\/heads\//, "") ?? "";
 }
 

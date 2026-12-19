@@ -45,6 +45,7 @@ export class ForgePrToolService {
     clients: Record<ForgeRepository["provider"], ProviderClient>;
     defaultMergeMethod: ForgePrToolContext["defaultMergeMethod"];
     assertCanMerge?: ForgePrToolContext["assertCanMerge"];
+    prepareCreate?: ForgePrToolContext["prepareCreate"];
   }) {}
 
   /** The repository a call would act in. Used before an approval prompt, so the card can name it. */
@@ -131,6 +132,7 @@ export class ForgePrToolService {
     }
     const stackCatalogs = stackEvidence?.flatMap((catalog) => catalog.status === "ok" ? [catalog.catalog] : []);
     return await this.options.clients[repository.provider].execute(operation, args, {
+      prepareCreate: this.options.prepareCreate,
       repository, branch: scope.branch, directories: scope.directories, attached,
       privateRoots: scope.privateRoots, defaultMergeMethod: this.options.defaultMergeMethod, assertCanMerge: this.options.assertCanMerge, stackCatalogs, signal,
     });

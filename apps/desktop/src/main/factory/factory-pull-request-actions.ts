@@ -15,10 +15,12 @@ import { fetchGithubPrLiveSnapshot, type GithubRequestFn } from "./factory-autop
 export function mergeFactoryGithubHead(
   prUrl: string, expectedHeadSha: string, method: NonNullable<FactoryMergeRequest["method"]>,
   assertCanMerge?: (url: string) => void,
+  beforeConditionalMerge?: (url: string) => Promise<void>,
 ) {
   return new GithubPrFetcher().mergePullRequest({
     pullRequest: prUrl, method, expectedHeadSha, checkStackOrder: true,
     assertCanMerge,
+    beforeConditionalMerge,
   });
 }
 

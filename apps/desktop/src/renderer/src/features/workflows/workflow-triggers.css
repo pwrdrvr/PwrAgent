@@ -1,0 +1,13 @@
+.wf-incoming { margin-top: 16px; border-top: 1px solid var(--border-subtle); }
+.wf-incoming h4 { margin: 12px 0 6px; font-size: 13px; }
+.wf-incoming code { font-family: var(--font-mono); }
+.wf-incoming .wf-tools > * { min-width: 0; max-width: 100%; }
+.wf-incoming .wf-tools strong { color: var(--text-primary); }
+.wf-rule, .wf-example { border-bottom: 1px solid var(--border-subtle); padding: 4px 0; }
+.wf-rule > fieldset { min-width: 0; padding: 0 12px 8px; margin: 0; border: 0; border-inline-start: 2px solid var(--border-strong); }
+.wf-rule > fieldset > legend { padding: 0; font-size: 12px; color: var(--text-secondary); }
+.wf-event-input { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
+.wf-event-input > * { min-width: 0; max-width: 100%; }
+.wf-event-input > input, .wf-event-input > label { flex: 1 1 150px; }
+.wf-incoming summary { color: var(--text-secondary); }
+.wf-incoming [aria-expanded="true"] { border-color: var(--accent-border); }

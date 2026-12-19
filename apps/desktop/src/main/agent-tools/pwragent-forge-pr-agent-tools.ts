@@ -16,8 +16,8 @@ import {
 } from "../pr-status/forge-pr-tool-contract";
 import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
 import type { ForgePrToolPreparedCall } from "../pr-status/forge-pr-tool-service";
-import { agentToolFailure, agentToolSuccess, type AgentToolCallContext, type AgentToolDefinition } from "./agent-tool-definition";
-import { buildForgeReadToolDefinitions, type ForgeReadHandler } from "./pwragent-forge-agent-tools";
+import { agentToolSuccess, type AgentToolCallContext, type AgentToolDefinition } from "./agent-tool-definition";
+import { buildForgeReadToolDefinitions, forgeToolFailure, type ForgeReadHandler } from "./pwragent-forge-agent-tools";
 
 export type ForgePrToolHandler = (operation: ForgePrToolOperation, args: ForgePrToolArgs, context: AgentToolCallContext) => Promise<unknown>;
 /**
@@ -158,10 +158,8 @@ export function buildForgePrToolDefinitions(handler?: ForgePrToolHandler): Agent
           context.signal?.throwIfAborted();
           return agentToolSuccess(await handler(operation, args, context));
         } catch (error) {
-          return agentToolFailure({
-            code: error instanceof ForgeReadError ? error.code : context.signal?.aborted ? "cancelled" : "provider_error",
-            message: error instanceof ForgeReadError ? error.message : "Forge request failed. Check the gh or glab login, repository access and connectivity.",
-          });
+          return forgeToolFailure(error, context,
+            "Forge request failed. Check the gh or glab login, repository access and connectivity.");
         }
       },
     };
