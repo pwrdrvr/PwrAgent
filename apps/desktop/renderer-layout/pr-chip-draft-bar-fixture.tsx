@@ -1,3 +1,4 @@
+import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
@@ -71,7 +72,34 @@ const DRAFT_PR: PrSummary = {
 
 const root = createRoot(document.getElementById("root")!);
 
+const preference = Promise.withResolvers<{ fallback: "squash" }>();
 const prChipDraftBar = {
+  renderOpenPullRequest(held: boolean) {
+    const api = {
+      readThreadPullRequestMerge: () => preference.promise,
+      manageThreadDependencies: async () => ({
+        dependencies: [],
+        mergeHolds: held ? [{ conditions: [{ when: "marked_done", subject: "Catalog validation ".repeat(12) }] }] : [],
+      }),
+      onAgentEvent: () => () => {},
+    } as unknown as DesktopApi;
+    flushSync(() => root.render(
+      <div style={{ padding: 24 }}>
+        <PrChip
+          pr={{ ...DRAFT_PR, title: "Catalog import", reviewState: "ready_for_review", allowedMergeMethods: ["squash", "rebase"] }}
+          showRepoPrefix
+          onOpen={() => undefined}
+          cardActions
+          cardPlacement="inline"
+          merge={{ thread: { backend: "codex", threadId: "catalog" }, service: { api, merge: async () => false } }}
+        />
+        <p>Following message</p>
+      </div>,
+    ));
+  },
+  finishLookup() {
+    preference.resolve({ fallback: "squash" });
+  },
   render(options: { editorTextSize: "xs" | "sm" | "md" | "lg" | "xl" }) {
     document.documentElement.dataset.theme = "dark";
     if (options.editorTextSize === "md") {

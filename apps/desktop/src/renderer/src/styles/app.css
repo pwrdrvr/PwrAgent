@@ -11203,12 +11203,32 @@ button.stack-display__thread,
    where the confirm button takes the pill's place under the pointer; a
    status line keeps to the left. */
 .pr-status-card__merge-row {
+  --merge-slot-h: max(24px, calc(1.2em + 9.6px));
+  font-size: 12px;
+  min-height: calc(var(--merge-slot-h) + 2px);
   display: flex;
   min-width: 0;
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
   padding: 2px 6px 0;
+}
+
+.pr-status-card__merge-row :is(.todo-split__pill, .thread-todo-card__button),
+.pr-status-card__merge-checking {
+  min-height: var(--merge-slot-h);
+}
+
+.pr-status-card__merge-checking {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: 999px;
+  color: var(--text-secondary);
+  line-height: 1.2;
+  white-space: nowrap;
 }
 
 .pr-status-card__links {
@@ -11226,6 +11246,14 @@ button.stack-display__thread,
   padding: 3px 0;
   color: var(--text-secondary);
   font-size: 12px;
+}
+
+.pr-status-card__merge-reason {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.2;
 }
 
 /* The chevron's list opens inside the card: a floating menu would take the

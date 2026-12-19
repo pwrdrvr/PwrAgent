@@ -4,7 +4,7 @@ import {
   THREAD_TODO_MERGE_METHOD_LABELS,
   type ThreadTodoMergeMethod,
 } from "@pwragent/shared/contracts/thread-todos";
-import { resolveCheckState } from "@pwragent/shared/pull-request-rollup";
+import { resolveCheckState, resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
 import {
   githubStackMergeNote,
   resolveGithubStackMergePlan,
@@ -70,6 +70,17 @@ export function pullRequestMergeCheckWarning(pr: PrSummary): string | undefined 
   return undefined;
 }
 
+function unavailableReason(pr: PrSummary): string {
+  const state = resolveLifecycleState(pr);
+  if (state === "merged") return "Merged";
+  if (state === "closed") return "Closed";
+  if (pr.viewerCanMerge === false) return "Read-only access";
+  if (pr.reviewState === "draft" || pr.state === "draft") return "Draft";
+  if (pr.mergeState === "conflicting") return "Resolve conflicts first";
+  if (pr.mergeQueue) return "Already queued";
+  return "Merge unavailable";
+}
+
 /**
  * The sidebar PR card's footer with its merge control: the to-do card's
  * split pill (the label runs the project's method, the chevron lists the
@@ -101,6 +112,15 @@ export function PrCardMergeControl(props: PrCardMerge & {
   // GitHub's asynchronous merge lands the open layers below, queued or not.
   const stackPlan = offer.kind === "merge" || offer.kind === "queue"
     ? pullRequestStackMergePlan(props.stack, props.thread)
+    : undefined;
+  // A terminal card starts compact. Once open, keep its slot through closure.
+  const nonterminal = resolveLifecycleState(pr) === "open";
+  const [reserved, setReserved] = useState(nonterminal);
+  if (nonterminal && !reserved) setReserved(true);
+  const reason = offer.kind === "held" ? `Merge waits for ${offer.waitingFor.join("; ")}`
+    : offer.kind === "never_merge" ? "Merging off in Forge Automation"
+    : offer.kind === "none" ? unavailableReason(pr)
+    : stackPlan?.kind === "merge_below_first" ? githubStackMergeNote(stackPlan, pr.number)
     : undefined;
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const mounted = useRef(true);
@@ -188,25 +208,15 @@ export function PrCardMergeControl(props: PrCardMerge & {
           : "Merging…"}
       </span>
     );
-  } else if (offer.kind === "held") {
+  } else if (offer.kind === "loading") {
     control = (
-      <span className="pr-status-card__merge-status">
-        Merge waits for {offer.waitingFor.join("; ")}
+      <span className="pr-status-card__merge-checking">
+        <PendingSpinner pairing="paired" size="sm" />
+        Checking merge…
       </span>
     );
-  } else if (offer.kind === "never_merge") {
-    control = (
-      <span className="pr-status-card__merge-status">
-        Merging off in Forge Automation
-      </span>
-    );
-  } else if (stackPlan?.kind === "merge_below_first") {
-    // A peer's owner takes no choice of lower layers, and would refuse.
-    control = (
-      <span className="pr-status-card__merge-status">
-        {githubStackMergeNote(stackPlan, pr.number)}
-      </span>
-    );
+  } else if (reason) {
+    control = <span className="pr-status-card__merge-status pr-status-card__merge-reason" title={reason}>{reason}</span>;
   } else if (offer.kind === "queue") {
     const noun = offer.noun;
     control = (
@@ -267,12 +277,23 @@ export function PrCardMergeControl(props: PrCardMerge & {
     // 290px of the card's 256.
     <div
       className="pr-status-card__actions pr-status-card__actions--merge"
-      aria-hidden={interactive ? undefined : "true"}
+      aria-live={interactive ? "polite" : "off"}
     >
       {question}
-      {control ? <div ref={mergeRowRef} className="pr-status-card__merge-row">{control}</div> : null}
+      {reserved ? (
+        <div
+          ref={mergeRowRef}
+          className="pr-status-card__merge-row"
+          role="group"
+          aria-label="Merge"
+          aria-busy={offer.kind === "loading"}
+          aria-hidden={!interactive && !reason && offer.kind !== "loading" ? true : undefined}
+        >
+          {control}
+        </div>
+      ) : null}
       {phase.kind === "methods" && offer.kind === "merge" ? (
-        <div className="pr-status-card__methods">
+        <div className="pr-status-card__methods" aria-hidden={!interactive}>
           <span className="pr-status-card__section-title">Merge with</span>
           {offer.methods.map((method) => (
             <button
@@ -295,7 +316,7 @@ export function PrCardMergeControl(props: PrCardMerge & {
           ))}
         </div>
       ) : null}
-      <div className="pr-status-card__links">{props.trailing}</div>
+      <div className="pr-status-card__links" aria-hidden={!interactive}>{props.trailing}</div>
     </div>
   );
 }

@@ -117,3 +117,31 @@ for (const size of EDITOR_TEXT_SIZES) {
     }
   });
 }
+
+for (const held of [false, true]) {
+  test(`a delayed merge offer preserves geometry with ${held ? "a long hold" : "a split button"}`, async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 640 });
+    await page.goto("/pr-chip-draft-bar.html");
+    await page.evaluate((hold) => window.prChipDraftBar.renderOpenPullRequest(hold), held);
+    if (held) await page.addStyleTag({ content: ".pr-status-card__merge-row, .pr-status-card__merge-reason { font-size: 18px }" });
+    const chip = page.getByRole("button", { name: /Open ExampleOrg/ });
+    await chip.focus();
+    await chip.hover();
+    const card = page.getByRole("tooltip");
+    await expect(card.getByText("Copy URL")).toBeVisible();
+    const measure = () => card.evaluate(async (element) => {
+      await document.fonts.ready;
+      const { height, width } = element.getBoundingClientRect();
+      return {
+        height, width, scroll: window.scrollY,
+        following: document.querySelector("p")!.getBoundingClientRect().top,
+      };
+    });
+    await expect(card.getByText("Checking merge…")).toBeVisible();
+    const pending = await measure();
+    await page.evaluate(() => window.prChipDraftBar.finishLookup());
+    await expect(card.getByText(held ? /Merge waits for Catalog validation/ : "Squash merge")).toBeVisible();
+    expect(await measure()).toEqual(pending);
+    await expect(chip).toBeFocused();
+  });
+}
