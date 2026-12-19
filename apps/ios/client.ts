@@ -14,6 +14,7 @@ declare global {
   interface Window {
     webkit: { messageHandlers: { phone: { postMessage(body: Record<string, string>): Promise<string> } } };
     pairPhone(url: string): Promise<void>;
+    storageAvailable(): void;
   }
 }
 
@@ -1178,18 +1179,114 @@ function invitation() {
 }
 
 function storageFailure() {
-  status.textContent = "Couldn’t access device storage. Unlock your iPhone and try again.";
+  status.textContent = "Couldn’t access device storage. Try again.";
 }
 
-const loaded = vault("read", "hosts").then(value => {
-  computers = JSON.parse(value || "[]") as Computer[];
+const accessTeam = /^[a-z0-9-]+\.cloudflareaccess\.com$/;
+const accessHost = (name: string) => name.length <= 253 && /^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(name);
+
+function savedComputers(value: string): Computer[] {
+  if (value === "") return []; // The bridge found no hosts item.
+  check(typeof value === "string");
+  const hosts = JSON.parse(value);
+  check(Array.isArray(hosts) && hosts.length <= 32);
+  const ids = new Set<string>();
+  const direct = new Set<string>();
+  for (const host of hosts) {
+    check(host && typeof host.id === "string" && hostId.test(host.id) && !ids.has(host.id)
+      && typeof host.key === "string" && connectKey.test(host.key)
+      && typeof host.device === "string" && connectKey.test(host.device)
+      && host.protocol === 3 && host.provisioned === true && typeof host.label === "string"
+      && typeof host.hostname === "string" && typeof host.team === "string");
+    ids.add(host.id);
+    if (host.hostname) {
+      check(accessHost(host.hostname) && accessTeam.test(host.team));
+      direct.add(host.id);
+    } else check(host.team === "" && host.via);
+  }
+  for (const host of hosts) {
+    if (host.via !== undefined) check(host.via !== host.id && direct.has(host.via));
+  }
+  return hosts;
+}
+
+// Do not enter the dashboard or pairing flow until the entire list is
+// readable. Retry only the read, never a write or a malformed result.
+const startupDelays = [200, 500, 1000];
+let startupTimer: ReturnType<typeof setTimeout> | undefined;
+let startup: "waiting" | "reading" | "ready" = "waiting";
+let wokeDuringRead = false;
+let invitationLink: string | undefined;
+
+function startupFailure(heading: string, detail: string) {
+  startup = "waiting";
+  status.textContent = "";
+  const message = element("h1", heading);
+  message.tabIndex = -1;
+  content.replaceChildren(message, element("p", detail), button("Retry", () => void start(), "primary"));
+  message.focus();
+}
+
+async function start(attempt = 0) {
+  if (startup !== "waiting" || document.hidden) return;
+  clearTimeout(startupTimer);
+  startup = "reading";
+  wokeDuringRead = false;
+  if (!attempt) {
+    content.replaceChildren();
+    status.textContent = "Opening your computers…";
+  }
+  let value: string;
+  try {
+    value = await vault("read", "hosts");
+  } catch (error) {
+    startup = "waiting";
+    if (document.hidden) return;
+    if (wokeDuringRead) return void start();
+    if (attempt < startupDelays.length) {
+      startupTimer = setTimeout(() => void start(attempt + 1), startupDelays[attempt]);
+      return;
+    }
+    const reason = error instanceof Error ? error.message : error;
+    if (reason === "protected-data-unavailable") {
+      startupFailure("Waiting for device storage", "PwrAgent will try again when iOS makes storage available.");
+    } else {
+      startupFailure("Couldn’t load your computers", "PwrAgent couldn’t read device storage. No changes were made.");
+    }
+    return;
+  }
+  if (document.hidden) {
+    startup = "waiting";
+    return;
+  }
+  try {
+    computers = savedComputers(value);
+  } catch {
+    startupFailure("Couldn’t load your computers", "The saved list has an unexpected format. No changes were made.");
+    return;
+  }
+  startup = "ready";
   refreshNames();
-  home();
-});
-void loaded.catch(storageFailure);
+  const link = invitationLink;
+  invitationLink = undefined;
+  if (link) reviewLink(link, true);
+  else home();
+}
+
+window.storageAvailable = () => {
+  if (startup === "reading") wokeDuringRead = true;
+  else if (startup === "waiting") void start();
+};
 
 window.pairPhone = async link => {
-  await loaded;
+  if (startup !== "ready") {
+    invitationLink = link;
+    return;
+  }
+  reviewLink(link);
+};
+
+function reviewLink(link: string, initial = false) {
   try {
     const url = new URL(link);
     check(link.length <= 2048 && url.protocol === "pwragent-mobile:" && url.host === "pair");
@@ -1198,9 +1295,7 @@ window.pairPhone = async link => {
     const expires = Number(get("expires"));
     check(hostId.test(id) && connectKey.test(key) && /^[\w-]{32}$/.test(nonce));
     const team = get("team");
-    check(get("access") === "oauth" && /^[a-z0-9-]+\.cloudflareaccess\.com$/.test(team));
-    check(hostname.length <= 253
-      && /^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(hostname));
+    check(get("access") === "oauth" && accessTeam.test(team) && accessHost(hostname));
     check(expires > Date.now() && expires <= Date.now() + 600000);
     const previous = computers.find(item => item.id === id);
     if (previous && (previous.key !== key || (previous.hostname && (previous.hostname !== hostname || previous.team !== team)))) {
@@ -1228,9 +1323,15 @@ window.pairPhone = async link => {
       element("p", "Sign in through Cloudflare Access, then compare the code on both screens."),
       button("Sign in and pair", () => void pair().catch(storageFailure), "primary"));
   } catch {
+    if (initial) {
+      // The dashboard owns the status line once it starts connecting.
+      // Keep a rejected launch link visible until the user leaves pairing.
+      begin("Pair computer", home);
+      invitation();
+    }
     status.textContent = "Invalid, expired or changed link. Scan a new code on your computer.";
   }
-};
+}
 
 function connect(host: Computer, selected?: Thread, invite?: { expires: number; nonce: string; code: string }) {
   const signal = begin(selected?.title ?? displayName(host), home);
@@ -1666,6 +1767,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 }
 
 document.addEventListener("visibilitychange", () => {
+  if (startup !== "ready") {
+    if (document.hidden) clearTimeout(startupTimer);
+    else window.storageAvailable();
+    return;
+  }
   // The system sign-in sheet can briefly background the bundled page.
   if (document.hidden && rejoin && signingIn !== lifetime.signal) {
     flushDrafts();
@@ -1677,3 +1783,5 @@ document.addEventListener("visibilitychange", () => {
   }
   else if (!document.hidden && lifetime.signal.aborted) rejoin?.();
 });
+
+void start();

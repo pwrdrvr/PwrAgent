@@ -127,6 +127,13 @@ sending another copy. Clearing the receipt cannot cancel work on the computer.
 Unsubmitted drafts and watches stay in a separate per-computer entry in
 the unlocked-device-only Keychain. Forgetting the computer clears them.
 
+If Keychain is briefly unavailable, startup retries the read silently after
+200 ms, 500 ms and 1 second. Returning to the app or regaining access to
+protected data skips the wait. **Retry** appears only if the read keeps
+failing or the saved list is malformed. Pairing and connections wait for
+the whole list to load. The phone then checks any pending pairing link
+against the saved identities and its expiration time.
+
 ## Security and protocol
 
 * Cloudflare serves public login and OAuth discovery at the edge. The native
@@ -216,7 +223,10 @@ pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 \
   apps/desktop/src/renderer/src/features/settings/__tests__/ConnectSetup.test.tsx
 ```
 
-The disposable simulator uses an isolated CA and a local TLS fixture in
+The disposable simulator first injects a locked Keychain read and a separate
+decode failure into its copy of the native bridge. It exercises the unlock
+notification and **Retry**, then injects a transient failure that must
+recover automatically before pairing. It uses an isolated CA and a local TLS fixture in
 place of Cloudflare and the browser tap. It checks anonymous HTTP and
 upgrade rejection with zero origin requests, a denied bearer, reauthentication,
 PKCE, the loopback callback and token rotation. The app pairs with two PWF3
