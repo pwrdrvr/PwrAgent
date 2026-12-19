@@ -310,7 +310,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     if (request.url?.startsWith("/test/")) {
       const event = request.url.slice(6);
       // Keep the review on screen until simctl has captured it.
-      if (event === "review") capture("review");
+      if (event === "review" || event === "locked") capture(event);
       if (event === "routes" || event === "add" || event === "federation") capture(event);
       if (event === "activity") second.invalidate();
       if (event === "paged") capture("paged");
@@ -420,19 +420,58 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   assert.ok(swift.includes(endpoint + federationSocketPath));
   assert.ok(!swift.includes("let browser = ASWebAuthenticationSession"));
   writeFileSync(join(app, "Access.swift"), swift);
+  // Simulate the OSStatus at the Keychain boundary only in the disposable
+  // target. Exercise the real Swift error mapping and WKWebView rejection.
+  const phone = readFileSync("apps/ios/PwrAgent.swift", "utf8")
+    .replace("enum Vault {", "enum Vault {\n  static var attempts = 0")
+    .replace("let status = SecItemCopyMatching(q as CFDictionary, &item)", `
+      if name == "hosts" { attempts += 1 }
+      let status = name == "hosts" && attempts == 1 ? errSecInteractionNotAllowed
+        : name == "hosts" && attempts == 2 ? errSecDecode
+        : SecItemCopyMatching(q as CFDictionary, &item)
+    `)
+    .replace("replyHandler(try Vault.handle(input), nil)", `
+      if input["action"] == "simulateUnlock" {
+        NotificationCenter.default.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        replyHandler("", nil)
+        return
+      }
+      replyHandler(try Vault.handle(input), nil)
+    `);
+  assert.ok(phone.includes("errSecDecode") && phone.includes("simulateUnlock"));
+  writeFileSync(join(app, "PwrAgent.swift"), phone);
   buildSync({ entryPoints: ["apps/ios/client.ts"], bundle: true, platform: "browser", target: "safari18",
     outfile: join(app, "Web/client.js"), banner: { js: `
       const RealSocket = WebSocket;
       window.WebSocket = class { constructor() { throw Error("Unexpected browser socket"); } };
       function notify(event) { new RealSocket("${endpoint}/test/" + event); }
-      window.onerror = (message, file, line) => notify("error/" + line + "/" + encodeURIComponent(message));
+      window.onerror = (_, file, line) => notify("error/" + line);
     ` }, footer: { js: `
       window.pairPhone("pwragent-mobile://pair?${params}");
       let step = 0, sent = false, paired = false, readOnly = false, reviewed = false, capturing = false;
+      let unlocked = false, retried = false;
       setInterval(() => {
         const q = s => document.querySelector(s);
         const action = name => [...document.querySelectorAll("#receipt button")].find(b => b.textContent === name);
         if (capturing) return;
+        if (q("#main .primary")?.textContent === "Retry") {
+          if (unlocked) {
+            if (retried || q("#status").textContent.includes("Unlock")) return notify("error/storage");
+            retried = true;
+            q("#main .primary").click();
+            return;
+          }
+          if (!q("#status").textContent.includes("Unlock")) return notify("error/locked");
+          capturing = true;
+          const gate = new RealSocket("${endpoint}/test/locked");
+          gate.onclose = async () => {
+            await window.webkit.messageHandlers.phone.postMessage({ action: "simulateUnlock" });
+            unlocked = true;
+            capturing = false;
+          };
+          return;
+        }
+        if (q("#main .primary") && !retried) return notify("error/missing-retry");
         if (window.adding && q("#main .primary")?.textContent.startsWith("Ask")) {
           capturing = true;
           const gate = new RealSocket("${endpoint}/test/add");
@@ -602,6 +641,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     sim("terminate", device, bundleId);
     raw.close();
   }
+  assert.ok(seen.has("locked"));
   assert.ok(origins >= 3);
   assert.equal(refused, 1);
   assert.equal(signIns, 3);

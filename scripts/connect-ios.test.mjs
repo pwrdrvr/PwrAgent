@@ -35,24 +35,28 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function phone({ device = "AA", extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
+const computerId = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+const ownerId = computerId(1), officeId = computerId(2);
+const phoneKey = "A".repeat(43);
+
+async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
-  dom = new JSDOM(source("Web/index.html"));
+  dom = new JSDOM(source("Web/index.html"), { pretendToBeVisual: true });
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", window.document);
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
-  const host = { id: "owner", hostname: "test.example.com", label, key: "AAAA", team: "team", device };
+  const host = { id: ownerId, hostname: "test.example.com", label, key: "A".repeat(43), team: "team.cloudflareaccess.com", device, protocol: 3, provisioned: true };
   const opened = [], failures = new Map();
-  const hosts = multiple ? [host, { ...host, label: "Office", key: "BBBB", id: "office" }] : [host];
+  const hosts = multiple ? [host, { ...host, label: "Office", key: "B".repeat(43), id: officeId }] : [host];
   hosts.push(...extra.map(entry => ({ ...host, ...entry })));
   const reads = [], calls = [];
   const changes = new Map();
   let active, downgrade;
   let opens = 0;
-  window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot, data }) => {
-    if (action === "read" && slot === "hosts") return JSON.stringify(hosts);
+  window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async ({ action, slot, data }) => {
+    if (action === "read" && slot === "hosts") return readHosts(hosts);
     if (action === "read" && pending) return JSON.stringify(pending);
     if (action === "readLocal") return local.get(slot) ?? "";
     if (action === "writeLocal" || action === "write") await write?.(action, data);
@@ -65,7 +69,7 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
       throw new Error("Locked during connect");
     }
     return "";
-  } } } };
+  }) } } };
   openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline, grantReduced) => {
     opens++;
     failures.set(_host.id, offline);
@@ -75,7 +79,7 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
       grantReduced(scopes, offline);
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
-    return active = { navigation, offers, openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === "office" ? 3 : 7, read: async (method, args) => {
+    return active = { navigation, offers, openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
       const exact = method === "collection.read" && args.get(2).get(1) === "exact";
       const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
       calls.push([_host.id, method, target.get(1), target.get(2)]);
@@ -115,21 +119,142 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
   await tick();
   const main = document.getElementById("main");
   await tick();
-  return { main, tick, reads, calls, opened, downgrade: scopes => downgrade(scopes), disconnect: id => failures.get(id)(), invalidate: (id = "owner") => changes.get(id)(), opens: () => opens };
+  return { main, tick, reads, calls, opened, downgrade: scopes => downgrade(scopes), disconnect: id => failures.get(id)(), invalidate: (id = ownerId) => changes.get(id)(), opens: () => opens };
 }
+
+function visibility(hidden) {
+  Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+  document.dispatchEvent(new window.Event("visibilitychange"));
+}
+
+const startupActions = () => window.webkit.messageHandlers.phone.postMessage.mock.calls
+  .map(([{ action, slot }]) => action + "/" + slot);
+
+it("recovers a transient Keychain error on foreground without another user action", async () => {
+  const readHosts = vi.fn(JSON.stringify).mockRejectedValueOnce(new Error("private details"));
+  const { main, tick, opened } = await phone({ readHosts });
+  expect(opened).toEqual([]);
+  expect(document.body.textContent).not.toMatch(/Unlock|private details|Pair a computer/);
+  visibility(true);
+  await tick(60000);
+  expect(startupActions()).toEqual(["read/hosts"]);
+  visibility(false);
+  await tick();
+  expect(opened).toEqual([ownerId]);
+  expect(main.querySelector(".thread")).not.toBeNull();
+});
+
+it.each([1, 2, 4])("reopens storage once after a lock despite %i simultaneous retry and wake callbacks", async count => {
+  const gate = Promise.withResolvers();
+  const readHosts = vi.fn(JSON.stringify)
+    .mockRejectedValueOnce(new Error("protected-data-unavailable"))
+    .mockImplementationOnce(async hosts => { await gate.promise; return JSON.stringify(hosts); });
+  const saved = JSON.stringify({ device: phoneKey, watched: [], drafts: [[JSON.stringify([ownerId, "codex", "0"]), "Unsent"]] });
+  const local = new Map([[ownerId, saved]]);
+  const pending = { host: ownerId, device: phoneKey, id: "receipt", created: 1, text: "Pending",
+    thread: { id: "1", backend: "codex", title: "Saved thread" } };
+  const { main, tick, opened } = await phone({ readHosts, local, pending });
+  expect(startupActions()).toEqual(["read/hosts"]);
+  expect(document.getElementById("status").textContent).toContain("Unlock");
+  const retry = main.querySelector("button");
+  expect(retry?.textContent).toBe("Retry");
+  visibility(true);
+  expect(readHosts).toHaveBeenCalledTimes(1);
+  visibility(false);
+  for (let i = 0; i < count; i++) {
+    retry.click();
+    window.storageAvailable();
+    visibility(false);
+  }
+  expect(startupActions()).toEqual(["read/hosts", "read/hosts"]);
+  gate.resolve();
+  await tick();
+  window.storageAvailable();
+  retry.click();
+  visibility(false);
+  await tick();
+  expect(readHosts).toHaveBeenCalledTimes(2);
+  expect(opened).toEqual([ownerId]);
+  expect(main.textContent).toContain("Check delivery");
+  expect(local.get(ownerId)).toBe(saved);
+  main.querySelector(".thread").click();
+  await tick();
+  expect(document.querySelector("textarea").value).toBe("Unsent");
+  expect(startupActions().some(action => /^(write|forget)/.test(action))).toBe(false);
+});
+
+it("retains an unlock that races the first rejection and permits manual retry after another failure", async () => {
+  const gate = Promise.withResolvers();
+  const readHosts = vi.fn(JSON.stringify).mockReturnValueOnce(gate.promise)
+    .mockRejectedValueOnce(new Error("private details"));
+  const { main, tick, opened } = await phone({ readHosts });
+  window.storageAvailable();
+  window.storageAvailable();
+  expect(readHosts).toHaveBeenCalledTimes(1);
+  gate.reject(new Error("protected-data-unavailable"));
+  await tick();
+  expect(startupActions()).toEqual(["read/hosts", "read/hosts"]);
+  expect(document.body.textContent).not.toMatch(/Unlock|private details|Pair a computer/);
+  const retry = main.querySelector("button");
+  retry.click();
+  retry.click();
+  await tick();
+  expect(readHosts).toHaveBeenCalledTimes(3);
+  expect(opened).toEqual([ownerId]);
+});
+
+it.each([
+  ["syntax", () => "{private details"],
+  ["missing bridge result", () => undefined],
+  ["null", () => "null"],
+  ["wrong shape", () => "{}"],
+  ["missing record", () => "[null]"],
+  ["duplicate", ([host]) => JSON.stringify([host, host])],
+  ["invalid identity", ([host]) => JSON.stringify([host, { ...host, id: officeId, device: "bad" }])],
+  ["dangling route", ([host]) => JSON.stringify([{ ...host, via: officeId }])],
+])("blocks pairing and writes until a complete reread after malformed storage (%s)", async (_, bad) => {
+  const readHosts = vi.fn(() => "[]").mockImplementationOnce(bad);
+  const { main, tick } = await phone({ readHosts });
+  expect(startupActions()).toEqual(["read/hosts"]);
+  expect(document.body.textContent).not.toMatch(/Unlock|private details|Pair a computer/);
+  expect(main.querySelector("button")?.textContent).toBe("Retry");
+  main.querySelector("button").click();
+  await tick();
+  expect(startupActions()).toEqual(["read/hosts", "read/hosts"]);
+  expect(main.textContent).toContain("Pair a computer");
+});
+
+it("holds a cold pairing link through a failed read and checks the recovered identity first", async () => {
+  const gate = Promise.withResolvers();
+  const readHosts = vi.fn(JSON.stringify).mockReturnValueOnce(gate.promise);
+  const { main, tick } = await phone({ readHosts });
+  const link = "pwragent-mobile://pair?" + new URLSearchParams({ id: ownerId, key: "B".repeat(43),
+    nonce: "N".repeat(32), access: "oauth", team: "team.cloudflareaccess.com",
+    host: "test.example.com", expires: String(Date.now() + 60000) });
+  const delivered = window.pairPhone(link).then(() => true, () => false);
+  gate.reject(new Error("private details"));
+  await tick();
+  expect(startupActions()).toEqual(["read/hosts"]);
+  visibility(true);
+  visibility(false);
+  expect(await delivered).toBe(true);
+  await tick();
+  expect(main.textContent).toContain("The saved key");
+  expect(startupActions()).toEqual(["read/hosts", "read/hosts"]);
+});
 
 it.each([1, 2, 4])("uses one gateway socket for %i independently paired owners with colliding IDs", async count => {
   const extra = Array.from({ length: count }, (_, i) => ({
-    id: "target-" + i, label: "Target " + i, key: "target-key-" + i, via: "owner", hostname: "", team: "",
+    id: computerId(3 + i), label: "Target " + i, key: String(i).repeat(43), via: ownerId, hostname: "", team: "",
   }));
   const { main, calls, opened } = await phone({ extra, offers: extra, width: 1 });
   expect(main.querySelectorAll(".thread")).toHaveLength(count + 1);
-  expect(calls.map(([id]) => id).sort()).toEqual(["owner", ...extra.map(host => host.id)]);
-  expect(opened).toEqual(["owner"]);
+  expect(calls.map(([id]) => id).sort()).toEqual([ownerId, ...extra.map(host => host.id)]);
+  expect(opened).toEqual([ownerId]);
 });
 
 it("reopens the selected thread through its paired backup after losing the direct path", async () => {
-  const target = { id: "target", key: "BBBB", via: "owner", label: "Target" };
+  const target = { id: computerId(3), key: "B".repeat(43), via: ownerId, label: "Target" };
   const { main, calls, opened, disconnect, tick } = await phone({ extra: [target], offers: [target], width: 1 });
   const row = Array.from(main.querySelectorAll(".thread")).find(node => JSON.parse(node.dataset.key)[0] === target.id);
   row.click();
@@ -137,12 +262,12 @@ it("reopens the selected thread through its paired backup after losing the direc
   expect(opened.at(-1)).toBe(target.id);
   disconnect(target.id);
   await tick(2200);
-  expect(opened.at(-1)).toBe("owner");
+  expect(opened.at(-1)).toBe(ownerId);
   expect(calls.filter(([, method]) => method === "thread.history").map(([id]) => id)).toEqual([target.id, target.id]);
 });
 
 it("returns to the direct dashboard path when its backup disappears", async () => {
-  const target = { id: "target", key: "BBBB", via: "owner", label: "Target" };
+  const target = { id: computerId(3), key: "B".repeat(43), via: ownerId, label: "Target" };
   const offers = [target];
   const { calls, opened, disconnect, tick } = await phone({ extra: [target], offers, width: 1 });
   disconnect(target.id);
@@ -157,9 +282,9 @@ it("returns to the direct dashboard path when its backup disappears", async () =
 });
 
 it("never connects to a routed owner when the gateway withdraws its offer", async () => {
-  const { calls, opened } = await phone({ extra: [{ id: "target", via: "owner", hostname: "", team: "" }] });
-  expect(calls.map(([id]) => id)).toEqual(["owner"]);
-  expect(opened).toEqual(["owner"]);
+  const { calls, opened } = await phone({ extra: [{ id: computerId(3), via: ownerId, hostname: "", team: "" }] });
+  expect(calls.map(([id]) => id)).toEqual([ownerId]);
+  expect(opened).toEqual([ownerId]);
 });
 
 it.each(["threads", "transcript"])("mounts each distinct row once while paging %s", async view => {
@@ -225,7 +350,7 @@ it.each(["header", "history"])("honors late %s denial after its sibling times ou
 
 it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_PEER_REVOKED])(
   "allows only local receipt recovery and only for a denied thread (%i)", async code => {
-    const pending = { host: "owner", device: "AA", id: "receipt", created: 1, text: "local text",
+    const pending = { host: ownerId, device: phoneKey, id: "receipt", created: 1, text: "local text",
       thread: { id: "0", backend: "codex", title: "Gone" } };
     const writes = [];
     let denied = true;
@@ -313,7 +438,7 @@ it("schedules only one reconnect when reading the pending receipt fails and clos
 });
 
 it("shows both the phone identifier for revocation and the computer key", async () => {
-  const { main } = await phone({ device: "ABCDefgh1234" });
+  const { main } = await phone({ device: "ABCDefgh1234".padEnd(43, "A") });
   document.querySelector("#tabs button:last-child").click();
   expect(main.textContent).toContain("Phone ABCDefgh");
   expect(main.textContent).not.toContain("ABCDefgh1234");
@@ -323,43 +448,43 @@ it("shows both the phone identifier for revocation and the computer key", async 
 it("renames options without detaching the active computer picker or filter buttons", async () => {
   let name = "Office";
   const { invalidate, tick } = await phone({ multiple: true,
-    page: (page, _, id) => page.set(10, tuple("complete", id === "office" ? name : "Studio")) });
+    page: (page, _, id) => page.set(10, tuple("complete", id === officeId ? name : "Studio")) });
   const select = document.querySelector("select");
-  select.value = "owner";
+  select.value = ownerId;
   select.dispatchEvent(new window.Event("change"));
   const picker = document.querySelector("select");
   const filter = document.querySelector("#filters button");
   for (const control of [picker, filter]) {
     control.focus();
     name += "!";
-    invalidate("office");
+    invalidate(officeId);
     await tick(650);
     expect(document.activeElement).toBe(control);
-    expect(picker.value).toBe("owner");
+    expect(picker.value).toBe(ownerId);
     expect(picker.options[2].text).toBe(name);
   }
 });
 
 it("preserves a full UTF-8 draft slot when a cached owner name would overflow it", async () => {
-  const key = JSON.stringify(["owner", "codex", "0"]);
-  const saved = { device: "AA", watched: [key], drafts: [[key, "📱"]] };
+  const key = JSON.stringify([ownerId, "codex", "0"]);
+  const saved = { device: phoneKey, watched: [key], drafts: [[key, "📱"]] };
   saved.drafts[0][1] += "a".repeat(131072 - Buffer.byteLength(JSON.stringify(saved)));
-  const local = new Map([["owner", JSON.stringify(saved)]]);
+  const local = new Map([[ownerId, JSON.stringify(saved)]]);
   const { main } = await phone({ local, page: result => result.set(10, tuple("complete", "Studio")) });
   expect(main.textContent).toContain("More threads · Studio");
-  expect(Buffer.byteLength(local.get("owner"))).toBe(131072);
-  expect(JSON.parse(local.get("owner"))).toEqual(saved);
+  expect(Buffer.byteLength(local.get(ownerId))).toBe(131072);
+  expect(JSON.parse(local.get(ownerId))).toEqual(saved);
 });
 
 it.each([false, true])("keeps generated labels distinct with case-folded key collision %s", async collide => {
-  const extra = [{ id: "third", key: "cccccc", label: "Mac · AAAA" }];
-  if (collide) extra.push({ id: "fourth", key: "bbbb", label: "Mac" });
+  const extra = [{ id: computerId(4), key: "c".repeat(43), label: "Mac · AAAAAA" }];
+  if (collide) extra.push({ id: computerId(5), key: "b".repeat(43), label: "Mac" });
   const { invalidate, tick } = await phone({ label: "Mac", multiple: true, extra,
-    page: (result, _, id) => result.set(10, tuple("complete", id === "office" ? "Mac" : undefined)) });
+    page: (result, _, id) => result.set(10, tuple("complete", id === officeId ? "Mac" : undefined)) });
   const options = () => [...document.querySelectorAll("select option")].slice(1);
   const labels = options().map(option => option.text.toLowerCase());
   expect(new Set(labels).size).toBe(2 + extra.length);
-  expect(options().map(option => option.value)).toEqual(["owner", "office", ...extra.map(item => item.id)]);
+  expect(options().map(option => option.value)).toEqual([ownerId, officeId, ...extra.map(item => item.id)]);
   invalidate();
   await tick(650);
   expect(options().map(option => option.text.toLowerCase())).toEqual(labels);
@@ -369,26 +494,26 @@ it("upgrades a saved hostname, disambiguates renames and keeps the original rout
   let name = "studio";
   const local = new Map();
   const { main, tick, calls, invalidate } = await phone({ label: "Mac-Mini.local", multiple: true, local,
-    page: (page, _, id) => page.set(10, tuple("complete", id === "owner" ? "Studio" : name)) });
+    page: (page, _, id) => page.set(10, tuple("complete", id === ownerId ? "Studio" : name)) });
   const labels = () => Array.from(document.querySelectorAll("select option"), option => option.textContent);
   expect(main.textContent).not.toContain(".local");
   expect(labels().slice(1)).toEqual([expect.stringMatching(/^Studio · /), expect.stringMatching(/^studio · /)]);
   expect(labels()[1].split(" · ")[1]).not.toBe(labels()[2].split(" · ")[1]);
   name = "Office";
-  invalidate("office");
+  invalidate(officeId);
   await tick(650);
   expect(labels().slice(1)).toEqual(["Studio", "Office"]);
-  expect(JSON.parse(local.get("office")).ownerName).toBe("Office");
+  expect(JSON.parse(local.get(officeId)).ownerName).toBe("Office");
   main.querySelectorAll(".thread")[1].click();
   await tick();
-  expect(calls.at(-1)).toEqual(["office", "thread.history", "0", "codex"]);
+  expect(calls.at(-1)).toEqual([officeId, "thread.history", "0", "codex"]);
   expect(document.getElementById("status").textContent).toContain("Office");
 });
 
 it.each([2, 3])("keeps the verified name offline and replaces it only from a current v%i inventory", async navigation => {
-  const key = JSON.stringify(["owner", "codex", "0"]);
-  const saved = { device: "AA", watched: [key], drafts: [[key, "Unsent"]] };
-  const local = new Map([["owner", JSON.stringify({ ...saved, ownerName: "Previous" })]]);
+  const key = JSON.stringify([ownerId, "codex", "0"]);
+  const saved = { device: phoneKey, watched: [key], drafts: [[key, "Unsent"]] };
+  const local = new Map([[ownerId, JSON.stringify({ ...saved, ownerName: "Previous" })]]);
   const gate = Promise.withResolvers();
   const write = vi.fn();
   let name = "Studio";
@@ -411,7 +536,7 @@ it.each([2, 3])("keeps the verified name offline and replaces it only from a cur
   invalidate();
   await tick(650);
   expect(main.textContent).not.toContain("Studio");
-  expect(JSON.parse(local.get("owner"))).toEqual(saved);
+  expect(JSON.parse(local.get(ownerId))).toEqual(saved);
   expect(write.mock.calls.every(([action]) => action === "writeLocal")).toBe(true);
 });
 
@@ -423,11 +548,11 @@ it("ignores a superseded connection's delayed owner name after reconnect", async
     if (first) { first = false; return gate.promise; }
     return result.set(10, tuple("complete", "New"));
   } });
-  disconnect("owner");
+  disconnect(ownerId);
   await tick(2000);
   gate.resolve(new Map([[6, []], [10, tuple("complete", "Old")]]));
   await tick();
-  expect(JSON.parse(local.get("owner")).ownerName).toBe("New");
+  expect(JSON.parse(local.get(ownerId)).ownerName).toBe("New");
   expect(main.textContent).toContain("More threads · New");
   expect(main.textContent).not.toContain("Old");
 });
@@ -441,11 +566,11 @@ it("keeps colliding routes distinct and scopes writes and failures to their owne
   ]);
   rows()[1].click();
   await tick();
-  expect(calls.at(-1)).toEqual(["office", "thread.history", "0", "codex"]);
+  expect(calls.at(-1)).toEqual([officeId, "thread.history", "0", "codex"]);
   expect(document.querySelector("footer").hidden).toBe(true);
   document.getElementById("back").click();
   await tick();
-  disconnect("office");
+  disconnect(officeId);
   await tick();
   expect(document.getElementById("status").textContent).toContain("Offline");
   rows()[0].click();
@@ -455,16 +580,16 @@ it("keeps colliding routes distinct and scopes writes and failures to their owne
   document.getElementById("send").click();
   document.getElementById("send").click();
   await tick();
-  expect(calls.filter(call => call[1] === "command.dispatch")).toEqual([["owner", "command.dispatch", "0", "codex"]]);
+  expect(calls.filter(call => call[1] === "command.dispatch")).toEqual([[ownerId, "command.dispatch", "0", "codex"]]);
 });
 
 it("reconciles one disconnected owner without refreshing its live sibling", async () => {
   const { main, tick, calls, disconnect } = await phone({ multiple: true });
-  disconnect("office");
+  disconnect(officeId);
   expect(main.querySelectorAll(".thread")).toHaveLength(1);
   await tick(2100);
   expect(main.querySelectorAll(".thread")).toHaveLength(2);
-  expect(calls.map(([id]) => id)).toEqual(["owner", "office", "office"]);
+  expect(calls.map(([id]) => id)).toEqual([ownerId, officeId, officeId]);
   await tick(60000);
   expect(calls).toHaveLength(3);
 });
@@ -502,7 +627,7 @@ it("keeps local watches and drafts on the right owner after reload", async () =>
   editor.dispatchEvent(new window.Event("input"));
   document.getElementById("back").click();
   await first.tick();
-  expect([...local.keys()]).toEqual(["owner"]);
+  expect([...local.keys()]).toEqual([ownerId]);
   expect(first.calls.every(([, method]) => method !== "command.dispatch")).toBe(true);
   dom.window.close();
   vi.resetModules();
@@ -519,23 +644,23 @@ it("keeps local watches and drafts on the right owner after reload", async () =>
 it("isolates an unreadable owner vault and restores its watches on retry", async () => {
   const local = new Map();
   const get = vi.spyOn(local, "get").mockImplementation(slot => {
-    if (slot === "office") throw new Error("Locked");
+    if (slot === officeId) throw new Error("Locked");
   });
   const { main, calls, tick } = await phone({ multiple: true, local });
-  expect(calls.map(([id]) => id)).toEqual(["owner"]);
+  expect(calls.map(([id]) => id)).toEqual([ownerId]);
   expect(document.getElementById("status").textContent).toContain("Office · Storage unavailable");
   expect(main.querySelectorAll(".thread")).toHaveLength(1);
   get.mockRestore();
-  local.set("office", JSON.stringify({ device: "AA", watched: [JSON.stringify(["office", "codex", "0"])], drafts: [] }));
+  local.set(officeId, JSON.stringify({ device: phoneKey, watched: [JSON.stringify([officeId, "codex", "0"])], drafts: [] }));
   await tick(2100);
-  expect(calls.map(([id]) => id)).toEqual(["owner", "office"]);
+  expect(calls.map(([id]) => id)).toEqual([ownerId, officeId]);
   document.querySelector("#filters button:nth-of-type(2)").click();
   expect(main.querySelectorAll(".thread")).toHaveLength(1);
   expect(main.textContent).toContain("Office");
 });
 
 it("never offers a previous device's receipt for recovery after re-pairing", async () => {
-  const pending = { host: "owner", device: "previous", id: "old", text: "Private",
+  const pending = { host: ownerId, device: "previous", id: "old", text: "Private",
     thread: { id: "0", backend: "codex", title: "Old thread" } };
   const { main, tick, calls } = await phone({ pending });
   main.querySelector(".thread").click();
@@ -570,7 +695,7 @@ it("dates a selected review from the owner, reconciles the list and drops it on 
   expect(main.querySelector(".review").textContent).toContain("merged");
   main.querySelector(".review").click();
   await tick();
-  disconnect("owner");
+  disconnect(ownerId);
   expect(main.textContent).not.toContain("Repair");
 });
 
@@ -744,7 +869,7 @@ it.each(["head", "thread"])("opens the current review after only its %s changes"
   expect(main.textContent).toContain(change === "head" ? "new-sha" : "old-sha");
   main.querySelector(".notice").click();
   await tick();
-  expect(calls.at(-1)).toEqual(["owner", "thread.history", change === "thread" ? "1" : "0", "codex"]);
+  expect(calls.at(-1)).toEqual([ownerId, "thread.history", change === "thread" ? "1" : "0", "codex"]);
 });
 
 it("discards review details when the operator leaves the list during the exact read", async () => {
@@ -786,7 +911,7 @@ it.each(["dispatched", "failed", "manual"])("persists draft before dropping the 
   const local = new Map();
   const gate = Promise.withResolvers();
   const atClear = [];
-  const stored = () => JSON.parse(local.get("owner")).drafts.map(([, value]) => value);
+  const stored = () => JSON.parse(local.get(ownerId)).drafts.map(([, value]) => value);
   let sending = false;
   const { main, tick } = await phone({
     local,
@@ -797,8 +922,8 @@ it.each(["dispatched", "failed", "manual"])("persists draft before dropping the 
         if (deleting === (outcome === "dispatched")) return gate.promise;
       }
     },
-    reply: id => outcome === "failed" ? tuple(id, "owner", undefined, "completed", undefined, undefined, undefined, undefined, undefined, "failed")
-      : tuple(id, "owner", undefined, outcome === "manual" ? "uncertain" : outcome),
+    reply: id => outcome === "failed" ? tuple(id, ownerId, undefined, "completed", undefined, undefined, undefined, undefined, undefined, "failed")
+      : tuple(id, ownerId, undefined, outcome === "manual" ? "uncertain" : outcome),
   });
   main.querySelector(".thread").click();
   await tick();
@@ -957,7 +1082,7 @@ it("retries a dropped page at its cursor without touching a sibling or losing an
   expect(reads.map(([, cursor]) => cursor)).toEqual([0, 0, 1, 1]);
   main.querySelector(".recovery button").click();
   await tick();
-  expect(calls.filter(([id]) => id === "office")).toHaveLength(1);
+  expect(calls.filter(([id]) => id === officeId)).toHaveLength(1);
   expect(document.activeElement).toBe(other);
   expect(main.querySelector(".recovery")).toBeNull();
 });
@@ -979,14 +1104,14 @@ it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_AUTH_FAILED, WireErro
 it("reconnects a dropped owner once on header refresh and retains the selected filter", async () => {
   const { main, tick, disconnect, opens } = await phone({ multiple: true });
   const select = document.querySelector("#filters select");
-  select.value = "office";
+  select.value = officeId;
   select.dispatchEvent(new window.Event("change"));
-  disconnect("office");
+  disconnect(officeId);
   expect(main.textContent).toContain("Office is offline");
   document.getElementById("refresh").click();
   await tick(5000);
   expect(document.querySelector("#filters select")).toBe(select);
-  expect(select.value).toBe("office");
+  expect(select.value).toBe(officeId);
   expect(opens()).toBe(3);
   expect(main.querySelectorAll(".thread")).toHaveLength(1);
 });
@@ -1007,17 +1132,17 @@ it("keeps pages on a read-only downgrade and stops retrying below read access", 
 });
 
 it("coalesces three affected owners into one recovery and leaves a fourth live", async () => {
-  const extra = [{ id: "lab", key: "CCCC", label: "Lab" }, { id: "desk", key: "DDDD", label: "Desk" }];
+  const extra = [{ id: computerId(6), key: "C".repeat(43), label: "Lab" }, { id: computerId(7), key: "D".repeat(43), label: "Desk" }];
   const { main, tick, invalidate, calls } = await phone({ multiple: true, extra });
   for (const button of [...main.querySelectorAll("button")].filter(b => b.textContent.startsWith("More threads")).slice(0, 3)) button.click();
   await tick();
-  for (const id of ["owner", "office", "lab"]) invalidate(id);
+  for (const id of [ownerId, officeId, computerId(6)]) invalidate(id);
   await tick(650);
   expect(main.querySelectorAll(".recovery button")).toHaveLength(1);
   expect(main.textContent).toContain("3 computers have new activity");
   main.querySelector(".recovery button").click();
   await tick();
-  expect(calls.filter(([id]) => id === "desk")).toHaveLength(1);
+  expect(calls.filter(([id]) => id === computerId(7))).toHaveLength(1);
   expect(calls).toHaveLength(13);
   expect(main.querySelector(".recovery")).toBeNull();
 });
