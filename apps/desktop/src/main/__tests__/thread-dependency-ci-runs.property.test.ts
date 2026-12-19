@@ -665,6 +665,13 @@ describe("Continue After a CI run", () => {
     expect(store.active()).toEqual([]);
   });
 
+  it("keeps whole characters in a generated CI run title", async () => {
+    const prefix = "界".repeat(199);
+    run = observation({ name: prefix + "𠮷" });
+    const response = await create(coordinator());
+    expect(response.dependencies[0]?.conditions[0]?.title).toBe(prefix);
+  });
+
   it("waits through running checks, wakes once at the named gate, and stops asking for checks", async () => {
     const agent = coordinator();
     const response = await create(agent);

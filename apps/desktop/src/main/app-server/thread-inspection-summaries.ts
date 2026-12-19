@@ -184,11 +184,14 @@ export function toThreadReadEntrySummary(
       };
     }
     case "activity": {
+      const errorMessage = typeof entry.turn?.error?.message === "string" ? entry.turn.error.message : "";
       const activityTurn = entry.turn?.error ? {
         ...entry.turn,
         error: threadTurnError(entry.turn.id, {
           ...entry.turn.error,
-          message: typeof entry.turn.error.message === "string" ? entry.turn.error.message.slice(0, maxCharsPerEntry) : "",
+          message: errorMessage.length > maxCharsPerEntry
+            ? truncateThreadInspectionText(errorMessage, maxCharsPerEntry)
+            : errorMessage,
         }, entry.turn.error.occurredAt),
       } : entry.turn;
       const summary = truncateThreadInspectionTextWithFlag(
@@ -862,8 +865,12 @@ export function truncateThreadInspectionTextWithFlag(
   if (normalized.length <= maxLength) {
     return { value: normalized, truncated: false };
   }
+  let end = Math.max(0, maxLength - 3);
+  if (splitsThreadMessageCharacter(normalized, end)) {
+    end--;
+  }
   return {
-    value: `${normalized.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`,
+    value: `${normalized.slice(0, end).trimEnd()}...`,
     truncated: true,
   };
 }

@@ -1,3 +1,4 @@
+import { graphemePrefix } from "../text-graphemes";
 import type { FederationCapability, FederationTarget } from "./federation";
 import { isAppServerBackendKind } from "./navigation";
 import type { AppServerBackendKind, AppServerThreadTurnMetadata } from "./normalized-app-server";
@@ -182,6 +183,11 @@ export function threadDependencyConditionPhrase(condition: Pick<ThreadDependency
   return condition.when === "ci_run" && condition.ciRun
     ? threadDependencyCiRunPhrase(condition.ciRun)
     : THREAD_DEPENDENCY_CONDITION_PHRASES[condition.when];
+}
+
+/** Bound inferred titles without cutting a display character. Explicit titles are validated separately. */
+export function truncateThreadDependencyTitle(title: string): string {
+  return graphemePrefix(title, 200);
 }
 
 /** A prerequisite's display name: its subject, its saved title, or its CI run. */
@@ -1101,7 +1107,7 @@ export function resolveInitialThreadContinueAfter(
   spec: InitialThreadContinueAfter,
   source: { backend: AppServerBackendKind; threadId: string; title?: string },
 ): ResolvedInitialThreadContinueAfter {
-  const sourceTitle = source.title?.trim() ? source.title.trim().slice(0, 200) : undefined;
+  const sourceTitle = truncateThreadDependencyTitle(source.title?.trim() ?? "");
   return {
     ...spec,
     conditions: spec.conditions.map((condition): ResolvedInitialThreadDependencyCondition => {
