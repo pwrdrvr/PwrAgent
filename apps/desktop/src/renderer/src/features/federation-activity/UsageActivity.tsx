@@ -28,6 +28,7 @@ import { UsageSignals, groupSignals } from "./UsageSignals";
 import { USAGE_CUSTOM_RANGE_DEBOUNCE_MS, USAGE_SERIES, usageBucketBounds, usageBucketLabel, usageCompletionBuckets, usageDimensionValue, type UsageDimension, usageNotCountedReason, usageSpendStrip, usageMoney as money, usageCount as compact, usageClock } from "./usage-activity-presentation";
 import { buildLimitAccounts, fiveHourSeries, limitLabel, projectLimit, seriesStart, sinceResetSeries, type LimitAccount, type LimitSeries } from "./usage-limits";
 import { accountTokenUsageAccountKey, buildAccountTokenAccounts, type AccountTokenAccount } from "./usage-account-tokens";
+import { PendingSpinner } from "../../components/PendingSpinner";
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { summarizeUsageActivity, type OwnedUsageRow, type UsageGroup } from "./usage-activity-summary";
@@ -771,7 +772,7 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
         <label className="usage-date">To <input type="datetime-local" value={to} onChange={(event) => setTo(event.target.value)} /></label></> : null}
       <span className="usage-controls__spacer" />
       <span className="usage-controls__asof">{snapshot ? `Read ${usageClock(snapshot.readAt)}` : LOCAL_TIME_ZONE}</span>
-      <button type="button" className="usage-button" disabled={pending || !desktopApi?.readUsageActivity} onClick={() => void refresh()}>{pending ? "Reading…" : "Refresh"}</button>
+      <button type="button" className="usage-button" disabled={pending || !desktopApi?.readUsageActivity} onClick={() => void refresh()}>{pending ? <><PendingSpinner pairing="paired" size="sm" />Reading…</> : "Refresh"}</button>
     </div>
     {error ? <p role="alert" className="usage-error">{error}</p> : null}
     {coverage.length && coverageKey !== dismissedCoverage ? <div className="usage-coverage" role="status"><span className="usage-status-dot is-partial" aria-hidden="true" />
