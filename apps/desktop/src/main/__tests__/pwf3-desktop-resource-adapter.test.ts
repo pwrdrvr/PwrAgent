@@ -1,6 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { createHash, generateKeyPairSync, Hash } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { link } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -15,6 +16,11 @@ import {
   createDesktopResourceAdapter, desktopFilePush, desktopHistoryMedia, desktopLaunchpadInput, desktopMessagingAttachment, desktopThreadFileInput, desktopTransfers, desktopTurnInput,
 } from "../federation/pwf3-desktop-resource-adapter";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
+
+vi.mock(import("node:fs/promises"), async original => {
+  const fs = await original();
+  return { ...fs, link: vi.fn(fs.link) };
+});
 
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest();
 const data = Buffer.from("deadbeef", "hex");
@@ -39,12 +45,14 @@ async function endpoint(local: string, next: string) {
   const revoked = new Set<string>();
   const replay = vi.fn();
   const retainedMedia = vi.fn();
+  const receiving = { enabled: false };
   const app = bindApplication(policy, carrier, {
     originRoot, full: () => true, capabilities: () => grants, directory: () => [],
     resourceCheckoutProtocol: () => undefined, connected() {}, disconnected() {},
     callbacks: () => ({ onEnvelope() {} }),
     permissions: () => permissions,
     resources: createDesktopResourceAdapter({
+      filePushEnabled: () => receiving.enabled,
       inbox, retainedMedia, canRead: (viewer, thread) => viewer === "viewer" && thread.threadId === "t",
       registry: {
         resolveThread: vi.fn().mockResolvedValue({ id: "t", source: "codex", linkedDirectories: [{ path: originRoot }] }),
@@ -54,7 +62,7 @@ async function endpoint(local: string, next: string) {
     routing: { local, next: () => next, source: () => grants, revoked: (peer: string) => revoked.has(peer) },
   } as unknown as Parameters<typeof bindApplication>[2]);
   onTestFinished(() => { app.dispose(); rmSync(originRoot, { recursive: true, force: true }); });
-  return { originRoot, permissions, revoked, replay, retainedMedia, app, carrier, pem, identity: await carrier.keys.loadOrCreate(), grants, inbox };
+  return { originRoot, receiving, permissions, revoked, replay, retainedMedia, app, carrier, pem, identity: await carrier.keys.loadOrCreate(), grants, inbox };
 }
 type Endpoint = Awaited<ReturnType<typeof endpoint>>;
 
@@ -367,6 +375,7 @@ it.each([1, 3])("delivers one owner-selected file over %i hop(s) and binds the e
   const stage = () => transfers.filePush("item.bin", data);
   await expect(stage()).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   owner.permissions.filePush = true;
+  owner.receiving.enabled = true;
   await expect(transfers.filePush("../outside", data)).rejects.toMatchObject({ code: E.ERR_INVALID_REQUEST });
   const ref = await stage();
   await expect(deliver({ authenticatedOrigin: "other" }, ref)).rejects.toThrow();
@@ -443,6 +452,7 @@ it("claims launchpad attachments for the authenticated project and resolves reta
 it.each([1, 4])("bounds exclusive publish attempts with %i concurrent writers of the same filename", async writers => {
   const { owner, resources, links } = await topology(1);
   owner.permissions.filePush = true;
+  owner.receiving.enabled = true;
   const transfers = desktopTransfers(resources, "owner");
   const directory = join(realpathSync(owner.originRoot), "downloads");
   let attempts = 0;
@@ -469,4 +479,40 @@ it.each([1, 4])("bounds exclusive publish attempts with %i concurrent writers of
   expect(readdirSync(directory)).toHaveLength(paths.length);
   paths.forEach((file, i) => expect(readFileSync(file)).toEqual(Buffer.from([i])));
   for (const [i, size] of sizes.entries()) expect(work[i], JSON.stringify(work)).toBeLessThanOrEqual(4 * size);
+});
+
+it.each([1, 2])("refuses unsupported file delivery before staging over %i hop(s)", async hops => {
+  const { owner, resources } = await topology(hops);
+  owner.permissions.filePush = true;
+  const upload = vi.spyOn(resources, "upload");
+  const send = () => desktopTransfers(resources, "owner").filePush("file.bin", data);
+  for (let i = 0; i < 9; i++) await expect(send()).rejects.toMatchObject({ code: E.ERR_PROFILE_UNSUPPORTED });
+  expect(upload).not.toHaveBeenCalled();
+  owner.receiving.enabled = true;
+  await expect(send()).resolves.toMatchObject({ purpose: "filePush" });
+});
+
+it("receives on a volume without hard links without replacing an existing destination", async () => {
+  const { owner, resources, links } = await topology(1);
+  owner.permissions.filePush = true;
+  owner.receiving.enabled = true;
+  const directory = realpathSync(owner.originRoot);
+  const onCompleted = vi.fn();
+  const deliver = desktopFilePush(owner.app.resources, () => links[0].server, { directory: () => directory, onCompleted });
+  const existing = join(directory, "item.bin");
+  writeFileSync(existing, "existing");
+  const stage = () => desktopTransfers(resources, "owner").filePush("item.bin", data);
+  const ref = await stage();
+  const unsupported = Object.assign(new Error("link unsupported"), { code: "ENOTSUP" });
+  vi.mocked(link).mockRejectedValueOnce(unsupported).mockRejectedValueOnce(unsupported);
+  const result = await deliver(viewer, ref);
+  expect(result.path).toEqual(join(directory, "item (1).bin"));
+  expect(readFileSync(existing, "utf8")).toBe("existing");
+  expect(readFileSync(result.path)).toEqual(data);
+  expect(onCompleted).toHaveBeenCalledExactlyOnceWith("viewer", result);
+  const next = await stage();
+  vi.mocked(link).mockRejectedValueOnce(Object.assign(new Error("disk failure"), { code: "EIO" }));
+  await expect(deliver(viewer, next)).rejects.toMatchObject({ code: "EIO" });
+  expect(onCompleted).toHaveBeenCalledOnce();
+  expect(readdirSync(directory).filter(name => name.startsWith(".pwragent-transfer-"))).toEqual([]);
 });

@@ -4,7 +4,7 @@ import {
   authorizePwf3Operation, CORE_NATIVE, getPwf3Operation, PeerRole, validatePwf3StreamItem,
 } from "../contracts/pwf3-registry";
 import { decodeValue, encodeValue, SchemaError } from "../contracts/pwf3-schema";
-import { changeVectors, filePushVector, mediaSelectorVectors } from "../contracts/pwf3-vectors";
+import { changeVectors, filePushVector, mediaSelectorVectors, workspacePageVectors } from "../contracts/pwf3-vectors";
 
 const method = "events.subscribe";
 
@@ -88,5 +88,30 @@ it("admits only filePush references with THREADS_CORE v2 and blob write", () => 
   for (const extra of [{ path: "/tmp" }, { purpose: "turnInput" }]) {
     const ref = { ...filePushVector.typedInput.ref, ...extra };
     expect(() => encodeValue(schema, { ...filePushVector, typedInput: { ref } })).toThrow();
+  }
+});
+
+it.each(workspacePageVectors)("round-trips $kind workspace field $key", ({ kind, key, fields }) => {
+  const tag = "navigation.workspace";
+  const op = getPwf3Operation("domain.read", tag)!;
+  const generation = { revision: "r", ownerEpoch: "e" };
+  const selector = { consumer: "test", query: { kind }, ...("rangeUnchanged" in fields && {
+    retainedRange: { ...generation, ...fields.rangeUnchanged },
+  }) };
+  const schema = op.resolve(encodeValue(op.requestSchema, { tag, selector })).responseSchema;
+  const page = { ...generation, threads: [], directories: [], ...fields };
+  const wire = encodeValue(schema, page);
+  expect(decodeValue(schema, wire)).toEqual(page);
+  if (!(wire instanceof Map)) throw new Error("Expected a workspace map");
+  if (key === 8) expect(wire.get(key)).toEqual([new Map<number, DetCbor>([[1, "codex"], [2, "m"], [3, "r"], [4, 2], [5, 1]])]);
+  if (key === 9) {
+    expect(wire.get(key)).toEqual(new Map([[1, 10], [2, 20]]));
+    expect(() => decodeValue(schema, new Map(wire).set(2, "other"))).toThrow(SchemaError);
+    expect(() => encodeValue(op.requestSchema, { tag, selector: { ...selector, completeBaselineRevision: "r" } })).toThrow();
+  }
+  if (key === 5) {
+    const metadata = wire.get(key);
+    const counts = metadata instanceof Map && metadata.get(1);
+    expect(counts instanceof Map && counts.get(15)).toEqual(new Map([[2, 0], [12, 3]]));
   }
 });

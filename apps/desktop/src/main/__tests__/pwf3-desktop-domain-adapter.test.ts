@@ -101,7 +101,7 @@ it("denies every registered operation without its feature or grants", async () =
   const open = profile();
   const denied = { code: E.ERR_SCOPE_DENIED };
   expect(Object.keys(queries)).toHaveLength(79);
-  expect(Object.keys(commands)).toHaveLength(160);
+  expect(Object.keys(commands)).toHaveLength(159);
   for (const grants of [8191n, 0n]) {
     const owner = open({ capabilities: () => grants ? [] : FEDERATION_CAPABILITIES });
     const caller = { ...context, grants };
@@ -717,4 +717,38 @@ it("stamps the fork before renaming and never accepts both fork boundaries", asy
   expect(stampOrigin).toHaveBeenCalledBefore(renameThread);
   request.typedInput.turnId = "turn";
   await expect(commandHash(request, encodeCbor)).rejects.toThrow();
+});
+
+it("rejects missing platform ports before admitting durable work", async () => {
+  const owner = profile()({}, { pty: {}, messaging: {} } as DesktopPlatformServices);
+  const base = { owner: "owner", createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32) };
+  const requests: Dispatch[] = [
+    { ...base, requestId: "rename", tag: "pty.rename", target: { sessionId: "s" }, typedInput: { lease: "l", name: "name" } },
+    { ...base, requestId: "export", tag: "messaging.exportOriginal", target: { thread: target },
+      typedInput: { attachmentId: "a", receiptId: "r" } },
+    { ...base, requestId: "push", tag: "file.push", target: { owner: "owner" }, typedInput: { ref: {
+      transferId: "f", owner: "owner", name: "f", mediaType: "text/plain", purpose: "filePush",
+      digest: new Uint8Array(32), lifetime: 1n, length: 2n,
+    } } },
+  ];
+  const measured = await measureSqliteWrites(async () => {
+    for (const request of requests) {
+      request.payloadHash = await commandHash(request, encodeCbor);
+      await expect(owner.dispatch(request, context), request.tag).rejects.toMatchObject({ code: E.ERR_PROFILE_UNSUPPORTED });
+    }
+  });
+  expect(measured.writes.commits).toBe(0);
+});
+
+it("keeps terminal consumption off the durable command path", async () => {
+  expect(Object.keys(commands)).not.toContain("pty.ack");
+  const ack = vi.fn();
+  const platform = { pty: { owns: () => true, service: { ack } } } as unknown as DesktopPlatformServices;
+  profile()({}, platform);
+  const { acknowledgePty } = createDesktopPlatformHandlers(platform);
+  const { writes } = await measureSqliteWrites(async () => {
+    for (let i = 0; i < 4; i++) acknowledgePty({ sessionId: "s", lease: "l", streamId: 5, bytes: 256 * 1024 }, context);
+  });
+  expect(ack).toHaveBeenCalledTimes(4);
+  expect(writes.commits).toBe(0);
 });

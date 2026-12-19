@@ -17,7 +17,9 @@ function handlers(services: Record<string, unknown>) {
 }
 
 it("partitions every registry tag exactly once across built-ins, platform services and Outpost only", () => {
-  const { reads, writes } = handlers({});
+  const { reads, writes } = handlers({
+    filePush: vi.fn(), messaging: { exportOriginal: vi.fn() }, pty: { rename: vi.fn() },
+  });
   const builtin = [
     "directory.roots", "thread.admission", "thread.backends", "model.recents", "turn.active", "mcp.threadConnections",
     "mcp.describe", "mcp.servers", "git.pullRequests", "git.status", "git.workingState", "tcp.services",
@@ -33,7 +35,7 @@ it("partitions every registry tag exactly once across built-ins, platform servic
   const outpost = ["outpost.modelSync", "outpost.update", "outpost.shutdown"];
   const method = (tag: string) => tag.replace(/\.([a-z])/, (_, initial: string) => initial.toUpperCase());
   expect(Object.keys(reads)).toHaveLength(63);
-  expect(Object.keys(writes)).toHaveLength(129);
+  expect(Object.keys(writes)).toHaveLength(128);
   expect([...Object.keys(reads), ...builtin.map(method)].sort()).toEqual(Object.keys(queries).map(method).sort());
   expect([...Object.keys(writes), ...bound.map(method), ...outpost.map(method)].sort()).toEqual(Object.keys(commands).map(method).sort());
   for (const fn of [...Object.values(reads), ...Object.values(writes)]) expect(typeof fn).toBe("function");
@@ -320,19 +322,25 @@ it("defers launchpad bytes until owner registration and stamps the resulting thr
 });
 
 it("gates PTY acknowledgements and rename by viewer, session, lease and bound stream", async () => {
-  const ack = vi.fn(async () => true);
+  const ack = vi.fn();
   const rename = vi.fn(async () => true);
   const owns = (viewer: string, session: string, lease: string, stream?: number) =>
     viewer === "alice" && session === "s" && lease === "lease" && (stream === undefined || stream === 5);
-  const { writes } = handlers({ pty: { owns, ack, rename } });
+  const { writes, acknowledgePty } = handlers({ pty: { owns, service: { ack }, rename } });
   const target = { sessionId: "s" };
   const input = { lease: "lease", bytes: 128, streamId: 5 };
-  expect(await writes.ptyAck(target, { ...input, streamId: 6 }, caller, work)).toEqual(refused);
-  expect(await writes.ptyRename(target, { lease: "bad", name: "new" }, caller, work)).toEqual(refused);
+  const consume = { ...target, ...input };
+  const denied = expect.objectContaining({ code: E.ERR_SCOPE_DENIED });
+  expect(() => acknowledgePty({ ...consume, streamId: 6 }, caller)).toThrow(denied);
+  expect(() => acknowledgePty(consume, { ...caller, grants: 0n })).toThrow(denied);
+  expect(() => acknowledgePty(consume, { ...caller, authenticatedOrigin: "bob" })).toThrow(denied);
+  expect(() => acknowledgePty({ ...consume, bytes: 0 }, caller)).toThrow();
+  expect(() => handlers({}).acknowledgePty(consume, caller)).toThrow(expect.objectContaining({ code: E.ERR_PROFILE_UNSUPPORTED }));
+  expect(await writes.ptyRename!(target, { lease: "bad", name: "new" }, caller, work)).toEqual(refused);
   expect(ack).not.toHaveBeenCalled();
   expect(rename).not.toHaveBeenCalled();
-  await writes.ptyAck(target, input, caller, work);
-  expect(ack).toHaveBeenCalledExactlyOnceWith({ ...target, ...input }, { ...caller, ...work });
+  acknowledgePty(consume, caller);
+  expect(ack).toHaveBeenCalledExactlyOnceWith("alice", { sessionId: "s", bytes: 128 });
 });
 
 it("rejects foreign selectors in file, search and original-attachment results", async () => {
@@ -344,6 +352,31 @@ it("rejects foreign selectors in file, search and original-attachment results", 
   const denied = { code: E.ERR_SCOPE_DENIED };
   await expect(reads.filesResolve({ thread, references: ["requested"] }, caller)).rejects.toMatchObject(denied);
   await expect(reads.searchMetadata({ backend: "codex", query: "x", limit: 1 }, caller)).rejects.toMatchObject(denied);
-  await expect(writes.messagingExportOriginal({ thread }, { attachmentId: "a", receiptId: "r" }, caller, work))
+  await expect(writes.messagingExportOriginal!({ thread }, { attachmentId: "a", receiptId: "r" }, caller, work))
     .rejects.toMatchObject(denied);
+});
+
+it("charges model inventory rows against the workspace page limit", async () => {
+  const model = { backend: "codex", model: "m", threadCount: 2, fastThreadCount: 1 };
+  const page = { revision: "r", ownerEpoch: "e", threads: [], directories: [], modelGroups: [model, model] };
+  const { reads } = handlers({ workspacePage: async () => page });
+  const selector = { consumer: "test", query: { kind: "model-inventory" as const } };
+  await expect(reads.navigationWorkspace({ ...selector, pageSize: 1 }, caller)).rejects.toMatchObject({ code: E.ERR_ITEM_TOO_LARGE });
+  await expect(reads.navigationWorkspace({ ...selector, pageSize: 2 }, caller)).resolves.toEqual(page);
+});
+
+it("accepts only empty acknowledgements for the exact retained workspace generation and interval", async () => {
+  const range = { start: 9, count: 20 };
+  const generation = { revision: "r", ownerEpoch: "e" };
+  const page = { ...generation, threads: [], directories: [], rangeUnchanged: range, nextCursor: "next" };
+  const base = { consumer: "test", query: { kind: "directory-index" as const } };
+  const selector = { ...base, retainedRange: { ...generation, ...range } };
+  const read = (reply: unknown, request: typeof base = selector) =>
+    handlers({ workspacePage: async () => reply }).reads.navigationWorkspace(request, caller);
+  await expect(read(page)).resolves.toEqual(page);
+  await expect(read(page, base)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  for (const patch of [{ revision: "old" }, { ownerEpoch: "old" }, { rangeUnchanged: { ...range, start: 8 } },
+    { rangeUnchanged: { ...range, count: 19 } }, { unchanged: true }, { directories: [{}] }, { modelGroups: [{}] }]) {
+    await expect(read({ ...page, ...patch })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  }
 });

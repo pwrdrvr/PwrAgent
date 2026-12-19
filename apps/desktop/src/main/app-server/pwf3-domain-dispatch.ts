@@ -255,7 +255,6 @@ export const commandHandlers: CommandHandlers = {
   "file.push": (s, r, c, w) => s.filePush(r.target, r.typedInput, c, w),
   "messaging.exportOriginal": (s, r, c, w) => s.messagingExportOriginal(r.target, r.typedInput, c, w),
   "pty.rename": (s, r, c, w) => s.ptyRename(r.target, r.typedInput, c, w),
-  "pty.ack": (s, r, c, w) => s.ptyAck(r.target, r.typedInput, c, w),
   "messaging.upload": (s, r, c, w) => s.messagingUpload(r.target, r.typedInput, c, w),
   "factory.step": (s, r, c, w) => s.factoryStep(r.target, r.typedInput, c, w),
   "factory.pr": (s, r, c, w) => s.factoryPr(r.target, r.typedInput, c, w),

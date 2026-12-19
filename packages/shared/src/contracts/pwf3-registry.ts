@@ -451,6 +451,27 @@ const workspaceQuery = tagged("kind", 1, [
     filters: row({ attention: facetMode, approval: facetMode, pr: facetMode, unpushed: facetMode, pinned: facetMode, agent: facetMode }) })],
   ["star-map-geometry", row({ kind: lit("star-map-geometry") })],
 ]);
+// Preserve the lens field numbers without changing the collection profile.
+// Directory state counts include quiet threads outside Attention.
+const workspaceFacet = row({ emoji: text(128), count: u32 });
+const workspaceMetadata = row({
+  counts: row({
+    total: u32, active: u32, activeRemote: opt(u32), pinned: opt(u32), unread: u32, review: u32,
+    approval: opt(u32), input: opt(u32), question: opt(u32), failed: opt(u32), held: opt(u32),
+    delivery: opt(u32), blocked: opt(u32), waiting: opt(u32),
+    threadStates: opt(row({
+      active: opt(u32), "active-local": opt(u32), "active-remote": opt(u32), review: opt(u32),
+      approval: opt(u32), input: opt(u32), question: opt(u32), failed: opt(u32), held: opt(u32),
+      delivery: opt(u32), blocked: opt(u32), waiting: opt(u32),
+    })),
+  }),
+  coverage: row({ state: one("checking", "degraded", "complete"), failedProviders: opt(u32), pendingProviders: opt(u32) }),
+  collectionSize: opt(u32), attentionReactionFacets: opt(array(workspaceFacet, 64)), lensReactionFacets: opt(array(workspaceFacet, 64)),
+});
+const modelGroup = row({
+  backend: nativeBackend, model: opt(label), modelMigrationRevision: opt(id), threadCount: u32, fastThreadCount: u32,
+});
+const interval = { start: u32, count: integer(1, 0xffffffff) };
 const workspaceDirectory = row({
   key: id, label, path: opt(text(4096)), kind: one("directory", "workspace", "unlinked"), git: opt(gitSummary),
   threadCount: opt(u32), threadFilterMatchCount: opt(u32), pinnedRank: opt(id),
@@ -541,10 +562,12 @@ function buildQueries() {
     "navigation.workspace": nav(refine(row({
       query: workspaceQuery, consumer: id, backend: opt(id), readReason: opt(id), pageSize: opt(integer(1, 100)),
       cursor: opt(text(4096, 1)), anchor: opt(union(threadKey, row({ key: id }))), completeBaselineRevision: opt(id),
-      retainedRange: opt(row({ revision: id, ownerEpoch: id, start: u32, count: u32 })),
-    }), "single continuation", s => !s.cursor || !s.anchor), row({
-      revision: id, ownerEpoch: id, nextCursor: opt(text(4096, 1)), unchanged: opt(bool), metadata: opt(lensMetadata),
+      retainedRange: opt(row({ revision: id, ownerEpoch: id, ...interval })),
+    }), "single continuation", s => !(s.anchor && (s.cursor || s.completeBaselineRevision))
+      && !(s.retainedRange && (s.cursor || s.completeBaselineRevision))), row({
+      revision: id, ownerEpoch: id, nextCursor: opt(text(4096, 1)), unchanged: opt(bool), metadata: opt(workspaceMetadata),
       threads: array(fullRow, 100), directories: array(workspaceDirectory, 100),
+      modelGroups: opt(array(modelGroup, 100)), rangeUnchanged: opt(row(interval)), rangeStart: opt(u32),
     })),
     "navigation.launchpad": nav(row({ directoryKey: opt(id), knownRevision: opt(id) }), row({
       revision: id, unchanged: opt(bool), directoryKey: opt(id), defaults: opt(launchSettings),
@@ -581,6 +604,20 @@ function buildQueries() {
 
 export const queries = /* @__PURE__ */ buildQueries();
 
+type Workspace = typeof queries["navigation.workspace"];
+export function workspacePageError(selector: Infer<Workspace["selector"]>, page: Infer<Workspace["result"]>) {
+  const size = page.threads.length + page.directories.length + (page.modelGroups?.length ?? 0);
+  if (size > (selector.pageSize ?? 100)) return E.ERR_ITEM_TOO_LARGE;
+  if (page.modelGroups?.length && selector.query.kind !== "model-inventory") return E.ERR_SCOPE_DENIED;
+  if (page.unchanged && (size || page.nextCursor || page.revision !== selector.completeBaselineRevision)) return E.ERR_SCOPE_DENIED;
+  const ack = page.rangeUnchanged;
+  const range = selector.retainedRange;
+  if (ack && (page.unchanged || size || !range || range.revision !== page.revision || range.ownerEpoch !== page.ownerEpoch
+    || range.start !== ack.start || range.count !== ack.count || (page.rangeStart !== undefined && page.rangeStart !== ack.start))) {
+    return E.ERR_SCOPE_DENIED;
+  }
+}
+
 type QueryTag = keyof typeof queries;
 function queryRequest<K extends QueryTag>(tag: K) {
   const selector: (typeof queries)[K]["selector"] = queries[tag].selector;
@@ -609,6 +646,9 @@ function command(profileId: ProfileId, mask: bigint) {
 }
 
 const bindingId = integer(1, 0x7fffffff);
+// Consumption belongs to one live terminal binding. It has no request ID,
+// receipt, replay or retry after a stream replacement.
+export const ptyStreamAck = row({ sessionId: id, lease: id, streamId: bindingId, bytes: integer(1, 0xffffffff) });
 
 function buildCommands() {
   const place = command(1, 8n);
@@ -812,7 +852,6 @@ function buildCommands() {
       row({ path: text(4096, 1), sizeBytes: u32, sha256: text(64, 64) })),
     "messaging.exportOriginal": deliver(originalContext, row({ attachmentId: id, receiptId: id }), original),
     "pty.rename": shell(terminal, row({ lease: id, name: label })),
-    "pty.ack": shell(terminal, row({ ...binding, bytes: integer(1, 0xffffffff) })),
     "messaging.upload": deliver(destination, ref),
     "factory.step": build(project, factory),
     "factory.pr": command(8, 1056n)(project, row({ factory, branch: id, base: id, title: label })),
@@ -1027,6 +1066,12 @@ function buildRegistry() {
     });
   for (const tag of Object.keys(queries) as QueryTag[]) {
     const q = queries[tag];
+    if (tag === "navigation.workspace") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) => ({
+        responseSchema: refine(queries[tag].result, "matching workspace page", page => !workspacePageError(selector, page)),
+      }));
+      continue;
+    }
     register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag });
   }
 

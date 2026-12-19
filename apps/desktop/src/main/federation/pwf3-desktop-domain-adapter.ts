@@ -247,7 +247,6 @@ const commandBindings = {
   "file.push": ["filePush", "file_push"],
   "messaging.exportOriginal": ["messagingExportOriginal", "messaging_original_attachments_v1"],
   "pty.rename": ["ptyRename", "remote_pty"],
-  "pty.ack": ["ptyAck", "remote_pty"],
   "messaging.upload": ["messagingUpload", "messaging_files"],
   "factory.step": ["factoryStep", "factory_federation_v2"],
   "factory.pr": ["factoryPr", "factory_federation_v2"],
@@ -831,8 +830,9 @@ export type PlatformReads = Omit<OwnerQueries,
   "directoryRoots" | "threadBackends" | "threadAdmission" | "turnActive" | "mcpThreadConnections" | "mcpDescribe"
   | "mcpServers" | "adminApplications" | "adminLoad" | "modelRecents" | "messagingPlatforms" | "factoryProjects"
   | "gitStatus" | "gitWorkingState" | "gitPullRequests" | "tcpServices">;
-export type PlatformWrites = Omit<OwnerCommands,
-  "threadCreate" | "threadFork" | "threadRename" | "threadLock" | "threadTokenMiser" | "threadJobMonitor"
+type OptionalWrites = "filePush" | "messagingExportOriginal" | "ptyRename";
+export type PlatformWrites = Partial<Pick<OwnerCommands, OptionalWrites>> & Omit<OwnerCommands, OptionalWrites
+  | "threadCreate" | "threadFork" | "threadRename" | "threadLock" | "threadTokenMiser" | "threadJobMonitor"
   | "threadModel" | "mcpConfigure" | "environmentRun" | "environmentSet" | "turnInterrupt" | "turnStart"
   | "turnQueue" | "turnSteer" | "modelRecord" | "threadSeen" | "directoryPin" | "threadSnooze" | "threadSettle"
   | "gitClone" | "gitCancelClone" | "tcpLease" | "tcpRenew" | "tcpRelease" | "tcpRemove" | "ptyResize" | "ptyClose"

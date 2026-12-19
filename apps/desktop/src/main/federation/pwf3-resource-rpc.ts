@@ -61,7 +61,12 @@ export interface ResourceHost {
   routing?: Routing;
   full(peer: string): boolean;
   permissions(): { filePush: boolean; filePull?: boolean };
-  resources?: { inbox?: string; download?(request: Download, caller: string): Promise<Source> };
+  resources?: {
+    inbox?: string;
+    download?(request: Download, caller: string): Promise<Source>;
+    // Opt in only when file.push is enabled and its owner delivery port is bound.
+    filePushEnabled?(caller: string): boolean;
+  };
   session(peer: string): Session | undefined;
   capabilities(session: Session): FederationCapability[] | undefined;
 }
@@ -414,6 +419,9 @@ export class ResourceRpc {
       || (request.purpose === "threadFile" && target.kind !== "thread")
       || (request.purpose === "turnInput" && target.kind === "owner")) fail();
     const upload = request.direction === "upload";
+    if (request.purpose === "filePush" && !this.host.resources?.filePushEnabled?.(caller)) {
+      fail(E.ERR_PROFILE_UNSUPPORTED);
+    }
     const size = upload ? Number(request.length) : maxBytes;
     if (size > maxBytes || (upload && !request.requestedLifetime)) fail(E.ERR_INVALID_REQUEST);
     const count = this.reservations.get(caller) ?? 0;

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { link, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { constants, copyFile, link, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
 import { fields } from "@pwragent/federation/pwf3-transport/session";
@@ -32,6 +32,7 @@ type Access = {
   retainedMedia?(caller: string, thread: ThreadKey, selector: Extract<Download["selector"], { url: string }>):
     ReturnType<NonNullable<Resources["download"]>>;
   inbox?: string;
+  filePushEnabled?: Resources["filePushEnabled"];
 };
 
 function fail(code: E = E.ERR_SCOPE_DENIED): never {
@@ -86,6 +87,7 @@ export function createDesktopResourceAdapter(options: Access): Resources {
   const { registry } = options;
   return {
     inbox: options.inbox ?? threadInboxRoot(),
+    filePushEnabled: options.filePushEnabled,
     async download({ purpose, target, selector }, caller) {
       if (target.kind !== "thread" || !isAppServerBackendKind(target.thread.backend)) fail();
       const key = { backend: target.thread.backend, threadId: target.thread.threadId };
@@ -265,9 +267,17 @@ export function desktopFilePush(resources: Pick<ResourceRpc, "deliverFilePush">,
           const suffix = i < 2 ? i : randomUUID();
           const destination = path.join(root, suffix ? `${stem} (${suffix})${ext}` : name);
           if (Buffer.byteLength(destination) > 4096 || options.directory() !== directory) fail(E.ERR_STORAGE_IO);
-          authorize();
           try {
-            await link(source, destination);
+            authorize();
+            try {
+              await link(source, destination);
+            } catch (error) {
+              const code = (error as NodeJS.ErrnoException).code;
+              if (!["EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS"].includes(code ?? "")) throw error;
+              if (options.directory() !== directory) fail(E.ERR_STORAGE_IO);
+              authorize();
+              await copyFile(source, destination, constants.COPYFILE_EXCL);
+            }
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
             throw error;

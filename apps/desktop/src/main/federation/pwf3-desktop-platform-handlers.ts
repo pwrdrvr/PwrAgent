@@ -8,9 +8,11 @@ import { mcpConnectionsForPeer, type McpConnectionStatus } from "@pwragent/share
 import type { NavigationLaunchpadAgent } from "@pwragent/shared/contracts/navigation";
 import type { AppServerListSkillsResponse, AppServerThreadMessageOrigin, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ListOperatorRequestsResponse } from "@pwragent/shared/contracts/operator-requests";
-import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import type { commands, queries, ReplayCursor, ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
-import type { Infer } from "@pwragent/shared/contracts/pwf3-schema";
+import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import {
+  ptyStreamAck, workspacePageError, type commands, type queries, type ReplayCursor, type ThreadKey,
+} from "@pwragent/shared/contracts/pwf3-registry";
+import { encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import type { AgentNotificationsSnapshot } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
@@ -185,10 +187,9 @@ export interface DesktopPlatformServices extends DesktopServices {
     remove: ThreadChange<"git.remove">;
   };
   pty: DesktopServices["pty"] & {
-    service: DesktopServices["pty"]["service"] & Pick<FederationPtyService, "snapshot">;
+    service: DesktopServices["pty"]["service"] & Pick<FederationPtyService, "snapshot"> & Partial<Pick<FederationPtyService, "ack">>;
     sessions(viewer: string, thread?: Thread): Iterable<Session>;
     rename?: Change<{ sessionId: string } & Input<"pty.rename">>;
-    ack?: Change<{ sessionId: string } & Input<"pty.ack">>;
     state(viewer: string, session: string, lease: string): QueryResult<"pty.state">;
     open(input: Input<"pty.open">, caller: Write): Promise<Session>;
     detach: Change<{ sessionId: string } & Input<"pty.detach">>;
@@ -432,8 +433,8 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
   return {
     async navigationWorkspace(s, c) {
       const page = await d.workspacePage?.(s, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
-      if (page.threads.length + page.directories.length > (s.pageSize ?? 100)) reject(E.ERR_ITEM_TOO_LARGE);
-      if (page.unchanged && (page.revision !== s.completeBaselineRevision || page.threads.length || page.directories.length)) reject();
+      const error = workspacePageError(s, page);
+      if (error) reject(error);
       return page;
     },
     async launchpadStatus(s, c) {
@@ -666,7 +667,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     const before = rows.filter(row => row.queueEntryId !== input.queueEntryId)[input.position];
     return { queueEntryId: input.queueEntryId, beforeQueueEntryId: before?.queueEntryId };
   }
-  return {
+  const writes: PlatformWrites = {
     async directoryRegister(_, { path, name }, { authenticatedOrigin: viewer }) {
       // RemoteProjectService derives the label from the selected folder.
       if (name !== basename(path)) return failed;
@@ -855,10 +856,6 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       if (!pty.rename || !pty.owns(c.authenticatedOrigin, t.sessionId, i.lease)) return failed;
       return confirm(pty.rename({ ...t, ...i }, { ...c, ...w }));
     },
-    async ptyAck(t, i, c, w) {
-      if (!pty.ack || !pty.owns(c.authenticatedOrigin, t.sessionId, i.lease, i.streamId)) return failed;
-      return confirm(pty.ack({ ...t, ...i }, { ...c, ...w }));
-    },
     async ptyOpen(_, i, c, w) {
       if (i.thread) local(i.thread);
       const result = await pty.open(i, { ...c, ...w });
@@ -969,10 +966,29 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     adminPeerPolicy: (_, i, c, w) => confirm(host.peerPolicy(i, { ...c, ...w })),
     adminMembership: (_, i, c, w) => confirm(host.membership(i, { ...c, ...w })),
   };
+  // An unbound operation must fail the dispatcher's pre-admission check.
+  if (!d.filePush) delete writes.filePush;
+  if (!d.messaging?.exportOriginal) delete writes.messagingExportOriginal;
+  if (!pty?.rename) delete writes.ptyRename;
+  return writes;
 }
 
 // Outpost self-management has no desktop implementation. Leaving those
 // three operations unbound makes dispatch reject them before admission.
 export function createDesktopPlatformHandlers(deps: DesktopPlatformServices) {
-  return { reads: readsFor(deps), writes: writesFor(deps) };
+  return {
+    reads: readsFor(deps),
+    writes: writesFor(deps),
+    // Called only by the live stream consumer. Revalidate the binding on each
+    // delivery so a retired stream cannot grant credit to a resumed shell.
+    acknowledgePty(input: Infer<typeof ptyStreamAck>, caller: OwnerContext) {
+      const { pty } = deps;
+      if (!pty?.service?.ack) reject(E.ERR_PROFILE_UNSUPPORTED);
+      encodeValue(ptyStreamAck, input);
+      const { sessionId, lease, streamId, bytes } = input;
+      const viewer = caller.authenticatedOrigin;
+      if (!(caller.grants & Pwf3GrantScope.SCOPE_PTY_OPERATE) || !pty.owns(viewer, sessionId, lease, streamId)) reject();
+      pty.service.ack(viewer, { sessionId, bytes });
+    },
+  };
 }
