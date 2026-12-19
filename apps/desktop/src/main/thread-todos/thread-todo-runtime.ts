@@ -48,6 +48,7 @@ import {
   formatInitialContinueAfterPromptNote,
   isThreadDependencyLocalThreadCondition,
   resolveInitialThreadContinueAfter,
+  truncateThreadDependencyTitle,
   type InitialThreadContinueAfter,
   type ResolvedInitialThreadContinueAfter,
 } from "@pwragent/shared/contracts/thread-dependencies";
@@ -670,7 +671,7 @@ export function installThreadTodoRuntime(params: {
           backend: condition.backend,
           threadId: condition.threadId,
         })?.title?.trim();
-        return title ? { ...condition, title: title.slice(0, 200) } : condition;
+        return title ? { ...condition, title: truncateThreadDependencyTitle(title) } : condition;
       }),
     };
   };

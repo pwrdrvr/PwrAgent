@@ -21,6 +21,8 @@ afterEach(() => {
 
 describe("ThreadWorkspaceService handoff_task continueAfter integration", () => {
   function buildHandoffWorkspaceService(overrides: {
+    parentTitle?: string;
+    siblingTitle?: string;
     threadDependencyToolHandler?: ReturnType<typeof vi.fn>;
     startTurn?: ReturnType<typeof vi.fn>;
     startThread?: ReturnType<typeof vi.fn>;
@@ -57,12 +59,12 @@ describe("ThreadWorkspaceService handoff_task continueAfter integration", () => 
       resolveAgentCallerExecutionMode: async () => "full-access" as const,
       findThreadForWorkspaceHandoff: async () => ({
         id: "parent-thread-1",
-        title: "Find and fix worst-case rendering (#688)",
+        title: overrides.parentTitle ?? "Find and fix worst-case rendering (#688)",
         linkedDirectories: [],
       }),
       resolveThreadEnvironmentCwd: async () => undefined,
       getCachedThreadSummary: ({ threadId }: { threadId: string }) =>
-        threadId === "sibling-thread" ? { id: "sibling-thread", title: "Sibling PR #687" } : undefined,
+        threadId === "sibling-thread" ? { id: "sibling-thread", title: overrides.siblingTitle ?? "Sibling PR #687" } : undefined,
       startThread,
       renameThread: vi.fn(async () => ({})),
       pendingStartedThreads: new Map(),
@@ -99,6 +101,31 @@ describe("ThreadWorkspaceService handoff_task continueAfter integration", () => 
     if (phase === "success") expect(host.startTurn).toHaveBeenCalledWith(expect.objectContaining({
       input: [{ type: "text", text: expect.stringContaining("manifest") }],
     }));
+  });
+
+  it("captures whole parent and cached sibling titles for a child handoff", async () => {
+    const prefix = "界".repeat(199);
+    const threadDependencyToolHandler = vi.fn(async () => ({
+      ok: true, data: { threadDependencies: { dependencies: [{ id: "dep", status: "waiting" }] } },
+    }));
+    const { service } = buildHandoffWorkspaceService({
+      threadDependencyToolHandler, parentTitle: `  ${prefix}🐙`, siblingTitle: `\t${prefix}𠮷`,
+    });
+    const backend = "acp:antigravity";
+    const response = await service.handoffTaskToThread({
+      operation: "handoff_task",
+      context: { backend, threadId: "parent-thread-1", turnId: "turn" },
+      args: { task: "Wait for both threads.", workspaceMode: "none", continueAfter: {
+        conditions: [{ when: "marked_done" }, { backend, threadId: "sibling-thread", when: "marked_done" }],
+        continuation: "Check both results.",
+      } },
+    });
+    expect(response.ok).toBe(true);
+    expect(threadDependencyToolHandler).toHaveBeenCalledWith(expect.objectContaining({
+      conditions: ["parent-thread-1", "sibling-thread"].map((threadId) => ({
+        backend, threadId, when: "marked_done", title: prefix,
+      })),
+    }), {}, `agent:${backend}:parent-thread-1`);
   });
 
   it("keeps a peer turn pinned to its owner when the child starts", async () => {
@@ -301,8 +328,11 @@ describe("start_thread to-do card continueAfter integration", () => {
         isPrivateDirectorWorker: () => false,
         setPwrAgentThreadTodoHandler: vi.fn((h) => { registeredTodoHandler = h; }),
         onEvent: vi.fn(() => () => {}),
-        getThreadInfo: vi.fn(({ threadId }: { threadId: string }) =>
-          threadId === "parent-1" ? { title: "Parent PR #688" } : undefined),
+        getThreadInfo: vi.fn(({ threadId }: { threadId: string }) => {
+          if (threadId === "parent-1") return { title: "Parent PR #688" };
+          if (threadId === "sibling") return { title: "界".repeat(199) + "🐙" };
+          return undefined;
+        }),
         resolveThreadWorkspaceCwd: vi.fn(async () => "/tmp/repo"),
         resolveThreadPrimaryDirectory: vi.fn(async () => undefined),
         readThreadHandoffSettings: vi.fn(async () => ({
@@ -345,7 +375,10 @@ describe("start_thread to-do card continueAfter integration", () => {
               type: "start_thread",
               prompt: "Build fix on top of #688.",
               continueAfter: {
-                conditions: [{ when: "pr_merged", prUrl: "https://github.com/pwrdrvr/PwrGit/pull/688" }],
+                conditions: [
+                  { when: "pr_merged", prUrl: "https://github.com/pwrdrvr/PwrGit/pull/688" },
+                  { backend: "codex", threadId: "sibling", when: "marked_done" },
+                ],
                 continuation: "Rebase onto main and open PR.",
               },
             },
@@ -365,7 +398,7 @@ describe("start_thread to-do card continueAfter integration", () => {
             when: "pr_merged",
             prUrl: "https://github.com/pwrdrvr/PwrGit/pull/688",
             title: "Parent PR #688",
-          }],
+          }, { threadId: "sibling", title: "界".repeat(199) }],
           continuation: "Rebase onto main and open PR.",
         },
       });

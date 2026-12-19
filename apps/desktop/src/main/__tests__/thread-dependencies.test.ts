@@ -882,6 +882,12 @@ describe("operator delivery", () => {
     expect(card.title.endsWith("…")).toBe(true);
     // A clipped title leaves the whole plan in the detail, up to its limit.
     expect(card.detail).toHaveLength(1000);
+    const prefix = "界".repeat(46);
+    const unicode = buildDependencyTodo({
+      ...base, continuation: undefined,
+      evidence: [{ ...base.evidence[0]!, condition: { ...base.conditions[0]!, title: prefix + "𠮷tail" } }],
+    });
+    expect(unicode.title).toBe(prefix + "… finished its turn");
     const many = buildDependencyTodo({
       ...base, continuation: undefined,
       evidence: ["a", "b", "c"].map((threadId) => ({ condition: condition(threadId, "ci_passed"), state: "satisfied" as const, reason: "CI passed", observedAt: 1 })),
