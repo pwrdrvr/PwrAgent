@@ -89,6 +89,7 @@ import { getDesktopMessagingStore } from "../messaging/desktop-messaging-store";
 import { toMessagingThreadBindingSummary } from "../messaging/messaging-bindings-snapshot";
 import { createThreadSearchStorage, type MessagingStoreLike } from "../storage/desktop-runtime-storage";
 import { ProviderTranscriptThreadSearchAdapter, registryTranscriptReader } from "../thread-search/thread-search-provider-adapters";
+import type { EmbeddingService } from "@pwragent/owner-core/embeddings";
 import { ThreadSearchService } from "../thread-search/thread-search-service";
 import type { RegistryHandlers } from "./backend-registry-handlers";
 import { readRecord } from "./backend-registry-notification-values";
@@ -188,6 +189,7 @@ export interface ThreadInspectionToolsHost extends Pick<RegistryHostPorts,
   readonly agentNotificationToolHandler: RegistryHandlers["agentNotificationToolHandler"];
   /** A managed Research worker, which works to its run's deadline and no later. */
   isResearchWorker(thread: { backend: AppServerBackendKind; threadId: string }): boolean;
+  isThreadSearchVisible(backend: AppServerBackendKind, threadId: string, includeArchived: boolean): boolean;
   readonly threadPrAutoDispatchHandler: RegistryHandlers["threadPrAutoDispatchHandler"];
   readonly threadTurnQueue: ThreadTurnQueue;
   readonly gitWorkingStateService: GitWorkingStateService;
@@ -453,6 +455,9 @@ export class ThreadInspectionTools {
           request.args.agentOnly === true
             ? MAX_THREAD_INSPECTION_SEARCH_LIMIT
             : limit;
+        const filterInventory = request.args.agentOnly === true
+          ? (threads: AppServerThreadSummary[]) => this.agentThreads(threads)
+          : undefined;
         const response = await searchService.search({
           ...(request.args.query !== undefined ? { query: request.args.query } : {}),
           filters,
@@ -463,7 +468,7 @@ export class ThreadInspectionTools {
           ...(request.args.semanticMode
             ? { semanticMode: request.args.semanticMode }
             : {}),
-        }, undefined, { caller: "search_threads", callId: request.context.callId });
+        }, undefined, { caller: "search_threads", callId: request.context.callId }, filterInventory);
         const enriched = await this.enrichThreadSearchResults(response.results);
         const filtered =
           request.args.agentOnly === true
@@ -3443,6 +3448,29 @@ export class ThreadInspectionTools {
     }
   }
 
+  searchEmbeddings?: EmbeddingService;
+
+  private async agentThreads(threads: AppServerThreadSummary[]): Promise<AppServerThreadSummary[]> {
+    const store = this.context.stores.threads;
+    const byBackend = new Map<AppServerBackendKind, string[]>();
+    for (const { source, id } of threads) {
+      const ids = byBackend.get(source);
+      if (ids) ids.push(id);
+      else byBackend.set(source, [id]);
+    }
+    const agents = new Set<string>();
+    for (const [backend, threadIds] of byBackend) {
+      const overlays = store.getThreadListingOverlayStates
+        ? await store.getThreadListingOverlayStates({ backend, threadIds })
+        : await store.getThreadOverlayStates?.({ backend, threadIds });
+      for (const threadId of threadIds) {
+        const overlay = overlays ? overlays[threadId] : await store.getThreadOverlayState({ backend, threadId });
+        if (overlay?.agent) agents.add(buildThreadIdentityKey(backend, threadId));
+      }
+    }
+    return threads.filter((thread) => agents.has(buildThreadIdentityKey(thread.source, thread.id)));
+  }
+
   private getThreadInspectionSearchService(): ThreadSearchService | null {
     if (this.threadInspectionSearchService !== undefined) {
       return this.threadInspectionSearchService;
@@ -3459,6 +3487,8 @@ export class ThreadInspectionTools {
       new ProviderTranscriptThreadSearchAdapter(
         registryTranscriptReader(async (request) => await this.host().readThread(request)),
       ),
+      () => this.searchEmbeddings,
+      (backend, threadId, includeArchived) => this.host().isThreadSearchVisible(backend, threadId, includeArchived),
     );
     return this.threadInspectionSearchService;
   }

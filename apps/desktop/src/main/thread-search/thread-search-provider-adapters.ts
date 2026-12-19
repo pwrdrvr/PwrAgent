@@ -31,6 +31,7 @@ export type ThreadContentSearchRequest = {
   candidates: ThreadSearchResult[] | (() => ThreadSearchResult[]);
   limit: number;
   signal?: AbortSignal;
+  collectMessage?: (candidate: ThreadSearchResult, field: string, text: string, turnId?: string) => void;
   searchOrigin?: RegistryThreadSearchOrigin;
 };
 
@@ -70,7 +71,7 @@ export class ProviderTranscriptThreadSearchAdapter {
     request: ThreadContentSearchRequest,
   ): Promise<ThreadContentSearchResponse> {
     const alternatives = parseTranscriptAlternatives(request.query);
-    if (alternatives.length === 0) {
+    if (alternatives.length === 0 && !request.collectMessage) {
       return { results: [], unavailableScopes: [], candidateCount: 0, readsByBackend: {} };
     }
 
@@ -84,7 +85,7 @@ export class ProviderTranscriptThreadSearchAdapter {
     for (let index = 0; index < candidates.length; index += 1) {
       const candidate = candidates[index]!;
       request.signal?.throwIfAborted();
-      if (canStopScanningCandidates(matched, request.limit, suffixBestBounds[index]!)) {
+      if (!request.collectMessage && canStopScanningCandidates(matched, request.limit, suffixBestBounds[index]!)) {
         break;
       }
       try {
@@ -98,6 +99,15 @@ export class ProviderTranscriptThreadSearchAdapter {
           });
         }, request.signal);
         request.signal?.throwIfAborted();
+        // Reuse the bounded lexical read. Never embed tools, commands or activity.
+        if (request.collectMessage && response.backend === candidate.backend && response.threadId === candidate.threadId) {
+          for (const message of response.replay.messages.slice(-2)) {
+            if (message.role === "user" || message.role === "assistant") {
+              request.collectMessage(candidate, `message:${message.role}`, message.text, turnIdForMessage(response, message.id));
+            }
+          }
+        }
+        if (!alternatives.length) continue;
         const match = findBestTranscriptMatch(response, alternatives);
         if (!match) {
           continue;

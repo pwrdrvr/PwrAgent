@@ -18,9 +18,11 @@ import {
   normalizeThreadSearchLimit,
   normalizeThreadSearchSemanticMode,
 } from "@pwragent/shared/contracts/thread-search";
+import type { EmbeddingService } from "@pwragent/owner-core/embeddings";
 import type { ThreadSearchStorage } from "@pwragent/owner-core/thread-search-storage";
 import type { RegistryThreadSearchOrigin } from "../app-server/registry-host-ports";
 import { getMainLogger } from "../log";
+import { prepareSemanticSearch, semanticFailure } from "./semantic-thread-search";
 import { awaitThreadSearchRead } from "./thread-search-cancellation";
 import type {
   ThreadContentSearchResponse,
@@ -41,12 +43,15 @@ export class ThreadSearchService {
     private readonly store: ThreadSearchStorage,
     private readonly listThreads: ThreadSearchThreadLister,
     private readonly contentAdapter?: ProviderTranscriptThreadSearchAdapter,
+    private readonly readEmbeddings?: () => EmbeddingService | undefined,
+    private readonly isVisibleOnOwner?: (backend: AppServerBackendKind, threadId: string, includeArchived: boolean) => boolean,
   ) {}
 
   async search(
     request: ThreadSearchRequest = {},
     signal?: AbortSignal,
     searchOrigin?: RegistryThreadSearchOrigin,
+    filterInventory?: (inventory: AppServerThreadSummary[]) => Promise<AppServerThreadSummary[]>,
   ): Promise<ThreadSearchResponse> {
     signal?.throwIfAborted();
     const startedAt = performance.now();
@@ -63,7 +68,7 @@ export class ThreadSearchService {
       backend: listBackend,
       archived: false,
     }), signal);
-    const threads = filters.includeArchived
+    const inventory = filters.includeArchived
       ? dedupeThreads([
           ...activeThreads,
           ...(await awaitThreadSearchRead(() => this.listThreads({
@@ -72,6 +77,10 @@ export class ThreadSearchService {
           }), signal)),
         ])
       : activeThreads;
+    // Apply caller-specific eligibility before either ranked window is capped.
+    const threads = filterInventory
+      ? await awaitThreadSearchRead(() => filterInventory(inventory), signal)
+      : inventory;
     signal?.throwIfAborted();
     // Listings can omit failed, unavailable or paged providers. They are a
     // visibility oracle for this request, never evidence of durable deletion.
@@ -95,26 +104,59 @@ export class ThreadSearchService {
       })
       .filter((result) => matchesFilters(result, filters));
     const contentStartedAt = performance.now();
+    const { session, unavailable } = semanticMode !== "disabled" && query
+      ? prepareSemanticSearch(this.readEmbeddings)
+      : {};
+    let candidates: ThreadSearchResult[] | undefined;
+    const getCandidates = () => candidates ??= buildContentCandidates({
+      backend, filters, identityKeys, metadataResults, store: this.store,
+    });
+    if (session) {
+      for (const candidate of getCandidates()) {
+        session.add(candidate, "metadata", [candidate.title, candidate.summary].filter(Boolean).join("\n"));
+      }
+    }
     const contentResults =
       contentMode === "metadata" || !this.contentAdapter
         ? emptyContentSearchResponse()
         : await this.contentAdapter.searchContent({
-            candidates: () => buildContentCandidates({
-              backend,
-              filters,
-              identityKeys,
-              metadataResults,
-              store: this.store,
-            }),
+            candidates: getCandidates,
+            collectMessage: session ? (...args) => session.add(...args) : undefined,
             limit,
             query,
             signal,
             searchOrigin,
           });
-    const results = mergeSearchResults(metadataResults, contentResults.results).slice(
-      0,
-      limit,
-    );
+    // A scope change can land during any model call. Recheck just the keys
+    // about to leave the owner for inference or return to the viewer.
+    const visibleKeys = (keys: string[]): Set<string> => {
+      const current = this.store.search({
+        backend: listBackend, filters, includeArchived: filters.includeArchived,
+        identityKeys: keys, limit: keys.length,
+      });
+      return new Set(current
+        // Lifecycle events reach the owner before its search projection catches up.
+        .filter((result) => this.isVisibleOnOwner?.(result.backend, result.threadId, filters.includeArchived === true) ?? true)
+        .filter((result) => matchesFilters(result, filters) && matchesThreadSearchProjects(result, projects))
+        .map((result) => result.identityKey));
+    };
+    let semanticUnavailable = unavailable;
+    let related: ThreadSearchResult[] = [];
+    if (session) {
+      try {
+        related = await session.rank(query, visibleKeys, signal);
+      } catch {
+        signal?.throwIfAborted();
+        semanticUnavailable = semanticFailure();
+      }
+    }
+    signal?.throwIfAborted();
+    let ranked = mergeSearchResults(metadataResults, [...contentResults.results, ...related]);
+    if (session && ranked.length) {
+      const visible = visibleKeys(ranked.map((result) => result.identityKey));
+      ranked = ranked.filter((result) => visible.has(result.identityKey));
+    }
+    const results = ranked.slice(0, limit);
     if (searchOrigin) {
       threadSearchLog.info("local thread search completed", {
         callerReason: searchOrigin.caller,
@@ -141,6 +183,7 @@ export class ThreadSearchService {
       results,
       searchedScopes: [
         "metadata", "projection",
+        ...(session && !semanticUnavailable ? ["semantic" as const] : []),
         ...(contentMode !== "metadata" && this.contentAdapter ? ["provider_content" as const] : []),
       ],
       unavailableScopes: [
@@ -148,8 +191,8 @@ export class ThreadSearchService {
           backend,
           contentMode,
           contentSearchAttempted: Boolean(this.contentAdapter),
-          semanticMode,
         }),
+        ...(semanticUnavailable ? [semanticUnavailable] : []),
         ...contentResults.unavailableScopes,
       ],
       truncated: results.length >= limit,
@@ -183,7 +226,6 @@ function buildUnavailableScopes(params: {
   backend: AppServerBackendScope;
   contentSearchAttempted: boolean;
   contentMode: ThreadSearchResponse["contentMode"];
-  semanticMode: ThreadSearchResponse["semanticMode"];
 }): ThreadSearchUnavailableScope[] {
   return [
     ...(params.contentMode === "metadata" || params.contentSearchAttempted
@@ -195,17 +237,6 @@ function buildUnavailableScopes(params: {
             reason: "unsupported" as const,
             message:
               "Provider content search is not wired yet; searched metadata projections only.",
-          },
-        ]),
-    ...(params.semanticMode === "disabled"
-      ? []
-      : [
-          {
-            scope: "semantic" as const,
-            backend: params.backend === "all" ? undefined : params.backend,
-            reason: "disabled" as const,
-            message:
-              "Semantic thread search is disabled by default and has no configured local index.",
           },
         ]),
   ];

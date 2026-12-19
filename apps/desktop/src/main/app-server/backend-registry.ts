@@ -625,6 +625,7 @@ import type { CodexAppServerGenerationPromotion } from "../codex-app-server/app-
 import { codexVersionFromUserAgent } from "../codex-app-server/protocol-compatibility";
 import { ProviderTranscriptThreadSearchAdapter } from "../thread-search/thread-search-provider-adapters";
 import { OwnerContentSearch } from "../thread-search/owner-content-search";
+import type { EmbeddingService } from "@pwragent/owner-core/embeddings";
 import { ThreadSearchService } from "../thread-search/thread-search-service";
 import {
   handleAutomationInspectionDynamicToolCall,
@@ -2857,6 +2858,7 @@ export class DesktopBackendRegistry {
       listAllInstalledAcpThreads: (...args: Parameters<typeof this.listAllInstalledAcpThreads>) => this.listAllInstalledAcpThreads(...args),
       listBackends: (...args: Parameters<typeof this.listBackends>) => this.listBackends(...args),
       listThreads: (...args: Parameters<typeof this.listThreads>) => this.listThreads(...args),
+      isThreadSearchVisible: (...args: Parameters<typeof this.isThreadSearchVisible>) => this.isThreadSearchVisible(...args),
       liveProfileRuntimeInstanceIds: (...args: Parameters<typeof this.liveProfileRuntimeInstanceIds>) => this.liveProfileRuntimeInstanceIds(...args),
       liveSubAgentMonitorIds: (...args: Parameters<typeof this.liveSubAgentMonitorIds>) => this.liveSubAgentMonitorIds(...args),
       get liveThreadReplayInputCursor() { return current().threadUsageLedger.liveThreadReplayInputCursorRecords; },
@@ -3816,6 +3818,17 @@ export class DesktopBackendRegistry {
       if (name === "call_mcp_tool" && role && !role.includes("script_run")) return false;
       return scriptRequestAllowed(mode, name, args, policy.profile, servers, policy.capabilities, role);
     });
+  }
+
+  private searchEmbeddings?: EmbeddingService;
+
+  setThreadSearchEmbeddings(owner: EmbeddingService, agent: EmbeddingService): void {
+    this.searchEmbeddings = owner;
+    this.threadInspectionTools.searchEmbeddings = agent;
+  }
+
+  getThreadSearchEmbeddings(): EmbeddingService | undefined {
+    return this.searchEmbeddings;
   }
 
   setEmbeddingAgentTool(
@@ -5308,7 +5321,20 @@ export class DesktopBackendRegistry {
   }
 
   listThreads(params: RegistryThreadListParams = {}): Promise<AppServerThreadSummary[]> {
-    return this.readThreadInventory(params);
+    const inventory = this.readThreadInventory(params);
+    if (params.callerReason === "thread-search" || params.callerReason === "agent-thread-inspection-search") {
+      return inventory.then((threads) => this.visibleSearchThreads(threads));
+    }
+    return inventory;
+  }
+
+  private visibleSearchThreads(threads: AppServerThreadSummary[]): AppServerThreadSummary[] {
+    return threads.filter((thread) => !this.isPrivateDirectorWorker(thread.source, thread.id));
+  }
+
+  isThreadSearchVisible(backend: AppServerBackendKind, threadId: string, includeArchived: boolean): boolean {
+    return !this.isPrivateDirectorWorker(backend, threadId)
+      && (includeArchived || this.getThreadInfo({ backend, threadId })?.archived !== true);
   }
 
   private listThreadsForResolution(params: RegistryThreadListParams, lookupThreadId?: string): Promise<AppServerThreadSummary[]> {
@@ -28845,8 +28871,10 @@ export class DesktopBackendRegistry {
     if (!this.ownerThreadSearchService) {
       this.ownerThreadSearchService = new ThreadSearchService(
         createThreadSearchStorage(),
-        async (params) => await this.listThreadSearchCandidates(params),
+        async (params) => this.visibleSearchThreads(await this.listThreadSearchCandidates(params)),
         new ProviderTranscriptThreadSearchAdapter(async (params) => await this.readThreadForContentSearch(params)),
+        () => this.searchEmbeddings,
+        (backend, threadId, includeArchived) => this.isThreadSearchVisible(backend, threadId, includeArchived),
       );
     }
     return await this.ownerThreadSearchService.search(request, signal);

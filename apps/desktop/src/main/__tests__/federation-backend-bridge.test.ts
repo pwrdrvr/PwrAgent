@@ -453,7 +453,7 @@ describe("federation backend bridge", () => {
 
   it("round-trips content search and authenticates cancellation with transcript-read permission", async () => {
     const response = { backend: "all", fetchedAt: 1, query: "DKIM", filters: {}, contentMode: "available",
-      semanticMode: "disabled", results: [], searchedScopes: ["provider_content"], unavailableScopes: [] };
+      semanticMode: "available", results: [], searchedScopes: ["provider_content", "semantic"], unavailableScopes: [] };
     const backend = { searchThreadContent: vi.fn(async () => response), cancelThreadContentSearch: vi.fn(async () => {}) };
     const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
     let rpc: FederationRpcEndpoint;
@@ -465,7 +465,7 @@ describe("federation backend bridge", () => {
     rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
       sendEnvelope: (envelope) => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
     const client = new FederationRemoteBackendClient(rpc);
-    const request = { searchId: "search", request: { query: "DKIM", contentMode: "available" as const,
+    const request = { searchId: "search", request: { query: "DKIM", contentMode: "available" as const, semanticMode: "available" as const,
       filters: { backend: "acp:grok" as const, includeArchived: true } } };
     connect(["thread_detail"]);
     expect(await client.searchThreadContent(request)).toEqual(response);

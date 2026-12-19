@@ -62,6 +62,198 @@ function resultTitles(): string[] {
     .map((title) => title.textContent ?? "");
 }
 
+function semanticResponse(
+  overrides: Partial<ThreadSearchResponse>,
+  results: ThreadSearchResult[] = [searchResult({ threadId: "one" })],
+): ThreadSearchResponse {
+  return { ...searchResponse(results), semanticMode: "available", ...overrides };
+}
+
+const noLocalModel = {
+  scope: "semantic", reason: "not_configured",
+  message: "Using keyword results. Semantic search needs a local embedding model on this instance.",
+} as const;
+
+describe("ThreadSearchPanel semantic search", () => {
+  it("opts in with a switch and still leaves archived threads out", async () => {
+    const searchThreads = vi.fn(async () => searchResponse([searchResult({ threadId: "one" })]));
+    render(<ThreadSearchPanel desktopApi={{ searchThreads } as DesktopApi} onOpenResult={vi.fn()} />);
+    const toggle = screen.getByRole("switch", { name: "Semantic search" });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(toggle).toHaveAccessibleDescription(/each instance by its own local model/);
+    await runSearch();
+    expect(searchThreads).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ semanticMode: expect.anything() }), expect.any(Function));
+    fireEvent.click(toggle);
+    await waitFor(() => expect(searchThreads).toHaveBeenCalledTimes(2));
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    expect(searchThreads).toHaveBeenLastCalledWith(expect.objectContaining({
+      semanticMode: "available", filters: { includeArchived: false },
+    }), expect.any(Function));
+  });
+
+  it("keeps the opt-in for a panel that mounts again and for a search asked for from outside", async () => {
+    const searchThreads = vi.fn(async () => searchResponse([searchResult({ threadId: "one" })]));
+    const state = createThreadSearchPanelState();
+    const panel = <ThreadSearchPanel state={state} desktopApi={{ searchThreads } as DesktopApi} onOpenResult={vi.fn()} />;
+    const view = render(panel);
+    fireEvent.click(screen.getByRole("switch", { name: "Semantic search" }));
+    // Opening a result unmounts the panel; Back mounts it again.
+    view.unmount();
+    render(panel);
+    expect(screen.getByRole("switch", { name: "Semantic search" })).toHaveAttribute("aria-checked", "true");
+    act(() => state.requestSearch("outside"));
+    await waitFor(() => expect(searchThreads).toHaveBeenCalledTimes(1));
+    expect(searchThreads).toHaveBeenLastCalledWith(
+      expect.objectContaining({ query: "outside", semanticMode: "available" }), expect.any(Function));
+  });
+
+  it("reruns the search on screen when the switch changes, but not an edited query", async () => {
+    const searchThreads = vi.fn(async () => searchResponse([searchResult({ threadId: "one" })]));
+    render(<ThreadSearchPanel desktopApi={{ searchThreads } as DesktopApi} onOpenResult={vi.fn()} />);
+    await runSearch();
+    fireEvent.click(screen.getByRole("switch", { name: "Semantic search" }));
+    await waitFor(() => expect(searchThreads).toHaveBeenCalledTimes(2));
+    await screen.findByRole("list");
+    fireEvent.change(screen.getByLabelText("Search threads"), { target: { value: "deploy later" } });
+    const toggle = screen.getByRole("switch", { name: "Semantic search" });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(searchThreads).toHaveBeenCalledTimes(2);
+  });
+
+  it("clears related results when opting out after editing without submitting", async () => {
+    const searchThreads = vi.fn(async () => semanticResponse({ searchedScopes: ["semantic"] }));
+    render(<ThreadSearchPanel desktopApi={{ searchThreads } as DesktopApi} onOpenResult={vi.fn()} />);
+    const toggle = screen.getByRole("switch", { name: "Semantic search" });
+    fireEvent.click(toggle);
+    await runSearch();
+    fireEvent.change(screen.getByLabelText("Search threads"), { target: { value: "other" } });
+    fireEvent.click(toggle);
+    expect(screen.queryByText("Keyword + related")).toBeNull();
+    expect(screen.queryByRole("list")).toBeNull();
+    expect(searchThreads).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not report a model outage for a project listing with no search text", async () => {
+    const searchThreads = vi.fn(async () => semanticResponse({ query: "@fleet" }));
+    render(<ThreadSearchPanel desktopApi={{ searchThreads } as DesktopApi} onOpenResult={vi.fn()} />);
+    fireEvent.click(screen.getByRole("switch", { name: "Semantic search" }));
+    await runSearch("@fleet");
+    expect(screen.queryByText(/keyword results only/i)).toBeNull();
+  });
+
+  it("scans navigation metadata once across owner progress updates", async () => {
+    let visits = 0;
+    const threads: NavigationThreadSummary[] = Array.from({ length: 40 }, (_, index) => ({
+      id: String(index), source: "codex", title: "Row", titleSource: "explicit", linkedDirectories: [], inbox: { inInbox: true },
+      get agent() { visits++; return undefined; },
+    }));
+    const result = semanticResponse({ searchedScopes: ["semantic"] });
+    const searchThreads = vi.fn(async (_request, progress) => {
+      for (let i = 0; i < 8; i++) progress({ ...result });
+      return result;
+    });
+    render(<ThreadSearchPanel threads={threads} desktopApi={{ searchThreads } as DesktopApi} onOpenResult={vi.fn()} />);
+    fireEvent.click(screen.getByRole("switch", { name: "Semantic search" }));
+    await runSearch();
+    expect(visits).toBeLessThanOrEqual(threads.length * 2);
+  });
+
+  it("says every result is a keyword match and offers this computer's model setup", async () => {
+    const onOpenEmbeddingsSettings = vi.fn();
+    const searchThreads = vi.fn(async () => semanticResponse({ unavailableScopes: [noLocalModel] }));
+    render(
+      <ThreadSearchPanel
+        desktopApi={{ searchThreads } as DesktopApi}
+        onOpenEmbeddingsSettings={onOpenEmbeddingsSettings}
+        onOpenResult={vi.fn()}
+      />,
+    );
+    await runSearch();
+    expect(screen.getByText("Keyword results only.").parentElement)
+      .toHaveTextContent("Keyword results only. No local model on this computer.");
+    // The notice replaces the scope chip, so the gap is told once.
+    expect(screen.queryByLabelText("Unavailable scopes")).not.toBeInTheDocument();
+    expect(screen.queryByText("Keyword + related")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Set up local model" }));
+    expect(onOpenEmbeddingsSettings).toHaveBeenCalledOnce();
+  });
+
+  it("names the instances a partial search fell back on and offers no setup for them", async () => {
+    const searchThreads = vi.fn(async () => semanticResponse({
+      searchedScopes: ["metadata", "semantic"],
+      unavailableScopes: [
+        { ...noLocalModel, instanceLabel: "Studio", message: `Studio: ${noLocalModel.message}` },
+        { scope: "semantic", reason: "error", instanceLabel: "Laptop",
+          message: "Laptop: Local model unavailable. Showing keyword results." },
+        { scope: "provider_content", reason: "error", message: "Old Mac: Update PwrAgent" },
+      ],
+    }));
+    render(
+      <ThreadSearchPanel
+        desktopApi={{ searchThreads } as DesktopApi}
+        onOpenEmbeddingsSettings={vi.fn()}
+        onOpenResult={vi.fn()}
+      />,
+    );
+    await runSearch();
+    expect(screen.getByText("Some instances returned keyword results only.").parentElement)
+      .toHaveTextContent("No local model on Studio. The local model on Laptop did not answer.");
+    expect(screen.queryByRole("button", { name: /local model/ })).not.toBeInTheDocument();
+    expect(screen.getByText("Keyword + related")).toBeInTheDocument();
+    expect(screen.getByLabelText("Unavailable scopes")).toHaveTextContent("Old Mac: Update PwrAgent");
+    expect(screen.getByLabelText("Unavailable scopes")).not.toHaveTextContent("Studio");
+  });
+
+  it("offers the model check when this computer's model did not answer", async () => {
+    const searchThreads = vi.fn(async () => semanticResponse({
+      unavailableScopes: [{ scope: "semantic", reason: "error", message: "Local model unavailable. Showing keyword results." }],
+    }));
+    render(
+      <ThreadSearchPanel
+        desktopApi={{ searchThreads } as DesktopApi}
+        onOpenEmbeddingsSettings={vi.fn()}
+        onOpenResult={vi.fn()}
+      />,
+    );
+    await runSearch();
+    expect(screen.getByText("Keyword results only.").parentElement)
+      .toHaveTextContent("The local model on this computer did not answer.");
+    expect(screen.getByRole("button", { name: "Check local model" })).toBeInTheDocument();
+  });
+
+  it("shows no notice when every instance compared threads", async () => {
+    const searchThreads = vi.fn(async () => semanticResponse({ searchedScopes: ["metadata", "semantic"] }));
+    render(<ThreadSearchPanel desktopApi={{ searchThreads } as DesktopApi} onOpenResult={vi.fn()} />);
+    await runSearch();
+    expect(screen.getByText("Keyword + related")).toBeInTheDocument();
+    expect(screen.queryByText(/keyword results only/i)).not.toBeInTheDocument();
+  });
+
+  it("attributes a related result to the instance whose model found it, without highlights", async () => {
+    const related = { matchReasons: [{ kind: "semantic_match" as const }], confidence: "medium" as const };
+    const searchThreads = vi.fn(async () => semanticResponse({ searchedScopes: ["metadata", "semantic"] }, [
+      searchResult({ threadId: "here", ...related,
+        snippets: [{ scope: "semantic", text: "Notes about the deploy pipeline" }] }),
+      searchResult({ threadId: "there", ...related, identityKey: "remote:studio:codex:there",
+        federation: {
+          ref: { backend: "codex", target: { scope: "remote", instanceId: "studio" }, threadId: "there" },
+          instanceLabel: "Studio",
+        } }),
+    ]));
+    render(<ThreadSearchPanel desktopApi={{ searchThreads } as DesktopApi} onOpenResult={vi.fn()} />);
+    await runSearch();
+    const [here, there] = screen.getAllByText("Related");
+    expect(here).toHaveAttribute("data-tooltip", "Related by the local model on this computer · Medium confidence");
+    expect(there).toHaveAttribute("data-tooltip", "Related by the local model on Studio · Medium confidence");
+    expect(screen.getByRole("button", { name: /Related, by the local model on Studio, medium confidence/ }))
+      .toBeInTheDocument();
+    // The model, not the typed word, chose this snippet.
+    expect(screen.getByText("Notes about the deploy pipeline").querySelector("mark")).toBeNull();
+  });
+});
+
 describe("ThreadSearchPanel result times", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -424,13 +616,17 @@ describe("ThreadSearchPanel", () => {
       prs: [{ provider: "github.com", number: 779, org: "example", repo: projectKey,
         state: "pending", url: `https://github.com/example/${projectKey}/pull/779` }],
     }));
-    render(<ThreadSearchPanel desktopApi={{ searchThreads } as DesktopApi}
+    const desktopApi = { searchThreads } as DesktopApi;
+    const view = render(<ThreadSearchPanel desktopApi={desktopApi}
       threads={threads} onOpenResult={vi.fn()} />);
     fireEvent.change(screen.getByLabelText("Search threads"), { target: { value: "#779 @disk" } });
     fireEvent.click(screen.getByRole("button", { name: "Search" }));
     expect(await screen.findByText("DiskHound thread")).toBeInTheDocument();
     expect(screen.queryByText("Other thread")).not.toBeInTheDocument();
     expect(searchThreads).toHaveBeenCalledWith(expect.objectContaining({ query: "#779 @disk" }), expect.any(Function));
+    // A navigation-only match must disappear when the thread leaves the viewer's scope.
+    view.rerender(<ThreadSearchPanel desktopApi={desktopApi} threads={[]} onOpenResult={vi.fn()} />);
+    expect(screen.queryByText("DiskHound thread")).not.toBeInTheDocument();
   });
 
   it("defaults global search to active threads and opens a result", async () => {

@@ -94,7 +94,9 @@ export async function searchFederatedContent(options: {
         signal?.throwIfAborted();
         addResponse({
           ...response,
-          unavailableScopes: response.unavailableScopes.map((scope) => ({ ...scope, message: `${peer.label}: ${scope.message}` })),
+          unavailableScopes: response.unavailableScopes.map((scope) => ({
+            ...scope, instanceLabel: peer.label, message: `${peer.label}: ${scope.message}`,
+          })),
           results: response.results.map((result) => {
             const ref = buildFederatedThreadRef({ backend: result.backend, threadId: result.threadId, instanceId: peer.instanceId });
             return { ...result, identityKey: federatedThreadIdentityKey(ref),
@@ -110,7 +112,8 @@ export async function searchFederatedContent(options: {
           : error instanceof Error ? error.message : String(error);
         instances.set(peer.instanceId, { instanceId: peer.instanceId, instanceLabel: peer.label,
           resultCount: 0, failed: true, error: message });
-        failures.push({ scope: "provider_content", reason: "error", message: `${peer.label}: ${message}` });
+        failures.push({ scope: "provider_content", reason: "error", instanceLabel: peer.label,
+          message: `${peer.label}: ${message}` });
       } finally {
         signal?.removeEventListener("abort", cancel);
       }

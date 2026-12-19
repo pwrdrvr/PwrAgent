@@ -125,6 +125,12 @@ export type ThreadSearchUnavailableScope = {
     | "not_indexed"
     | "error";
   message: string;
+  /**
+   * The connected instance the scope was unavailable on, set by the
+   * requesting instance when it merges a peer's response. Absent means the
+   * instance that ran the search.
+   */
+  instanceLabel?: string;
 };
 
 export type ThreadSearchResult = {

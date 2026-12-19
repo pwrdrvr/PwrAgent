@@ -18,9 +18,53 @@ import { ThreadSearchStore } from "../storage/thread-search-store";
 import { ProviderTranscriptThreadSearchAdapter, registryTranscriptReader } from "../thread-search/thread-search-provider-adapters";
 import { ThreadSearchService } from "../thread-search/thread-search-service";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
+import { localModel } from "./helpers/semantic-search-model";
 import { extractThreadReplayFromReadResult } from "@pwragent/owner-core/codex-app-server/client";
 
 describe("DesktopBackendRegistry", () => {
+  it("restricts the semantic candidate window to Agents before ranking", async () => {
+    const db = openInMemoryStateDb();
+    const agent = localModel();
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/list"] },
+      threads: Array.from({ length: 51 }, (_, index) => ({
+        id: index ? `ordinary-${index}` : "older-agent",
+        title: index ? `Ordinary ${index}` : "Sedan",
+        titleSource: "explicit", source: "codex", linkedDirectories: [], updatedAt: 1000 + index,
+      })),
+    });
+    const registry: ReturnType<typeof createDesktopBackendRegistry> = createDesktopBackendRegistry({
+      codexClient,
+      threadSearchService: new ThreadSearchService(new ThreadSearchStore(db),
+        (params) => registry.listThreads({ ...params, callerReason: "agent-thread-inspection-search" }),
+        undefined, () => agent.service),
+      overlayStore: createOverlayStoreMock({ overlays: {
+        "codex:agent-thread": createAgentOverlay(),
+        "codex:older-agent": createAgentOverlay("older-agent"),
+      } }),
+    });
+    try {
+      await registry.publishLocalEvent({
+        backend: "codex",
+        notification: { method: "turn/started", params: { threadId: "agent-thread", turnId: "turn-1", turn: { id: "turn-1" } } },
+      });
+      const response = await codexClient.emitRequest({
+        method: "item/tool/call",
+        params: {
+          threadId: "agent-thread", turnId: "turn-1", callId: "agent-search", requestId: "agent-search",
+          namespace: "pwragent", tool: "search_threads",
+          arguments: { backend: "codex", query: "automobile", contentMode: "metadata", semanticMode: "available", agentOnly: true },
+        },
+      } as AppServerPendingRequestNotification);
+      const payload = JSON.parse((response as { contentItems: Array<{ text: string }> }).contentItems[0]!.text);
+      expect(agent.embed.mock.calls.slice(1).flatMap(([inputs]) => inputs)).toEqual(["Sedan"]);
+      expect(payload.threads).toMatchObject([{ threadId: "older-agent" }]);
+    } finally {
+      await registry.close();
+      db.close();
+    }
+  });
+
   it.each([
     ["cyber_policy", "refusal", "This content was flagged for possible cybersecurity risk.", "idle"],
     ["other", "error", "The provider disconnected.", "idle"],
@@ -347,7 +391,7 @@ describe("DesktopBackendRegistry", () => {
       limit: 5,
       contentMode: "required",
       semanticMode: "required",
-    }, undefined, { caller: "search_threads", callId: "call-1" });
+    }, undefined, { caller: "search_threads", callId: "call-1" }, undefined);
     const payload = JSON.parse(
       (response as { contentItems: Array<{ text: string }> }).contentItems[0]!.text,
     );

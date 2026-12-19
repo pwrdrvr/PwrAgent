@@ -15966,7 +15966,10 @@ button.stack-display__thread,
   color: var(--text-primary);
 }
 
+/* A width container, so the narrow rules below follow the panel, not the
+   window: the sidebar and the rail both take room from it. */
 .thread-search__body {
+  container: thread-search / inline-size;
   display: flex;
   flex: 1;
   min-width: 0;
@@ -16049,6 +16052,96 @@ button.stack-display__thread,
   white-space: nowrap;
 }
 
+.thread-search__semantic {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin-top: -8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.thread-search__semantic button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 26px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.thread-search__semantic button:disabled {
+  cursor: default;
+  color: var(--text-secondary);
+}
+
+.thread-search__semantic button > span {
+  display: grid;
+  width: 15px;
+  height: 15px;
+  place-items: center;
+  border: 1px solid var(--text-secondary);
+  border-radius: 4px;
+}
+
+.thread-search__semantic button:is(:hover, [aria-checked="true"]) > span {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+/* A semantic search that fell back to keywords somewhere. Neutral surface;
+   the tone sits on the lead only, so the panel does not read as an alert. */
+.thread-search-semantic-notice {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 8px 8px 8px 12px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.thread-search-semantic-notice__text {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+
+.thread-search-semantic-notice__text strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.thread-search-semantic-notice__action {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* Narrow panels stack the action under the sentence, and the switch's
+   description under the switch. */
+@container thread-search (max-width: 520px) {
+  .thread-search-semantic-notice {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .thread-search__semantic {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
 .thread-search__help {
   flex-shrink: 0;
   padding: 12px;
@@ -16107,6 +16200,16 @@ button.stack-display__thread,
 
 .thread-search-results-meta__count {
   flex: none;
+}
+
+/* Says the results include threads a local model found related. */
+.thread-search-results-meta__mode {
+  flex: none;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 1px 8px;
+  color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .thread-search-results-meta__remote {
@@ -16343,6 +16446,13 @@ button.stack-display__thread,
 
 .thread-search-result__reason--low .thread-search-result__confidence-dot {
   background: transparent;
+}
+
+/* A related result's chip reads in the secondary text color, a step above
+   the keyword reasons, so a Related card is told apart without a new hue. */
+.thread-search-result__reason--related {
+  color: var(--text-secondary);
+  font-weight: 600;
 }
 
 /* A remote result's Remote viewer button. Buttons cannot nest, so it is the
