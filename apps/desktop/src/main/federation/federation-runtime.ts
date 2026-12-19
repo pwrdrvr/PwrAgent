@@ -4847,6 +4847,8 @@ export class DesktopFederationRuntime {
     const peer = this.visiblePeers().find((candidate) => candidate.id === target.instanceId);
     if (!peer?.capabilities.includes("file_push")) throw new Error("The target does not support file push.");
     if (peer.receiverPermissions?.filePush !== true) throw new Error("The target does not allow incoming files.");
+    const native = this.application?.client(target.instanceId);
+    if (native) return pushFederationFile(native, sourcePath, name, options);
     if (this.supportsResumableBlobs(target.instanceId)) {
       const signal = options?.signal ? AbortSignal.any([options.signal, this.blobLifetime.signal]) : this.blobLifetime.signal;
       return await pushResumableBlob(this.resumableBlobTransport(target), sourcePath, name, { ...options, signal });
@@ -6223,15 +6225,15 @@ export class DesktopFederationRuntime {
         this.turnViewers.accepted(sourceInstanceId, thread, outcome);
       },
     });
-    this.filePushReceiver = new FederationFilePushReceiver({
-      allowed: () => this.receiverPermissions().filePush,
+    const push = {
       directory: () => getDesktopSettingsService().readFederationConfig().filePushDirectory?.trim() || app.getPath("downloads"),
-      onCompleted: (peerId, result) => {
+      onCompleted: (peerId: string, result: FilePushResult) => {
         if (this.handoffFileReceipts.size >= 128) this.handoffFileReceipts.delete(this.handoffFileReceipts.keys().next().value!);
         this.handoffFileReceipts.set(result.path, { peerId, sizeBytes: result.sizeBytes, sha256: result.sha256 });
         this.messagingFileReceipts.record(peerId, result);
       },
-    });
+    };
+    this.filePushReceiver = new FederationFilePushReceiver({ ...push, allowed: () => this.receiverPermissions().filePush });
     registerFilePushHandlers(router, this.filePushReceiver);
     this.threadHandoffService = new ThreadInstanceHandoffService({
       backend: getDesktopBackendRegistry(),
@@ -6508,7 +6510,7 @@ export class DesktopFederationRuntime {
                 return this.resourceCheckoutHandler(source, { operation: "catalog", offset });
               },
               turnViewers: this.turnViewers,
-              preview: filePullReader,
+              preview: filePullReader, push,
               overlay: {
                 getThreadOverlayState: (...args) => getDesktopOverlayStore().getThreadOverlayState(...args),
                 readThreadToolAccounting: (...args) => getDesktopOverlayStore().readThreadToolAccounting(...args),

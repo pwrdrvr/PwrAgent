@@ -480,10 +480,12 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     }),
     async directoryBrowse(s, c) {
       const viewer = c.authenticatedOrigin;
-      const result = await d.projects.handle(viewer, "browse", { action: "browse", location: await location(d, viewer, s.path) });
+      const result = await d.projects.handle(viewer, "browse", { action: "browse",
+        location: await location(d, viewer, s.path), filter: s.filter,
+      });
       if (result.action !== "browse") reject(E.ERR_INTERNAL);
-      if (result.truncated) reject(E.ERR_ITEM_TOO_LARGE);
-      return page(result.folders.map(name => ({ name, path: join(s.path, name), length: 0n })), s);
+      const folders = result.folders.map(name => ({ name, path: join(s.path, name), length: 0n }));
+      return { ...page(folders, s), truncated: result.truncated };
     },
     directoryLaunchpad: (s, c) => d.workspace.launchpad(s.dirId, c),
     async threadSkills(s, c) {

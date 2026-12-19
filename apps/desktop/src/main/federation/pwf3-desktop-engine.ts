@@ -39,7 +39,7 @@ import { createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
 import { createDesktopHistoryAdapter } from "./pwf3-desktop-history-adapter";
 import { createDesktopPlatformHandlers, type DesktopPlatformServices } from "./pwf3-desktop-platform-handlers";
 import {
-  createDesktopResourceAdapter, desktopHistoryMedia, desktopMessagingAttachment, desktopThreadFileInput,
+  createDesktopResourceAdapter, desktopFilePush, desktopHistoryMedia, desktopMessagingAttachment, desktopThreadFileInput,
   desktopTransfers, desktopTurnInput,
 } from "./pwf3-desktop-resource-adapter";
 import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
@@ -64,6 +64,7 @@ interface Services extends Pick<DesktopServices, "admin" | "recents" | "navigati
   research: typeof import("../research/research-operations").localResearchOperations;
   store?: CommandReceiptStore;
   inbox?: string;
+  push?: Parameters<typeof desktopFilePush>[2];
   turnViewers: import("./turn-input-viewers").TurnInputViewers;
   preview: import("./federation-file-pull").FederationFilePullReader;
   receiveAttachment(viewer: string, destination: Destination, bytes: Buffer): Promise<boolean>;
@@ -92,7 +93,7 @@ const enabled = new Set<Dispatch["tag"] | DomainRead["tag"]>([
   "thread.snooze", "thread.settle", "thread.lock", "thread.tokenMiser", "thread.jobMonitor",
   "model.recents", "model.record", "directory.roots", "directory.browse", "directory.pin",
   "mcp.servers", "mcp.describe", "mcp.threadConnections", "factory.projects", "messaging.platforms",
-  "messaging.upload", "todo.action", "directory.register", "git.clone", "git.cancelClone",
+  "file.push", "messaging.upload", "todo.action", "directory.register", "git.clone", "git.cancelClone",
   "git.status", "git.workingState", "git.pullRequests", "git.forge",
   "thread.skills", "files.browse", "files.recent", "mcp.connections", "agent.memory", "agent.writeMemory",
   "thread.model", "mcp.configure", "environment.run", "environment.set", "environment.stop",
@@ -110,14 +111,6 @@ export function desktopGatewayGrants(migrated: bigint, manage: bigint) {
   // that advertised it. Keep the inbound gateway pin unchanged.
   const factory = migrated & Pwf3GrantScope.SCOPE_FACTORY_OPERATE;
   return { pinScopes: gatewayOffer | manage | (migrated & operations), requestScopes: gatewayOffer | operations | factory };
-}
-
-function checkRegistration(path: string) {
-  // Both the input path and the persisted directory key use the 512-byte
-  // registry id. Never admit a write whose completion cannot be encoded.
-  if (Buffer.byteLength(path) > 512 || Buffer.byteLength("directory:" + canonicalizeNavigationPath(path)) > 512) {
-    throw new CommandError(E.ERR_ITEM_TOO_LARGE);
-  }
 }
 
 export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host: DesktopHost) {
@@ -269,6 +262,11 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       },
     };
   }
+  const filePush = desktop.push && desktopFilePush({
+    deliverFilePush: (...args) => app.resources.deliverFilePush(...args),
+  }, ingress, desktop.push);
+  const filePushEnabled = (viewer: string) => !!filePush && enabled.has("file.push")
+    && host.permissions().filePush && capabilities(viewer).includes("file_push");
   const terminals = terminalLeases(host, ingress, () => publisher);
   // The adapter shares one lease table across commands and asks for
   // threads(viewer) during admission. Scope the lookup to this dispatch
@@ -282,6 +280,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       const bytes = attachment(caller, destination, ref);
       return desktop.receiveAttachment(caller.authenticatedOrigin, destination, bytes);
     });
+    ports.filePush = filePush;
     const handlers = createDesktopPlatformHandlers(ports);
     const list = handlers.reads.ptyList;
     handlers.reads.ptyList = async (selector, context) => {
@@ -310,7 +309,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if ((request.tag === "thread.skills" || request.tag.startsWith("files.")) && !host.permissions().filePull) return false;
         if (request.tag.startsWith("pty.") && !host.permissions().remoteShells) return false;
         if (request.tag.startsWith("tcp.") && !host.permissions().portForwarding) return false;
-        if (request.tag === "directory.register" && "typedInput" in request) checkRegistration(request.typedInput.path);
+        if (request.tag === "file.push" && !filePushEnabled(context.authenticatedOrigin)) return false;
         if (request.tag === "operator.requests" && !capabilities(context.authenticatedOrigin).includes("pending_request_control")) return false;
         if (request.tag === "todo.review" || request.tag === "todo.autoFix") {
           if (!capabilities(context.authenticatedOrigin).includes("thread_detail")) return false;
@@ -336,7 +335,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   }
   let domain: ReturnType<typeof dispatcher> | undefined;
   const get = () => domain ??= dispatcher();
-  const resources = createDesktopResourceAdapter(access);
+  const resources = createDesktopResourceAdapter({ ...access, filePushEnabled });
   const app: Application = bindApplication(policy, carrier, {
     ...host,
     domain: {
@@ -1312,7 +1311,6 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const ownerPath = root.startsWith("/") ? posix : win32;
     const path = ownerPath.join(root, ...segments);
     if (parsed.action === "register") {
-      checkRegistration(path);
       const directoryLabel = ownerPath.basename(path);
       const receipt = await client.command({
         ...admission(client), tag: "directory.register", target: { owner: client.peer }, typedInput: { path, name: directoryLabel },
@@ -1324,10 +1322,15 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         directoryKey: receipt.result.dirId, directoryPath: canonicalizeNavigationPath(path), directoryLabel,
       } };
     }
-    const folders = await projectNames(cursor => client.read({ tag: "directory.browse", selector: { path, ...(cursor && { cursor }) } }));
-    const filter = parsed.filter?.toLowerCase();
-    return { action: parsed.action, folders: filter ? folders.filter(name => name.toLowerCase().includes(filter)) : folders,
-      truncated: false };
+    let truncated = false;
+    const folders = await projectNames(async cursor => {
+      const result = await client.read({ tag: "directory.browse", selector: {
+        path, ...(parsed.filter && { filter: parsed.filter }), ...(cursor && { cursor }),
+      } });
+      truncated ||= result.truncated;
+      return result;
+    });
+    return { action: parsed.action, folders, truncated };
   }
 
   override async recordModelSettingsRecent(request: Input<"recordModelSettingsRecent">) {

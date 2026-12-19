@@ -1,5 +1,5 @@
 import { createHash, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -16,6 +16,8 @@ import * as navigation from "../app-server/navigation-query-source";
 import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
 import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "../federation/pwf3-desktop-engine";
 import { FederationRemoteBackendClient } from "../federation/federation-backend-bridge";
+import { RemoteProjectService } from "../federation/remote-project-service";
+import { pushFederationFile } from "../federation/federation-file-push";
 import { FederationFilePullReader, pullDesktopMarkdown } from "../federation/federation-file-pull";
 import { TurnInputViewers } from "../federation/turn-input-viewers";
 import { ProductionPolicy, trustedPeerPin } from "../federation/pwf3-production-policy";
@@ -107,6 +109,7 @@ async function network(routed: boolean, queued = false, factoryGrant?: boolean) 
           : action === "register" ? { action, project: { directoryKey: "persisted" } }
             : { action, folders: ["src", "test"], truncated: false },
       },
+      push: { directory: () => join(root, local, "downloads"), onCompleted: vi.fn() },
       inbox: join(root, local, "inbox"), store: new SqliteCommandReceiptStore(db),
       registry: {
         getLocalFilePrivateStorageRoots: () => [],
@@ -277,21 +280,46 @@ it("bounds owner inventory probes for actual TCP lease dispatches", async () => 
   }
 });
 
-it("rejects an oversized project receipt before registration", async () => {
-  const { backend, owner, root, methods, legacy } = await network(false);
-  const register = vi.spyOn(owner.desktop.projects!, "handle");
-  const size = 505 - Buffer.byteLength(root) - 3;
-  const part = "a".repeat(Math.floor(size / 3));
-  const segments = [part, part, "c".repeat(size - 2 * part.length)];
-  expect(Buffer.byteLength(join(root, ...segments))).toBe(505);
+it.each([false, true])("filters before the folder limit and preserves partial results (gateway %s)", async routed => {
+  const { backend, root, owner, legacy } = await network(routed);
+  const dir = join(realpathSync(root), "projects");
+  mkdirSync(dir);
+  const names = Array.from({ length: 101 }, (_, i) => "folder-" + String(i).padStart(3, "0"));
+  for (const name of names) mkdirSync(join(dir, name));
+  const projects = new RemoteProjectService({ roots: () => [dir], register: async () => {}, canManageProjects: () => true });
+  owner.desktop.projects!.handle = projects.handle.bind(projects);
+  const location = { root: dir, segments: [] };
+  const page = await backend.remoteProject({ action: "browse", location });
+  if (page.action !== "browse") throw new Error("Missing browse page");
+  expect(page.truncated).toBe(true);
+  expect(page.folders).toHaveLength(100);
+  const missing = names.find(name => !page.folders.includes(name))!;
+  await expect(backend.remoteProject({ action: "browse", location, filter: missing.toUpperCase() }))
+    .resolves.toEqual({ action: "browse", folders: [missing], truncated: false });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("registers a 4096-byte owner path and returns the full key (gateway %s)", async routed => {
+  const { backend, root, owner, legacy } = await network(routed);
+  const segments = Array<string>(16).fill("a".repeat(239));
+  segments.push("b".repeat(4096 - Buffer.byteLength(join(root, ...segments)) - 1));
+  const directoryKey = "directory:" + join(root, ...segments).replaceAll("\\", "/");
+  vi.spyOn(owner.desktop.projects!, "handle").mockImplementation(async (_, action) => action === "listRoots"
+    ? { action, roots: [root] }
+    : { action: "register", project: { directoryKey, directoryPath: join(root, ...segments), directoryLabel: segments.at(-1)! } });
   await expect(backend.remoteProject({ action: "register", location: { root, segments } }))
-    .rejects.toMatchObject({ code: E.ERR_ITEM_TOO_LARGE });
-  expect(methods).not.toContain("command.dispatch");
-  await expect(backend.dispatchDesktop({
-    tag: "directory.register", target: { owner: "owner" }, requestId: "oversized", createdAtMs: BigInt(Date.now()),
-    typedInput: { path: join(root, ...segments), name: segments[2] },
-  })).rejects.toMatchObject({ code: E.ERR_ITEM_TOO_LARGE });
-  expect(register).not.toHaveBeenCalled();
+    .resolves.toMatchObject({ project: { directoryKey } });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("admits only enabled native file pushes and persists verified bytes (gateway %s)", async routed => {
+  const { client, owner, methods, legacy } = await network(routed);
+  await expect(pushFederationFile(client, bytes, "test.bin")).rejects.toThrow();
+  expect(methods).not.toContain("resource.open");
+  owner.permissions.filePush = true;
+  const result = await pushFederationFile(client, bytes, "test.bin");
+  expect(readFileSync(result.path)).toEqual(bytes);
+  expect(owner.desktop.push!.onCompleted).toHaveBeenCalledExactlyOnceWith("viewer", result);
   expect(legacy).not.toHaveBeenCalled();
 });
 

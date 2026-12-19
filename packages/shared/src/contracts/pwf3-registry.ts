@@ -497,7 +497,9 @@ function buildQueries() {
 
   return {
     "directory.roots": nav(listing, list(named)),
-    "directory.browse": nav(row({ path: id, ...page }), list(file)),
+    "directory.browse": nav(row({ path: text(4096, 1), ...page, filter: opt(text(1020)) }), row({
+      items: array(row({ path: text(4352, 1), name: id, length: u64 }), 100), nextCursor: opt(cursor), truncated: bool,
+    })),
     "directory.launchpad": nav(directory, row({ command: label, path: id })),
     "thread.admission": metadata(threadKey, state),
     "thread.skills": metadata(threadPage, list(named)),
@@ -700,7 +702,7 @@ function buildCommands() {
   const tcpBinding = row({ ...binding, port: positive, expiresAtMs: u64 });
 
   return {
-    "directory.register": place(ownerTarget, row({ path: id, name: label }), directory),
+    "directory.register": place(ownerTarget, row({ path: text(4096, 1), name: label }), row({ dirId: text(4106, 1) })),
     "directory.remove": place(directory, changed),
     "directory.archive": place(directory, changed),
     "directory.seen": place(directory, changed),
