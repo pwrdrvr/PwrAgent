@@ -391,7 +391,7 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
       if (row.bottom > box.bottom) list.scrollTop += row.bottom - box.bottom + 4;
       else if (row.top < box.top) list.scrollTop -= box.top - row.top + 4;
     }
-  }, [open, placement, portalled, recentRowCount]);
+  }, [open, placement, portalled, query, recentRowCount]);
 
   const effortLevels = props.effort ? effortBar(props.effort.stops).levels : [];
   const effortIndex = props.effort ? effortLevels.indexOf(props.effort.value ?? "") : -1;
@@ -537,8 +537,10 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
                 query={query}
                 recents={recents}
                 selectedModel={props.model.value}
-                onPick={(entry) => {
-                  search.onPick(entry, pickContext);
+                onPick={(entry, chosen) => {
+                  // The chosen model is already the setting: nothing to apply,
+                  // but its tab is still where the operator is going.
+                  if (!chosen) search.onPick(entry, pickContext);
                   // The picked model's provider tab holds its effort and speed.
                   setQuery("");
                   setView("editor");
@@ -822,7 +824,8 @@ function SearchResults(props: {
   providerValue: string;
   selectedModel: string;
   pickContext: ModelSettingsPickContext;
-  onPick: (entry: ModelSettingsSearchEntry) => void;
+  /** `chosen` when the match is the current model. */
+  onPick: (entry: ModelSettingsSearchEntry, chosen: boolean) => void;
 }) {
   const result = searchModelSettings(props.query, props.entries, props.recents?.sections ?? []);
   const sections: ModelSettingsQuickSection[] = [
@@ -833,13 +836,16 @@ function SearchResults(props: {
           ? `${result.models.length} of ${result.modelCount}`
           : `${result.modelCount} ${result.modelCount === 1 ? "match" : "matches"}`,
       },
-      rows: result.models.map((entry) => ({
-        key: `search-${entry.key}`,
-        provider: entry.provider,
-        model: entry.model,
-        selected: entry.providerValue === props.providerValue && entry.modelValue === props.selectedModel,
-        onPick: () => props.onPick(entry),
-      })),
+      rows: result.models.map((entry) => {
+        const chosen = entry.providerValue === props.providerValue && entry.modelValue === props.selectedModel;
+        return {
+          key: `search-${entry.key}`,
+          provider: entry.provider,
+          model: entry.model,
+          selected: chosen,
+          onPick: () => props.onPick(entry, chosen),
+        };
+      }),
     },
     ...result.sections,
   ];
@@ -848,7 +854,7 @@ function SearchResults(props: {
       {result.models.length === 0 && result.sections.length === 0 ? (
         <p className="model-settings__empty" role="status">No models match</p>
       ) : (
-        <ModelSettingsQuickList label="Search results" pickContext={props.pickContext} sections={sections} />
+        <ModelSettingsQuickList label="Search results" pickContext={props.pickContext} pickChosen sections={sections} />
       )}
       {/* Search covers the Recent rows too, so why they are missing shows here. */}
       {props.recents?.status}
@@ -1483,6 +1489,8 @@ function ModelSettingsQuickList(props: {
   label: string;
   sections: readonly ModelSettingsQuickSection[];
   pickContext: ModelSettingsPickContext;
+  /** Pass a click on the chosen row on too, for rows that also navigate. */
+  pickChosen?: boolean;
 }) {
   const sections = props.sections.filter((section) => section.rows.length > 0);
   const rows = sections.flatMap((section) => section.rows);
@@ -1506,7 +1514,7 @@ function ModelSettingsQuickList(props: {
         type="button"
         onClick={() => {
           // The chosen row is already the setting: nothing to apply.
-          if (!row.selected) row.onPick(props.pickContext);
+          if (!row.selected || props.pickChosen) row.onPick(props.pickContext);
         }}
       >
         <span aria-hidden="true" className="model-settings__check">

@@ -173,7 +173,9 @@ describe("to-do dispatch model picker", () => {
     fireEvent.click(within(panel).getByRole("option", { name: "Codex, GPT-6.1-Sol, high effort" }));
     // The pick becomes Current and the panel stays open for its effort; This
     // thread is now a row to go back to.
-    expect(within(panel).getByRole("region", { name: "Current" }).textContent).toContain("Codex · GPT-6.1-Sol");
+    const current = within(panel).getByRole("region", { name: "Current" });
+    expect(current.textContent).toContain("Codex · GPT-6.1-Sol");
+    expect(current.textContent).not.toContain("This thread");
     expect(within(panel).getByRole("option", { name: "Claude, Opus 5.5, high effort" })).toBeTruthy();
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
