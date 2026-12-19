@@ -258,7 +258,7 @@ function descriptionForOperation(
     case "search_threads":
       return "Find PwrAgent threads. Set contentMode=metadata for titles and routing without transcript reads. Connected peers contribute metadata. Use instanceId for one peer or includeRemote=false for local search. Omit query for recent threads. Results may include pending handoffs and workspace moves. Do not retry a pending operation.";
     case "read_thread":
-      return "Page through a thread's transcript and activity. Find threadId via search_threads. Pass instanceId if known. In Code Mode, parse JSON text for read.status, read.lastError and read.lastAssistantMessage. Failed activities carry turn.error even without a reply. Token Miser may condense full transcripts. Set includeEvaluation=true only for bounded aggregate pricing and Token Miser evidence. Quote threadLink or messageLink verbatim. Use export_thread_message for full Markdown by message ID.";
+      return "Page through thread messages and activity. For truncated messages, repeat the same page with itemId=id and textOffset=nextTextOffset until absent. Find threadId via search_threads. Pass instanceId if known. In Code Mode, parse JSON text for read.status, read.lastError and read.lastAssistantMessage. Failed activities carry turn.error even without a reply. Token Miser may condense full transcripts. Set includeEvaluation=true only for bounded aggregate pricing and Token Miser evidence. Quote threadLink or messageLink verbatim. Use export_thread_message for full Markdown by message ID.";
     case "export_thread_message":
       return "Save one message’s full text as UTF-8 without returning its contents. Use read_thread with a small maxCharsPerEntry to find messages[].id. Repeat the same before and limit for older pages. Pass instanceId for a remote source. Use a new relative path in your own workspace, then read only the sections you need.";
     case "get_thread_status":
@@ -686,51 +686,60 @@ function inputSchemaForOperation(
           instanceId: {
             type: "string",
             description:
-              "Federation instance that owns the thread. Omit to check the local instance, then remembered and connected peers.",
+              "Thread owner. Omit to check locally, then peers.",
           },
           includeRemote: {
             type: "boolean",
             description:
-              "Whether to resolve the thread across connected Federation peers after checking locally. Defaults to true.",
+              "Check peers if absent locally. Default true.",
+          },
+          itemId: {
+            type: "string",
+            description: "Read just this message ID on the same page. Repeat instanceId, before and limit.",
+          },
+          textOffset: {
+            type: "integer",
+            minimum: 0,
+            description: "UTF-16 offset for itemId. Start at zero or continue from the returned nextTextOffset.",
           },
           before: {
             type: "string",
             description:
-              "Optional pagination cursor returned by a previous read_thread response.",
+              "History cursor from read.pagination.previousCursor.",
           },
           limit: {
             type: "integer",
             minimum: 1,
             maximum: 20,
             description:
-              "Maximum transcript entries to return, newest first in time order. Defaults to 10.",
+              "Newest entries to retain. Default 10.",
           },
           includeMessages: {
             type: "boolean",
             description:
-              "Whether to include normalized transcript messages. Defaults to true.",
+              "Include messages. Default true.",
           },
           includeEntries: {
             type: "boolean",
             description:
-              "Whether to include normalized timeline entries. Defaults to true.",
+              "Include timeline entries. Default true.",
           },
           includeStatus: {
             type: "boolean",
             description:
-              "Whether to include current thread status when available. Defaults to true.",
+              "Include status if available. Default true.",
           },
           includeEvaluation: {
             type: "boolean",
             description:
-              "Include effective Token Miser state and bounded aggregate pricing and Token Miser evidence from the owning instance. Defaults to false.",
+              "Include owner Token Miser state, savings and bounded aggregate pricing. Default false.",
           },
           maxCharsPerEntry: {
             type: "integer",
             minimum: 200,
             maximum: 20000,
             description:
-              "Maximum characters retained in each text-like transcript field. Defaults to 4000.",
+              "Per-field character limit. Default 4000.",
           },
         },
       };

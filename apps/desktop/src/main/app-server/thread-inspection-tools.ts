@@ -25,6 +25,7 @@ import {
   type ReadThreadToolArgs,
   type ThreadInspectionSummary,
   type ThreadMutationAppliedChange,
+  type ThreadReadResult,
 } from "@pwragent/shared/contracts/thread-tools";
 import {
   buildThreadIdentityKey,
@@ -122,6 +123,7 @@ import {
   normalizeThreadInspectionSearchRanks,
   readThreadInspectionBackend,
   readThreadMutationModelSettings,
+  readThreadMessagePage,
   threadInspectionFailure,
   toThreadInspectionSearchSummary,
   toThreadInspectionSummary,
@@ -3270,6 +3272,16 @@ export class ThreadInspectionTools {
         "instanceId cannot be used when includeRemote is false.",
       );
     }
+    if (request.operation === "read_thread") {
+      if (args.itemId !== undefined && (typeof args.itemId !== "string" || !args.itemId.trim()
+        || (args.includeMessages === false && args.includeEntries === false))) {
+        return threadInspectionFailure("invalid_arguments", "Provide a non-empty itemId and enable messages or entries.");
+      }
+      if (args.textOffset !== undefined && (args.itemId === undefined
+        || !Number.isSafeInteger(args.textOffset) || args.textOffset < 0)) {
+        return threadInspectionFailure("invalid_arguments", "textOffset requires itemId and must be a non-negative integer.");
+      }
+    }
     const before = args.before?.trim();
     const limit = clampInteger(
       args.limit,
@@ -3342,37 +3354,52 @@ export class ThreadInspectionTools {
         return await exportThreadMessage(request, replay.messages, host);
       }
       const status = response.threadStatus ?? replay.threadStatus;
-      const lastError = inspectionError(response, maxCharsPerEntry);
       const title = remote?.summary?.title ?? remote?.thread.title;
       const threadLinkRef = {
         backend: args.backend,
         threadId,
         ...(remote ? { instanceId: remote.instanceId } : {}),
       };
+      const read: ThreadReadResult = {
+        backend: args.backend,
+        threadId,
+        ...(response.tokenMiserEnabled !== undefined
+          ? { tokenMiserEnabled: response.tokenMiserEnabled }
+          : {}),
+        ...(remote
+          ? {
+              instanceId: remote.instanceId,
+              instanceLabel: remote.instanceLabel,
+            }
+          : {}),
+        ...(title ? { title } : {}),
+        threadUrl: buildThreadUrl(threadLinkRef),
+        threadLink: buildThreadMarkdownLink({
+          ...threadLinkRef,
+          title,
+        }),
+        limit,
+        ...(before ? { before } : {}),
+        maxCharsPerEntry,
+        pagination: replay.pagination,
+        ...(args.includeStatus === false
+          ? {}
+          : status
+            ? { status }
+            : {}),
+        ...(includeAccounting
+          ? { evaluation: remote?.evaluation ?? toThreadReadEvaluation(response) }
+          : {}),
+      };
+      if (args.itemId !== undefined) {
+        return readThreadMessagePage(read, replay, args.itemId, args);
+      }
+      const lastError = inspectionError(response, maxCharsPerEntry);
       return {
         ok: true,
         data: {
           read: {
-            backend: args.backend,
-            threadId,
-            ...(response.tokenMiserEnabled !== undefined
-              ? { tokenMiserEnabled: response.tokenMiserEnabled }
-              : {}),
-            ...(remote
-              ? {
-                  instanceId: remote.instanceId,
-                  instanceLabel: remote.instanceLabel,
-                }
-              : {}),
-            ...(title ? { title } : {}),
-            threadUrl: buildThreadUrl(threadLinkRef),
-            threadLink: buildThreadMarkdownLink({
-              ...threadLinkRef,
-              title,
-            }),
-            limit,
-            ...(before ? { before } : {}),
-            maxCharsPerEntry,
+            ...read,
             ...(lastError ? { lastError } : {}),
             ...(args.includeEntries === false
               ? {}
@@ -3426,15 +3453,6 @@ export class ThreadInspectionTools {
                     maxCharsPerEntry,
                   ),
                 }
-              : {}),
-            pagination: replay.pagination,
-            ...(args.includeStatus === false
-              ? {}
-              : status
-                ? { status }
-                : {}),
-            ...(includeAccounting
-              ? { evaluation: remote?.evaluation ?? toThreadReadEvaluation(response) }
               : {}),
           },
         },

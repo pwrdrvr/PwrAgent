@@ -171,6 +171,10 @@ export type ReadThreadToolArgs = {
    * Provider pagination cursor returned by a previous read_thread response.
    */
   before?: string;
+  /** Message ID on this history page. Return just its text page, preferring messages over entries. */
+  itemId?: string;
+  /** UTF-16 offset into the original message. Requires itemId and defaults to zero. */
+  textOffset?: number;
   /**
    * Maximum transcript entries to return. The newest entries of the page are
    * kept. Implementations clamp this to a bounded product limit.
@@ -1127,22 +1131,16 @@ export type ThreadReadMessageSummary = Pick<
   messageUrl: string;
   messageLink: string;
   truncated?: boolean;
+  /** Continue this message with itemId=id and textOffset=nextTextOffset. Absent at the end. */
+  nextTextOffset?: number;
 };
 
 export type ThreadReadEntrySummary =
-  | {
+  | (ThreadReadMessageSummary & {
       type: "message";
-      id: string;
-      role: AppServerThreadMessage["role"];
-      origin?: AppServerThreadMessage["origin"];
-      text: string;
-      createdAt?: number;
       phase?: AppServerTranscriptPhase;
       turn?: AppServerThreadTurnMetadata;
-      messageUrl: string;
-      messageLink: string;
-      truncated?: boolean;
-    }
+    })
   | {
       type: "activity";
       id: string;

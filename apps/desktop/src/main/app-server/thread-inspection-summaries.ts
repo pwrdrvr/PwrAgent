@@ -3,6 +3,8 @@ import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contra
 import {
   type AppServerThreadEntry,
   type AppServerThreadMessage,
+  type AppServerThreadMessageEntry,
+  type AppServerThreadReplay,
   type AppServerThreadSummary,
   type AppServerBackendKind,
   type LinkedDirectorySummary,
@@ -21,8 +23,10 @@ import {
   type PendingThreadWorkspaceMoveSummary,
   type PwrAgentThreadInspectionErrorCode,
   type PwrAgentThreadInspectionResponse,
+  type ReadThreadToolArgs,
   type ThreadReadEntrySummary,
   type ThreadReadMessageSummary,
+  type ThreadReadResult,
   type ThreadInspectionSummary,
 } from "@pwragent/shared/contracts/thread-tools";
 import { type ThreadSearchFilters, type ThreadSearchResult } from "@pwragent/shared/contracts/thread-search";
@@ -75,6 +79,40 @@ export const MAX_THREAD_PARENT_CHECK_DEPTH = 64;
 export const DEFAULT_THREAD_INSPECTION_READ_ENTRY_CHARS = 4_000;
 export const MAX_THREAD_INSPECTION_READ_ENTRY_CHARS = 20_000;
 
+// String.slice uses UTF-16 indices. A full code point starting one unit
+// before the cut means the cut would leave half a surrogate pair on each page.
+function splitsThreadMessageCharacter(text: string, offset: number): boolean {
+  return (text.codePointAt(offset - 1) ?? 0) > 0xffff;
+}
+
+export function readThreadMessagePage(
+  read: ThreadReadResult,
+  replay: AppServerThreadReplay,
+  itemId: string,
+  { includeMessages, includeEntries, textOffset = 0 }: ReadThreadToolArgs,
+): PwrAgentThreadInspectionResponse {
+  // Messages and timeline entries can share an ID. Return the text once,
+  // preferring messages unless the caller requested only the timeline.
+  const messages = includeMessages === false ? [] : replay.messages.filter((item) => item.id === itemId);
+  const entries = messages.length || includeEntries === false ? [] : replay.entries.filter(
+    (item): item is AppServerThreadMessageEntry => item.type === "message" && item.id === itemId,
+  );
+  const item = messages[0] ?? entries[0];
+  if (!item) {
+    return threadInspectionFailure("not_found", "Message not found on this page. Repeat the source instanceId, before and limit.");
+  }
+  if (messages.length + entries.length > 1) {
+    return threadInspectionFailure("invalid_arguments", "The message ID is ambiguous on this page.");
+  }
+  if (textOffset > item.text.length || splitsThreadMessageCharacter(item.text, textOffset)) {
+    return threadInspectionFailure("invalid_arguments", "Use a textOffset at a character boundary within the message.");
+  }
+  const page = entries[0]
+    ? { entries: [toThreadReadEntrySummary(entries[0], read.maxCharsPerEntry, read, read.title, textOffset)] }
+    : { messages: [toThreadReadMessageSummary(item, read.maxCharsPerEntry, read, read.title, textOffset)] };
+  return { ok: true, data: { read: { ...read, ...page } } };
+}
+
 export function toThreadReadMessageSummary(
   message: AppServerThreadMessage,
   maxCharsPerEntry: number,
@@ -84,19 +122,23 @@ export function toThreadReadMessageSummary(
     threadId: string;
   },
   title?: string,
+  textOffset = 0,
 ): ThreadReadMessageSummary {
-  const text = truncateThreadInspectionTextWithFlag(
-    message.text,
-    maxCharsPerEntry,
-  );
+  // A continuation must concatenate with the original prefix. Keep whitespace
+  // and signal truncation out of band instead of appending a literal ellipsis.
+  let end = Math.min(message.text.length, textOffset + maxCharsPerEntry);
+  if (splitsThreadMessageCharacter(message.text, end)) {
+    // Even a caller bypassing the schema with a one-unit limit must progress.
+    end += end === textOffset + 1 ? 1 : -1;
+  }
   return {
     id: message.id,
     role: message.role,
     ...(message.origin ? { origin: message.origin } : {}),
     ...(message.createdAt !== undefined ? { createdAt: message.createdAt } : {}),
-    text: text.value,
+    text: message.text.slice(textOffset, end),
     ...buildThreadMessageLinks(threadLinkRef, message.id, title),
-    ...(text.truncated ? { truncated: true } : {}),
+    ...(end < message.text.length ? { truncated: true, nextTextOffset: end } : {}),
   };
 }
 
@@ -109,24 +151,15 @@ export function toThreadReadEntrySummary(
     threadId: string;
   },
   title?: string,
+  textOffset = 0,
 ): ThreadReadEntrySummary {
   switch (entry.type) {
     case "message": {
-      const text = truncateThreadInspectionTextWithFlag(
-        entry.text,
-        maxCharsPerEntry,
-      );
       return {
         type: "message",
-        id: entry.id,
-        role: entry.role,
-        ...(entry.origin ? { origin: entry.origin } : {}),
-        text: text.value,
-        ...(entry.createdAt !== undefined ? { createdAt: entry.createdAt } : {}),
+        ...toThreadReadMessageSummary(entry, maxCharsPerEntry, threadLinkRef, title, textOffset),
         ...(entry.phase ? { phase: entry.phase } : {}),
         ...(entry.turn ? { turn: entry.turn } : {}),
-        ...buildThreadMessageLinks(threadLinkRef, entry.id, title),
-        ...(text.truncated ? { truncated: true } : {}),
       };
     }
     case "activity": {
