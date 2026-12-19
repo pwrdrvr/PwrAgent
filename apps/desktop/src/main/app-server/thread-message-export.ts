@@ -1,4 +1,5 @@
-import { lstat, mkdir, open, realpath } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { link, lstat, mkdir, open, realpath, unlink } from "node:fs/promises";
 import path from "node:path";
 import { resolveWritableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
 import type { AppServerBackendKind, AppServerThreadMessage } from "@pwragent/shared/contracts/normalized-app-server";
@@ -72,17 +73,28 @@ export async function exportThreadMessage(
       if (!(await lstat(parent)).isDirectory() || await realpath(parent) !== parent) return unsafeDestination();
     }
 
-    // Exclusive create refuses existing files, hard links and leaf symlinks.
-    // Recheck the opened inode before sending any transcript bytes to it.
-    const file = await open(target, "wx", 0o600);
+    // Write privately, then publish with a single no-replace link. Opening
+    // the destination first would expose partial text and block a retry.
+    const stage = path.join(parent, `.pwragent-export-${randomUUID()}.tmp`);
+    const file = await open(stage, "wx", 0o600);
     try {
-      const opened = await file.stat();
-      const named = await lstat(target);
-      if (!named.isFile() || opened.nlink !== 1 || named.dev !== opened.dev
-        || named.ino !== opened.ino || await realpath(target) !== target) return unsafeDestination();
-      await file.writeFile(text, "utf8");
+      const verifyStage = async () => {
+        const opened = await file.stat({ bigint: true });
+        const named = await lstat(stage, { bigint: true });
+        return named.isFile() && opened.nlink === 1n && named.dev === opened.dev
+          && named.ino === opened.ino && await realpath(stage) === stage;
+      };
+      try {
+        if (!await verifyStage()) return unsafeDestination();
+        await file.writeFile(text, "utf8");
+        if (!await verifyStage()) return unsafeDestination();
+      } finally {
+        await file.close();
+      }
+      await link(stage, target);
     } finally {
-      await file.close();
+      // Once linked, failure to remove the staging name cannot undo publication.
+      await unlink(stage).catch(() => undefined);
     }
     return { ok: true, data: { exported: {
       messageId: args.messageId, path: parts.join("/"), bytes: Buffer.byteLength(text),

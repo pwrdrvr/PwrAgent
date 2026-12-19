@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { type FileHandle, open, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
@@ -129,5 +129,27 @@ it("does not write through links, create outside parents, or replace existing fi
     expect(await readFile(path.join(workspace, "one.md"), "utf8")).toBe(message.text);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps partial bytes invisible and releases the destination after a failed write", async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "export-interrupted-"));
+  const probe = await open(path.join(workspace, "probe"), "wx");
+  await probe.close();
+  await rm(path.join(workspace, "probe"));
+  let partialVisible: boolean | undefined;
+  const spy = vi.spyOn(Object.getPrototypeOf(probe) as FileHandle, "writeFile")
+    .mockImplementationOnce(async function (this: FileHandle) {
+      await this.write("partial");
+      partialVisible = (await readdir(workspace)).includes("out.md");
+      throw new Error("interrupted");
+    });
+  try {
+    expect((await save("out.md", workspace)).ok).toBe(false);
+    expect({ partialVisible, remaining: await readdir(workspace) }).toEqual({ partialVisible: false, remaining: [] });
+    expect((await save("out.md", workspace)).ok).toBe(true);
+  } finally {
+    spy.mockRestore();
+    await rm(workspace, { recursive: true, force: true });
   }
 });
