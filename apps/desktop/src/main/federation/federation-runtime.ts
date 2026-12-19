@@ -2050,6 +2050,8 @@ export class DesktopFederationRuntime {
     const identity = await carrier.keys.loadOrCreate();
     if (!current() || controller.signal.aborted) return;
     const features = carrier === this.productionCarrier
+      && typeof carrier.features === "bigint"
+      && Array.isArray(options.capabilities)
       ? (options.capabilities.includes("transport_brotli")
         ? carrier.features | Pwf3CoreFeature.CORE_ZSTD
         : carrier.features & ~Pwf3CoreFeature.CORE_ZSTD)

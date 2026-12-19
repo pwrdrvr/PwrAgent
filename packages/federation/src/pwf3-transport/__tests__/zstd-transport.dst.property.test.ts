@@ -1,4 +1,4 @@
-import { createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { createHash, createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { constants, zstdCompressSync } from "node:zlib";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
@@ -446,4 +446,164 @@ it("keeps Mux queue.bytes within connectionLimit when a compressed RPC_REQ grows
   expect(taken.retained).toBeGreaterThanOrEqual(grewRetained);
   mux.requeueFront({ ...taken, bytes: uncompressed.value, retained: grewRetained });
   expect(mux.take()?.bytes.length).toBe(uncompressed.value.length);
+});
+
+function pseudoRandom(seed: string, length: number): Buffer {
+  const chunks: Buffer[] = [];
+  for (let i = 0; chunks.length * 32 < length; i++) {
+    chunks.push(createHash("sha256").update(`${seed}-${i}`).digest());
+  }
+  return Buffer.concat(chunks).subarray(0, length);
+}
+
+it("requeues a compressed RPC_REQ in Session.flush() when budget decrement grows wire size past remaining credit", async () => {
+  const host = identity("host");
+  const viewer = identity("viewer");
+  const close = vi.fn();
+  let clock = 1000;
+
+  // Deterministic payload containing the CBOR encoding of budget 5000 (02 19 13 88 03).
+  // Decrementing budget to 4321 breaks the ZSTD backreference match and grows compressed wire size by +2 bytes.
+  const token = Buffer.from([0x02, 0x19, 0x13, 0x88, 0x03]);
+  const raw = Buffer.concat([
+    pseudoRandom("requeue-rpc", 240),
+    Buffer.concat(Array.from({ length: 5 }, () => token)),
+    Buffer.from("x".repeat(15)),
+  ]);
+  const initialEncoded = Pwf3Codec.encode(
+    {
+      lane: Pwf3Lane.InteractiveRpc,
+      frameType: 1,
+      streamId: 1,
+      flags: 0,
+      payload: encodeCbor(new Map<number, DetCbor>([[1, "navigation.read"], [2, 5000], [3, raw]])),
+    },
+    { zstd: true, compress: true },
+  );
+  const grownEncoded = Pwf3Codec.encode(
+    {
+      lane: Pwf3Lane.InteractiveRpc,
+      frameType: 1,
+      streamId: 1,
+      flags: 0,
+      payload: encodeCbor(new Map<number, DetCbor>([[1, "navigation.read"], [2, 4321], [3, raw]])),
+    },
+    { zstd: true, compress: true },
+  );
+  if (!initialEncoded.ok || !grownEncoded.ok) throw new Error("expected valid RPC_REQ encodings");
+  const initialWireLen = initialEncoded.value.length;
+  expect(grownEncoded.value.length).toBeGreaterThan(initialWireLen);
+
+  let holdClientDeliveries = false;
+  let holdClientWriteDone = false;
+  const heldDeliveries: (() => void)[] = [];
+  const heldDones: (() => void)[] = [];
+  const queue: (() => void)[] = [];
+
+  function port(target: () => Session, isClient: boolean) {
+    return {
+      pause() {},
+      resume() {},
+      close,
+      write(bytes: Buffer, done: () => void) {
+        const copy = Buffer.from(bytes);
+        const deliver = () => target().receive(copy);
+        if (isClient && holdClientDeliveries) heldDeliveries.push(deliver);
+        else queue.push(deliver);
+        if (isClient && holdClientWriteDone) heldDones.push(done);
+        else void Promise.resolve().then(done);
+      },
+    };
+  }
+
+  const serverReceivedRpc: number[] = [];
+  const clientReceivedReplies: number[] = [];
+  const shared = {
+    features: 0x1a9n,
+    receiveScopes: 8191n,
+    scopes: 8191n,
+    profiles: new Map([[1, 2], [2, 2]]),
+    now: () => clock,
+  };
+  const server: Session = new Session(port(() => client, false), {
+    ...shared,
+    identity: host,
+    pins: () => [viewer],
+    handle: async (frame, _signal, session) => {
+      if (frame.lane === Pwf3Lane.InteractiveRpc && frame.frameType === 1) {
+        serverReceivedRpc.push(frame.streamId);
+        session.send({ lane: Pwf3Lane.InteractiveRpc, frameType: 2, streamId: frame.streamId, flags: 0, payload: fields(true) });
+      }
+    },
+  });
+  const client: Session = new Session(port(() => server, true), {
+    ...shared,
+    identity: viewer,
+    pins: () => [host],
+    handle: async (frame) => {
+      if (frame.lane === Pwf3Lane.InteractiveRpc && frame.frameType === 2) {
+        clientReceivedReplies.push(frame.streamId);
+      }
+    },
+  }, host);
+
+  async function drain() {
+    for (let i = 0; i < 60; i++) {
+      while (queue.length) queue.shift()!();
+      await Promise.resolve();
+    }
+  }
+
+  const requeueSpy = vi.spyOn(Mux.prototype, "requeueFront");
+  try {
+    await drain();
+
+    // Hold outbound deliveries so server WINDOW_UPDATEs do not return credit yet.
+    holdClientDeliveries = true;
+
+    // Consume connection credit (4 MiB = 4,194,304 B) down to exactly `initialWireLen` bytes remaining
+    // using incompressible BulkBlob frames across 8 streams (512 KiB per stream).
+    const fullChunkPayload = pseudoRandom("bulk-full", 262144 - PWF3_HEADER_BYTES);
+    for (let s = 0; s < 7; s++) {
+      const streamId = s * 2 + 1;
+      client.send({ lane: Pwf3Lane.BulkBlob, frameType: 2, streamId, flags: 0, payload: fullChunkPayload });
+      await drain();
+      client.send({ lane: Pwf3Lane.BulkBlob, frameType: 2, streamId, flags: 0, payload: fullChunkPayload });
+      await drain();
+    }
+    client.send({ lane: Pwf3Lane.BulkBlob, frameType: 2, streamId: 15, flags: 0, payload: fullChunkPayload });
+    await drain();
+
+    // Hold the final filler frame's write completion so the RPC_REQ queues behind it in Mux.
+    holdClientWriteDone = true;
+    const tailPayload = pseudoRandom("bulk-tail", 262144 - PWF3_HEADER_BYTES - initialWireLen);
+    client.send({ lane: Pwf3Lane.BulkBlob, frameType: 2, streamId: 15, flags: 0, payload: tailPayload });
+
+    // Queue RPC_REQ while remaining connection credit is exactly `initialWireLen`.
+    client.request(1, "navigation.read", 5000, raw, client.signal);
+
+    // Advance clock by 679 ms so budget decrements to 4321 and re-encoded wire size grows past remaining credit.
+    clock += 679;
+    holdClientWriteDone = false;
+    while (heldDones.length) heldDones.shift()!();
+    await drain();
+
+    // Session must NOT close with ERR_FLOW_CONTROL_EXCEEDED; it must requeue the grown frame.
+    expect(close).not.toHaveBeenCalled();
+    expect(requeueSpy).toHaveBeenCalledTimes(1);
+    expect(serverReceivedRpc).toEqual([]);
+
+    // Release held deliveries in FIFO stream order so server processes filler blobs and sends WINDOW_UPDATEs.
+    holdClientDeliveries = false;
+    queue.push(...heldDeliveries.splice(0));
+    await drain();
+
+    expect(close).not.toHaveBeenCalled();
+    expect(serverReceivedRpc).toEqual([1]);
+    expect(clientReceivedReplies).toEqual([1]);
+  } finally {
+    requeueSpy.mockRestore();
+    client.close();
+    server.close();
+  }
 });
