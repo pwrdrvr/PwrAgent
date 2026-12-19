@@ -1270,10 +1270,14 @@ export class NavigationWindowQueries {
     if (method === "federation/eventStream/changed" && event.federationTarget?.scope === "remote"
       && (!navigationQueryEventRequiresRefresh(method, params)
         || (request.inventory === "viewer" && request.federationTarget?.scope !== "remote"))) return false;
+    const sourceOwner = event.federationTarget?.scope === "remote" ? event.federationTarget.instanceId : undefined;
+    // Mounted and watched rows use viewer ranks. Only a direct peer page
+    // serves the peer's rank when that owner reorders its pins.
+    if (sourceOwner && method === "thread/pin/reordered" && request.inventory === "viewer"
+      && request.federationTarget?.scope !== "remote") return false;
     // Remote subscriptions can be wider than this machine's mounts. Only
     // the serving viewer inventory can exclude an owner across pages. A
     // pending membership read may discover a new mount; keep its fence.
-    const sourceOwner = event.federationTarget?.scope === "remote" ? event.federationTarget.instanceId : undefined;
     const viewerRowOwners = sourceOwner && page ? this.ownerPageProofs.get(page)?.viewerRowOwners : undefined;
     if (sourceOwner && request.federationTarget?.scope !== "remote" && request.inventory === "viewer"
       && !resource.membershipUncertain && page?.coverage.state === "complete" && viewerRowOwners) {

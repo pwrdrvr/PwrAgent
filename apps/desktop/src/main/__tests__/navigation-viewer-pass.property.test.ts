@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
-import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
+import { buildFederatedThreadRef, type FederationTarget } from "@pwragent/shared/contracts/federation";
 import {
   buildThreadIdentityKey,
   type NavigationQueryRequest,
@@ -32,6 +32,7 @@ import {
   resetDesktopNavigationQueryPool,
 } from "../app-server/navigation-query-pool";
 import { NavigationIndexReadPool } from "../app-server/navigation-index-read-pool";
+import { NavigationQueryStore } from "../app-server/navigation-query-store";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
 import * as projection from "@pwragent/owner-core/navigation-query-projection";
 
@@ -39,6 +40,7 @@ const current = vi.hoisted(() => ({
   store: undefined as unknown as SqliteOverlayStore,
   registry: undefined as unknown as DesktopBackendRegistry,
   cache: undefined as unknown as RemoteThreadSummaryCache,
+  readRemotePage: undefined as unknown as (request: NavigationQueryRequest) => ReturnType<NavigationQueryStore["readPage"]>,
 }));
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => current.store }));
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => current.registry }));
@@ -52,6 +54,9 @@ vi.mock("../git-info/worktree-store", () => ({
 vi.mock("../messaging/messaging-bindings-snapshot", () => ({ buildNavigationIndexMessagingBindings: async () => new Map() }));
 vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({
   remoteThreadSummaries: () => current.cache, health: async () => ({ instanceId: "viewer" }),
+  remoteNavigationOwnerQueryPage: (_target: FederationTarget, request: NavigationQueryRequest) => current.readRemotePage(request),
+  remoteTargetSupportsCapability: () => false,
+  remoteNavigationOwner: () => ({ instanceId: "peer", instanceLabel: "Peer" }),
 }) }));
 import { initializeDesktopAppServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
 
@@ -111,7 +116,7 @@ async function fixture(n: number, pooled = false, scopedPinPublications = false)
   type PinRows = NonNullable<Extract<AgentEvent["notification"], { method: "navigation/remoteThreadPins/changed" }>["params"]["rowChanges"]>;
   let publish = (_rowChanges?: PinRows) => {};
   let ownerRows = Array.from({ length: n }, (_, i): NavigationThreadSummary => ({ ...thread(`remote-${i}`, i),
-    pinnedRank: `owner-${i}`, federation: { ref: buildFederatedThreadRef({ backend: "codex", instanceId: "peer", threadId: `remote-${i}` }),
+    pinnedRank: String(1_000 + i), federation: { ref: buildFederatedThreadRef({ backend: "codex", instanceId: "peer", threadId: `remote-${i}` }),
       instanceLabel: "Peer", peerStatus: "connected" } }));
   const provider = vi.fn(async () => rows);
   const hydrate = vi.fn(async (value: NavigationThreadSummary[]) => value);
@@ -139,6 +144,11 @@ async function fixture(n: number, pooled = false, scopedPinPublications = false)
     fetchArchivedThreads: async () => [], peerStatus: () => ({ status: connected ? "connected" : "disconnected", label: "Peer" }),
     onPinnedSummariesRefreshed: (_instanceId, rowChanges) => { published++; publish(rowChanges); },
   });
+  const peerStore = new NavigationQueryStore();
+  current.readRemotePage = (request) => peerStore.readPage({ request, scopeKey: "peer", loadIndex: async () => ({
+    coverage: { state: "complete" }, directories: [],
+    threads: ownerRows.map(({ federation: _federation, ...row }) => row),
+  }) });
   const resolve = vi.spyOn(cache, "resolvePinnedThreads");
   const snapshots = vi.spyOn(store, "updateRemoteThreadPinSnapshots");
   const materialize = vi.spyOn(store, "readNavigationQueryIndex");
@@ -155,10 +165,10 @@ async function fixture(n: number, pooled = false, scopedPinPublications = false)
     getNavigationQueryPage: read,
     ...(pooled ? { releaseNavigationQuery: async (consumer: string) => getDesktopNavigationQueryPool().release(consumer) } : {}),
   });
-  const emit = (event: AgentEvent) => {
+  const emit = (event: AgentEvent, owners?: readonly FederationTarget[]) => {
     for (const listener of [...listeners]) listener(event);
     if (pooled) getDesktopNavigationQueryPool().invalidateQueryOwner(event.federationTarget, undefined, undefined, event);
-    queries.invalidate(undefined, undefined, event);
+    queries.invalidate(undefined, owners, event);
   };
   publish = (rowChanges) => emit({ backend: "codex", notification: { method: "navigation/remoteThreadPins/changed",
     params: { instanceId: "peer", ...(scopedPinPublications && rowChanges ? { rowChanges } : {}) } } });
@@ -198,9 +208,13 @@ async function fixture(n: number, pooled = false, scopedPinPublications = false)
       expect(published - before).toBe(changed ? 1 : 0);
     },
     reorderRemotePins: async () => {
-      ownerRows = ownerRows.map((row, index) => ({ ...row, pinnedRank: `owner-${n - index}` }));
-      await observeRemoteOwner({ backend: "codex", federationTarget: { scope: "remote", instanceId: "peer" },
-        notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/pin/reordered" } } });
+      ownerRows = ownerRows.map((row, index) => ({ ...row, pinnedRank: String(1_000 + n - 1 - index) }));
+      const peer = { scope: "remote", instanceId: "peer" } as const;
+      const event: AgentEvent = { backend: "codex", federationTarget: peer,
+        notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/pin/reordered" } } };
+      const publication = observeRemoteOwner(event);
+      emit(event, [peer, { scope: "local" }]);
+      await publication;
     },
     change: (i: number) => { rows = rows.map((row) => row.id === `root-${i}` ? { ...row, threadStatus: "idle" } : row); },
     close: () => { queries.dispose(); cache.dispose(); for (const listener of [...listeners]) listener({ backend: "codex",
@@ -271,23 +285,28 @@ it("refreshes only dependent sidebar pages when background checkout validation a
 
 it("keeps expanded viewer pages current when the peer changes only its own pin ranks", async () => {
   const f = await fixture(4, true, true);
-  let publications = 0;
-  const unsubscribe = f.queries.subscribe(() => { publications++; });
+  const peer = { scope: "remote", instanceId: "peer" } as const;
+  const remotePins: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", inventory: "owner",
+    federationTarget: peer, query: { kind: "lens", lens: "recents", roots: "pinned" } };
+  f.requests.set("peer-pins", remotePins);
+  const resources = () => f.queries.getSnapshot().resources;
+  const pinIds = () => resources().get("peer-pins")?.state.page?.entries.map(({ row }) => row.id);
   try {
     await f.mountVerified();
     await f.remote(0, "Mounted", false);
     await f.queries.refresh(undefined, undefined, true);
-    const before = [...f.queries.getSnapshot().resources.values()].map(({ state }) => state.page?.entries);
+    expect(pinIds()).toEqual(["remote-0", "remote-1", "remote-2", "remote-3"]);
+    const before = resources();
     f.reset();
-    publications = 0;
 
     await f.reorderRemotePins();
     await f.queries.refresh(undefined, undefined, true);
 
-    expect(f.cache.cachedRemoteThreads().find(({ id }) => id === "remote-0")?.pinnedRank).toBe("owner-4");
-    expect([...f.queries.getSnapshot().resources.values()].map(({ state }) => state.page?.entries)).toEqual(before);
-    expect({ reads: f.read.mock.calls.length, publications }).toEqual({ reads: 0, publications: 0 });
-  } finally { unsubscribe(); f.close(); }
+    expect(f.cache.cachedRemoteThreads().find(({ id }) => id === "remote-0")?.pinnedRank).toBe("1003");
+    expect(pinIds()).toEqual(["remote-3", "remote-2", "remote-1", "remote-0"]);
+    expect(f.read.mock.calls.map(([request]) => request.federationTarget)).toEqual([peer]);
+    for (const [id, resource] of before) if (id !== "peer-pins") expect(resources().get(id)).toBe(resource);
+  } finally { f.close(); }
 });
 
 it("admits births from a mounted owner outside the visible page and fences a newly mounting owner", async () => {
@@ -600,7 +619,7 @@ it("matches the owning peer and viewer pin model after generated publications an
             expect(row.title).toBe(titles.get(j) ?? `remote-${j}`);
             expect(row.threadStatus).toBe(active.get(j) ? "active" : "idle");
             expect(Boolean(row.pinnedRank)).toBe(ranked.has(j));
-            expect(row.pinnedRank).not.toBe(`owner-${j}`);
+            expect(row.pinnedRank).not.toBe(String(1_000 + j));
             expect(row.ref.ownerInstanceId).toBe("peer");
           }
         }
