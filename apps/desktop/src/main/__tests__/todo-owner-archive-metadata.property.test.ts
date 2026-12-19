@@ -85,7 +85,7 @@ it("reconciles a missing binding in one provider page while the cold To-do feed 
   expect(scopes).toEqual([["archived-199", "missing"]]);
 });
 
-it.each(["unsupported", "ignored", "incomplete"] as const)("uses the full archive listing when a scoped reply is %s", async (kind) => {
+it.each(["unsupported", "ignored", "incomplete", "using a conflicting ID alias", "including another row array"] as const)("uses the full archive listing when a scoped reply is %s", async (kind) => {
   useFilteredArchiveProtocol();
   const { client, transport } = await makeOwnerFixture();
   const archived = { id: "archived", name: "Archived", source: "cli" };
@@ -93,6 +93,8 @@ it.each(["unsupported", "ignored", "incomplete"] as const)("uses the full archiv
     if (!includedThreadIds) return { result: { data: [archived], nextCursor: null } };
     if (kind === "unsupported") return { error: { code: -32602, message: "Unknown filter" } };
     if (kind === "ignored") return { result: { data: [{ id: "unrelated" }], nextCursor: null } };
+    if (kind === "using a conflicting ID alias") return { result: { data: [{ ...archived, threadId: "deleted" }], nextCursor: null } };
+    if (kind === "including another row array") return { result: { data: [archived], results: [{ id: "deleted", source: "cli" }], nextCursor: null } };
     return { result: { data: [archived], nextCursor: "incomplete" } };
   };
 

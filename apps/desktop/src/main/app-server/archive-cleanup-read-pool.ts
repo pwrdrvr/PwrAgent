@@ -9,7 +9,6 @@ type ArchiveMembership = {
 type ArchiveEvidence = ArchiveMembership & { generation: number };
 type PendingRead = {
   generation: number;
-  ownerCandidates: ReadonlySet<string>;
   candidates: Set<string>;
   started: boolean;
   result: Promise<ArchiveEvidence | undefined>;
@@ -83,7 +82,6 @@ export class ArchiveCleanupReadPool {
         const generation = scope.generation;
         const pending: PendingRead = {
           generation,
-          ownerCandidates: candidates,
           candidates: new Set(candidates),
           started: false,
           result: Promise.resolve().then(async () => {
@@ -112,7 +110,7 @@ export class ArchiveCleanupReadPool {
           }
         }
       }
-      const { generation, result, ownerCandidates, candidates: batch } = scope.pending;
+      const { generation, result, candidates: batch } = scope.pending;
       let coverage: ReadonlySet<string> | undefined = batch;
       try {
         const evidence = await result;
@@ -121,8 +119,7 @@ export class ArchiveCleanupReadPool {
           if (this.isCurrent(backend, evidence) && coversCandidates(coverage)) return evidence;
         }
       } catch (error) {
-        if (scope.generation === generation && coversCandidates(ownerCandidates)) throw error;
-        coverage = ownerCandidates;
+        if (scope.generation === generation && coversCandidates(batch)) throw error;
       }
       if (coversCandidates(coverage)) attempts += 1;
     }

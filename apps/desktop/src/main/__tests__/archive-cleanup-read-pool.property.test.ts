@@ -175,3 +175,16 @@ it("leaves a candidate queued once the next scoped page is full", async () => {
   expect(evidence.every((reply, index) => reply.threadIds.has(String(index)))).toBe(true);
   expect(load.mock.calls.map(([ids]) => ids.size)).toEqual([50, 1]);
 });
+
+it.each([8, 16, 32, 51])("charges a failed physical batch once for %i overlapping scopes", async (count) => {
+  const pool = new ArchiveCleanupReadPool(100);
+  const failure = new Error("Provider unavailable");
+  const load = vi.fn<(ids: ReadonlySet<string>) => Promise<never>>().mockRejectedValue(failure);
+  const scopes = Array.from({ length: count }, (_, index) => new Set([String(index)]));
+  const results = await Promise.allSettled(scopes.map(ids => pool.read("codex", ids, load)));
+
+  expect(results).toEqual(scopes.map(() => ({ status: "rejected", reason: failure })));
+  expect(load.mock.calls.map(([ids]) => ids.size)).toEqual(count <= 50 ? [count] : [50, count - 50]);
+  const attempted = new Set(load.mock.calls.flatMap(([ids]) => [...ids]));
+  expect(attempted).toEqual(new Set(scopes.flatMap(ids => [...ids])));
+});

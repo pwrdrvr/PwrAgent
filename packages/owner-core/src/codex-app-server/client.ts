@@ -7474,8 +7474,10 @@ function isRequestTimeoutError(error: unknown, method: string): boolean {
 }
 
 function* threadSummariesFromValue(value: unknown, textCache: ThreadListTextCache): Generator<RawCodexThreadSummary> {
-  const items = extractThreadRecords(value);
+  yield* threadSummariesFromRecords(extractThreadRecords(value), textCache);
+}
 
+function* threadSummariesFromRecords(items: readonly Record<string, unknown>[], textCache: ThreadListTextCache): Generator<RawCodexThreadSummary> {
   for (const record of items) {
     const threadId =
       pickString(record, ["threadId", "thread_id", "id", "conversationId", "conversation_id"]) ??
@@ -11736,14 +11738,20 @@ export class CodexAppServerClient {
       timeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
     }).catch(() => undefined);
     const record = asRecord(result);
-    if (!Array.isArray(record?.data) || record.nextCursor !== null || record.data.length > candidates.size) return undefined;
+    const data = record?.data;
+    if (!Array.isArray(data) || record?.nextCursor !== null || data.length > candidates.size) return undefined;
+    // The compatibility parser accepts other containers and ID aliases. For
+    // scoped authority require the actual normalized rows to match wire data.
+    const rows = extractThreadRecords(record);
+    if (rows.length !== data.length || rows.some((row, index) => row !== data[index])) return undefined;
+    const threads = [...threadSummariesFromRecords(rows, this.threadListTextCache)];
+    if (threads.length !== rows.length) return undefined;
     const seen = new Set<string>();
-    for (const row of record.data) {
-      const id = asRecord(row)?.id;
-      if (typeof id !== "string" || !candidates.has(id) || seen.has(id)) return undefined;
+    for (const [index, { id }] of threads.entries()) {
+      if (id !== rows[index]?.id || !candidates.has(id) || seen.has(id)) return undefined;
       seen.add(id);
     }
-    return new Set(filterVisibleCodexThreads(extractThreadsFromValue(result, this.threadListTextCache)).map(({ id }) => id));
+    return new Set(filterVisibleCodexThreads(threads).map(({ id }) => id));
   }
 
   private async loadThreadListing(
