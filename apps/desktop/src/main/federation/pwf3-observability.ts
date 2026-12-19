@@ -1,0 +1,666 @@
+import {
+  PWF3_VERSION,
+  Pwf3CoreFeature,
+  Pwf3FrameType,
+  Pwf3Lane,
+  Pwf3ProfileId,
+  WireErrorCode,
+} from "@pwragent/shared/contracts/pwf3";
+import type { FederationHealthStatus } from "@pwragent/shared/contracts/federation";
+import type { FederationSessionAuditKind } from "@pwragent/shared/contracts/federation-storage";
+import type {
+  FederationTelemetryPeerCompression,
+  FederationTelemetryPeerSummary,
+  GetFederationTelemetryResult,
+} from "@pwragent/shared/contracts/federation-tools";
+import type { FrameMeta, FrameObserver, Session } from "@pwragent/federation/pwf3-transport/session";
+import { getMainLogger } from "../log";
+import {
+  recordFederationTraffic,
+  summarizeFederationTrafficHistory,
+} from "./federation-traffic-capture";
+import { snapshotPwf3Telemetry } from "./pwf3-telemetry";
+import {
+  createPwf3OtlpExporterFromEnv,
+  type Pwf3OtlpExporter,
+} from "./pwf3-otlp-exporter";
+
+const MAX_TRACKED_PEERS = 128;
+const MAX_REFUSAL_REASONS = 64;
+const MAX_TELEMETRY_PEERS_RESULT = 64;
+
+const log = getMainLogger("pwragent:federation-runtime");
+
+const CORE_FEATURE_NAMES: ReadonlyArray<readonly [bigint, string]> = [
+  [Pwf3CoreFeature.CORE_ZSTD, "zstd"],
+  [Pwf3CoreFeature.CORE_ID_TABLE, "id_table"],
+  [Pwf3CoreFeature.CORE_COLLECTION_DELTA, "collection_delta"],
+  [Pwf3CoreFeature.CORE_PEER_DIR_DELTA, "peer_dir_delta"],
+  [Pwf3CoreFeature.CORE_PQ_MLKEM768, "pq_mlkem768"],
+  [Pwf3CoreFeature.CORE_RPC_CANCEL, "rpc_cancel"],
+  [Pwf3CoreFeature.CORE_BULK_RESUME, "bulk_resume"],
+  [Pwf3CoreFeature.CORE_STREAM_RELAY, "stream_relay"],
+  [Pwf3CoreFeature.CORE_NATIVE, "native"],
+];
+
+const PROFILE_NAMES = new Map<number, string>(
+  Object.entries(Pwf3ProfileId).map(([name, id]) => [id, name.toLowerCase()]),
+);
+
+const LANE_NAMES = new Map<number, string>([
+  [Pwf3Lane.Control, "control"],
+  [Pwf3Lane.InteractiveRpc, "rpc"],
+  [Pwf3Lane.EventStream, "events"],
+  [Pwf3Lane.RealtimeIo, "realtime"],
+  [Pwf3Lane.BulkBlob, "bulk"],
+]);
+
+const FRAME_TYPE_NAMES = new Map<string, string>();
+for (const [laneKey, types] of Object.entries(Pwf3FrameType) as Array<
+  [keyof typeof Pwf3Lane, Record<string, number>]
+>) {
+  const laneNum = Pwf3Lane[laneKey];
+  for (const [typeName, typeNum] of Object.entries(types)) {
+    FRAME_TYPE_NAMES.set(`${laneNum}:${typeNum}`, typeName);
+  }
+}
+
+const WIRE_ERROR_NAMES = new Map<number, string>(
+  Object.entries(WireErrorCode).map(([name, code]) => [code, name]),
+);
+
+export function formatPwf3CoreFeatures(mask: bigint | undefined): string[] {
+  if (!mask) return [];
+  const names: string[] = [];
+  for (const [bit, label] of CORE_FEATURE_NAMES) {
+    if ((mask & bit) !== 0n) names.push(label);
+  }
+  return names;
+}
+
+export function formatPwf3Profiles(
+  profiles?: ReadonlyMap<number, number>,
+): Record<string, number> {
+  if (!profiles) return {};
+  const result: Record<string, number> = {};
+  for (const [id, version] of profiles) {
+    const name = PROFILE_NAMES.get(id);
+    if (name && Number.isInteger(version) && version > 0) {
+      result[name] = version;
+    }
+  }
+  return result;
+}
+
+export function pwf3LaneName(lane: number): string {
+  return LANE_NAMES.get(lane) ?? "other";
+}
+
+export function pwf3FrameTypeName(lane: number, frameType: number): string {
+  return FRAME_TYPE_NAMES.get(`${lane}:${frameType}`) ?? "unknown";
+}
+
+export function pwf3WireErrorName(code?: number): string | undefined {
+  if (code === undefined) return undefined;
+  return WIRE_ERROR_NAMES.get(code) ?? "unknown";
+}
+
+function sanitizeIdentifier(value: string | undefined, maxLen = 128): string {
+  if (!value) return "unknown";
+  const cleaned = value.replace(/[^\x20-\x7E]/g, "").trim();
+  return cleaned.length > 0 ? cleaned.slice(0, maxLen) : "unknown";
+}
+
+function formatSessionId(session: Session): string {
+  return session.sessionBindingId
+    ? `federation-session:${Buffer.from(session.sessionBindingId).toString("hex")}`
+    : "federation-session:pwf3";
+}
+
+export type Pwf3ActiveSessionInfo = {
+  peerId: string;
+  direction: "incoming" | "outgoing";
+  sessionId: string;
+  connectedAt: number;
+  features: string[];
+  profiles: Record<string, number>;
+  zstdEnabled: boolean;
+};
+
+type TrackedSession = Pwf3ActiveSessionInfo & {
+  session: Session;
+  replaced: boolean;
+};
+
+type PeerCompressionCounters = {
+  wireBytesSent: number;
+  uncompressedBytesSent: number;
+  wireBytesReceived: number;
+  uncompressedBytesReceived: number;
+  compressedFramesSent: number;
+  compressedFramesReceived: number;
+};
+
+export interface Pwf3ObservabilityHooks {
+  onWireTransfer?: (params: {
+    peerId: string;
+    direction: "sent" | "received";
+    byteCount: number;
+    at: number;
+  }) => void;
+  onTrafficRecord?: (
+    direction: "sent" | "received",
+    fields: Record<string, string | number | boolean | undefined>,
+  ) => void;
+  appendAudit?: (params: {
+    peerId: string;
+    sessionId: string;
+    kind: FederationSessionAuditKind;
+    createdAt: number;
+    detail?: string;
+  }) => void;
+  countLegacyConnections?: () => number;
+  isStopping?: () => boolean;
+  now?: () => number;
+  otlpExporter?: Pwf3OtlpExporter;
+  env?: Record<string, string | undefined>;
+}
+
+/**
+ * Process-local, content-free live observability hub for PWF3 sessions and frames.
+ * Bridges PWF3 frame/session telemetry into FederationTransferLedger,
+ * FederationTrafficHistory, structured runtime logs, rare session-lifecycle
+ * SQLite audit rows, the `get_federation_telemetry` MCP tool, and the opt-in
+ * OTLP/HTTP JSON exporter.
+ */
+export class Pwf3ObservabilityHub {
+  private readonly activeSessions = new Map<string, TrackedSession>();
+  private readonly compressionByPeer = new Map<string, PeerCompressionCounters>();
+  private subResetsSent = 0;
+  private subResetsReceived = 0;
+  private readonly subResetsByReason = new Map<string, number>();
+  private refusalsTotal = 0;
+  private readonly refusalsByReason = new Map<string, number>();
+  private readonly now: () => number;
+  private readonly onTrafficRecord: NonNullable<Pwf3ObservabilityHooks["onTrafficRecord"]>;
+  private otlp?: Pwf3OtlpExporter;
+  private readonly customOtlp: boolean;
+
+  constructor(private readonly hooks: Pwf3ObservabilityHooks = {}) {
+    this.now = hooks.now ?? (() => Date.now());
+    this.onTrafficRecord = hooks.onTrafficRecord ?? recordFederationTraffic;
+    this.customOtlp = hooks.otlpExporter !== undefined;
+    this.otlp = hooks.otlpExporter;
+  }
+
+  start(identity?: { instanceId?: string; appVersion?: string }): void {
+    if (!this.customOtlp && !this.otlp) {
+      this.otlp = createPwf3OtlpExporterFromEnv({
+        env: this.hooks.env,
+        instanceId: identity?.instanceId,
+        appVersion: identity?.appVersion,
+        now: this.now,
+      });
+    } else if (this.otlp && identity) {
+      this.otlp.setResourceIdentity(identity);
+    }
+    this.otlp?.start();
+    this.syncConnectionGauges();
+  }
+
+  stop(): void {
+    this.otlp?.stop();
+    if (!this.customOtlp) {
+      this.otlp = undefined;
+    }
+    this.activeSessions.clear();
+  }
+
+  observeSession(
+    session: Session,
+    direction: "incoming" | "outgoing",
+    options?: { migrated?: boolean },
+  ): FrameObserver {
+    const peerId = sanitizeIdentifier(session.peer);
+    const sessionId = formatSessionId(session);
+    const connectedAt = this.now();
+    const features = formatPwf3CoreFeatures(session.features);
+    const profiles = formatPwf3Profiles(session.profiles);
+    const zstdEnabled = features.includes("zstd");
+
+    const previous = this.activeSessions.get(peerId);
+    const replaced = Boolean(previous && previous.session !== session);
+    if (replaced && previous) {
+      previous.replaced = true;
+      if (previous.direction === "incoming") {
+        this.hooks.appendAudit?.({
+          peerId,
+          sessionId: previous.sessionId,
+          kind: "disconnected",
+          createdAt: connectedAt,
+          detail: "pwf3_replaced",
+        });
+      }
+    }
+
+    const tracked: TrackedSession = {
+      session,
+      peerId,
+      direction,
+      sessionId,
+      connectedAt,
+      features,
+      profiles,
+      zstdEnabled,
+      replaced: false,
+    };
+    if (!this.activeSessions.has(peerId) && this.activeSessions.size >= MAX_TRACKED_PEERS) {
+      this.activeSessions.delete(this.activeSessions.keys().next().value!);
+    }
+    this.activeSessions.set(peerId, tracked);
+
+    const eventMessage = direction === "incoming"
+      ? "federation pwf3 session accepted"
+      : options?.migrated
+        ? "federation pwf3 session migrated"
+        : "federation pwf3 session connected";
+
+    log.info(eventMessage, {
+      peerId,
+      protocol: "pwf3",
+      direction,
+      sessionId,
+      features: features.join(","),
+      profileCount: Object.keys(profiles).length,
+      zstd: zstdEnabled,
+      ...(replaced ? { replaced: true } : {}),
+    });
+
+    if (direction === "incoming") {
+      this.hooks.appendAudit?.({
+        peerId,
+        sessionId,
+        kind: "connected",
+        createdAt: connectedAt,
+        detail: zstdEnabled ? "pwf3_accept:zstd" : "pwf3_accept",
+      });
+    }
+
+    this.otlp?.recordLogEvent({
+      severity: "INFO",
+      body: direction === "incoming"
+        ? "federation.pwf3.session.accepted"
+        : options?.migrated
+          ? "federation.pwf3.session.migrated"
+          : "federation.pwf3.session.connected",
+      attributes: {
+        "peer.id": peerId,
+        protocol: "pwf3",
+        direction,
+        zstd: zstdEnabled,
+        features: features.join(","),
+        replaced,
+      },
+    });
+    this.syncConnectionGauges();
+
+    session.signal.addEventListener("abort", () => {
+      const stillOwner = this.activeSessions.get(peerId) === tracked;
+      if (stillOwner) {
+        this.activeSessions.delete(peerId);
+      }
+      const disconnectedAt = this.now();
+      const uptimeMs = Math.max(0, disconnectedAt - connectedAt);
+      const closeError = pwf3WireErrorName(session.closeCode);
+
+      log.info("federation pwf3 session disconnected", {
+        peerId,
+        protocol: "pwf3",
+        direction,
+        sessionId,
+        uptimeMs,
+        ...(closeError ? { closeCode: closeError } : {}),
+        ...(tracked.replaced ? { replaced: true } : {}),
+      });
+
+      if (direction === "incoming" && !tracked.replaced && !this.hooks.isStopping?.()) {
+        this.hooks.appendAudit?.({
+          peerId,
+          sessionId,
+          kind: "disconnected",
+          createdAt: disconnectedAt,
+          detail: closeError ? `pwf3_closed:${closeError}` : "pwf3_closed",
+        });
+      }
+
+      this.otlp?.recordLogEvent({
+        severity: "INFO",
+        body: "federation.pwf3.session.disconnected",
+        attributes: {
+          "peer.id": peerId,
+          protocol: "pwf3",
+          direction,
+          "uptime.ms": uptimeMs,
+          ...(closeError ? { "error.code": closeError } : {}),
+          replaced: tracked.replaced,
+        },
+      });
+      this.syncConnectionGauges();
+    }, { once: true });
+
+    return {
+      selected: () => {},
+      sent: (lane, frameType, wireBytes, method, meta) => {
+        this.handleFrame(peerId, "sent", lane, frameType, wireBytes, method ?? meta?.method, meta?.error, meta);
+      },
+      received: (lane, frameType, wireBytes, error, meta) => {
+        this.handleFrame(peerId, "received", lane, frameType, wireBytes, meta?.method, error ?? meta?.error, meta);
+      },
+    };
+  }
+
+  recordMigrationNegotiated(params: { peerId: string; sessionId: string }): void {
+    const peerId = sanitizeIdentifier(params.peerId);
+    log.info("federation pwf3 migration negotiated", {
+      peerId,
+      protocol: "pwf3",
+      sessionId: sanitizeIdentifier(params.sessionId),
+    });
+    this.otlp?.recordLogEvent({
+      severity: "INFO",
+      body: "federation.pwf3.migration.negotiated",
+      attributes: {
+        "peer.id": peerId,
+        protocol: "pwf3",
+      },
+    });
+  }
+
+  recordLegacyTransfer(params: {
+    peerId: string;
+    direction: "sent" | "received";
+    wireBytes: number;
+    uncompressedBytes?: number;
+    frameType: string;
+  }): void {
+    this.otlp?.recordFrame({
+      peerId: params.peerId,
+      protocol: "legacy",
+      direction: params.direction,
+      lane: "legacy",
+      frameType: params.frameType,
+      wireBytes: params.wireBytes,
+      uncompressedBytes: params.uncompressedBytes,
+    });
+  }
+
+  recordRefusal(event: { peerId?: string; reason?: string; surface?: string }): void {
+    const reason = sanitizeIdentifier(event.reason, 64);
+    this.refusalsTotal += 1;
+    const key = this.refusalsByReason.has(reason) || this.refusalsByReason.size < MAX_REFUSAL_REASONS
+      ? reason
+      : "other";
+    this.refusalsByReason.set(key, (this.refusalsByReason.get(key) ?? 0) + 1);
+    this.otlp?.recordRefusal({
+      peerId: event.peerId,
+      reason: key,
+      surface: event.surface,
+    });
+  }
+
+  syncConnectionGauges(): void {
+    if (!this.otlp) return;
+    this.otlp.setActiveConnections("pwf3", this.activeSessions.size);
+    if (this.hooks.countLegacyConnections) {
+      this.otlp.setActiveConnections("legacy", this.hooks.countLegacyConnections());
+    }
+  }
+
+  getActiveSession(peerId: string): Pwf3ActiveSessionInfo | undefined {
+    const tracked = this.activeSessions.get(peerId);
+    if (!tracked) return undefined;
+    return {
+      peerId: tracked.peerId,
+      direction: tracked.direction,
+      sessionId: tracked.sessionId,
+      connectedAt: tracked.connectedAt,
+      features: [...tracked.features],
+      profiles: { ...tracked.profiles },
+      zstdEnabled: tracked.zstdEnabled,
+    };
+  }
+
+  listActiveSessions(): Pwf3ActiveSessionInfo[] {
+    return [...this.activeSessions.values()].map((tracked) => ({
+      peerId: tracked.peerId,
+      direction: tracked.direction,
+      sessionId: tracked.sessionId,
+      connectedAt: tracked.connectedAt,
+      features: [...tracked.features],
+      profiles: { ...tracked.profiles },
+      zstdEnabled: tracked.zstdEnabled,
+    }));
+  }
+
+  snapshotCompression(peerId: string): FederationTelemetryPeerCompression | undefined {
+    const entry = this.compressionByPeer.get(peerId);
+    if (!entry) return undefined;
+    return {
+      ...entry,
+      savedBytesSent: Math.max(0, entry.uncompressedBytesSent - entry.wireBytesSent),
+      savedBytesReceived: Math.max(0, entry.uncompressedBytesReceived - entry.wireBytesReceived),
+    };
+  }
+
+  snapshotTelemetry(params: {
+    health: FederationHealthStatus;
+    localAppVersion?: string;
+    peerId?: string;
+    topTalkersLimit?: number;
+    includeCounters?: boolean;
+    now?: number;
+  }): GetFederationTelemetryResult {
+    const capturedAt = params.now ?? this.now();
+    const filterPeer = params.peerId?.trim() || undefined;
+    const allPeers: FederationTelemetryPeerSummary[] = [];
+    const seenPeers = new Set<string>();
+
+    for (const peer of params.health.peers) {
+      if (filterPeer && peer.id !== filterPeer) continue;
+      seenPeers.add(peer.id);
+      const pwf3 = this.activeSessions.get(peer.id);
+      const compression = this.snapshotCompression(peer.id);
+      const protocol: FederationTelemetryPeerSummary["protocol"] = pwf3
+        ? "pwf3"
+        : peer.status === "connected"
+          ? "legacy"
+          : "disconnected";
+      const activeConn = params.health.activeConnections?.find((conn) => conn.peerId === peer.id);
+      allPeers.push({
+        peerId: peer.id,
+        label: peer.label,
+        status: peer.status,
+        protocol,
+        protocolVersion: pwf3 ? PWF3_VERSION : peer.protocolVersion,
+        ...(pwf3?.direction || activeConn?.direction
+          ? { direction: pwf3?.direction ?? activeConn?.direction }
+          : {}),
+        ...(peer.host?.appVersion ? { appVersion: peer.host.appVersion } : {}),
+        ...(pwf3
+          ? {
+              connectedAt: pwf3.connectedAt,
+              uptimeMs: Math.max(0, capturedAt - pwf3.connectedAt),
+              zstdEnabled: pwf3.zstdEnabled,
+              pwf3Features: [...pwf3.features],
+              pwf3Profiles: { ...pwf3.profiles },
+            }
+          : peer.lastConnectedAt !== undefined
+            ? { connectedAt: peer.lastConnectedAt }
+            : {}),
+        ...(peer.transfer ? { transfer: { ...peer.transfer } } : {}),
+        ...(compression ? { compression } : {}),
+      });
+    }
+
+    for (const [peerId, pwf3] of this.activeSessions) {
+      if (seenPeers.has(peerId)) continue;
+      if (filterPeer && peerId !== filterPeer) continue;
+      const compression = this.snapshotCompression(peerId);
+      allPeers.push({
+        peerId,
+        status: "connected",
+        protocol: "pwf3",
+        protocolVersion: PWF3_VERSION,
+        direction: pwf3.direction,
+        connectedAt: pwf3.connectedAt,
+        uptimeMs: Math.max(0, capturedAt - pwf3.connectedAt),
+        zstdEnabled: pwf3.zstdEnabled,
+        pwf3Features: [...pwf3.features],
+        pwf3Profiles: { ...pwf3.profiles },
+        ...(compression ? { compression } : {}),
+      });
+    }
+
+    const peersTruncated = allPeers.length > MAX_TELEMETRY_PEERS_RESULT;
+    const recentTraffic60s = summarizeFederationTrafficHistory(
+      { peerId: filterPeer, limit: params.topTalkersLimit },
+      capturedAt,
+    );
+
+    return {
+      capturedAt,
+      federationEnabled: params.health.enabled,
+      ...(params.health.instanceId ? { localInstanceId: params.health.instanceId } : {}),
+      ...(params.localAppVersion ? { localAppVersion: params.localAppVersion } : {}),
+      otlpExporter: this.otlp ? this.otlp.status() : { enabled: false },
+      peers: allPeers.slice(0, MAX_TELEMETRY_PEERS_RESULT),
+      peersTruncated,
+      ...(params.includeCounters !== false ? { pwf3Counters: snapshotPwf3Telemetry() } : {}),
+      resetsAndRefusals: {
+        subResetsSent: this.subResetsSent,
+        subResetsReceived: this.subResetsReceived,
+        subResetsByReason: Object.fromEntries(this.subResetsByReason),
+        refusalsTotal: this.refusalsTotal,
+        refusalsByReason: Object.fromEntries(this.refusalsByReason),
+      },
+      recentTraffic60s,
+    };
+  }
+
+  private handleFrame(
+    peerId: string,
+    direction: "sent" | "received",
+    lane: number,
+    frameType: number,
+    wireBytes: number,
+    method: string | undefined,
+    errorCode: number | undefined,
+    meta: FrameMeta | undefined,
+  ): void {
+    // Skip control keepalives/handshake/window-update; keep PEER_DIR_DELTA.
+    if (lane === Pwf3Lane.Control && frameType !== Pwf3FrameType.Control.PEER_DIR_DELTA) {
+      return;
+    }
+    if (!Number.isFinite(wireBytes) || wireBytes < 0) return;
+    const safeWireBytes = Math.trunc(wireBytes);
+    const uncompressedBytes =
+      meta?.uncompressedBytes !== undefined
+      && Number.isFinite(meta.uncompressedBytes)
+      && meta.uncompressedBytes >= 0
+        ? Math.trunc(meta.uncompressedBytes)
+        : safeWireBytes;
+    const compressed = meta?.compressed === true;
+    const at = this.now();
+
+    this.hooks.onWireTransfer?.({
+      peerId,
+      direction,
+      byteCount: safeWireBytes,
+      at,
+    });
+
+    const laneName = pwf3LaneName(lane);
+    const frameTypeName = pwf3FrameTypeName(lane, frameType);
+    const errorName = pwf3WireErrorName(errorCode);
+
+    this.onTrafficRecord(direction, {
+      protocol: "pwf3",
+      peerId,
+      lane: laneName,
+      frameType: frameTypeName,
+      ...(method ? { method } : {}),
+      wireBytes: safeWireBytes,
+      uncompressedBytes,
+      compressed,
+      ...(errorName ? { error: errorName } : {}),
+      ...(meta?.latencyMs !== undefined && Number.isFinite(meta.latencyMs)
+        ? { latencyMs: Math.max(0, Math.round(meta.latencyMs)) }
+        : {}),
+    });
+
+    this.recordCompression(peerId, direction, safeWireBytes, uncompressedBytes, compressed);
+
+    if (lane === Pwf3Lane.EventStream && frameType === Pwf3FrameType.EventStream.SUB_RESET) {
+      if (direction === "sent") this.subResetsSent += 1;
+      else this.subResetsReceived += 1;
+      const reason = errorName ?? "unknown";
+      this.subResetsByReason.set(reason, (this.subResetsByReason.get(reason) ?? 0) + 1);
+      this.otlp?.recordLogEvent({
+        severity: "WARN",
+        body: "federation.pwf3.sub_reset",
+        attributes: {
+          "peer.id": peerId,
+          direction,
+          "error.code": reason,
+        },
+      });
+    }
+
+    this.otlp?.recordFrame({
+      peerId,
+      protocol: "pwf3",
+      direction,
+      lane: laneName,
+      frameType: frameTypeName,
+      wireBytes: safeWireBytes,
+      uncompressedBytes,
+      compressed,
+      method,
+      error: errorName,
+      latencyMs: meta?.latencyMs,
+    });
+  }
+
+  private recordCompression(
+    peerId: string,
+    direction: "sent" | "received",
+    wireBytes: number,
+    uncompressedBytes: number,
+    compressed: boolean,
+  ): void {
+    const key = this.compressionByPeer.has(peerId) || this.compressionByPeer.size < MAX_TRACKED_PEERS
+      ? peerId
+      : "other";
+    let entry = this.compressionByPeer.get(key);
+    if (!entry) {
+      entry = {
+        wireBytesSent: 0,
+        uncompressedBytesSent: 0,
+        wireBytesReceived: 0,
+        uncompressedBytesReceived: 0,
+        compressedFramesSent: 0,
+        compressedFramesReceived: 0,
+      };
+      this.compressionByPeer.set(key, entry);
+    }
+    if (direction === "sent") {
+      entry.wireBytesSent += wireBytes;
+      entry.uncompressedBytesSent += uncompressedBytes;
+      if (compressed) entry.compressedFramesSent += 1;
+    } else {
+      entry.wireBytesReceived += wireBytes;
+      entry.uncompressedBytesReceived += uncompressedBytes;
+      if (compressed) entry.compressedFramesReceived += 1;
+    }
+  }
+}

@@ -29,13 +29,18 @@ export function buildFederationHealthStatus(params: {
     listenUrl: enabled ? params.listenUrl : undefined,
     publicUrl: publicUrl.length > 0 ? publicUrl : undefined,
     unavailableReason: enabled ? params.unavailableReason : undefined,
-    // Short names belong to the local health view, not the gossiped directory.
+    // Local health-only fields belong to the local health view, not the gossiped directory.
     peers: params.peers.map((peer) => ({
       ...publicPeerSummary(peer),
       ...(peer.shortLabel ? {
         shortLabel: peer.shortLabel,
         shortLabelSource: peer.shortLabelSource,
       } : {}),
+      ...(peer.transfer ? { transfer: { ...peer.transfer } } : {}),
+      ...(peer.assignsLocalRole ? { assignsLocalRole: peer.assignsLocalRole } : {}),
+      ...(peer.transportProtocol ? { transportProtocol: peer.transportProtocol } : {}),
+      ...(peer.pwf3Features ? { pwf3Features: [...peer.pwf3Features] } : {}),
+      ...(peer.pwf3Profiles ? { pwf3Profiles: { ...peer.pwf3Profiles } } : {}),
     })),
   };
 }

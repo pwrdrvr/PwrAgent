@@ -104,6 +104,7 @@ const SEARCH_ALIASES: Record<string, string> = {
   move_thread_workspace: "move project folder checkout worktree",
   register_thread_worktree: "register authorize adopt ownership external existing outside checkout worktree maintenance snapshot cleanup revoke unregister",
   list_federation_instances: "federation local machines computers hosts instances load capacity",
+  get_federation_telemetry: "federation pwf3 telemetry diagnostics observability bytes traffic wire bandwidth compression zstd top talkers sub_reset resets refusals otlp metrics",
   list_instance_projects: "federation local remote machine projects folders backend backends provider providers model models modelOptions available runtime subscription",
   create_instance_thread: "attach file files attachments federation run work another remote machine computer",
   list_attention_threads: "attention needs waiting unread running review queue summarize overview",

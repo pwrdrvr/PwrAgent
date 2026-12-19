@@ -9,6 +9,7 @@ import type {
 import type {
   CreateInstanceThreadToolArgs,
   FederationSearchScope,
+  GetFederationTelemetryToolArgs,
   ListAttentionThreadsToolArgs,
   ListFederationInstancesToolArgs,
   ListInstanceProjectsToolArgs,
@@ -87,7 +88,7 @@ export function buildPwrAgentFederationToolDefinitions(
   return PWRAGENT_FEDERATION_OPERATION_NAMES.map((operation) => ({
     namespace: options.namespace ?? PWRAGENT_TOOL_NAMESPACE,
     name: operation,
-    annotations: { readOnlyHint: ["list_federation_instances", "list_instance_projects", "list_attention_threads", "search_federation_threads"].includes(operation) },
+    annotations: { readOnlyHint: ["list_federation_instances", "list_instance_projects", "list_attention_threads", "search_federation_threads", "get_federation_telemetry"].includes(operation) },
     description: descriptionForOperation(operation),
     inputSchema: inputSchemaForOperation(operation),
     deferLoading: false,
@@ -144,6 +145,8 @@ function descriptionForOperation(
       return "List the threads that need the operator's attention on this instance and every connected peer. It is the Attention queue each machine's sidebar shows. Each row says whether a turn is running, the thread is unread, or it is waiting on the operator's input. Use it to answer what needs attention, what is running, or what is waiting. Pass instanceId for one machine. Follow up with get_thread_status or read_thread for detail. Return threadLink verbatim. Keep instanceId for later remote calls.";
     case "search_federation_threads":
       return "Search thread metadata on local and connected PwrAgent instances. Use scope=all, local, or remote to select the search area. Pass instanceId to select one instance. Scope and instanceId both apply when you set both. Filters apply before the result limit. Results include owner data, threadLink, and peer failures. Use search_threads for local transcript or advanced searches. Return threadLink verbatim. Keep instanceId for later remote calls.";
+    case "get_federation_telemetry":
+      return "Read bounded, content-free live Federation and PWF3 wire observability for this instance. Returns per-peer active protocol (pwf3 vs legacy), negotiated core features/profiles, session uptime, transfer byte/frame totals, compression savings, PWF3 telemetry counters, SUB_RESET and refusal counts, OTLP exporter status, and top talkers from the rolling 60-second traffic window. Pass peerId to filter to one peer, topTalkersLimit (1-50, default 20), or includeCounters=false for a compact summary.";
   }
 }
 
@@ -385,6 +388,27 @@ function inputSchemaForOperation(
           },
         },
       };
+    case "get_federation_telemetry":
+      return {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          peerId: {
+            type: "string",
+            description: "Optional peer instanceId from list_federation_instances to filter peer rows and 60s traffic summary.",
+          },
+          topTalkersLimit: {
+            type: "integer",
+            minimum: 1,
+            maximum: 50,
+            description: "Maximum grouped top-talker rows from the rolling 60-second window. Defaults to 20.",
+          },
+          includeCounters: {
+            type: "boolean",
+            description: "Include the PWF3 counter breakdown maps (selections, emissions, innerMethods, profiles, fallbacks, outcomes, sentBytes, receivedBytes). Defaults to true.",
+          },
+        },
+      };
   }
 }
 
@@ -402,6 +426,7 @@ function normalizeArgsForOperation(
   | CreateInstanceThreadToolArgs
   | SearchFederationThreadsToolArgs
   | ListAttentionThreadsToolArgs
+  | GetFederationTelemetryToolArgs
   | undefined {
   switch (operation) {
     case "advertise_service": {
@@ -455,6 +480,8 @@ function normalizeArgsForOperation(
       return normalizeSearchFederationThreadsArgs(args);
     case "list_attention_threads":
       return normalizeListAttentionThreadsArgs(args);
+    case "get_federation_telemetry":
+      return normalizeGetFederationTelemetryArgs(args);
   }
 }
 
@@ -479,7 +506,39 @@ function invalidArgumentsMessageForOperation(
       return "list_attention_threads accepts an optional non-empty instanceId and an integer limit between 1 and 100.";
     case "search_federation_threads":
       return "search_federation_threads requires a non-empty query string; scope must be all, local, or remote; backend and filters must be valid; limit must be an integer between 1 and 200.";
+    case "get_federation_telemetry":
+      return "get_federation_telemetry accepts an optional non-empty peerId, an optional integer topTalkersLimit between 1 and 50, and an optional boolean includeCounters.";
   }
+}
+
+function normalizeGetFederationTelemetryArgs(
+  args: Record<string, unknown>,
+): GetFederationTelemetryToolArgs | undefined {
+  if (Object.keys(args).some((key) => key !== "peerId" && key !== "topTalkersLimit" && key !== "includeCounters")) {
+    return undefined;
+  }
+  const peerId = args.peerId === undefined ? undefined : readTrimmedString(args.peerId);
+  if (args.peerId !== undefined && (!peerId || peerId.length > 128)) {
+    return undefined;
+  }
+  const topTalkersLimit = args.topTalkersLimit;
+  if (
+    topTalkersLimit !== undefined
+    && (typeof topTalkersLimit !== "number"
+      || !Number.isInteger(topTalkersLimit)
+      || topTalkersLimit < 1
+      || topTalkersLimit > 50)
+  ) {
+    return undefined;
+  }
+  if (args.includeCounters !== undefined && typeof args.includeCounters !== "boolean") {
+    return undefined;
+  }
+  return {
+    ...(peerId ? { peerId } : {}),
+    ...(topTalkersLimit !== undefined ? { topTalkersLimit } : {}),
+    ...(args.includeCounters !== undefined ? { includeCounters: args.includeCounters } : {}),
+  };
 }
 
 function normalizeListAttentionThreadsArgs(

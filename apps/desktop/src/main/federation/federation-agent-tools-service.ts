@@ -267,6 +267,9 @@ export function createFederationAgentToolsHandler(
           collectLoadStatus,
         );
       }
+      if (request.operation === "get_federation_telemetry") {
+        return ok(await runtime().readFederationTelemetry(request.args));
+      }
       if (request.operation === "list_instance_projects") {
         return await listInstanceProjects(runtime(), request.args, collectHostInfo);
       }
@@ -375,6 +378,9 @@ async function listFederationInstances(
     host: peer.host,
     receiverPermissions: peer.receiverPermissions,
     unavailableReason: peer.unavailableReason,
+    ...(peer.protocolVersion !== undefined ? { protocolVersion: peer.protocolVersion } : {}),
+    ...(peer.transportProtocol ? { transportProtocol: peer.transportProtocol } : {}),
+    ...(peer.pwf3Features ? { pwf3Features: [...peer.pwf3Features] } : {}),
     ...peerAssignedRole(peer.assignsLocalRole, health.memberContainment?.effectiveRole),
   }));
   const instances = [local, ...peers].filter((instance) =>

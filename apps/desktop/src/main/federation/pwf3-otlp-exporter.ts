@@ -1,0 +1,785 @@
+import { getMainLogger } from "../log";
+
+export const PWF3_OTLP_ENDPOINT_ENV = "PWRAGENT_FEDERATION_OTLP_ENDPOINT";
+export const PWF3_OTLP_INTERVAL_MS_ENV = "PWRAGENT_FEDERATION_OTLP_INTERVAL_MS";
+export const PWF3_OTLP_ALLOW_REMOTE_ENV = "PWRAGENT_FEDERATION_OTLP_ALLOW_REMOTE";
+
+const DEFAULT_INTERVAL_MS = 15_000;
+const MIN_INTERVAL_MS = 1_000;
+const MAX_INTERVAL_MS = 300_000;
+const DEFAULT_TIMEOUT_MS = 2_000;
+const MAX_BACKOFF_MS = 120_000;
+const MAX_METRIC_SERIES = 512;
+const MAX_PENDING_LOGS = 64;
+const MAX_ATTRIBUTE_LENGTH = 128;
+
+const RPC_DURATION_BOUNDS_MS = [
+  1, 5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 15_000, 60_000,
+] as const;
+
+const log = getMainLogger("pwragent:federation-otlp");
+
+export type Pwf3OtlpConfig =
+  | { enabled: false; invalidReason?: string }
+  | { enabled: true; endpoint: string; intervalMs: number; timeoutMs: number };
+
+export type Pwf3OtlpStatus = {
+  enabled: boolean;
+  endpoint?: string;
+  intervalMs?: number;
+  exportedBatches?: number;
+  failedBatches?: number;
+  lastExportAt?: number;
+  lastErrorAt?: number;
+};
+
+type OtlpAttributeValue =
+  | { stringValue: string }
+  | { intValue: string }
+  | { boolValue: boolean };
+
+type OtlpKeyValue = {
+  key: string;
+  value: OtlpAttributeValue;
+};
+
+type OtlpSumDataPoint = {
+  attributes: OtlpKeyValue[];
+  startTimeUnixNano: string;
+  timeUnixNano: string;
+  asInt: string;
+};
+
+type OtlpGaugeDataPoint = {
+  attributes: OtlpKeyValue[];
+  timeUnixNano: string;
+  asInt: string;
+};
+
+type OtlpHistogramDataPoint = {
+  attributes: OtlpKeyValue[];
+  startTimeUnixNano: string;
+  timeUnixNano: string;
+  count: string;
+  sum: number;
+  bucketCounts: string[];
+  explicitBounds: number[];
+};
+
+type OtlpMetric =
+  | {
+      name: string;
+      unit: string;
+      sum: {
+        aggregationTemporality: 2;
+        isMonotonic: true;
+        dataPoints: OtlpSumDataPoint[];
+      };
+    }
+  | {
+      name: string;
+      unit: string;
+      gauge: {
+        dataPoints: OtlpGaugeDataPoint[];
+      };
+    }
+  | {
+      name: string;
+      unit: string;
+      histogram: {
+        aggregationTemporality: 2;
+        dataPoints: OtlpHistogramDataPoint[];
+      };
+    };
+
+export type OtlpMetricsPayload = {
+  resourceMetrics: Array<{
+    resource: { attributes: OtlpKeyValue[] };
+    scopeMetrics: Array<{
+      scope: { name: string; version: string };
+      metrics: OtlpMetric[];
+    }>;
+  }>;
+};
+
+type OtlpLogRecord = {
+  timeUnixNano: string;
+  observedTimeUnixNano: string;
+  severityNumber: 9 | 13;
+  severityText: "INFO" | "WARN";
+  body: { stringValue: string };
+  attributes: OtlpKeyValue[];
+};
+
+export type OtlpLogsPayload = {
+  resourceLogs: Array<{
+    resource: { attributes: OtlpKeyValue[] };
+    scopeLogs: Array<{
+      scope: { name: string; version: string };
+      logRecords: OtlpLogRecord[];
+    }>;
+  }>;
+};
+
+export type OtlpFetch = (
+  input: string,
+  init?: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    signal?: AbortSignal;
+  },
+) => Promise<{ ok: boolean; status: number }>;
+
+function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (lower === "localhost" || lower === "::1" || lower === "[::1]") return true;
+  if (/^127\.(?:\d{1,3})\.(?:\d{1,3})\.(?:\d{1,3})$/.test(lower)) {
+    return lower.split(".").every((part) => Number(part) <= 255);
+  }
+  return false;
+}
+
+/**
+ * Validate and normalize an opt-in OTLP/HTTP endpoint URL.
+ * Rejects embedded credentials, query strings, fragments, and non-loopback
+ * destinations unless `allowRemote` is set with HTTPS.
+ */
+export function resolvePwf3OtlpConfig(
+  env: Record<string, string | undefined> = process.env,
+): Pwf3OtlpConfig {
+  const raw = env[PWF3_OTLP_ENDPOINT_ENV]?.trim();
+  if (!raw) return { enabled: false };
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return { enabled: false, invalidReason: "invalid_url" };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { enabled: false, invalidReason: "unsupported_scheme" };
+  }
+  if (parsed.username || parsed.password) {
+    return { enabled: false, invalidReason: "credentials_not_allowed" };
+  }
+  if (parsed.search || parsed.hash) {
+    return { enabled: false, invalidReason: "query_or_hash_not_allowed" };
+  }
+  const allowRemote = env[PWF3_OTLP_ALLOW_REMOTE_ENV]?.trim() === "1";
+  if (!isLoopbackHost(parsed.hostname)) {
+    if (!allowRemote) {
+      return { enabled: false, invalidReason: "loopback_required" };
+    }
+    if (parsed.protocol !== "https:") {
+      return { enabled: false, invalidReason: "remote_requires_https" };
+    }
+  }
+  const normalizedPath = parsed.pathname
+    .replace(/\/+$/, "")
+    .replace(/\/v1\/(?:metrics|logs|traces)$/i, "");
+  const endpoint = `${parsed.origin}${normalizedPath}`;
+  const rawInterval = env[PWF3_OTLP_INTERVAL_MS_ENV]?.trim();
+  const parsedInterval = rawInterval ? Number(rawInterval) : DEFAULT_INTERVAL_MS;
+  const intervalMs =
+    Number.isFinite(parsedInterval)
+      ? Math.max(MIN_INTERVAL_MS, Math.min(Math.trunc(parsedInterval), MAX_INTERVAL_MS))
+      : DEFAULT_INTERVAL_MS;
+  return {
+    enabled: true,
+    endpoint,
+    intervalMs,
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+  };
+}
+
+function sanitizeAttrValue(value: string, maxLen = MAX_ATTRIBUTE_LENGTH): string {
+  const cleaned = value.replace(/[^\x20-\x7E]/g, "").trim();
+  return cleaned.length > 0 ? cleaned.slice(0, maxLen) : "unknown";
+}
+
+function toNanoString(ms: number): string {
+  const safeMs = Number.isFinite(ms) && ms > 0 ? Math.trunc(ms) : 0;
+  return (BigInt(safeMs) * 1_000_000n).toString();
+}
+
+function kvString(key: string, value: string): OtlpKeyValue {
+  return { key, value: { stringValue: sanitizeAttrValue(value) } };
+}
+
+function kvBool(key: string, value: boolean): OtlpKeyValue {
+  return { key, value: { boolValue: value } };
+}
+
+function kvInt(key: string, value: number): OtlpKeyValue {
+  return { key, value: { intValue: String(Math.trunc(value)) } };
+}
+
+type CounterEntry = {
+  attributes: OtlpKeyValue[];
+  value: number;
+};
+
+type HistogramEntry = {
+  attributes: OtlpKeyValue[];
+  count: number;
+  sum: number;
+  buckets: number[];
+};
+
+export interface Pwf3OtlpExporterOptions {
+  endpoint: string;
+  intervalMs?: number;
+  timeoutMs?: number;
+  instanceId?: string;
+  appVersion?: string;
+  now?: () => number;
+  fetchImpl?: OtlpFetch;
+}
+
+/**
+ * Zero-dependency OTLP/HTTP JSON exporter for Federation/PWF3 metrics and
+ * lifecycle events. Compatible with Aspire Dashboard, Grafana LGTM, and
+ * Jaeger v2 over `/v1/metrics` and `/v1/logs`.
+ *
+ * Strictly bounded cardinality, content-free attributes only, non-blocking
+ * flush with exponential backoff when the local collector is offline.
+ */
+export class Pwf3OtlpExporter {
+  private readonly endpoint: string;
+  private readonly intervalMs: number;
+  private readonly timeoutMs: number;
+  private readonly now: () => number;
+  private readonly fetchImpl: OtlpFetch;
+  private readonly startTimeMs: number;
+  private instanceId?: string;
+  private appVersion?: string;
+
+  private readonly wireBytes = new Map<string, CounterEntry>();
+  private readonly uncompressedBytes = new Map<string, CounterEntry>();
+  private readonly frames = new Map<string, CounterEntry>();
+  private readonly rpcDuration = new Map<string, HistogramEntry>();
+  private readonly rpcErrors = new Map<string, CounterEntry>();
+  private readonly subResets = new Map<string, CounterEntry>();
+  private readonly refusals = new Map<string, CounterEntry>();
+  private readonly activeConnections = new Map<"pwf3" | "legacy", number>([
+    ["pwf3", 0],
+    ["legacy", 0],
+  ]);
+  private readonly pendingLogs: OtlpLogRecord[] = [];
+
+  private timer?: ReturnType<typeof setInterval>;
+  private flushing = false;
+  private consecutiveFailures = 0;
+  private nextAllowedExportAt = 0;
+  private exportedBatches = 0;
+  private failedBatches = 0;
+  private lastExportAt?: number;
+  private lastErrorAt?: number;
+  private dirty = false;
+
+  constructor(options: Pwf3OtlpExporterOptions) {
+    this.endpoint = options.endpoint.replace(/\/+$/, "");
+    this.intervalMs = Math.max(
+      MIN_INTERVAL_MS,
+      Math.min(options.intervalMs ?? DEFAULT_INTERVAL_MS, MAX_INTERVAL_MS),
+    );
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.instanceId = options.instanceId;
+    this.appVersion = options.appVersion;
+    this.now = options.now ?? (() => Date.now());
+    this.fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
+    this.startTimeMs = this.now();
+  }
+
+  setResourceIdentity(identity: { instanceId?: string; appVersion?: string }): void {
+    if (identity.instanceId) this.instanceId = identity.instanceId;
+    if (identity.appVersion) this.appVersion = identity.appVersion;
+  }
+
+  start(): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      void this.flush();
+    }, this.intervalMs);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+  }
+
+  status(): Pwf3OtlpStatus {
+    return {
+      enabled: true,
+      endpoint: this.endpoint,
+      intervalMs: this.intervalMs,
+      exportedBatches: this.exportedBatches,
+      failedBatches: this.failedBatches,
+      ...(this.lastExportAt !== undefined ? { lastExportAt: this.lastExportAt } : {}),
+      ...(this.lastErrorAt !== undefined ? { lastErrorAt: this.lastErrorAt } : {}),
+    };
+  }
+
+  setActiveConnections(protocol: "pwf3" | "legacy", count: number): void {
+    const safe = Number.isFinite(count) && count >= 0 ? Math.trunc(count) : 0;
+    if (this.activeConnections.get(protocol) !== safe) {
+      this.activeConnections.set(protocol, safe);
+      this.dirty = true;
+    }
+  }
+
+  recordFrame(params: {
+    peerId: string;
+    protocol: "pwf3" | "legacy";
+    direction: "sent" | "received";
+    lane: string;
+    frameType: string;
+    wireBytes: number;
+    uncompressedBytes?: number;
+    compressed?: boolean;
+    method?: string;
+    error?: string;
+    latencyMs?: number;
+  }): void {
+    const peer = sanitizeAttrValue(params.peerId);
+    const lane = sanitizeAttrValue(params.lane, 32);
+    const frameType = sanitizeAttrValue(params.frameType, 48);
+    const wire = Math.max(0, Math.trunc(params.wireBytes));
+    const uncompressed = params.uncompressedBytes !== undefined
+      ? Math.max(0, Math.trunc(params.uncompressedBytes))
+      : wire;
+
+    this.addCounter(
+      this.wireBytes,
+      `${peer}\0${params.protocol}\0${params.direction}\0${lane}\0${frameType}`,
+      wire,
+      () => [
+        kvString("peer.id", peer),
+        kvString("protocol", params.protocol),
+        kvString("direction", params.direction),
+        kvString("lane", lane),
+        kvString("frame.type", frameType),
+      ],
+      () => [
+        kvString("peer.id", "other"),
+        kvString("protocol", params.protocol),
+        kvString("direction", params.direction),
+        kvString("lane", lane),
+        kvString("frame.type", "other"),
+      ],
+      `other\0${params.protocol}\0${params.direction}\0${lane}\0other`,
+    );
+
+    this.addCounter(
+      this.uncompressedBytes,
+      `${peer}\0${params.protocol}\0${params.direction}\0${lane}`,
+      uncompressed,
+      () => [
+        kvString("peer.id", peer),
+        kvString("protocol", params.protocol),
+        kvString("direction", params.direction),
+        kvString("lane", lane),
+      ],
+      () => [
+        kvString("peer.id", "other"),
+        kvString("protocol", params.protocol),
+        kvString("direction", params.direction),
+        kvString("lane", lane),
+      ],
+      `other\0${params.protocol}\0${params.direction}\0${lane}`,
+    );
+
+    const compressedFlag = params.compressed === true;
+    this.addCounter(
+      this.frames,
+      `${peer}\0${params.protocol}\0${params.direction}\0${lane}\0${frameType}\0${compressedFlag ? "1" : "0"}`,
+      1,
+      () => [
+        kvString("peer.id", peer),
+        kvString("protocol", params.protocol),
+        kvString("direction", params.direction),
+        kvString("lane", lane),
+        kvString("frame.type", frameType),
+        kvBool("compressed", compressedFlag),
+      ],
+      () => [
+        kvString("peer.id", "other"),
+        kvString("protocol", params.protocol),
+        kvString("direction", params.direction),
+        kvString("lane", lane),
+        kvString("frame.type", "other"),
+        kvBool("compressed", compressedFlag),
+      ],
+      `other\0${params.protocol}\0${params.direction}\0${lane}\0other\0${compressedFlag ? "1" : "0"}`,
+    );
+
+    if (params.latencyMs !== undefined && Number.isFinite(params.latencyMs) && params.latencyMs >= 0) {
+      const method = sanitizeAttrValue(params.method ?? "other", 64);
+      const outcome = params.error ? "error" : "ok";
+      this.addHistogram(
+        this.rpcDuration,
+        `${peer}\0${method}\0${outcome}`,
+        params.latencyMs,
+        () => [
+          kvString("peer.id", peer),
+          kvString("method", method),
+          kvString("outcome", outcome),
+        ],
+        () => [
+          kvString("peer.id", "other"),
+          kvString("method", "other"),
+          kvString("outcome", outcome),
+        ],
+        `other\0other\0${outcome}`,
+      );
+    }
+
+    if (params.frameType === "RPC_ERR" && params.error) {
+      const method = sanitizeAttrValue(params.method ?? "other", 64);
+      const code = sanitizeAttrValue(params.error, 48);
+      this.addCounter(
+        this.rpcErrors,
+        `${peer}\0${method}\0${code}`,
+        1,
+        () => [
+          kvString("peer.id", peer),
+          kvString("method", method),
+          kvString("error.code", code),
+        ],
+        () => [
+          kvString("peer.id", "other"),
+          kvString("method", "other"),
+          kvString("error.code", code),
+        ],
+        `other\0other\0${code}`,
+      );
+    }
+
+    if (params.frameType === "SUB_RESET") {
+      const code = sanitizeAttrValue(params.error ?? "unknown", 48);
+      this.addCounter(
+        this.subResets,
+        `${peer}\0${params.direction}\0${code}`,
+        1,
+        () => [
+          kvString("peer.id", peer),
+          kvString("direction", params.direction),
+          kvString("error.code", code),
+        ],
+        () => [
+          kvString("peer.id", "other"),
+          kvString("direction", params.direction),
+          kvString("error.code", code),
+        ],
+        `other\0${params.direction}\0${code}`,
+      );
+    }
+
+    this.dirty = true;
+  }
+
+  recordRefusal(params: { peerId?: string; reason: string; surface?: string }): void {
+    const peer = sanitizeAttrValue(params.peerId ?? "unknown");
+    const reason = sanitizeAttrValue(params.reason, 64);
+    const surface = sanitizeAttrValue(params.surface ?? "federation", 48);
+    this.addCounter(
+      this.refusals,
+      `${peer}\0${reason}\0${surface}`,
+      1,
+      () => [
+        kvString("peer.id", peer),
+        kvString("reason", reason),
+        kvString("surface", surface),
+      ],
+      () => [
+        kvString("peer.id", "other"),
+        kvString("reason", "other"),
+        kvString("surface", surface),
+      ],
+      `other\0other\0${surface}`,
+    );
+    this.recordLogEvent({
+      severity: "WARN",
+      body: "federation.refusal",
+      attributes: {
+        "peer.id": peer,
+        reason,
+        surface,
+      },
+    });
+    this.dirty = true;
+  }
+
+  recordLogEvent(params: {
+    severity: "INFO" | "WARN";
+    body: string;
+    attributes: Record<string, string | number | boolean | undefined>;
+  }): void {
+    const timestamp = toNanoString(this.now());
+    const attrs: OtlpKeyValue[] = [];
+    for (const [key, value] of Object.entries(params.attributes).slice(0, 16)) {
+      if (value === undefined) continue;
+      if (typeof value === "string") attrs.push(kvString(key, value));
+      else if (typeof value === "boolean") attrs.push(kvBool(key, value));
+      else if (typeof value === "number" && Number.isFinite(value)) attrs.push(kvInt(key, value));
+    }
+    if (this.pendingLogs.length >= MAX_PENDING_LOGS) {
+      this.pendingLogs.shift();
+    }
+    this.pendingLogs.push({
+      timeUnixNano: timestamp,
+      observedTimeUnixNano: timestamp,
+      severityNumber: params.severity === "WARN" ? 13 : 9,
+      severityText: params.severity,
+      body: { stringValue: sanitizeAttrValue(params.body, 128) },
+      attributes: attrs,
+    });
+    this.dirty = true;
+  }
+
+  buildMetricsPayload(nowMs = this.now()): OtlpMetricsPayload {
+    const startNano = toNanoString(this.startTimeMs);
+    const nowNano = toNanoString(nowMs);
+    const metrics: OtlpMetric[] = [];
+
+    const pushSum = (name: string, unit: string, map: Map<string, CounterEntry>) => {
+      if (map.size === 0) return;
+      metrics.push({
+        name,
+        unit,
+        sum: {
+          aggregationTemporality: 2,
+          isMonotonic: true,
+          dataPoints: [...map.values()].map((entry) => ({
+            attributes: entry.attributes,
+            startTimeUnixNano: startNano,
+            timeUnixNano: nowNano,
+            asInt: String(entry.value),
+          })),
+        },
+      });
+    };
+
+    pushSum("pwragent.federation.wire.bytes", "By", this.wireBytes);
+    pushSum("pwragent.federation.uncompressed.bytes", "By", this.uncompressedBytes);
+    pushSum("pwragent.federation.frames", "{frame}", this.frames);
+    pushSum("pwragent.federation.rpc.errors", "{error}", this.rpcErrors);
+    pushSum("pwragent.federation.sub_resets", "{reset}", this.subResets);
+    pushSum("pwragent.federation.refusals", "{refusal}", this.refusals);
+
+    if (this.rpcDuration.size > 0) {
+      metrics.push({
+        name: "pwragent.federation.rpc.duration",
+        unit: "ms",
+        histogram: {
+          aggregationTemporality: 2,
+          dataPoints: [...this.rpcDuration.values()].map((entry) => ({
+            attributes: entry.attributes,
+            startTimeUnixNano: startNano,
+            timeUnixNano: nowNano,
+            count: String(entry.count),
+            sum: Number(entry.sum.toFixed(3)),
+            bucketCounts: entry.buckets.map(String),
+            explicitBounds: [...RPC_DURATION_BOUNDS_MS],
+          })),
+        },
+      });
+    }
+
+    metrics.push({
+      name: "pwragent.federation.connections.active",
+      unit: "{connection}",
+      gauge: {
+        dataPoints: (["pwf3", "legacy"] as const).map((protocol) => ({
+          attributes: [kvString("protocol", protocol)],
+          timeUnixNano: nowNano,
+          asInt: String(this.activeConnections.get(protocol) ?? 0),
+        })),
+      },
+    });
+
+    return {
+      resourceMetrics: [
+        {
+          resource: { attributes: this.resourceAttributes() },
+          scopeMetrics: [
+            {
+              scope: { name: "pwragent.federation.pwf3", version: "1.0.0" },
+              metrics,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  buildLogsPayload(records: OtlpLogRecord[]): OtlpLogsPayload {
+    return {
+      resourceLogs: [
+        {
+          resource: { attributes: this.resourceAttributes() },
+          scopeLogs: [
+            {
+              scope: { name: "pwragent.federation.pwf3", version: "1.0.0" },
+              logRecords: records,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  async flush(): Promise<boolean> {
+    if (this.flushing) return false;
+    const now = this.now();
+    if (now < this.nextAllowedExportAt) {
+      return false;
+    }
+    if (!this.dirty && this.pendingLogs.length === 0) {
+      return true;
+    }
+    this.flushing = true;
+    const logsToSend = this.pendingLogs.splice(0, MAX_PENDING_LOGS);
+    try {
+      const metricsPayload = this.buildMetricsPayload(now);
+      await this.postJson(`${this.endpoint}/v1/metrics`, metricsPayload);
+      if (logsToSend.length > 0) {
+        const logsPayload = this.buildLogsPayload(logsToSend);
+        await this.postJson(`${this.endpoint}/v1/logs`, logsPayload);
+      }
+      if (this.consecutiveFailures > 0) {
+        log.info("federation OTLP collector recovered", {
+          endpoint: this.endpoint,
+          priorFailures: this.consecutiveFailures,
+        });
+      }
+      this.consecutiveFailures = 0;
+      this.nextAllowedExportAt = 0;
+      this.exportedBatches += 1;
+      this.lastExportAt = this.now();
+      this.dirty = false;
+      return true;
+    } catch {
+      this.consecutiveFailures += 1;
+      this.failedBatches += 1;
+      this.lastErrorAt = this.now();
+      const backoffMs = Math.min(
+        MAX_BACKOFF_MS,
+        this.intervalMs * 2 ** Math.min(this.consecutiveFailures - 1, 5),
+      );
+      this.nextAllowedExportAt = this.lastErrorAt + backoffMs;
+      if (this.consecutiveFailures === 1) {
+        log.warn("federation OTLP export failed; backing off silently until collector is reachable", {
+          endpoint: this.endpoint,
+          backoffMs,
+        });
+      }
+      return false;
+    } finally {
+      this.flushing = false;
+    }
+  }
+
+  private async postJson(url: string, body: unknown): Promise<void> {
+    const response = await this.fetchImpl(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    if (!response.ok) {
+      throw new Error(`OTLP export HTTP ${response.status}`);
+    }
+  }
+
+  private resourceAttributes(): OtlpKeyValue[] {
+    const attrs: OtlpKeyValue[] = [
+      kvString("service.name", "pwragent"),
+      kvString("pwragent.component", "federation"),
+    ];
+    if (this.appVersion) attrs.push(kvString("service.version", this.appVersion));
+    if (this.instanceId) attrs.push(kvString("pwragent.instance.id", this.instanceId));
+    return attrs;
+  }
+
+  private addCounter(
+    map: Map<string, CounterEntry>,
+    key: string,
+    delta: number,
+    buildAttrs: () => OtlpKeyValue[],
+    buildOverflowAttrs: () => OtlpKeyValue[],
+    overflowKey: string,
+  ): void {
+    const targetKey = map.has(key) || map.size < MAX_METRIC_SERIES ? key : overflowKey;
+    let entry = map.get(targetKey);
+    if (!entry) {
+      entry = {
+        attributes: targetKey === key ? buildAttrs() : buildOverflowAttrs(),
+        value: 0,
+      };
+      map.set(targetKey, entry);
+    }
+    entry.value += delta;
+  }
+
+  private addHistogram(
+    map: Map<string, HistogramEntry>,
+    key: string,
+    sample: number,
+    buildAttrs: () => OtlpKeyValue[],
+    buildOverflowAttrs: () => OtlpKeyValue[],
+    overflowKey: string,
+  ): void {
+    const targetKey = map.has(key) || map.size < MAX_METRIC_SERIES ? key : overflowKey;
+    let entry = map.get(targetKey);
+    if (!entry) {
+      entry = {
+        attributes: targetKey === key ? buildAttrs() : buildOverflowAttrs(),
+        count: 0,
+        sum: 0,
+        buckets: new Array<number>(RPC_DURATION_BOUNDS_MS.length + 1).fill(0),
+      };
+      map.set(targetKey, entry);
+    }
+    entry.count += 1;
+    entry.sum += sample;
+    let bucketIndex: number = RPC_DURATION_BOUNDS_MS.length;
+    for (let i = 0; i < RPC_DURATION_BOUNDS_MS.length; i += 1) {
+      if (sample <= RPC_DURATION_BOUNDS_MS[i]) {
+        bucketIndex = i;
+        break;
+      }
+    }
+    entry.buckets[bucketIndex] += 1;
+  }
+}
+
+export function createPwf3OtlpExporterFromEnv(options?: {
+  env?: Record<string, string | undefined>;
+  instanceId?: string;
+  appVersion?: string;
+  now?: () => number;
+  fetchImpl?: OtlpFetch;
+}): Pwf3OtlpExporter | undefined {
+  const config = resolvePwf3OtlpConfig(options?.env);
+  if (!config.enabled) {
+    if (config.invalidReason) {
+      log.warn("ignoring invalid PWRAGENT_FEDERATION_OTLP_ENDPOINT configuration", {
+        reason: config.invalidReason,
+      });
+    }
+    return undefined;
+  }
+  return new Pwf3OtlpExporter({
+    endpoint: config.endpoint,
+    intervalMs: config.intervalMs,
+    timeoutMs: config.timeoutMs,
+    instanceId: options?.instanceId,
+    appVersion: options?.appVersion,
+    now: options?.now,
+    fetchImpl: options?.fetchImpl,
+  });
+}
