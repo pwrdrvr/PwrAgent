@@ -10389,10 +10389,23 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     /** Passes over an eligible thread the caller rules out, such as one whose project narrows Auto-fix. */
     accepts?: (candidate: { backend: ThreadOverlayState["backend"]; threadId: string }) => boolean | Promise<boolean>;
   }): Promise<PrAutoDispatchCandidate | undefined> {
-    const rows = this.prAutoDispatchElection(params.prKey);
-    for (const row of rows) {
+    // Seek from the last checked position after each checkout. A later
+    // candidate may have left and rejoined while the checkout was pending.
+    // Each get releases its cursor before calling out to the verifier.
+    type Position = { backend: ThreadOverlayState["backend"]; thread_id: string; eligible_since: number };
+    const select = "SELECT backend, thread_id, eligible_since FROM pr_auto_dispatch_candidates WHERE pr_key = ?";
+    const order = " ORDER BY eligible_since, backend, thread_id LIMIT 1";
+    const next = (after?: Position) => (after
+      ? prepareSqliteRead(this.stateDb.raw, select + " AND (eligible_since, backend, thread_id) > (?, ?, ?)" + order)
+        .get(params.prKey, after.eligible_since, after.backend, after.thread_id)
+      : prepareSqliteRead(this.stateDb.raw, select + order).get(params.prKey)) as Position | undefined;
+    const checked = new Set<string>();
+    for (let row = next(); row; row = next(row)) {
       const identity = { backend: row.backend, threadId: row.thread_id };
       const key = buildThreadIdentityKey(identity.backend, identity.threadId);
+      // Don't repeatedly verify a thread that churns during its own checkout.
+      if (checked.has(key)) continue;
+      checked.add(key);
       if (!isPrAutoDispatchCandidateEligible(this.readThreadPayload(key))) continue;
       if (params.accepts) {
         if (!await params.accepts(identity)) continue;
@@ -10403,11 +10416,11 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             SELECT 1 FROM pr_auto_dispatch_candidates
             WHERE pr_key = ? AND backend = ? AND thread_id = ? AND eligible_since = ?
           )
-        `).get(encodeThreadIdentityKeyForStorage(key), row.pr_key, row.backend, row.thread_id, row.eligible_since) as
+        `).get(encodeThreadIdentityKeyForStorage(key), params.prKey, row.backend, row.thread_id, row.eligible_since) as
           { payload: string } | undefined;
         if (!current || !isPrAutoDispatchCandidateEligible(JSON.parse(current.payload))) continue;
       }
-      return { ...identity, eligibleSince: row.eligible_since, prKey: row.pr_key };
+      return { ...identity, eligibleSince: row.eligible_since, prKey: params.prKey };
     }
     return undefined;
   }

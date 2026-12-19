@@ -79,6 +79,52 @@ it.each(["detach", "rejoin"] as const)("passes over a stale checkout after %s du
   await replay(store, fc.schedulerFor([2, 1]), change);
 });
 
+it("checks each thread once even when a rejected candidate keeps rejoining", async () => {
+  const { store } = await election();
+  const checked: string[] = [];
+  const winner = await store.getPrAutoDispatchCandidateWinner({
+    prKey,
+    accepts: async candidate => {
+      expect(checked).not.toContain(candidate.threadId);
+      checked.push(candidate.threadId);
+      await store.syncThreadPrAutoDispatchCandidates({ ...candidate, prKeys: [], now: 3 });
+      await store.syncThreadPrAutoDispatchCandidates({ ...candidate, prKeys: [prKey], now: 4 });
+      return false;
+    },
+  });
+  expect(checked).toEqual([first.threadId, second.threadId]);
+  expect(winner).toBeUndefined();
+});
+
+it.each([false, true])("checks a later candidate at its new position after rejoining before checkout (third owner: %s)", async withThird => {
+  const { store } = await election();
+  const third = { backend: "codex", threadId: "third" } as const;
+  if (withThird) {
+    await store.setThreadPrAutoDispatchEnabled({ ...third, enabled: true });
+    await store.syncThreadPrAutoDispatchCandidates({ ...third, prKeys: [prKey], now: 3 });
+  }
+  const scheduler = fc.schedulerFor([2, 1]);
+  const checked: string[] = [];
+  const winner = store.getPrAutoDispatchCandidateWinner({
+    prKey,
+    accepts: candidate => {
+      checked.push(candidate.threadId);
+      return candidate.threadId === first.threadId
+        ? scheduler.schedule(Promise.resolve(false), "first checkout rejected")
+        : true;
+    },
+  });
+  const edit = scheduler.schedule(Promise.resolve(), "second rejoins").then(async () => {
+    await store.syncThreadPrAutoDispatchCandidates({ ...second, prKeys: [], now: 4 });
+    await store.syncThreadPrAutoDispatchCandidates({ ...second, prKeys: [prKey], now: 5 });
+  });
+  await scheduler.waitAll();
+  const [result] = await Promise.all([winner, edit]);
+  const expected = withThird ? third : second;
+  expect(result).toEqual({ ...expected, prKey, eligibleSince: withThird ? 3 : 5 });
+  expect(checked).toEqual([first.threadId, expected.threadId]);
+});
+
 it("only awards a verified candidacy that survives through checkout", async () => {
   const { store } = await election();
   await fc.assert(fc.asyncProperty(fc.scheduler(), fc.constantFrom("detach", "rejoin", "keep"),

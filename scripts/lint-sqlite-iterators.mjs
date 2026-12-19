@@ -40,6 +40,26 @@ function consumingLoop(call, ancestors) {
   if (next?.type === "ForOfStatement" && next.right.type === "Identifier" && next.right.name === parent.id.name) return next;
 }
 
+function isFunction(node) {
+  return node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression" || node.type === "FunctionDeclaration";
+}
+
+function suspends(loop, owner) {
+  if (loop.await) return true;
+  let found = false;
+  function check(child) {
+    if (found || isFunction(child)) return false;
+    if (child.type === "AwaitExpression"
+      || (child.type === "ForOfStatement" && child.await)
+      || (child.type === "VariableDeclaration" && child.kind === "await using")
+      || (child.type === "YieldExpression" && owner?.async && owner.generator)) found = true;
+  }
+  // The cursor is open while evaluating defaults in the binding pattern.
+  walk(loop.left, check);
+  walk(loop.body, check);
+  return found;
+}
+
 function inspect(source, file = "example.ts") {
   const { program, errors } = parseSync(file, source);
   if (errors.length) throw new Error(file + ": " + errors[0].message);
@@ -51,12 +71,9 @@ function inspect(source, file = "example.ts") {
     if ((member.computed ? member.property.value : member.property.name) !== "iterate") return;
     count++;
     const loop = consumingLoop(node, ancestors);
-    let unsafe = !loop || loop.await;
-    if (loop) walk(loop.body, child => {
-      if (child.type === "ArrowFunctionExpression" || child.type === "FunctionExpression" || child.type === "FunctionDeclaration") return false;
-      if (child.type === "AwaitExpression" || (child.type === "ForOfStatement" && child.await)) unsafe = true;
-    });
-    if (unsafe) findings.push(file + ":" + source.slice(0, node.callee.property.start).split("\n").length);
+    if (!loop || suspends(loop, ancestors.findLast(isFunction))) {
+      findings.push(file + ":" + source.slice(0, node.callee.property.start).split("\n").length);
+    }
   });
   return { findings, count };
 }
@@ -68,6 +85,13 @@ for (const body of [
   "for await (const row of stmt.iterate()) use(row);",
   "for (const row of stmt.iterate()) await use(row);",
 ]) assert.equal(inspect("async function read() { " + body + " }").findings.length, 1);
+assert.deepEqual(inspect([
+  "async function read() { for (const { value = await fallback() } of stmt.iterate()) use(value); }",
+  "async function* stream() { for (const row of stmt.iterate()) yield row; }",
+  "async function* delegate() { for (const row of stmt.iterate()) yield* row; }",
+  "async function dispose() { for (const row of stmt.iterate()) { await using handle = use(row); } }",
+  "async function* outer() { for (const row of stmt.iterate()) { function* inner() { yield row; } } }",
+].join("\n")).findings, ["example.ts:1", "example.ts:2", "example.ts:3", "example.ts:4"]);
 assert.deepEqual(inspect("function* read() { const rows = stmt.iterate() as Iterable<Row>; for (const row of rows) yield row; }"),
   { findings: [], count: 1 });
 assert.deepEqual(inspect("for (const row of stmt.iterate()) break;"), { findings: [], count: 1 });
