@@ -12,6 +12,7 @@ import type {
   FederationJumpSearchProgress,
   FederationJumpSearchRequest,
   FederationJumpSearchResponse,
+  NavigationRow,
   NavigationSnapshot,
   NavigationThreadSummary,
   RemoteThreadPin,
@@ -1455,9 +1456,10 @@ export class RemoteThreadSummaryCache {
       return;
     }
     const previous = this.publishedPinnedRows.get(instanceId);
-    // The viewer supplies its own rank for mounted rows and strips the
-    // owner's rank from watched rows. Keep the full summary in the cache.
-    const viewerRows = threads.map(({ pinnedRank: _ownerRank, ...thread }) => thread);
+    // The viewer supplies its own rank, and the owner's row revision hashes
+    // the owner's rank. Compare the viewer fields and keep the full summary.
+    const viewerRows = threads.map(({ pinnedRank: _ownerRank, rowRevision: _ownerRevision, ...thread }:
+      NavigationThreadSummary & Partial<Pick<NavigationRow, "rowRevision">>) => thread);
     const next: PublishedSummaryRows = new Map(viewerRows.map((thread) => [summaryKey(thread), JSON.stringify(thread)]));
     // Compare to publication, not cache commitment: archive verification can
     // be superseded after committing rows but before notifying the viewer.

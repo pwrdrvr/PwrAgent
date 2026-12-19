@@ -21,6 +21,8 @@ import { getPrStatusKey } from "../app-server/thread-pull-request-summaries";
 import { gitSubprocessDiagnostics } from "../diagnostics/git-subprocess-diagnostics";
 import { isolateProcessGitEnvironment, runIsolatedGitSync } from "./helpers/isolated-git";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { readFederationPinnedSnapshot } from "../federation/federation-collection-client";
+import { stampRemoteNavigationQueryPage } from "../federation/federation-navigation-query";
 import { RemoteThreadSummaryCache } from "../federation/remote-thread-summary-cache";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
@@ -120,12 +122,22 @@ async function fixture(n: number, pooled = false, scopedPinPublications = false)
       instanceLabel: "Peer", peerStatus: "connected" } }));
   const provider = vi.fn(async () => rows);
   const hydrate = vi.fn(async (value: NavigationThreadSummary[]) => value);
+  const peerStore = new NavigationQueryStore();
+  const peer = { scope: "remote", instanceId: "peer" } as const;
+  const readPeerPage = (request: NavigationQueryRequest) => peerStore.readPage({ request, scopeKey: "peer", loadIndex: async () => ({
+    coverage: { state: "complete" }, directories: [],
+    threads: ownerRows.map(({ federation: _federation, ...row }) => row),
+  }) });
+  current.readRemotePage = readPeerPage;
   let ownerReadScheduler: fc.Scheduler | undefined;
-  const fetchPinnedSnapshot = vi.fn(async (): Promise<NavigationSnapshot> => {
-    const snapshot: NavigationSnapshot = { backend: "all", fetchedAt: 1, unchanged: false,
-      threads: ownerRows, directories: [], inboxThreadKeys: [], launchpadDefaults: { backend: "codex", executionMode: "default" } };
-    return ownerReadScheduler ? await ownerReadScheduler.schedule(Promise.resolve(snapshot), "owner snapshot") : snapshot;
-  });
+  const fetchPinnedSnapshot = vi.fn<NonNullable<ConstructorParameters<typeof RemoteThreadSummaryCache>[0]["fetchPinnedSnapshot"]>>(
+    (_target, keys, options, state) => {
+      const snapshot = scopedPinPublications ? readFederationPinnedSnapshot({ getNavigationQueryPage: async (request) =>
+        stampRemoteNavigationQueryPage({ target: peer, instanceLabel: "Peer", page: await readPeerPage(request) }),
+      }, keys, options, state) : Promise.resolve<NavigationSnapshot>({ backend: "all", fetchedAt: 1, unchanged: false,
+        threads: ownerRows, directories: [], inboxThreadKeys: [], launchpadDefaults: { backend: "codex", executionMode: "default" } });
+      return ownerReadScheduler ? ownerReadScheduler.schedule(snapshot, "owner snapshot") : snapshot;
+    });
   const geometryReady = Promise.withResolvers<void>();
   current.registry = {
     publishLocalEvent: async (event: AgentEvent) => {
@@ -144,11 +156,6 @@ async function fixture(n: number, pooled = false, scopedPinPublications = false)
     fetchArchivedThreads: async () => [], peerStatus: () => ({ status: connected ? "connected" : "disconnected", label: "Peer" }),
     onPinnedSummariesRefreshed: (_instanceId, rowChanges) => { published++; publish(rowChanges); },
   });
-  const peerStore = new NavigationQueryStore();
-  current.readRemotePage = (request) => peerStore.readPage({ request, scopeKey: "peer", loadIndex: async () => ({
-    coverage: { state: "complete" }, directories: [],
-    threads: ownerRows.map(({ federation: _federation, ...row }) => row),
-  }) });
   const resolve = vi.spyOn(cache, "resolvePinnedThreads");
   const snapshots = vi.spyOn(store, "updateRemoteThreadPinSnapshots");
   const materialize = vi.spyOn(store, "readNavigationQueryIndex");
@@ -171,7 +178,7 @@ async function fixture(n: number, pooled = false, scopedPinPublications = false)
     queries.invalidate(undefined, owners, event);
   };
   publish = (rowChanges) => emit({ backend: "codex", notification: { method: "navigation/remoteThreadPins/changed",
-    params: { instanceId: "peer", ...(scopedPinPublications && rowChanges ? { rowChanges } : {}) } } });
+    params: { instanceId: "peer", ...(scopedPinPublications && rowChanges ? { rowChanges } : {}) } } }, [{ scope: "local" }]);
   const idle = () => [...queries.getSnapshot().resources.values()].every((r) => !r.loading);
   const reset = () => { read.mockClear(); resolve.mockClear(); snapshots.mockClear(); materialize.mockClear(); provider.mockClear(); hydrate.mockClear(); };
   const mountVerified = async () => {
@@ -209,7 +216,6 @@ async function fixture(n: number, pooled = false, scopedPinPublications = false)
     },
     reorderRemotePins: async () => {
       ownerRows = ownerRows.map((row, index) => ({ ...row, pinnedRank: String(1_000 + n - 1 - index) }));
-      const peer = { scope: "remote", instanceId: "peer" } as const;
       const event: AgentEvent = { backend: "codex", federationTarget: peer,
         notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/pin/reordered" } } };
       const publication = observeRemoteOwner(event);
@@ -296,16 +302,36 @@ it("keeps expanded viewer pages current when the peer changes only its own pin r
     await f.remote(0, "Mounted", false);
     await f.queries.refresh(undefined, undefined, true);
     expect(pinIds()).toEqual(["remote-0", "remote-1", "remote-2", "remote-3"]);
+    const cachedPeerRow = () => f.cache.cachedRemoteThreads().find(({ id }) => id === "remote-0")!;
+    const initial = cachedPeerRow();
+    expect(initial).toHaveProperty("rowRevision", expect.any(String));
     const before = resources();
     f.reset();
 
     await f.reorderRemotePins();
     await f.queries.refresh(undefined, undefined, true);
 
-    expect(f.cache.cachedRemoteThreads().find(({ id }) => id === "remote-0")?.pinnedRank).toBe("1003");
+    const reordered = cachedPeerRow();
+    expect(reordered.pinnedRank).toBe("1003");
+    expect(reordered).toHaveProperty("rowRevision", expect.any(String));
+    expect(reordered).not.toHaveProperty("rowRevision", Reflect.get(initial, "rowRevision"));
     expect(pinIds()).toEqual(["remote-3", "remote-2", "remote-1", "remote-0"]);
     expect(f.read.mock.calls.map(([request]) => request.federationTarget)).toEqual([peer]);
     for (const [id, resource] of before) if (id !== "peer-pins") expect(resources().get(id)).toBe(resource);
+
+    // A real title change must still reach the viewer with its row scope.
+    const mounted: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", inventory: "viewer", query: {
+      kind: "exact", identities: [{ backend: "codex", threadId: "remote-0", ownerInstanceId: peer.instanceId }],
+    } };
+    const withSelection = new Map(f.requests).set("mounted", mounted);
+    f.queries.setDemand(withSelection);
+    await until(f.idle);
+    expect(resources().get("mounted")?.state.page?.entries[0]?.row.title).toBe("Mounted");
+    const unrelated = resources().get("children-3");
+    await f.remote(0, "Renamed", false);
+    await f.queries.refresh(undefined, undefined, true);
+    expect(resources().get("mounted")?.state.page?.entries[0]?.row.title).toBe("Renamed");
+    expect(resources().get("children-3")).toBe(unrelated);
   } finally { f.close(); }
 });
 
