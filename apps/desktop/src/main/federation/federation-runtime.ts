@@ -7,9 +7,9 @@ import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
 import { dial as dialPwf3, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
 import { Pwf3GrantScope, WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
-import { bindDesktopEngine, DesktopRemoteBackend, DesktopThreadServices } from "./pwf3-desktop-engine";
+import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "./pwf3-desktop-engine";
 import { migrationMethod, migrationProof, restoreGatewayMigration, verifyMigration, type GatewayMigration } from "./pwf3-migration";
-import { gatewayOffer, gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from "./pwf3-production-policy";
+import { gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from "./pwf3-production-policy";
 import { resolveActiveProfilePath } from "../profile";
 import { prepareCarrier, type CarrierConfig } from "./pwf3-carrier-host";
 import { readRetainedTranscriptAudio } from "../app-server/transcript-audio";
@@ -2041,17 +2041,16 @@ export class DesktopFederationRuntime {
     const full = this.peerRole(id) === "full";
     const migrated = full && this.gatewayCapabilities
       ? trustedPeerPin(id, pem, "full", this.gatewayCapabilities, this.receiverPermissions()).scopes : 0n;
-    const operations = Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
-      | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE;
     const manage = full && this.nativeManagePeers().has(id) ? Pwf3GrantScope.SCOPE_THREAD_MANAGE : 0n;
-    const pin = gatewayPin(id, pem, gatewayOffer | manage | (migrated & operations));
+    const { pinScopes, requestScopes } = desktopGatewayGrants(migrated, manage);
+    const pin = gatewayPin(id, pem, pinScopes);
     this.carrierAbort?.abort();
     const controller = new AbortController();
     this.carrierAbort = controller;
     const identity = await carrier.keys.loadOrCreate();
     if (!current() || controller.signal.aborted) return;
     const result = await dialPwf3({
-      ...carrier, endpoint: options.url, pin, identity, ready: undefined, requestScopes: gatewayOffer | operations,
+      ...carrier, endpoint: options.url, pin, identity, ready: undefined, requestScopes,
       headers: options.headers,
       clientCertificate: options.clientCertificate,
       clientPrivateKey: options.clientPrivateKey,

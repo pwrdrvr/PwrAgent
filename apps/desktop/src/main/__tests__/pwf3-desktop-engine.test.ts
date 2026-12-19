@@ -14,11 +14,11 @@ import { attachSqliteWriteMetrics, measureSqliteWrites } from "@pwragent/sqlite-
 import { canonicalDurableSteerRequest } from "@pwragent/shared/durable-turn-request";
 import * as navigation from "../app-server/navigation-query-source";
 import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
-import { bindDesktopEngine, DesktopRemoteBackend, DesktopThreadServices } from "../federation/pwf3-desktop-engine";
+import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "../federation/pwf3-desktop-engine";
 import { FederationRemoteBackendClient } from "../federation/federation-backend-bridge";
 import { FederationFilePullReader, pullDesktopMarkdown } from "../federation/federation-file-pull";
 import { TurnInputViewers } from "../federation/turn-input-viewers";
-import { ProductionPolicy } from "../federation/pwf3-production-policy";
+import { ProductionPolicy, trustedPeerPin } from "../federation/pwf3-production-policy";
 import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 
 type Host = Parameters<typeof bindDesktopEngine>[2];
@@ -27,7 +27,7 @@ const target = { kind: "thread", thread } as const;
 const bytes = Buffer.from([0, 0xff, 12, 235]);
 const signal = new AbortController().signal;
 
-async function network(routed: boolean, queued = false) {
+async function network(routed: boolean, queued = false, factoryGrant?: boolean) {
   const root = mkdtempSync(join(tmpdir(), "pwf3-engine-"));
   const db = StateDb.open(join(root, "db"));
   attachSqliteWriteMetrics({ db: db.raw, dbPath: db.raw.name });
@@ -48,15 +48,18 @@ async function network(routed: boolean, queued = false) {
       readSecretStorageState: () => ({ available: true, encrypted: true, backend: "file-key" }),
     } as Parameters<typeof policy.build>[0], local, root, [], pin => pin)!;
     const { privateKey } = generateKeyPairSync("ed25519");
+    const pem = createPublicKey(privateKey).export({ type: "spki", format: "pem" }).toString();
     const key = createPublicKey(privateKey).export({ type: "spki", format: "der" }).subarray(-32);
     const identity = { id: local, scopes: 4095n, key, sign: (data: Uint8Array) => sign(null, data, privateKey) };
     const caps: FederationCapability[] = [
       "gateway_relay", "thread_navigation", "thread_detail", "turn_control", "remote_project_management_v1",
       "federated_search", "turn_input_blobs", "messaging_route", "messaging_files", "file_pull", "file_push",
     ];
+    if (factoryGrant !== undefined && (local === "owner" || factoryGrant)) caps.push("factory_federation_v2");
     const permissions = { filePull: true, filePullOutsideThreadDirectories: false, filePush: false, portForwarding: false, remoteShells: false };
+    const threadExists = vi.fn(async () => true);
     const services = new DesktopThreadServices({
-      instanceId: local, allowForwarding: () => permissions.portForwarding, threadExists: async () => true,
+      instanceId: local, allowForwarding: () => permissions.portForwarding, threadExists,
     });
     close.push(() => services.dispose());
     const routes = new Map<string, string>();
@@ -69,6 +72,12 @@ async function network(routed: boolean, queued = false) {
       permissions: () => permissions,
       resolveThread: async () => ({ linkedDirectories: [], projectKey: root } as never),
     });
+    const screen = { cols: 80, rows: 24, seq: 1, data: "hello" };
+    const terminal = async () => ({ sessionId: "term", cwd: root, shell: "sh", status: "running", snapshot: { ...screen } });
+    const pty = {
+      open: terminal, snapshot: terminal, detachRawOutput() {},
+      resize(_viewer: string, { cols, rows }: { cols: number; rows: number }) { Object.assign(screen, { cols, rows }); },
+    } as unknown as ReturnType<Host["pty"]>;
     const desktop = {
       turnViewers, preview,
       backend: {
@@ -127,21 +136,25 @@ async function network(routed: boolean, queued = false) {
         source: (peer, via) => routes.get(peer) === via ? caps : undefined },
       callbacks: () => ({ onEnvelope: legacy }), connected() {}, disconnected() {},
       todos: async () => [], dependencies: async () => [], commit: legacy,
-      services: () => services, pty: () => undefined, output: legacy,
+      services: () => services, pty: () => pty, output: legacy,
     });
     close.push(() => engine.dispose());
-    return { identity, engine, services, carrier, routes, permissions, listeners, caps, entries, turnViewers, reads };
+    return { identity, pem, engine, services, threadExists, screen, desktop, carrier, routes, permissions, listeners, caps, entries, turnViewers, reads };
   }
 
   type Node = ReturnType<typeof node>;
   async function link(a: Node, b: Node) {
     function connect(here: Node, there: Node, remote: () => Session, dial = false) {
       here.routes.set(there.identity.id, there.identity.id);
+      const trusted = trustedPeerPin(there.identity.id, there.pem, "full", here.caps, here.permissions);
+      const grants = factoryGrant === undefined ? undefined : desktopGatewayGrants(trusted.scopes, 0n);
+      const pin = !grants ? there.identity : dial ? { ...trusted, scopes: grants.pinScopes } : trusted;
       return new Session({
         pause() {}, resume() {}, close() {},
         write(data, done) { queueMicrotask(() => { remote().receive(data); done(); }); },
       }, {
-        ...here.carrier, identity: here.identity, pins: () => [there.identity], scopes: 4095n, receiveScopes: 4095n,
+        ...here.carrier, identity: here.identity, pins: () => [pin],
+        scopes: dial && grants ? grants.requestScopes : here.carrier.scopes, receiveScopes: here.carrier.receiveScopes,
         async handle(frame, abort, session) {
           if (frame.lane === 3) methods.push(here.identity.id + ":" + frame.frameType);
           if (frame.lane === 2 && frame.frameType === 1) methods.push(String(body(frame.payload).get(1)));
@@ -239,6 +252,91 @@ it("bounds TCP membership work per lease independently of unrelated declarations
   }
 });
 
+it.each([false, true])("negotiates checkout discovery using the configured gateway grant %s", async granted => {
+  const { backend, first } = await network(false, false, granted);
+  expect(first.client.receiveScopes & Pwf3GrantScope.SCOPE_FACTORY_OPERATE).toBe(0n);
+  expect(Boolean(first.client.peerReceiveScopes & Pwf3GrantScope.SCOPE_FACTORY_OPERATE)).toBe(granted);
+  const result = backend.readDesktop({ tag: "checkout.discovery", selector: {} });
+  if (granted) await expect(result).resolves.toMatchObject({ items: [{ id: "viewer0" }, { id: "viewer1" }] });
+  else await expect(result).rejects.toThrow();
+});
+
+it("bounds owner inventory probes for actual TCP lease dispatches", async () => {
+  const { owner, backend } = await network(false);
+  owner.caps.push("service_forward_v2");
+  owner.permissions.portForwarding = true;
+  for (let i = 1; i <= 32; i++) {
+    const { serviceId, port } = await owner.services.advertise({ ...thread, threadId: String(i) }, declaration);
+    if (![8, 16, 32].includes(i)) continue;
+    owner.threadExists.mockClear();
+    const createdAtMs = BigInt(Date.now());
+    const lease = await backend.dispatchDesktop({ tag: "tcp.lease", target: { serviceId }, requestId: "lease-" + i,
+      createdAtMs, typedInput: { port, requestedExpiry: createdAtMs + 10000n } });
+    expect(lease.outcome).toBe("completed");
+    expect.soft(owner.threadExists.mock.calls.length, "declarations " + i).toBeLessThanOrEqual(2);
+  }
+});
+
+it("rejects an oversized project receipt before registration", async () => {
+  const { backend, owner, root, methods, legacy } = await network(false);
+  const register = vi.spyOn(owner.desktop.projects!, "handle");
+  const size = 505 - Buffer.byteLength(root) - 3;
+  const part = "a".repeat(Math.floor(size / 3));
+  const segments = [part, part, "c".repeat(size - 2 * part.length)];
+  expect(Buffer.byteLength(join(root, ...segments))).toBe(505);
+  await expect(backend.remoteProject({ action: "register", location: { root, segments } }))
+    .rejects.toMatchObject({ code: E.ERR_ITEM_TOO_LARGE });
+  expect(methods).not.toContain("command.dispatch");
+  await expect(backend.dispatchDesktop({
+    tag: "directory.register", target: { owner: "owner" }, requestId: "oversized", createdAtMs: BigInt(Date.now()),
+    typedInput: { path: join(root, ...segments), name: segments[2] },
+  })).rejects.toMatchObject({ code: E.ERR_ITEM_TOO_LARGE });
+  expect(register).not.toHaveBeenCalled();
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+async function terminalFixture() {
+  const { viewer, owner, client, legacy } = await network(false);
+  owner.permissions.remoteShells = true;
+  owner.caps.push("remote_pty");
+  const control = viewer.engine.remotePty("owner", () => ({
+    open: request => owner.engine.openRaw("viewer", request),
+    resize: legacy, input: legacy, close: legacy, ack: legacy,
+  }));
+  await control.open({ ...thread, cols: 80, rows: 24 });
+  const list = () => client.read({ tag: "pty.list", selector: {} });
+  const { sessionId, lease } = (await list()).items[0];
+  return { owner, client, control, list, scope: { sessionId, lease } };
+}
+
+it("lists live terminal output and Lane 4 geometry", async () => {
+  const { owner, client, control, list, scope } = await terminalFixture();
+  await control.resize({ sessionId: scope.sessionId, cols: 99, rows: 40 });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  owner.screen.seq++;
+  const { session } = await client.read({ tag: "pty.snapshot", selector: { ...scope, lastOutputSeq: 0n } });
+  expect(session).toMatchObject({ columns: 99, rows: 40, outputSeq: 2n });
+  expect((await list()).items).toEqual([session]);
+});
+
+it("keeps terminal exit replayable after stream teardown", async () => {
+  const { owner, client, list, scope } = await terminalFixture();
+  const changed = vi.fn();
+  const failed = vi.fn();
+  const sub = client.subscribeTerminal(scope, changed, failed);
+  await sub.resume();
+  owner.engine.terminalExited("viewer", scope.sessionId, "owner", 7);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const exit = { sessionId: scope.sessionId, state: "exit", exitCode: 7 };
+  expect(changed).toHaveBeenCalledExactlyOnceWith(exit);
+  expect(failed).not.toHaveBeenCalled();
+  expect((await list()).items).toEqual([]);
+  await expect(client.read({ tag: "pty.state", selector: scope })).resolves.toMatchObject({ typedState: exit });
+  sub.suspend();
+  owner.permissions.remoteShells = false;
+  await expect(client.read({ tag: "pty.state", selector: scope })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+});
+
 it("uses the 1.6.x project RPC on a standalone connection", async () => {
   const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "legacy", sendEnvelope: vi.fn() });
   const response = { action: "listRoots", roots: ["/repo"] };
@@ -322,7 +420,8 @@ it.each([false, true])("preserves typed desktop projections and lease identity (
   for (const method of ["federation.envelope", "backend.readThread", "blob_chunk"]) expect(emissions[method]).toBeUndefined();
 });
 
-it.each([false, true])("replays only authorized owner topic changes (gateway %s)", async routed => {
+// Publisher replay contract only. The four list queries do not yet carry atomic snapshots.
+it.each([false, true])("replays authorized changes from preinstalled owner feeds (gateway %s)", async routed => {
   const { owner, gateway, client, last, legacy } = await network(routed);
   owner.caps.push("agent_notifications", "operator_requests", "factory_federation_v2");
   gateway?.caps.push("factory_federation_v2");

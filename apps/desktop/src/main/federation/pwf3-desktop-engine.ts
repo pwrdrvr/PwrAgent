@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { basename, isAbsolute, join, posix, relative, sep, win32 } from "node:path";
 import { lstat, mkdir, opendir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
@@ -17,7 +18,7 @@ import {
 } from "@pwragent/shared/contracts/durable-turn-requests";
 import type { FederationCapability, FederationReceiverPermissions } from "@pwragent/shared/contracts/federation";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import { Pwf3CollectionId as Id, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { collections, type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type SubscriptionChange, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { AppServerThreadEntry, AppServerThreadMessage, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
@@ -42,7 +43,7 @@ import {
   desktopTransfers, desktopTurnInput,
 } from "./pwf3-desktop-resource-adapter";
 import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
-import { nativeScopes } from "./pwf3-production-policy";
+import { gatewayOffer, nativeScopes } from "./pwf3-production-policy";
 import type { ReviewedTodoWorkflow } from "./pwf3-todo-start";
 
 type Binding = Parameters<typeof bindApplication>;
@@ -101,6 +102,23 @@ const enabled = new Set<Dispatch["tag"] | DomainRead["tag"]>([
   "pty.list", "pty.state", "pty.snapshot", "pty.resize", "pty.close",
   "tcp.services", "tcp.lease", "tcp.renew", "tcp.release", "tcp.remove",
 ]);
+
+export function desktopGatewayGrants(migrated: bigint, manage: bigint) {
+  const operations = Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
+    | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE;
+  // Request factory access only on an authenticated full-peer migration
+  // that advertised it. Keep the inbound gateway pin unchanged.
+  const factory = migrated & Pwf3GrantScope.SCOPE_FACTORY_OPERATE;
+  return { pinScopes: gatewayOffer | manage | (migrated & operations), requestScopes: gatewayOffer | operations | factory };
+}
+
+function checkRegistration(path: string) {
+  // Both the input path and the persisted directory key use the 512-byte
+  // registry id. Never admit a write whose completion cannot be encoded.
+  if (Buffer.byteLength(path) > 512 || Buffer.byteLength("directory:" + canonicalizeNavigationPath(path)) > 512) {
+    throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+  }
+}
 
 export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host: DesktopHost) {
   const { desktop, routing } = host;
@@ -252,22 +270,47 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     };
   }
   const terminals = terminalLeases(host, ingress, () => publisher);
+  // The adapter shares one lease table across commands and asks for
+  // threads(viewer) during admission. Scope the lookup to this dispatch
+  // across asynchronous receipt handling, including concurrent leases.
+  const leaseTarget = new AsyncLocalStorage<string>();
   function dispatcher() {
-    const ports = platformServices(host, terminals.ports, (caller, thread, text, refs) =>
+    const ports = platformServices(host, terminals.ports, leaseTarget, (caller, thread, text, refs) =>
       refs.every(ref => ref.purpose === "threadFile") ? inbox(caller, thread, text, refs) : turn(caller, thread, text, refs),
     async ({ ref, ...destination }, caller) => {
       if (!host.permissions().filePush) return false;
       const bytes = attachment(caller, destination, ref);
       return desktop.receiveAttachment(caller.authenticatedOrigin, destination, bytes);
     });
+    const handlers = createDesktopPlatformHandlers(ports);
+    const list = handlers.reads.ptyList;
+    handlers.reads.ptyList = async (selector, context) => {
+      const page = await list(selector, context);
+      const viewer = context.authenticatedOrigin;
+      for (const item of page.items) {
+        context.signal.throwIfAborted();
+        const { sessionId, lease } = item;
+        if (!terminals.ports.owns(viewer, sessionId, lease)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+        const current = await terminals.ports.service.snapshot(viewer, { sessionId });
+        if (!current.snapshot || current.sessionId !== sessionId || !terminals.ports.owns(viewer, sessionId, lease)) {
+          throw new CommandError(E.ERR_CURSOR_EXPIRED);
+        }
+        const { cols, rows, seq } = current.snapshot;
+        Object.assign(item, { columns: cols, rows, outputSeq: BigInt(seq) });
+      }
+      return page;
+    };
+    handlers.reads.ptyState = async ({ sessionId, lease }, context) =>
+      terminals.ports.state(context.authenticatedOrigin, sessionId, lease);
     return createDesktopDomainDispatcher({
-      ...ports, ...createDesktopPlatformHandlers(ports), owner, capabilities,
+      ...ports, ...handlers, owner, capabilities,
       store: observe(desktop.store ?? createPwf3CommandReceiptStore()),
       authorize(context, request) {
         if (!enabled.has(request.tag) || (request.tag === "todo.review" && !("selector" in request))) unsupported();
         if ((request.tag === "thread.skills" || request.tag.startsWith("files.")) && !host.permissions().filePull) return false;
         if (request.tag.startsWith("pty.") && !host.permissions().remoteShells) return false;
         if (request.tag.startsWith("tcp.") && !host.permissions().portForwarding) return false;
+        if (request.tag === "directory.register" && "typedInput" in request) checkRegistration(request.typedInput.path);
         if (request.tag === "operator.requests" && !capabilities(context.authenticatedOrigin).includes("pending_request_control")) return false;
         if (request.tag === "todo.review" || request.tag === "todo.autoFix") {
           if (!capabilities(context.authenticatedOrigin).includes("thread_detail")) return false;
@@ -299,7 +342,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     domain: {
       read: (...args) => get().read(...args),
       async dispatch(request, context) {
-        const receipt = await get().dispatch(request, context);
+        const receipt = request.tag === "tcp.lease"
+          ? await leaseTarget.run(request.target.serviceId, () => get().dispatch(request, context))
+          : await get().dispatch(request, context);
         if (receipt.tag === "turn.start" || receipt.tag === "turn.steer" || receipt.tag === "turn.queue") {
           const { backend, threadId } = receipt.target;
           const turnId = receipt.result && "turnId" in receipt.result && receipt.result.turnId;
@@ -449,7 +494,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         case "factory":
         case "checkout": return caps.includes("factory_federation_v2");
         case "terminal": return caps.includes("remote_pty") && host.permissions().remoteShells
-          && terminals.ports.owns(viewer, target.scope.sessionId, target.scope.lease);
+          && terminals.canReplay(viewer, target.scope.sessionId, target.scope.lease);
       }
     },
   });
@@ -517,6 +562,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     },
     dispose() {
       pending.clear();
+      leaseTarget.disable();
       terminals.dispose();
       unsubscribe();
       for (const watch of commands.values()) watch.feed.close();
@@ -660,9 +706,12 @@ function terminalLeases(host: DesktopHost, ingress: (peer: string) => Session | 
     stream: number;
     item: Terminal;
     feed?: ReturnType<Publisher["terminal"]>;
+    exit?: TerminalState;
+    streamSignal: AbortSignal;
     retire: () => void;
   };
   const attached = new Map<string, Binding>();
+  const exited = new Set<Binding>();
   const service = () => host.pty() ?? unsupported();
   function lookup(viewer: string, id: string) {
     const entry = attached.get(id);
@@ -680,30 +729,35 @@ function terminalLeases(host: DesktopHost, ingress: (peer: string) => Session | 
     },
     owns(viewer, id, lease, stream) {
       const entry = lookup(viewer, id);
-      return entry?.item.lease === lease && (stream === undefined || entry.stream === stream);
+      return !!entry && !entry.exit && entry.item.lease === lease && (stream === undefined || entry.stream === stream);
     },
     *sessions(viewer) {
-      for (const [id, entry] of attached) if (lookup(viewer, id)) yield { ...entry.item };
+      for (const [id, entry] of attached) if (!entry.exit && lookup(viewer, id)) yield { ...entry.item };
     },
     state(viewer, sessionId, lease) {
       const entry = lookup(viewer, sessionId);
       if (!entry || entry.item.lease !== lease) throw new CommandError(E.ERR_SCOPE_DENIED);
       const feed = entry.feed ??= publisher().terminal(viewer, { sessionId, lease }, entry.session.signal);
-      return { typedState: { sessionId, state: "attached" }, snapshot: feed.cursor() };
+      return { typedState: entry.exit ?? { sessionId, state: "attached" }, snapshot: feed.cursor() };
     },
     open: unsupported, reattach: unsupported, detach: unsupported,
   };
   return {
     ports,
+    canReplay(viewer: string, id: string, lease: string) {
+      return lookup(viewer, id)?.item.lease === lease;
+    },
     attach(viewer: string, session: Session, stream: number, sessionId: string, snapshot: { cols: number; rows: number; seq: number }) {
       const signal = session.streamSignal(64n, stream);
       if (signal.aborted || ingress(viewer) !== session) return;
       attached.get(sessionId)?.retire();
       const entry: Binding = {
-        viewer, session, stream,
+        viewer, session, stream, streamSignal: signal,
         item: { sessionId, lease: randomUUID(), columns: snapshot.cols, rows: snapshot.rows, outputSeq: BigInt(snapshot.seq) },
         retire() {
           signal.removeEventListener("abort", entry.retire);
+          session.signal.removeEventListener("abort", entry.retire);
+          exited.delete(entry);
           if (attached.get(sessionId) === entry) attached.delete(sessionId);
           entry.feed?.close();
         },
@@ -713,9 +767,16 @@ function terminalLeases(host: DesktopHost, ingress: (peer: string) => Session | 
     },
     exit(viewer: string, event: FederationPtyExitParams) {
       const entry = attached.get(event.sessionId);
-      if (entry?.viewer !== viewer) return;
-      try { publisher().exit(viewer, entry.item.lease, event); }
-      finally { entry.retire(); }
+      if (entry?.viewer !== viewer || entry.exit) return;
+      // Lane 4 teardown can precede the subscription ACK. Only replay and
+      // state reads survive exit, bounded by session lifetime and count.
+      entry.streamSignal.removeEventListener("abort", entry.retire);
+      entry.session.signal.addEventListener("abort", entry.retire, { once: true });
+      entry.exit = { sessionId: event.sessionId, state: "exit",
+        ...(event.exitCode !== null && event.exitCode >= 0 && { exitCode: event.exitCode }) };
+      if (exited.size >= 64) exited.values().next().value!.retire();
+      exited.add(entry);
+      publisher().exit(viewer, entry.item.lease, event);
     },
     dispose() {
       for (const entry of attached.values()) entry.retire();
@@ -727,6 +788,7 @@ function terminalLeases(host: DesktopHost, ingress: (peer: string) => Session | 
 // and expiry on list and lease, including removal during a concurrent probe.
 export class DesktopThreadServices extends FederationServices {
   private readonly advertised = new Map<string, { thread: ThreadKey; ids: Set<string> }>();
+  private readonly serviceThreads = new Map<string, ThreadKey>();
   private readonly removed = new Set<string>();
   private stopped = false;
 
@@ -740,6 +802,7 @@ export class DesktopThreadServices extends FederationServices {
     const thread = { backend: record.backend, threadId: record.threadId };
     const key = this.threadKey(thread);
     const entry = this.advertised.get(key) ?? { thread, ids: new Set<string>() };
+    this.serviceThreads.set(record.serviceId, thread);
     entry.ids.add(record.serviceId);
     this.advertised.set(key, entry);
     return record;
@@ -750,6 +813,7 @@ export class DesktopThreadServices extends FederationServices {
     // A concurrent protocol replacement can remove a service after the
     // base commit queued our advertise continuation, but before it runs.
     // Only already queued continuations can still publish this unique id.
+    this.serviceThreads.delete(serviceId);
     this.removed.add(serviceId);
     queueMicrotask(() => this.removed.delete(serviceId));
     const key = this.threadKey(thread);
@@ -757,7 +821,11 @@ export class DesktopThreadServices extends FederationServices {
     if (entry?.ids.delete(serviceId) && !entry.ids.size) this.advertised.delete(key);
   }
 
-  threads() {
+  threads(serviceId?: string) {
+    if (serviceId !== undefined) {
+      const thread = this.serviceThreads.get(serviceId);
+      return thread ? [{ ...thread }] : [];
+    }
     return Array.from(this.advertised.values(), ({ thread }) => ({ ...thread }));
   }
 
@@ -767,6 +835,7 @@ export class DesktopThreadServices extends FederationServices {
 
   override dispose() {
     this.stopped = true;
+    this.serviceThreads.clear();
     this.advertised.clear();
     super.dispose();
   }
@@ -842,7 +911,7 @@ function desktopFiles({ registry, backend }: Services): DesktopPlatformServices[
 }
 
 function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"],
-  input: DesktopServices["input"],
+  leaseTarget: AsyncLocalStorage<string>, input: DesktopServices["input"],
   upload: DesktopPlatformServices["messaging"]["upload"]): DesktopPlatformServices {
   const { desktop } = host;
   const registry = desktop.registry;
@@ -855,7 +924,7 @@ function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"]
     },
     tcp: {
       services,
-      threads: () => services instanceof DesktopThreadServices ? services.threads() : unsupported(),
+      threads: () => services instanceof DesktopThreadServices ? services.threads(leaseTarget.getStore()) : unsupported(),
       hasThread: (_, thread) => services instanceof DesktopThreadServices && services.hasThread(thread),
     },
     pty,
@@ -1243,6 +1312,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const ownerPath = root.startsWith("/") ? posix : win32;
     const path = ownerPath.join(root, ...segments);
     if (parsed.action === "register") {
+      checkRegistration(path);
       const directoryLabel = ownerPath.basename(path);
       const receipt = await client.command({
         ...admission(client), tag: "directory.register", target: { owner: client.peer }, typedInput: { path, name: directoryLabel },
