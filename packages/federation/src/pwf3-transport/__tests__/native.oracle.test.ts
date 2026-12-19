@@ -134,6 +134,23 @@ it("coalesces consumed events behind a blocked writer without starving credit", 
   p.session.close();
 });
 
+it.each([1, 2])("gates a direct dashboard at negotiated CONNECT v%i, even on a routing host", version => {
+  const p = link({ profiles: new Map([[1, 3], [13, version]]), routedNavigation: true });
+  try {
+    p.send(role(PeerRole.client));
+    const pin = tuple("00000000-0000-4000-8000-000000000001", "a".repeat(43));
+    const params = tuple(Id.THREAD_LIST, tuple("gateway", "summary", [pin]), undefined, 50);
+    expect(p.session.profiles?.get(13)).toBe(version);
+    const read = (route?: ReturnType<typeof tuple>) =>
+      decodeNativeRequest(p.session, "incoming", "collection.read", params, route);
+    expect(read(tuple("host", ["viewer"], 3))).toMatchObject({ error: { code: E.ERR_SCOPE_DENIED } });
+    expect(read()).toMatchObject(version === 2 ? { ok: true }
+      : { error: { code: E.ERR_PROFILE_UNSUPPORTED } });
+  } finally {
+    p.session.close();
+  }
+});
+
 it("validates native request, result and stream item independently of handler code", () => {
   const p = link();
   p.send(role(4, 3));

@@ -96,7 +96,7 @@ const sha256 = (data: Uint8Array) => Uint8Array.from(createHash("sha256").update
 const examples = vectors(codec, sha256);
 const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
-  coreFeatureBits: 511n, profiles: new Map(Object.values(ProfileId).map(k => [k, 2])),
+  coreFeatureBits: 511n, profiles: new Map(Object.values(ProfileId).map(k => [k, k === ProfileId.NAVIGATION ? 4 : 2])),
 };
 const client = PeerRole.client;
 
@@ -429,7 +429,10 @@ function sample(d: Descriptor): DetCbor {
     case "pair": return [sample(d.first), sample(d.second)];
     case "union": return sample(d.variants[0]);
     case "tagged": return sample(d.cases[0][1]);
-    case "refine": return d.name === "backend" ? "codex" : sample(d.type);
+    case "refine":
+      if (d.name === "Connect UUID") return "00000000-0000-4000-8000-000000000001";
+      if (d.name === "Connect key") return "a".repeat(43);
+      return d.name === "backend" ? "codex" : sample(d.type);
     case "record": {
       const entries = new Map<number, DetCbor>();
       for (const field of d.fields) {

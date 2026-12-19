@@ -1,6 +1,6 @@
 import { WireErrorCode as E, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import {
-  authorizePwf3Operation, getPwf3Operation, PeerRole, route as routeSchema,
+  authorizePwf3Operation, getPwf3Operation, PeerRole, ProfileId, route as routeSchema,
   validatePwf3Request, validatePwf3Response, validatePwf3StreamItem,
   type Operation, type Dispatch, type Lookup, type DomainRead, type Receipt,
   type describe, type detail, type history, type historyWindow,
@@ -96,6 +96,8 @@ export function decodeNativeRequest(session: Session, direction: Direction, meth
     const navigationVersion = wireRoute === undefined ? session.profiles?.get(1) : undefined;
     const operation = family(method)?.resolve(params, navigationVersion);
     if (operation?.lane !== 2) return failure(E.ERR_INVALID_REQUEST);
+    if (wireRoute !== undefined && method === "collection.read"
+      && operation.additionalProfiles.some(([profile]) => profile === ProfileId.CONNECT)) return failure(E.ERR_SCOPE_DENIED);
     const route = wireRoute !== undefined && domainMethod(method) ? decodeValue(routeSchema, wireRoute) : undefined;
     const code = authorizeNative(session, direction, method, params, route);
     if (code) return failure(code);
