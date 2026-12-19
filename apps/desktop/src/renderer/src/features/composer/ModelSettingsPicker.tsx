@@ -357,7 +357,7 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
   // hidden until it is placed, and a browser will not focus into a hidden
   // element, so the move waits for the placement. Recent rows can arrive
   // after the panel opens; focus parked on a fallback (the search field)
-  // moves to them then, unless the operator has moved it on.
+  // moves to them then, unless the operator has moved it on or typed there.
   const recentRowCount = recents?.sections.reduce((count, section) => count + section.rows.length, 0) ?? 0;
   const focusedOpenRef = useRef<"none" | "done" | HTMLElement>("none");
   useEffect(() => {
@@ -367,7 +367,7 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
     }
     const state = focusedOpenRef.current;
     if (state === "done" || (portalled && !placement)) return;
-    if (state !== "none" && document.activeElement !== state) {
+    if (state !== "none" && (document.activeElement !== state || query !== "")) {
       focusedOpenRef.current = "done";
       return;
     }
@@ -850,6 +850,8 @@ function SearchResults(props: {
       ) : (
         <ModelSettingsQuickList label="Search results" pickContext={props.pickContext} sections={sections} />
       )}
+      {/* Search covers the Recent rows too, so why they are missing shows here. */}
+      {props.recents?.status}
     </div>
   );
 }
