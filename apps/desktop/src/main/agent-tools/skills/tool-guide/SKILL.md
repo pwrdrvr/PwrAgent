@@ -10,7 +10,11 @@ Use search_threads with contentMode=metadata to find a thread by title, project,
 Set contentMode=available when the lookup depends on text inside a local transcript.
 Use get_thread_status for compact state.
 A queued send_message_to_thread or steer_thread result confirms admission only. Check queueBlocker and position. When paused messages or hidden goal activations are ahead, sendPosition gives the place shown in the composer. On a local target, get_thread_status returns your current thread.pendingMessages, including after a restart. To consolidate one pending message, call send_message_to_thread with its queueEntryId as replaceQueueEntryId and the full prompt. Keep unrelated tasks separate. If the ID is stale, check status before sending anything else.
-Use read_thread for transcript detail.
+Use read_thread for transcript detail. For long messages or exact Markdown, find
+the ID with read_thread (includeEntries=false, maxCharsPerEntry=200), then call
+export_thread_message with backend, threadId, messageId and a new relative path
+in your workspace. Repeat the source instanceId and page arguments when present.
+Inspect sections of the file locally to keep the full text out of context.
 To clean up old threads, worktrees, or disk space, call scan_thread_maintenance first.
 A large scan returns maintenanceScanPending while it runs. Call scan_thread_maintenance again with only its scanId.
 Show the operator its summary. Use open_thread_maintenance when they want to review and choose.

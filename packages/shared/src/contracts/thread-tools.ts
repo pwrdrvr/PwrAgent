@@ -53,6 +53,7 @@ export const PWRAGENT_THREAD_TOOL_NAMESPACE = "pwragent_threads";
 export const PWRAGENT_THREAD_INSPECTION_OPERATION_NAMES = [
   "search_threads",
   "read_thread",
+  "export_thread_message",
   "get_thread_status",
   "attach_thread_pull_request",
   "detach_thread_pull_request",
@@ -144,6 +145,14 @@ export type GetThreadStatusToolArgs = {
    * Defaults to true. Set false to restrict resolution to the local instance.
    */
   includeRemote?: boolean;
+};
+
+export type ExportThreadMessageToolArgs = Pick<
+  ReadThreadToolArgs, "backend" | "threadId" | "instanceId" | "before" | "limit"
+> & {
+  messageId: string;
+  /** Relative to the invoking thread's workspace, never the source's. */
+  path: string;
 };
 
 export type ReadThreadToolArgs = {
@@ -1292,6 +1301,7 @@ export type PwrAgentThreadInspectionToolArgsByOperation = {
   notify_operator: import("./scheduled-thread-actions").NotifyOperatorToolArgs;
   search_threads: SearchThreadsToolArgs;
   read_thread: ReadThreadToolArgs;
+  export_thread_message: ExportThreadMessageToolArgs;
   get_thread_status: GetThreadStatusToolArgs;
   attach_thread_pull_request: AttachThreadPullRequestToolArgs;
   detach_thread_pull_request: DetachThreadPullRequestToolArgs;
@@ -1353,6 +1363,9 @@ export type PwrAgentThreadInspectionResponse =
             semanticMode?: ThreadSearchSemanticMode;
             searchedInstances?: FederatedSearchInstanceSummary[];
             federationFailures?: FederatedSearchPeerFailure[];
+          }
+        | {
+            exported: { messageId: string; path: string; bytes: number };
           }
         | {
             read: ThreadReadResult;

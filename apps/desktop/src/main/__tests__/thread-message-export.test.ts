@@ -1,0 +1,133 @@
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { expect, it, vi } from "vitest";
+import type { AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
+import { exportThreadMessage } from "../app-server/thread-message-export";
+import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { createAgentOverlay, createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
+
+it("exports the selected local or peer message verbatim to the caller with a content-free receipt", async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "message-export-"));
+  const text = "  # Audit\r\n\r\n" + "    code  🐙\n".repeat(6000) + "\nLast line  \n";
+  const messages = [
+    { id: "audit", role: "assistant" as const, text },
+    { id: "later", role: "assistant" as const, text: "short continuation" },
+  ];
+  const replay = {
+    messages,
+    entries: messages.map((message) => ({ ...message, type: "message" as const })),
+    pagination: { supportsPagination: false, hasPreviousPage: false },
+  };
+  const client = new MockBackendClient({
+    initializeResult: { methods: ["thread/list", "thread/read"] },
+    threads: [{ id: "source", title: "Source", titleSource: "explicit", source: "codex", linkedDirectories: [] }],
+    replay,
+  });
+  const registry = createDesktopBackendRegistry({
+    codexClient: client,
+    overlayStore: createOverlayStoreMock({ overlays: { "codex:agent-thread": {
+      ...createAgentOverlay(),
+      extraLinkedDirectories: [{ id: "caller", kind: "local", label: "caller", path: workspace }],
+    } } }),
+  });
+  const peer = vi.fn(async () => ({
+    instanceId: "pwr_remote",
+    instanceLabel: "Remote",
+    thread: { id: "source", title: "Remote", titleSource: "explicit" as const, source: "codex" as const, linkedDirectories: [] },
+    read: { backend: "codex" as const, threadId: "source", fetchedAt: 1000, replay },
+  }));
+  registry.setFederatedThreadInspectionHandler(peer);
+  try {
+    await registry.publishLocalEvent({ backend: "codex", notification: {
+      method: "turn/started", params: { threadId: "agent-thread", turnId: "caller", turn: { id: "caller" } },
+    } });
+    let call = 0;
+    const invoke = async (args: Record<string, unknown>, tool = "export_thread_message") => {
+      const id = "export-" + ++call;
+      const response = await client.emitRequest({ method: "item/tool/call", params: {
+        threadId: "agent-thread", turnId: "caller", callId: id, requestId: id, namespace: "pwragent",
+        tool, arguments: { backend: "codex", threadId: "source", messageId: "audit", ...args },
+      } } as AppServerPendingRequestNotification);
+      return (response as { success: boolean; contentItems: Array<{ text: string }> });
+    };
+    const local = await invoke({ path: "notes/review.md" });
+    expect(local).toMatchObject({ success: true });
+    expect(JSON.stringify(local).length).toBeLessThan(1024);
+    expect(JSON.parse(local.contentItems[0]!.text)).toMatchObject({
+      exported: { path: "notes/review.md", bytes: Buffer.byteLength(text), messageId: "audit" },
+    });
+    expect(await readFile(path.join(workspace, "notes/review.md"), "utf8")).toBe(text);
+    expect(peer).not.toHaveBeenCalled();
+    const remote = await invoke({ path: "remote.md", instanceId: "pwr_remote", before: "previous", limit: 8 });
+    expect(remote.success).toBe(true);
+    expect(peer).toHaveBeenCalledWith({
+      backend: "codex", threadId: "source", instanceId: "pwr_remote", before: "previous",
+      limit: 8, includeTurns: true, includeAccounting: false,
+    });
+    expect(await readFile(path.join(workspace, "remote.md"), "utf8")).toBe(text);
+    expect((await invoke({ path: "missing.md", messageId: "unknown" })).success).toBe(false);
+    await invoke({ path: "read.md" }, "read_thread");
+    expect((await readdir(workspace)).sort()).toEqual(["notes", "remote.md"]);
+  } finally {
+    await registry.close();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+const message = { id: "message", role: "assistant" as const, text: "private text" };
+
+function save(filePath: string, workspace?: string, messages = [message]) {
+  return exportThreadMessage({
+    operation: "export_thread_message",
+    context: { backend: "codex", threadId: "caller" },
+    args: { backend: "codex", threadId: "source", messageId: message.id, path: filePath },
+  }, messages, {
+    resolveThreadWorkspaceCwd: async (backend, threadId) =>
+      backend === "codex" && threadId === "caller" ? workspace : undefined,
+    localFilePrivateStorageRoots: [],
+  });
+}
+
+it.each([
+  "", " ", ".", "..", "../escape", "a/../../escape", "a/../inside", "dir/", "/absolute",
+  "C:/absolute", "C:relative", "\\\\host\\share", "..\\escape", "dir\\..\\escape", "name:stream",
+  "file\0.md", "file\n.md", "CON.txt", "dir/LPT1", "dir/.. /file", ".git/config", ".codex/sessions/file",
+])("refuses nonportable or unsafe destination %j before resolving the workspace", async (filePath) => {
+  expect(await save(filePath)).toMatchObject({ ok: false, error: { code: "invalid_arguments" } });
+});
+
+it("fails closed without a workspace or a unique message", async () => {
+  expect(await save("file.md")).toMatchObject({ ok: false, error: { code: "forbidden" } });
+  expect(await save("file.md", "project-name")).toMatchObject({ ok: false, error: { code: "forbidden" } });
+  expect(await save("file.md", undefined, [message, message])).toMatchObject({
+    ok: false, error: { code: "invalid_arguments" },
+  });
+});
+
+it("does not write through links, create outside parents, or replace existing files", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "export-paths-"));
+  try {
+    const workspace = path.join(root, "workspace");
+    const outside = path.join(root, "outside");
+    await mkdir(workspace);
+    await mkdir(outside);
+    await symlink(outside, path.join(workspace, "linked"), process.platform === "win32" ? "junction" : "dir");
+    await writeFile(path.join(workspace, "existing.md"), "keep");
+    expect((await save("linked/missing/review.md", workspace)).ok).toBe(false);
+    expect((await save("file.md", path.join(workspace, "linked"))).ok).toBe(false);
+    expect((await save(path.join(workspace, "absolute.md"), workspace)).ok).toBe(false);
+    expect((await save("existing.md", workspace)).ok).toBe(false);
+    expect(await readFile(path.join(workspace, "existing.md"), "utf8")).toBe("keep");
+    if (process.platform !== "win32") {
+      await symlink(path.join(outside, "missing"), path.join(workspace, "leaf"));
+      expect((await save("leaf", workspace)).ok).toBe(false);
+    }
+    expect(await readdir(outside)).toEqual([]);
+    const concurrent = await Promise.all([save("./one.md", workspace), save("one.md", workspace)]);
+    expect(concurrent.filter((result) => result.ok)).toHaveLength(1);
+    expect(await readFile(path.join(workspace, "one.md"), "utf8")).toBe(message.text);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
