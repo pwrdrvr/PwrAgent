@@ -121,7 +121,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     restore: ThreadChange<"thread.restore">;
     undoArchive: ThreadChange<"thread.undoArchive">;
     react: ThreadChange<"thread.reaction">;
-    pin: Change<Thread & { pinned: boolean }>;
+    pin: Change<Thread & { pinned: boolean; rank?: string }>;
     undo: ThreadChange<"thread.undoPlacement">;
     reorderThreads: ProjectChange<"thread.reorderPins">;
     reorderDirectories: Change<Input<"directory.reorderPins">>;
@@ -684,11 +684,14 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     threadRestore: (t, i, c, w) => confirm(placement.restore({ ...local(t), ...i }, { ...c, ...w })),
     threadUndoArchive: (t, i, c, w) => confirm(placement.undoArchive({ ...local(t), ...i }, { ...c, ...w })),
     threadReaction: (t, i, c, w) => confirm(placement.react({ ...local(t), ...i }, { ...c, ...w })),
-    async threadHibernate(t, { enabled }) {
-      const response = await registry.setThreadCheckoutHibernation({ ...local(t), keepAwake: !enabled });
-      return response.keepAwake === !enabled ? completed : failed;
+    async threadHibernate(t, { enabled, restore }) {
+      const response = await registry.setThreadCheckoutHibernation({
+        ...local(t), ...(enabled !== undefined && { keepAwake: !enabled }), ...(restore !== undefined && { restore }),
+      });
+      const { hibernated, keepAwake, restoreError } = response;
+      return { ...completed, result: { hibernated, keepAwake, ...(restoreError && { restoreError }) } };
     },
-    threadPin: (t, i, c, w) => confirm(placement.pin({ ...local(t), pinned: i.enabled }, { ...c, ...w })),
+    threadPin: (t, i, c, w) => confirm(placement.pin({ ...local(t), pinned: i.enabled, ...(i.rank && { rank: i.rank }) }, { ...c, ...w })),
     directorySettle: (t, i, c, w) => confirm(workspace.settle({ ...t, ...i }, { ...c, ...w })),
     threadUndoPlacement: (t, i, c, w) => confirm(placement.undo({ ...local(t), ...i }, { ...c, ...w })),
     threadReorderPins: (t, i, c, w) => confirm(placement.reorderThreads({ projectKey: t.projectKey, ...i }, { ...c, ...w })),

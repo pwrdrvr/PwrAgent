@@ -32,6 +32,7 @@ import { federationReadThreadDedupKey } from "./federation-thread-read";
 import { pickFederatedStartTurnIngress } from "./federation-turn-ingress";
 import { prepareDesktopTurnInput } from "./federation-turn-input-attachments";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { queueRow } from "../app-server/pwf3-owner-projections";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { createPwf3CommandReceiptStore } from "../storage/desktop-federation-storage";
 import { bindApplication } from "./pwf3-application";
@@ -59,7 +60,7 @@ interface Services extends Pick<DesktopServices, "admin" | "recents" | "navigati
   checkoutCatalog(viewer: string, offset: number): unknown;
   reviewedStart: ReviewedTodoWorkflow;
   backend: Pick<import("./federation-backend-bridge").FederationBackendOperations,
-    "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
+    "setThreadPin" | "setThreadReaction" | "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
   reviews: typeof import("../thread-todos/thread-todo-operations").localThreadTodoOperations;
   questions: typeof import("../operator-requests/operator-request-runtime").localOperatorQuestionOperations;
   notices: typeof import("../scheduled-actions/agent-notification-operations").manageLocalAgentNotifications;
@@ -92,6 +93,8 @@ function unwrap<T>(result: Pwf3IpcResult<T>) {
 const enabled = new Set<Dispatch["tag"] | DomainRead["tag"]>([
   "thread.backends", "thread.admission", "turn.active", "tools.history", "output.inspect",
   "turn.start", "turn.queue", "turn.steer", "turn.interrupt", "thread.rename", "thread.seen",
+  "thread.create", "thread.fork", "thread.pin", "thread.reaction", "thread.hibernate", "agent.stop",
+  "queue.edit", "queue.cancel", "queue.release", "queue.reorder", "queue.pause",
   "thread.snooze", "thread.settle", "thread.lock", "thread.tokenMiser", "thread.jobMonitor",
   "model.recents", "model.record", "directory.roots", "directory.browse", "directory.pin",
   "mcp.servers", "mcp.describe", "mcp.threadConnections", "factory.projects", "messaging.platforms",
@@ -285,9 +288,20 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       return desktop.receiveAttachment(caller.authenticatedOrigin, destination, bytes);
     });
     ports.filePush = filePush;
+    ports.stampOrigin = (viewer, thread) => app.origins.stamp(viewer, thread.backend, thread.threadId);
     ports.snapshots = desktopSnapshots(desktop, ports, publisher, viewer => ingress(viewer)?.signal, owner);
     const handlers = createDesktopPlatformHandlers(ports);
     acknowledge = handlers.acknowledgePty.bind(handlers);
+    handlers.writes.threadPin = async (thread, { enabled, rank }) => {
+      const { pinnedRank } = await desktop.backend.setThreadPin({
+        ...local(thread), ...(rank === undefined ? { pinned: enabled } : { pinnedRank: rank }),
+      });
+      return { state: "completed", outcome: "completed", result: pinnedRank === undefined ? {} : { pinnedRank } };
+    };
+    handlers.writes.threadReaction = async (thread, { reaction, present }) => {
+      const { reactions } = await desktop.backend.setThreadReaction({ ...local(thread), emoji: reaction, present: present ?? true });
+      return { state: "completed", outcome: "completed", result: { reactions } };
+    };
     const list = handlers.reads.ptyList;
     handlers.reads.ptyList = async (selector, context) => {
       const page = await list(selector, context);
@@ -332,7 +346,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if ("backend" in target && (typeof target.backend !== "string" || !isAppServerBackendKind(target.backend))) return false;
         if ("thread" in target && (!target.thread || typeof target.thread !== "object" || !("backend" in target.thread)
           || typeof target.thread.backend !== "string" || !isAppServerBackendKind(target.thread.backend))) return false;
-        if ("target" in request && (request.tag.startsWith("turn.") || request.tag === "thread.rename"
+        if ("target" in request && (request.tag.startsWith("turn.") || request.tag.startsWith("queue.")
+          || request.tag === "thread.fork" || request.tag === "agent.stop" || request.tag === "thread.rename"
           || request.tag === "thread.lock" || request.tag === "thread.tokenMiser" || request.tag === "thread.model"
           || request.tag === "agent.writeMemory" || request.tag === "mcp.configure" || request.tag.startsWith("environment."))) {
           if (!("threadId" in target) || typeof target.threadId !== "string"
@@ -1092,7 +1107,12 @@ function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"]
       undoArchive: unsupported, react: unsupported, pin: unsupported, undo: unsupported,
       reorderThreads: unsupported, reorderDirectories: unsupported, mount: unsupported, parent: unsupported,
       order: unsupported, collapse: unsupported },
-    turns: { queueRevision: unsupported, latestTurnId: unsupported, messageId: unsupported, restart: unsupported,
+    turns: {
+      queueRevision(thread, entry) {
+        const current = registry.getQueuedTurnsForThread(thread).find(row => row.queueEntryId === entry);
+        return current && queueRow(current).revision;
+      },
+      latestTurnId: unsupported, messageId: unsupported, restart: unsupported,
       recover: unsupported, review: unsupported, reviewPr: unsupported, extendedReview: unsupported,
       messagingReview: unsupported, control: unsupported, dismissFailed: unsupported, compact: unsupported,
       schedule: unsupported, cancel: unsupported, run: unsupported, execution: unsupported,
@@ -1543,6 +1563,49 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     });
     if (receipt.outcome !== "completed") throw new Error("Job monitor setting was not confirmed.");
     return { threadId, enabled };
+  }
+
+  override async setThreadPin(request: Input<"setThreadPin">) {
+    const client = this.native();
+    if (!client) return super.setThreadPin(request);
+    const { backend = "codex", threadId, pinned, pinnedRank } = request;
+    const target = { backend, threadId };
+    const receipt = await client.command({
+      ...admission(client), tag: "thread.pin", target,
+      typedInput: { enabled: pinned ?? !!pinnedRank, ...(pinnedRank && pinned === undefined && { rank: pinnedRank }) },
+    });
+    if (receipt.tag !== "thread.pin" || receipt.outcome !== "completed" || !receipt.result) throw new Error("Pin was not confirmed.");
+    return { ...target, ...receipt.result };
+  }
+
+  override async setThreadReaction(...args: Parameters<Backend["setThreadReaction"]>) {
+    const client = this.native();
+    if (!client) return super.setThreadReaction(...args);
+    const [{ backend = "codex", threadId, emoji, present }, options] = args;
+    const target = { backend, threadId };
+    const deadline = AbortSignal.timeout(Math.max(1, (options?.deadlineAt ?? Date.now() + 60000) - Date.now()));
+    const receipt = await client.command({
+      ...admission(client), tag: "thread.reaction", target, typedInput: { reaction: emoji, present },
+    }, options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline);
+    if (receipt.tag !== "thread.reaction" || receipt.outcome !== "completed" || !receipt.result) {
+      throw new Error("Reaction was not confirmed.");
+    }
+    return { ...target, ...receipt.result };
+  }
+
+  override async setThreadCheckoutHibernation(request: Input<"setThreadCheckoutHibernation">) {
+    const client = this.native();
+    if (!client) return super.setThreadCheckoutHibernation(request);
+    const { backend = "codex", threadId, keepAwake, restore } = request;
+    const target = { backend, threadId };
+    const receipt = await client.command({
+      ...admission(client), tag: "thread.hibernate", target,
+      typedInput: { ...(keepAwake !== undefined && { enabled: !keepAwake }), ...(restore !== undefined && { restore }) },
+    }, AbortSignal.timeout(600000));
+    if (receipt.tag !== "thread.hibernate" || receipt.outcome !== "completed" || !receipt.result) {
+      throw new Error("Checkout setting was not confirmed.");
+    }
+    return { ...target, ...receipt.result };
   }
 
   override async setThreadTokenMiser(request: Input<"setThreadTokenMiser">) {

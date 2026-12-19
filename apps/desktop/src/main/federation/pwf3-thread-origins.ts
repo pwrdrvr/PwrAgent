@@ -27,6 +27,14 @@ export class ThreadOrigins {
     return this.peers.get(this.key(backend, id));
   }
 
+  stamp(viewer: string, backend: string, threadId: string) {
+    if (!viewer || !backend || !threadId) throw new Error("Missing created thread identity");
+    const key = this.key(backend, threadId);
+    if (this.peers.get(key) === viewer) return;
+    writeFileSync(join(this.root, key), viewer, { flag: "wx", mode: 0o600 });
+    this.peers.set(key, viewer);
+  }
+
   authorize(bridge: Pwf3NavigationBridge, request: FederationRequestEnvelope, capability?: string) {
     if (!request.params || typeof request.params !== "object") return;
     const patch = request.params as Record<string, unknown>;
@@ -40,11 +48,7 @@ export class ThreadOrigins {
         }
         const owner = bridge.spawn({}).link_origin;
         if (!owner) return;
-        const key = this.key("backend" in result && typeof result.backend === "string" ? result.backend : backend, result.threadId);
-        // A retried launchpad operation can return the same child.
-        if (this.peers.get(key) === owner) return;
-        writeFileSync(join(this.root, key), owner, { flag: "wx", mode: 0o600 });
-        this.peers.set(key, owner);
+        this.stamp(owner, "backend" in result && typeof result.backend === "string" ? result.backend : backend, result.threadId);
       };
     }
     if (!capability || !["turn_control", "thread_grouping", "turn_queue_reorder", "turn_queue_pause",

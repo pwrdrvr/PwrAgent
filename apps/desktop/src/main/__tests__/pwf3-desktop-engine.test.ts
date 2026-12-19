@@ -88,6 +88,8 @@ async function network(routed: boolean, queued = false, factoryGrant?: boolean) 
     const desktop = {
       turnViewers, preview,
       backend: {
+        setThreadReaction: vi.fn(async () => ({ ...thread, reactions: ["👍"] })),
+        setThreadPin: vi.fn(async () => ({ ...thread, pinnedRank: "rank" })),
         listMcpConnections: async () => ({ connections: [] }),
         listRecentFileReferences: async () => ({ files: [{ path: join(root, "example.txt") }] }),
       },
@@ -125,6 +127,9 @@ async function network(routed: boolean, queued = false, factoryGrant?: boolean) 
         getLocalFilePrivateStorageRoots: () => [],
         describeThreadMcpConnections: async () => ({ connections: [{ connectionId: "conn", displayName: "Local" }] }),
         accessAgentMemorySettings: async () => ({ content: "memory", revision: "rev" }),
+        startThread: vi.fn(async () => ({ backend: "codex", threadId: "created", executionMode: "default" })),
+        forkThread: vi.fn(async () => ({ backend: "codex", threadId: "fork", executionMode: "default" })),
+        setThreadCheckoutHibernation: vi.fn(async () => ({ ...thread, keepAwake: true, hibernated: false })),
         setThreadTokenMiser: vi.fn(async () => thread),
         renameThread, submitTurn, onEvent: (fn: Listener) => { listeners.add(fn); return () => listeners.delete(fn); },
         steerTurn: async () => ({ turnId: "active" }),
@@ -765,6 +770,29 @@ it.each([false, true])("preserves composer settings, attribution and mount opt-o
     kind: "agent", sourceThread: { ...thread, instanceId: "viewer" },
   } });
   expect(owner.turnViewers.viewers({ ...thread, turnId: "next" })).toEqual([]);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("returns owner placement and checkout results without a second read (gateway %s)", async routed => {
+  const { owner, backend, legacy } = await network(routed);
+  await expect(backend.setThreadPin({ ...thread, pinned: true })).resolves.toEqual({ ...thread, pinnedRank: "rank" });
+  await expect(backend.setThreadReaction({ ...thread, emoji: "👍", present: true }))
+    .resolves.toEqual({ ...thread, reactions: ["👍"] });
+  await expect(backend.setThreadCheckoutHibernation({ ...thread, keepAwake: true, restore: true }))
+    .resolves.toEqual({ ...thread, keepAwake: true, hibernated: false });
+  expect(owner.desktop.registry.setThreadCheckoutHibernation).toHaveBeenCalledWith({ ...thread, keepAwake: true, restore: true });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("stamps the requesting viewer on thread creation and fork (gateway %s)", async routed => {
+  const { owner, backend, legacy } = await network(routed);
+  const createdAtMs = BigInt(Date.now());
+  await expect(backend.dispatchDesktop({ tag: "thread.create", target: { owner: "owner" },
+    requestId: "create", createdAtMs, typedInput: { backend: "codex" } })).resolves.toMatchObject({ outcome: "completed" });
+  await expect(backend.dispatchDesktop({ tag: "thread.fork", target: thread,
+    requestId: "fork", createdAtMs, typedInput: { turnId: "old" } })).resolves.toMatchObject({ outcome: "completed" });
+  expect(owner.engine.origins.get("codex", "created")).toBe("viewer");
+  expect(owner.engine.origins.get("codex", "fork")).toBe("viewer");
   expect(legacy).not.toHaveBeenCalled();
 });
 
