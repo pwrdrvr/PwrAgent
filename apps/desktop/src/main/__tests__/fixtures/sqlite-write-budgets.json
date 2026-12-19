@@ -1302,6 +1302,7 @@
     "rowsChanged": 4,
     "statements": 4
   },
+  "navigation-unread-startup-creation": {"commits": 1, "note": "One keyed write for an accepted creation before the profile baseline. One 4,120-byte WAL page per accepted start, approximately 0.41 MB per 100 pre-baseline creations. Zero recurring writes once initialized.", "observedWalBytes": 4152, "rowsChanged": 1, "statements": 1},
   "navigation-unread-initial-baseline": {
     "commits": 1,
     "note": "One profile-lifetime startup commit for 1,000 initial seen versions; no periodic writes or query writes; 0 MB/day recurring WAL",

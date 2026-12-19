@@ -14,7 +14,7 @@ export class ThreadStartNotAdmittedError extends Error {
   }
 }
 export type CreatedThreadParent = { parentThreadId: string; parentThreadBackend?: AppServerBackendKind };
-export type ThreadCreationStage = "workspace" | "revoke-connections" | "rollback-workspace" | "pdf" | "connections" | "pending"
+export type ThreadCreationStage = "workspace" | "revoke-connections" | "rollback-workspace" | "pdf" | "connections" | "pending" | "acceptance"
   | "placeholder" | "worktree" | "invalidate" | "execution" | "token-miser" | "pdf-catalog" | "git"
   | "pr" | "mcp" | "agent" | "environment" | "model" | "parent" | "parent-event" | "visibility" | "started";
 
@@ -87,6 +87,7 @@ export interface ThreadCreationHost {
   connections: ReadonlyArray<{ bindThread(threadId: string): void; revoke(): void }>;
   rollbackWorkspace(): Promise<void>;
   rejection(error: unknown): unknown;
+  recordAcceptance?(identity: CreatedThreadIdentity): void;
   bindPdf(identity: CreatedThreadIdentity): void;
   rememberPending(identity: CreatedThreadIdentity): Promise<void>;
   markPlaceholder(identity: CreatedThreadIdentity): void;
@@ -171,6 +172,8 @@ export class ThreadCreationLifecycle {
         const result = await provider.call(host.providers);
         // Capture acceptance inside admission: its release can also fail.
         identity = { backend, threadId: result.threadId };
+        const accepted = identity;
+        attemptSync("acceptance", () => host.recordAcceptance?.(accepted));
         return result;
       };
       if (host.withWorkspaceWrite) await host.withWorkspaceWrite(create);

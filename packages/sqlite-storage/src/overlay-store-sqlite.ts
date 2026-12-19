@@ -1,4 +1,5 @@
 import { threadCyberProgram, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { NAVIGATION_UNREAD_BASELINE_KEY } from "./navigation-unread-schema";
 import { FACTORY_WORKTREE_SNAPSHOT_REF_PREFIX } from "@pwragent/shared/factory-delivery-loop";
 import type {
   PrAutoDispatchPendingRecord,
@@ -1022,7 +1023,6 @@ function stripFederationStamp(
   return rest;
 }
 
-const NAVIGATION_UNREAD_BASELINE_KEY = "navigation-unread-baseline-v2";
 type NavigationLiveNativeSubAgent = Pick<CodexNativeSubAgentSummary, "threadId" | "threadStatus" | "createdAt" | "updatedAt">;
 type NavigationThreadInputs = {
   measureRow?: (key: string, bytes: number) => void;
@@ -1350,23 +1350,47 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
 
   /** Owner startup initializes this once; ordinary navigation reads never persist a baseline. */
   initializeNavigationUnreadBaseline(threads: readonly NavigationThreadSummary[]): boolean {
-    if (this.readNavigationUnreadBaseline()) return false;
-    const legacy = this.getBackend("all");
-    const baseline: NavigationUnreadBaseline = legacy?.lastSnapshotHash
-      ? { seenUpdatedAt: {}, knownThreadKeys: legacy.knownThreadKeys }
-      : { seenUpdatedAt: Object.fromEntries(threads.map((thread) => [
-          buildThreadIdentityKey(thread.source, thread.id), thread.updatedAt ?? 0,
-        ])), knownThreadKeys: [] };
-    const serialized = JSON.stringify(baseline);
-    if (Buffer.byteLength(serialized, "utf8") > 8 * 1024 * 1024) {
-      throw new Error("Initial navigation unread baseline exceeds its 8 MiB metadata budget.");
-    }
-    // A concurrent process sharing this profile must not replace the first
-    // owner's baseline with later provider versions and clear unread work.
-    const result = this.stateDb.raw.prepare("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)")
-      .run(NAVIGATION_UNREAD_BASELINE_KEY, serialized);
-    this.navigationUnreadBaseline = result.changes ? baseline : this.readNavigationUnreadBaseline();
-    return result.changes > 0;
+    if (this.hasNavigationUnreadBaseline()) return false;
+    // Freeze creation exclusions and the provider observations in one
+    // transaction so another process sharing the profile cannot split them.
+    const baseline = this.stateDb.raw.transaction((): NavigationUnreadBaseline | undefined => {
+      if (this.hasNavigationUnreadBaseline()) return undefined;
+      const legacy = this.readBackendForProjection("all");
+      const rows = this.stateDb.raw.prepare("SELECT thread_key FROM navigation_unread_startup_creations").all() as { thread_key: string }[];
+      const created = new Set(rows.map(row => row.thread_key));
+      const seenUpdatedAt: Record<string, number> = {};
+      if (!legacy?.lastSnapshotHash) {
+        for (const thread of threads) {
+          const key = buildThreadIdentityKey(thread.source, thread.id);
+          if (!created.has(key)) seenUpdatedAt[key] = thread.updatedAt ?? 0;
+        }
+      }
+      const result: NavigationUnreadBaseline = { seenUpdatedAt,
+        knownThreadKeys: legacy?.lastSnapshotHash ? legacy.knownThreadKeys : [] };
+      const serialized = JSON.stringify(result);
+      if (Buffer.byteLength(serialized, "utf8") > 8 * 1024 * 1024) {
+        throw new Error("Initial navigation unread baseline exceeds its 8 MiB metadata budget.");
+      }
+      this.stateDb.raw.prepare("INSERT INTO meta(key, value) VALUES (?, ?)")
+        .run(NAVIGATION_UNREAD_BASELINE_KEY, serialized);
+      return result;
+    }).immediate();
+    if (baseline) this.navigationUnreadBaseline = baseline;
+    return baseline !== undefined;
+  }
+
+  recordNavigationStartupCreation(identity: OwnerThreadIdentity): void {
+    if (this.hasNavigationUnreadBaseline()) return;
+    // The insert rechecks readiness after acquiring the write lock.
+    this.stateDb.raw.prepare(`
+      INSERT OR IGNORE INTO navigation_unread_startup_creations (thread_key)
+      SELECT ? WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key = ?)
+    `).run(buildThreadIdentityKey(identity.backend, identity.threadId), NAVIGATION_UNREAD_BASELINE_KEY);
+  }
+
+  private hasNavigationUnreadBaseline(): boolean {
+    return this.navigationUnreadBaseline !== undefined || this.stateDb.raw.prepare("SELECT 1 FROM meta WHERE key = ?")
+      .get(NAVIGATION_UNREAD_BASELINE_KEY) !== undefined;
   }
 
   private readNavigationUnreadBaseline(): NavigationUnreadBaseline | undefined {
@@ -1381,19 +1405,22 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   private readNavigationUnreadProjection(scope: AppServerBackendScope) {
     const baseline = this.readNavigationUnreadBaseline();
     const backendState = baseline ? undefined : this.readBackendForProjection(scope);
-    const keys = baseline?.knownThreadKeys ?? backendState?.knownThreadKeys;
-    let known = keys && this.knownNavigationKeys.get(keys);
-    if (keys && !known) this.knownNavigationKeys.set(keys, known = new Set(keys));
+    const known = this.navigationKnownThreadKeys(baseline?.knownThreadKeys ?? backendState?.knownThreadKeys);
     return { baseline, firstSnapshot: !baseline && !backendState?.lastSnapshotHash, previousKnownThreadKeys: known ?? [] };
+  }
+
+  private navigationKnownThreadKeys(keys?: string[]): ReadonlySet<string> | undefined {
+    if (!keys) return undefined;
+    let known = this.knownNavigationKeys.get(keys);
+    if (!known) this.knownNavigationKeys.set(keys, known = new Set(keys));
+    return known;
   }
 
   private withNavigationUnreadBaseline(
     thread: AppServerThreadSummary,
-    key: string,
     overlay: ThreadOverlayState | undefined,
-    baseline: NavigationUnreadBaseline | undefined,
+    seenUpdatedAt: number | undefined,
   ): ThreadOverlayState | undefined {
-    const seenUpdatedAt = baseline?.seenUpdatedAt[key];
     if (seenUpdatedAt === undefined || overlay?.lastSeenUpdatedAt !== undefined) return overlay;
     return { backend: thread.source, threadId: thread.id, executionMode: thread.executionMode ?? "default",
       extraLinkedDirectories: [], ...overlay, lastSeenUpdatedAt: seenUpdatedAt };
@@ -1565,7 +1592,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const activePrAutoDispatchKeys = this.attachNavigationPrAutoDispatchClaims(overlays);
     for (const thread of baseline ? providerRows : []) {
       const key = buildThreadIdentityKey(thread.source, thread.id);
-      const overlay = this.withNavigationUnreadBaseline(thread, key, overlays[key], baseline);
+      const overlay = this.withNavigationUnreadBaseline(thread, overlays[key], baseline?.seenUpdatedAt[key]);
       if (overlay) overlays[key] = overlay;
     }
     const withContext = this.withNavigationContextWindows(providerRows, (thread, bytes) => {
@@ -2044,12 +2071,17 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }): Promise<NavigationThreadSummary> {
     const thread = params.thread;
     const threadKey = buildThreadIdentityKey(thread.source, thread.id);
-    const { baseline, firstSnapshot, previousKnownThreadKeys } = this.readNavigationUnreadProjection(thread.source);
-    const overlay = this.withNavigationUnreadBaseline(thread, threadKey, this.getThread(threadKey), baseline);
+    const initialized = this.hasNavigationUnreadBaseline();
+    const baseline = initialized ? this.stateDb.raw.prepare(
+      "SELECT seen_updated_at FROM navigation_unread_baseline_threads WHERE thread_key = ?",
+    ).get(threadKey) as { seen_updated_at: number | null } | undefined : undefined;
+    const legacy = initialized ? undefined : this.readBackendForProjection("all");
+    const known = this.navigationKnownThreadKeys(legacy?.knownThreadKeys);
+    const overlay = this.withNavigationUnreadBaseline(thread, this.getThread(threadKey), baseline?.seen_updated_at ?? undefined);
     const queue = params.queuedExecutionMode;
     return materializeNavigationThreads({
-      firstSnapshot,
-      previousKnownThreadKeys,
+      firstSnapshot: !initialized && !legacy?.lastSnapshotHash,
+      previousKnownThreadKeys: known ?? (baseline ? [threadKey] : []),
       messagingBindingsByThreadKey: params.messagingBindingsByThreadKey,
       overlayByThreadKey: { [threadKey]: queue ? {
         backend: thread.source, threadId: thread.id,

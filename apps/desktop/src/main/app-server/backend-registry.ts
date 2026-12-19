@@ -1464,7 +1464,6 @@ export class DesktopBackendRegistry {
   private readCreationNavigation?: (signal: AbortSignal) => Promise<CreationNavigationIndex | undefined>;
   private readPublishedCreationNavigation?: DesktopBackendRegistry["readCreationNavigation"];
   private readonly pendingCreationPlacement = new Set<string>();
-  private threadsCreatedBeforeUnreadBaseline: Set<string> | undefined = new Set();
   private readonly creationVisibilityRows = new WeakMap<NavigationThreadSummary[], ReadonlyMap<string, NavigationThreadSummary>>();
   private navigationDirectoriesByKey = new Map<
     string,
@@ -7152,15 +7151,7 @@ export class DesktopBackendRegistry {
   }
 
   initializeNavigationUnreadBaseline(threads: readonly NavigationThreadSummary[]): void {
-    const created = this.threadsCreatedBeforeUnreadBaseline;
-    if (!created) return;
-    // The first complete index can contain starts accepted while discovery
-    // was still running. A later provider listing can already have consumed
-    // their pending rows, so keep their identities until the baseline commits.
-    this.overlayStore.initializeNavigationUnreadBaseline?.(created.size
-      ? threads.filter(thread => !created.has(buildThreadIdentityKey(thread.source, thread.id)))
-      : threads);
-    this.threadsCreatedBeforeUnreadBaseline = undefined;
+    this.overlayStore.initializeNavigationUnreadBaseline?.(threads);
   }
 
   private async publishRefreshedProviderThreadsToCache(
@@ -12283,10 +12274,10 @@ export class DesktopBackendRegistry {
         () => stackWorktree ? stackWorktree.admit(submit) : submit(),
       ),
       rejection: (error) => userActionableMcpConnectionConfigError(error, mcpConnectionRegistrations),
+      recordAcceptance: (identity) => this.overlayStore.recordNavigationStartupCreation?.(identity),
       bindPdf: ({ threadId }) => { pdfMcpRegistration?.bindThread(threadId); },
       rememberPending: async ({ threadId }) => {
         const pendingThreadKey = buildThreadIdentityKey(backend, threadId);
-        this.threadsCreatedBeforeUnreadBaseline?.add(pendingThreadKey);
         this.pendingCreationPlacement.add(pendingThreadKey);
         // Before the thread can reach a list, so its starting row hands over.
         await pending?.land(threadId, codexEnvironmentStartupFailure);
@@ -12849,9 +12840,11 @@ export class DesktopBackendRegistry {
         throw error;
       }
     }
-    if (backend === "claude" || isAcpBackendId(backend)) await pending?.land(result.threadId, codexEnvironmentStartupFailure);
+    if (backend === "claude" || isAcpBackendId(backend)) {
+      this.recordForkStartupCreation(backend, result.threadId);
+      await pending?.land(result.threadId, codexEnvironmentStartupFailure);
+    }
     const pendingThreadKey = buildThreadIdentityKey(backend, result.threadId);
-    this.threadsCreatedBeforeUnreadBaseline?.add(pendingThreadKey);
     this.pendingCreationPlacement.add(pendingThreadKey);
     let gitBranch: string | undefined;
     try {
@@ -13047,8 +13040,6 @@ export class DesktopBackendRegistry {
     pending?: PendingThreadStartReporter,
     failure?: CodexEnvironmentStartupFailure,
   ): Promise<{ threadId: string }> {
-    if (!pending) return await client.forkThread!(request);
-
     let activeForks = this.reportedCodexForks.get(client);
     if (!activeForks) {
       activeForks = new Set();
@@ -13058,12 +13049,24 @@ export class DesktopBackendRegistry {
     activeForks.add(announced.promise);
     try {
       const result = await client.forkThread!(request);
-      await pending.land(result.threadId, failure);
+      // Provider inventory can include the fork once this barrier releases.
+      this.recordForkStartupCreation("codex", result.threadId);
+      await pending?.land(result.threadId, failure);
       return result;
     } finally {
       activeForks.delete(announced.promise);
       if (activeForks.size === 0) this.reportedCodexForks.delete(client);
       announced.resolve();
+    }
+  }
+
+  private recordForkStartupCreation(backend: AppServerBackendKind, threadId: string): void {
+    try {
+      this.overlayStore.recordNavigationStartupCreation?.({ backend, threadId });
+    } catch (error) {
+      backendRegistryLog.warn("failed to record accepted fork for startup unread", {
+        backend, threadId, error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 

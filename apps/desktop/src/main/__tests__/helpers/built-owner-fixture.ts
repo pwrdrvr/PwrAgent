@@ -97,7 +97,7 @@ export async function buildOwnerFixture(
         if ((!index.coverage || index.coverage.state === "complete") && process.env.PWRAGENT_TEST_BEFORE_UNREAD_BASELINE_PORT) {
           const port = process.env.PWRAGENT_TEST_BEFORE_UNREAD_BASELINE_PORT;
           delete process.env.PWRAGENT_TEST_BEFORE_UNREAD_BASELINE_PORT;
-          await holdOwnerFixtureBoundary(port);
+          if (!await holdOwnerFixtureBoundary(port)) return;
         }
         if (!isCurrent()) continue;
         if (index.coverage?.state === "checking") return;`);

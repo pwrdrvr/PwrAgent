@@ -3306,6 +3306,7 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     hostKind: "desktop" | "headless",
     run: (host: OwnerHost, order: { publishInventory(): Promise<void>; initializeBaseline(): Promise<void> }) => Promise<T>,
     profileRoot?: string,
+    env?: NodeJS.ProcessEnv,
   ): Promise<T> {
     const [discovery, beforeBaseline, afterBaseline] = await Promise.all([
       openCodexGate(), openCodexGate(), openCodexGate(),
@@ -3314,6 +3315,7 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     let host: OwnerHost | undefined;
     try {
       const owner = host = await startOutpostOwner(hostKind, { profileRoot, beforeFailedStartupClose: closeGates, env: {
+        ...env,
         PWRAGENT_TEST_STARTUP_INVENTORY_PORT: discovery.port,
         PWRAGENT_TEST_BEFORE_UNREAD_BASELINE_PORT: beforeBaseline.port,
         PWRAGENT_TEST_AFTER_UNREAD_BASELINE_PORT: afterBaseline.port,
@@ -3377,6 +3379,76 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       });
     }),
   );
+
+  it("keeps an accepted startup creation unread after shutdown before the baseline commit", ownTestBody(async () => {
+    const root = await mkdtemp("/tmp/pa-unread-restart-");
+    try {
+      const profileRoot = await realpath(root);
+      const threadId = await withUnreadStartupOwner("headless", async (host, order) => {
+        const created = await host.client.startThread({ backend: "codex", cwd: host.workspace, executionMode: "auto" });
+        await waitForStartedThread(host, created.threadId);
+        await order.publishInventory();
+        return created.threadId;
+      }, profileRoot);
+      const db = StateDb.open(path.join(profileRoot, "profiles/t/state/state.db"), { profileName: "t" });
+      try { expect(db.getMeta("navigation-unread-baseline-v2")).toBeUndefined(); }
+      finally { db.close(); }
+      await withUnreadStartupOwner("headless", async (host, order) => {
+        await order.publishInventory();
+        await order.initializeBaseline();
+        const row = (await inbox(host)).entries.find(entry => entry.row.id === threadId)?.row;
+        expect(row?.inbox).toEqual({ inInbox: true, reason: "new-thread" });
+      }, profileRoot);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  }));
+
+  it("excludes a provider-accepted fork while its metadata update is still pending", ownTestBody(async () => {
+    const metadata = await openCodexGate();
+    try {
+      await withUnreadStartupOwner("desktop", async (host, order) => {
+        const source = await host.client.startThread({ backend: "codex", cwd: host.workspace, executionMode: "auto" });
+        const fork = host.client.forkThread({ backend: "codex", sourceThreadId: source.threadId,
+          directoryPath: host.workspace, model: "fixture-model", cyberAccessProgram: "standard" });
+        try {
+          await Promise.race([metadata.held, fork.then(() => { throw new Error("Fork completed before metadata gate"); })]);
+          // A new listing can include the fork before the viewer's RPC returns.
+          await order.publishInventory();
+          await order.initializeBaseline();
+          await metadata.release();
+          await fork;
+        } finally {
+          await metadata.close();
+          await fork.catch(() => {});
+        }
+        const { threadId } = await fork;
+        const row = (await inbox(host)).entries.find(entry => entry.row.id === threadId)?.row;
+        expect(row?.inbox).toEqual({ inInbox: true, reason: "new-thread" });
+      }, undefined, { PWRAGENT_TEST_CODEX_FORK_METADATA_PORT: metadata.port });
+    } finally { await metadata.close(); }
+  }));
+
+  it("uses the legacy whole-owner unread baseline in both page and detail before migration", ownTestBody(async () => {
+    const root = await mkdtemp("/tmp/pa-unread-legacy-");
+    try {
+      const profileRoot = await realpath(root);
+      const db = StateDb.open(path.join(profileRoot, "profiles/t/state/state.db"), { profileName: "t" });
+      try { await new SqliteOverlayStore(db).reconcileNavigationSnapshot({ backend: "all", fetchedAt: 1, threads: [] }); }
+      finally { db.close(); }
+      await withUnreadStartupOwner("headless", async (host, order) => {
+        const { threadId } = await host.client.startThread({ backend: "codex", cwd: host.workspace, executionMode: "auto" });
+        await order.publishInventory();
+        const verify = async () => {
+          const row = (await inbox(host)).entries.find(entry => entry.row.id === threadId)?.row;
+          const detail = await host.client.getNavigationSelectedDetail({ protocol: 2, ref: { backend: "codex", threadId } });
+          expect(row?.inbox).toEqual({ inInbox: true, reason: "new-thread" });
+          expect(detail.thread?.inbox).toEqual(row?.inbox);
+        };
+        await verify();
+        await order.initializeBaseline();
+        await verify();
+      }, profileRoot);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  }));
 
   it.for(["desktop", "headless"] as const)("%s seeds existing inventory on a cold start and keeps that baseline on restart",
     ownTestCase(async (hostKind) => {
