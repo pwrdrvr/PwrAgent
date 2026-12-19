@@ -297,6 +297,17 @@ describe("named Codex model providers in the composer", () => {
     expect(composerDropdownOptionLabels(openDropdown("Model"))).toEqual(["gpt-oss-120b", ...MATHOS_MODELS]);
   });
 
+  it("leaves a dimmed provider's models out of search", () => {
+    renderLaunchpad();
+    // Refuseless lists gpt-oss-120b in Settings, but its catalog read failed:
+    // it stays in the rail, dimmed, and search offers only what can run.
+    fireEvent.change(within(openModelSettings()).getByRole("textbox", { name: "Search models" }),
+      { target: { value: "gpt-oss" } });
+    const found = screen.getAllByRole("option").map((option) => option.getAttribute("aria-label") ?? option.textContent);
+    expect(found).toContain("MathOS, gpt-oss-120b");
+    expect(found.filter((name) => name?.startsWith("Refuseless, "))).toEqual([]);
+  });
+
   it("keeps Refuseless's identical model id apart from MathOS's", async () => {
     const patches = renderLaunchpad();
     fireEvent.click(within(openDropdown("Provider")).getByRole("option", { name: /Refuseless/ }));

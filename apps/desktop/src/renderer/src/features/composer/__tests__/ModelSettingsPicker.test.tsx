@@ -729,6 +729,56 @@ describe("ModelSettingsPicker Recent tab", () => {
 // window: the thread's own on the chosen row (no change), otherwise the
 // Default context window's variant, or 200k when the catalog marks neither.
 // A chip always picks its own window. Exactly the lit chip is marked lit.
+describe("ModelSettingsPicker provider rail names", () => {
+  // Every case: the name cut short or not, with details or without, and
+  // the provider able to run or dimmed.
+  it.each([false, true].flatMap((cut) => [false, true].flatMap((details) =>
+    [false, true].map((unavailable) => ({ cut, details, unavailable })))))(
+    "names a cut provider in its tooltip and only then %j",
+    ({ cut, details, unavailable }) => {
+      const label = "Workstation llama.cpp Qwen3 Coder";
+      const measured = (node: HTMLElement, cutWidth: number, wholeWidth: number) =>
+        node.classList.contains("model-settings__option-label") && node.textContent === label && cut
+          ? cutWidth : wholeWidth;
+      vi.spyOn(HTMLElement.prototype, "scrollWidth", "get")
+        .mockImplementation(function (this: HTMLElement) { return measured(this, 221, 80); });
+      vi.spyOn(HTMLElement.prototype, "clientWidth", "get")
+        .mockImplementation(function (this: HTMLElement) { return measured(this, 87, 80); });
+      render(<ModelSettingsPicker
+        provider={{
+          label,
+          choices: {
+            options: [
+              { value: "codex", label: "OpenAI" },
+              {
+                value: "workstation",
+                label,
+                ...(details ? { description: "Runs on Codex · 1 model" } : {}),
+                ...(unavailable ? { unavailable: true } : {}),
+              },
+            ],
+            value: "codex",
+            onChange: vi.fn(),
+          },
+        }}
+        model={{ value: "sol", label: "Sol", kind: "codex", models: [], onChange: vi.fn() }}
+      />);
+      fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+      const row = within(screen.getByRole("listbox", { name: "Provider" })).getByRole("option", { name: label });
+      const tooltip = cut
+        ? [label, details ? "Runs on Codex · 1 model" : undefined].filter(Boolean).join(" — ")
+        : details ? "Runs on Codex · 1 model" : null;
+      expect(row.getAttribute("data-tooltip")).toBe(tooltip);
+      expect(row.classList.contains("tooltip-target")).toBe(tooltip !== null);
+      // A screen reader already hears the whole name; it gets the details only.
+      expect(row.getAttribute("aria-description")).toBe(details ? "Runs on Codex · 1 model" : null);
+      expect(row).not.toHaveTextContent("Runs on Codex");
+      expect(row.classList.contains("is-unavailable")).toBe(unavailable);
+      expect(screen.queryByRole("button", { name: "Unavailable" })).toBeNull();
+    },
+  );
+});
+
 describe("ModelSettingsPicker paired context row clicks", () => {
   type DefaultWindow = "1m" | "standard" | "unmarked";
   const catalog = (defaultWindow: DefaultWindow) => ["opus", "sonnet"].flatMap((model) => [

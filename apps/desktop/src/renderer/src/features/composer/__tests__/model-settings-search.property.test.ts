@@ -97,14 +97,17 @@ describe("modelSettingsSearchEntries", () => {
     models: fc.array(modelArbitrary, { maxLength: 6 }),
   }), { selector: (entry) => entry.value, maxLength: 5 });
 
-  it("lists the rail's providers in its order, each model once, and nothing from providers the rail leaves out", () => {
-    fc.assert(fc.property(providerArbitrary, fc.func(fc.boolean()), fc.boolean(), (providers, offered, reverse) => {
+  it("lists the rail's providers in its order, each model once, and nothing from providers the rail leaves out or dims", () => {
+    fc.assert(fc.property(providerArbitrary, fc.func(fc.boolean()), fc.func(fc.boolean()), fc.boolean(), (providers, offered, dimmed, reverse) => {
       const entries = providers.map((provider): ProviderPickerEntry => ({
         value: provider.value, backend: "claude", models: provider.models as BackendModelOption[],
       }));
       const shown = providers.filter((provider) => offered(provider.value));
-      const options = (reverse ? [...shown].reverse() : shown).map((provider) => ({ value: provider.value, label: provider.label }));
-      const expected = options.flatMap((option) => {
+      const options = (reverse ? [...shown].reverse() : shown).map((provider) => ({
+        value: provider.value, label: provider.label, ...(dimmed(provider.value) ? { unavailable: true } : {}),
+      }));
+      // A dimmed provider cannot run now: it stays in the rail, not in search.
+      const expected = options.filter((option) => !option.unavailable).flatMap((option) => {
         const models = providers.find((provider) => provider.value === option.value)!.models;
         return models
           .filter((model, index) => models.findIndex((other) => other.id === model.id) === index)

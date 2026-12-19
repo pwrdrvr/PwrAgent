@@ -173,14 +173,14 @@ describe("an offline provider", () => {
   });
 });
 
-describe("the Unavailable submenu", () => {
+describe("providers that cannot run now", () => {
   /**
-   * The rule: the main list holds what can be used now. A Codex model
-   * provider whose last catalog read failed, or that offers no model, moves
-   * to the submenu. Every entry still appears exactly once, each side keeps
-   * the picker's order, and a backend never moves.
+   * The rule: a Codex model provider whose last catalog read failed, or
+   * that offers no model, cannot run now; the rail dims it in its place.
+   * Every entry is on exactly one side, each side keeps the picker's order,
+   * and a backend can always run.
    */
-  it("moves each unusable provider down one level, and nothing else", () => {
+  it("marks each unusable provider, and nothing else", () => {
     fc.assert(fc.property(owner, (input) => {
       const entries = buildProviderPickerEntries(toBackends(input));
       const { available, unavailable } = partitionProviderPickerEntries(entries);
