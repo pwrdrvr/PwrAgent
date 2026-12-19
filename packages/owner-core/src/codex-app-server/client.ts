@@ -295,6 +295,7 @@ import type {
 } from "../thread-title-generation-service";
 import {
   codexVersionFromUserAgent,
+  supportsCodexThreadListIdFilter,
   normalizeCompatibleApprovalPolicy,
   requiresInlineCodexReview,
   resolveCodexProtocolCompatibility,
@@ -7473,8 +7474,10 @@ function isRequestTimeoutError(error: unknown, method: string): boolean {
 }
 
 function* threadSummariesFromValue(value: unknown, textCache: ThreadListTextCache): Generator<RawCodexThreadSummary> {
-  const items = extractThreadRecords(value);
+  yield* threadSummariesFromRecords(extractThreadRecords(value), textCache);
+}
 
+function* threadSummariesFromRecords(items: readonly Record<string, unknown>[], textCache: ThreadListTextCache): Generator<RawCodexThreadSummary> {
   for (const record of items) {
     const threadId =
       pickString(record, ["threadId", "thread_id", "id", "conversationId", "conversation_id"]) ??
@@ -7617,11 +7620,13 @@ function extractThreadListPage(value: unknown, textCache: ThreadListTextCache): 
   };
 }
 
+export const CODEX_THREAD_DISCOVERY_PAGE_SIZE = 50;
+
 function buildThreadDiscoveryPayloads(
   filter?: string,
   archived?: boolean,
   cursor?: string,
-  limit = 50,
+  limit = CODEX_THREAD_DISCOVERY_PAGE_SIZE,
   sourceKinds?: CodexThreadListParams["sourceKinds"],
   ancestorThreadId?: string,
 ): CodexThreadListParams[] {
@@ -8882,7 +8887,7 @@ async function requestThreadListPages(params: {
     archiveScope &&= matchesArchiveMetadataScope(payload, params.filter);
   };
   let cursor: string | undefined;
-  const requestedLimit = params.limit ?? 50;
+  const requestedLimit = params.limit ?? CODEX_THREAD_DISCOVERY_PAGE_SIZE;
   const maxPagesLimit =
     params.maxPages !== undefined && Number.isFinite(params.maxPages)
       ? Math.max(1, Math.floor(params.maxPages))
@@ -11630,11 +11635,7 @@ export class CodexAppServerClient {
     // Directory enrichment and archived metadata merging happen after the
     // physical page walk. Different consumers can share that walk without
     // sharing mutable results or weakening limits, deadlines or mutation fences.
-    const key = JSON.stringify([
-      params?.archived ? this.archivedThreadListingGeneration : this.activeThreadListingGeneration,
-      params?.archived === true, params?.filter?.trim() || "", params?.limit,
-      params?.maxPages, params?.deadlineAt, params?.requireComplete === true,
-    ]);
+    const key = this.threadInventoryKey(params);
     const shared = this.pendingThreadInventories.get(key);
     if (shared) {
       if (displayGeneration === undefined) shared.inventoryReader = true;
@@ -11672,6 +11673,85 @@ export class CodexAppServerClient {
     } finally {
       this.pendingThreadInventories.delete(key);
     }
+  }
+
+  private threadInventoryKey(params: Parameters<CodexAppServerClient["listThreads"]>[0]): string {
+    return JSON.stringify([
+      params?.archived ? this.archivedThreadListingGeneration : this.activeThreadListingGeneration,
+      params?.archived === true, params?.filter?.trim() || "", params?.limit,
+      params?.maxPages, params?.deadlineAt, params?.requireComplete === true,
+    ]);
+  }
+
+  /** Positive messaging archive membership from the same indexed listing as
+   * navigation, optionally restricted to one page of specific candidates.
+   * A superseded observation returns undefined so the owner can retry it. */
+  async readArchivedThreadMembership(candidates: ReadonlySet<string>, diagnostics: JsonRpcObserverDiagnostics): Promise<{
+    threadIds: ReadonlySet<string>;
+    coveredThreadIds?: ReadonlySet<string>;
+    isCurrent: () => boolean;
+  } | undefined> {
+    return await this.host.listingDiagnostics.trace("provider", {
+      provider: "codex", caller: diagnostics.callerReason, archived: true,
+    }, () => this.loadArchivedThreadMembership(candidates, diagnostics));
+  }
+
+  private async loadArchivedThreadMembership(candidates: ReadonlySet<string>, diagnostics: JsonRpcObserverDiagnostics) {
+    await this.ensureInitialized();
+    const server = this.serverGeneration;
+    const generation = this.archivedThreadListingGeneration;
+    const isCurrent = () => this.initialized && !this.pendingCloses && !this.retired
+      && server === this.serverGeneration && generation === this.archivedThreadListingGeneration
+      && !this.isAuthenticationRequired();
+    const params = { archived: true };
+    // A compatible display that already owns the full inventory can supply
+    // the same evidence. The scoped answer must never populate display metadata.
+    if (candidates.size > 0 && candidates.size <= CODEX_THREAD_DISCOVERY_PAGE_SIZE
+      && !this.pendingThreadInventories.has(this.threadInventoryKey(params))
+      && supportsCodexThreadListIdFilter(this.initializeResult?.userAgent)) {
+      const threadIds = await this.tryReadArchivedMembershipPage(candidates, diagnostics);
+      if (threadIds && isCurrent()) return { threadIds, coveredThreadIds: candidates, isCurrent };
+    }
+    if (!isCurrent()) return undefined;
+    const inventory = await this.readThreadInventory(params, diagnostics).catch((error) => {
+      if (isCurrent()) throw error;
+      return undefined;
+    });
+    if (!inventory || !isCurrent()) return undefined;
+    if (!inventory.completeArchiveMetadata) throw new Error("Archived thread discovery did not exhaust an archive-scoped cursor.");
+    const visible = filterVisibleCodexThreads(inventory.threads);
+    if (inventory.exactCursorExhaustion && !this.isArchivedThreadMetadataFresh(this.archivedThreadMetadataByFilter.get("")?.refreshedAt)) {
+      this.rememberArchivedThreadMetadata("", generation, visible);
+    }
+    return { threadIds: new Set(visible.map(({ id }) => id)), isCurrent };
+  }
+
+  private async tryReadArchivedMembershipPage(candidates: ReadonlySet<string>, diagnostics: JsonRpcObserverDiagnostics): Promise<ReadonlySet<string> | undefined> {
+    const [base] = buildThreadDiscoveryPayloads(undefined, true);
+    const result = await requestWithFallbacks({
+      client: this.connection,
+      diagnostics,
+      listingDiagnostics: this.host.listingDiagnostics,
+      listingPage: 1,
+      methods: ["thread/list"],
+      payloads: [{ ...base, includedThreadIds: [...candidates] }],
+      timeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    }).catch(() => undefined);
+    const record = asRecord(result);
+    const data = record?.data;
+    if (!Array.isArray(data) || record?.nextCursor !== null || data.length > candidates.size) return undefined;
+    // The compatibility parser accepts other containers and ID aliases. For
+    // scoped authority require the actual normalized rows to match wire data.
+    const rows = extractThreadRecords(record);
+    if (rows.length !== data.length || rows.some((row, index) => row !== data[index])) return undefined;
+    const threads = [...threadSummariesFromRecords(rows, this.threadListTextCache)];
+    if (threads.length !== rows.length) return undefined;
+    const seen = new Set<string>();
+    for (const [index, { id }] of threads.entries()) {
+      if (id !== rows[index]?.id || !candidates.has(id) || seen.has(id)) return undefined;
+      seen.add(id);
+    }
+    return new Set(filterVisibleCodexThreads(threads).map(({ id }) => id));
   }
 
   private async loadThreadListing(

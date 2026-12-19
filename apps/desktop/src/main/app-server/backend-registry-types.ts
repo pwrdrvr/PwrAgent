@@ -260,6 +260,7 @@ export type BackendClient = {
     onIncompletePageWalk?: () => void,
   ): Promise<AppServerThreadSummary[]>;
   listArchiveCleanupThreadsPage?: CodexAppServerClient["listArchiveCleanupThreadsPage"];
+  readArchivedThreadMembership?: CodexAppServerClient["readArchivedThreadMembership"];
   /** The listing above honors `sortKey: "updated_at"`. */
   archiveCleanupRecencyReads?: boolean;
   readArchiveCleanupThreadSummary?: CodexAppServerClient["readArchiveCleanupThreadSummary"];

@@ -1,7 +1,7 @@
 import type { AppServerNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import type { JsonRpcTransport } from "@pwrdrvr/agent-transport";
 
-type ListParams = { archived?: boolean; cursor?: string; sortKey?: string; limit?: number; sourceKinds?: string[]; searchTerm?: string };
+type ListParams = { archived?: boolean; cursor?: string; sortKey?: string; limit?: number; sourceKinds?: string[]; searchTerm?: string; includedThreadIds?: string[] };
 type ListReply = { result: unknown } | { error: { code: number; message: string } };
 
 /** Contrived protocol data; exercises the production client paginator. */
@@ -22,6 +22,8 @@ export class ArchiveCleanupTransport implements JsonRpcTransport {
   constructor() {
     ArchiveCleanupTransport.latest = this;
   }
+
+  get userAgent(): string { return "fixture/1.0"; }
 
   async connect(): Promise<void> {}
   async close(): Promise<void> {}
@@ -64,7 +66,7 @@ export class ArchiveCleanupTransport implements JsonRpcTransport {
     let result: unknown = {};
     let override: ListReply | undefined;
     if (request.method === "initialize") {
-      result = { userAgent: "fixture/1.0", codexHome: "/fixture", platformFamily: "unix", platformOs: "linux" };
+      result = { userAgent: this.userAgent, codexHome: "/fixture", platformFamily: "unix", platformOs: "linux" };
     } else if (request.method === "thread/read") {
       const row = [...(this.rows?.active ?? []), ...(this.rows?.archived ?? [])].find((row) => row.id === request.params?.threadId);
       result = { thread: row ? { ...row, name: row.id, updatedAt: 1 } : undefined };
