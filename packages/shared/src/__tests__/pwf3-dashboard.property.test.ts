@@ -1,4 +1,3 @@
-import fc from "fast-check";
 import { expect, it } from "vitest";
 import { WireErrorCode as E, type DetCbor } from "../contracts/pwf3";
 import { authorizePwf3Operation, CORE_NATIVE, PeerRole, validatePwf3Response, validatePwf3StreamItem } from "../contracts/pwf3-registry";
@@ -13,7 +12,7 @@ function tuple(...values: (DetCbor | undefined)[]) {
 }
 
 const owner = "00000000-0000-4000-8000-000000000001";
-const pin = tuple(owner, "a".repeat(43));
+const pin = tuple(owner, "A".repeat(43));
 const scope = tuple("gateway", "summary", [pin]);
 const read = tuple(1, scope, undefined, 50);
 const cursor = tuple(17, 1);
@@ -26,17 +25,42 @@ const coverage = tuple([tuple(owner, "included")], 90);
 const page = (rows: DetCbor[], metadata?: DetCbor) =>
   tuple(3, rev, cursor, rev, new Uint8Array(16), rows, undefined, undefined, undefined, metadata);
 const admit = (request: DetCbor, version: number, grants: bigint, nav = 3, method = "collection.read") =>
-  authorizePwf3Operation(PeerRole.client, { profiles: new Map([[1, nav], [13, version]]), coreFeatureBits: CORE_NATIVE },
-    grants, method, request);
+  authorizePwf3Operation(PeerRole.client, {
+    profiles: new Map([[1, nav], [13, version]]), coreFeatureBits: CORE_NATIVE, authenticatedConnectIngress: true,
+  }, grants, method, request);
 
 it("requires independent profile support and both read grants for read and resume", () => {
-  fc.assert(fc.property(fc.integer({ min: 0, max: 7 }), fc.integer({ min: 1, max: 4 }),
-    fc.integer({ min: 1, max: 2 }), (mask, nav, version) => {
-      const expected = nav < 3 || version < 2 ? E.ERR_PROFILE_UNSUPPORTED
-        : (mask & 3) === 3 ? undefined : E.ERR_SCOPE_DENIED;
-      expect(admit(read, version, BigInt(mask), nav)).toBe(expected);
-      expect(admit(open, version, BigInt(mask), nav, "events.subscribe")).toBe(expected);
-    }));
+  for (const nav of [1, 2, 3, 4]) {
+    for (const version of [1, 2]) {
+      for (let mask = 0; mask <= 7; mask++) {
+        const expected = nav < 3 || version < 2 ? E.ERR_PROFILE_UNSUPPORTED
+          : (mask & 3) === 3 ? undefined : E.ERR_SCOPE_DENIED;
+        expect(admit(read, version, BigInt(mask), nav)).toBe(expected);
+        expect(admit(open, version, BigInt(mask), nav, "events.subscribe")).toBe(expected);
+      }
+    }
+  }
+});
+
+it("does not infer Connect ingress from a client role, profiles or full grants", () => {
+  const support = { profiles: new Map([[1, 4], [13, 2]]), coreFeatureBits: CORE_NATIVE };
+  expect(authorizePwf3Operation(PeerRole.client, support, 8191n, "collection.read", read)).toBe(E.ERR_SCOPE_DENIED);
+  expect(authorizePwf3Operation(PeerRole.client, support, 8191n, "events.subscribe", open)).toBe(E.ERR_SCOPE_DENIED);
+});
+
+it("requires one canonical spelling per 32-byte public key before comparing owners", () => {
+  const other = "00000000-0000-4000-8000-000000000002";
+  const distinct = tuple(other, "E".repeat(43));
+  expect(admit(tuple(1, tuple("gateway", "summary", [pin, distinct])), 2, 3n)).toBeUndefined();
+  for (const last of "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") {
+    const key = "A".repeat(42) + last;
+    const canonical = Buffer.from(key, "base64url").toString("base64url");
+    const candidate = tuple(other, key);
+    const single = tuple(1, tuple("gateway", "summary", [candidate]));
+    expect(admit(single, 2, 3n)).toBe(key === canonical ? undefined : E.ERR_INVALID_REQUEST);
+    const duplicate = tuple(1, tuple("gateway", "summary", [tuple(owner, canonical), candidate]));
+    expect(admit(duplicate, 2, 3n)).toBe(E.ERR_INVALID_REQUEST);
+  }
 });
 
 it("does not expand a legacy inventory read or generic collection subscription", () => {

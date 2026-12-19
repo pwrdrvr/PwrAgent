@@ -237,9 +237,11 @@ const reviewKey = row({ provider: id, org: id, repo: id, number: integer(1, 0xff
 const reviewObservation = row({ observedAtMs: integer(1, 8640000000000000) });
 const connectOwner = refine(text(36), "Connect UUID",
   v => /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(v));
-export const dashboardPin = row({
-  owner: connectOwner, key: refine(text(43), "Connect key", v => /^[A-Za-z0-9_-]{43}$/.test(v)),
-});
+// The last base64url digit of a 32-byte key carries four bits. Reject
+// alternative spellings before comparing pins or binding a device.
+export const dashboardPublicKey = refine(text(43), "Connect key",
+  value => /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value));
+export const dashboardPin = row({ owner: connectOwner, key: dashboardPublicKey });
 export const dashboardScope = row({
   kind: lit("gateway"), projection: lit("summary"),
   targets: refine(array(dashboardPin, 32, 1), "canonical pins", pins =>
@@ -1128,6 +1130,7 @@ export function replayDecision(applied: ReplayCursor | undefined, batch: { epoch
 
 type Streaming = "unary" | "server_stream" | "duplex_lane4" | "bulk_lane5";
 interface Gate {
+  requiresConnectIngress?: boolean;
   profileId: ProfileId;
   profileVersion: number;
   additionalProfiles: readonly (readonly [ProfileId, number])[];
@@ -1215,7 +1218,7 @@ function buildRegistry() {
           }
           return {
             requiredGrantScopes: 3n, profileVersion: 3, additionalProfiles: [[ProfileId.CONNECT, 2]] as const,
-            allowedCallerRoles: [PeerRole.client],
+            allowedCallerRoles: [PeerRole.client], requiresConnectIngress: true,
             responseSchema: refine(collectionResponse(dashboardItem, dashboardMetadata), "authorized dashboard", response =>
               response.kind === 3 && response.items.length <= (value.pageLimit ?? 50)
               && response.totalHint === undefined && response.stringTable === undefined && !!response.metadata
@@ -1361,7 +1364,7 @@ function buildRegistry() {
 
   register("events.subscribe", ProfileId.CONNECT, 3n,
     refine(subscription("dashboard", dashboardScope), "direct dashboard", v => !v.route), ack, {
-      variant: "dashboard", lane: 3, streaming: "server_stream", profileVersion: 2,
+      variant: "dashboard", lane: 3, streaming: "server_stream", profileVersion: 2, requiresConnectIngress: true,
       additionalProfiles: [[ProfileId.NAVIGATION, 3]], allowedCallerRoles: [PeerRole.client],
       streamItemSchema: eventBatch(dashboardChange),
     }, request => ({
@@ -1396,7 +1399,7 @@ function buildRegistry() {
       streamItemSchema: eventBatch(union(...sources.map(op => op.responseSchema))),
     }, (v, navigationVersion) => {
       const source = resolveOperation(method, encodeValue(scope, v.scope), v.route ? undefined : navigationVersion);
-      if (topic === "collection" && source.additionalProfiles.some(([id]) => id === ProfileId.CONNECT)) {
+      if (topic === "collection" && source.requiresConnectIngress) {
         throw new SchemaError("constraint", [method], "use dashboard subscription");
       }
       if (topic === "collection" && source.profileId === ProfileId.NAVIGATION && source.profileVersion === 4) {
@@ -1534,7 +1537,8 @@ export function validatePwf3StreamItem(method: string, request: DetCbor, item: D
 }
 
 export function authorizePwf3Operation(
-  role: PeerRole, support: OperationSupport, grants: bigint, method: string, request: DetCbor,
+  role: PeerRole, support: OperationSupport & { authenticatedConnectIngress?: boolean },
+  grants: bigint, method: string, request: DetCbor,
   responder: PeerRole = PeerRole.owner,
   interest?: SubscriptionInterestPolicy,
   authenticatedOwner?: string,
@@ -1548,6 +1552,7 @@ export function authorizePwf3Operation(
     throw error;
   }
   if (!op.allowedCallerRoles.includes(role) || !op.allowedResponderRoles.includes(responder)) return E.ERR_SCOPE_DENIED;
+  if (op.requiresConnectIngress && !support.authenticatedConnectIngress) return E.ERR_SCOPE_DENIED;
   if ((op.coreFeatureBits & ~support.coreFeatureBits)
     || !((support.profiles.get(op.profileId) ?? 0) >= op.profileVersion)
     || op.additionalProfiles.some(([key, version]) => !((support.profiles.get(key) ?? 0) >= version))) {

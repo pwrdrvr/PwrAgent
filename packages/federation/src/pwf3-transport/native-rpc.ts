@@ -1,6 +1,6 @@
 import { WireErrorCode as E, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import {
-  authorizePwf3Operation, getPwf3Operation, PeerRole, ProfileId, route as routeSchema,
+  authorizePwf3Operation, getPwf3Operation, PeerRole, route as routeSchema,
   validatePwf3Request, validatePwf3Response, validatePwf3StreamItem,
   type Operation, type Dispatch, type Lookup, type DomainRead, type Receipt,
   type describe, type detail, type history, type historyWindow,
@@ -63,7 +63,10 @@ export function authorizeNative(session: Session, direction: Direction, method: 
   const caller = incoming ? peerRole : role;
   const responder = incoming ? role : peerRole;
   const grants = incoming ? session.receiveScopes : session.peerReceiveScopes;
-  const support = { profiles, coreFeatureBits: features };
+  const support = {
+    profiles, coreFeatureBits: features,
+    authenticatedConnectIngress: incoming && !route && session.authenticatedConnectIngress,
+  };
   if (!route || !domainMethod(method)) {
     return authorizePwf3Operation(caller, support, grants, method, params, responder);
   }
@@ -96,8 +99,7 @@ export function decodeNativeRequest(session: Session, direction: Direction, meth
     const navigationVersion = wireRoute === undefined ? session.profiles?.get(1) : undefined;
     const operation = family(method)?.resolve(params, navigationVersion);
     if (operation?.lane !== 2) return failure(E.ERR_INVALID_REQUEST);
-    if (wireRoute !== undefined && method === "collection.read"
-      && operation.additionalProfiles.some(([profile]) => profile === ProfileId.CONNECT)) return failure(E.ERR_SCOPE_DENIED);
+    if (wireRoute !== undefined && operation.requiresConnectIngress) return failure(E.ERR_SCOPE_DENIED);
     const route = wireRoute !== undefined && domainMethod(method) ? decodeValue(routeSchema, wireRoute) : undefined;
     const code = authorizeNative(session, direction, method, params, route);
     if (code) return failure(code);

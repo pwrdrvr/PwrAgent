@@ -10,6 +10,7 @@ import { body, tuple } from "../../pwf3-navigation/wire";
 import { decodeNativeRequest, decodeNativeResponse, encodeNativeRequest, encodeNativeResponse } from "../native-rpc";
 import { unwrap } from "../mux";
 import { fields, Session, type Options } from "../session";
+import { subscriptionError } from "../subscriptions";
 
 function identity(id: string) {
   const { privateKey } = generateKeyPairSync("ed25519");
@@ -60,10 +61,10 @@ it.each(["offer", "selection"])("rejects a pre-freeze %s with unsupported versio
 
 // Act as the other endpoint below the Session layer so illegal orderings
 // reach the real encrypted receiver even when the sender enforces the rule.
-function link(extra?: Partial<Options>) {
+function link(extra?: Partial<Options>, caller = viewer) {
   const endpointState = endpoint(extra);
   const { session, writes } = endpointState;
-  const client = crypto.initiate(viewer, { ...offer, ...extra }, host);
+  const client = crypto.initiate(caller, { ...offer, ...extra }, host);
   session.receive(crypto.encodeClientInit(client.init));
   const result = client.accept(crypto.decodeServerAccept(writes.shift()!));
   const tx = new crypto.RecordCipher(result.session.c2s, "send", () => 0);
@@ -134,18 +135,35 @@ it("coalesces consumed events behind a blocked writer without starving credit", 
   p.session.close();
 });
 
-it.each([1, 2])("gates a direct dashboard at negotiated CONNECT v%i, even on a routing host", version => {
-  const p = link({ profiles: new Map([[1, 3], [13, version]]), routedNavigation: true });
+const phone = { ...viewer, id: "device-" + viewer.key.toString("base64url") };
+const mismatchedPhone = { ...viewer, id: "device-" + host.key.toString("base64url") };
+it.each([
+  { version: 1, caller: phone, verifiedConnectIngress: true, expected: E.ERR_PROFILE_UNSUPPORTED },
+  { version: 2, caller: viewer, verifiedConnectIngress: false, expected: E.ERR_SCOPE_DENIED },
+  { version: 2, caller: phone, verifiedConnectIngress: false, expected: E.ERR_SCOPE_DENIED },
+  { version: 2, caller: viewer, verifiedConnectIngress: true, expected: E.ERR_SCOPE_DENIED },
+  { version: 2, caller: mismatchedPhone, verifiedConnectIngress: true, expected: E.ERR_SCOPE_DENIED },
+  { version: 2, caller: phone, verifiedConnectIngress: true, expected: undefined },
+])("gates dashboard reads and resumes for negotiated session %#", ({ version, caller, verifiedConnectIngress, expected }) => {
+  const p = link({
+    profiles: new Map([[1, 3], [13, version]]), routedNavigation: true,
+    pins: () => [caller], verifiedConnectIngress,
+  }, caller);
   try {
     p.send(role(PeerRole.client));
-    const pin = tuple("00000000-0000-4000-8000-000000000001", "a".repeat(43));
-    const params = tuple(Id.THREAD_LIST, tuple("gateway", "summary", [pin]), undefined, 50);
+    const pin = tuple("00000000-0000-4000-8000-000000000001", host.key.toString("base64url"));
+    const scope = tuple("gateway", "summary", [pin]);
+    const params = tuple(Id.THREAD_LIST, scope, undefined, 50);
     expect(p.session.profiles?.get(13)).toBe(version);
     const read = (route?: ReturnType<typeof tuple>) =>
       decodeNativeRequest(p.session, "incoming", "collection.read", params, route);
-    expect(read(tuple("host", ["viewer"], 3))).toMatchObject({ error: { code: E.ERR_SCOPE_DENIED } });
-    expect(read()).toMatchObject(version === 2 ? { ok: true }
-      : { error: { code: E.ERR_PROFILE_UNSUPPORTED } });
+    expect(read(tuple("host", [caller.id], 3))).toMatchObject({ error: { code: E.ERR_SCOPE_DENIED } });
+    const open = tuple(1, "dashboard", scope, tuple(17, 1));
+    const result = read();
+    expect({
+      read: result.ok ? undefined : result.error.code,
+      resume: subscriptionError(p.session, false, "events.subscribe", open),
+    }).toEqual({ read: expected, resume: expected });
   } finally {
     p.session.close();
   }

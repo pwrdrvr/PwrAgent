@@ -79,7 +79,7 @@ export function registeredProjection(request: CollectionRead) {
   const { collection_id: id, scope_params: scope } = request;
   if (!(scope instanceof Map)) return false;
   return (id === Id.PEER_DIRECTORY && scope.get(1) === "visible")
-    || (id === Id.THREAD_LIST && (scope.get(1) === "lens" || scope.get(1) === "exact"))
+    || (id === Id.THREAD_LIST && (scope.get(1) === "lens" || scope.get(1) === "exact" || scope.get(1) === "gateway"))
     || (id === Id.THREAD_QUEUE && scope.get(1) instanceof Map);
 }
 

@@ -431,7 +431,7 @@ function sample(d: Descriptor): DetCbor {
     case "tagged": return sample(d.cases[0][1]);
     case "refine":
       if (d.name === "Connect UUID") return "00000000-0000-4000-8000-000000000001";
-      if (d.name === "Connect key") return "a".repeat(43);
+      if (d.name === "Connect key") return "A".repeat(43);
       return d.name === "backend" ? "codex" : sample(d.type);
     case "record": {
       const entries = new Map<number, DetCbor>();
@@ -457,7 +457,8 @@ it("admits every registered variant, then denies missing profiles, grants and cl
     const responder = resolved.allowedResponderRoles[0];
     const grant = resolved.requiredGrantScopes;
     const authorize = (profiles: ReadonlyMap<number, number>, mask: bigint, to: PeerRole) =>
-      authorizePwf3Operation(client, { ...support, profiles }, mask, op.method, wire, to);
+      authorizePwf3Operation(client, { ...support, profiles, authenticatedConnectIngress: op.variant === "dashboard" },
+        mask, op.method, wire, to);
     expect(authorize(support.profiles, grant, responder), key).toBeUndefined();
     expect(authorize(support.profiles, 0n, responder), key).toBe(E.ERR_SCOPE_DENIED);
     expect(authorize(support.profiles, grant, client), key).toBe(E.ERR_SCOPE_DENIED);

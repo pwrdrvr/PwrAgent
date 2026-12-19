@@ -1,7 +1,7 @@
 import { array, bool, bytes, decodeValue, encodeValue, enumeration, integer, literal, optional,
   refine, struct, text, union, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { check, decodeCbor, encodeBytes } from "../pwf3/cbor-values";
-import { dashboardPin } from "@pwragent/shared/contracts/pwf3-registry";
+import { dashboardPin, dashboardPublicKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { connectKey, hostId } from "../connect";
 
 // RFC §11.3.1. One ordered, credit-controlled channel per adjacent link.
@@ -30,12 +30,12 @@ export type Packet = Infer<typeof packet>;
 // §11.3.2 is deliberately outside the v1 circuit union. The party on the
 // authenticated link determines which messages may cross this boundary.
 const approval = struct({
-  kind: literal(7), gateway: dashboardPin, device: key, enable: bool,
+  kind: literal(7), gateway: dashboardPin, device: dashboardPublicKey, enable: bool,
   mask: grant, days: enumeration(0, 1, 7, 30),
 });
 const monitor = union(
   struct({
-    kind: literal(8), channel, gateway: dashboardPin, device: key, target: dashboardPin,
+    kind: literal(8), channel, gateway: dashboardPin, device: dashboardPublicKey, target: dashboardPin,
     limit: integer(1, 50), cursor: optional(bytes(64, 1)),
   }),
   refine(struct({
