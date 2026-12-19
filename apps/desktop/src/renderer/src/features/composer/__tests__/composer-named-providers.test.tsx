@@ -153,7 +153,10 @@ describe("named Codex model providers in the composer", () => {
     // The rail holds the providers that work now. The rest wait behind an
     // Unavailable disclosure at its end.
     expect(composerDropdownOptionLabels(list)).toEqual(["OpenAI", "MathOS"]);
-    expect(within(list).getByRole("option", { name: /MathOS/ })).toHaveTextContent("Runs on Codex · 301 models");
+    // The rail is narrow: an available provider's details are its tooltip.
+    const mathos = within(list).getByRole("option", { name: /MathOS/ });
+    expect(mathos).not.toHaveTextContent("Runs on Codex");
+    expect(mathos.getAttribute("aria-description")).toContain("Runs on Codex · 301 models");
     const unavailable = openUnavailableProviders();
     expect(composerDropdownOptionLabels(unavailable)).toEqual(["Refuseless", "Acme Lab", "Flint"]);
     expect(within(unavailable).getByRole("option", { name: /Refuseless/ }))

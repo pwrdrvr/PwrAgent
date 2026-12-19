@@ -39,7 +39,8 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
       const row = panel.locator(".model-settings__toggles");
       const blue = panel.getByRole("button", { name: "Daybreak Blue", exact: true });
       const checkCompact = async () => {
-        expect(Math.round((await panel.boundingBox())!.height)).toBe(367);
+        // The 320px grid, the search field over it (36px) and the panel's frame.
+        expect(Math.round((await panel.boundingBox())!.height)).toBe(403);
         await expect(grid).toHaveCSS("height", "320px");
         await expect(row).toHaveCSS("height", "30px");
         await expect(panel).toBeInViewport({ ratio: 1 });
