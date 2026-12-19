@@ -101,6 +101,30 @@ describe("to-do dispatch model picker", () => {
     expect(onRun).not.toHaveBeenCalled();
   });
 
+  it("dims a Recent setting whose model provider cannot run, as its rail row is dimmed", async () => {
+    const flint: ThreadTodoModelSettings = { backend: "codex", model: "@flint/qwen3-coder", reasoningEffort: "high" };
+    const catalog = [backends[0]!, {
+      ...backends[1]!,
+      launchpadOptions: { models: [
+        ...backends[1]!.launchpadOptions!.models!,
+        { id: "@flint/qwen3-coder", label: "qwen3-coder", providerId: "flint", providerLabel: "Flint",
+          reasoningEfforts: ["medium", "high"] },
+      ] },
+      codexModelProviders: [{ id: "flint", name: "Flint", status: "unavailable", listedCount: 1, error: "fetch failed" }],
+    } as BackendSummary];
+    setup(base, [flint, codex], catalog);
+    const panel = await openPicker();
+    const rail = within(within(panel).getByRole("listbox", { name: "Provider" })).getByRole("option", { name: /Flint/ });
+    expect(rail.classList.contains("is-unavailable")).toBe(true);
+    const rows = readyRows(panel);
+    const dimmed = rows.find((row) => row.getAttribute("aria-label")?.startsWith("Flint, "));
+    const live = rows.find((row) => row.getAttribute("aria-label")?.startsWith("Codex, "));
+    expect(dimmed?.classList.contains("is-unavailable")).toBe(true);
+    expect(dimmed?.getAttribute("data-tooltip")).toBe(rail.getAttribute("data-tooltip"));
+    expect(rail.getAttribute("data-tooltip")).toMatch(/^Runs on Codex · 1 model · offline\. Flint did not answer/);
+    expect(live?.classList.contains("is-unavailable")).toBe(false);
+  });
+
   it("shares the composer's current models and keeps a selected legacy model under Other", async () => {
     const labels = ["GPT-6-Astra", "GPT-6.1-Sol", "GPT-6-Sol", "GPT-6.1-Terra", "GPT-6-Luna",
       "GPT-5.6-Sol", "GPT-5.6-Terra", "GPT-5.6-Luna"];

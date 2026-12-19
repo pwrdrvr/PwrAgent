@@ -1105,6 +1105,11 @@ function Disclosure(props: { label: string; hint?: ReactNode; children: ReactNod
   );
 }
 
+/** A provider rail row's tooltip: its details ("Runs on Codex · 9 models"), then why it cannot run. */
+export function providerRailTooltip(choice: Pick<ModelSettingsChoice, "description" | "tooltip">): string | undefined {
+  return [choice.description, choice.tooltip].filter(Boolean).join(". ") || undefined;
+}
+
 function ProviderRail({ choices, recent, searching, onActivate }: {
   choices: NonNullable<NonNullable<ModelSettingsPickerProps["provider"]>["choices"]>;
   /** The Recent tab above the providers, and whether its rows are shown. */
@@ -1119,7 +1124,7 @@ function ProviderRail({ choices, recent, searching, onActivate }: {
   const toRailChoice = (choice: ModelSettingsChoice): ModelSettingsChoice => choice.description ? {
     ...choice,
     description: undefined,
-    tooltip: [choice.description, choice.tooltip].filter(Boolean).join(". "),
+    tooltip: providerRailTooltip(choice),
   } : choice;
   const options = choices.options.map(toRailChoice);
   return (
@@ -1461,6 +1466,12 @@ export type ModelSettingsQuickRow = {
   speed?: CodexSpeed;
   /** Muted text at the row's end, such as "This thread". */
   detail?: string;
+  /**
+   * Its provider cannot run now, so the row is dimmed as the provider's rail
+   * row is; it can still be picked. `unavailableReason` is its tooltip.
+   */
+  unavailable?: boolean;
+  unavailableReason?: string;
   selected: boolean;
   onPick: (picker: ModelSettingsPickContext) => void;
 };
@@ -1529,7 +1540,8 @@ function ModelSettingsQuickList(props: {
   const renderRow = (row: ModelSettingsQuickRow) => {
     return (
       <button
-        aria-description={row.detail}
+        aria-description={[row.detail, row.unavailable ? row.unavailableReason : undefined]
+          .filter(Boolean).join(". ") || undefined}
         aria-label={[
           row.provider,
           row.model,
@@ -1537,7 +1549,8 @@ function ModelSettingsQuickList(props: {
           row.speed && row.speed !== "standard" ? CODEX_SPEED_LABELS[row.speed] : undefined,
         ].filter(Boolean).join(", ")}
         aria-selected={row.selected}
-        className="model-settings__option model-settings__quick-row"
+        className={`model-settings__option model-settings__quick-row${row.unavailable ? " is-unavailable" : ""}${row.unavailable && row.unavailableReason ? " tooltip-target" : ""}`}
+        data-tooltip={row.unavailable ? row.unavailableReason : undefined}
         key={row.key}
         role="option"
         tabIndex={row.key === tabbable ? 0 : -1}

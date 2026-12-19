@@ -312,6 +312,71 @@ describe("new-thread Recent settings", () => {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
   });
 
+  it("dims a Recent reviewer whose model provider cannot run, as the reviewer rail dims it", async () => {
+    const claudeReview = {
+      ...claude,
+      capabilities: { ...capabilities, startReview: true, reviewRunner: true },
+    } as BackendSummary;
+    const codexReview = {
+      ...codex,
+      capabilities: { ...capabilities, startReview: true, reviewRunner: true },
+      launchpadOptions: {
+        ...codex.launchpadOptions,
+        models: [
+          ...codex.launchpadOptions!.models!,
+          { id: "@flint/qwen3-coder", label: "qwen3-coder", providerId: "flint", providerLabel: "Flint" },
+        ],
+      },
+      codexModelProviders: [{ id: "flint", name: "Flint", status: "unavailable", listedCount: 1, error: "fetch failed" }],
+    } as BackendSummary;
+    const listModelSettingsRecents = vi.fn(async ({ scope }: { scope: string }) => ({
+      recents: scope === "review"
+        ? [
+            { backend: "codex" as const, model: "@flint/qwen3-coder" },
+            { backend: "claude" as const, model: "opus", reasoningEffort: "high" },
+          ]
+        : [],
+    }));
+    render(
+      <Composer
+        backends={[codexReview, claudeReview]}
+        desktopApi={{
+          onAgentEvent: () => () => undefined,
+          listModelSettingsRecents: listModelSettingsRecents as unknown as DesktopApi["listModelSettingsRecents"],
+          recordModelSettingsRecent: vi.fn(async () => undefined),
+          startReview: vi.fn(),
+        }}
+        disabled={false}
+        skills={[]}
+        thread={{
+          id: "thread-review-dimmed",
+          title: "Review thread",
+          titleSource: "explicit",
+          source: "codex",
+          model: "gpt-6-sol",
+          reasoningEffort: "high",
+          executionMode: "default",
+          linkedDirectories: [],
+          inbox: { inInbox: false },
+        }}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "/review" } });
+    fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter" });
+    await waitFor(() => expect(listModelSettingsRecents).toHaveBeenCalledWith({ scope: "review" }));
+    const panel = openModelSettings("Reviewer model", within(screen.getByRole("group", { name: "Review target" })));
+    const railFlint = within(within(panel).getByRole("listbox", { name: "Provider" }))
+      .getByRole("option", { name: /Flint/ });
+    expect(railFlint).toHaveClass("is-unavailable");
+    fireEvent.click(within(panel).getByRole("button", { name: "Recent" }));
+    const recent = within(panel).getByRole("listbox", { name: "Recent reviewers" });
+    const flint = within(recent).getByRole("option", { name: /^Flint, qwen3-coder/ });
+    expect(flint).toHaveClass("is-unavailable");
+    expect(flint).toHaveAttribute("data-tooltip", railFlint.getAttribute("data-tooltip"));
+    expect(within(recent).getByRole("option", { name: /^Claude, Opus 5\.5/ })).not.toHaveClass("is-unavailable");
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  });
+
   it("deduplicates reviewer recents across bare and Default-window Claude ids and keeps the active reviewer selected", async () => {
     const claudePaired = {
       ...claude,
@@ -422,6 +487,63 @@ describe("new-thread Recent settings", () => {
     fireEvent.click(screen.getByRole("option", { name: "OpenAI, GPT-6-Mini" }));
     await waitFor(() => expect(state()).toMatchObject({ backend: "codex", model: "gpt-6-mini" }));
     expect(state().serviceTier).toBeUndefined();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  });
+
+  it("dims a Recent setting whose provider cannot run, as the rail dims that provider, and still applies it", async () => {
+    // Flint's catalog read failed, but a model listed in Settings is still
+    // offered; MathOS answers.
+    const withProviders = {
+      ...codex,
+      launchpadOptions: {
+        ...codex.launchpadOptions,
+        models: [
+          ...codex.launchpadOptions!.models!,
+          { id: "@flint/qwen3-coder", label: "qwen3-coder", providerId: "flint", providerLabel: "Flint" },
+          { id: "@mathos/gpt-oss-120b", label: "gpt-oss-120b", providerId: "mathos", providerLabel: "MathOS" },
+        ],
+      },
+      codexModelProviders: [
+        { id: "flint", name: "Flint", status: "unavailable", listedCount: 1, error: "fetch failed" },
+        { id: "mathos", name: "MathOS", status: "ready", listedCount: 1 },
+      ],
+    } as BackendSummary;
+    const { listModelSettingsRecents, state } = renderLaunchpad({
+      composer: [
+        { backend: "codex", model: "@flint/qwen3-coder" },
+        { backend: "codex", model: "@mathos/gpt-oss-120b" },
+      ],
+      todoDispatch: [],
+    }, { backends: [withProviders, claude] });
+    await settleRecents(listModelSettingsRecents);
+    const panel = openModelSettings();
+    const railFlint = within(within(panel).getByRole("listbox", { name: "Provider" }))
+      .getByRole("option", { name: /Flint/ });
+    expect(railFlint).toHaveClass("is-unavailable");
+    const reason = railFlint.getAttribute("data-tooltip");
+    expect(reason).toBe(
+      "Runs on Codex · 1 model · offline. Flint did not answer (fetch failed). Its models listed in Settings are still offered.");
+
+    const recent = within(panel).getByRole("listbox", { name: "Recent settings" });
+    const flint = within(recent).getByRole("option", { name: /^Flint, qwen3-coder/ });
+    const mathos = within(recent).getByRole("option", { name: /^MathOS, gpt-oss-120b/ });
+    expect(flint).toHaveClass("is-unavailable", "tooltip-target");
+    expect(flint).toHaveAttribute("data-tooltip", reason);
+    expect(flint).toHaveAttribute("aria-description", reason);
+    expect(mathos).not.toHaveClass("is-unavailable");
+    expect(mathos).not.toHaveAttribute("data-tooltip");
+
+    // A search's Recent match is dimmed the same way.
+    fireEvent.change(within(panel).getByRole("textbox", { name: "Search models" }), { target: { value: "qwen" } });
+    const match = screen.getAllByRole("option", { name: /^Flint, qwen3-coder/ });
+    expect(match.length).toBeGreaterThan(0);
+    for (const row of match) expect(row).toHaveClass("is-unavailable");
+    fireEvent.change(within(panel).getByRole("textbox", { name: "Search models" }), { target: { value: "" } });
+
+    // Dimmed, not disabled: the rail's row can be picked, so this one can.
+    fireEvent.click(within(within(panel).getByRole("listbox", { name: "Recent settings" }))
+      .getByRole("option", { name: /^Flint, qwen3-coder/ }));
+    await waitFor(() => expect(state()).toMatchObject({ backend: "codex", model: "@flint/qwen3-coder" }));
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
   });
 

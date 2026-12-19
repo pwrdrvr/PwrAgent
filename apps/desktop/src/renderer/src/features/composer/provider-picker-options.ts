@@ -1,14 +1,16 @@
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   describeCodexModelProviderEntry,
   describeOpenCodeModelProviderEntry,
   formatOpenCodeProviderLabel,
   partitionProviderPickerEntries,
+  providerPickerValue,
   type ProviderPickerEntry,
 } from "@pwragent/shared/provider-picker";
 import { formatBackendLabel } from "../../lib/backend-label";
 import type { ComposerDropdownOption } from "./ComposerDropdown";
-import type { ModelSettingsChoice } from "./ModelSettingsPicker";
+import { providerRailTooltip, type ModelSettingsChoice } from "./ModelSettingsPicker";
 
 function providerPickerOption(
   entry: ProviderPickerEntry,
@@ -48,4 +50,21 @@ export function providerPickerDropdownOptions(
       ...(unavailable.has(entry) ? { unavailable: true } : {}),
     })),
   };
+}
+
+/**
+ * How a Recent setting on `backend` and `model` shows its provider: dimmed,
+ * with the rail row's tooltip as the reason, exactly when that provider's
+ * rail row is dimmed. Reads the rail's own rows so the two cannot disagree.
+ */
+export function recentProviderState(
+  options: readonly ModelSettingsChoice[],
+  backend: AppServerBackendKind,
+  model: string | undefined,
+): { unavailable?: true; unavailableReason?: string } {
+  const value = providerPickerValue(backend, model);
+  const option = options.find((candidate) => candidate.value === value);
+  if (!option?.unavailable) return {};
+  const reason = providerRailTooltip(option);
+  return reason ? { unavailable: true, unavailableReason: reason } : { unavailable: true };
 }

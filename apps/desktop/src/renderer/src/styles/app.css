@@ -67123,6 +67123,14 @@ button.stepped-bar__tick:focus-visible {
   color: var(--text-secondary);
 }
 
+/* A Recent setting whose provider cannot run now is dimmed like the
+   provider's rail row; its tooltip says why, and it can still be picked. */
+.model-settings__quick-row.is-unavailable,
+.model-settings__quick-row.is-unavailable .model-settings__pill-provider,
+.model-settings__quick-row.is-unavailable .model-settings__pill-effort {
+  color: var(--text-muted);
+}
+
 .model-settings__footnote {
   margin: 4px 0 0;
   padding: 7px 10px 2px;
