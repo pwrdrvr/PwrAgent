@@ -1,0 +1,33 @@
+name: Linux owner fixture lane 1 benchmark
+on:
+  push:
+    branches: [experiment/linux-owner-fixture-lane1]
+permissions:
+  contents: read
+jobs:
+  lane1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 28
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [baseline-first, candidate-first]
+    env:
+      VITEST_MAX_WORKERS: '4'
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f
+        with:
+          node-version: '24.22.1'
+          cache-electron: 'true'
+      - uses: ./.github/actions/install-ripgrep
+      - name: Replay exact lane selection
+        env:
+          ORDER: ${{ matrix.order }}
+        shell: bash
+        run: bash .github/experiments/linux-owner-fixtures/run.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: lane1-${{ matrix.order }}
+          path: .local/lane1-experiment/
