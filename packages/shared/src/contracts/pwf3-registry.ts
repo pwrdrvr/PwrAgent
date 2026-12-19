@@ -359,8 +359,11 @@ const size = { columns: positive, rows: positive };
 const pty = row({
   sessionId: id, lease: id, ...size, outputSeq: u64, thread: opt(threadKey), cwd: opt(text(4096)), shell: opt(label),
   name: opt(label), foregroundCommand: opt(bool), status: opt(one("running", "exited", "restored")),
+  createdAt: opt(u53), pid: opt(u53), panelHidden: opt(bool), exitCode: opt(integer(-2147483648, 4294967295)), unknownExit: opt(lit(true)),
 });
-const snapshot = row({ session: pty, screen: bytes(131072), reset: bool });
+const snapshot = row({
+  session: pty, screen: bytes(131072), reset: bool, timestamp: opt(u53), truncated: opt(bool), pendingEscape: opt(text(131072)),
+});
 const lease = row({ serviceId: id, lease: id, port: positive, expiresAtMs: u64 });
 const allocation = row({ allocationId: id, authority: peer, holder: peer, generation: u64, expiry: u64 });
 const policy = row({ enabled: bool, revision });
@@ -893,7 +896,7 @@ function buildCommands() {
       streamId: opt(bindingId), resumeSessionId: opt(id) }), pty),
     "pty.resize": shell(terminal, row({ ...binding, ...size })),
     "pty.detach": shell(terminal, row(binding)),
-    "pty.reattach": shell(terminal, row({ ...binding, lastOutputSeq: u64 }), snapshot),
+    "pty.reattach": shell(terminal, row({ lease: opt(id), streamId: bindingId, lastOutputSeq: u64 }), snapshot),
     "pty.close": shell(terminal, row({ lease: id, retainHistory: opt(bool), streamId: opt(bindingId) })),
     "tcp.lease": forward(service, row({ port: positive, requestedExpiry: u64 }), lease),
     "tcp.renew": forward(service, lease, lease),

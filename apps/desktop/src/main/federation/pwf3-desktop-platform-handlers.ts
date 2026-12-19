@@ -341,11 +341,15 @@ async function terminalSnapshot(d: DesktopPlatformServices, viewer: string, sess
   const result = await d.pty.service.snapshot(viewer, { sessionId });
   if (!d.pty.owns(viewer, sessionId, lease) || result.sessionId !== sessionId) reject();
   if (!result.snapshot) reject(E.ERR_RESOURCE_NOT_FOUND);
-  const { cols, rows, seq, data, pendingEscape } = result.snapshot;
+  const { cols, rows, seq, data, pendingEscape, timestamp, truncated } = result.snapshot;
   const outputSeq = BigInt(seq);
-  const screen = Buffer.from(data + (pendingEscape ?? ""));
-  if (screen.length > 131072) reject(E.ERR_ITEM_TOO_LARGE);
-  return { session: { sessionId, lease, columns: cols, rows, outputSeq }, screen, reset: last !== outputSeq };
+  const screen = Buffer.from(data);
+  if (screen.length + Buffer.byteLength(pendingEscape ?? "") > 131072) reject(E.ERR_ITEM_TOO_LARGE);
+  return {
+    session: omitUndefinedFields({ sessionId, lease, columns: cols, rows, outputSeq, cwd: result.cwd,
+      shell: result.shell, foregroundCommand: result.foregroundCommand, status: result.status }),
+    screen, reset: last !== outputSeq, timestamp, truncated, ...(pendingEscape !== undefined && { pendingEscape }),
+  };
 }
 
 export function boundedBody(value: string) {
@@ -884,7 +888,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     },
     async ptyReattach(t, i, c, w) {
       const viewer = c.authenticatedOrigin;
-      if (!pty.owns(viewer, t.sessionId, i.lease) || !await pty.reattach({ ...t, ...i }, { ...c, ...w })) return failed;
+      if (!i.lease || !pty.owns(viewer, t.sessionId, i.lease) || !await pty.reattach({ ...t, ...i }, { ...c, ...w })) return failed;
       return { ...completed, result: await terminalSnapshot(d, viewer, t.sessionId, i.lease, i.lastOutputSeq) };
     },
     async tcpOpen(t, i, c, w) {

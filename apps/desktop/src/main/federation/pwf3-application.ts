@@ -687,7 +687,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           if (!host.consumedPty) await legacy().ack(request);
         },
         async input(request) {
-          const streamId = lookup(request.sessionId);
+          let streamId = lookup(request.sessionId);
+          if (!streamId && host.consumedPty) {
+            await attachPty({ sessionId: request.sessionId });
+            streamId = lookup(request.sessionId);
+          }
           if (!(session.peerReceiveScopes & 64n)) throw new Error("Terminal grant unavailable");
           if (!streamId) return legacy().input(request);
           const bytes = Buffer.from(request.dataBase64, "base64");
@@ -695,7 +699,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
             frame => session.sendStream(frame), session.streamSignal(64n, streamId));
         },
         async resize(request) {
-          const streamId = lookup(request.sessionId);
+          let streamId = lookup(request.sessionId);
+          if (!streamId && host.consumedPty) {
+            await attachPty({ sessionId: request.sessionId });
+            streamId = lookup(request.sessionId);
+          }
           if (!(session.peerReceiveScopes & 64n)) throw new Error("Terminal grant unavailable");
           if (!streamId) return legacy().resize(request);
           await session.sendStream(resize(streamId, request.cols, request.rows));

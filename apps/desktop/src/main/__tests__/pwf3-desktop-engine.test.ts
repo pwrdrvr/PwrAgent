@@ -162,10 +162,16 @@ async function terminalFixture(routed = false) {
   owner.permissions.remoteShells = true;
   owner.caps.push("remote_pty");
   const control = viewer.engine.remotePty("owner", () => ({
-    open: request => owner.engine.openRaw("viewer", request, routed ? "gateway" : "viewer"),
+    open: legacy,
     resize: legacy, input: legacy, close: legacy, ack: legacy,
   }));
-  await control.open({ ...thread, cols: 80, rows: 24 });
+  const opened = await control.open({ ...thread, cols: 80, rows: 24 });
+  expect(opened).toMatchObject({ sessionId: "term", shell: "sh", snapshot: owner.screen });
+  expect(legacy).not.toHaveBeenCalled();
+  await expect(control.snapshot!({ sessionId: opened.sessionId })).resolves.toEqual(opened);
+  await expect(control.list!(thread)).resolves.toEqual([{
+    sessionId: "term", threadKey: "codex:t", cwd: opened.cwd, shell: "sh", status: "running", panelHidden: false, createdAt: 1234,
+  }]);
   const list = () => client.read({ tag: "pty.list", selector: {} });
   const { sessionId, lease } = (await list()).items[0];
   return { owner, client, control, list, first, scope: { sessionId, lease } };

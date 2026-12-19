@@ -65,7 +65,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       permissions: () => permissions,
       resolveThread: async () => ({ linkedDirectories: [], projectKey: root } as never),
     });
-    const screen = { cols: 80, rows: 24, seq: 1, data: "hello" };
+    const screen = { cols: 80, rows: 24, seq: 1, data: "hello", timestamp: 1234, truncated: false, pendingEscape: "\x1b[" };
     const writers: ((id: string, seq: number, data: Buffer) => void)[] = [];
     const ack = vi.fn();
     const terminal = async (_peer: string, _request: unknown, writer?: typeof writers[number]) => {
@@ -74,6 +74,8 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     };
     const pty = {
       ack, open: terminal, snapshot: terminal, detachRawOutput() {},
+      list: async () => [{ sessionId: "term", threadKey: "codex:t", cwd: root, shell: "sh", status: "running",
+        panelHidden: false, createdAt: 1234 }],
       resize(_viewer: string, { cols, rows }: { cols: number; rows: number }) { Object.assign(screen, { cols, rows }); },
     } as unknown as ReturnType<Host["pty"]>;
     const desktop = {
