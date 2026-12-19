@@ -6,6 +6,7 @@ import WebSocket from "ws";
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
+import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { bindSocket, subprotocol } from "@pwragent/federation/pwf3-transport/ws-carrier";
 import { FederationGatewayWebSocketServer } from "@pwragent/federation/federation-transport";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
@@ -33,7 +34,9 @@ const state = vi.hoisted(() => ({
 }));
 let gateway: FederationGatewayWebSocketServer;
 let endpoint = "";
+const connectBridge = new ConnectBridge();
 vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({
+  connectBridge,
   connectGateway: () => (state.offline ? undefined : gateway),
   localFederationDisplayName: () => state.name,
   onPeerLabelsChanged: state.labels,
@@ -101,6 +104,26 @@ it("does not probe the phone route while the newly published DNS record propagat
   expect(state.boundary).not.toHaveBeenCalled();
   expect(state.probe).not.toHaveBeenCalled();
   expect(state.saved).toBeUndefined();
+});
+
+it("offers an owner without a listener and preserves its identity when attaching verified Access", async () => {
+  await prepare();
+  const service = getManagedConnect();
+  await service.run({ action: "connect-owner" });
+  const original = state.saved;
+  expect(service.status).toMatchObject({ viaOnly: true, share: true, state: "online", devices: [] });
+  expect(state.boundary).not.toHaveBeenCalled();
+  await expect(service.run({ action: "connect-pair" })).rejects.toThrow();
+  await service.run({ action: "connect-route-pair" });
+  expect(service.status.invite).toMatchObject({ routed: true, url: "" });
+  await service.run({ action: "connect-share", enabled: false });
+  expect(service.status.invite).toBeUndefined();
+  await expect(service.run({ action: "connect-route-pair" })).rejects.toThrow();
+  await service.run({ action: "connect-gateway" });
+  expect(state.boundary).toHaveBeenCalledOnce();
+  expect(service.status).toMatchObject({ state: "online", hostname, share: false, viaOnly: false });
+  expect(state.saved?.host).toBe(original?.host);
+  expect(state.saved?.privateKeyPem).toBe(original?.privateKeyPem);
 });
 
 it("binds only to the existing verified gateway and unlinks without stopping it", async () => {

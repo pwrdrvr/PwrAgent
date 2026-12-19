@@ -31,6 +31,7 @@ type Callbacks = Parameters<NonNullable<CarrierConfig["adaptClient"]>>[1];
 type Tunnel = Awaited<ReturnType<FederationServices["openRaw"]>>;
 
 interface Host extends NativeHost {
+  connectBridge?: import("@pwragent/federation/pwf3-transport/connect-bridge").ConnectBridge;
   resources?: ResourceHost["resources"];
   originRoot: string;
   resourceCheckoutProtocol(peer: string, upstream: boolean): 2 | undefined;
@@ -188,7 +189,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   });
   policy.assertApplicationLanesAvailable();
   const native = nativeApplication(host, byPeer);
-  const stopRefresh = carrier.subscribePins?.(native.refresh);
+  const stopRefresh = carrier.subscribePins?.(() => {
+    native.refresh();
+    host.connectBridge?.refresh();
+  });
   const removeRpc = policy.setPwf3RpcDelegate(async (frame, signal, session) => {
     const started = performance.now();
     const { link, navigation } = get(session);
@@ -430,6 +434,12 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       host.connected(connection);
       link.client.startReceiving();
     }
+    host.connectBridge?.peer(session, () => {
+      if (disposed || byPeer.get(peer) !== session || !host.full(peer) || host.routing?.revoked(peer)) return 0;
+      const grants = host.capabilities(peer, upstream);
+      if (!grants?.includes("gateway_relay") || !grants.includes("thread_navigation") || !grants.includes("thread_detail")) return 0;
+      return grants.includes("turn_control") ? 7 : 3;
+    });
     for (const row of inventory()) directory.change(row);
     return client;
   }

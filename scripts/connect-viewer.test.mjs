@@ -1,7 +1,10 @@
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { pack, unpackPacket } from "../packages/federation/src/pwf3-transport/connect-channel";
 import { expect, it, vi } from "vitest";
 import { PWF3_MAGIC, WireErrorCode } from "../packages/shared/src/contracts/pwf3";
 import { inventory, openViewer, tuple } from "../packages/federation/relay/viewer";
+import { ConnectBridge } from "../packages/federation/src/pwf3-transport/connect-bridge";
+import { phoneOptions } from "../packages/federation/src/pwf3-transport/connect-host";
 import { Session, fields } from "../packages/federation/src/pwf3-transport/session";
 import { CollectionRpc } from "../packages/federation/src/pwf3-navigation/rpc";
 import { failure } from "../packages/federation/src/pwf3/cbor";
@@ -303,4 +306,160 @@ it("retains the partial frame across a count-based update", async () => {
     expect(peer.rx.receive(await peer.take())[7]).toBe(6);
     expect(peer.changed).toHaveBeenCalledTimes(61);
   } finally { peer.close(); }
+});
+
+// Real phone/edge, gateway/peer and nested phone/owner sessions. Only
+// the byte pipes, caller pins and the owner's data source are fixtures.
+it("requires both grants and isolates colliding histories on one gateway", async () => {
+  const life = new AbortController();
+  const edge = new ConnectBridge();
+  const pin = (device, scopes) => ({ ...device, id: "device-" + device.key.toString("base64url"), scopes });
+  const gateway = identity(randomUUID());
+  const machine = host => ({ id: host.id, key: host.key.toString("base64url"), label: "Owner",
+    hostname: "example.com", provisioned: true, protocol: 3 });
+  const grant = 7n;
+  const sender = { ...gateway, scopes: grant };
+  const port = target => ({
+    pause() {}, resume() {}, close() {},
+    write(bytes, done) { queueMicrotask(() => { target().receive(bytes); done(); }); },
+  });
+  const scope = { features: 0x120n, profiles: new Map([[1, 1], [13, 1]]), scopes: grant, receiveScopes: grant,
+    now: () => performance.now(), async handle() { throw new Error("Unexpected outer read"); } };
+  const handset = identity("device");
+  const via = (bridge, host, pins, handle) => phoneOptions({
+    identity: host, connected: bridge?.phone, handle, local: { pins }, signal: life.signal,
+  }, pins);
+  let forward = false;
+  const outer = via(edge, gateway, () => [pin(handset, 7n)], scope.handle);
+  edge.activate({ owner: outer, offer: () => undefined, forward: () => forward }, life.signal);
+  const targets = ["First", "Second"].map((label, index) => {
+    const bridge = new ConnectBridge();
+    const host = identity(randomUUID()), device = identity("device");
+    const receiver = { ...host, scopes: grant };
+    const peer = new Session(port(() => source), {
+      ...scope, identity: receiver, pins: () => [sender], ready: session => bridge.peer(session, () => 7),
+    });
+    const source = new Session(port(() => peer), {
+      ...scope, identity: sender, pins: () => [receiver], ready: session => edge.peer(session, () => 7),
+    }, receiver);
+    let approved = true;
+    let offered = true;
+    const calls = [];
+    const owner = via(undefined, host, () => approved ? [pin(device, index ? 3n : 7n)] : [],
+      async (frame, signal, session) => {
+        if (frame.lane !== 2) return;
+        calls.push(session.peer);
+        const items = Array.from({ length: 3 }, (_, n) => tuple(String(n), "assistant", label.repeat(4800), "local", 0));
+        session.send({ ...frame, frameType: 2, payload: fields(tuple([tuple(label, items)], undefined, undefined, tuple(1, 0))) });
+      });
+    bridge.activate({ owner, offer: () => offered ? { id: host.id, key: machine(host).key, label, grant: 7 } : undefined,
+      forward: () => false }, life.signal);
+    life.signal.addEventListener("abort", () => { peer.close(); source.close(); });
+    return { device, host, calls, withdraw() { offered = false; bridge.refresh(); },
+      revoke() { approved = false; bridge.refresh(); } };
+  });
+  const socket = Object.assign(new EventTarget(), {
+    protocol: "pwragent-fed.v3", bufferedAmount: 0, close() { session.close(); },
+    send(bytes) { session.receive(Buffer.from(bytes)); },
+  });
+  const session = new Session({
+    write(bytes, done) {
+      socket.dispatchEvent(new MessageEvent("message", { data: Uint8Array.from(bytes).buffer }));
+      done();
+    },
+    pause() {}, resume() {}, close() { socket.dispatchEvent(new Event("close")); },
+  }, outer);
+  const connect = (host, device, socket, onOffers) => openViewer(machine(host), {
+    socket, key: device.key, sign: async bytes => device.sign(bytes), onOffers,
+  }, life.signal, () => {}, () => {});
+  const directory = vi.fn();
+  const history = viewer => viewer.read("thread.history", tuple(tuple("same", "codex"), 10));
+  try {
+    const gatewayViewer = await connect(gateway, handset, socket, directory);
+    await vi.waitFor(() => expect(directory).toHaveBeenCalled(), { interval: 1 });
+    expect(gatewayViewer.offers).toEqual([]);
+    forward = true;
+    edge.refresh();
+    await vi.waitFor(() => expect(gatewayViewer.offers).toHaveLength(2), { interval: 1 });
+    const open = async (target, device = target.device) =>
+      connect(target.host, device, await gatewayViewer.openOwner(machine(target.host)));
+    await expect(open(targets[0], handset)).rejects.toThrow();
+    const [first, second] = await Promise.all(targets.map(target => open(target)));
+    expect([first.scopes, second.scopes]).toEqual([7, 3]);
+    const pages = await Promise.all([history(first), history(second)]);
+    expect(pages.map(page => page.get(1)[0].get(1))).toEqual(["First", "Second"]);
+    for (const target of targets) expect(target.calls).toEqual([pin(target.device, 0n).id]);
+    targets[0].revoke();
+    await vi.waitFor(() => expect(first.scopes).toBe(0), { interval: 1 });
+    expect((await history(second)).get(1)[0].get(1)).toBe("Second");
+    targets[1].withdraw();
+    await vi.waitFor(() => expect(second.scopes).toBe(0), { interval: 1 });
+    expect(gatewayViewer.scopes).toBe(7);
+  } finally { life.abort(); }
+});
+
+// A single clock step delivers one authenticated packet or a policy change.
+// The oracle tracks only the live binding for an owner, never the gateway's
+// rewritten channel number. A delayed reply must reach that binding or none.
+it.each([2, 4, 8])("bounds forwarded work with %i owners across withdrawal and late delivery", size => {
+  const bridge = new ConnectBridge();
+  const life = new AbortController();
+  let forward = true;
+  bridge.activate({ forward: () => forward, offer: () => undefined }, life.signal);
+  const link = () => {
+    const abort = new AbortController();
+    const writes = [];
+    let receive;
+    return {
+      session: {
+        signal: abort.signal, profiles: new Map([[13, 1]]), receiveScopes: 7n, peerReceiveScopes: 7n,
+        bindConnect(handler) { receive = handler; },
+        send(frame) { writes.push(unpackPacket(frame.payload)); },
+      },
+      writes,
+      emit(value) { receive({ payload: pack(value) }); },
+    };
+  };
+  const phone = link();
+  const owners = Array.from({ length: size }, (_, i) => {
+    const peer = link();
+    bridge.peer(peer.session, () => 7);
+    const id = "12345678-1234-4234-8234-" + String(i).padStart(12, "0");
+    const offer = { id, key: "a".repeat(43), grant: 7, label: "Machine " + i };
+    peer.emit({ kind: 1, offers: [offer] });
+    return { ...peer, offer };
+  });
+  bridge.phone(phone.session);
+  expect(phone.writes.at(-1).offers).toHaveLength(size);
+  let next = 0;
+  function open(peer) {
+    const { id, key } = peer.offer;
+    phone.emit({ kind: 2, id, key, channel: ++next, grant: 7 });
+    expect(peer.writes.at(-1).kind).toBe(2);
+    return { from: peer.writes.at(-1).channel, to: next };
+  }
+  const routes = owners.map(open);
+  const reply = (peer, channel) => peer.emit({ kind: 5, channel, bytes: Uint8Array.of(1), more: false });
+  for (const [i, peer] of owners.entries()) {
+    reply(peer, routes[i].from);
+    expect(phone.writes.at(-1)).toMatchObject({ kind: 5, channel: routes[i].to });
+  }
+  expect(owners.reduce((n, peer) => n + peer.writes.length, 0)).toBe(size);
+  expect(phone.writes).toHaveLength(size + 1);
+  const first = owners[0];
+  first.emit({ kind: 1, offers: [] });
+  first.emit({ kind: 1, offers: [first.offer] });
+  const replacement = open(first);
+  const baseline = phone.writes.length;
+  reply(first, routes[0].from);
+  expect(phone.writes).toHaveLength(baseline);
+  reply(first, replacement.from);
+  expect(phone.writes.at(-1)).toMatchObject({ kind: 5, channel: replacement.to });
+  forward = false;
+  bridge.refresh();
+  const retired = phone.writes.length;
+  for (const [i, peer] of owners.entries()) reply(peer, i ? routes[i].from : replacement.from);
+  expect(phone.writes).toHaveLength(retired);
+  expect(phone.writes.at(-1).offers).toEqual([]);
+  life.abort();
 });

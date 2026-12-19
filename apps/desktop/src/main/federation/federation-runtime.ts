@@ -14,6 +14,7 @@ import type {
   GetFederationTelemetryToolArgs,
 } from "@pwragent/shared/contracts/federation-tools";
 import { Pwf3ObservabilityHub, pwf3WireErrorName } from "./pwf3-observability";
+import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "./pwf3-desktop-engine";
 import { migrationMethod, migrationProof, restoreGatewayMigration, verifyMigration, type GatewayMigration } from "./pwf3-migration";
 import { gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from "./pwf3-production-policy";
@@ -3036,6 +3037,8 @@ export class DesktopFederationRuntime {
       await this.cloudflareGateway.start();
     }
   }
+
+  readonly connectBridge = new ConnectBridge();
 
   connectGateway(listenPort: number) {
     if (this.stopping || this.loopbackListenPort() !== listenPort
@@ -6593,6 +6596,7 @@ export class DesktopFederationRuntime {
             },
           };
           this.application = bindDesktopEngine(this.pwf3Policy, carrier, {
+            connectBridge: this.connectBridge,
             routing: {
               local: localInstanceId,
               revoked: id => this.isPeerLocallyRevoked(id),
@@ -9212,7 +9216,10 @@ export class DesktopFederationRuntime {
 
     // A sole gateway receives no broadcast of its own withdrawal. Retire
     // grants against the complete snapshot before publishing any changes.
-    if (nativeGrantsChanged) this.application?.refreshNative();
+    if (nativeGrantsChanged) {
+      this.application?.refreshNative();
+      this.connectBridge.refresh();
+    }
 
     // Publish only after the complete snapshot is installed. Status listeners
     // synchronously read visiblePeers() (the application menu is one of them),

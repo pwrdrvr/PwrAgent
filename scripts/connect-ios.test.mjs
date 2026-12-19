@@ -35,7 +35,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function phone({ device = "AA", extra = [], label = "Owner", navigation = 3, page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
+async function phone({ device = "AA", extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
@@ -44,10 +44,10 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
   vi.stubGlobal("document", window.document);
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const host = { id: "owner", hostname: "test.example.com", label, key: "AAAA", team: "team", device };
-  const calls = [], failures = new Map();
+  const opened = [], failures = new Map();
   const hosts = multiple ? [host, { ...host, label: "Office", key: "BBBB", id: "office" }] : [host];
   hosts.push(...extra.map(entry => ({ ...host, ...entry })));
-  const reads = [];
+  const reads = [], calls = [];
   const changes = new Map();
   let active, downgrade;
   let opens = 0;
@@ -59,7 +59,7 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
     if (action === "writeLocal") local.set(slot, data);
     if (action === "write" && data === "") pending = undefined;
     if (action === "public") return device;
-    if (action === "open") return "ready";
+    if (action === "open") { opened.push(slot); return "ready"; }
     if (action === "read" && failVault) {
       failVault = false;
       throw new Error("Locked during connect");
@@ -75,7 +75,7 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
       grantReduced(scopes, offline);
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
-    return active = { navigation, close: () => identity.socket.close(), scopes: _host.id === "office" ? 3 : 7, read: async (method, args) => {
+    return active = { navigation, offers, openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === "office" ? 3 : 7, read: async (method, args) => {
       const exact = method === "collection.read" && args.get(2).get(1) === "exact";
       const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
       calls.push([_host.id, method, target.get(1), target.get(2)]);
@@ -115,8 +115,52 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
   await tick();
   const main = document.getElementById("main");
   await tick();
-  return { main, tick, reads, calls, downgrade: scopes => downgrade(scopes), disconnect: id => failures.get(id)(), invalidate: (id = "owner") => changes.get(id)(), opens: () => opens };
+  return { main, tick, reads, calls, opened, downgrade: scopes => downgrade(scopes), disconnect: id => failures.get(id)(), invalidate: (id = "owner") => changes.get(id)(), opens: () => opens };
 }
+
+it.each([1, 2, 4])("uses one gateway socket for %i independently paired owners with colliding IDs", async count => {
+  const extra = Array.from({ length: count }, (_, i) => ({
+    id: "target-" + i, label: "Target " + i, key: "target-key-" + i, via: "owner", hostname: "", team: "",
+  }));
+  const { main, calls, opened } = await phone({ extra, offers: extra, width: 1 });
+  expect(main.querySelectorAll(".thread")).toHaveLength(count + 1);
+  expect(calls.map(([id]) => id).sort()).toEqual(["owner", ...extra.map(host => host.id)]);
+  expect(opened).toEqual(["owner"]);
+});
+
+it("reopens the selected thread through its paired backup after losing the direct path", async () => {
+  const target = { id: "target", key: "BBBB", via: "owner", label: "Target" };
+  const { main, calls, opened, disconnect, tick } = await phone({ extra: [target], offers: [target], width: 1 });
+  const row = Array.from(main.querySelectorAll(".thread")).find(node => JSON.parse(node.dataset.key)[0] === target.id);
+  row.click();
+  await tick();
+  expect(opened.at(-1)).toBe(target.id);
+  disconnect(target.id);
+  await tick(2200);
+  expect(opened.at(-1)).toBe("owner");
+  expect(calls.filter(([, method]) => method === "thread.history").map(([id]) => id)).toEqual([target.id, target.id]);
+});
+
+it("returns to the direct dashboard path when its backup disappears", async () => {
+  const target = { id: "target", key: "BBBB", via: "owner", label: "Target" };
+  const offers = [target];
+  const { calls, opened, disconnect, tick } = await phone({ extra: [target], offers, width: 1 });
+  disconnect(target.id);
+  await tick();
+  expect(opened.filter(id => id === target.id)).toHaveLength(1);
+  expect(calls.filter(([id]) => id === target.id)).toHaveLength(2);
+  offers.length = 0;
+  disconnect(target.id);
+  await tick(2100);
+  expect(opened.filter(id => id === target.id)).toHaveLength(2);
+  expect(calls.filter(([id]) => id === target.id)).toHaveLength(3);
+});
+
+it("never connects to a routed owner when the gateway withdraws its offer", async () => {
+  const { calls, opened } = await phone({ extra: [{ id: "target", via: "owner", hostname: "", team: "" }] });
+  expect(calls.map(([id]) => id)).toEqual(["owner"]);
+  expect(opened).toEqual(["owner"]);
+});
 
 it.each(["threads", "transcript"])("mounts each distinct row once while paging %s", async view => {
   const { main, tick } = await phone();

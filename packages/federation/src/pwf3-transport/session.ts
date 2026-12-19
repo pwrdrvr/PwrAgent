@@ -119,6 +119,7 @@ function isPublication({ lane, frameType }: Pwf3Frame) {
 }
 
 function dataScope({ lane, frameType }: Pwf3Frame) {
+  if (lane === 4 && frameType === Pwf3FrameType.RealtimeIo.CONNECT) return 0n;
   if (lane === 4) return frameType <= 2 || frameType === 6 ? 64n : 128n;
   if (lane === 5) return blobScope;
   return lane === 3 || (lane === 1 && frameType === 8) ? 1n : 0n;
@@ -222,6 +223,15 @@ export class Session {
       this.send(control(3, this.ping));
     }, 20000);
     if (this.client) port.write(crypto.encodeClientInit(this.client.init), () => {});
+  }
+
+  private connectFrame?: (frame: Pwf3Frame) => void;
+  private connectNarrowed?: () => void;
+
+  bindConnect(receive: (frame: Pwf3Frame) => void, narrowed: () => void) {
+    if (!this.profiles?.has(Profile.CONNECT) || this.connectFrame) throw protocol;
+    this.connectFrame = receive;
+    this.connectNarrowed = narrowed;
   }
 
   get signal() { return this.lifetime.signal; }
@@ -346,6 +356,7 @@ export class Session {
     this.mux.discardRevoked(lost, local, transfer);
     if (!transfer) this.mux.discardRevoked(lost << reverseMaskShift);
     this.subscriptions.revoke(local, lost);
+    this.connectNarrowed?.();
     const tasks = transfer ? this.dataTasks : this.reverseTasks;
     for (const [scope, task] of tasks) {
       if (scope & lost) {
@@ -416,7 +427,7 @@ export class Session {
       const common = new Map<number, number>();
       for (const [id, version] of init.profiles) {
         const local = profiles.get(id);
-        if (local && id <= Profile.RESOURCE_CHECKOUTS) common.set(id, Math.min(local, version));
+        if (local && id <= Profile.CONNECT) common.set(id, Math.min(local, version));
       }
       this.selected = features & init.features & 511n;
       this.server = crypto.respond(identity, init, {
@@ -568,7 +579,9 @@ export class Session {
       if (!this.remoteRole && frame.lane !== 1) throw protocol;
       let required = dataScope(frame);
       let lifetime: AbortSignal | undefined;
-      if (frame.lane === 4 && (!this.realtimeAllowed(required)
+      if (frame.lane === 4 && frame.frameType === Pwf3FrameType.RealtimeIo.CONNECT) {
+        if (!this.connectFrame || frame.streamId !== 1) throw protocol;
+      } else if (frame.lane === 4 && (!this.realtimeAllowed(required)
         || this.streamSignal(required, frame.streamId).aborted)) return complete?.(false);
       if (frame.lane === 3) {
         const map = body(frame);
@@ -963,6 +976,10 @@ export class Session {
   private async dispatch(frame: Pwf3Frame) {
     const { lane, streamId, frameType } = frame;
     if (lane !== 2) {
+      if (lane === 4 && frameType === Pwf3FrameType.RealtimeIo.CONNECT) {
+        if (!this.connectFrame || streamId !== 1 || frame.route || frame.flags) throw protocol;
+        return this.connectFrame(frame);
+      }
       const scope = dataScope(frame);
       if (lane === 5) {
         const binding = this.bulk.get(streamId);
