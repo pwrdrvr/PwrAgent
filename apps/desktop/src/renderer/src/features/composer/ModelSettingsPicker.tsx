@@ -209,6 +209,11 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
   const [placement, setPlacement] = useState<ModelSettingsPanelPlacement>();
   const [view, setView] = useState<"recent" | "editor">("editor");
   const [abovePlacement, setAbovePlacement] = useState<{ offset: number; rise: number; maxHeight: number }>();
+  // The placements last set. Placing runs after every commit; a state
+  // update with an equal value still re-runs this component once before
+  // React bails out, so an unchanged placement sets nothing.
+  const placementRef = useRef<ModelSettingsPanelPlacement>(undefined);
+  const abovePlacementRef = useRef<{ offset: number; rise: number; maxHeight: number }>(undefined);
   // Where the panel opened: the pill's left edge and the panel's foot.
   // Cleared when it closes.
   const anchorRef = useRef<{ left: number; foot: number }>(undefined);
@@ -296,10 +301,10 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
         viewportHeight: window.innerHeight,
         prefer: "below",
       });
-      setPlacement((current) => current
-        && current.left === next.left && current.top === next.top && current.maxHeight === next.maxHeight
-        ? current
-        : next);
+      const current = placementRef.current;
+      if (current && current.left === next.left && current.top === next.top && current.maxHeight === next.maxHeight) return;
+      placementRef.current = next;
+      setPlacement(next);
       return;
     }
     // Above the composer: it opens in line with the pill, over the toolbar's
@@ -321,10 +326,10 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
     // The panel hangs from the pill's top edge; this is how far above it.
     const rise = Math.round(trigger.top - foot);
     const maxHeight = Math.max(160, Math.floor(foot - 8));
-    setAbovePlacement((current) => current
-      && current.offset === offset && current.rise === rise && current.maxHeight === maxHeight
-      ? current
-      : { offset, rise, maxHeight });
+    const current = abovePlacementRef.current;
+    if (current && current.offset === offset && current.rise === rise && current.maxHeight === maxHeight) return;
+    abovePlacementRef.current = { offset, rise, maxHeight };
+    setAbovePlacement(abovePlacementRef.current);
   }, [portalled, width]);
 
   useLayoutEffect(() => {
