@@ -1,0 +1,203 @@
+import { createHash, randomBytes } from "node:crypto";
+import type { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
+import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import { encodeCollectionPage } from "@pwragent/federation/pwf3/budget-encoder";
+import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
+import { record, seq, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import {
+  Pwf3PeerRole, Pwf3ProfileId as Profile, WireErrorCode as E,
+  type CollectionRead, type CollectionResponse, type DetCbor, type Pwf3IpcResult,
+} from "@pwragent/shared/contracts/pwf3";
+
+export interface DashboardGateway {
+  local(): string;
+  owners: ConnectBridge["summaryOwners"];
+}
+
+type Result = Pwf3IpcResult<CollectionResponse>;
+type Page = Extract<CollectionResponse, { kind: "Page" }>;
+type Readers = NonNullable<ReturnType<DashboardGateway["owners"]>>;
+type Position = { cursor?: Uint8Array; offset: number };
+type Checkpoint = {
+  token: Buffer;
+  grants: bigint;
+  timer: NodeJS.Timeout;
+  expires: number;
+  owners: Readers;
+  rev: Buffer;
+  positions: Map<string, Position>;
+};
+type Candidate = { owner: string; row: DetCbor; time: bigint; backend: string; id: string };
+
+function compare(a: Candidate, b: Candidate) {
+  if (a.time !== b.time) return a.time > b.time ? -1 : 1;
+  if (a.owner !== b.owner) return a.owner < b.owner ? -1 : 1;
+  if (a.backend !== b.backend) return a.backend < b.backend ? -1 : 1;
+  return a.id === b.id ? 0 : a.id < b.id ? -1 : 1;
+}
+
+function candidate(owner: string, row: DetCbor): Candidate {
+  const fields = record(row);
+  return { owner, row, time: seq(fields.get(8) ?? 0), backend: string(fields.get(17)), id: string(fields.get(1)) };
+}
+
+function sameLinks(a: Readers, b: Readers | undefined) {
+  if (!b || a.size !== b.size) return false;
+  for (const [id, reader] of a) if (reader !== b.get(id)) return false;
+  return true;
+}
+
+function allowed(phone: Session) {
+  phone.refresh();
+  return phone.authenticatedConnectIngress && phone.peerRole === Pwf3PeerRole.client
+    && (phone.profiles?.get(Profile.NAVIGATION) ?? 0) >= 3 && (phone.profiles?.get(Profile.CONNECT) ?? 0) >= 2
+    && (phone.receiveScopes & 3n) === 3n;
+}
+
+// Only retain the position in each owner's stable page. A continuation
+// must revalidate the owners before any summary can be delivered again.
+export class ConnectDashboard {
+  private readonly checkpoints = new Map<Session, Checkpoint>();
+  private busy = false;
+
+  constructor(private readonly gateway: DashboardGateway,
+    private readonly local: (phone: Session, cursor: Uint8Array | undefined, signal: AbortSignal) => Promise<Result>) {}
+
+  close(phone: Session) {
+    clearTimeout(this.checkpoints.get(phone)?.timer);
+    this.checkpoints.delete(phone);
+  }
+
+  async read(phone: Session, request: CollectionRead, signal: AbortSignal, capture: (bytes: Uint8Array) => void): Promise<Result> {
+    if (!allowed(phone)) return failure(E.ERR_SCOPE_DENIED);
+    if (this.busy) return failure(E.ERR_OVERLOADED_BUSY);
+    const grants = phone.receiveScopes;
+    const local = this.gateway.local();
+    const owners = this.gateway.owners(phone);
+    if (!owners || !local || owners.has(local)) return failure(E.ERR_SCOPE_DENIED);
+    const prior = request.cursor ? this.checkpoints.get(phone) : undefined;
+    if (request.cursor && (!prior || prior.grants !== grants || prior.expires <= performance.now() || !prior.token.equals(request.cursor)
+      || !sameLinks(prior.owners, owners) || !prior.positions.has(local))) return failure(E.ERR_CURSOR_EXPIRED);
+    const ids = [local, ...owners.keys()];
+    const results = new Map<string, Result>();
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), 4500);
+    const upstream = AbortSignal.any([deadline.signal, signal]);
+    let next = 0;
+    const worker = async () => {
+      while (next < ids.length && !upstream.aborted && allowed(phone)) {
+        const i = next++;
+        const id = ids[i]!;
+        const cursor = prior?.positions.get(id)?.cursor;
+        try {
+          results.set(id, id === local ? await this.local(phone, cursor, upstream)
+            : await owners.get(id)!(phone, 50, cursor, upstream));
+        } catch {
+          results.set(id, failure(deadline.signal.aborted ? E.ERR_DEADLINE_EXCEEDED : E.ERR_INTERNAL));
+        }
+      }
+    };
+    this.busy = true;
+    try {
+      await Promise.all(Array.from({ length: Math.min(4, ids.length) }, worker));
+      signal.throwIfAborted();
+      if (!allowed(phone) || grants !== phone.receiveScopes || local !== this.gateway.local() || !sameLinks(owners, this.gateway.owners(phone))) {
+        this.close(phone);
+        return failure(E.ERR_SCOPE_DENIED);
+      }
+      if (prior && (prior.expires <= performance.now() || this.checkpoints.get(phone) !== prior)) {
+        return failure(E.ERR_CURSOR_EXPIRED);
+      }
+      const pages = new Map<string, Page>();
+      let partial = false;
+      for (const id of ids.sort()) {
+        const result = results.get(id) ?? failure(E.ERR_DEADLINE_EXCEEDED);
+        if (!result.ok) {
+          if (id === local) return result;
+          if (result.error.code === E.ERR_CURSOR_EXPIRED) return failure(E.ERR_CURSOR_EXPIRED);
+          // No owner identity or count before a successful authorization.
+          const code = result.error.code;
+          if (code !== E.ERR_SCOPE_DENIED && code !== E.ERR_AUTH_FAILED && code !== E.ERR_PEER_REVOKED) partial = true;
+          continue;
+        }
+        if (result.value.kind !== "Page") return failure(E.ERR_INVALID_REQUEST);
+        pages.set(id, result.value);
+      }
+      return this.merge(phone, owners, local, pages, partial, request.page_limit ?? 50, prior, capture);
+    } finally {
+      clearTimeout(timer);
+      this.busy = false;
+    }
+  }
+
+  private merge(phone: Session, owners: Readers, local: string, pages: Map<string, Page>, partial: boolean,
+    limit: number, prior: Checkpoint | undefined, capture: (bytes: Uint8Array) => void): Result {
+    const coverage: DetCbor[] = [];
+    const digest = createHash("sha256");
+    const positions = new Map<string, Position>();
+    const rows: Candidate[] = [];
+    let boundary: Candidate | undefined;
+    for (const [id, page] of pages) {
+      const state = (partial && id === local) || record(page.metadata).get(1) !== "complete" ? "catching-up" : "included";
+      coverage.push(tuple(id, state));
+      digest.update(encodeCbor([id, state, page.collection_rev]));
+      const position = { ...prior?.positions.get(id), offset: prior?.positions.get(id)?.offset ?? 0 };
+      positions.set(id, position);
+      if (position.offset > page.items.length) return failure(E.ERR_CURSOR_EXPIRED);
+      let last: Candidate | undefined;
+      for (const item of page.items.slice(position.offset)) {
+        const row = candidate(id, item);
+        if (last && compare(last, row) >= 0) return failure(E.ERR_INVALID_REQUEST);
+        rows.push(row);
+        last = row;
+      }
+      // Never emit a lower-ranked row when the next unseen owner page
+      // might precede it. This also handles a byte-truncated upstream page.
+      if (page.next_cursor) {
+        if (!last) return failure(E.ERR_INVALID_REQUEST);
+        if (!boundary || compare(last, boundary) < 0) boundary = last;
+      }
+    }
+    const rev = digest.digest();
+    if (prior && !prior.rev.equals(rev)) return failure(E.ERR_CURSOR_EXPIRED);
+    rows.sort(compare);
+    const safe = boundary ? rows.indexOf(boundary) + 1 : rows.length;
+    const items = rows.slice(0, Math.min(safe, limit)).map(item => tuple(item.owner, item.row));
+    let page!: Page;
+    const token = randomBytes(32);
+    const metadata = tuple(coverage, 90);
+    const encoded = encodeCollectionPage(items, count => {
+      items.length = count;
+      for (const { owner } of rows.slice(0, count)) positions.get(owner)!.offset++;
+      let more = false;
+      for (const [owner, position] of positions) {
+        const source = pages.get(owner)!;
+        if (position.offset < source.items.length) more = true;
+        else if (source.next_cursor) {
+          position.cursor = Buffer.from(source.next_cursor);
+          position.offset = 0;
+          more = true;
+        }
+      }
+      const range = createHash("sha256").update(rev);
+      for (const { owner, backend, id } of rows.slice(0, count)) range.update(encodeCbor([owner, backend, id]));
+      page = {
+        kind: "Page", items, metadata, collection_rev: rev,
+        resume_epoch: rev.readBigUInt64BE(), resume_seq: 0n, range_rev: range.digest(),
+        baseline_token: randomBytes(16), next_cursor: more ? token : undefined,
+      };
+      return page;
+    }, limit, metadata);
+    if (!encoded.ok) return encoded;
+    this.close(phone);
+    if (page.next_cursor) {
+      if (this.checkpoints.size >= 8) this.close(this.checkpoints.keys().next().value!);
+      const timer = setTimeout(() => {
+        if (this.checkpoints.get(phone)?.token === token) this.close(phone);
+      }, 90000).unref();
+      this.checkpoints.set(phone, { token, grants: phone.receiveScopes, owners, rev, positions, expires: performance.now() + 90000, timer });
+    }
+    capture(encoded.value.bytes);
+    return { ok: true, value: page };
+  }
+}

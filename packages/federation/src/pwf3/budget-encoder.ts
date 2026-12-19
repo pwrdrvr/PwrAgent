@@ -4,8 +4,7 @@ import {
 } from "@pwragent/shared/contracts/pwf3";
 import { CborSizeError, check, decodeCbor, encodeCbor, encodePageRow, encodeStringTable, failure } from "./cbor";
 
-const headroom = 4096;
-const available = 256 * 1024 - headroom;
+const headerBudget = 4096;
 type Page = Extract<CollectionResponse, { kind: "Page" }>;
 type Metadata = Omit<Page, "items" | "kind">;
 
@@ -23,8 +22,20 @@ export function encodeCollectionPage(
   items: Iterable<DetCbor>,
   finalize: (count: number) => Metadata,
   limit = 50,
+  fixedMetadata?: DetCbor,
 ): Pwf3IpcResult<{ bytes: Buffer; count: number }> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) return failure(WireErrorCode.ERR_INVALID_REQUEST);
+  // A dashboard can have more than 4 KiB of coverage alone. Encode its
+  // fixed projection metadata once, before consuming any rows.
+  let reserved: Buffer | undefined;
+  try {
+    if (fixedMetadata !== undefined) reserved = encodeCbor(fixedMetadata);
+  } catch (error) {
+    return failure(error instanceof CborSizeError ? WireErrorCode.ERR_FRAME_TOO_LARGE : WireErrorCode.ERR_INVALID_REQUEST);
+  }
+  const headroom = headerBudget + (reserved?.length ?? 0);
+  const available = 256 * 1024 - headroom;
+  if (available < 0) return failure(WireErrorCode.ERR_FRAME_TOO_LARGE);
   const rows: Buffer[] = [];
   let running = 0;
   for (const item of items) {
@@ -65,7 +76,8 @@ export function encodeCollectionPage(
       check(validTotalHint(meta.total_hint));
       suffix.push(encodeCbor(8), encodeCbor(meta.total_hint));
     }
-    const metadata = meta.metadata === undefined ? [] : [encodeCbor(10), encodeCbor(meta.metadata)];
+    if (reserved) check(meta.metadata === fixedMetadata);
+    const metadata = meta.metadata === undefined ? [] : [encodeCbor(10), reserved ?? encodeCbor(meta.metadata)];
     // The map header and the string-table key each take one byte.
     const overhead = [...prefix, ...suffix, ...metadata].reduce((sum, part) => sum + part.length, PWF3_HEADER_BYTES + 1);
     if (overhead > headroom) return failure(WireErrorCode.ERR_FRAME_TOO_LARGE);

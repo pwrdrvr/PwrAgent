@@ -2,7 +2,8 @@ import { remainingBudget, StreamRelay, validPath } from "./pwf3-stream-relay";
 import { denied } from "@pwragent/federation/pwf3-navigation/policy";
 import type { RelayDescribe } from "./pwf3-describe-rpc";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
-import { registeredProjection, type CollectionRoute, type RelayRead } from "@pwragent/federation/pwf3-navigation/rpc";
+import { ownerSummaries } from "./connect-inventory";
+import { connectOwnerRead, registeredProjection, type CollectionRoute, type RelayRead } from "@pwragent/federation/pwf3-navigation/rpc";
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
 import { resize, tcpClose, tcpOpen, writeRealtime } from "@pwragent/federation/pwf3-streams/realtime-io";
@@ -358,6 +359,16 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     class ApplicationCollections extends LiveCollections {
       override async forRead(request: CollectionRead, signal: AbortSignal) {
         const { collection_id: id, scope_params: thread } = request;
+        if (connectOwnerRead(request)) {
+          requireCapability("gateway_relay");
+          requireCapability("thread_detail");
+          const index = await providers.index(signal);
+          signal.throwIfAborted();
+          requireCapability("gateway_relay");
+          requireCapability("thread_detail");
+          const snapshot = ownerSummaries(index);
+          return { ...this.sources, [Pwf3CollectionId.THREAD_LIST]: () => snapshot };
+        }
         if (!registeredProjection(request) || (id !== Pwf3CollectionId.THREAD_TODOS
           && id !== Pwf3CollectionId.THREAD_DEPENDENCIES)) return super.forRead(request, signal);
         const sources = id === Pwf3CollectionId.THREAD_DEPENDENCIES
@@ -406,8 +417,14 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       if (!host.full(sourceInstanceId) || host.routing?.revoked(sourceInstanceId)) return false;
       return Boolean(host.routing?.source(sourceInstanceId, peer)?.includes("turn_control"));
     };
+    const connectGrant = () => {
+      if (disposed || byPeer.get(peer) !== session || !host.full(peer) || host.routing?.revoked(peer)) return 0;
+      const grants = host.capabilities(peer, upstream);
+      if (!grants?.includes("gateway_relay") || !grants.includes("thread_navigation") || !grants.includes("thread_detail")) return 0;
+      return grants.includes("turn_control") ? 7 : 3;
+    };
     const navigation = new Pwf3NavigationBridge(session, getDesktopNavigationQueryPool(), owner,
-      () => session.allocateRpcId(), directory, fullThreadAccess);
+      () => session.allocateRpcId(), directory, fullThreadAccess, connectGrant);
     sessions.set(session, { revisions: new CollectionRevisions(), viewers: new Map(), link, navigation, directory,
       tunnels: new Map(), terminals: new Map(),
       outputs: new Map(), viewerStreams: new Map(), ownerStreams: new Map(),
@@ -434,12 +451,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       host.connected(connection);
       link.client.startReceiving();
     }
-    host.connectBridge?.peer(session, () => {
-      if (disposed || byPeer.get(peer) !== session || !host.full(peer) || host.routing?.revoked(peer)) return 0;
-      const grants = host.capabilities(peer, upstream);
-      if (!grants?.includes("gateway_relay") || !grants.includes("thread_navigation") || !grants.includes("thread_detail")) return 0;
-      return grants.includes("turn_control") ? 7 : 3;
-    });
+    host.connectBridge?.peer(session, connectGrant, (phone, limit, cursor, signal) =>
+      navigation.readConnect(phone, limit, cursor, signal));
     for (const row of inventory()) directory.change(row);
     return client;
   }

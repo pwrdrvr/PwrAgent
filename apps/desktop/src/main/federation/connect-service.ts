@@ -354,6 +354,10 @@ class ManagedConnect {
     let name = ownerName();
     const reads = new ConnectReads({
       ownerName,
+      gateway: {
+        local: () => runtime.localFederationInstanceId(),
+        owners: phone => runtime.connectBridge.summaryOwners(phone),
+      },
       canonicalReview: async (pr, signal) => {
         // The overlay owns membership. Consult the status registry without
         // triggering checkout discovery or any additional forge work.

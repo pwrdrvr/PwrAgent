@@ -1,4 +1,6 @@
-import { Pwf3FrameType, Pwf3ProfileId } from "@pwragent/shared/contracts/pwf3";
+import {
+  Pwf3CoreFeature, Pwf3FrameType, Pwf3PeerRole, Pwf3ProfileId, type Pwf3IpcResult, type CollectionResponse,
+} from "@pwragent/shared/contracts/pwf3";
 import type { Pwf3Frame } from "../pwf3/codec";
 import { assemble, pack, unpackPacket, writeRecord, type Offer, type Packet } from "./connect-channel";
 import { Session, type Options } from "./session";
@@ -8,7 +10,11 @@ type Local = {
   owner: Options;
   forward(peer: string): boolean;
 };
+type SummaryReader = (phone: Session, limit: number, cursor: Uint8Array | undefined,
+  signal: AbortSignal) => Promise<Pwf3IpcResult<CollectionResponse>>;
+
 type Link = {
+  summaries?: SummaryReader;
   session: Session;
   grant(): number;
   offered?: Offer;
@@ -64,14 +70,32 @@ export class ConnectBridge {
     this.bind(session, this.phones, () => this.local?.forward(session.peer!) ? Number(session.receiveScopes & 7n) : 0);
   };
 
-  peer(session: Session, policy: () => number) {
-    this.bind(session, this.peers, () => policy() & Number(session.receiveScopes & session.peerReceiveScopes & 7n));
+  peer(session: Session, policy: () => number, summaries?: SummaryReader) {
+    this.bind(session, this.peers, () => policy() & Number(session.receiveScopes & session.peerReceiveScopes & 7n), summaries);
   }
 
-  private bind(session: Session, links: Set<Link>, policy: () => number) {
+  // Federation summaries use the authenticated peer link. Private offers
+  // and the forwarding flag are exclusively for opaque Lane 4 circuits.
+  summaryOwners(phone: Session) {
+    const owners = new Map<string, SummaryReader>();
+    if (!phone.authenticatedConnectIngress || ![...this.phones].some(link => link.session === phone)) return;
+    for (const link of this.peers) {
+      const { peer: id, profiles, features, role, peerRole } = link.session;
+      if (!id || !link.summaries || (profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 2
+        || !profiles?.get(Pwf3ProfileId.NAVIGATION) || !(features & Pwf3CoreFeature.CORE_NATIVE)
+        || (role !== Pwf3PeerRole.gateway && role !== Pwf3PeerRole.dual)
+        || (peerRole !== Pwf3PeerRole.owner && peerRole !== Pwf3PeerRole.dual)
+        || (link.grant() & 3) !== 3) continue;
+      if (owners.has(id) || owners.size >= 31) return;
+      owners.set(id, link.summaries);
+    }
+    return owners;
+  }
+
+  private bind(session: Session, links: Set<Link>, policy: () => number, summaries?: SummaryReader) {
     if (!session.profiles?.has(Pwf3ProfileId.CONNECT) || session.signal.aborted) return;
     const link: Link = {
-      session, next: 0, received: 0, incoming: new Map(), outgoing: new Map(),
+      session, summaries, next: 0, received: 0, incoming: new Map(), outgoing: new Map(),
       grant: () => session.signal.aborted ? 0 : policy(),
     };
     links.add(link);
