@@ -145,6 +145,83 @@ function snapshotOf(threads: NavigationThreadSummary[]): NavigationSnapshot {
   } as unknown as NavigationSnapshot;
 }
 
+async function replayWorkingStateNotices(scheduler: fc.Scheduler, mounts: number, unrelated: number,
+  newer: "unrelated" | "working-state" | "membership") {
+  const clock = createVirtualClock(1_700_000_000_000);
+  const timers = new VirtualTimerDriver(clock.now);
+  let reads = 0;
+  let pathVisits = 0;
+  let path = "/mounted/0";
+  let observation = 1;
+  const pins = Array.from({ length: mounts }, (_, i) => makePin(PEER_ID, `mount-${i}`));
+  const cache = new RemoteThreadSummaryCache({
+    peers: () => [makePeer(PEER_ID)],
+    peerStatus: () => ({ status: "connected" }),
+    hasNavigationSubscription: () => true,
+    fetchSnapshot: async () => snapshotOf([]),
+    fetchPinnedSnapshot: () => {
+      reads++;
+      const observedPath = path;
+      const snapshot = snapshotOf(pins.map(({ ref }, i) => ({
+        ...stampedThread({ instanceId: PEER_ID, threadId: ref.threadId, title: ref.threadId }),
+        gitWorkingStateFetchedAt: observation,
+        get projectKey() {
+          pathVisits++;
+          return i === 0 ? observedPath : `/mounted/${i}`;
+        },
+      })));
+      return scheduler.schedule(Promise.resolve(snapshot), `owner page ${reads}`);
+    },
+    fetchArchivedThreads: async () => [],
+    now: clock.now,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  });
+  const drain = () => drainSchedulerUntil(scheduler, () => scheduler.count() === 0 && timers.active.size === 0);
+  const row = () => cache.cachedRemoteThreads().find(({ id }) => id === "mount-0");
+  const notice = (worktreePath: string) => cache.invalidate(PEER_ID, { backend: "codex", notification: {
+    method: "navigation/invalidated", params: { sourceMethod: "navigation/threadGitWorkingState/updated", worktreePath },
+  } });
+  try {
+    cache.readPinnedThreads(pins);
+    await drain();
+    expect(reads).toBe(1);
+    expect(row()?.gitWorkingStateFetchedAt).toBe(1);
+
+    pathVisits = 0;
+    for (let i = 0; i < unrelated; i++) notice(`/unrelated/${i}`);
+    expect(reads).toBe(1);
+    const warmVisits = pathVisits;
+
+    observation++;
+    notice(path);
+    expect(scheduler.count()).toBe(1);
+    if (newer === "working-state") observation++;
+    if (newer === "membership") {
+      // A relationship change withdraws the old proof while a response is pending.
+      path = "/new-checkout";
+      observation++;
+      cache.invalidate(PEER_ID, { backend: "codex", notification: { method: "navigation/invalidated",
+        params: { sourceMethod: "navigation/liveIndex/reconciled" } } });
+    }
+    notice(newer === "unrelated" ? "/unrelated/in-flight" : path);
+    expect(row()?.gitWorkingStateFetchedAt).toBe(1);
+    await drain();
+    expect(row()?.gitWorkingStateFetchedAt).toBe(observation);
+    expect(row()?.projectKey).toBe(path);
+    const refreshReads = reads - 1;
+
+    // Probe the new snapshot rather than relying on the old path index.
+    observation++;
+    notice(path);
+    await drain();
+    expect(row()?.gitWorkingStateFetchedAt).toBe(observation);
+    return { warmVisits, refreshReads };
+  } finally {
+    cache.dispose();
+  }
+}
+
 type VirtualTimer = {
   id: number;
   fireAt: number;
@@ -249,6 +326,25 @@ const dstOpArb: fc.Arbitrary<DstOp> = fc.oneof(
 );
 
 describe("RemoteThreadSummaryCache DST", () => {
+  it("indexes the mounted worktree paths once across unrelated notices", async () => {
+    const { warmVisits } = await replayWorkingStateNotices(fc.schedulerFor([1, 2, 3, 4]), 8, 8, "working-state");
+    expect(warmVisits).toBeLessThanOrEqual(8);
+  });
+
+  it("keeps the mounted membership proof while a worktree observation is in flight", async () => {
+    const { refreshReads } = await replayWorkingStateNotices(fc.schedulerFor([1, 2, 3, 4]), 1, 1, "unrelated");
+    expect(refreshReads).toBe(1);
+  });
+
+  it("keeps the latest mounted workspace observation across invalidation schedules", async () => {
+    await fc.assert(fc.asyncProperty(fc.scheduler(), fc.integer({ min: 2, max: 12 }), fc.integer({ min: 2, max: 15 }),
+      fc.constantFrom("unrelated", "working-state", "membership"), async (scheduler, mounts, unrelated, newer) => {
+        const { warmVisits, refreshReads } = await replayWorkingStateNotices(scheduler, mounts, unrelated, newer);
+        expect(warmVisits).toBeLessThanOrEqual(mounts);
+        expect(refreshReads).toBe(newer === "unrelated" ? 1 : 2);
+      }), { numRuns: dstRunCount(5) });
+  });
+
   it("preserves post-dispose fencing, timer hygiene, token-bound retirement, and offline truthfulness under arbitrary async interleavings", async () => {
     await fc.assert(
       fc.asyncProperty(

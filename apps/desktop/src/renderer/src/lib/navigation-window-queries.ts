@@ -1424,7 +1424,7 @@ export class NavigationWindowQueries {
       // Unknown membership events still discover newly created/reparented children.
       const hasChild = (ref: NavigationIdentity): boolean => {
         if (page.complete && (page.rangeStart ?? 0) === 0) {
-          return page.entries.some(({ row }) => navigationIdentitiesEqual(row.ref, ref));
+          return navigationPageContainsIdentity(page, navigationIdentityKey(ref));
         }
         if (!childRows) return true;
         if (request.federationTarget?.scope === "remote") {
