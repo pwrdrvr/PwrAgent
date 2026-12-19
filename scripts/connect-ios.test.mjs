@@ -48,7 +48,8 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
   const hosts = multiple ? [host, { ...host, label: "Office", key: "BBBB", id: "office" }] : [host];
   hosts.push(...extra.map(entry => ({ ...host, ...entry })));
   const reads = [];
-  let changed, active, downgrade;
+  const changes = new Map();
+  let active, downgrade;
   let opens = 0;
   window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot, data }) => {
     if (action === "read" && slot === "hosts") return JSON.stringify(hosts);
@@ -67,13 +68,13 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
   openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline, grantReduced) => {
     opens++;
     failures.set(_host.id, offline);
-    changed = invalidate;
+    changes.set(_host.id, invalidate);
     downgrade = (scopes = 3) => {
       active.scopes = scopes;
       grantReduced(scopes, offline);
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
-    return active = { navigation, scopes: _host.id === "office" ? 3 : 7, read: async (method, args) => {
+    return active = { navigation, close: () => identity.socket.close(), scopes: _host.id === "office" ? 3 : 7, read: async (method, args) => {
       const exact = method === "collection.read" && args.get(2).get(1) === "exact";
       const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
       calls.push([_host.id, method, target.get(1), target.get(2)]);
@@ -112,7 +113,7 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
   await tick();
   const main = document.getElementById("main");
   await tick();
-  return { main, tick, reads, calls, downgrade: scopes => downgrade(scopes), disconnect: id => failures.get(id)(), invalidate: () => changed(), opens: () => opens };
+  return { main, tick, reads, calls, downgrade: scopes => downgrade(scopes), disconnect: id => failures.get(id)(), invalidate: (id = "owner") => changes.get(id)(), opens: () => opens };
 }
 
 it.each(["threads", "transcript"])("mounts each distinct row once while paging %s", async view => {
@@ -151,7 +152,23 @@ it.each(["fits", "oversized", "denied"])("shrinks an oversized history page at m
   main.firstElementChild.click();
   await tick();
   expect(attempts).toEqual(outcome === "denied" ? [[0, 10], [1, 10]] : [[0, 10], [1, 10], [1, 1]]);
-  expect(main.querySelectorAll("article")).toHaveLength(outcome === "fits" ? 4 : 3);
+  expect(main.querySelectorAll("article")).toHaveLength(outcome === "fits" ? 4 : outcome === "denied" ? 0 : 3);
+});
+
+it("clears a revoked transcript without a reconnect or a stale reply", async () => {
+  const { main, tick, opens, calls } = await phone({ history(cursor) {
+    if (cursor) throw new ReadError(WireErrorCode.ERR_PEER_REVOKED);
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  expect(main.querySelector("article")).toBeTruthy();
+  main.firstElementChild.click();
+  await tick(30000);
+  expect(main.querySelector("article")).toBeNull();
+  expect(document.getElementById("send").disabled).toBe(true);
+  expect(document.getElementById("status").textContent).toContain("removed access");
+  expect(opens()).toBe(2);
+  expect(calls.some(([, method]) => method === "command.dispatch")).toBe(false);
 });
 
 it("keeps the earlier page after a double tap on its cursor", async () => {
@@ -212,7 +229,7 @@ it("renames options without detaching the active computer picker or filter butto
   for (const control of [picker, filter]) {
     control.focus();
     name += "!";
-    invalidate();
+    invalidate("office");
     await tick(650);
     expect(document.activeElement).toBe(control);
     expect(picker.value).toBe("owner");
@@ -255,7 +272,7 @@ it("upgrades a saved hostname, disambiguates renames and keeps the original rout
   expect(labels().slice(1)).toEqual([expect.stringMatching(/^Studio · /), expect.stringMatching(/^studio · /)]);
   expect(labels()[1].split(" · ")[1]).not.toBe(labels()[2].split(" · ")[1]);
   name = "Office";
-  invalidate();
+  invalidate("office");
   await tick(650);
   expect(labels().slice(1)).toEqual(["Studio", "Office"]);
   expect(JSON.parse(local.get("office")).ownerName).toBe("Office");
@@ -704,35 +721,182 @@ it.each(["dispatched", "failed", "manual"])("persists draft before dropping the 
   expect(atClear).toEqual([outcome === "dispatched" ? [] : ["Test"]]);
 });
 
-it("retains a scheduled invalidation across an expired in-flight cursor", async () => {
+it("keeps Needs you live when a scheduled invalidation overlaps an expired page", async () => {
   const gate = Promise.withResolvers();
   const { main, invalidate, tick, reads } = await phone({ page: (result, cursor) => cursor ? gate.promise : result });
+  const chip = [...document.querySelectorAll("#filters button")].find(node => node.textContent === "Needs you");
+  chip.click();
   invalidate();
   main.lastElementChild.click();
   await tick(650);
-  gate.reject(new Error("Cursor expired"));
+  gate.reject(new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED));
   await tick(650);
+  expect(document.getElementById("status").textContent).toBe("1 computer live");
+  expect(main.textContent).toContain("Owner’s list changed");
+  expect(main.textContent).not.toContain("Waiting");
+  expect(reads).toHaveLength(2);
+  main.querySelector(".recovery button").click();
+  await tick();
   expect(reads.map(([, cursor]) => cursor)).toEqual([0, 1, 0]);
-  expect(document.getElementById("status").textContent).toContain("1 computer live");
+  expect(document.querySelector("#filters [aria-pressed=true]").textContent).toBe("Needs you");
 });
 
-it("keeps the browsed range and signals freshness until explicit refresh", async () => {
-  const { main, tick, invalidate, reads } = await phone();
+it("keeps the browsed range through changes and swaps only a complete refresh", async () => {
+  let revision = "old", fail = false;
+  const { main, tick, invalidate, reads, opens } = await phone({ page(result, cursor) {
+    if (fail && cursor) throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+    for (const row of result.get(6)) row.set(4, revision + row.get(1));
+    return result;
+  } });
   main.lastElementChild.click();
   await tick();
   const last = [...main.querySelectorAll(".thread")].at(-1);
   last.focus();
-  invalidate();
-  await tick(1300);
+  const commits = vi.spyOn(main, "insertBefore");
+  for (let i = 0; i < 40; i++) {
+    invalidate();
+    await tick(50);
+  }
+  await tick(650);
   expect(main.querySelectorAll(".thread")).toHaveLength(5);
   expect(document.activeElement).toBe(last);
-  expect(main.textContent).toContain("New activity");
+  expect(document.getElementById("status").textContent).toBe("1 computer live");
+  expect(main.textContent).toContain("Owner has new activity");
   expect(reads).toHaveLength(2);
-  main.querySelector(".notice").click();
+  expect(commits.mock.calls.length).toBeLessThanOrEqual(3);
+  revision = "new";
+  fail = true;
+  main.querySelector(".recovery button").click();
   await tick();
-  expect(reads.map(([, cursor]) => cursor)).toEqual([0, 1, 0]);
-  expect(reads.at(-1)).toEqual(["collection.read", 0]);
-  expect(main.textContent).not.toContain("New activity");
+  expect(main.textContent).toContain("Couldn’t refresh Owner");
+  expect(main.textContent).toContain("old4");
+  expect(main.textContent).not.toContain("new0");
+  fail = false;
+  document.getElementById("refresh").click();
+  await tick();
+  expect(reads.map(([, cursor]) => cursor)).toEqual([0, 1, 0, 1, 0, 1]);
+  expect(main.textContent).toContain("new4");
+  expect(main.querySelector(".recovery")).toBeNull();
+  expect(opens()).toBe(1);
+});
+
+it("anchors the first visible thread below the recovery panel during a paged refresh", async () => {
+  let inserted = false;
+  const { main, tick, invalidate } = await phone({ page(result, cursor) {
+    if (inserted && !cursor) result.get(6).unshift(new Map(result.get(6)[0]).set(1, "new"));
+    return result;
+  } });
+  main.lastElementChild.click();
+  await tick();
+  // jsdom supplies no layout. Give each thread a fixed height and model
+  // the sticky panel's occupied space separately from the scroll offset.
+  const layout = window.HTMLElement.prototype;
+  vi.spyOn(layout, "getBoundingClientRect").mockImplementation(function () {
+    const banner = main.querySelector(".recovery") ? 60 : 0;
+    if (this.classList.contains("recovery")) return { top: 0, bottom: banner };
+    const index = [...main.querySelectorAll(".thread")].indexOf(this);
+    return { top: index === -1 ? 0 : banner + 80 * index - main.scrollTop };
+  });
+  main.scrollTop = 150;
+  const anchor = main.querySelectorAll(".thread")[2];
+  anchor.focus();
+  invalidate();
+  await tick(650);
+  expect(anchor.getBoundingClientRect().top).toBe(70);
+  inserted = true;
+  main.querySelector(".recovery button").click();
+  await tick();
+  expect(anchor.getBoundingClientRect().top).toBe(10);
+  expect(document.activeElement).toBe(anchor);
+});
+
+it("retries a dropped page at its cursor without touching a sibling or losing an in-flight change", async () => {
+  const gate = Promise.withResolvers();
+  let tries = 0;
+  const { main, tick, calls, reads, invalidate } = await phone({ multiple: true, async page(result, cursor) {
+    if (cursor && ++tries === 1) throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+    if (cursor) await gate.promise;
+    return result;
+  } });
+  const other = main.querySelectorAll(".thread")[1];
+  other.focus();
+  [...main.querySelectorAll("button")].find(b => b.textContent === "More threads · Owner").click();
+  await tick();
+  expect(document.getElementById("status").textContent).toBe("2 computers live");
+  expect(main.textContent).toContain("Couldn’t load more from Owner");
+  const retry = main.querySelector(".recovery button");
+  retry.click();
+  retry.click();
+  invalidate();
+  gate.resolve();
+  await tick(1300);
+  expect(main.textContent).toContain("Owner has new activity");
+  expect(reads.map(([, cursor]) => cursor)).toEqual([0, 0, 1, 1]);
+  main.querySelector(".recovery button").click();
+  await tick();
+  expect(calls.filter(([id]) => id === "office")).toHaveLength(1);
+  expect(document.activeElement).toBe(other);
+  expect(main.querySelector(".recovery")).toBeNull();
+});
+
+it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_AUTH_FAILED, WireErrorCode.ERR_PEER_REVOKED])(
+  "clears only the denied inventory on read refusal %i without retry", async code => {
+    const { main, tick, calls, opens } = await phone({ multiple: true, page(result, cursor) {
+      if (cursor) throw new ReadError(code);
+      return result;
+    } });
+    main.lastElementChild.click();
+    await tick(35000);
+    expect(main.querySelectorAll(".thread")).toHaveLength(1);
+    expect(document.getElementById("status").textContent).toContain("1 computer live · Office removed access");
+    expect(calls).toHaveLength(3);
+    expect(opens()).toBe(2);
+  });
+
+it("reconnects a dropped owner once on header refresh and retains the selected filter", async () => {
+  const { main, tick, disconnect, opens } = await phone({ multiple: true });
+  const select = document.querySelector("#filters select");
+  select.value = "office";
+  select.dispatchEvent(new window.Event("change"));
+  disconnect("office");
+  expect(main.textContent).toContain("Office is offline");
+  document.getElementById("refresh").click();
+  await tick(5000);
+  expect(document.querySelector("#filters select")).toBe(select);
+  expect(select.value).toBe("office");
+  expect(opens()).toBe(3);
+  expect(main.querySelectorAll(".thread")).toHaveLength(1);
+});
+
+it("keeps pages on a read-only downgrade and stops retrying below read access", async () => {
+  const { main, tick, downgrade, opens, reads } = await phone();
+  main.lastElementChild.click();
+  await tick();
+  downgrade(3);
+  await tick(650);
+  expect(main.querySelectorAll(".thread")).toHaveLength(5);
+  expect(main.querySelector(".recovery")).toBeNull();
+  expect(reads).toHaveLength(2);
+  downgrade(1);
+  await tick(35000);
+  expect(main.querySelector(".thread")).toBeNull();
+  expect(opens()).toBe(1);
+});
+
+it("coalesces three affected owners into one recovery and leaves a fourth live", async () => {
+  const extra = [{ id: "lab", key: "CCCC", label: "Lab" }, { id: "desk", key: "DDDD", label: "Desk" }];
+  const { main, tick, invalidate, calls } = await phone({ multiple: true, extra });
+  for (const button of [...main.querySelectorAll("button")].filter(b => b.textContent.startsWith("More threads")).slice(0, 3)) button.click();
+  await tick();
+  for (const id of ["owner", "office", "lab"]) invalidate(id);
+  await tick(650);
+  expect(main.querySelectorAll(".recovery button")).toHaveLength(1);
+  expect(main.textContent).toContain("3 computers have new activity");
+  main.querySelector(".recovery button").click();
+  await tick();
+  expect(calls.filter(([id]) => id === "desk")).toHaveLength(1);
+  expect(calls).toHaveLength(13);
+  expect(main.querySelector(".recovery")).toBeNull();
 });
 
 it("distinguishes empty incomplete inventory from a completed empty inventory", async () => {
@@ -747,7 +911,7 @@ it("distinguishes empty incomplete inventory from a completed empty inventory", 
   state = "complete";
   invalidate();
   await tick(650);
-  expect(main.textContent).toContain("No matches");
+  expect(main.textContent).toContain("Nothing here in the loaded threads");
 });
 
 it("refreshes age in place without a network read and stops the clock on exit", async () => {

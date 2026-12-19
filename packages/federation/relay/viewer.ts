@@ -456,7 +456,11 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         check(!stopped && pending.size < 8);
         validatePwf3Request(method, params);
         const id = ++stream;
-        const timeout = setTimeout(close, 10000);
+        // Allow the owner's deadline error to cross the network before
+        // declaring a phone read lost. A late reply still needs its stream.
+        const deadline = 10000;
+        const timeout = setTimeout(close, "sign" in pair && (method === "collection.read" || method === "thread.history")
+          ? deadline + 5000 : deadline);
         pending.set(id, (reply, error) => {
           clearTimeout(timeout);
           pending.delete(id);
@@ -476,7 +480,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
             resolve(reply);
           } catch (cause) { reject(cause); close(); }
         });
-        try { send(2, 1, id, tuple(method, 10000, params, method === "command.dispatch" ? params.get(3) : undefined)); } catch { close(); }
+        try { send(2, 1, id, tuple(method, deadline, params, method === "command.dispatch" ? params.get(3) : undefined)); } catch { close(); }
       });
     },
   };
