@@ -1,5 +1,5 @@
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import {
@@ -18,6 +18,9 @@ import {
   settleFactoryWorkflowRun,
   type FactoryLocalItemsPorts,
 } from "../factory/factory-local-threads";
+import { AppRuntimeInstanceStore } from "../storage/app-runtime-instance-store";
+import { SqliteThreadReviewStorage } from "../storage/thread-review-storage-sqlite";
+import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 const NOW = 1_790_000_000_000;
 const PROJECT_KEY = "directory:/Users/dev/PwrAgnt";
@@ -139,6 +142,29 @@ function makeLibrary(steps: FactoryWorkflowStep[] = PR_LATE_WITH_AUDIT): Factory
 }
 
 describe("factory-local-threads main-process orchestration", () => {
+  it("can release the background lease on shutdown after Factory sees a live review before its first result", async () => {
+    const db = openInMemoryStateDb();
+    onTestFinished(() => db.close());
+    const leases = new AppRuntimeInstanceStore(db);
+    const instanceId = "owner";
+    expect(leases.acquireBackgroundLease({ instanceId, now: NOW }).acquired).toBe(true);
+    const reviews = new SqliteThreadReviewStorage(db);
+    const items = await collectFactoryLocalItems({
+      listThreads: () => [makeThread()],
+      hasActiveTurn: () => true,
+      isLiveReviewRunning: () => true,
+      iterateThreadReviews: identity => reviews.iterate({ ...identity, status: "all" }),
+      readWorkflowRun: () => undefined,
+      readWorkflowLibrary: () => makeLibrary(),
+      readProjectAutopilotMode: () => "semi_auto",
+      projectLabel: () => "PwrAgnt",
+      readHeadOid: () => HEAD_A,
+      now: () => NOW,
+    }, [PROJECT_KEY]);
+    expect(items[0]?.review.status).toBe("running");
+    expect(leases.releaseBackgroundLease({ instanceId, now: NOW + 1 })).toBe(true);
+  });
+
   it("resolves real git HEAD OID rather than recycling run.done or baseCommit, so badges turn stale on new commits", async () => {
     const runAtA: FactoryWorkflowRun = {
       backend: "codex",

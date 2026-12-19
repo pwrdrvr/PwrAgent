@@ -26,10 +26,13 @@ export class SqliteThreadReviewStorage implements ThreadReviewStorage {
     if (request.backend != null) where.push("backend = @backend");
     if (request.threadId != null) where.push("thread_id = @threadId");
     const clause = where.length > 0 ? " WHERE " + where.join(" AND ") : "";
-    const rows = this.db.raw.prepare(
+    const statement = this.db.raw.prepare(
       "SELECT payload FROM thread_reviews" + clause + " ORDER BY updated_at DESC, review_id",
-    ).iterate({ ...request, status }) as Iterable<{ payload: string }>;
-    return parseReviews(rows);
+    );
+    const params = { ...request, status };
+    // Factory can skip history during a live review. better-sqlite3 blocks
+    // writes as soon as iterate() is called, even before the first next().
+    return parseReviews(() => statement.iterate(params) as Iterable<{ payload: string }>);
   }
 
   getAttachedPullRequests(threadIdentityKey: string): ThreadReviewPullRequest[] {
@@ -70,6 +73,6 @@ function parseReview(payload: string): ThreadReview {
   return normalizeThreadReview(JSON.parse(payload) as ThreadReview);
 }
 
-function* parseReviews(rows: Iterable<{ payload: string }>): Iterable<ThreadReview> {
-  for (const row of rows) yield parseReview(row.payload);
+function* parseReviews(openRows: () => Iterable<{ payload: string }>): Iterable<ThreadReview> {
+  for (const row of openRows()) yield parseReview(row.payload);
 }
