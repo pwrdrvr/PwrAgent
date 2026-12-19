@@ -1378,6 +1378,27 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return this.navigationUnreadBaseline;
   }
 
+  private readNavigationUnreadProjection(scope: AppServerBackendScope) {
+    const baseline = this.readNavigationUnreadBaseline();
+    const backendState = baseline ? undefined : this.readBackendForProjection(scope);
+    const keys = baseline?.knownThreadKeys ?? backendState?.knownThreadKeys;
+    let known = keys && this.knownNavigationKeys.get(keys);
+    if (keys && !known) this.knownNavigationKeys.set(keys, known = new Set(keys));
+    return { baseline, firstSnapshot: !baseline && !backendState?.lastSnapshotHash, previousKnownThreadKeys: known ?? [] };
+  }
+
+  private withNavigationUnreadBaseline(
+    thread: AppServerThreadSummary,
+    key: string,
+    overlay: ThreadOverlayState | undefined,
+    baseline: NavigationUnreadBaseline | undefined,
+  ): ThreadOverlayState | undefined {
+    const seenUpdatedAt = baseline?.seenUpdatedAt[key];
+    if (seenUpdatedAt === undefined || overlay?.lastSeenUpdatedAt !== undefined) return overlay;
+    return { backend: thread.source, threadId: thread.id, executionMode: thread.executionMode ?? "default",
+      extraLinkedDirectories: [], ...overlay, lastSeenUpdatedAt: seenUpdatedAt };
+  }
+
   /** Seek one observed turn per requested identity. Turns without a fill and
    * pricing updates for older turns cannot displace the last reading. */
   private withNavigationContextWindows(threads: AppServerThreadSummary[], measure?: (row: AppServerThreadSummary, bytes: number) => void): AppServerThreadSummary[] {
@@ -1413,8 +1434,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
 
   readNavigationQueryThreads(params: NavigationThreadInputs): { threads: NavigationThreadSummary[]; inputBytes: number } {
     const measured = params.measureRow ? new Map<string, number>() : undefined;
-    const baseline = this.readNavigationUnreadBaseline();
-    const backendState = baseline ? undefined : this.readBackendForProjection(params.backend);
+    const { baseline, firstSnapshot, previousKnownThreadKeys } = this.readNavigationUnreadProjection(params.backend);
     const managed = this.listManagedSubAgentThreadKeys();
     params.managedMembership?.(managed);
     // Explicit projection before materialization prevents provider additions
@@ -1543,17 +1563,11 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       }
     }
     const activePrAutoDispatchKeys = this.attachNavigationPrAutoDispatchClaims(overlays);
-    for (const thread of providerRows) {
+    for (const thread of baseline ? providerRows : []) {
       const key = buildThreadIdentityKey(thread.source, thread.id);
-      const seenUpdatedAt = baseline?.seenUpdatedAt[key];
-      if (seenUpdatedAt !== undefined && overlays[key]?.lastSeenUpdatedAt === undefined) {
-        overlays[key] = { backend: thread.source, threadId: thread.id, executionMode: thread.executionMode ?? "default",
-          extraLinkedDirectories: [], ...overlays[key], lastSeenUpdatedAt: seenUpdatedAt };
-      }
+      const overlay = this.withNavigationUnreadBaseline(thread, key, overlays[key], baseline);
+      if (overlay) overlays[key] = overlay;
     }
-    const knownKeys = baseline?.knownThreadKeys ?? backendState?.knownThreadKeys;
-    let previousKnownThreadKeys = knownKeys && this.knownNavigationKeys.get(knownKeys);
-    if (knownKeys && !previousKnownThreadKeys) this.knownNavigationKeys.set(knownKeys, previousKnownThreadKeys = new Set(knownKeys));
     const withContext = this.withNavigationContextWindows(providerRows, (thread, bytes) => {
       inputBytes += bytes;
       if (inputBytes > NAVIGATION_INDEX_MAX_INPUT_BYTES) throw new Error("Owner navigation context readings exceed the metadata admission budget.");
@@ -1564,8 +1578,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     });
     const threads = materializeNavigationThreads({ threads: withContext, overlayByThreadKey: overlays, workspaceRoots: params.workspaceRoots,
       now: params.inboxClock?.now,
-      firstSnapshot: !baseline && !backendState?.lastSnapshotHash,
-      previousKnownThreadKeys: previousKnownThreadKeys ?? [] }).map((thread) => {
+      firstSnapshot, previousKnownThreadKeys }).map((thread) => {
         const key = buildThreadIdentityKey(thread.source, thread.id);
         const overlay = overlays[key];
         // Legacy snapshot materialization flattens a tray to its local root.
@@ -2038,12 +2051,12 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }): Promise<NavigationThreadSummary> {
     const thread = params.thread;
     const threadKey = buildThreadIdentityKey(thread.source, thread.id);
-    const backend = this.getBackend(thread.source);
-    const overlay = this.getThread(threadKey);
+    const { baseline, firstSnapshot, previousKnownThreadKeys } = this.readNavigationUnreadProjection(thread.source);
+    const overlay = this.withNavigationUnreadBaseline(thread, threadKey, this.getThread(threadKey), baseline);
     const queue = params.queuedExecutionMode;
     return materializeNavigationThreads({
-      firstSnapshot: !backend?.lastSnapshotHash,
-      previousKnownThreadKeys: backend?.knownThreadKeys ?? [],
+      firstSnapshot,
+      previousKnownThreadKeys,
       messagingBindingsByThreadKey: params.messagingBindingsByThreadKey,
       overlayByThreadKey: { [threadKey]: queue ? {
         backend: thread.source, threadId: thread.id,

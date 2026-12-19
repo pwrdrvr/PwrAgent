@@ -3367,8 +3367,13 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
           unread: true,
           reason: "new-thread",
         });
+        const readDetailInbox = async () =>
+          (await host.client.getNavigationSelectedDetail({ protocol: 2, ref: identity })).thread?.inbox;
+        expect(await readDetailInbox()).toEqual(settled.inbox);
         await host.client.markThreadSeen({ ...identity, seenUpdatedAt: settled.updatedAt });
-        expect((await read()).inbox).toMatchObject({ inInbox: false, lastSeenUpdatedAt: settled.updatedAt });
+        const seen = (await read()).inbox;
+        expect(seen).toMatchObject({ inInbox: false, lastSeenUpdatedAt: settled.updatedAt });
+        expect(await readDetailInbox()).toEqual(seen);
       });
     }),
   );
@@ -3387,6 +3392,10 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         const readExisting = async (host: OwnerHost) => {
           const row = (await inbox(host)).entries.find(entry => entry.row.id === existing.id)?.row;
           expect(row).toBeDefined();
+          const detail = await host.client.getNavigationSelectedDetail({
+            protocol: 2, ref: { backend: "codex", threadId: existing.id },
+          });
+          expect(detail.thread?.inbox).toEqual(row!.inbox);
           return row!.inbox;
         };
         await withUnreadStartupOwner(hostKind, async (host, order) => {
