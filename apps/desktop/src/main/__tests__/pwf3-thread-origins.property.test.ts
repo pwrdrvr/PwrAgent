@@ -376,3 +376,350 @@ it("keeps contained, SAS-only guest, downgraded, and relayed restricted peers st
     "turn_control",
   )).toThrowError(expect.objectContaining({ code: E.ERR_LINK_ORIGIN_FENCED }));
 });
+
+it("regression: fences nested durable requests, forkThread, grouping, opaque queue mutations, and relay-hop impersonation", async () => {
+  const host = await createAppHost();
+  const fullPeer = await host.connectPeer("desktop_full", { role: "full", capabilities: [...FEDERATION_CAPABILITIES] });
+  const contained = await host.connectPeer("contained_peer", { role: "contained", capabilities: [...FEDERATION_CAPABILITIES] });
+  const guest = await host.connectPeer("sas_guest", {
+    sasScopes: Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ
+      | Pwf3GrantScope.SCOPE_THREAD_OPERATE | Pwf3GrantScope.SCOPE_THREAD_MANAGE,
+  });
+
+  // Guest creates its own thread.
+  const complete = host.app.origins.authorize(
+    guest.bridge,
+    envelope(guest.id, "backend.startThread", { backend: "codex" }),
+    "turn_control",
+  )!;
+  complete({ backend: "codex", threadId: "guest_owned" });
+
+  // A pre-fix thread on disk owned by the relay hop ("desktop_full").
+  const relayOwnedComplete = host.app.origins.authorize(
+    new Pwf3NavigationBridge(
+      fullPeer.serverSession,
+      {
+        readPwf3: new NavigationQueryPool().readPwf3.bind(new NavigationQueryPool()),
+        readCollection: (req, sources, p, cb) => createCollectionService().read(`federation:${p}`, req, sources, cb, p !== undefined),
+      },
+      new LiveCollections(),
+      () => fullPeer.serverSession.allocateRpcId(),
+    ),
+    envelope(fullPeer.id, "backend.startThread", { backend: "codex" }),
+    "turn_control",
+  )!;
+  relayOwnedComplete({ backend: "codex", threadId: "relay_owned" });
+  expect(host.app.origins.get("codex", "relay_owned")).toBe("desktop_full");
+
+  // 1. Nested durable turn/steer requests MUST be origin-fenced for guest/contained and allowed for full peers.
+  const nestedLocalRequests: Array<[string, Record<string, unknown>, string]> = [
+    ["backend.submitTurnRequest", {
+      clientRequest: { id: "c1", createdAt: 1, version: 1, payloadHash: "h" },
+      request: { backend: "codex", threadId: "local_thread", input: [{ type: "text", text: "hi" }] },
+    }, "turn_control"],
+    ["backend.submitSteerRequest", {
+      clientRequest: { id: "c2", createdAt: 1, version: 1, payloadHash: "h" },
+      request: { backend: "codex", threadId: "local_thread", expectedTurnId: "t1", input: [{ type: "text", text: "hi" }] },
+    }, "turn_control"],
+    // 2. forkThread on a local thread MUST be origin-fenced for fenced peers.
+    ["backend.forkThread", { backend: "codex", sourceThreadId: "local_thread" }, "turn_control"],
+    // 3. Grouping requests using parentThreadId / move / insertAfter / setThreadParent MUST be origin-fenced.
+    ["backend.setSubthreadsCollapsed", { backend: "codex", parentThreadId: "local_thread", collapsed: true }, "thread_grouping"],
+    ["backend.updateSubthreadOrder", {
+      backend: "codex", parentThreadId: "local_thread",
+      move: { threadId: "guest_owned", anchorThreadId: "local_thread", placement: "after" },
+    }, "thread_grouping"],
+    ["backend.updateSubthreadOrder", {
+      backend: "codex", parentThreadId: "guest_owned",
+      insertAfter: { threadId: "guest_owned", sourceThreadId: "local_thread" },
+    }, "thread_grouping"],
+    ["backend.setThreadParent", { backend: "codex", threadId: "guest_owned", parentThreadId: "local_thread" }, "thread_grouping"],
+    ["backend.mutateThreadParentV1", { backend: "codex", threadId: "guest_owned", parentThreadId: "local_thread", dryRun: false }, "thread_parent_mutation_v1"],
+    // 4. Opaque-queue and project-level turn_control mutations with no threadId MUST fail closed for fenced peers.
+    ["backend.cancelQueuedTurn", { queueEntryId: "q-local-1" }, "turn_control"],
+    ["backend.moveQueuedTurn", { queueEntryId: "q-local-1" }, "turn_queue_reorder"],
+    ["backend.setQueuedTurnPaused", { queueEntryId: "q-local-1", paused: true }, "turn_queue_pause"],
+    ["backend.setProjectForgeAutomation", { projectKey: "/repo", enabled: true }, "turn_control"],
+  ];
+
+  for (const [method, params, cap] of nestedLocalRequests) {
+    expect(() => host.app.origins.authorize(fullPeer.bridge, envelope(fullPeer.id, method, params), cap), `full:${method}`)
+      .not.toThrow();
+    expect(() => host.app.origins.authorize(guest.bridge, envelope(guest.id, method, params), cap), `guest:${method}`)
+      .toThrowError(expect.objectContaining({ code: E.ERR_LINK_ORIGIN_FENCED }));
+  }
+
+  // Guest CAN submit durable turns and fork its OWN thread.
+  expect(() => host.app.origins.authorize(
+    guest.bridge,
+    envelope(guest.id, "backend.submitTurnRequest", {
+      clientRequest: { id: "c3", createdAt: 1, version: 1, payloadHash: "h" },
+      request: { backend: "codex", threadId: "guest_owned", input: [{ type: "text", text: "ok" }] },
+    }),
+    "turn_control",
+  )).not.toThrow();
+  expect(() => host.app.origins.authorize(
+    guest.bridge,
+    envelope(guest.id, "backend.forkThread", { backend: "codex", sourceThreadId: "guest_owned" }),
+    "turn_control",
+  )).not.toThrow();
+
+  // 5. Nested link_origin / linkOriginId smuggling inside patch.request MUST be rejected even for full peers.
+  for (const key of ["link_origin", "linkOriginId"]) {
+    expect(() => host.app.origins.authorize(
+      fullPeer.bridge,
+      envelope(fullPeer.id, "backend.submitTurnRequest", {
+        clientRequest: { id: "c4", createdAt: 1, version: 1, payloadHash: "h" },
+        request: { backend: "codex", threadId: "local_thread", [key]: fullPeer.id },
+      }),
+      "turn_control",
+    )).toThrow();
+  }
+
+  // 6. Relayed contained peer MUST NOT impersonate the relay hop ("desktop_full") on a thread owned by "desktop_full".
+  expect(() => host.app.origins.authorize(
+    fullPeer.bridge,
+    envelope(contained.id, "backend.startTurn", { backend: "codex", threadId: "relay_owned" }),
+    "turn_control",
+  )).toThrowError(expect.objectContaining({ code: E.ERR_LINK_ORIGIN_FENCED }));
+});
+
+it("MBT: stateful model of ThreadOrigins across creates, forks, mutations, role flips, and restarts", () => {
+  type ActorId = "full_a" | "full_b" | "guest_a" | "guest_b";
+  type Op =
+    | { kind: "create"; actor: ActorId; threadId: string }
+    | { kind: "fork"; actor: ActorId; sourceId: string; newId: string }
+    | { kind: "mutate"; actor: ActorId; threadId: string; shape: "startTurn" | "durableTurn" | "collapsed" | "queueCancel" | "readList" }
+    | { kind: "setRole"; actor: "full_a" | "full_b"; full: boolean }
+    | { kind: "restart" };
+
+  const actorArb = fc.constantFrom<ActorId>("full_a", "full_b", "guest_a", "guest_b");
+  const threadArb = fc.constantFrom("local_0", "t1", "t2", "t3");
+  const opArb: fc.Arbitrary<Op> = fc.oneof(
+    fc.record({ kind: fc.constant("create" as const), actor: actorArb, threadId: fc.constantFrom("t1", "t2", "t3") }),
+    fc.record({ kind: fc.constant("fork" as const), actor: actorArb, sourceId: threadArb, newId: fc.constantFrom("t1", "t2", "t3") }),
+    fc.record({
+      kind: fc.constant("mutate" as const),
+      actor: actorArb,
+      threadId: threadArb,
+      shape: fc.constantFrom("startTurn" as const, "durableTurn" as const, "collapsed" as const, "queueCancel" as const, "readList" as const),
+    }),
+    fc.record({ kind: fc.constant("setRole" as const), actor: fc.constantFrom("full_a" as const, "full_b" as const), full: fc.boolean() }),
+    fc.constant({ kind: "restart" as const }),
+  );
+
+  fc.assert(
+    fc.property(fc.array(opArb, { minLength: 5, maxLength: 20 }), ops => {
+      const dir = mkdtempSync(join(tmpdir(), "pwf3-mbt-"));
+      try {
+        let origins = new ThreadOrigins(dir);
+        // Independent oracle: maps threadId -> persisted link_origin (undefined if unowned/local/full-created).
+        const modelOrigins = new Map<string, string | undefined>([["local_0", undefined]]);
+        const fullState = new Map<ActorId, boolean>([
+          ["full_a", true],
+          ["full_b", true],
+          ["guest_a", false],
+          ["guest_b", false],
+        ]);
+        const scopes = Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_THREAD_OPERATE;
+        const bridges = new Map<ActorId, Pwf3NavigationBridge>();
+        const pool = {
+          readPwf3: new NavigationQueryPool().readPwf3.bind(new NavigationQueryPool()),
+          readCollection: (req: Parameters<ReturnType<typeof createCollectionService>["read"]>[1],
+            sources: Parameters<ReturnType<typeof createCollectionService>["read"]>[2], p?: string, cb?: (b: Uint8Array) => void) =>
+            createCollectionService().read(`federation:${p}`, req, sources, cb, p !== undefined),
+        };
+        for (const actor of ["full_a", "full_b", "guest_a", "guest_b"] as const) {
+          const bridge = new Pwf3NavigationBridge(
+            fakeSession(actor, scopes),
+            pool,
+            new LiveCollections(),
+            () => 1,
+            undefined,
+            () => fullState.get(actor) === true,
+          );
+          bridges.set(actor, bridge);
+        }
+
+        const isUnfenced = (actor: ActorId) => fullState.get(actor) === true;
+
+        for (const op of ops) {
+          if (op.kind === "setRole") {
+            fullState.set(op.actor, op.full);
+            continue;
+          }
+          if (op.kind === "restart") {
+            origins = new ThreadOrigins(dir);
+            for (const [id, expected] of modelOrigins) {
+              expect(origins.get("codex", id)).toBe(expected);
+            }
+            continue;
+          }
+          const bridge = bridges.get(op.actor)!;
+          if (op.kind === "create") {
+            if (modelOrigins.has(op.threadId)) continue;
+            const complete = origins.authorize(bridge, envelope(op.actor, "backend.startThread", { backend: "codex" }), "turn_control")!;
+            complete({ backend: "codex", threadId: op.threadId });
+            const expectedOwner = isUnfenced(op.actor) ? undefined : op.actor;
+            modelOrigins.set(op.threadId, expectedOwner);
+            expect(origins.get("codex", op.threadId)).toBe(expectedOwner);
+          } else if (op.kind === "fork") {
+            const sourceOwner = modelOrigins.get(op.sourceId);
+            const canFork = isUnfenced(op.actor) || sourceOwner === op.actor;
+            if (!canFork) {
+              expect(() => origins.authorize(bridge, envelope(op.actor, "backend.forkThread", { backend: "codex", sourceThreadId: op.sourceId }), "turn_control"))
+                .toThrowError(expect.objectContaining({ code: E.ERR_LINK_ORIGIN_FENCED }));
+            } else {
+              const complete = origins.authorize(bridge, envelope(op.actor, "backend.forkThread", { backend: "codex", sourceThreadId: op.sourceId }), "turn_control")!;
+              if (!modelOrigins.has(op.newId)) {
+                complete({ backend: "codex", threadId: op.newId });
+                const expectedOwner = isUnfenced(op.actor) ? undefined : op.actor;
+                modelOrigins.set(op.newId, expectedOwner);
+                expect(origins.get("codex", op.newId)).toBe(expectedOwner);
+              }
+            }
+          } else {
+            const targetOwner = modelOrigins.get(op.threadId);
+            const expectedAllowed = op.shape === "readList"
+              ? true
+              : op.shape === "queueCancel"
+                ? isUnfenced(op.actor)
+                : isUnfenced(op.actor) || targetOwner === op.actor;
+            const [method, params, cap]: [string, Record<string, unknown>, string] = op.shape === "startTurn"
+              ? ["backend.startTurn", { backend: "codex", threadId: op.threadId }, "turn_control"]
+              : op.shape === "durableTurn"
+                ? ["backend.submitTurnRequest", { clientRequest: { id: "id" }, request: { backend: "codex", threadId: op.threadId } }, "turn_control"]
+                : op.shape === "collapsed"
+                  ? ["backend.setSubthreadsCollapsed", { backend: "codex", parentThreadId: op.threadId, collapsed: true }, "thread_grouping"]
+                  : op.shape === "queueCancel"
+                    ? ["backend.cancelQueuedTurn", { queueEntryId: "q1" }, "turn_control"]
+                    : ["backend.manageThreadDependencies", { backend: "codex", threadId: op.threadId, action: "list" }, "turn_control"];
+            if (expectedAllowed) {
+              expect(() => origins.authorize(bridge, envelope(op.actor, method, params), cap)).not.toThrow();
+            } else {
+              expect(() => origins.authorize(bridge, envelope(op.actor, method, params), cap))
+                .toThrowError(expect.objectContaining({ code: E.ERR_LINK_ORIGIN_FENCED }));
+            }
+          }
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }),
+    { numRuns: 25 },
+  );
+});
+
+it("DST: preserves origin invariants under fc.scheduler interleavings of launchpad retries, role downgrades, and restarts", async () => {
+  await fc.assert(
+    fc.asyncProperty(fc.scheduler(), async s => {
+      const dir = mkdtempSync(join(tmpdir(), "pwf3-dst-"));
+      try {
+        const origins = new ThreadOrigins(dir);
+        let peerFull = true;
+        let scopes = Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_THREAD_OPERATE;
+        const dynamicSession = {
+          peer: "peer_dst",
+          get receiveScopes() { return scopes; },
+          get scopes() { return scopes; },
+        } as unknown as Session;
+        const pool = {
+          readPwf3: new NavigationQueryPool().readPwf3.bind(new NavigationQueryPool()),
+          readCollection: (req: Parameters<ReturnType<typeof createCollectionService>["read"]>[1],
+            sources: Parameters<ReturnType<typeof createCollectionService>["read"]>[2], p?: string, cb?: (b: Uint8Array) => void) =>
+            createCollectionService().read(`federation:${p}`, req, sources, cb, p !== undefined),
+        };
+        const bridge = new Pwf3NavigationBridge(
+          dynamicSession, pool, new LiveCollections(), () => 1, undefined, () => peerFull,
+        );
+
+        // Two overlapping retried launchpad materializations plus an interleaved role downgrade / grant narrowing.
+        const req = envelope("peer_dst", "backend.materializeDirectoryLaunchpad", { backend: "codex" });
+        const finish1 = origins.authorize(bridge, req, "turn_control")!;
+        const finish2 = origins.authorize(bridge, req, "turn_control")!;
+
+        const tasks = [
+          s.schedule(Promise.resolve("finish1")).then(() => finish1({ backend: "codex", threadId: "shared_child" })),
+          s.schedule(Promise.resolve("finish2")).then(() => finish2({ backend: "codex", threadId: "shared_child" })),
+          s.schedule(Promise.resolve("downgrade")).then(() => {
+            peerFull = false;
+            scopes = Pwf3GrantScope.SCOPE_NAV_READ;
+          }),
+        ];
+        await s.waitAll();
+        await Promise.all(tasks);
+
+        // After drain, peer is downgraded: it must NEVER mutate an unowned local thread.
+        expect(() => origins.authorize(bridge, envelope("peer_dst", "backend.startTurn", { backend: "codex", threadId: "local_only" }), "turn_control"))
+          .toThrowError(expect.objectContaining({ code: E.ERR_LINK_ORIGIN_FENCED }));
+
+        // Persisted state on disk must recover cleanly without partial/corrupt files and agree with in-memory state.
+        const recovered = new ThreadOrigins(dir);
+        expect(recovered.get("codex", "shared_child")).toBe(origins.get("codex", "shared_child"));
+        expect([undefined, "peer_dst"]).toContain(recovered.get("codex", "shared_child"));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }),
+    { numRuns: 10 },
+  );
+});
+
+it("Scaling audit: evaluates peer authority O(1) times per batch mutation across N = 10, 100, 400 threadIds", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pwf3-scale-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const origins = new ThreadOrigins(dir);
+  let policyChecks = 0;
+  const pool = {
+    readPwf3: new NavigationQueryPool().readPwf3.bind(new NavigationQueryPool()),
+    readCollection: (req: Parameters<ReturnType<typeof createCollectionService>["read"]>[1],
+      sources: Parameters<ReturnType<typeof createCollectionService>["read"]>[2], p?: string, cb?: (b: Uint8Array) => void) =>
+      createCollectionService().read(`federation:${p}`, req, sources, cb, p !== undefined),
+  };
+  const fullBridge = new Pwf3NavigationBridge(
+    fakeSession("desktop_full", Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_THREAD_OPERATE),
+    pool,
+    new LiveCollections(),
+    () => 1,
+    undefined,
+    () => {
+      policyChecks++;
+      return true;
+    },
+  );
+  const fencedBridge = new Pwf3NavigationBridge(
+    fakeSession("guest", Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_THREAD_OPERATE),
+    pool,
+    new LiveCollections(),
+    () => 1,
+    undefined,
+    () => {
+      policyChecks++;
+      return false;
+    },
+  );
+
+  // Create 400 guest-owned threads so the fenced batch also exercises all N targets.
+  for (let i = 0; i < 400; i++) {
+    origins.authorize(fencedBridge, envelope("guest", "backend.startThread", { backend: "codex" }), "turn_control")!({
+      backend: "codex", threadId: `g-${i}`,
+    });
+  }
+
+  for (const n of [10, 100, 400]) {
+    const threadIds = Array.from({ length: n }, (_, i) => `g-${i}`);
+    const req = envelope("desktop_full", "backend.updateSubthreadOrder", {
+      backend: "codex", parentThreadId: "g-0", threadIds,
+    });
+    policyChecks = 0;
+    origins.authorize(fullBridge, req, "thread_grouping");
+    expect(policyChecks, `full peer policy checks at N=${n}`).toBe(1);
+
+    const guestReq = envelope("guest", "backend.updateSubthreadOrder", {
+      backend: "codex", parentThreadId: "g-0", threadIds,
+    });
+    policyChecks = 0;
+    origins.authorize(fencedBridge, guestReq, "thread_grouping");
+    expect(policyChecks, `fenced peer policy checks at N=${n}`).toBe(1);
+  }
+});

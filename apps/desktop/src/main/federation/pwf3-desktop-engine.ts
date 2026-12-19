@@ -330,7 +330,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           const hasTurnControl = capabilities(viewer).includes("turn_control");
           const unfenced = host.full(viewer) && !routing.revoked(viewer) && hasTurnControl
             && Boolean(context.grants & (Pwf3GrantScope.SCOPE_THREAD_OPERATE | Pwf3GrantScope.SCOPE_PEER_ADMIN));
-          if (!hasTurnControl || (!unfenced && (!origin || (origin !== viewer && origin !== ingress(viewer)?.peer)))) {
+          if (!hasTurnControl || (!unfenced && (!origin || origin !== viewer))) {
             throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
           }
         }
