@@ -42,7 +42,13 @@ import { type BackendModelOption } from "@pwragent/shared/contracts/backend";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
 import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import { useReviewCardStart, type ComposerReviewSetup } from "./useReviewCardStart";
-import { ModelSettingsPicker, ModelSettingsQuickList, type ModelSettingsPickerProps } from "./ModelSettingsPicker";
+import {
+  ModelSettingsPicker,
+  type ModelSettingsPickContext,
+  type ModelSettingsPickerProps,
+  type ModelSettingsSearchEntry,
+} from "./ModelSettingsPicker";
+import { modelSettingsSearchEntries } from "./model-settings-search";
 import { AccessPicker } from "./AccessPicker";
 import { useNewThreadRecents } from "./useNewThreadRecents";
 import {
@@ -16096,37 +16102,32 @@ function useComposerController(props: ComposerProps) {
       },
       ...(resolvableReviewerRecents.length > 0 ? {
         recents: {
-          content: (close: () => void) => (
-            <ModelSettingsQuickList
-              label="Recent reviewers"
-              sections={[{
-                heading: { title: "Recent", detail: "reviews" },
-                rows: resolvableReviewerRecents.map((recent, index) => {
-                  const summary = reviewerBackendOptions.find(
-                    (candidate) => candidate.kind === recent.backend,
-                  );
-                  const model = modelOf(summary, recent.model) ?? getDefaultModelOption(summary);
-                  const efforts = getReasoningEffortsForModel(summary, model);
-                  return {
-                    // Identity is the list position, not the label: the store
-                    // dedupes on a wider tuple than the row shows.
-                    key: `reviewer-recent-${index}`,
-                    provider: formatOwnerProviderLabel(recent.backend, recent.model, props.backends),
-                    model: model?.label ?? recent.model ?? "Default model",
-                    ...(recent.reasoningEffort ? {
-                      effort: recent.reasoningEffort,
-                      effortStops: splitEffortChoices(efforts).stops,
-                    } : {}),
-                    selected: index === activeReviewerRecentIndex,
-                    onPick: () => {
-                      patchReviewer(() => recent);
-                      close();
-                    },
-                  };
-                }),
-              }]}
-            />
-          ),
+          label: "Recent reviewers",
+          sections: [{
+            heading: { title: "Recent", detail: "reviews" },
+            rows: resolvableReviewerRecents.map((recent, index) => {
+              const summary = reviewerBackendOptions.find(
+                (candidate) => candidate.kind === recent.backend,
+              );
+              const model = modelOf(summary, recent.model) ?? getDefaultModelOption(summary);
+              const efforts = getReasoningEffortsForModel(summary, model);
+              return {
+                // Identity is the list position, not the label: the store
+                // dedupes on a wider tuple than the row shows.
+                key: `reviewer-recent-${index}`,
+                provider: formatOwnerProviderLabel(recent.backend, recent.model, props.backends),
+                model: model?.label ?? recent.model ?? "Default model",
+                ...(recent.reasoningEffort ? {
+                  effort: recent.reasoningEffort,
+                  effortStops: splitEffortChoices(efforts).stops,
+                } : {}),
+                selected: index === activeReviewerRecentIndex,
+                onPick: () => {
+                  patchReviewer(() => recent);
+                },
+              };
+            }),
+          }],
         },
       } : {}),
     };
@@ -16313,14 +16314,15 @@ function useComposerController(props: ComposerProps) {
             : { codexFastAllowed: props.codexFastAllowed }),
         })
       : [];
-    const pickRecent = (row: NewThreadRecent, showUndo: () => void, close: () => void): void => {
+    // A Recent row applies its whole setting and keeps the panel open, so
+    // the row's effort and speed can be changed next, under Current.
+    const pickRecent = (row: NewThreadRecent, picker: ModelSettingsPickContext): void => {
       const value = providerPickerValue(row.recent.backend, row.recent.model);
       const codex = row.recent.backend === "codex";
       const base = value === providerValue ? {} : providerChangePatch(value) ?? {};
       const program = value === providerValue ? currentSettings?.cyberAccessProgram : undefined;
       const keepAccess = isDaybreak(program) && modelCyberPrograms(row.model).includes(program);
-      if (isDaybreak(program) && !keepAccess) showUndo();
-      else close();
+      if (isDaybreak(program) && !keepAccess) picker.showUndo();
       // The row names its model, so an agent's catalog refresh keeps it
       // rather than adopting that agent's default.
       if (row.recent.model) pendingProviderSelectionKeyRef.current = undefined;
@@ -16333,6 +16335,44 @@ function useComposerController(props: ComposerProps) {
         ...(codex ? { cyberAccessProgram: keepAccess ? program : undefined } : {}),
         reasoningEffort: row.recent.reasoningEffort,
         ...(codex ? codexSpeedSettings(row.speed) : {}),
+      }, { keepFocus: true, explicitModelSelection: true });
+    };
+    // A search match on this provider is a model pick; on another it moves
+    // the launchpad there as a provider pick does, with that model and its
+    // remembered (else default) effort.
+    const pickSearch = (entry: ModelSettingsSearchEntry, picker: ModelSettingsPickContext): void => {
+      if (!props.launchpad) return;
+      if (entry.providerValue === providerValue) {
+        const option = modelOptions.find((candidate) => candidate.id === entry.modelValue);
+        const program = currentSettings?.cyberAccessProgram;
+        const programs = modelCyberPrograms(option);
+        if (isDaybreak(program) && !programs.includes(program) && programs.includes("standard")) {
+          picker.showUndo();
+          onModelChange(entry.modelValue, "standard");
+        } else {
+          onModelChange(entry.modelValue);
+        }
+        return;
+      }
+      const picked = parseProviderPickerValue(entry.providerValue);
+      const summary = props.backends?.find((candidate) => candidate.kind === picked.backend);
+      const option = providerPickerEntries.find((candidate) => candidate.value === entry.providerValue)
+        ?.models.find((candidate) => candidate.id === entry.modelValue);
+      const remembered = props.launchpad.providerSettings?.[entry.providerValue];
+      const codex = picked.backend === "codex";
+      const base = providerChangePatch(entry.providerValue) ?? {};
+      // The pick names its model, so an agent's catalog refresh keeps it.
+      pendingProviderSelectionKeyRef.current = undefined;
+      handleLaunchpadPatch({
+        ...base,
+        model: entry.modelValue,
+        reasoningEffort: option?.supportsReasoning === false
+          ? undefined
+          : getReasoningEffortValue(summary, option, remembered?.reasoningEffortsByModel?.[entry.modelValue]),
+        ...(codex ? {
+          cyberAccessProgram: undefined,
+          fastMode: option?.supportsFast ? remembered?.fastMode : undefined,
+        } : {}),
       }, { keepFocus: true, explicitModelSelection: true });
     };
     // A row is the launchpad's own values, unset ones included.
@@ -16443,34 +16483,36 @@ function useComposerController(props: ComposerProps) {
         },
       } : {}),
       ...(modelMenuFootnote ? { footnote: modelMenuFootnote } : {}),
+      ...(providerChoices && props.launchpad ? {
+        search: {
+          entries: () => modelSettingsSearchEntries(providerPickerEntries, providerChoices.options),
+          onPick: pickSearch,
+        },
+      } : {}),
       ...(recentRows.length > 0 ? {
         recents: {
           startOpen: true,
-          content: (close: () => void, showUndo: () => void) => (
-            <ModelSettingsQuickList
-              label="Recent settings"
-              sections={[{
-                heading: { title: "Recent", detail: "all threads" },
-                rows: recentRows.map((row, index) => {
-                  const efforts = row.model?.supportsReasoning === false
-                    ? []
-                    : row.model?.reasoningEfforts ?? row.backend.launchpadOptions?.reasoningEfforts ?? [];
-                  return {
-                    key: `recent-${index}`,
-                    provider: formatOwnerProviderLabel(row.recent.backend, row.recent.model, props.backends),
-                    model: row.model?.label ?? row.recent.model ?? "Default model",
-                    ...(row.recent.reasoningEffort ? {
-                      effort: row.recent.reasoningEffort,
-                      effortStops: splitEffortChoices(efforts).stops,
-                    } : {}),
-                    speed: row.speed,
-                    selected: recentSelected(row),
-                    onPick: () => pickRecent(row, showUndo, close),
-                  };
-                }),
-              }]}
-            />
-          ),
+          label: "Recent settings",
+          sections: [{
+            heading: { title: "Recent", detail: "all threads" },
+            rows: recentRows.map((row, index) => {
+              const efforts = row.model?.supportsReasoning === false
+                ? []
+                : row.model?.reasoningEfforts ?? row.backend.launchpadOptions?.reasoningEfforts ?? [];
+              return {
+                key: `recent-${index}`,
+                provider: formatOwnerProviderLabel(row.recent.backend, row.recent.model, props.backends),
+                model: row.model?.label ?? row.recent.model ?? "Default model",
+                ...(row.recent.reasoningEffort ? {
+                  effort: row.recent.reasoningEffort,
+                  effortStops: splitEffortChoices(efforts).stops,
+                } : {}),
+                speed: row.speed,
+                selected: recentSelected(row),
+                onPick: (picker: ModelSettingsPickContext) => pickRecent(row, picker),
+              };
+            }),
+          }],
         },
       } : {}),
       onOpenChange: (open: boolean) => {

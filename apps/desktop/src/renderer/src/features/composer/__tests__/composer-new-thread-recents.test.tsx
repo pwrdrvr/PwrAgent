@@ -178,6 +178,11 @@ describe("new-thread Recent settings", () => {
     await waitFor(() => expect(modelSettingsPill()).toHaveAttribute("data-model", "opus"));
     expect(patches.at(-1)).toMatchObject({ backend: "claude", model: "opus", reasoningEffort: "high" });
     expect(modelSettingsPill()).toHaveAttribute("data-effort", "high");
+    // The panel stays open with the pick as Current, its effort right there.
+    const current = within(panel).getByRole("region", { name: "Current" });
+    expect(current).toHaveTextContent("Claude · Opus 5.5");
+    expect(within(current).getByRole("slider", { name: "Effort" })).toHaveAttribute("aria-valuetext", "high");
+    fireEvent.click(modelSettingsPill());
     expect(screen.queryByRole("dialog")).toBeNull();
 
     // The row now matches the launchpad, so it carries the check.

@@ -21,7 +21,7 @@ import {
   modelContextBaseId,
   modelMenuOtherLabel,
 } from "@pwragent/shared/model-menu";
-import { AlertCircleIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, HistoryIcon, LightningIcon } from "../../icons";
+import { AlertCircleIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, HistoryIcon, LightningIcon, SearchIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import {
   CODEX_SPEED_DESCRIPTIONS,
@@ -145,18 +145,53 @@ export type ModelSettingsPickerProps = {
    * no click, and keeps the panel's height while providers change.
    */
   reset?: { label: string; currentLabel?: string; detail?: string; current?: boolean; onSelect: () => void };
-  /** Rows above the editor, such as the to-do card's This thread and Recent. */
-  quickPicks?: (close: () => void) => ReactNode;
   /**
    * Whole settings to start from, behind a Recent tab at the top of the
-   * provider rail (shown only with one). `startOpen` opens the panel on it.
+   * provider rail (shown only with one). The tab shows the current setting
+   * first, with its effort and speed, then these rows. A row applies its
+   * setting and keeps the panel open, so its effort can be changed next.
+   * `startOpen` opens the panel on the tab.
    */
-  recents?: { content: (close: () => void, showUndo: () => void) => ReactNode; startOpen?: boolean };
+  recents?: {
+    /** Names the rows' listbox, such as "Recent settings". */
+    label: string;
+    sections: ModelSettingsQuickSection[];
+    startOpen?: boolean;
+    /** Muted text at the end of the Current row, such as "This thread". */
+    currentDetail?: string;
+    /** A line under the rows, such as why they could not be loaded. */
+    status?: ReactNode;
+  };
+  /**
+   * A search field heading a panel with a provider rail. It matches model
+   * names across every provider, then the Recent rows. `entries` is read
+   * only while a query is typed.
+   */
+  search?: {
+    entries: () => ModelSettingsSearchEntry[];
+    onPick: (entry: ModelSettingsSearchEntry, picker: ModelSettingsPickContext) => void;
+  };
   footnote?: ReactNode;
   onOpenChange?: (open: boolean) => void;
 };
 
-const PANEL_WIDTH = { single: 344, rail: 512 } as const;
+/** What a pick inside the panel can ask of it. */
+export type ModelSettingsPickContext = {
+  /** Keeps a Daybreak program the pick turned off one click away. */
+  showUndo: () => void;
+};
+
+/** A model the search field can find, on any provider. */
+export type ModelSettingsSearchEntry = {
+  key: string;
+  /** The provider's name, as the rail shows it. */
+  provider: string;
+  providerValue: string;
+  model: string;
+  modelValue: string;
+};
+
+const PANEL_WIDTH = { single: 344, rail: 464 } as const;
 
 /**
  * The model pill: one control for provider, model, reasoning effort and
@@ -188,18 +223,23 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
   const rail = props.provider?.choices;
   const width = rail ? PANEL_WIDTH.rail : PANEL_WIDTH.single;
   const recents = rail ? props.recents : undefined;
+  const search = rail ? props.search : undefined;
   const recentsStartOpen = Boolean(recents?.startOpen);
-  const showRecents = Boolean(recents) && view === "recent";
+  const [query, setQuery] = useState("");
+  const searching = Boolean(search) && query.trim() !== "";
+  const showRecents = Boolean(recents) && view === "recent" && !searching;
   const [undo, setUndo] = useState<{ from: string; program: CyberAccessProgram }>();
   const clearHint = () => {
     setUndo(undefined);
   };
+  // The Recent tab's Current block shows the access toggles too, so the
+  // undo is offered on whichever view made the change.
   const rememberAccess = () => {
     const program = props.model.cyber?.program;
     if (!isDaybreak(program) || !cyberStatus(props.model)) return;
     setUndo({ from: props.model.value, program });
-    setView("editor");
   };
+  const pickContext: ModelSettingsPickContext = { showUndo: rememberAccess };
   const accessChange = {
     rememberAccess,
     undo: undo && props.model.cyber && !isDaybreak(props.model.cyber.program)
@@ -214,16 +254,14 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
 
   const setOpenState = useCallback((next: boolean) => {
     // Each opening starts where the host says: on Recent for a new thread.
-    if (next) setView(recentsStartOpen ? "recent" : "editor");
-    else setUndo(undefined);
+    if (next) {
+      setView(recentsStartOpen ? "recent" : "editor");
+      setQuery("");
+    } else setUndo(undefined);
     setOpen(next);
     onOpenChange?.(next);
   }, [onOpenChange, recentsStartOpen]);
   const close = useCallback(() => setOpenState(false), [setOpenState]);
-  const closeAndFocus = useCallback(() => {
-    setOpenState(false);
-    triggerRef.current?.focus();
-  }, [setOpenState]);
 
   useDismissableLayer({
     open,
@@ -309,36 +347,46 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
     };
   }, [open, place, portalled]);
 
-  // Focus goes to the chosen quick pick, else the chosen model: where a
-  // keyboard user most often starts. A portalled panel stays hidden until
-  // it is placed, and a browser will not focus into a hidden element, so
-  // the move waits for the placement, once per opening.
-  const focusedOpenRef = useRef(false);
+  // Focus goes to the chosen Recent row, else the first, else the chosen
+  // model: where a keyboard user most often starts. A portalled panel stays
+  // hidden until it is placed, and a browser will not focus into a hidden
+  // element, so the move waits for the placement. Recent rows can arrive
+  // after the panel opens; focus parked on a fallback (the search field)
+  // moves to them then, unless the operator has moved it on.
+  const recentRowCount = recents?.sections.reduce((count, section) => count + section.rows.length, 0) ?? 0;
+  const focusedOpenRef = useRef<"none" | "done" | HTMLElement>("none");
   useEffect(() => {
     if (!open) {
-      focusedOpenRef.current = false;
+      focusedOpenRef.current = "none";
       return;
     }
-    if (focusedOpenRef.current || (portalled && !placement)) return;
-    focusedOpenRef.current = true;
+    const state = focusedOpenRef.current;
+    if (state === "done" || (portalled && !placement)) return;
+    if (state !== "none" && document.activeElement !== state) {
+      focusedOpenRef.current = "done";
+      return;
+    }
     const panel = panelRef.current;
-    const target = panel?.querySelector<HTMLElement>('.model-settings__recent [aria-selected="true"]')
+    const preferred = panel?.querySelector<HTMLElement>('.model-settings__recent [aria-selected="true"]')
       ?? panel?.querySelector<HTMLElement>('.model-settings__recent [role="option"]')
-      ?? panel?.querySelector<HTMLElement>('.model-settings__quick [aria-selected="true"]')
       ?? panel?.querySelector<HTMLElement>('[data-model-settings-list="model"] [aria-selected="true"]')
-      ?? panel?.querySelector<HTMLElement>('[data-model-settings-list="model"] [role="option"]:not(:disabled)')
+      ?? panel?.querySelector<HTMLElement>('[data-model-settings-list="model"] [role="option"]:not(:disabled)');
+    const target = preferred
+      ?? panel?.querySelector<HTMLElement>(".model-settings__search-input")
       ?? panel?.querySelector<HTMLElement>("button:not(:disabled), [tabindex='0']");
-    target?.focus({ preventScroll: true });
+    focusedOpenRef.current = preferred || !target ? "done" : target;
+    if (!target || target === document.activeElement) return;
+    target.focus({ preventScroll: true });
     // The model list scrolls inside a panel of fixed height; bring the chosen
     // row into it without scrolling the page under the panel.
-    const list = target?.closest<HTMLElement>(".model-settings__models");
-    if (target && list && list.scrollHeight > list.clientHeight) {
+    const list = target.closest<HTMLElement>(".model-settings__models");
+    if (list && list.scrollHeight > list.clientHeight) {
       const row = target.getBoundingClientRect();
       const box = list.getBoundingClientRect();
       if (row.bottom > box.bottom) list.scrollTop += row.bottom - box.bottom + 4;
       else if (row.top < box.top) list.scrollTop -= box.top - row.top + 4;
     }
-  }, [open, placement, portalled]);
+  }, [open, placement, portalled, recentRowCount]);
 
   const effortLevels = props.effort ? effortBar(props.effort.stops).levels : [];
   const effortIndex = props.effort ? effortLevels.indexOf(props.effort.value ?? "") : -1;
@@ -443,7 +491,7 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
         // either end goes back to the pill and closes the panel, so focus
         // carries on from the pill as it would from a menu.
         const tabbables = [...(panelRef.current?.querySelectorAll<HTMLElement>(
-          "button:not(:disabled), [tabindex]:not([tabindex='-1'])",
+          "button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex='-1'])",
         ) ?? [])].filter((element) => element.tabIndex >= 0);
         const first = tabbables[0];
         const last = tabbables[tabbables.length - 1];
@@ -455,19 +503,50 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
         }
       }}
     >
-      {props.quickPicks ? (
-        <div className="model-settings__quick">{props.quickPicks(closeAndFocus)}</div>
-      ) : null}
+      {rail && search ? <SearchField query={query} onChange={setQuery} /> : null}
       {rail ? (
         <div className="model-settings__grid">
           <ProviderRail
             choices={rail}
-            {...(recents ? { recent: { active: showRecents, onShow: () => setView("recent") } } : {})}
-            onActivate={() => setView("editor")}
+            searching={searching}
+            {...(recents ? {
+              recent: {
+                active: showRecents,
+                onShow: () => {
+                  setQuery("");
+                  setView("recent");
+                },
+              },
+            } : {})}
+            onActivate={() => {
+              setQuery("");
+              setView("editor");
+            }}
           />
           <div className="model-settings__main">
-            {showRecents && recents ? (
-              <div className="model-settings__recent">{recents.content(closeAndFocus, rememberAccess)}</div>
+            {searching && search ? (
+              <SearchResults
+                entries={search.entries()}
+                pickContext={pickContext}
+                providerValue={rail.value}
+                query={query}
+                recents={recents}
+                selectedModel={props.model.value}
+                onPick={(entry) => {
+                  search.onPick(entry, pickContext);
+                  // The picked model's provider tab holds its effort and speed.
+                  setQuery("");
+                  setView("editor");
+                }}
+              />
+            ) : showRecents && recents ? (
+              <RecentView
+                accessChange={accessChange}
+                lastEffortLevel={lastEffortLevelRef.current}
+                pickContext={pickContext}
+                props={props}
+                recents={recents}
+              />
             ) : (
               <PanelSections accessChange={accessChange} lastEffortLevel={lastEffortLevelRef.current} props={props} />
             )}
@@ -607,11 +686,14 @@ type AccessChange = {
   undo?: { program: CyberAccessProgram; restore: () => void };
 };
 
-function PanelSections({ props, lastEffortLevel, accessChange }: {
+type SectionProps = {
   props: ModelSettingsPickerProps;
   lastEffortLevel?: string;
   accessChange: AccessChange;
-}) {
+};
+
+/** Effort, with Persistent, Daybreak access and speed under it. */
+function EffortAndToggles({ props, lastEffortLevel, accessChange }: SectionProps) {
   const { effort, speed, model } = props;
   const showEffort = effort && (effort.stops.length > 0 || effort.defaultOption);
   const toggles = (
@@ -624,11 +706,146 @@ function PanelSections({ props, lastEffortLevel, accessChange }: {
         ? <SpeedBolts speed={speed} /> : null}
     />
   );
+  return showEffort && effort ? <EffortSection effort={effort}>{toggles}</EffortSection> : toggles;
+}
+
+function PanelSections(sectionProps: SectionProps) {
   return (
     <>
-      <ModelList model={model} rememberAccess={accessChange.rememberAccess} />
-      {showEffort && effort ? <EffortSection effort={effort}>{toggles}</EffortSection> : toggles}
+      <ModelList model={sectionProps.props.model} rememberAccess={sectionProps.accessChange.rememberAccess} />
+      <EffortAndToggles {...sectionProps} />
     </>
+  );
+}
+
+/**
+ * The Recent tab: the current setting with its effort and speed right under
+ * it, then whole settings to switch to. Picking a row makes it Current, so
+ * changing a recent setting's effort is the row, then the level.
+ */
+function RecentView({ recents, pickContext, ...sectionProps }: SectionProps & {
+  recents: NonNullable<ModelSettingsPickerProps["recents"]>;
+  pickContext: ModelSettingsPickContext;
+}) {
+  const { provider, model, speed } = sectionProps.props;
+  return (
+    <div className="model-settings__recent">
+      <section aria-label="Current" className="model-settings__section model-settings__current">
+        <div aria-hidden="true" className="model-settings__label">Current</div>
+        <div className="model-settings__current-row">
+          <span aria-hidden="true" className="model-settings__check"><CheckIcon size={12} /></span>
+          <QuickSummary
+            model={model.label}
+            {...(provider ? { provider: provider.label } : {})}
+            {...(speed && !speed.lockedReason ? { speed: speed.value } : {})}
+          />
+          {recents.currentDetail ? (
+            <span className="model-settings__quick-detail">{recents.currentDetail}</span>
+          ) : null}
+        </div>
+        <EffortAndToggles {...sectionProps} />
+      </section>
+      <div className="model-settings__recent-rows">
+        <ModelSettingsQuickList label={recents.label} pickContext={pickContext} sections={recents.sections} />
+        {recents.status}
+      </div>
+    </div>
+  );
+}
+
+/** The search field that heads a panel with a provider rail. */
+function SearchField(props: { query: string; onChange: (query: string) => void }) {
+  return (
+    <div className="model-settings__search">
+      <SearchIcon size={13} />
+      <input
+        aria-label="Search models"
+        className="model-settings__search-input"
+        placeholder="Search models"
+        spellCheck={false}
+        type="text"
+        value={props.query}
+        onChange={(event) => props.onChange(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key !== "ArrowDown") return;
+          // Down from the field walks into the results, as from a menu's top.
+          const first = event.currentTarget.closest(".model-settings__panel")
+            ?.querySelector<HTMLElement>('.model-settings__main [role="option"]:not(:disabled)');
+          if (!first) return;
+          event.preventDefault();
+          first.focus();
+        }}
+      />
+    </div>
+  );
+}
+
+/** The most model matches the search lists; a query narrows the rest. */
+export const MODEL_SETTINGS_SEARCH_LIMIT = 40;
+
+/**
+ * The search's matches: models whose name (or provider's name) holds every
+ * word of the query, in catalog order, then the quick rows that do.
+ */
+export function searchModelSettings(
+  query: string,
+  entries: readonly ModelSettingsSearchEntry[],
+  sections: readonly ModelSettingsQuickSection[],
+): { models: ModelSettingsSearchEntry[]; modelCount: number; sections: ModelSettingsQuickSection[] } {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const matches = (text: string) => {
+    const haystack = text.toLowerCase();
+    return words.every((word) => haystack.includes(word));
+  };
+  const found = words.length === 0 ? [] : entries.filter((entry) => matches(`${entry.provider} ${entry.model}`));
+  return {
+    models: found.slice(0, MODEL_SETTINGS_SEARCH_LIMIT),
+    modelCount: found.length,
+    sections: words.length === 0 ? [] : sections
+      .map((section) => ({
+        ...section,
+        rows: section.rows.filter((row) => matches(`${row.provider ?? ""} ${row.model}`)),
+      }))
+      .filter((section) => section.rows.length > 0),
+  };
+}
+
+function SearchResults(props: {
+  query: string;
+  entries: ModelSettingsSearchEntry[];
+  recents: ModelSettingsPickerProps["recents"];
+  providerValue: string;
+  selectedModel: string;
+  pickContext: ModelSettingsPickContext;
+  onPick: (entry: ModelSettingsSearchEntry) => void;
+}) {
+  const result = searchModelSettings(props.query, props.entries, props.recents?.sections ?? []);
+  const sections: ModelSettingsQuickSection[] = [
+    {
+      heading: {
+        title: "Models",
+        detail: result.modelCount > result.models.length
+          ? `${result.models.length} of ${result.modelCount}`
+          : `${result.modelCount} ${result.modelCount === 1 ? "match" : "matches"}`,
+      },
+      rows: result.models.map((entry) => ({
+        key: `search-${entry.key}`,
+        provider: entry.provider,
+        model: entry.model,
+        selected: entry.providerValue === props.providerValue && entry.modelValue === props.selectedModel,
+        onPick: () => props.onPick(entry),
+      })),
+    },
+    ...result.sections,
+  ];
+  return (
+    <div className="model-settings__recent">
+      {result.models.length === 0 && result.sections.length === 0 ? (
+        <p className="model-settings__empty" role="status">No models match</p>
+      ) : (
+        <ModelSettingsQuickList label="Search results" pickContext={props.pickContext} sections={sections} />
+      )}
+    </div>
   );
 }
 
@@ -828,17 +1045,26 @@ function Disclosure(props: { label: string; hint?: ReactNode; children: ReactNod
   );
 }
 
-function ProviderRail({ choices, recent, onActivate }: {
+function ProviderRail({ choices, recent, searching, onActivate }: {
   choices: NonNullable<NonNullable<ModelSettingsPickerProps["provider"]>["choices"]>;
   /** The Recent tab above the providers, and whether its rows are shown. */
   recent?: { active: boolean; onShow: () => void };
+  /** Search results fill the panel: no tab is shown, so none is marked. */
+  searching?: boolean;
   /** A click on any provider row, the chosen one's included, shows its editor. */
   onActivate: () => void;
 }) {
   const unavailable = choices.unavailable ?? [];
   const unavailableLabel = choices.unavailableLabel ?? "Unavailable";
+  // The rail is narrow: a provider's details ("Runs on Codex · 9 models")
+  // are its tooltip, not a second line.
+  const options = choices.options.map((choice) => choice.description ? {
+    ...choice,
+    description: undefined,
+    tooltip: [choice.description, choice.tooltip].filter(Boolean).join(". "),
+  } : choice);
   return (
-    <div className={`model-settings__rail${recent?.active ? " model-settings__rail--recent" : ""}`}>
+    <div className={`model-settings__rail${recent?.active || searching ? " model-settings__rail--recent" : ""}`}>
       {recent ? (
         <>
           <button
@@ -855,9 +1081,9 @@ function ProviderRail({ choices, recent, onActivate }: {
           <div aria-hidden="true" className="model-settings__separator" />
         </>
       ) : null}
-      <div aria-hidden="true" className="model-settings__label">Provider</div>
+      {recent ? null : <div aria-hidden="true" className="model-settings__label">Provider</div>}
       <ChoiceListbox
-        groups={[{ choices: choices.options }]}
+        groups={[{ choices: options }]}
         label="Provider"
         list="provider"
         value={choices.value}
@@ -1193,24 +1419,69 @@ export type ModelSettingsQuickRow = {
   /** Muted text at the row's end, such as "This thread". */
   detail?: string;
   selected: boolean;
-  onPick: () => void;
+  onPick: (picker: ModelSettingsPickContext) => void;
 };
 
+/** A run of quick rows, under a heading or none. */
+export type ModelSettingsQuickSection = {
+  heading?: { title: string; detail?: string };
+  rows: ModelSettingsQuickRow[];
+};
+
+/** Provider · model, the effort meter and name, and speed bolts: a setting in one line. */
+function QuickSummary(props: {
+  provider?: string;
+  model: string;
+  effort?: string;
+  effortStops?: string[];
+  speed?: CodexSpeed;
+  /** Hidden from assistive technology when the row carries its own label. */
+  hidden?: boolean;
+}) {
+  const stops = props.effort === PERSISTENT_EFFORT ? [] : effortBar(props.effortStops ?? []).levels;
+  return (
+    <span aria-hidden={props.hidden || undefined} className="model-settings__quick-summary">
+      {props.provider ? (
+        <>
+          <span className="model-settings__pill-provider">{props.provider}</span>
+          {" "}
+          <span aria-hidden="true" className="model-settings__pill-sep">·</span>
+          {" "}
+        </>
+      ) : null}
+      <span className="model-settings__quick-model">{props.model}</span>
+      {props.effort ? (
+        <span className={`model-settings__pill-effort${props.effort === PERSISTENT_EFFORT ? " is-persistent" : ""}`}>
+          {stops.length > 0 ? <EffortMeter count={stops.length} index={stops.indexOf(props.effort)} /> : null}
+          <span>{props.effort}</span>
+        </span>
+      ) : null}
+      {props.speed && props.speed !== "standard" ? (
+        <span className="model-settings__pill-bolt">
+          {Array.from({ length: SPEED_BOLTS[props.speed] }, (_, index) => (
+            <LightningIcon key={index} size={11} />
+          ))}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
 /**
- * A short list of whole settings, each one click: the to-do card's This
- * thread, Suggested and Recent rows above the editor. One listbox, so the
- * arrow keys walk every row; a titled section is an ARIA group inside it.
+ * A short list of whole settings, each one click: the Recent tab's rows,
+ * and search matches. One listbox, so the arrow keys walk every row; a
+ * titled section is an ARIA group inside it.
  */
-export function ModelSettingsQuickList(props: {
+function ModelSettingsQuickList(props: {
   label: string;
-  sections: { heading?: { title: string; detail?: string }; rows: ModelSettingsQuickRow[] }[];
+  sections: readonly ModelSettingsQuickSection[];
+  pickContext: ModelSettingsPickContext;
 }) {
   const sections = props.sections.filter((section) => section.rows.length > 0);
   const rows = sections.flatMap((section) => section.rows);
   if (rows.length === 0) return null;
   const tabbable = rows.find((row) => row.selected)?.key ?? rows[0]?.key;
   const renderRow = (row: ModelSettingsQuickRow) => {
-    const stops = row.effort === PERSISTENT_EFFORT ? [] : effortBar(row.effortStops ?? []).levels;
     return (
       <button
         aria-description={row.detail}
@@ -1226,33 +1497,22 @@ export function ModelSettingsQuickList(props: {
         role="option"
         tabIndex={row.key === tabbable ? 0 : -1}
         type="button"
-        onClick={row.onPick}
+        onClick={() => {
+          // The chosen row is already the setting: nothing to apply.
+          if (!row.selected) row.onPick(props.pickContext);
+        }}
       >
         <span aria-hidden="true" className="model-settings__check">
           {row.selected ? <CheckIcon size={12} /> : null}
         </span>
-        <span aria-hidden="true" className="model-settings__quick-summary">
-          {row.provider ? (
-            <>
-              <span className="model-settings__pill-provider">{row.provider}</span>
-              <span className="model-settings__pill-sep">·</span>
-            </>
-          ) : null}
-          <span className="model-settings__quick-model">{row.model}</span>
-          {row.effort ? (
-            <span className={`model-settings__pill-effort${row.effort === PERSISTENT_EFFORT ? " is-persistent" : ""}`}>
-              {stops.length > 0 ? <EffortMeter count={stops.length} index={stops.indexOf(row.effort)} /> : null}
-              <span>{row.effort}</span>
-            </span>
-          ) : null}
-          {row.speed && row.speed !== "standard" ? (
-            <span className="model-settings__pill-bolt">
-              {Array.from({ length: SPEED_BOLTS[row.speed] }, (_, index) => (
-                <LightningIcon key={index} size={11} />
-              ))}
-            </span>
-          ) : null}
-        </span>
+        <QuickSummary
+          hidden
+          model={row.model}
+          {...(row.provider ? { provider: row.provider } : {})}
+          {...(row.effort ? { effort: row.effort } : {})}
+          {...(row.effortStops ? { effortStops: row.effortStops } : {})}
+          {...(row.speed ? { speed: row.speed } : {})}
+        />
         {row.detail ? <span aria-hidden="true" className="model-settings__quick-detail">{row.detail}</span> : null}
       </button>
     );
