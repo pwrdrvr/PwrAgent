@@ -52056,11 +52056,12 @@ div.composer-error-row__toggle {
 /* The DataTooltipLayer portal. One instance serves every declarative
    `data-tooltip` control in the window, so it has to clear every surface
    such a control can sit in: the composer and transcript, the director voice
-   panel (135), and the full-window Settings and Automations layers (120).
-   That is the 140 layer `.pr-status-card` and `.messaging-status-tooltip` use
-   for the same reason. */
+   panel (135), the full-window Settings and Automations layers (120), and
+   the portalled popover layer (150) of the model settings panel on to-do
+   cards and Settings, whose rail and Recent rows explain themselves in
+   tooltips. At 140 those drew under the panel. */
 .viewport-tooltip.data-tooltip-layer {
-  z-index: 140;
+  z-index: 160;
 }
 
 /* A path from PathWrappingText (lib/path-wrapping-text.tsx). Each segment
