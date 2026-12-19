@@ -64,6 +64,7 @@ it("matches the origin-fencing oracle across scopes, authority, direction, and s
   const originKindArb = fc.constantFrom<"local" | "self" | "other">("local", "self", "other");
   const spoofArb = fc.constantFrom<"none" | "link_origin" | "linkOriginId">("none", "link_origin", "linkOriginId");
   const authorityArb = fc.constantFrom<undefined | false | true>(undefined, false, true);
+  const actorKindArb = fc.constantFrom<"omitted" | "direct" | "relayed">("omitted", "direct", "relayed");
 
   fc.assert(
     fc.property(
@@ -71,22 +72,28 @@ it("matches the origin-fencing oracle across scopes, authority, direction, and s
       scopeArb,
       fc.boolean(),
       authorityArb,
+      actorKindArb,
       originKindArb,
       spoofArb,
-      (receiveScopes, peerReceiveScopes, isClient, fullThreadAccess, originKind, spoof) => {
+      (receiveScopes, peerReceiveScopes, isClient, fullThreadAccess, actorKind, originKind, spoof) => {
         const peer = "peer_a";
+        const actor = actorKind === "relayed" ? "relayed_peer" : actorKind === "direct" ? peer : undefined;
+        const effectiveActor = actor ?? peer;
         const session = fakeSession(peer, receiveScopes, peerReceiveScopes, isClient);
-        const authority = fullThreadAccess === undefined ? undefined : { fullThreadAccess };
-        const expectedUnfenced = Boolean(receiveScopes & Pwf3GrantScope.SCOPE_PEER_ADMIN)
+        const authority = fullThreadAccess === undefined && actor === undefined
+          ? undefined
+          : { ...(fullThreadAccess !== undefined && { fullThreadAccess }), ...(actor !== undefined && { actor }) };
+        const isDirectPeer = !actor || actor === peer;
+        const expectedUnfenced = (isDirectPeer && Boolean(receiveScopes & Pwf3GrantScope.SCOPE_PEER_ADMIN))
           || (fullThreadAccess === true && Boolean(receiveScopes & Pwf3GrantScope.SCOPE_THREAD_OPERATE));
 
         const stamped = stampOrigin(session, { title: "t" }, authority);
-        expect(stamped.link_origin).toBe(expectedUnfenced ? undefined : peer);
+        expect(stamped.link_origin).toBe(expectedUnfenced ? undefined : effectiveActor);
         expect(Reflect.set(stamped, "link_origin", "peer_b")).toBe(false);
 
-        const threadOrigin = originKind === "local" ? undefined : originKind === "self" ? peer : "peer_b";
-        const patch = spoof === "none" ? { threadId: "t1" } : { threadId: "t1", [spoof]: peer };
-        const expectedAllowed = spoof === "none" && (expectedUnfenced || threadOrigin === peer);
+        const threadOrigin = originKind === "local" ? undefined : originKind === "self" ? effectiveActor : "peer_b";
+        const patch = spoof === "none" ? { threadId: "t1" } : { threadId: "t1", [spoof]: effectiveActor };
+        const expectedAllowed = spoof === "none" && (expectedUnfenced || threadOrigin === effectiveActor);
 
         if (expectedAllowed) {
           expect(() => guardMutation(session, { link_origin: threadOrigin }, patch, authority)).not.toThrow();
@@ -482,6 +489,90 @@ it("regression: fences nested durable requests, forkThread, grouping, opaque que
     envelope(contained.id, "backend.startTurn", { backend: "codex", threadId: "relay_owned" }),
     "turn_control",
   )).toThrowError(expect.objectContaining({ code: E.ERR_LINK_ORIGIN_FENCED }));
+
+  // 7. Supplying threadIds alongside threadId MUST NOT bypass fencing of threadId.
+  expect(() => host.app.origins.authorize(
+    guest.bridge,
+    envelope(guest.id, "backend.startTurn", {
+      backend: "codex",
+      threadId: "local_thread",
+      threadIds: ["guest_owned"],
+    }),
+    "turn_control",
+  )).toThrowError(expect.objectContaining({ code: E.ERR_LINK_ORIGIN_FENCED }));
+  expect(() => host.app.origins.authorize(
+    guest.bridge,
+    envelope(guest.id, "backend.renameThread", {
+      backend: "codex",
+      threadId: "local_thread",
+      threadIds: [],
+    }),
+    "turn_control",
+  )).toThrowError(expect.objectContaining({ code: E.ERR_LINK_ORIGIN_FENCED }));
+
+  // 8. SCOPE_PEER_ADMIN on a relay hop MUST NOT bypass fencing for a relayed restricted actor.
+  const adminRelaySession = fakeSession("admin_relay", Pwf3GrantScope.SCOPE_PEER_ADMIN | Pwf3GrantScope.SCOPE_THREAD_OPERATE);
+  expect(stampOrigin(adminRelaySession, { title: "t" }, { fullThreadAccess: false, actor: "restricted_actor" }).link_origin)
+    .toBe("restricted_actor");
+  expect(() => guardMutation(
+    adminRelaySession,
+    { link_origin: undefined },
+    { threadId: "local_thread" },
+    { fullThreadAccess: false, actor: "restricted_actor" },
+  )).toThrowError(expect.objectContaining({ code: E.ERR_LINK_ORIGIN_FENCED }));
+  expect(() => guardMutation(
+    adminRelaySession,
+    { link_origin: undefined },
+    { threadId: "local_thread" },
+    { fullThreadAccess: false, actor: "admin_relay" },
+  )).not.toThrow();
+
+  // 9. archivePromotion.children MUST be origin-fenced alongside archived/anchor/parent.
+  expect(() => host.app.origins.authorize(
+    guest.bridge,
+    envelope(guest.id, "backend.updateSubthreadOrder", {
+      backend: "codex",
+      parentThreadId: "guest_owned",
+      archivePromotion: {
+        archived: { backend: "codex", threadId: "guest_owned", instanceId: "owner" },
+        anchor: { backend: "codex", threadId: "guest_owned", instanceId: "owner" },
+        parent: null,
+        children: [
+          { ref: { backend: "codex", threadId: "local_thread" }, summary: {}, instanceLabel: "owner" },
+        ],
+      },
+    }),
+    "thread_grouping",
+  )).toThrowError(expect.objectContaining({ code: E.ERR_LINK_ORIGIN_FENCED }));
+
+  // 10. parentThreadId on startThread, forkThread, and materializeDirectoryLaunchpad MUST be origin-fenced.
+  for (const [method, params] of [
+    ["backend.startThread", { backend: "codex", parentThreadId: "local_thread" }],
+    ["backend.materializeDirectoryLaunchpad", { backend: "codex", directoryKey: "d", parentThreadId: "local_thread" }],
+    ["backend.forkThread", { backend: "codex", sourceThreadId: "guest_owned", parentThreadId: "local_thread" }],
+    ["backend.forkThread", { backend: "codex", sourceThreadId: "", parentThreadId: "guest_owned" }],
+  ] as const) {
+    expect(() => host.app.origins.authorize(guest.bridge, envelope(guest.id, method, { ...params }), "turn_control"), `guest:${method}`)
+      .toThrowError(expect.objectContaining({ code: E.ERR_LINK_ORIGIN_FENCED }));
+    expect(() => host.app.origins.authorize(fullPeer.bridge, envelope(fullPeer.id, method, { ...params }), "turn_control"), `full:${method}`)
+      .not.toThrow();
+  }
+  // Guest CAN attach a newly created/forked/materialized thread under its own parent thread.
+  expect(() => host.app.origins.authorize(
+    guest.bridge,
+    envelope(guest.id, "backend.startThread", { backend: "codex", parentThreadId: "guest_owned" }),
+    "turn_control",
+  )).not.toThrow();
+  expect(() => host.app.origins.authorize(
+    guest.bridge,
+    envelope(guest.id, "backend.materializeDirectoryLaunchpad", { backend: "codex", directoryKey: "d", parentThreadId: "guest_owned" }),
+    "turn_control",
+  )).not.toThrow();
+  expect(() => host.app.origins.authorize(
+    guest.bridge,
+    envelope(guest.id, "backend.forkThread", { backend: "codex", sourceThreadId: "guest_owned", parentThreadId: "guest_owned" }),
+    "turn_control",
+  )).not.toThrow();
 });
 
 it("MBT: stateful model of ThreadOrigins across creates, forks, mutations, role flips, and restarts", () => {

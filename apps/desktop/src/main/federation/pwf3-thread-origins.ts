@@ -48,10 +48,9 @@ function* targetThreads(patch: Record<string, unknown>, defaultBackend: string):
       const target = pair(defaultBackend, id);
       if (target) yield target;
     }
-  } else {
-    const target = pair(defaultBackend, patch.threadId);
-    if (target) yield target;
   }
+  const target = pair(defaultBackend, patch.threadId);
+  if (target) yield target;
 
   const parent = pair(patch.parentThreadBackend ?? patch.parentBackend, patch.parentThreadId);
   if (parent) yield parent;
@@ -80,6 +79,16 @@ function* targetThreads(patch: Record<string, unknown>, defaultBackend: string):
         const item = ref as Record<string, unknown>;
         const target = pair(item.backend, item.threadId);
         if (target) yield target;
+      }
+    }
+    if (Array.isArray(promo.children)) {
+      for (const entry of promo.children) {
+        if (entry && typeof entry === "object") {
+          const child = entry as Record<string, unknown>;
+          const ref = child.ref && typeof child.ref === "object" ? child.ref as Record<string, unknown> : child;
+          const target = pair(ref.backend, ref.threadId);
+          if (target) yield target;
+        }
       }
     }
   }
@@ -136,9 +145,20 @@ export class ThreadOrigins {
     const backend = typeof patch.backend === "string" ? patch.backend : "codex";
     if (request.method === "backend.startThread" || request.method === "backend.forkThread"
       || request.method === "backend.materializeDirectoryLaunchpad") {
-      if (request.method === "backend.forkThread") {
-        const sourceId = typeof patch.sourceThreadId === "string" && patch.sourceThreadId ? patch.sourceThreadId : undefined;
-        bridge.guardAll(() => sourceId ? [this.get(backend, sourceId)] : [], patch, request.sourceInstanceId);
+      const parentId = typeof patch.parentThreadId === "string" && patch.parentThreadId ? patch.parentThreadId : undefined;
+      const parentBackend = typeof patch.parentThreadBackend === "string"
+        ? patch.parentThreadBackend
+        : typeof patch.parentBackend === "string" ? patch.parentBackend : backend;
+      if (request.method === "backend.forkThread" || parentId) {
+        bridge.guardAll(() => {
+          const origins: Array<string | undefined> = [];
+          if (request.method === "backend.forkThread") {
+            const sourceId = typeof patch.sourceThreadId === "string" && patch.sourceThreadId ? patch.sourceThreadId : undefined;
+            origins.push(sourceId ? this.get(backend, sourceId) : undefined);
+          }
+          if (parentId) origins.push(this.get(parentBackend, parentId));
+          return origins;
+        }, patch, request.sourceInstanceId);
       }
       return (result: unknown) => {
         if (!result || typeof result !== "object" || !("threadId" in result) || typeof result.threadId !== "string") {

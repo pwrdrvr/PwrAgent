@@ -26,7 +26,8 @@ function hasOriginField(value: object) {
 
 function hasUnfencedAccess(session: Session, authority?: OriginAuthority) {
   const scopes = session.receiveScopes;
-  if (scopes & Pwf3GrantScope.SCOPE_PEER_ADMIN) return true;
+  const isDirectPeer = !authority?.actor || authority.actor === session.peer;
+  if (isDirectPeer && (scopes & Pwf3GrantScope.SCOPE_PEER_ADMIN)) return true;
   return authority?.fullThreadAccess === true && Boolean(scopes & Pwf3GrantScope.SCOPE_THREAD_OPERATE);
 }
 
