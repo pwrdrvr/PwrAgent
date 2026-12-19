@@ -14,11 +14,11 @@ import { attachSqliteWriteMetrics, measureSqliteWrites } from "@pwragent/sqlite-
 import { canonicalDurableSteerRequest } from "@pwragent/shared/durable-turn-request";
 import * as navigation from "../app-server/navigation-query-source";
 import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
-import { bindDesktopEngine, DesktopRemoteBackend } from "../federation/pwf3-desktop-engine";
+import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "../federation/pwf3-desktop-engine";
 import { FederationRemoteBackendClient } from "../federation/federation-backend-bridge";
 import { FederationFilePullReader, pullDesktopMarkdown } from "../federation/federation-file-pull";
 import { TurnInputViewers } from "../federation/turn-input-viewers";
-import { ProductionPolicy } from "../federation/pwf3-production-policy";
+import { ProductionPolicy, trustedPeerPin } from "../federation/pwf3-production-policy";
 import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 
 type Host = Parameters<typeof bindDesktopEngine>[2];
@@ -27,7 +27,7 @@ const target = { kind: "thread", thread } as const;
 const bytes = Buffer.from([0, 0xff, 12, 235]);
 const signal = new AbortController().signal;
 
-async function network(routed: boolean, queued = false) {
+async function network(routed: boolean, queued = false, factoryGrant?: boolean) {
   const root = mkdtempSync(join(tmpdir(), "pwf3-engine-"));
   const db = StateDb.open(join(root, "db"));
   attachSqliteWriteMetrics({ db: db.raw, dbPath: db.raw.name });
@@ -48,13 +48,20 @@ async function network(routed: boolean, queued = false) {
       readSecretStorageState: () => ({ available: true, encrypted: true, backend: "file-key" }),
     } as Parameters<typeof policy.build>[0], local, root, [], pin => pin)!;
     const { privateKey } = generateKeyPairSync("ed25519");
+    const pem = createPublicKey(privateKey).export({ type: "spki", format: "pem" }).toString();
     const key = createPublicKey(privateKey).export({ type: "spki", format: "der" }).subarray(-32);
     const identity = { id: local, scopes: 4095n, key, sign: (data: Uint8Array) => sign(null, data, privateKey) };
     const caps: FederationCapability[] = [
       "gateway_relay", "thread_navigation", "thread_detail", "turn_control", "remote_project_management_v1",
       "federated_search", "turn_input_blobs", "messaging_route", "messaging_files", "file_pull", "file_push",
     ];
+    if (factoryGrant !== undefined && (local === "owner" || factoryGrant)) caps.push("factory_federation_v2");
     const permissions = { filePull: true, filePullOutsideThreadDirectories: false, filePush: false, portForwarding: false, remoteShells: false };
+    const threadExists = vi.fn(async () => true);
+    const services = new DesktopThreadServices({
+      instanceId: local, allowForwarding: () => permissions.portForwarding, threadExists,
+    });
+    close.push(() => services.dispose());
     const routes = new Map<string, string>();
     type Listener = Parameters<Host["desktop"]["registry"]["onEvent"]>[0];
     const listeners = new Set<Listener>();
@@ -65,10 +72,46 @@ async function network(routed: boolean, queued = false) {
       permissions: () => permissions,
       resolveThread: async () => ({ linkedDirectories: [], projectKey: root } as never),
     });
+    const screen = { cols: 80, rows: 24, seq: 1, data: "hello" };
+    const terminal = async () => ({ sessionId: "term", cwd: root, shell: "sh", status: "running", snapshot: { ...screen } });
+    const pty = {
+      open: terminal, snapshot: terminal, detachRawOutput() {},
+      resize(_viewer: string, { cols, rows }: { cols: number; rows: number }) { Object.assign(screen, { cols, rows }); },
+    } as unknown as ReturnType<Host["pty"]>;
     const desktop = {
       turnViewers, preview,
+      backend: {
+        listMcpConnections: async () => ({ connections: [] }),
+        listRecentFileReferences: async () => ({ files: [{ path: join(root, "example.txt") }] }),
+      },
+      overlay: { readThreadPricing: async () => ({ lines: [
+        { inputTokens: 3, outputTokens: 4, totalCostMicros: 5 }, { inputTokens: 7, outputTokens: 8, totalCostMicros: 9 },
+      ] }) },
+      checkoutCatalog: (viewer: string, offset: number) => ({
+        version: 1, generation: "v1", more: offset === 0, views: [{ resource: { resourceId: viewer + offset, displayName: "CPU" } }],
+      }),
+      questions: {
+        list: () => ({ questions: [{ ...thread, messageId: "q", createdAt: 10, questions: [{ title: "Continue?" }] }] }),
+        listPending: () => [],
+      },
+      notices: async () => ({ ok: true, snapshot: { unread: [{ ...thread, id: "n", title: "Ready", deliveredAt: 11 }],
+        scheduled: [], earlier: [] } }),
+      reviews: { listReviews: () => ({ reviews: [{ ...thread, id: "r", updatedAt: 1, status: "open" }] }) },
+      research: { listMathosSwarms: async () => ({ ok: true, swarms: [{ session: "s", swarm: "alpha" }] }) },
+      factoryProjects: async () => ({ projects: [{ ownerProjectKey: "pr", label: "Example" }] }),
+      messagingPlatforms: async () => [{ platform: "slack", health: "connected", changedAt: 12 }],
+      recents: { listModelSettingsRecents: () => [{ backend: "codex", model: "model" }] },
+      projects: {
+        handle: async (_viewer: string, action: string) => action === "listRoots"
+          ? { action, roots: [root] }
+          : action === "register" ? { action, project: { directoryKey: "persisted" } }
+            : { action, folders: ["src", "test"], truncated: false },
+      },
       inbox: join(root, local, "inbox"), store: new SqliteCommandReceiptStore(db),
       registry: {
+        getLocalFilePrivateStorageRoots: () => [],
+        describeThreadMcpConnections: async () => ({ connections: [{ connectionId: "conn", displayName: "Local" }] }),
+        accessAgentMemorySettings: async () => ({ content: "memory", revision: "rev" }),
         renameThread, submitTurn, onEvent: (fn: Listener) => { listeners.add(fn); return () => listeners.delete(fn); },
         steerTurn: async () => ({ turnId: "active" }),
         getActiveTurnForThread: () => ({ turnId: "active" }),
@@ -93,21 +136,25 @@ async function network(routed: boolean, queued = false) {
         source: (peer, via) => routes.get(peer) === via ? caps : undefined },
       callbacks: () => ({ onEnvelope: legacy }), connected() {}, disconnected() {},
       todos: async () => [], dependencies: async () => [], commit: legacy,
-      services: () => ({} as ReturnType<Host["services"]>), pty: () => undefined, output: legacy,
+      services: () => services, pty: () => pty, output: legacy,
     });
     close.push(() => engine.dispose());
-    return { identity, engine, carrier, routes, permissions, listeners, caps, entries, turnViewers, reads };
+    return { identity, pem, engine, services, threadExists, screen, desktop, carrier, routes, permissions, listeners, caps, entries, turnViewers, reads };
   }
 
   type Node = ReturnType<typeof node>;
   async function link(a: Node, b: Node) {
     function connect(here: Node, there: Node, remote: () => Session, dial = false) {
       here.routes.set(there.identity.id, there.identity.id);
+      const trusted = trustedPeerPin(there.identity.id, there.pem, "full", here.caps, here.permissions);
+      const grants = factoryGrant === undefined ? undefined : desktopGatewayGrants(trusted.scopes, 0n);
+      const pin = !grants ? there.identity : dial ? { ...trusted, scopes: grants.pinScopes } : trusted;
       return new Session({
         pause() {}, resume() {}, close() {},
         write(data, done) { queueMicrotask(() => { remote().receive(data); done(); }); },
       }, {
-        ...here.carrier, identity: here.identity, pins: () => [there.identity], scopes: 4095n, receiveScopes: 4095n,
+        ...here.carrier, identity: here.identity, pins: () => [pin],
+        scopes: dial && grants ? grants.requestScopes : here.carrier.scopes, receiveScopes: here.carrier.receiveScopes,
         async handle(frame, abort, session) {
           if (frame.lane === 3) methods.push(here.identity.id + ":" + frame.frameType);
           if (frame.lane === 2 && frame.frameType === 1) methods.push(String(body(frame.payload).get(1)));
@@ -138,8 +185,277 @@ async function network(routed: boolean, queued = false) {
     localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: legacy,
   }), async response => response);
   resetPwf3Telemetry();
-  return { backend: openBackend(), openBackend, viewer, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
+  return { backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
 }
+
+it.each([false, true])("pins the command payload at dispatch across hashing and replay (gateway %s)", async routed => {
+  const { backend, renameThread, legacy } = await network(routed);
+  const command = {
+    tag: "thread.rename" as const, target: { ...thread }, requestId: "edit", createdAtMs: BigInt(Date.now()),
+    typedInput: { title: "original" },
+  };
+  const retry = structuredClone(command);
+  const pending = backend.dispatchDesktop(command);
+  command.typedInput.title = "later";
+  const receipt = await pending;
+  expect(receipt.outcome).toBe("completed");
+  expect(await backend.dispatchDesktop(retry)).toEqual(receipt);
+  expect(renameThread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: "original" }));
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+function serviceFixture() {
+  let now = 0;
+  const services = new DesktopThreadServices({
+    instanceId: "owner", allowForwarding: () => true, threadExists: async () => true, now: () => now,
+  });
+  onTestFinished(() => services.dispose());
+  return { services, expire: () => { now += 60001; } };
+}
+
+const declaration = { name: "docs", port: 8000, protocol: "http", ttlSeconds: 60 } as const;
+
+it.each(["remove", "expire", "dispose"])("does not resurrect a superseded TCP declaration after %s", async action => {
+  const { services, expire } = serviceFixture();
+  // Both membership probes settle before either advertisement returns to
+  // the desktop index. Only the second protocol can own this endpoint.
+  const [, current] = await Promise.all([
+    services.advertise(thread, declaration),
+    services.advertise(thread, { ...declaration, protocol: "https" }),
+  ]);
+  expect(await services.list(thread)).toEqual([current]);
+  expect([...services.threads()]).toEqual([thread]);
+  if (action === "remove") services.remove(thread, current.serviceId);
+  if (action === "expire") expire();
+  if (action === "dispose") {
+    const pending = services.advertise(thread, { ...declaration, port: 8001 });
+    // Run disposal after the base commit but before desktop publication.
+    await Promise.resolve();
+    services.dispose();
+    await pending;
+  }
+  expect(await services.list(thread)).toEqual([]);
+  expect({ threads: [...services.threads()], present: services.hasThread(thread) }).toEqual({ threads: [], present: false });
+});
+
+it("bounds TCP membership work per lease independently of unrelated declarations", async () => {
+  for (const count of [8, 16, 32]) {
+    const { services } = serviceFixture();
+    let probes = 0;
+    const keys = Array.from({ length: count }, (_, i) => ({
+      backend: thread.backend, get threadId() { probes++; return String(i); },
+    }));
+    for (const key of keys) await services.advertise(key, declaration);
+    probes = 0;
+    expect(keys.every(key => services.hasThread(key))).toBe(true);
+    expect(probes).toBeLessThanOrEqual(count * 2);
+  }
+});
+
+it.each([false, true])("negotiates checkout discovery using the configured gateway grant %s", async granted => {
+  const { backend, first } = await network(false, false, granted);
+  expect(first.client.receiveScopes & Pwf3GrantScope.SCOPE_FACTORY_OPERATE).toBe(0n);
+  expect(Boolean(first.client.peerReceiveScopes & Pwf3GrantScope.SCOPE_FACTORY_OPERATE)).toBe(granted);
+  const result = backend.readDesktop({ tag: "checkout.discovery", selector: {} });
+  if (granted) await expect(result).resolves.toMatchObject({ items: [{ id: "viewer0" }, { id: "viewer1" }] });
+  else await expect(result).rejects.toThrow();
+});
+
+it("bounds owner inventory probes for actual TCP lease dispatches", async () => {
+  const { owner, backend } = await network(false);
+  owner.caps.push("service_forward_v2");
+  owner.permissions.portForwarding = true;
+  for (let i = 1; i <= 32; i++) {
+    const { serviceId, port } = await owner.services.advertise({ ...thread, threadId: String(i) }, declaration);
+    if (![8, 16, 32].includes(i)) continue;
+    owner.threadExists.mockClear();
+    const createdAtMs = BigInt(Date.now());
+    const lease = await backend.dispatchDesktop({ tag: "tcp.lease", target: { serviceId }, requestId: "lease-" + i,
+      createdAtMs, typedInput: { port, requestedExpiry: createdAtMs + 10000n } });
+    expect(lease.outcome).toBe("completed");
+    expect.soft(owner.threadExists.mock.calls.length, "declarations " + i).toBeLessThanOrEqual(2);
+  }
+});
+
+it("rejects an oversized project receipt before registration", async () => {
+  const { backend, owner, root, methods, legacy } = await network(false);
+  const register = vi.spyOn(owner.desktop.projects!, "handle");
+  const size = 505 - Buffer.byteLength(root) - 3;
+  const part = "a".repeat(Math.floor(size / 3));
+  const segments = [part, part, "c".repeat(size - 2 * part.length)];
+  expect(Buffer.byteLength(join(root, ...segments))).toBe(505);
+  await expect(backend.remoteProject({ action: "register", location: { root, segments } }))
+    .rejects.toMatchObject({ code: E.ERR_ITEM_TOO_LARGE });
+  expect(methods).not.toContain("command.dispatch");
+  await expect(backend.dispatchDesktop({
+    tag: "directory.register", target: { owner: "owner" }, requestId: "oversized", createdAtMs: BigInt(Date.now()),
+    typedInput: { path: join(root, ...segments), name: segments[2] },
+  })).rejects.toMatchObject({ code: E.ERR_ITEM_TOO_LARGE });
+  expect(register).not.toHaveBeenCalled();
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+async function terminalFixture() {
+  const { viewer, owner, client, legacy } = await network(false);
+  owner.permissions.remoteShells = true;
+  owner.caps.push("remote_pty");
+  const control = viewer.engine.remotePty("owner", () => ({
+    open: request => owner.engine.openRaw("viewer", request),
+    resize: legacy, input: legacy, close: legacy, ack: legacy,
+  }));
+  await control.open({ ...thread, cols: 80, rows: 24 });
+  const list = () => client.read({ tag: "pty.list", selector: {} });
+  const { sessionId, lease } = (await list()).items[0];
+  return { owner, client, control, list, scope: { sessionId, lease } };
+}
+
+it("lists live terminal output and Lane 4 geometry", async () => {
+  const { owner, client, control, list, scope } = await terminalFixture();
+  await control.resize({ sessionId: scope.sessionId, cols: 99, rows: 40 });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  owner.screen.seq++;
+  const { session } = await client.read({ tag: "pty.snapshot", selector: { ...scope, lastOutputSeq: 0n } });
+  expect(session).toMatchObject({ columns: 99, rows: 40, outputSeq: 2n });
+  expect((await list()).items).toEqual([session]);
+});
+
+it("keeps terminal exit replayable after stream teardown", async () => {
+  const { owner, client, list, scope } = await terminalFixture();
+  const changed = vi.fn();
+  const failed = vi.fn();
+  const sub = client.subscribeTerminal(scope, changed, failed);
+  await sub.resume();
+  owner.engine.terminalExited("viewer", scope.sessionId, "owner", 7);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const exit = { sessionId: scope.sessionId, state: "exit", exitCode: 7 };
+  expect(changed).toHaveBeenCalledExactlyOnceWith(exit);
+  expect(failed).not.toHaveBeenCalled();
+  expect((await list()).items).toEqual([]);
+  await expect(client.read({ tag: "pty.state", selector: scope })).resolves.toMatchObject({ typedState: exit });
+  sub.suspend();
+  owner.permissions.remoteShells = false;
+  await expect(client.read({ tag: "pty.state", selector: scope })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+});
+
+it("uses the 1.6.x project RPC on a standalone connection", async () => {
+  const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "legacy", sendEnvelope: vi.fn() });
+  const response = { action: "listRoots", roots: ["/repo"] };
+  const sent = vi.spyOn(rpc, "request").mockResolvedValue(response);
+  const backend = new DesktopRemoteBackend(() => undefined, () => [], rpc);
+  await expect(backend.remoteProject({ action: "listRoots" })).resolves.toEqual(response);
+  expect(sent).toHaveBeenCalledOnce();
+  expect(sent).toHaveBeenCalledWith(expect.objectContaining({ params: { action: "listRoots" } }));
+});
+
+it.each([false, true])("routes desktop project reads without a compatibility RPC (gateway %s)", async routed => {
+  const { backend, root, owner, methods, legacy } = await network(routed);
+  await expect(backend.remoteProject({ action: "listRoots" })).resolves.toEqual({ action: "listRoots", roots: [root] });
+  await expect(backend.remoteProject({ action: "browse", location: { root, segments: [] } })).resolves.toMatchObject({
+    action: "browse", folders: ["src", "test"],
+  });
+  expect(methods.filter(method => method === "domain.read")).toHaveLength(routed ? 4 : 2);
+  await expect(backend.remoteProject({ action: "register", location: { root, segments: ["src"] } })).resolves.toEqual({
+    action: "register", project: { directoryKey: "persisted", directoryLabel: "src",
+      directoryPath: join(root, "src").replaceAll("\\", "/") },
+  });
+  owner.caps.splice(owner.caps.indexOf("remote_project_management_v1"), 1);
+  await expect(backend.remoteProject({ action: "listRoots" })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("preserves typed desktop projections and lease identity (gateway %s)", async routed => {
+  const { backend, root, owner, gateway, legacy } = await network(routed);
+  owner.caps.push("thread_mcp_connections", "agent_notifications", "operator_requests", "pending_request_control",
+    "thread_todos", "thread_research", "factory_federation_v2", "service_forward_v2", "peer_roles_v1");
+  owner.permissions.portForwarding = true;
+  if (gateway) {
+    await expect(backend.readDesktop({ tag: "factory.projects", selector: {} })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+    gateway.caps.push("factory_federation_v2", "service_forward_v2");
+    gateway.permissions.portForwarding = true;
+  }
+  const path = join(root, "example.txt");
+  writeFileSync(path, bytes);
+  await expect(backend.readDesktop({ tag: "files.browse", selector: { thread, path: root } }))
+    .resolves.toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ path, length: 4n })]) });
+  await expect(backend.readDesktop({ tag: "files.recent", selector: { thread } }))
+    .resolves.toMatchObject({ items: [{ path, length: 4n }] });
+  await expect(backend.readDesktop({ tag: "mcp.describe", selector: { thread } }))
+    .resolves.toEqual({ items: [{ id: "conn", name: "Local" }] });
+  await expect(backend.readDesktop({ tag: "agent.memory", selector: thread })).resolves.toMatchObject({ text: "memory" });
+  await expect(backend.readDesktop({ tag: "todo.review", selector: target }))
+    .resolves.toMatchObject({ items: [{ reviewId: "r", thread }] });
+  await expect(backend.readDesktop({ tag: "operator.requests", selector: { thread, filter: "all" } }))
+    .resolves.toMatchObject({ items: [{ requestId: "q", text: "Continue?" }] });
+  await expect(backend.readDesktop({ tag: "notifications.snapshot", selector: { thread } }))
+    .resolves.toMatchObject({ items: [{ requestId: "n", text: "Ready" }] });
+  await expect(backend.readDesktop({ tag: "research.listMathosSwarms", selector: {} }))
+    .resolves.toEqual({ items: [{ id: "s", name: "alpha" }] });
+  await expect(backend.readDesktop({ tag: "factory.projects", selector: {} }))
+    .resolves.toEqual({ items: [{ id: "pr", name: "Example" }] });
+  await expect(backend.readDesktop({ tag: "checkout.discovery", selector: {} }))
+    .resolves.toEqual({ items: [{ id: "viewer0", name: "CPU" }, { id: "viewer1", name: "CPU" }] });
+  await expect(backend.readDesktop({ tag: "usage.pricing", selector: thread }))
+    .resolves.toEqual({ inputTokens: 10n, outputTokens: 12n, costMicros: 14n });
+  await expect(backend.readDesktop({ tag: "messaging.platforms", selector: {} }))
+    .resolves.toMatchObject({ items: [{ id: "slack", status: "connected" }] });
+  await expect(backend.readDesktop({ tag: "admin.load", selector: {} })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  const { serviceId, port } = await owner.services.advertise(thread, { name: "docs", protocol: "http", port: 8000 });
+  await expect(backend.readDesktop({ tag: "tcp.services", selector: {} }))
+    .resolves.toEqual({ items: [{ serviceId, name: "docs", port }] });
+  const createdAtMs = BigInt(Date.now());
+  const lease = await backend.dispatchDesktop({ tag: "tcp.lease", target: { serviceId }, requestId: "lease", createdAtMs,
+    typedInput: { port, requestedExpiry: createdAtMs + 10000n } });
+  if (lease.tag !== "tcp.lease" || !lease.result) throw new Error("Missing native lease");
+  expect(owner.services.ownsLease("viewer", lease.result.lease, serviceId, port)).toBe(true);
+  await expect(backend.desktopReceipt({ tag: "tcp.lease", target: { serviceId }, owner: "owner", requestId: "lease" }))
+    .resolves.toEqual(lease);
+  await expect(backend.dispatchDesktop({ tag: "tcp.release", target: { serviceId }, requestId: "release", createdAtMs,
+    typedInput: lease.result })).resolves.toMatchObject({ outcome: "completed" });
+  expect(owner.services.ownsLease("viewer", lease.result.lease, serviceId, port)).toBe(false);
+  owner.permissions.filePull = false;
+  await expect(backend.readDesktop({ tag: "files.recent", selector: { thread } })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(legacy).not.toHaveBeenCalled();
+  const { emissions, innerMethods } = snapshotPwf3Telemetry();
+  expect(innerMethods).toEqual({});
+  for (const method of ["federation.envelope", "backend.readThread", "blob_chunk"]) expect(emissions[method]).toBeUndefined();
+});
+
+// Publisher replay contract only. The four list queries do not yet carry atomic snapshots.
+it.each([false, true])("replays authorized changes from preinstalled owner feeds (gateway %s)", async routed => {
+  const { owner, gateway, client, last, legacy } = await network(routed);
+  owner.caps.push("agent_notifications", "operator_requests", "factory_federation_v2");
+  gateway?.caps.push("factory_federation_v2");
+  const { publisher } = owner.engine;
+  const changes = vi.fn();
+  const failed = vi.fn();
+  const signal = last.server.signal;
+  const feeds = [
+    publisher.operator("viewer", signal), publisher.notifications("viewer", signal),
+    publisher.factory("viewer", "project", signal), publisher.checkout("viewer", "cpu", signal),
+  ];
+  const interests = [{ topic: "operator" }, { topic: "notifications" },
+    { topic: "factory", projectKey: "project" }, { topic: "checkout", resourceId: "cpu" }] as const;
+  const subscriptions = interests.map((interest, i) =>
+    client.subscribeChanges(interest, async () => feeds[i].cursor(), changes, failed));
+  await Promise.all(subscriptions.map(sub => sub.resume()));
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  await flush();
+  publisher.operatorChanged(undefined, "seen", thread);
+  publisher.notificationsChanged(undefined, thread);
+  publisher.factoryChanged(undefined, "other", "policies");
+  publisher.factoryChanged(undefined, "project", "items");
+  publisher.checkoutChanged(undefined, "cpu", "discovery");
+  await flush();
+  expect(changes.mock.calls.map(([event]) => event.kind).sort()).toEqual(["discovery", "items", "seen", "updated"]);
+  expect(failed).not.toHaveBeenCalled();
+  owner.caps.splice(owner.caps.indexOf("agent_notifications"), 1);
+  publisher.notificationsChanged(undefined, thread);
+  await flush();
+  expect(changes).toHaveBeenCalledTimes(4);
+  for (const sub of subscriptions) sub.suspend();
+  for (const feed of feeds) feed.close();
+  expect(legacy).not.toHaveBeenCalled();
+});
 
 it.each([false, true])("keeps reads, receipts and binary transfers native (gateway %s)", async routed => {
   const { client, backend, root, owner, first, last, methods, received, submitTurn, renameThread, legacy } = await network(routed);
@@ -223,6 +539,8 @@ it.each([false, true])("keeps reads, receipts and binary transfers native (gatew
   expect(legacy).not.toHaveBeenCalled();
   const telemetry = snapshotPwf3Telemetry();
   expect(telemetry.innerMethods).toEqual({});
+  expect(telemetry.sentBytes.lane5).toBeGreaterThan(bytes.length);
+  expect(telemetry.receivedBytes.lane5).toBeGreaterThan(bytes.length);
   expect(telemetry.emissions["federation.envelope"]).toBeUndefined();
   expect(telemetry.emissions["backend.readThread"]).toBeUndefined();
   expect(telemetry.emissions.blob_chunk).toBeUndefined();

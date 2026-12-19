@@ -7,9 +7,9 @@ import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
 import { dial as dialPwf3, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
 import { Pwf3GrantScope, WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
-import { bindDesktopEngine, DesktopRemoteBackend } from "./pwf3-desktop-engine";
+import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "./pwf3-desktop-engine";
 import { migrationMethod, migrationProof, restoreGatewayMigration, verifyMigration, type GatewayMigration } from "./pwf3-migration";
-import { gatewayOffer, gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from "./pwf3-production-policy";
+import { gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from "./pwf3-production-policy";
 import { resolveActiveProfilePath } from "../profile";
 import { prepareCarrier, type CarrierConfig } from "./pwf3-carrier-host";
 import { readRetainedTranscriptAudio } from "../app-server/transcript-audio";
@@ -119,6 +119,7 @@ import type { ThreadTodoFeedDelta, ThreadTodosChangedEvent } from "@pwragent/sha
 import { FEDERATION_OPERATOR_QUESTION_CAPABILITIES, FEDERATION_OPERATOR_QUESTION_METHODS,
   registerFederationOperatorQuestionHandlers, type OperatorQuestionOperation,
   type OperatorQuestionOperationRequest, type OperatorQuestionOperationResponse } from "./federation-operator-questions";
+import { localOperatorQuestionOperations } from "../operator-requests/operator-request-runtime";
 import { localThreadTodoOperations } from "../thread-todos/thread-todo-operations";
 import { localResearchOperations } from "../research/research-operations";
 import { manageLocalAgentNotifications } from "../scheduled-actions/agent-notification-operations";
@@ -2040,17 +2041,16 @@ export class DesktopFederationRuntime {
     const full = this.peerRole(id) === "full";
     const migrated = full && this.gatewayCapabilities
       ? trustedPeerPin(id, pem, "full", this.gatewayCapabilities, this.receiverPermissions()).scopes : 0n;
-    const operations = Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
-      | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE;
     const manage = full && this.nativeManagePeers().has(id) ? Pwf3GrantScope.SCOPE_THREAD_MANAGE : 0n;
-    const pin = gatewayPin(id, pem, gatewayOffer | manage | (migrated & operations));
+    const { pinScopes, requestScopes } = desktopGatewayGrants(migrated, manage);
+    const pin = gatewayPin(id, pem, pinScopes);
     this.carrierAbort?.abort();
     const controller = new AbortController();
     this.carrierAbort = controller;
     const identity = await carrier.keys.loadOrCreate();
     if (!current() || controller.signal.aborted) return;
     const result = await dialPwf3({
-      ...carrier, endpoint: options.url, pin, identity, ready: undefined, requestScopes: gatewayOffer | operations,
+      ...carrier, endpoint: options.url, pin, identity, ready: undefined, requestScopes,
       headers: options.headers,
       clientCertificate: options.clientCertificate,
       clientPrivateKey: options.clientPrivateKey,
@@ -4238,6 +4238,9 @@ export class DesktopFederationRuntime {
   }
 
   publishOperatorRequestsChanged(params: { reason: "requests" | "questions" | "seen"; backend?: AppServerBackendKind; threadId?: string }): void {
+    // Thread-scoped question changes also reach the registry publisher.
+    const thread = params.backend && params.threadId ? { backend: params.backend, threadId: params.threadId } : undefined;
+    if (params.reason !== "questions" || !thread) this.application?.publisher.operatorChanged(undefined, params.reason, thread);
     this.forwardLocalBackendEvent({ backend: params.backend ?? "codex",
       notification: { method: "thread/operatorRequests/changed", params } });
     this.forwardLocalBackendEvent({ backend: params.backend ?? "codex",
@@ -4573,7 +4576,7 @@ export class DesktopFederationRuntime {
   }
 
   threadServices(): FederationServices {
-    this.services ??= new FederationServices({
+    this.services ??= new DesktopThreadServices({
       instanceId: this.ensureLocalInstanceId(),
       allowForwarding: () => this.receiverPermissions().portForwarding,
       blockedPorts: () => {
@@ -6493,11 +6496,23 @@ export class DesktopFederationRuntime {
             allowThreadManage: peer => this.nativeManagePeers().has(peer),
             desktop: {
               registry: getDesktopBackendRegistry(),
+              backend: localBackendOperations(() => this.receiverPermissions()),
+              reviews: localThreadTodoOperations,
+              questions: localOperatorQuestionOperations,
+              notices: manageLocalAgentNotifications,
+              research: localResearchOperations,
+              checkoutCatalog: (source, offset) => {
+                if (!this.resourceCheckoutHandler || !this.resourceCheckoutPeerConnected(source)) {
+                  throw new FederationRoleDeniedError("Checkout access requires a connected member.");
+                }
+                return this.resourceCheckoutHandler(source, { operation: "catalog", offset });
+              },
               turnViewers: this.turnViewers,
               preview: filePullReader,
               overlay: {
                 getThreadOverlayState: (...args) => getDesktopOverlayStore().getThreadOverlayState(...args),
                 readThreadToolAccounting: (...args) => getDesktopOverlayStore().readThreadToolAccounting(...args),
+                readThreadPricing: (...args) => getDesktopOverlayStore().readThreadPricing(...args),
               },
               navigation: { markLocalThreadSeen, setLocalDirectoryPin, setLocalThreadSnooze, setLocalThreadSettled },
               admin: { readApplications: () => getDesktopSettingsService().readApplications(), getLoadStatus: collectFederationLoadStatus },
@@ -7955,7 +7970,8 @@ export class DesktopFederationRuntime {
   ): boolean {
     if (method === FEDERATION_PTY_EXIT_METHOD && params && typeof params === "object"
       && "sessionId" in params && typeof params.sessionId === "string") {
-      this.application?.terminalExited(peerId, params.sessionId, "owner");
+      this.application?.terminalExited(peerId, params.sessionId, "owner",
+        "exitCode" in params && typeof params.exitCode === "number" ? params.exitCode : null);
     }
     try {
       this.sendEnvelopeToTarget(peerId, {

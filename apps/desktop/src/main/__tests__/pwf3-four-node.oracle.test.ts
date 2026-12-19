@@ -239,6 +239,8 @@ topologyTest("projects thread features across every directed PWF3 route", async 
       return result.seq;
     };
     await call(owner, "seedDetail", ref);
+    await expect(remote("readDesktop", { tag: "git.pullRequests", selector: { thread: ref } }))
+      .resolves.toMatchObject({ items: [expect.objectContaining({ number: 27, title: "Fixture pull request" })] });
     await expect(remote("attachDirectoryToThread", { ...ref, path: folder })).resolves.toMatchObject({ ok: true });
     await wait(async () => {
       const detail = await remote<{ workspaceDirectories?: Array<{ path: string }> }>("getNavigationSelectedDetail", {
@@ -453,7 +455,13 @@ topologyTest("relays binary traffic on every PWF3 route and retains terminals ac
     }
     expect(graceOutput).toContain("after-reconnect");
   });
+  const beforeClose = await counters();
   await pty("close", { sessionId: graceSession });
+  const afterClose = await counters();
+  for (const method of ["domain.read", "command.dispatch"]) {
+    const key = ids.B + "/2/" + method + "/plain";
+    expect((afterClose[0][key] ?? 0) - (beforeClose[0][key] ?? 0), method).toBeGreaterThan(0);
+  }
   expect((await state("A")).migrations.sort()).toEqual([ids.B, ids.C].sort());
 
   const usage = () => call<{ heap: number; listeners: number; abort: number }>("B", "usage");

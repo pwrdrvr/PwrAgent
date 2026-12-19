@@ -1,3 +1,5 @@
+import type { CommandTag, Dispatch, DomainRead, Lookup, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
+import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import {
   pickFederatedForkThreadIngress,
@@ -3070,6 +3072,18 @@ function singleFlightRpcKey(method: string, params: unknown): string {
   });
 }
 
+// Keep the discriminant correlated with the selector, target and typed
+// input. Outpost-only operations never belong to the desktop surface.
+export type DesktopCommand = {
+  [K in Exclude<CommandTag, `outpost.${string}`>]: Omit<Extract<Dispatch, { tag: K }>, "owner" | "payloadHash">
+}[Exclude<CommandTag, `outpost.${string}`>];
+
+export interface DesktopDomainClient {
+  read<Q extends DomainRead>(query: Q, signal?: AbortSignal): Promise<QueryResult<Q["tag"]>>;
+  dispatch(command: DesktopCommand, signal?: AbortSignal): Promise<Receipt>;
+  receipt(lookup: Lookup, signal?: AbortSignal): Promise<Receipt>;
+}
+
 export class FederationRemoteBackendClient implements FederationBackendOperations {
   private readonly pendingThreadReads = new Map<string, Promise<AppServerReadThreadResponse>>();
   constructor(
@@ -3081,7 +3095,28 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       | Promise<AppServerReadThreadResponse> = (response) => response,
     private readonly prepareTurnInput?: PrepareOutgoingFederationTurnInput,
     private readonly senderInstanceId?: () => FederationInstanceId,
+    private readonly desktop?: () => DesktopDomainClient | undefined,
   ) {}
+
+  // Resolve for every invocation. A window can survive migration, revocation
+  // and reconnection. Only the standalone transport has no native domain.
+  private requireDesktop() {
+    const client = this.desktop?.();
+    if (!client) throw new Error("This operation requires PWF3.");
+    return client;
+  }
+
+  async readDesktop<Q extends DomainRead>(query: Q, signal?: AbortSignal) {
+    return this.requireDesktop().read(query, signal);
+  }
+
+  async dispatchDesktop(command: DesktopCommand, signal?: AbortSignal) {
+    return this.requireDesktop().dispatch(command, signal);
+  }
+
+  async desktopReceipt(lookup: Lookup, signal?: AbortSignal) {
+    return this.requireDesktop().receipt(lookup, signal);
+  }
 
   async remoteProject(request: RemoteProjectRequest): Promise<RemoteProjectResult> {
     return await this.rpc.request<RemoteProjectResult>({
