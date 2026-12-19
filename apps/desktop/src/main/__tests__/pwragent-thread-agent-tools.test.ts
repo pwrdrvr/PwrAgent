@@ -279,7 +279,7 @@ describe("PwrAgent thread agent tools", () => {
     const readThread = tools.find((tool) => tool.name === "read_thread");
     expect(readThread?.description).toContain("nextTextOffset");
     expect(readThread?.inputSchema).toMatchObject({
-      properties: { itemId: { type: "string" }, textOffset: { type: "integer", minimum: 0 } },
+      properties: { itemId: { type: "string" }, textCursor: { type: "string" }, textOffset: { type: "integer", minimum: 0 } },
     });
     expect(readThread?.description).toContain("read.status");
     expect(readThread?.description).toContain("read.lastAssistantMessage");

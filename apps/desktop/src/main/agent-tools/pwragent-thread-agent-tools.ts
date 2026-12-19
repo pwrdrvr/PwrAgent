@@ -177,6 +177,7 @@ export const PWRAGENT_ONLY_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspecti
  * unattributed and unchecked against the contact's role.
  */
 const TURN_SCOPED_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionOperationName> = new Set([
+  "read_thread",
   "manage_thread_reactions",
   "mutate_thread",
   "mutate_threads",
@@ -258,7 +259,7 @@ function descriptionForOperation(
     case "search_threads":
       return "Find PwrAgent threads. Set contentMode=metadata for titles and routing without transcript reads. Connected peers contribute metadata. Use instanceId for one peer or includeRemote=false for local search. Omit query for recent threads. Results may include pending handoffs and workspace moves. Do not retry a pending operation.";
     case "read_thread":
-      return "Page through thread messages and activity. For truncated messages, repeat the same page with itemId=id and textOffset=nextTextOffset until absent. Find threadId via search_threads. Pass instanceId if known. In Code Mode, parse JSON text for read.status, read.lastError and read.lastAssistantMessage. Failed activities carry turn.error even without a reply. Token Miser may condense full transcripts. Set includeEvaluation=true only for bounded aggregate pricing and Token Miser evidence. Quote threadLink or messageLink verbatim. Use export_thread_message for full Markdown by message ID.";
+      return "Read messages and activity. Continue with itemId=id, textCursor if returned, and textOffset=nextTextOffset until absent. Repeat instanceId for peers. In Code Mode parse JSON text for read.status, read.lastError and read.lastAssistantMessage. Check turn.error on failed activities. Token Miser may condense results. includeEvaluation adds bounded aggregate pricing. Quote threadLink or messageLink verbatim. For a full file use export_thread_message.";
     case "export_thread_message":
       return "Save one message’s full text as UTF-8 without returning its contents. Use read_thread with a small maxCharsPerEntry to find messages[].id. Repeat the same before and limit for older pages. Pass instanceId for a remote source. Use a new relative path in your own workspace, then read only the sections you need.";
     case "get_thread_status":
@@ -696,6 +697,10 @@ function inputSchemaForOperation(
           itemId: {
             type: "string",
             description: "Read just this message ID on the same page. Repeat instanceId, before and limit.",
+          },
+          textCursor: {
+            type: "string",
+            description: "Same message snapshot for up to 5 min. Restart from zero if expired.",
           },
           textOffset: {
             type: "integer",

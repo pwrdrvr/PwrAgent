@@ -175,6 +175,8 @@ export type ReadThreadToolArgs = {
   itemId?: string;
   /** UTF-16 offset into the original message. Requires itemId and defaults to zero. */
   textOffset?: number;
+  /** Opaque snapshot returned with a truncated message. Requires the same caller, source and itemId. */
+  textCursor?: string;
   /**
    * Maximum transcript entries to return. The newest entries of the page are
    * kept. Implementations clamp this to a bounded product limit.
@@ -1133,6 +1135,8 @@ export type ThreadReadMessageSummary = Pick<
   truncated?: boolean;
   /** Continue this message with itemId=id and textOffset=nextTextOffset. Absent at the end. */
   nextTextOffset?: number;
+  /** Pass back with nextTextOffset to stay on this version without reading history again. */
+  textCursor?: string;
 };
 
 export type ThreadReadEntrySummary =

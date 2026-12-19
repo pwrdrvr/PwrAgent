@@ -85,11 +85,14 @@ function splitsThreadMessageCharacter(text: string, offset: number): boolean {
   return (text.codePointAt(offset - 1) ?? 0) > 0xffff;
 }
 
+type IssueTextCursor = (message: AppServerThreadMessage, entry?: AppServerThreadMessageEntry) => string | undefined;
+
 export function readThreadMessagePage(
   read: ThreadReadResult,
-  replay: AppServerThreadReplay,
+  replay: Pick<AppServerThreadReplay, "messages" | "entries">,
   itemId: string,
   { includeMessages, includeEntries, textOffset = 0 }: ReadThreadToolArgs,
+  cursorFor: IssueTextCursor,
 ): PwrAgentThreadInspectionResponse {
   // Messages and timeline entries can share an ID. Return the text once,
   // preferring messages unless the caller requested only the timeline.
@@ -108,8 +111,8 @@ export function readThreadMessagePage(
     return threadInspectionFailure("invalid_arguments", "Use a textOffset at a character boundary within the message.");
   }
   const page = entries[0]
-    ? { entries: [toThreadReadEntrySummary(entries[0], read.maxCharsPerEntry, read, read.title, textOffset)] }
-    : { messages: [toThreadReadMessageSummary(item, read.maxCharsPerEntry, read, read.title, textOffset)] };
+    ? { entries: [toThreadReadEntrySummary(entries[0], read.maxCharsPerEntry, read, read.title, textOffset, cursorFor)] }
+    : { messages: [toThreadReadMessageSummary(item, read.maxCharsPerEntry, read, read.title, textOffset, cursorFor)] };
   return { ok: true, data: { read: { ...read, ...page } } };
 }
 
@@ -123,6 +126,7 @@ export function toThreadReadMessageSummary(
   },
   title?: string,
   textOffset = 0,
+  cursorFor?: IssueTextCursor,
 ): ThreadReadMessageSummary {
   // A continuation must concatenate with the original prefix. Keep whitespace
   // and signal truncation out of band instead of appending a literal ellipsis.
@@ -138,7 +142,7 @@ export function toThreadReadMessageSummary(
     ...(message.createdAt !== undefined ? { createdAt: message.createdAt } : {}),
     text: message.text.slice(textOffset, end),
     ...buildThreadMessageLinks(threadLinkRef, message.id, title),
-    ...(end < message.text.length ? { truncated: true, nextTextOffset: end } : {}),
+    ...(end < message.text.length ? { truncated: true, nextTextOffset: end, textCursor: cursorFor?.(message) } : {}),
   };
 }
 
@@ -152,12 +156,16 @@ export function toThreadReadEntrySummary(
   },
   title?: string,
   textOffset = 0,
+  cursorFor?: IssueTextCursor,
 ): ThreadReadEntrySummary {
   switch (entry.type) {
     case "message": {
       return {
         type: "message",
-        ...toThreadReadMessageSummary(entry, maxCharsPerEntry, threadLinkRef, title, textOffset),
+        ...toThreadReadMessageSummary(
+          entry, maxCharsPerEntry, threadLinkRef, title, textOffset,
+          cursorFor ? (message) => cursorFor(message, entry) : undefined,
+        ),
         ...(entry.phase ? { phase: entry.phase } : {}),
         ...(entry.turn ? { turn: entry.turn } : {}),
       };

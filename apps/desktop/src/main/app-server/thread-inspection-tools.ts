@@ -1,4 +1,5 @@
 import { latestRecordedFailure, latestReplayError, recordedTurnError, threadTurnError, type ThreadTurnError } from "@pwragent/shared/turn-error";
+import { ThreadMessageCursors } from "./thread-message-cursors";
 import { exportThreadMessage, type ThreadMessageExportHost } from "./thread-message-export";
 import type { RegistryHostPorts } from "./registry-host-ports";
 import { randomUUID } from "node:crypto";
@@ -252,6 +253,7 @@ const ROUTED_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionRequest["operation"
  * project-read tools to their owners.
  */
 export class ThreadInspectionTools {
+  private readonly messageCursors = new ThreadMessageCursors();
   private readonly context: RegistryContext;
   private readonly host: RegistryHost<ThreadInspectionToolsHost>;
   private readonly forgeToolBridge: ForgeToolBridge;
@@ -3293,6 +3295,12 @@ export class ThreadInspectionTools {
       DEFAULT_THREAD_INSPECTION_READ_ENTRY_CHARS,
       MAX_THREAD_INSPECTION_READ_ENTRY_CHARS,
     );
+    if (request.operation === "read_thread" && args.textCursor !== undefined) {
+      if (!args.itemId || typeof args.textCursor !== "string" || !args.textCursor) {
+        return threadInspectionFailure("invalid_arguments", "Provide a valid textCursor with its itemId.");
+      }
+      return this.messageCursors.resume(request.context, args, maxCharsPerEntry);
+    }
     const includeAccounting = request.operation === "read_thread" && args.includeEvaluation === true;
 
     let response: AppServerReadThreadResponse | undefined;
@@ -3391,8 +3399,9 @@ export class ThreadInspectionTools {
           ? { evaluation: remote?.evaluation ?? toThreadReadEvaluation(response) }
           : {}),
       };
+      const cursorFor = this.messageCursors.forRead(request.context, read);
       if (args.itemId !== undefined) {
-        return readThreadMessagePage(read, replay, args.itemId, args);
+        return readThreadMessagePage(read, replay, args.itemId, args, cursorFor);
       }
       const lastError = inspectionError(response, maxCharsPerEntry);
       return {
@@ -3415,6 +3424,8 @@ export class ThreadInspectionTools {
                         maxCharsPerEntry,
                         threadLinkRef,
                         title,
+                        0,
+                        cursorFor,
                       ),
                     ),
                 }),
@@ -3429,6 +3440,8 @@ export class ThreadInspectionTools {
                         maxCharsPerEntry,
                         threadLinkRef,
                         title,
+                        0,
+                        cursorFor,
                       ),
                     ),
                 }),

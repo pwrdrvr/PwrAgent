@@ -43,11 +43,13 @@ it.each(["local", "peer"])("continues just the selected message from a %s histor
   const messages = [{ ...message, text }, { ...message, id: "later", text: "another reply" }];
   const replay = {
     messages,
-    entries: messages.map((item) => ({ ...item, type: "message" as const })),
+    entries: messages.map((item) => ({
+      ...item, type: "message" as const, phase: "final" as const, turn: { id: "turn-1" }, origin: { kind: "agent" as const },
+    })),
     lastAssistantMessage: "another reply",
     pagination: { supportsPagination: true, hasPreviousPage: true, previousCursor: "older" },
   };
-  const read = { ...source, replay, fetchedAt: 1 };
+  const read = { ...source, replay, fetchedAt: 1, tokenMiserEnabled: false };
   const registry = createDesktopBackendRegistry({
     codexClient: new MockBackendClient({ initializeResult: { methods: [] } }),
     overlayStore: createOverlayStoreMock(),
@@ -93,6 +95,15 @@ it.each(["local", "peer"])("continues just the selected message from a %s histor
     expect(timeline.data.read.entries).toMatchObject([{
       id: "audit", type: "message", text: text.slice(19_999, 39_999), nextTextOffset: 39_999,
     }]);
+    const entry = initial.data.read.entries![0]!;
+    if (entry.type !== "message" || !entry.textCursor) throw new Error("Missing timeline cursor");
+    const cached = await invoke({ itemId: "audit", textOffset: 19_999, textCursor: entry.textCursor });
+    if (!cached.ok || !("read" in cached.data)) throw new Error("Missing cached timeline page");
+    expect(cached.data.read).toMatchObject({
+      tokenMiserEnabled: false,
+      ...(location === "peer" ? { instanceLabel: "Peer" } : {}),
+      entries: [{ id: "audit", phase: "final", turn: { id: "turn-1" }, origin: { kind: "agent" }, nextTextOffset: 39_999 }],
+    });
     expect(await invoke({ itemId: "audit", textOffset: text.length, includeMessages: false })).toMatchObject({
       ok: true, data: { read: { entries: [{ type: "message", id: "audit", text: "" }] } },
     });
