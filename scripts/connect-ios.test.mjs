@@ -224,10 +224,10 @@ it.each([
   expect(main.textContent).toContain("Pair a computer");
 });
 
-it("holds a cold pairing link through a failed read and checks the recovered identity first", async () => {
+it.each([false, true])("checks a queued pairing link after recovery and keeps the result visible (expired %s)", async expired => {
   const gate = Promise.withResolvers();
   const readHosts = vi.fn(JSON.stringify).mockReturnValueOnce(gate.promise);
-  const { main, tick } = await phone({ readHosts });
+  const { main, tick, opened } = await phone({ readHosts });
   const link = "pwragent-mobile://pair?" + new URLSearchParams({ id: ownerId, key: "B".repeat(43),
     nonce: "N".repeat(32), access: "oauth", team: "team.cloudflareaccess.com",
     host: "test.example.com", expires: String(Date.now() + 60000) });
@@ -236,11 +236,19 @@ it("holds a cold pairing link through a failed read and checks the recovered ide
   await tick();
   expect(startupActions()).toEqual(["read/hosts"]);
   visibility(true);
+  if (expired) await tick(60001);
   visibility(false);
   expect(await delivered).toBe(true);
   await tick();
-  expect(main.textContent).toContain("The saved key");
+  if (expired) {
+    expect(document.getElementById("status").textContent).toContain("Scan a new code");
+    expect(main.querySelector("#pairing")?.value).toBe("");
+  } else expect(main.textContent).toContain("The saved key");
   expect(startupActions()).toEqual(["read/hosts", "read/hosts"]);
+  document.getElementById("back").click();
+  await tick();
+  expect(opened).toEqual([ownerId]);
+  expect(main.querySelector(".thread")).not.toBeNull();
 });
 
 it.each([1, 2, 4])("uses one gateway socket for %i independently paired owners with colliding IDs", async count => {

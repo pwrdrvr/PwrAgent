@@ -1296,7 +1296,12 @@ function reviewLink(link: string, initial = false) {
       element("p", "Sign in through Cloudflare Access, then compare the code on both screens."),
       button("Sign in and pair", () => void pair().catch(storageFailure), "primary"));
   } catch {
-    if (initial) home();
+    if (initial) {
+      // The dashboard owns the status line once it starts connecting.
+      // Keep a rejected launch link visible until the user leaves pairing.
+      begin("Pair computer", home);
+      invitation();
+    }
     status.textContent = "Invalid, expired or changed link. Scan a new code on your computer.";
   }
 }

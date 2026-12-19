@@ -423,22 +423,25 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   // Simulate the OSStatus at the Keychain boundary only in the disposable
   // target. Exercise the real Swift error mapping and WKWebView rejection.
   const phone = readFileSync("apps/ios/PwrAgent.swift", "utf8")
-    .replace("enum Vault {", "enum Vault {\n  static var attempts = 0")
+    .replace("enum Vault {", "enum Vault {\n  static var hostFailure: OSStatus? = errSecInteractionNotAllowed")
     .replace("let status = SecItemCopyMatching(q as CFDictionary, &item)", `
-      if name == "hosts" { attempts += 1 }
-      let status = name == "hosts" && attempts == 1 ? errSecInteractionNotAllowed
-        : name == "hosts" && attempts == 2 ? errSecDecode
-        : SecItemCopyMatching(q as CFDictionary, &item)
+      let status = (name == "hosts" ? hostFailure : nil) ?? SecItemCopyMatching(q as CFDictionary, &item)
     `)
     .replace("replyHandler(try Vault.handle(input), nil)", `
       if input["action"] == "simulateUnlock" {
+        Vault.hostFailure = errSecDecode
         NotificationCenter.default.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        replyHandler("", nil)
+        return
+      }
+      if input["action"] == "simulateRetry" {
+        Vault.hostFailure = nil
         replyHandler("", nil)
         return
       }
       replyHandler(try Vault.handle(input), nil)
     `);
-  assert.ok(phone.includes("errSecDecode") && phone.includes("simulateUnlock"));
+  assert.ok(phone.includes("? hostFailure : nil") && phone.includes("simulateUnlock") && phone.includes("simulateRetry"));
   writeFileSync(join(app, "PwrAgent.swift"), phone);
   buildSync({ entryPoints: ["apps/ios/client.ts"], bundle: true, platform: "browser", target: "safari18",
     outfile: join(app, "Web/client.js"), banner: { js: `
@@ -448,17 +451,33 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       window.onerror = (_, file, line) => notify("error/" + line);
     ` }, footer: { js: `
       window.pairPhone("pwragent-mobile://pair?${params}");
+      // Scene activation can race the initial Keychain read. A second
+      // read must still be locked until the explicit unlock notification.
+      window.storageAvailable();
       let step = 0, sent = false, paired = false, readOnly = false, reviewed = false, capturing = false;
-      let unlocked = false, retried = false;
+      let unlocked = false, repeatedDecode = false, retried = false;
       setInterval(() => {
         const q = s => document.querySelector(s);
         const action = name => [...document.querySelectorAll("#receipt button")].find(b => b.textContent === name);
         if (capturing) return;
         if (q("#main .primary")?.textContent === "Retry") {
           if (unlocked) {
-            if (retried || q("#status").textContent.includes("Unlock")) return notify("error/storage");
-            retried = true;
-            q("#main .primary").click();
+            if (retried) return notify("error/storage");
+            // The native notification can arrive after the bridge reply.
+            if (q("#status").textContent.includes("Unlock")) return;
+            if (!repeatedDecode) {
+              repeatedDecode = true;
+              window.storageAvailable();
+              return;
+            }
+            const retry = q("#main .primary");
+            // Queue the transition on the same bridge just before the
+            // production click handler posts its read, without yielding.
+            retry.addEventListener("click", () => {
+              retried = true;
+              window.webkit.messageHandlers.phone.postMessage({ action: "simulateRetry" });
+            }, { capture: true, once: true });
+            retry.click();
             return;
           }
           if (!q("#status").textContent.includes("Unlock")) return notify("error/locked");
