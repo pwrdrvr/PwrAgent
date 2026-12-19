@@ -1,5 +1,5 @@
 import { PWF3_HEADER_BYTES, WireErrorCode as ErrorCode, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { Pwf3Codec, type Pwf3Frame } from "../pwf3/codec";
+import { Pwf3Codec, type Pwf3CodecOptions, type Pwf3Frame } from "../pwf3/codec";
 
 export const flow = ErrorCode.ERR_FLOW_CONTROL_EXCEEDED;
 export const protocol = ErrorCode.ERR_PROTOCOL_VIOLATION;
@@ -128,6 +128,14 @@ class Queue<T> {
     return link;
   }
 
+  prepend(value: T) {
+    const link: Link<T> = { value, next: this.first };
+    if (this.first) this.first.prev = link;
+    else this.last = link;
+    this.first = link;
+    return link;
+  }
+
   remove(link: Link<T>) {
     if (link.prev) link.prev.next = link.next;
     else this.first = link.next;
@@ -205,7 +213,7 @@ class Lane {
 }
 
 export class Mux {
-  constructor(private readonly codec: { zstd?: boolean } = {}) {}
+  constructor(private readonly codec: Pwf3CodecOptions = {}) {}
 
   private lanes = Array.from({ length: 6 }, () => new Lane());
   private cursor = 0;
@@ -236,12 +244,26 @@ export class Mux {
     const bytes = unwrap(Pwf3Codec.encode(frame, this.codec));
     const { lane, streamId } = frame;
     const queue = this.lanes[lane]!;
-    const retained = Math.max(bytes.length, frame.payload.length);
+    const request = lane === 2 && frame.frameType === 1;
+    // RPC_REQ may be re-encoded in Session.flush() after budget decrement; reserve
+    // full uncompressed wire ceiling so requeueFront can never grow queue.bytes past connectionLimit.
+    const retained = request
+      ? Math.max(bytes.length, frame.payload.length + PWF3_HEADER_BYTES + (frame.route?.length ?? 0))
+      : Math.max(bytes.length, frame.payload.length);
     if (queue.bytes + retained > connectionLimit || queue.count >= 4096) throw flow;
     if (complete && bytes.length > streamLimit) throw flow;
-    const item: Item = { complete, frame: unwrap(Pwf3Codec.decode(bytes, this.codec)), bytes, queued, required, retained };
+    // Pwf3Codec.encode already validated the frame and serialized immutable wire bytes.
+    // Retain an isolated frame snapshot without re-decoding or decompressing outbound bytes.
+    const retainedFrame: Pwf3Frame = {
+      lane,
+      flags: frame.flags,
+      frameType: frame.frameType,
+      streamId,
+      ...(frame.route ? { route: Uint8Array.from(frame.route) } : {}),
+      payload: request ? Buffer.from(frame.payload) : frame.payload,
+    };
+    const item: Item = { complete, frame: retainedFrame, bytes, queued, required, retained };
     const stream: Stream = queue.streams.get(streamId) ?? { items: new Queue<Item>() };
-    const request = lane === 2 && frame.frameType === 1;
     if (request && stream.request) throw protocol;
     queue.streams.set(streamId, stream);
     const link = stream.items.append(item);
@@ -255,6 +277,19 @@ export class Mux {
     }
     queue.count++;
     queue.bytes += retained;
+    this.refresh(lane, streamId);
+  }
+
+  requeueFront(item: Item) {
+    const { lane, streamId, frameType } = item.frame;
+    const queue = this.lanes[lane]!;
+    const stream: Stream = queue.streams.get(streamId) ?? { items: new Queue<Item>() };
+    queue.unlist(stream);
+    queue.streams.set(streamId, stream);
+    const link = stream.items.prepend(item);
+    if (lane === 2 && frameType === 1) stream.request = link;
+    queue.count++;
+    queue.bytes += item.retained;
     this.refresh(lane, streamId);
   }
 

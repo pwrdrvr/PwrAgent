@@ -1,5 +1,5 @@
 import {
-  PWF3_REKEY_RECORDS, Pwf3CollectionId as Id, Pwf3CoreFeature, Pwf3Flag, Pwf3FrameType,
+  PWF3_HEADER_BYTES, PWF3_REKEY_RECORDS, Pwf3CollectionId as Id, Pwf3CoreFeature, Pwf3Flag, Pwf3FrameType,
   Pwf3ProfileId as Profile, WireErrorCode as E, wireRetryable, type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
 import { PeerRole, route as routeSchema, sessionRole, wireError } from "@pwragent/shared/contracts/pwf3-registry";
@@ -97,9 +97,13 @@ function dataScope({ lane, frameType }: Pwf3Frame) {
 
 function budget(frame: Pwf3Frame, elapsed: number) {
   const map = body(frame);
-  const left = uint(map.get(2)) - Math.ceil(elapsed);
+  const spent = Math.ceil(elapsed);
+  const left = uint(map.get(2)) - spent;
+  if (spent <= 0) {
+    return { left, changed: false, method: map.get(1), frame };
+  }
   map.set(2, Math.max(left, 0));
-  return { left, method: map.get(1), frame: { ...frame, payload: encodeCbor(map) } };
+  return { left, changed: true, method: map.get(1), frame: { ...frame, payload: encodeCbor(map) } };
 }
 
 function responseValid(call: NativeCall, frame: Pwf3Frame) {
@@ -133,7 +137,7 @@ export class Session {
   private rxEpoch = 0;
   private expected = 0n;
   private partial?: { parts: Buffer[]; remaining: number };
-  private readonly codec = { zstd: false };
+  private readonly codec = { zstd: false, compress: true };
   private mux = new Mux(this.codec);
   private lastRequestId = 0;
   private allocatedId = 0;
@@ -579,12 +583,13 @@ export class Session {
       if (frame.lane === 4 && this.options.directionalStreams && frame.streamId && !(frame.streamId % 2) && !reverseRelay(frame.streamId)) {
         required <<= reverseMaskShift;
       }
-      this.mux.push(frame, this.options.now(), required, lifetime ? sent => {
+      const now = this.options.now();
+      this.mux.push(frame, now, required, lifetime ? sent => {
         // Cancellation can expose a smaller frame that already has credit.
         if (!sent) this.scheduleFlush();
         complete?.(sent);
       } : complete, lifetime);
-      this.flush();
+      this.flush(now);
     } catch (error) {
       this.close(error === flow ? flow : protocol);
     }
@@ -614,7 +619,7 @@ export class Session {
     this.send(control(6, lane, stream, delta));
   }
 
-  private flush() {
+  private flush(now = this.options.now()) {
     if (this.closed || this.writing || !this.tx) return;
     const item = this.mux.take();
     if (!item) return;
@@ -622,20 +627,33 @@ export class Session {
     let bytes = item.bytes;
     let method: string | undefined;
     if (frame.lane === 2 && frame.frameType === 1) {
-      const updated = budget(frame, this.options.now() - item.queued);
+      const updated = budget(frame, now - item.queued);
       if (updated.left <= 0) {
         this.pendingRpc.get(frame.streamId)?.remove();
         this.dispatchError(frame.streamId, E.ERR_DEADLINE_EXCEEDED);
         this.scheduleFlush();
         return;
       }
-      bytes = unwrap(Pwf3Codec.encode(updated.frame, this.codec));
+      if (updated.changed) {
+        bytes = unwrap(Pwf3Codec.encode(updated.frame, this.codec));
+        if (bytes.length > item.bytes.length && !this.mux.credit.allows(frame.lane, frame.streamId, bytes.length)) {
+          this.mux.requeueFront({
+            ...item,
+            frame: updated.frame,
+            bytes,
+            queued: now,
+            retained: Math.max(bytes.length, updated.frame.payload.length + PWF3_HEADER_BYTES + (updated.frame.route?.length ?? 0)),
+          });
+          this.scheduleFlush();
+          return;
+        }
+      }
       method = typeof updated.method === "string" && (methods.has(updated.method) || registeredMethod(updated.method)) ? updated.method : "other";
     }
     if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, bytes.length);
     this.writing = true;
     // Hold the time-based rotation decision stable across a segmented frame.
-    this.frameTime = this.options.now();
+    this.frameTime = now;
     const records: Buffer[] = [];
     for (let offset = 0; offset < bytes.length; offset += 65535) {
       const next = (this.txEpoch + 1) & 255;
