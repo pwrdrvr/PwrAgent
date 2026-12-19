@@ -2025,6 +2025,7 @@ function SidebarContent(props: SidebarProps) {
   const indexSelectedItemKey = props.selectedItemKey;
   const projectIndexEntries = useMemo((): ProjectIndexEntry[] => {
     if (!projectIndexEnabled) return [];
+    const selectedKeys = new Set(selectedThreadDirectoryKeys);
     const projects = renderedDirectories.filter(
       (directory) => !isSubthreadLaunchpadKey(directory.key),
     );
@@ -2036,7 +2037,7 @@ function SidebarContent(props: SidebarProps) {
       label: formatDirectoryDisplayLabel(directory) ?? directory.label,
       containsSelection:
         indexSelectedItemKey === buildLaunchpadSelectionKey(directory.key)
-        || (selectedThreadDirectoryKeys?.includes(directory.key) ?? false),
+        || selectedKeys.has(directory.key),
       ...projectTurnMarks(directory.counts, federationViewer),
       review: (directory.counts?.review ?? 0) > 0,
       ...(isProjectForgeActivityPaused(directory) ? { forgeActivityPaused: true } : {}),
@@ -2102,7 +2103,7 @@ function SidebarContent(props: SidebarProps) {
     pinnedGroupShown,
   );
   // Counts cover the owner's full population, independently of the visible lens range.
-  const ownerCountPage = props.pagedNavigation?.resources.get("directory-index")?.state.page;
+  const ownerCountPage = directoryIndexResource?.state.page;
   // Coverage reports discovery progress separately. Suppressing the owner's
   // known counts while checking would make accepted running turns look idle.
   const ownerCounts = ownerCountPage?.counts;
@@ -3376,7 +3377,7 @@ function SidebarContent(props: SidebarProps) {
     [props.directories],
   );
 
-  const indexState = props.pagedNavigation?.resources.get("directory-index")?.state;
+  const indexState = directoryIndexResource?.state;
   const completeDirectoryIndex = Boolean(indexState?.page?.complete && !indexState.stale
     && (indexState.page.rangeStart ?? 0) === 0 && indexState.page.coverage.state === "complete");
   const completeThreadPinOrder = completeDirectoryIndex && indexState?.page?.counts.pinned !== undefined

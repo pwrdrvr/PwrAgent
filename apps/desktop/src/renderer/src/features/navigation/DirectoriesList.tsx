@@ -916,8 +916,12 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       setClickedRow(undefined);
     }
   }, [clickedRow, props.selectedItemKey]);
+  const selectedThreadDirectorySet = useMemo(
+    () => new Set(props.selectedThreadDirectoryKeys),
+    [props.selectedThreadDirectoryKeys],
+  );
   const revealDirectoryKey = visibleDirectories.find((directory) =>
-    props.selectedThreadDirectoryKeys?.includes(directory.key))?.key;
+    selectedThreadDirectorySet.has(directory.key))?.key;
   const setDirectoryThreadsCollapsed = props.onSetDirectoryThreadsCollapsed;
   const setDirectorySettledCollapsed = props.onSetDirectorySettledCollapsed;
   const setDirectorySnoozedCollapsed = props.onSetDirectorySnoozedCollapsed;
@@ -1294,7 +1298,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       (directory) =>
         selectedItemKey === buildLaunchpadSelectionKey(directory.key) ||
         selectedStartingDirectoryKeys.has(directory.key) ||
-        props.selectedThreadDirectoryKeys?.includes(directory.key),
+        selectedThreadDirectorySet.has(directory.key),
     );
     if (!matchingDirectory) {
       return;
@@ -1338,7 +1342,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     setExpandedByKey((current) => revealsDirectory(current)
       ? { ...current, [matchingDirectory.key]: true }
       : current);
-  }, [expandedByKey, preserveClickedPosition, previousSelectedItemKeyRef, setExpandedByKey, visibleDirectories, props.selectedItemKey, props.selectedThreadDirectoryKeys, selectedStartingDirectoryKeys]);
+  }, [expandedByKey, preserveClickedPosition, previousSelectedItemKeyRef, setExpandedByKey, visibleDirectories, props.selectedItemKey, selectedThreadDirectorySet, selectedStartingDirectoryKeys]);
 
   useEffect(() => {
     const request = revealSelectedThreadRequest ?? 0;
@@ -1350,7 +1354,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     const matchingDirectory = visibleDirectories.find(
       (directory) =>
         selectedItemKey === buildLaunchpadSelectionKey(directory.key) ||
-        props.selectedThreadDirectoryKeys?.includes(directory.key),
+        selectedThreadDirectorySet.has(directory.key),
     );
     if (!matchingDirectory) {
       // showThread() can select before a refreshed navigation snapshot adds
@@ -1406,6 +1410,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     setExpandedByKey,
     revealSelectedThreadRequest,
     selectedItemKeyForReveal,
+    selectedThreadDirectorySet,
     props.pagedNavigation,
     props.snoozeClockNow,
     setDirectorySettledCollapsed,
@@ -1542,7 +1547,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     const selectedDirectory = selectedLaunchpad || Boolean(
       props.selectedDirectoryKeys?.has(directory.key),
     );
-    const selectedThreadInDirectory = props.selectedThreadDirectoryKeys?.includes(directory.key) ?? false;
+    const selectedThreadInDirectory = selectedThreadDirectorySet.has(directory.key);
     const threadFilter = props.threadFilter;
     const expanded = threadFilter?.openKeys
       ? threadFilter.openKeys.has(directory.key)
