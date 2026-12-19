@@ -87,9 +87,17 @@ export class Pwf3NavigationBridge {
   }
 
   authority(actor: string, inheritedOrigin?: string) {
-    return threadAuthority(this.session.peer, this.session.receiveScopes, {
-      actor, inheritedOrigin, fullThreadAccess: this.fullThreadAccess?.(actor),
+    return this.threadAccess(actor, inheritedOrigin).threads;
+  }
+
+  threadAccess(actor: string, inheritedOrigin?: string) {
+    // A matching origin can satisfy the thread fence even without turn control.
+    // Resolve both decisions from the same live hop and viewer permissions.
+    const canControl = this.fullThreadAccess?.(actor) ?? false;
+    const threads = threadAuthority(this.session.peer, this.session.receiveScopes, {
+      actor, inheritedOrigin, fullThreadAccess: canControl,
     });
+    return { threads, canControl };
   }
 
   read(request: CollectionRead, budget: number, signal: AbortSignal, route?: CollectionRoute) {

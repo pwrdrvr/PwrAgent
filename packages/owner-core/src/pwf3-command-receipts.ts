@@ -12,6 +12,8 @@ export interface CommandCaller {
   authenticatedOrigin: string;
   callerNamespace?: string;
   grants: bigint;
+  readonly deadlineAt?: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface CommandWork {
@@ -204,6 +206,12 @@ export class CommandReceipts {
       const queued = request.tag === "turn.queue" || request.tag === "turn.start" || request.tag === "turn.steer";
       const work: CommandWork = { key, workId, ...(queued ? { queueEntryId: workId } : {}) };
       const { tag, target, owner, requestId } = request;
+      // Hashing yields to the caller. Check its lifetime at the last point
+      // before a fresh admission. Previously accepted work belongs to the owner.
+      if (caller.signal?.aborted) throw new CommandError(E.ERR_CANCELLED);
+      if (caller.deadlineAt !== undefined && caller.deadlineAt <= this.now()) {
+        throw new CommandError(E.ERR_DEADLINE_EXCEEDED);
+      }
       this.save(work, requiredGrantScopes, {
         tag, target, owner, requestId, payloadHash: hash, state: "accepted",
         acceptedAtMs: now, updatedAtMs: now, expiresAtMs,

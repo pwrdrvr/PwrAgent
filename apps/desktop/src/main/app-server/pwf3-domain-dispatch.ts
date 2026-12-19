@@ -19,8 +19,6 @@ type Method<K extends string> = K extends `${infer Domain}.${infer Action}` ? `$
 
 export interface OwnerContext extends CommandCaller {
   readonly route?: readonly string[];
-  readonly deadlineAt?: number;
-  readonly signal?: AbortSignal;
   readonly operation?: OwnerOperationContext;
   readonly threadAuthority?: ThreadAuthority;
   currentAccess?(): {

@@ -532,8 +532,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if (!request.params || typeof request.params !== "object" || hasOriginField(request.params)) {
       throw new Error("Origin is owner assigned");
     }
+    const { threads, canControl } = access.bridge.threadAccess(request.sourceInstanceId);
     return {
-      threads: access.bridge.authority(request.sourceInstanceId),
+      threads, grants: { renameThread: canControl },
       origin: ({ backend, threadId }) => origins.get(backend, threadId),
       signal: access.session.signal,
     };

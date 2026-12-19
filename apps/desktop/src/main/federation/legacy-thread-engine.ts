@@ -16,7 +16,7 @@ export class LegacyV2Engine implements FederationProtocolEngine {
 }
 
 export type EnvelopeAuthority = (request: FederationRequestEnvelope, peer: string) =>
-  Pick<OwnerOperationContext, "threads" | "origin" | "signal"> | undefined;
+  Pick<OwnerOperationContext, "threads" | "origin" | "signal" | "grants"> | undefined;
 
 export function registerLegacyThreads(router: FederationRouter, host: () => OwnerCapabilitiesHost, authority?: EnvelopeAuthority) {
   router.registerHandler(FEDERATION_BACKEND_METHODS.renameThread, async (request, peer) => {
@@ -29,9 +29,9 @@ export function registerLegacyThreads(router: FederationRouter, host: () => Owne
     // capability-based access and does not participate in origin stamping.
     return host().threads.rename({
       owner: router.localInstanceId, principal, route: principal === peer ? [principal] : [principal, peer],
-      grants: { renameThread: connection.capabilities.includes("turn_control") },
       deadlineAt: request.deadlineAt,
       ...(access ?? {
+        grants: { renameThread: connection.capabilities.includes("turn_control") },
         threads: decideThreadAuthority({ actor: principal, directAdmin: false, canOperate: true, fullThreadAccess: true }),
         origin: () => undefined,
       }),

@@ -56,6 +56,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     });
     close.push(() => services.dispose());
     const routes = new Map<string, string>();
+    const sourceCapabilities = new Map<string, FederationCapability[]>();
     type Listener = Parameters<Host["desktop"]["registry"]["onEvent"]>[0];
     const listeners = new Set<Listener>();
     const turnViewers = new TurnInputViewers();
@@ -147,13 +148,13 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       desktop, inheritedOrigin, originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
       full: () => true, capabilities: () => caps, permissions: () => permissions,
       routing: { local, next: peer => routes.get(peer), revoked: () => false,
-        source: (peer, via) => routes.get(peer) === via ? caps : undefined },
+        source: (peer, via) => routes.get(peer) === via ? sourceCapabilities.get(peer) ?? caps : undefined },
       callbacks: () => ({ onEnvelope: receiveEnvelope }), connected() {}, disconnected() {},
       todos: async () => [], dependencies: async () => [],
       services: () => services, pty: () => pty, output: vi.fn(),
     });
     close.push(() => engine.dispose());
-    return { identity, pem, engine, inheritedOrigin, receiveEnvelope, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, permissions, listeners, caps, entries, turnViewers, reads };
+    return { identity, pem, engine, inheritedOrigin, receiveEnvelope, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, sourceCapabilities, permissions, listeners, caps, entries, turnViewers, reads };
   }
 
   type Node = ReturnType<typeof node>;

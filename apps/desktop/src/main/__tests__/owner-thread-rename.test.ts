@@ -98,6 +98,25 @@ it.each([false, true])("applies the same conditional rename and publishes once a
   expect(legacy).not.toHaveBeenCalled();
 });
 
+it.each(["viewer", "gateway"])("refuses an embedded rename on the viewer's own thread after the %s loses turn control", async peer => {
+  const graph = await network(true);
+  const { owner, renameThread } = graph;
+  const embedded = legacyClient(graph, true);
+  const viewer = [...owner.caps];
+  owner.sourceCapabilities.set("viewer", viewer);
+  expect(owner.engine.origins.get(thread.backend, thread.threadId)).toBe("viewer");
+  renameThread.mockResolvedValue({ ...thread, renamedAt: 1 });
+  await embedded.engine.renameThread({ ...thread, name: "before" });
+  const granted = peer === "viewer" ? viewer : owner.caps;
+  granted.splice(granted.indexOf("turn_control"), 1);
+  expect(embedded.capabilities).toContain("turn_control");
+  await expect(embedded.engine.renameThread({ ...thread, name: "after" })).rejects.toThrow("Rename is not permitted");
+  expect(renameThread).toHaveBeenCalledOnce();
+  // The standalone connection's own capability set remains authoritative.
+  await legacyClient(graph, false).engine.renameThread({ ...thread, name: "standalone" });
+  expect(renameThread).toHaveBeenCalledTimes(2);
+});
+
 it("does not try legacy after an unsupported target or an uncertain native rename", async () => {
   const { backend, renameThread, legacy } = await network(false);
   await expect(backend.dispatchDesktop({
@@ -111,20 +130,30 @@ it("does not try legacy after an unsupported target or an uncertain native renam
   expect(legacy).not.toHaveBeenCalled();
 });
 
-it("keeps an accepted rename on its owner when the native session disconnects", async () => {
-  const { backend, last, renameThread, legacy } = await network(false);
+it("recovers the completed rename receipt after disconnect without repeating the write", async () => {
+  const { backend, last, renameThread, legacy, reconnect } = await network(false);
   const entered = Promise.withResolvers<void>();
   const completion = Promise.withResolvers<void>();
   renameThread.mockImplementationOnce(() => {
     entered.resolve();
     return completion.promise;
   });
-  const response = backend.renameThread({ ...thread, name: "accepted" });
+  const command = {
+    tag: "thread.rename", target: thread, requestId: "disconnected", createdAtMs: BigInt(Date.now()),
+    typedInput: { title: "accepted" },
+  } as const;
+  const response = backend.dispatchDesktop(command);
   await entered.promise;
   last.client.close();
   last.server.close();
   completion.resolve();
   await expect(response).rejects.toThrow();
+  await reconnect();
+  const receipt = await backend.desktopReceipt({
+    owner: "owner", tag: command.tag, target: thread, requestId: command.requestId,
+  });
+  expect(receipt).toMatchObject({ requestId: command.requestId, state: "completed", outcome: "completed" });
+  expect(await backend.dispatchDesktop(command)).toEqual(receipt);
   expect(renameThread).toHaveBeenCalledOnce();
   expect(legacy).not.toHaveBeenCalled();
 });

@@ -54,7 +54,32 @@ function profile() {
   };
 }
 
-it("commits one admission, dispatch and outcome, and reopens without re-executing", async () => {
+it.each(["cancel", "expire"])("refuses a rename if the caller cancels or times out during hashing (%s)", async event => {
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  onTestFinished(() => { clock.mockRestore(); });
+  const renameThread = vi.fn();
+  const owner = profile()({ threadService: ownerCapabilities({ renameThread }).threads, origin: () => "viewer" });
+  const command = await rename();
+  const controller = new AbortController();
+  const caller = {
+    ...context, signal: controller.signal, deadlineAt: start + 1000,
+    threadAuthority: decideThreadAuthority({ actor: "viewer", directAdmin: false, canOperate: true, fullThreadAccess: true }),
+  };
+  const { writes } = await measureSqliteWrites(async () => {
+    // Dispatch runs synchronously through the first check and yields to the digest.
+    const pending = owner.dispatch(command, caller);
+    if (event === "cancel") controller.abort();
+    else clock.mockReturnValue(caller.deadlineAt);
+    await expect(pending).rejects.toMatchObject({ code: event === "cancel" ? E.ERR_CANCELLED : E.ERR_DEADLINE_EXCEEDED });
+  });
+  expect(writes.commits).toBe(0);
+  expect(() => owner.receipt(lookup, { ...context, threadAuthority: caller.threadAuthority }))
+    .toThrow(expect.objectContaining({ code: E.ERR_RESOURCE_NOT_FOUND }));
+  expect(renameThread).not.toHaveBeenCalled();
+});
+
+it("commits one admission, dispatch and outcome, then rechecks rename authority on retry and lookup after reopening", async () => {
   const open = profile();
   const renameThread = vi.fn();
   const registry = { renameThread } as unknown as NonNullable<DesktopDomainOptions["registry"]>;
@@ -63,7 +88,7 @@ it("commits one admission, dispatch and outcome, and reopens without re-executin
     authenticatedOrigin: "viewer", role: PeerRole.client, grants: 8191n,
     threadAuthority: decideThreadAuthority({ actor: "viewer", directAdmin: false, canOperate: true, fullThreadAccess: true }),
   };
-  const options = { threadService: ownerCapabilities(registry).threads, origin: () => undefined };
+  const options = { threadService: ownerCapabilities(registry).threads, origin: () => "another-viewer" };
   const owner = open(options);
   await expect(owner.dispatch(command, { ...context, signal: AbortSignal.abort() }))
     .rejects.toMatchObject({ code: E.ERR_CANCELLED });
@@ -80,6 +105,12 @@ it("commits one admission, dispatch and outcome, and reopens without re-executin
   expect(retry.result).toEqual(first.result);
   expect(retry.writes.commits).toBe(0);
   expect(restarted.receipt(lookup, context)).toEqual(first.result);
+  const restricted = {
+    ...context,
+    threadAuthority: decideThreadAuthority({ actor: "viewer", directAdmin: false, canOperate: true, fullThreadAccess: false }),
+  };
+  await expect(restarted.dispatch(command, restricted)).rejects.toMatchObject({ code: E.ERR_LINK_ORIGIN_FENCED });
+  expect(() => restarted.receipt(lookup, restricted)).toThrow(expect.objectContaining({ code: E.ERR_LINK_ORIGIN_FENCED }));
   expect(renameThread).toHaveBeenCalledOnce();
 });
 
