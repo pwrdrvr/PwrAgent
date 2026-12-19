@@ -243,6 +243,7 @@ const listScope = union(baseListScope,
   row({ kind: lit("lens"), projection: lit("summary"), selector: row({ lensId: lit("inventory") }) }),
   row({ kind: lit("exact"), projection: lit("summary"), selector: threadKey, verify: opt(reviewKey) }),
   dashboardScope,
+  row({ kind: lit("connect-owner"), projection: lit("summary"), owner: peer, device: digest }),
 );
 const inventoryLinkRow = refine(inventoryRow, "list links omit review details", item =>
   !item.reviews || item.reviews.every(pr => pr.baseRefName === undefined && pr.headRefName === undefined
@@ -1143,6 +1144,7 @@ export function replayDecision(applied: ReplayCursor | undefined, batch: { epoch
 type Streaming = "unary" | "server_stream" | "duplex_lane4" | "bulk_lane5";
 interface Gate {
   requiresConnectIngress?: boolean;
+  requiresConnectOwner?: boolean;
   profileId: ProfileId;
   profileVersion: number;
   additionalProfiles: readonly (readonly [ProfileId, number])[];
@@ -1224,6 +1226,18 @@ function buildRegistry() {
       let requiredGrantScopes = mask;
       if (key === Id.THREAD_LIST) {
         const selected = listScope.parse(value.scope, "encode", []).value;
+        if (selected.kind === "connect-owner") {
+          if ((value.pageLimit ?? 50) > 50 || value.anchor || value.knownRev || value.knownBaseline || value.resume) {
+            throw new SchemaError("constraint", ["collection.read"], "bounded Connect owner page");
+          }
+          return {
+            requiredGrantScopes: 3n, additionalProfiles: [[ProfileId.CONNECT, 2]] as const,
+            allowedCallerRoles: gateways, requiresConnectOwner: true,
+            responseSchema: refine(collectionResponse(inventoryLinkRow, inventoryMetadata), "owner summaries", response =>
+              response.kind === 3 && response.items.length <= (value.pageLimit ?? 50)
+              && response.stringTable === undefined && !!response.metadata),
+          };
+        }
         if (selected.kind === "gateway") {
           if ((value.pageLimit ?? 50) > 50 || value.anchor || value.knownRev || value.knownBaseline || value.resume) {
             throw new SchemaError("constraint", ["collection.read"], "bounded dashboard page");
@@ -1409,7 +1423,7 @@ function buildRegistry() {
       streamItemSchema: eventBatch(union(...sources.map(op => op.responseSchema))),
     }, (v, navigationVersion) => {
       const source = resolveOperation(method, encodeValue(scope, v.scope), v.route ? undefined : navigationVersion);
-      if (topic === "collection" && source.requiresConnectIngress) {
+      if (topic === "collection" && (source.requiresConnectIngress || source.requiresConnectOwner)) {
         throw new SchemaError("constraint", [method], "use dashboard subscription");
       }
       if (topic === "collection" && source.profileId === ProfileId.NAVIGATION && source.profileVersion === 4) {

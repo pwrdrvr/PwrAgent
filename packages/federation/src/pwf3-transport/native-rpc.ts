@@ -99,7 +99,7 @@ export function decodeNativeRequest(session: Session, direction: Direction, meth
     const navigationVersion = wireRoute === undefined ? session.profiles?.get(1) : undefined;
     const operation = family(method)?.resolve(params, navigationVersion);
     if (operation?.lane !== 2) return failure(E.ERR_INVALID_REQUEST);
-    if (wireRoute !== undefined && operation.requiresConnectIngress) return failure(E.ERR_SCOPE_DENIED);
+    if (wireRoute !== undefined && (operation.requiresConnectIngress || operation.requiresConnectOwner)) return failure(E.ERR_SCOPE_DENIED);
     const route = wireRoute !== undefined && domainMethod(method) ? decodeValue(routeSchema, wireRoute) : undefined;
     const code = authorizeNative(session, direction, method, params, route);
     if (code) return failure(code);

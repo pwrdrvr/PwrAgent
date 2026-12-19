@@ -6,13 +6,14 @@ import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import { projectCollection } from "../app-server/pwf3-collection-service";
 import { EventStream } from "@pwragent/federation/pwf3-navigation/events";
-import { CollectionRpc, registeredProjection, type CollectionRoute, type RelayRead, type Read } from "@pwragent/federation/pwf3-navigation/rpc";
+import { CollectionRpc, connectOwnerRead, registeredProjection, type CollectionRoute, type RelayRead, type Read } from "@pwragent/federation/pwf3-navigation/rpc";
 import { guardMutation, guardMutations, stampOrigin } from "@pwragent/federation/pwf3-navigation/origin";
+import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { peerRow, readDelta, readPeer, type PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { applyPeerDirDelta, type DirectorySnapshot } from "@pwragent/owner-core/pwf3-peer-dir-delta";
-import { Pwf3CollectionId as Id, WireErrorCode, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3PeerRole, Pwf3ProfileId as Profile, Pwf3CollectionId as Id, WireErrorCode, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import type { LiveCollections } from "../app-server/pwf3-live-collections";
 import type { NavigationQueryPool } from "../app-server/navigation-query-pool";
 import { NavigationQueryError } from "../app-server/navigation-query-store";
@@ -40,9 +41,9 @@ export class Pwf3NavigationBridge {
 
   constructor(private readonly session: Session, private readonly pool: Pick<NavigationQueryPool, "readCollection" | "readPwf3">,
     private readonly owner: LiveCollections, nextId: () => number, private readonly publisher?: PeerDirectoryPublisher,
-    private readonly fullThreadAccess?: (sourceInstanceId?: string) => boolean) {
+    private readonly fullThreadAccess?: (sourceInstanceId?: string) => boolean, private readonly connectGrant?: () => number) {
     this.descriptions = new DescribeRpc(session, nextId);
-    this.rpc = new CollectionRpc(nextId);
+    this.rpc = new CollectionRpc(nextId, connectGrant);
     this.events = new EventStream(session, async (request, signal) => {
       if (!session.peer) throw new Error("Unauthenticated navigation");
       return pool.readPwf3(session.peer, request, signal, async ({ signal: admitted }) => {
@@ -91,7 +92,30 @@ export class Pwf3NavigationBridge {
   }
 
   read(request: CollectionRead, budget: number, signal: AbortSignal, route?: CollectionRoute) {
+    // The desktop IPC reader accepts scope bytes. It must never attest a
+    // caller chosen by the renderer, even on a fully authorized peer link.
+    if (connectOwnerRead(request)) return Promise.resolve(failure(WireErrorCode.ERR_SCOPE_DENIED));
     return this.rpc.read(this.session, request, budget, signal, route);
+  }
+
+  async readConnect(phone: Session, limit: number, cursor: Uint8Array | undefined, signal: AbortSignal) {
+    const link = this.session;
+    const allowed = () => {
+      phone.refresh();
+      // ProductionPolicy already pushes narrowing to every live session.
+      // Re-reading all on-disk pins per peer would make each page quadratic.
+      return phone.authenticatedConnectIngress && phone.peerRole === Pwf3PeerRole.client
+        && (phone.profiles?.get(Profile.NAVIGATION) ?? 0) >= 3 && (phone.profiles?.get(Profile.CONNECT) ?? 0) >= 2
+        && (phone.receiveScopes & 3n) === 3n && !link.signal.aborted && !signal.aborted
+        && (link.receiveScopes & link.peerReceiveScopes & 3n) === 3n && ((this.connectGrant?.() ?? 0) & 3) === 3;
+    };
+    if (!allowed() || !phone.peer || !link.peer) return failure(WireErrorCode.ERR_SCOPE_DENIED);
+    const device = Buffer.from(phone.peer.slice("device-".length), "base64url");
+    const result = await this.rpc.read(link, {
+      collection_id: Id.THREAD_LIST, scope_params: tuple("connect-owner", "summary", link.peer, device),
+      page_limit: limit, cursor,
+    }, 5000, AbortSignal.any([signal, phone.signal]));
+    return allowed() ? result : failure(WireErrorCode.ERR_SCOPE_DENIED);
   }
 
   describe(request: DescribeRequest, budget: number, signal: AbortSignal, route?: CollectionRoute) {
@@ -148,7 +172,9 @@ export class Pwf3NavigationBridge {
           const sources = owner ? await owner.forRead(request, admitted) : await this.sources(request, admitted);
           admitted.throwIfAborted();
           let encodedPage: Uint8Array | undefined;
-          const result = this.pool.readCollection(request, sources, peer, bytes => { encodedPage = bytes; });
+          const binding = connectOwnerRead(request)
+            ? JSON.stringify([peer, Buffer.from(this.session.sessionBindingId!).toString("hex")]) : peer;
+          const result = this.pool.readCollection(request, sources, binding, bytes => { encodedPage = bytes; });
           return { result, encodedPage };
         });
         (owner ?? this.owner).authorizeRead(request.collection_id);

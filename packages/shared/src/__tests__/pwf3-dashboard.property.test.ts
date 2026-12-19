@@ -157,3 +157,28 @@ it("keeps owner IDs usable as federation peers on pages and subscriptions", () =
     }
   }
 });
+
+it("restricts the one-shot owner leg to a negotiated, read-authorized gateway", () => {
+  const leg = tuple("connect-owner", "summary", owner, rev);
+  const query = tuple(1, leg, undefined, 50);
+  for (const role of Object.values(PeerRole)) {
+    for (const version of [1, 2]) {
+      const support = { profiles: new Map([[1, 1], [13, version]]), coreFeatureBits: CORE_NATIVE };
+      for (let mask = 0; mask < 8; mask++) {
+        const eligible = role === PeerRole.gateway || role === PeerRole.dual;
+        const allowed = eligible && version === 2 && (mask & 3) === 3;
+        expect(authorizePwf3Operation(role, support, BigInt(mask), "collection.read", query) === undefined).toBe(allowed);
+        expect(authorizePwf3Operation(role, support, BigInt(mask), "events.subscribe", tuple(1, "collection", query, cursor))).toBeDefined();
+      }
+    }
+  }
+  const check = (params: DetCbor) => authorizePwf3Operation(PeerRole.dual,
+    { profiles: new Map([[1, 4], [13, 2]]), coreFeatureBits: CORE_NATIVE }, 8191n, "collection.read", params);
+  for (const bad of [tuple(1, leg, undefined, 51), tuple(1, leg, undefined, 1, undefined, rev),
+    tuple(1, tuple("connect-owner", "summary", owner)), tuple(1, tuple("connect-owner", "summary", owner, rev.slice(1)))]) {
+    expect(check(bad)).toBe(E.ERR_INVALID_REQUEST);
+  }
+  const result = page([summary], tuple("complete"));
+  expect(() => validatePwf3Response("collection.read", query, result, CORE_NATIVE, 1)).not.toThrow();
+  expect(() => validatePwf3Response("collection.read", query, page([qualified], coverage), CORE_NATIVE, 1)).toThrow(SchemaError);
+});
