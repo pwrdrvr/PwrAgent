@@ -7684,6 +7684,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     // Any saved direct mount can become relevant through live peer data, even
     // if its saved parent points elsewhere. Compare all direct identities and
     // the saved fields that affect membership and order, without hydrating rows.
+    const hash = createHash("sha256");
     const rows = this.stateDb.raw.prepare(`
       WITH pins AS (
         SELECT instance_id, backend, thread_id, added_at, mount_token,
@@ -7700,7 +7701,6 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         json_type(data, '$.summary.codexNativeSubAgent') AS native_worker
       FROM pins ORDER BY instance_id, backend, thread_id
     `).raw().iterate();
-    const hash = createHash("sha256");
     for (const row of rows) hash.update(JSON.stringify(row));
     return hash.digest("hex");
   }
@@ -7719,6 +7719,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const version = this.stateDb.raw.inTransaction ? undefined : this.readNavigationSourceVersion();
     if (version && this.remotePinNavigationCache?.version === version
       && this.remotePinNavigationCache.expires > Date.now()) return this.remotePinNavigationCache.projection;
+    const projection: RemotePinNavigationProjection = { rows: [], pins: [] };
+    let retainedBytes = 2;
     const rows = this.stateDb.raw.prepare(`
       WITH pins AS (
         SELECT instance_id, backend, thread_id, added_at, mount_token,
@@ -7759,8 +7761,6 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       FROM projected ORDER BY added_at DESC
     `).iterate(NAVIGATION_QUERY_MAX_RESULT_BYTES) as Iterable<{ instance_id: string; backend: string; thread_id: string; added_at: number;
       mount_token: string; directory_count: number; compact: string | null }>;
-    const projection: RemotePinNavigationProjection = { rows: [], pins: [] };
-    let retainedBytes = 2;
     for (const row of rows) {
       if (row.directory_count > 100 || row.compact === null) {
         throw new Error("A pinned thread exceeds the navigation index row budget. Reduce its linked directories or cached metadata before refreshing.");
@@ -10458,11 +10458,11 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       }
       return candidates;
     }
+    const candidates: PrAutoDispatchCandidate[] = [];
     const rows = this.stateDb.raw.prepare(
       `SELECT pr_key, backend, thread_id, eligible_since FROM pr_auto_dispatch_candidates
        ORDER BY pr_key, eligible_since, backend, thread_id`,
     ).iterate() as Iterable<CandidateRow>;
-    const candidates: PrAutoDispatchCandidate[] = [];
     for (const row of rows) if (eligible(row)) candidates.push(candidate(row));
     return candidates;
   }

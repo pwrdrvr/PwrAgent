@@ -1,3 +1,4 @@
+import type BetterSqlite3 from "better-sqlite3";
 import type { ThreadReviewPullRequest, ThreadReviewStorage } from "@pwragent/owner-core/thread-review-storage";
 import type { ListThreadReviewsRequest, ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import { normalizeThreadReview } from "@pwragent/shared/contracts/thread-reviews";
@@ -29,10 +30,9 @@ export class SqliteThreadReviewStorage implements ThreadReviewStorage {
     const statement = this.db.raw.prepare(
       "SELECT payload FROM thread_reviews" + clause + " ORDER BY updated_at DESC, review_id",
     );
-    const params = { ...request, status };
     // Factory can skip history during a live review. better-sqlite3 blocks
     // writes as soon as iterate() is called, even before the first next().
-    return parseReviews(() => statement.iterate(params) as Iterable<{ payload: string }>);
+    return parseReviews(statement, { ...request, status });
   }
 
   getAttachedPullRequests(threadIdentityKey: string): ThreadReviewPullRequest[] {
@@ -73,6 +73,8 @@ function parseReview(payload: string): ThreadReview {
   return normalizeThreadReview(JSON.parse(payload) as ThreadReview);
 }
 
-function* parseReviews(openRows: () => Iterable<{ payload: string }>): Iterable<ThreadReview> {
-  for (const row of openRows()) yield parseReview(row.payload);
+function* parseReviews(statement: BetterSqlite3.Statement, params: ListThreadReviewsRequest): Iterable<ThreadReview> {
+  for (const row of statement.iterate(params) as Iterable<{ payload: string }>) {
+    yield parseReview(row.payload);
+  }
 }

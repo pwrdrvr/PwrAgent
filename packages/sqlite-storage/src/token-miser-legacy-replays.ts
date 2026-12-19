@@ -17,11 +17,12 @@ function countReplaysAtTimestamp(
   targets: Map<string, number>,
   matches: Invocation[],
   later: number,
-  tiedRows: Iterable<InvocationId>,
+  tied: BetterSqlite3.Statement,
+  params: [backend: string, threadId: string, turnId: string, observedAt: number],
 ): void {
   matches.sort((left, right) => compareInvocationIds(left.invocation_id, right.invocation_id));
   const rowsByPosition = new Array<number>(matches.length + 1).fill(0);
-  for (const row of tiedRows) {
+  for (const row of tied.iterate(...params) as Iterable<InvocationId>) {
     // A row counts towards every target with an ID strictly before it.
     let lower = 0;
     let upper = matches.length;
@@ -91,7 +92,8 @@ export function readTokenMiserLegacyReplayCounts(
           targets,
           matches,
           length - endPosition.get(observedAt)!,
-          tied.iterate(params.backend, params.threadId, turnId, observedAt) as Iterable<InvocationId>,
+          tied,
+          [params.backend, params.threadId, turnId, observedAt],
         );
       }
     }
