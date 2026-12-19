@@ -187,7 +187,13 @@ const inventoryRow = refine(row({
 }), "review count covers reviews", v => v.reviews === undefined
   ? v.reviewCount === undefined
   : v.reviewCount !== undefined && v.reviewCount >= v.reviews.length);
-const inventoryMetadata = row({ coverageState: one("checking", "degraded", "complete") });
+const coverageState = one("checking", "degraded", "complete");
+const inventoryMetadata = row({ coverageState });
+const namedInventoryMetadata = row({
+  coverageState,
+  ownerName: opt(refine(units(64), "owner display name",
+    value => !!value && value.trim() === value && !/[\p{Cc}\p{Cf}]/u.test(value))),
+});
 export const fullRow = row({
   threadId: id, parentId: opt(id), rootId: id, title: label, statusFlags: u32,
   providerKind: compactFields.providerKind, attentionRank: u64, updatedAtMs: u64, primaryRepoKey: opt(id),
@@ -969,7 +975,7 @@ export interface Operation extends Gate {
   responseSchema: Schema;
   streamItemSchema?: Schema;
   errorCodes: readonly E[];
-  resolve: (request: DetCbor) => Operation;
+  resolve: (request: DetCbor, navigationVersion?: number) => Operation;
 }
 const requesters = [PeerRole.client, PeerRole.owner, PeerRole.dual];
 const owners = [PeerRole.owner, PeerRole.dual];
@@ -985,16 +991,16 @@ function buildRegistry() {
 
   function register<T>(
     method: string, profileId: ProfileId, mask: bigint, requestSchema: Schema<T>, responseSchema: Schema,
-    options: Options = {}, specialize?: (request: T) => Partial<Gate & Pick<Operation, "responseSchema" | "streamItemSchema">>,
+    options: Options = {}, specialize?: (request: T, navigationVersion?: number) => Partial<Gate & Pick<Operation, "responseSchema" | "streamItemSchema">>,
   ) {
     const operation: Operation = {
       method, lane: 2, streaming: "unary", profileId, profileVersion: 1, additionalProfiles: [],
       allowedCallerRoles: requesters, allowedResponderRoles: mask === 4096n ? servers : owners,
       requiredGrantScopes: mask, requestSchema, responseSchema, errorCodes: errors, ...options,
       coreFeatureBits: CORE_NATIVE | (options.coreFeatureBits ?? 0n),
-      resolve(request) {
+      resolve(request, navigationVersion) {
         const value = decodeValue(requestSchema, request);
-        return specialize ? { ...operation, ...specialize(value) } : operation;
+        return specialize ? { ...operation, ...specialize(value, navigationVersion) } : operation;
       },
     };
     const family = variants.get(method) ?? new Map();
@@ -1024,7 +1030,7 @@ function buildRegistry() {
     register("collection.read", profileId, mask, request, collectionResponse<unknown>(item), {
       variant: key, additionalProfiles: profileId === 1 ? [] : [[1, 1]],
       allowedResponderRoles: key === Id.PEER_DIRECTORY ? gateways : owners,
-    }, value => {
+    }, (value, navigationVersion) => {
       let projection: Schema = item;
       let metadata: Schema | undefined;
       let profileVersion = 1;
@@ -1037,7 +1043,9 @@ function buildRegistry() {
           const target = selected.kind === "exact" ? selected.selector : undefined;
           projection = target ? refine(inventoryRow, "requested thread", item =>
             item.threadId === target.threadId && item.backend === target.backend) : inventoryLinkRow;
-          metadata = inventoryMetadata;
+          // Exact selections and peers without a negotiated version keep
+          // the closed, coverage-only metadata shape.
+          metadata = !target && (navigationVersion ?? 0) >= 3 ? namedInventoryMetadata : inventoryMetadata;
         }
       } else if (key === Id.THREAD_QUEUE) {
         const entry = queueScope.parse(value.scope, "encode", []).value.kind === "entry";
@@ -1164,8 +1172,8 @@ function buildRegistry() {
     register("events.subscribe", 1, 1n, subscription(topic, scope), ack, {
       variant: topic, lane: 3, streaming: "server_stream",
       streamItemSchema: eventBatch(union(...sources.map(op => op.responseSchema))),
-    }, v => {
-      const source = resolveOperation(method, encodeValue(scope, v.scope));
+    }, (v, navigationVersion) => {
+      const source = resolveOperation(method, encodeValue(scope, v.scope), v.route ? undefined : navigationVersion);
       return {
         profileId: source.profileId, profileVersion: source.profileVersion, additionalProfiles: source.additionalProfiles,
         requiredGrantScopes: source.requiredGrantScopes, allowedResponderRoles: source.allowedResponderRoles,
@@ -1195,7 +1203,7 @@ export const pwf3Operations = /* @__PURE__ */ allOperations();
 export function getPwf3Operation(method: string, variant: string | number): Operation | undefined;
 export function getPwf3Operation(method: string): {
   method: string; variants: Operation[]; requestSchema: Schema;
-  resolve: (request: DetCbor) => Operation;
+  resolve: (request: DetCbor, navigationVersion?: number) => Operation;
 } | undefined;
 export function getPwf3Operation(method: string, variant?: string | number) {
   const family = variants.get(method);
@@ -1208,7 +1216,7 @@ export function getPwf3Operation(method: string, variant?: string | number) {
     method, variants: entries,
     requestSchema: entries.length === 1 ? entries[0].requestSchema
       : tagged(name, key, entries.map(v => [v.variant!, v.requestSchema] as const)),
-    resolve: (request: DetCbor) => resolveOperation(method, request),
+    resolve: (request: DetCbor, navigationVersion?: number) => resolveOperation(method, request, navigationVersion),
   };
 }
 
@@ -1221,8 +1229,8 @@ function operationFor(method: string, request: DetCbor) {
   return op;
 }
 
-function resolveOperation(method: string, request: DetCbor) {
-  return operationFor(method, request).resolve(request);
+function resolveOperation(method: string, request: DetCbor, navigationVersion?: number) {
+  return operationFor(method, request).resolve(request, navigationVersion);
 }
 
 export function validatePwf3Request(method: "command.dispatch", request: DetCbor): Dispatch;
@@ -1251,9 +1259,9 @@ function sameValue(a: DetCbor, b: DetCbor): boolean {
 export function validatePwf3Response(
   method: "command.dispatch" | "command.receipt", request: DetCbor, response: DetCbor, features?: bigint,
 ): Receipt;
-export function validatePwf3Response(method: string, request: DetCbor, response: DetCbor, features?: bigint): unknown;
-export function validatePwf3Response(method: string, request: DetCbor, response: DetCbor, features = CORE_NATIVE) {
-  const op = resolveOperation(method, request);
+export function validatePwf3Response(method: string, request: DetCbor, response: DetCbor, features?: bigint, navigationVersion?: number): unknown;
+export function validatePwf3Response(method: string, request: DetCbor, response: DetCbor, features = CORE_NATIVE, navigationVersion?: number) {
+  const op = resolveOperation(method, request, navigationVersion);
   const result = decodeValue(op.responseSchema, response);
   if (request instanceof Map && response instanceof Map) {
     if (method === "command.dispatch" || method === "command.receipt") {
@@ -1278,8 +1286,8 @@ export function validatePwf3Response(method: string, request: DetCbor, response:
   return result;
 }
 
-export function validatePwf3StreamItem(method: string, request: DetCbor, item: DetCbor, features: bigint) {
-  const op = resolveOperation(method, request);
+export function validatePwf3StreamItem(method: string, request: DetCbor, item: DetCbor, features: bigint, navigationVersion?: number) {
+  const op = resolveOperation(method, request, navigationVersion);
   if (!op.streamItemSchema || (op.coreFeatureBits & ~features)) {
     throw new SchemaError("constraint", [method], "negotiated stream");
   }
@@ -1290,7 +1298,7 @@ export function validatePwf3StreamItem(method: string, request: DetCbor, item: D
       const events = item.get(4);
       if (Array.isArray(events)) for (const event of events) {
         validatePwf3Response(op.variant === "collection" ? "collection.read" : "command.receipt",
-          request.get(3), event, features);
+          request.get(3), event, features, navigationVersion);
       }
     }
   }

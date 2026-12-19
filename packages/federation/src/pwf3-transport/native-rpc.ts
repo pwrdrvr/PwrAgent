@@ -27,6 +27,7 @@ export interface NativeCall<M extends string = string> {
   params: DetCbor;
   request: Request<M>;
   features: bigint;
+  navigationVersion?: number;
   route?: NativeRoute;
 }
 
@@ -92,13 +93,14 @@ export function decodeNativeRequest<M extends string>(session: Session, directio
 export function decodeNativeRequest(session: Session, direction: Direction, method: string,
   params: DetCbor, wireRoute?: DetCbor): Pwf3IpcResult<NativeCall> {
   try {
-    const operation = family(method)?.resolve(params);
+    const navigationVersion = wireRoute === undefined ? session.profiles?.get(1) : undefined;
+    const operation = family(method)?.resolve(params, navigationVersion);
     if (operation?.lane !== 2) return failure(E.ERR_INVALID_REQUEST);
     const route = wireRoute !== undefined && domainMethod(method) ? decodeValue(routeSchema, wireRoute) : undefined;
     const code = authorizeNative(session, direction, method, params, route);
     if (code) return failure(code);
     const request = validatePwf3Request(method, params);
-    return { ok: true, value: { method, operation, params, request, features: session.features, route } };
+    return { ok: true, value: { method, operation, params, request, features: session.features, navigationVersion, route } };
   } catch {
     return failure(E.ERR_INVALID_REQUEST);
   }
@@ -125,7 +127,7 @@ export function decodeNativeResponse(call: NativeCall, wire: DetCbor, stream = f
   try {
     if (stream && operation.streaming !== "server_stream") return failure(E.ERR_INVALID_REQUEST);
     const validate = stream ? validatePwf3StreamItem : validatePwf3Response;
-    return { ok: true, value: validate(operation.method, params, wire, features) };
+    return { ok: true, value: validate(operation.method, params, wire, features, call.navigationVersion) };
   } catch {
     return failure(E.ERR_INVALID_REQUEST);
   }

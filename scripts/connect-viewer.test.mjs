@@ -1,7 +1,7 @@
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { PWF3_MAGIC } from "../packages/shared/src/contracts/pwf3";
-import { openViewer, tuple } from "../packages/federation/relay/viewer";
+import { inventory, openViewer, tuple } from "../packages/federation/relay/viewer";
 import { encodeBytes } from "../packages/federation/src/pwf3/cbor-values";
 import { decodeClientInit, decodeClientFinish, encodeServerAccept, RecordCipher, respond } from "../packages/federation/src/pwf3-crypto/index";
 
@@ -29,7 +29,7 @@ function message(lane, type, ...values) {
   return Buffer.concat([header, payload]);
 }
 
-async function handshake(grantReduced) {
+async function handshake(grantReduced, navigation = 3) {
   const host = identity(randomUUID()), device = identity("device");
   const sent = [];
   const closed = vi.fn(), changed = vi.fn();
@@ -47,9 +47,9 @@ async function handshake(grantReduced) {
     new AbortController().signal, changed, () => {}, grantReduced);
   const init = decodeClientInit(await take());
   expect(init.features).toBe(0x120n);
-  expect(init.profiles.get(1)).toBe(2);
+  expect(init.profiles.get(1)).toBe(3);
   expect(init.pq).toBeUndefined();
-  const server = respond(host, init, init);
+  const server = respond(host, init, { ...init, profiles: new Map([[1, navigation], [2, 1]]) });
   deliver(encodeServerAccept(server.reply));
   const session = server.complete({ finish: decodeClientFinish(await take()).auth,
     pins: [{ id: "device-" + device.key.toString("base64url"), key: device.key, scopes: 7n }] });
@@ -61,6 +61,29 @@ async function handshake(grantReduced) {
   }
   return { changed, closed, sent, send, tx, rx, take, opening };
 }
+
+it.each([2, 3])("authenticates a phone with the owner's selected navigation v%i", async navigation => {
+  const { send, opening, rx, tx, take } = await handshake(undefined, navigation);
+  send(message(1, 11, 2, 3));
+  const viewer = await opening;
+  expect(viewer.scopes).toBe(3);
+  expect(viewer.navigation).toBe(navigation);
+  const result = viewer.read("collection.read", inventory());
+  expect(rx.receive(await take())[7]).toBe(1);
+  const digest = new Uint8Array(32);
+  const response = message(2, 2, tuple(3, digest, tuple(1, 0), digest, new Uint8Array(16),
+    [], undefined, 0, undefined, tuple("complete", "Studio")));
+  response.writeUInt32BE(1, 8);
+  send(response);
+  if (navigation === 2) await expect(result).rejects.toThrow();
+  else {
+    expect((await result).get(10)).toEqual(tuple("complete", "Studio"));
+    expect(rx.receive(await take())[7]).toBe(2);
+  }
+  viewer.close();
+  tx.zeroize();
+  rx.zeroize();
+});
 
 async function connect(grantReduced) {
   const { changed, closed, sent, send, tx, rx, take, opening } = await handshake(grantReduced);

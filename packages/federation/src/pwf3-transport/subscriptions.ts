@@ -68,7 +68,7 @@ export class NativeSubscriptions {
       if (local && supportsNative && !supportsNative(method)) return { error: E.ERR_PROFILE_UNSUPPORTED };
       if (feed) return { error: E.ERR_INVALID_REQUEST };
       if (feeds.size >= 4096) return { error: E.ERR_OVERLOADED_BUSY };
-      const operation = getPwf3Operation(method, topic)!.resolve(map);
+      const operation = getPwf3Operation(method, topic)!.resolve(map, session.profiles?.get(1));
       feed = { operation, session, request: map, task: new AbortController() };
       feeds.set(id, feed);
     } else if (!feed) {
@@ -90,7 +90,7 @@ export class NativeSubscriptions {
       decodeValue(feed.operation.responseSchema, map);
     } else {
       try {
-        validatePwf3StreamItem(feed.operation.method, feed.request, map, session.features);
+        validatePwf3StreamItem(feed.operation.method, feed.request, map, session.features, session.profiles?.get(1));
       } catch (error) {
         if (!(error instanceof SchemaError)) throw error;
         return { invalidBatch: true } as const;

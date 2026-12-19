@@ -48,13 +48,14 @@ const foreign: NavigationThreadSummary = {
 const empty = { replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } } };
 
 async function fixture(read: ConstructorParameters<typeof ConnectReads>[0]["read"],
-  delivery?: ConstructorParameters<typeof ConnectReads>[0]["replies"], send = false) {
+  delivery?: ConstructorParameters<typeof ConnectReads>[0]["replies"], send = false, navigation = 2) {
   const lifetime = new AbortController();
   let index = createNavigationQuerySnapshot({
     directories: [], threads: [{ ...local, linkedDirectories: [] }, foreign],
   });
   let granted = true;
-  const handler = new ConnectReads({ index: async () => index, read, replies: delivery });
+  let name = "Studio";
+  const handler = new ConnectReads({ ownerName: () => name, index: async () => index, read, replies: delivery });
   let refresh = () => {};
   const port = await startConnectHost({
     identity: owner, origin: "https://connect.example", signal: lifetime.signal,
@@ -71,12 +72,13 @@ async function fixture(read: ConstructorParameters<typeof ConnectReads>[0]["read
   const dialOptions = {
     identity: viewer, endpoint: "ws://127.0.0.1:" + port, securePairing: false,
     pin, pins: () => [pin], subscribePins: () => () => {}, now: () => performance.now(),
-    role: Pwf3PeerRole.client, features: 0x120n, profiles: new Map([[1, 2], [2, 1]]), scopes: 8191n,
+    role: Pwf3PeerRole.client, features: 0x120n, profiles: new Map([[1, navigation], [2, 1]]), scopes: 8191n,
     handle: async (frame: Pwf3Frame) => { replies.get(frame.streamId)?.(frame); },
   };
   const peer = await dial(dialOptions, lifetime.signal);
   if (!peer) throw new Error("PWF3 required");
   return {
+    rename: (value: string) => { name = value; },
     close: () => lifetime.abort(),
     revoke: () => { granted = false; refresh(); },
     remove: () => { index = { directories: [], threads: [] }; },
@@ -418,6 +420,30 @@ it("keeps the entire local inventory readable at UTF-16 presentation boundaries"
         .toEqual([expected(100), expected(160), undefined, expected(160)]);
       expect((await f.call("thread.history", tuple(target, 10))).frameType).toBe(2);
     }
+  } finally { f.close(); }
+});
+
+it.each([2, 3])("binds owner renames to the negotiated inventory without rescanning rows (v%i)", async navigation => {
+  const f = await fixture(async () => empty, undefined, false, navigation);
+  try {
+    let reads = 0;
+    const page = async () => record(body((await f.call("collection.read", inventory)).payload).get(1));
+    for (const count of [16, 32, 64]) {
+      f.replace({ threads: Array.from({ length: count }, (_, i) =>
+        ({ ...local, id: String(i), get title() { reads++; return "Work"; } })) });
+      reads = 0;
+      const versions = new Set<string>();
+      for (const name of ["Studio", "Home", "Studio"]) {
+        f.rename(name);
+        const result = await page();
+        expect(result.get(10)).toEqual(navigation === 3 ? tuple("complete", name) : tuple("complete"));
+        versions.add(String(result.get(2)));
+      }
+      expect(versions.size).toBe(navigation === 3 ? 2 : 1);
+      expect(reads).toBe(count);
+    }
+    f.replace({ threads: [] });
+    expect((await page()).get(10)).toEqual(navigation === 3 ? tuple("complete", "Studio") : tuple("complete"));
   } finally { f.close(); }
 });
 
