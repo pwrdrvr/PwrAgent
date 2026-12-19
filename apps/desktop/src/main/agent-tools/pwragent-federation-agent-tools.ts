@@ -146,7 +146,7 @@ function descriptionForOperation(
     case "search_federation_threads":
       return "Search thread metadata on local and connected PwrAgent instances. Use scope=all, local, or remote to select the search area. Pass instanceId to select one instance. Scope and instanceId both apply when you set both. Filters apply before the result limit. Results include owner data, threadLink, and peer failures. Use search_threads for local transcript or advanced searches. Return threadLink verbatim. Keep instanceId for later remote calls.";
     case "get_federation_telemetry":
-      return "Read bounded, content-free live Federation and PWF3 wire observability for this instance. Returns per-peer active protocol (pwf3 vs legacy), negotiated core features/profiles, session uptime, transfer byte/frame totals, compression savings, PWF3 telemetry counters, SUB_RESET and refusal counts, OTLP exporter status, and top talkers from the rolling 60-second traffic window. Pass peerId to filter to one peer, topTalkersLimit (1-50, default 20), or includeCounters=false for a compact summary.";
+      return "Read bounded, content-free live Federation and PWF3 wire telemetry for this instance. Includes per-peer protocol, negotiated features, session uptime, wire transfer totals, and compression savings. Also returns PWF3 counters, SUB_RESET and refusal counts, OTLP status, and rolling 60-second top talkers. Filter with peerId, cap rows with topTalkersLimit, or set includeCounters=false for a compact summary.";
   }
 }
 
@@ -395,7 +395,7 @@ function inputSchemaForOperation(
         properties: {
           peerId: {
             type: "string",
-            description: "Optional peer instanceId from list_federation_instances to filter peer rows and 60s traffic summary.",
+            description: "Optional peer instanceId from list_federation_instances to filter peer rows and recent traffic.",
           },
           topTalkersLimit: {
             type: "integer",
@@ -405,7 +405,7 @@ function inputSchemaForOperation(
           },
           includeCounters: {
             type: "boolean",
-            description: "Include the PWF3 counter breakdown maps (selections, emissions, innerMethods, profiles, fallbacks, outcomes, sentBytes, receivedBytes). Defaults to true.",
+            description: "Include PWF3 counter breakdown maps for selections, emissions, methods, profiles, fallbacks, outcomes, and bytes. Defaults to true.",
           },
         },
       };
