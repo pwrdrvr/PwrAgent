@@ -1586,6 +1586,10 @@ export class DesktopFederationRuntime {
 
   private resourceCheckoutHandler?: (source: string, request: unknown) => unknown;
 
+  factoryRevision(kind: "items" | "policies"): void {
+    this.application?.publisher.factoryRevision(kind);
+  }
+
   resourceCheckoutRevision(): void {
     this.application?.publisher.checkoutRevision();
   }
@@ -8047,6 +8051,11 @@ export class DesktopFederationRuntime {
       peerId: originInstanceId,
       params: envelope.params,
     } as FederationPtyStreamEvent;
+    if (event.kind === "output" && event.params?.snapshot && typeof event.params.sessionId === "string") {
+      void this.application?.recoverTerminal(originInstanceId, event.params.sessionId).catch(error => {
+        log.warn("Unable to restore remote terminal output", { error: String(error) });
+      });
+    }
     if (event.kind === "exit" && typeof event.params?.sessionId === "string") {
       this.application?.terminalExited(originInstanceId, event.params.sessionId, "viewer");
     }

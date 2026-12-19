@@ -867,6 +867,11 @@ function buildCommands() {
       requiredWorkMode: opt(one("local", "worktree")), collaborationMode: opt(collaborationMode), reviewTarget: opt(reviewTarget),
     }), row({
       ...createdThread, workMode: one("local", "worktree"), linkedDirectory: opt(linkedDirectory), turnId: opt(id),
+      scheduledAction: opt(row({
+        id, kind: one("turn", "review", "notification"), origin: one("desktop", "messaging", "agent"),
+        status: one("held", "scheduled", "dispatching", "queued", "started", "cancelled", "failed"),
+        scheduledFor: u53, createdAt: u53, updatedAt: u53,
+      })),
       codexSkillProfile: opt(row({ profileId: id, profileName: label, hiddenSkills: array(label, 4096) })),
       codexSkillProfilePersistenceFailure: opt(launchFailure), turnStartFailure: opt(row({ message: body, phase: one("turn", "review") })),
     })),

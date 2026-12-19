@@ -477,9 +477,11 @@ topologyTest("relays binary traffic on every PWF3 route and retains terminals ac
   for (let cycle = 0; cycle < 3; cycle++) {
     await call("C", "disconnect");
     await wait(async () => expect((await state("C")).pwf3).toBeUndefined());
+    // Recovery must restore the output writer without user input or a manual snapshot.
+    const previous = await counters();
     await call("C", "retry", ids.A);
     await converges("relay reconnect " + cycle);
-    const previous = await counters();
+    await wait(() => assertHops(previous, ["2/relay.pty/plain"]));
     await expect(remote("snapshot", { sessionId })).resolves.toMatchObject({ sessionId, status: "running" });
     await remote("input", { sessionId, dataBase64: Buffer.from("echo relay" + cycle + "\r").toString("base64") });
     await wait(() => assertHops(previous, ["2/relay.pty/plain", "4/1/relay"]));

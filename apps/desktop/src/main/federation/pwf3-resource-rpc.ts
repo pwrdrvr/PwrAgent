@@ -1,4 +1,5 @@
 import { createHash, randomUUID, type Hash } from "node:crypto";
+import { setTimeout as retryDelay } from "node:timers/promises";
 import { realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
@@ -19,7 +20,8 @@ import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { createInboxDirectory, THREAD_FILE_MIME, verifiedThreadFilePrompt } from "../app-server/thread-file-delivery";
 import { MAX_TURN_INPUT_ATTACHMENT_BYTES as maxBytes, sanitizeTurnAttachmentName } from "../app-server/turn-input-attachment-files";
 import { checkHostFilePathSafety, readSafeRegularFileBounded, resolveCanonicalPwragentRoots } from "../host-path-safety";
-import type { BlobBridge, RawBinding } from "./pwf3-blob-bridge";
+import { FILE_PUSH_MAX_BYTES } from "@pwragent/federation/federation-file-push";
+import { RemoteResourceAbort, type BlobBridge, type RawBinding } from "./pwf3-blob-bridge";
 import { remainingBudget, validPath, type Routing } from "./pwf3-stream-relay";
 
 export const resourceMethods = ["resource.prepare", "resource.open", "resource.status", "resource.commit", "resource.abort"];
@@ -59,7 +61,28 @@ type Receipt = Prepared & {
 
 export interface UploadProgress {
   progress(sent: number, committed: number, resumed?: number): void;
+  waiting?(): void;
   reconnect?(signal: AbortSignal): Promise<void>;
+}
+
+export async function reconnectUpload(client: Pick<ResourceRpc, "status">, ref: ResourceRef,
+  report: UploadProgress, signal?: AbortSignal) {
+  if (!report.reconnect) fail(E.ERR_PEER_DISCONNECTED);
+  report.waiting?.();
+  const timeout = AbortSignal.timeout(30000);
+  const wait = signal ? AbortSignal.any([timeout, signal]) : timeout;
+  // The first hop can still advertise a route while a downstream session
+  // is being replaced. Only retry a disconnected route, never a denial.
+  for (let delay = 100; ; delay = Math.min(delay * 2, 1000)) {
+    wait.throwIfAborted();
+    await report.reconnect(wait);
+    try {
+      return await client.status(ref, wait);
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === E.ERR_PEER_DISCONNECTED)) throw error;
+      await retryDelay(delay, undefined, { signal: wait });
+    }
+  }
 }
 
 export interface ResourceHost {
@@ -100,7 +123,7 @@ function sameTarget(a: Target, b: Target) {
 
 // A retry at the current offset needs only a hash copy. For an arbitrary
 // rewind, replay less than one block from the nearest saved SHA-256 state.
-// The 128 MiB file limit bounds this to 512 checkpoints per staged file.
+// The 512 MiB file push ceiling bounds this to 2048 checkpoints.
 const block = 256 * 1024;
 class PrefixDigest {
   private readonly checkpoints: Hash[] = [];
@@ -174,8 +197,9 @@ export class ResourceRpc {
     const routing = this.host.routing;
     const peer = this.host.session(owner) ? owner : routing?.next(owner);
     const session = peer && this.host.session(peer);
-    if (this.disposed || !routing || !peer || !session || session.signal.aborted || routing.revoked(peer) || routing.revoked(owner)
-      || !this.host.full(peer) || !this.host.full(owner)) fail();
+    if (this.disposed || !routing || routing.revoked(owner) || (peer && routing.revoked(peer))) fail();
+    if (!peer || !session || session.signal.aborted) fail(E.ERR_PEER_DISCONNECTED);
+    if (!this.host.full(peer) || !this.host.full(owner)) fail();
     return session;
   }
 
@@ -218,7 +242,7 @@ export class ResourceRpc {
   async prepare(owner: string, request: Prepare, signal?: AbortSignal) {
     const result = await this.request(owner, "resource.prepare", request, signal) as Prepared;
     const { ref } = result;
-    if (result.status.verifiedOffset > ref.length || ref.owner !== owner || ref.purpose !== request.purpose || ref.length > BigInt(maxBytes)
+    if (result.status.verifiedOffset > ref.length || ref.owner !== owner || ref.purpose !== request.purpose || ref.length > BigInt(request.purpose === "filePush" ? FILE_PUSH_MAX_BYTES : maxBytes)
       || ref.lifetime <= BigInt(Date.now()) || (request.direction === "upload"
         && (ref.length !== request.length || !Buffer.from(ref.digest).equals(request.digest)))) fail(E.ERR_INVALID_REQUEST);
     return result;
@@ -246,21 +270,36 @@ export class ResourceRpc {
     const checkpoint = 1024 * 1024;
     let committed = start;
     let resumed: number | undefined;
+    // Keep the digest local to this upload. Each reconnect extends the
+    // previous proof with only the newly acknowledged bytes.
+    let prefix: Hash | undefined;
+    let hashed = 0;
     for (;;) {
       const link = this.next(ref.owner);
+      if (committed > 0) {
+        if (!prefix || committed < hashed) {
+          prefix = createHash("sha256");
+          hashed = 0;
+        }
+        prefix.update(bytes.subarray(hashed, committed));
+        hashed = committed;
+      }
       try {
         return await this.transfer(ref, "upload", bytes, committed, signal, offset => {
           const sent = Number(offset);
           committed = sent - sent % checkpoint;
           report.progress(sent, committed, resumed);
-        });
+        }, prefix?.copy().digest());
       } catch (error) {
         signal?.throwIfAborted();
-        if (!link.signal.aborted || !committed || !report.reconnect) throw error;
-        const timeout = AbortSignal.timeout(30000);
-        const wait = signal ? AbortSignal.any([timeout, signal]) : timeout;
-        await report.reconnect(wait);
-        const status = await this.status(ref, wait);
+        // Lane 5 aborts carry no reason. A gateway may have lost its next
+        // hop. Require fresh owner status and never loop on an unchanged
+        // checkpoint after another remote refusal.
+        const routedAbort = link.peer !== ref.owner && error instanceof RemoteResourceAbort && resumed !== committed;
+        const disconnected = link.closeCode === E.ERR_PEER_DISCONNECTED
+          || (error instanceof Error && "code" in error && error.code === E.ERR_PEER_DISCONNECTED);
+        if ((!disconnected && !routedAbort) || !committed || !report.reconnect) throw error;
+        const status = await reconnectUpload(this, ref, report, signal);
         if (status.state !== "transferring" || status.verifiedOffset < BigInt(committed)) fail(E.ERR_CONFLICT);
         // Re-open the same reference. The owner verifies the digest of the
         // prefix before accepting more bytes, including after a route change.
@@ -279,11 +318,11 @@ export class ResourceRpc {
   }
 
   private async transfer(ref: ResourceRef, direction: Open["direction"], bytes: Uint8Array, start: number, signal?: AbortSignal,
-    progress?: (offset: bigint) => void) {
+    progress?: (offset: bigint) => void, prefixDigest?: Uint8Array) {
     const session = this.next(ref.owner);
     const id = session.allocateBulkId();
     const open: Open = { ref, direction, streamId: id, verifiedOffset: BigInt(start),
-      ...(start && { prefixDigest: hash(bytes.subarray(0, start)) }) };
+      ...(start && { prefixDigest: prefixDigest ?? hash(bytes.subarray(0, start)) }) };
     const call = value(encodeNativeRequest(session, "resource.open", open));
     const check = () => {
       if (this.next(ref.owner) !== session || ref.lifetime <= BigInt(Date.now())
@@ -458,9 +497,11 @@ export class ResourceRpc {
       fail(E.ERR_PROFILE_UNSUPPORTED);
     }
     const size = upload ? Number(request.length) : maxBytes;
-    if (size > maxBytes || (upload && !request.requestedLifetime)) fail(E.ERR_INVALID_REQUEST);
+    const limit = request.purpose === "filePush" ? FILE_PUSH_MAX_BYTES : maxBytes;
+    if (size > limit || (upload && !request.requestedLifetime)) fail(E.ERR_INVALID_REQUEST);
     const count = this.reservations.get(caller) ?? 0;
-    if (count >= 8 || this.reserved + size > 2 * maxBytes || this.receipts.size + this.preparing >= 1024) fail(E.ERR_OVERLOADED_BUSY);
+    // Oversize file pushes take the whole pool exclusively. Ordinary reservations retain the 256 MiB ceiling.
+    if (count >= 8 || this.reserved + size > Math.max(2 * maxBytes, size) || this.receipts.size + this.preparing >= 1024) fail(E.ERR_OVERLOADED_BUSY);
     this.reservations.set(caller, count + 1);
     this.reserved += size;
     this.preparing++;
@@ -510,8 +551,10 @@ export class ResourceRpc {
     const abort = () => {
       // Only interrupted file pushes can retain an unclaimed prefix. The
       // original idle timer still bounds the reservation during reconnect.
-      if (session.signal.aborted && entry.ref.purpose === "filePush" && !entry.claim
-        && entry.status.state === "transferring" && entry.status.verifiedOffset >= 1048576n) {
+      if (session.closeCode === E.ERR_PEER_DISCONNECTED && entry.ref.purpose === "filePush" && !entry.claim
+        && (entry.status.state === "committed"
+          || (entry.status.state === "transferring" && entry.status.verifiedOffset >= 1048576n))) {
+        if (entry.status.state === "committed") entry.idle.refresh();
         entry.stage = undefined;
         entry.stream?.abort();
         return;
@@ -543,12 +586,22 @@ export class ResourceRpc {
       if (call.method === "resource.status") return { state: "expired", verifiedOffset: 0n };
       fail(E.ERR_RESOURCE_NOT_FOUND);
     }
-    if (call.method === "resource.status") return status;
+    if (call.method === "resource.status") {
+      // After losing the commit reply, rebind only a verified, unclaimed
+      // stage for this exact authenticated caller. Never replay file.push.
+      if (ref.purpose === "filePush" && !entry.stage && !entry.claim && entry.bytes && status.state === "committed") {
+        check();
+        if (!this.host.resources?.filePushEnabled?.(caller)) fail();
+        this.stage(entry, session, this.stageGrant(session, call.operation.requiredGrantScopes), authorize);
+        clearTimeout(entry.idle);
+      }
+      return status;
+    }
     if (call.method === "resource.abort") {
       if (entry.publishing) await entry.publishing.catch(() => {});
       // A sender cleaning up after a lost commit reply must still be able to recover it.
       const surrender = "release" in open && open.release === true && !entry.claim
-        && entry.stage?.session === session && entry.request.direction === "upload";
+        && (entry.stage?.session === session || (!entry.stage && ref.purpose === "filePush")) && entry.request.direction === "upload";
       if (status.state !== "committed" || surrender) this.discard(entry, "aborted");
       return status;
     }

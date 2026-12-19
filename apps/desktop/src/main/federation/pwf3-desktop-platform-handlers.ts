@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import { randomBytes } from "node:crypto";
 import { basename, join, relative, sep } from "node:path";
 import { readCodexEnvironmentActionRuns } from "@pwragent/shared/codex-environment-action-runs";
@@ -336,6 +337,19 @@ async function memory(d: DesktopPlatformServices, thread: Thread) {
   return value;
 }
 
+// Large ANSI scrollback cannot be byte-sliced. Fall back to the latest
+// complete UTF-8 text after removing terminal controls, retaining the parser tail.
+export function terminalScreen(data: string, pendingEscape?: string) {
+  const pending = Buffer.byteLength(pendingEscape ?? "");
+  const limit = 131072 - pending;
+  if (limit < 0) reject(E.ERR_ITEM_TOO_LARGE);
+  if (Buffer.byteLength(data) <= limit) return { screen: Buffer.from(data), clipped: false };
+  const text = Buffer.from(stripVTControlCharacters(data));
+  let start = Math.max(0, text.length - limit);
+  while (start < text.length && (text[start] & 0xc0) === 0x80) start++;
+  return { screen: text.subarray(start), clipped: true };
+}
+
 async function terminalSnapshot(d: DesktopPlatformServices, viewer: string, sessionId: string, lease: string, last: bigint) {
   if (!d.pty.owns(viewer, sessionId, lease)) reject();
   const result = await d.pty.service.snapshot(viewer, { sessionId });
@@ -343,12 +357,11 @@ async function terminalSnapshot(d: DesktopPlatformServices, viewer: string, sess
   if (!result.snapshot) reject(E.ERR_RESOURCE_NOT_FOUND);
   const { cols, rows, seq, data, pendingEscape, timestamp, truncated } = result.snapshot;
   const outputSeq = BigInt(seq);
-  const screen = Buffer.from(data);
-  if (screen.length + Buffer.byteLength(pendingEscape ?? "") > 131072) reject(E.ERR_ITEM_TOO_LARGE);
+  const { screen, clipped } = terminalScreen(data, pendingEscape);
   return {
     session: omitUndefinedFields({ sessionId, lease, columns: cols, rows, outputSeq, cwd: result.cwd,
       shell: result.shell, foregroundCommand: result.foregroundCommand, status: result.status }),
-    screen, reset: last !== outputSeq, timestamp, truncated, ...(pendingEscape !== undefined && { pendingEscape }),
+    screen, reset: last !== outputSeq, timestamp, truncated: clipped || truncated, ...(pendingEscape !== undefined && { pendingEscape }),
   };
 }
 

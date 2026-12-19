@@ -73,7 +73,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       return { sessionId: "term", cwd: root, shell: "sh", status: "running", snapshot: { ...screen } };
     };
     const pty = {
-      ack, open: terminal, snapshot: terminal, detachRawOutput() {},
+      ack, open: terminal, snapshot: vi.fn(terminal), rename: vi.fn(), describe: vi.fn(() => ({ sessionId: "term", cwd: root, shell: "sh", status: "running", snapshot: { ...screen } })), detachRawOutput() {},
       list: async () => [{ sessionId: "term", threadKey: "codex:t", cwd: root, shell: "sh", status: "running",
         panelHidden: false, createdAt: 1234 }],
       resize(_viewer: string, { cols, rows }: { cols: number; rows: number }) { Object.assign(screen, { cols, rows }); },
@@ -151,7 +151,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       services: () => services, pty: () => pty, output: vi.fn(),
     });
     close.push(() => engine.dispose());
-    return { identity, pem, engine, writers, ack, services, threadExists, screen, desktop, carrier, routes, permissions, listeners, caps, entries, turnViewers, reads };
+    return { identity, pem, engine, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, permissions, listeners, caps, entries, turnViewers, reads };
   }
 
   type Node = ReturnType<typeof node>;
@@ -198,5 +198,5 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: legacy,
   }), async response => response);
   resetPwf3Telemetry();
-  return { backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
+  return { db, reconnect: () => link(viewer, gateway ?? owner), backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
 }

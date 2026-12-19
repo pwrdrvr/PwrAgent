@@ -15,6 +15,8 @@ import { pushFederationFile } from "../federation/federation-file-push";
 import { pullDesktopMarkdown } from "../federation/federation-file-pull";
 import { snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 import { network } from "./helpers/pwf3-desktop-network";
+import * as factoryStorage from "../storage/factory-admission-storage";
+import * as events from "../federation/pwf3-desktop-event-publisher";
 
 const thread = { backend: "codex", threadId: "t" } as const;
 const target = { kind: "thread", thread } as const;
@@ -187,6 +189,19 @@ it.each([false, true])("admits only enabled native file pushes and persists veri
   expect(legacy).not.toHaveBeenCalled();
 });
 
+it("releases a routed messaging attachment when dispatch rejects before claiming it", async () => {
+  const { owner, client, legacy } = await network(true);
+  owner.permissions.filePush = true;
+  const commit = vi.spyOn(client.resources, "commit");
+  vi.spyOn(client, "command").mockRejectedValueOnce(new Error("dispatch rejected"));
+  const destination = { platform: "original", channelId: "r", bindingId: "a" };
+  await expect(client.sendAttachment(destination, bytes, "application/octet-stream", new AbortController().signal))
+    .rejects.toThrow("dispatch rejected");
+  expect(commit).toHaveBeenCalledOnce();
+  expect(await client.resources.status(commit.mock.calls[0][0])).toEqual({ state: "aborted", verifiedOffset: 0n });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
 async function terminalFixture(routed = false) {
   const { viewer, owner, client, gateway, legacy, first } = await network(routed);
   if (gateway) {
@@ -247,7 +262,7 @@ it("lists live terminal output and Lane 4 geometry", async () => {
 });
 
 it("keeps terminal exit replayable after stream teardown", async () => {
-  const { owner, client, list, scope } = await terminalFixture();
+  const { owner, client, control, list, scope } = await terminalFixture();
   const changed = vi.fn();
   const failed = vi.fn();
   const sub = client.subscribeTerminal(scope, changed, failed);
@@ -259,6 +274,9 @@ it("keeps terminal exit replayable after stream teardown", async () => {
   expect(failed).not.toHaveBeenCalled();
   expect((await list()).items).toEqual([]);
   await expect(client.read({ tag: "pty.state", selector: scope })).resolves.toMatchObject({ typedState: exit });
+  await control.list!(thread);
+  await control.rename!({ sessionId: scope.sessionId, name: "archived" });
+  expect(owner.pty.rename).toHaveBeenCalledOnce();
   sub.suspend();
   owner.permissions.remoteShells = false;
   await expect(client.read({ tag: "pty.state", selector: scope })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
@@ -909,4 +927,126 @@ it.each([false, true])("replaces the sender's queued input with a verified file 
   const received = JSON.parse(replace.mock.calls[0][0].input[0].text.split("\n").at(-1)!);
   expect(readFileSync(received.path, "utf8")).toBe("replacement body");
   expect(legacy).not.toHaveBeenCalled();
+});
+
+it("requires turn control and viewer origin to change checkout hibernation", async () => {
+  const { backend, owner } = await network(false);
+  const toggle = () => backend.setThreadCheckoutHibernation({ ...thread, keepAwake: true });
+  owner.caps.splice(owner.caps.indexOf("turn_control"), 1);
+  await expect(toggle()).rejects.toThrow();
+  owner.caps.push("turn_control");
+  await expect(backend.setThreadCheckoutHibernation({ ...thread, threadId: "foreign", keepAwake: true })).rejects.toThrow();
+  expect(owner.desktop.registry.setThreadCheckoutHibernation).not.toHaveBeenCalled();
+});
+
+it("refreshes an outstanding change subscription through a replacement route", async () => {
+  const { first, reconnect, owner, client } = await network(false);
+  owner.caps.push("agent_notifications");
+  const installed = vi.fn();
+  const sub = client.subscribeChanges({ topic: "notifications" }, installed, vi.fn(), vi.fn());
+  first.client.close();
+  first.server.close();
+  await reconnect();
+  await sub.resume();
+  expect(installed).toHaveBeenCalledOnce();
+  sub.suspend();
+});
+
+it("lists terminals without acquiring their output or serializing scrollback", async () => {
+  const { owner, control, list } = await terminalFixture();
+  vi.mocked(owner.pty.snapshot).mockClear();
+  await control.list!(thread);
+  await list();
+  expect(owner.pty.snapshot).not.toHaveBeenCalled();
+});
+
+it("keeps large terminal snapshots usable and bounded", async () => {
+  const { owner, client, scope } = await terminalFixture();
+  owner.screen.data = "\x1b[32m" + "界".repeat(50000) + "tail";
+  const snapshot = await client.read({ tag: "pty.snapshot", selector: { ...scope, lastOutputSeq: 0n } });
+  expect(snapshot.truncated).toBe(true);
+  expect(snapshot.screen.length).toBeLessThanOrEqual(131072);
+  expect(Buffer.from(snapshot.screen).toString()).toMatch(/tail$/);
+});
+
+it("uses the long dispatch budget for checkout restoration", async () => {
+  const { client } = await network(false);
+  const dispatch = vi.spyOn(client.domain, "dispatch");
+  await client.dispatch({ tag: "thread.hibernate", target: thread, typedInput: { restore: true },
+    requestId: "restore", createdAtMs: BigInt(Date.now()) }, AbortSignal.timeout(600000));
+  expect(dispatch.mock.calls[0][1]).toBe(600000);
+});
+
+it("returns only schedule metadata for a deferred launchpad", async () => {
+  const { owner, backend } = await network(false);
+  owner.caps.push("launchpad_metadata", "scheduled_actions");
+  const scheduledFor = Date.now() + 60000;
+  const scheduledAction = { ...thread, id: "deferred", kind: "turn", status: "scheduled", origin: "desktop",
+    scheduledFor, createdAt: 1, updatedAt: 1, displayText: "private prompt", turn: { input: [] } };
+  Object.assign(owner.desktop.backend, { materializeDirectoryLaunchpad: async () => ({
+    ...thread, executionMode: "auto", workMode: "local", scheduledAction,
+  }) });
+  const result = await backend.materializeDirectoryLaunchpad({ directoryKey: "dir", operationId: "op", scheduledFor });
+  expect(result.scheduledAction).toMatchObject({ id: "deferred", scheduledFor });
+  expect(JSON.stringify(result)).not.toContain("private prompt");
+});
+
+it.each(["queue", "launchpad"])("releases unclaimed uploads when the owner refuses %s", async kind => {
+  const { client, backend, root } = await network(false);
+  const path = join(root, "image.txt");
+  writeFileSync(path, "secret");
+  const input = [{ type: "localFile" as const, path, name: "image.txt", mimeType: "text/plain" }];
+  const commit = vi.spyOn(client.resources, "commit");
+  const send = kind === "queue"
+    ? backend.replaceQueuedMessage({ ...thread, queueEntryId: "old", input,
+      messageOrigin: { kind: "agent", sourceThread: { ...thread, instanceId: "viewer" } } })
+    : backend.materializeDirectoryLaunchpad({ directoryKey: "dir", operationId: "bad", input });
+  await expect(send).rejects.toThrow();
+  expect(commit).toHaveBeenCalledOnce();
+  expect(await client.resources.status(commit.mock.calls[0][0])).toMatchObject({ state: "aborted" });
+});
+
+it("reattaches raw PTY output on a reconnect snapshot before any user input", async () => {
+  const { viewer, owner, first, reconnect, legacy } = await network(false);
+  owner.permissions.remoteShells = true;
+  owner.caps.push("remote_pty");
+  const control = viewer.engine.remotePty("owner", legacy);
+  const { sessionId } = await control.open({ ...thread, cols: 80, rows: 24 });
+  first.client.close();
+  first.server.close();
+  await reconnect();
+  await viewer.engine.recoverTerminal("owner", sessionId);
+  expect(owner.writers).toHaveLength(2);
+  owner.writers[1](sessionId, 2, Buffer.from("new"));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(owner.ack).toHaveBeenCalledExactlyOnceWith("viewer", { sessionId, bytes: 3 });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it("publishes Factory changes from owner workflow writes and config revisions", async () => {
+  const { db, owner, client } = await network(false);
+  owner.caps.push("factory_federation_v2");
+  const changed = vi.fn();
+  const inventory = vi.spyOn(navigation, "loadLocalNavigationQueryIndex").mockResolvedValue({ threads: [] } as never);
+  onTestFinished(() => inventory.mockRestore());
+  const installed = vi.fn();
+  const failed = vi.fn();
+  const sub = client.subscribeChanges({ topic: "factory", projectKey: "pr" }, installed, changed, failed);
+  await sub.resume();
+  expect(failed).not.toHaveBeenCalled();
+  expect(installed).toHaveBeenCalledOnce();
+  let notify = () => {};
+  const stop = events.observeFactoryRevisions(factoryStorage.onFactoryWorkflowRevision, listener => {
+    notify = listener;
+    return () => { notify = () => {}; };
+  }, kind => owner.engine.publisher.factoryRevision(kind));
+  onTestFinished(stop);
+  const store = factoryStorage.createFactoryWorkflowRunStorage(db);
+  const run = { ...thread, workflowId: "w", done: [], resumedGates: [], updatedAt: 100 };
+  store.upsert(run);
+  store.upsert(run);
+  notify();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(changed.mock.calls.map(([event]) => event.kind).sort()).toEqual(["items", "policies"]);
+  sub.suspend();
 });

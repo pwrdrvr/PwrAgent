@@ -42,7 +42,8 @@ import { bindApplication } from "./pwf3-application";
 import { createDesktopDomainDispatcher, local, omitUndefinedFields, page as desktopPage, type DesktopServices } from "./pwf3-desktop-domain-adapter";
 import { createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
 import { createDesktopHistoryAdapter } from "./pwf3-desktop-history-adapter";
-import { boundedBody, operatorText, policy as policyState, createDesktopPlatformHandlers, type DesktopPlatformServices } from "./pwf3-desktop-platform-handlers";
+import { setTimeout as waitForReceipt } from "node:timers/promises";
+import { terminalScreen, boundedBody, operatorText, policy as policyState, createDesktopPlatformHandlers, type DesktopPlatformServices } from "./pwf3-desktop-platform-handlers";
 import {
   createDesktopResourceAdapter, desktopFilePush, desktopHistoryMedia, desktopMessagingAttachment, desktopThreadFileInput,
   desktopTransfers, desktopTurnInput,
@@ -334,15 +335,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       const result = await app.openRaw(viewer, { sessionId, pwf3StreamId: streamId }, session.peer);
       if (!result.snapshot || session !== ingress(viewer) || result.sessionId !== sessionId) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       const { cols, rows, data, pendingEscape, seq, timestamp, truncated } = result.snapshot;
-      const screen = Buffer.from(data);
-      if (screen.length + Buffer.byteLength(pendingEscape ?? "") > 131072) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+      const { screen, clipped } = terminalScreen(data, pendingEscape);
       if (result.status === "running") terminals.attach(viewer, session, streamId, sessionId, result.snapshot);
       const next = result.status === "running" ? terminals.lease(viewer, sessionId, streamId) : terminals.history(viewer, sessionId, session);
       if (!next) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       return { state: "completed", outcome: "completed", result: {
         session: omitUndefinedFields({ sessionId, lease: next, columns: cols, rows, outputSeq: BigInt(seq), cwd: result.cwd,
           shell: result.shell, status: result.status, foregroundCommand: result.foregroundCommand }),
-        screen, reset: lastOutputSeq !== BigInt(seq), timestamp, truncated, ...(pendingEscape !== undefined && { pendingEscape }),
+        screen, reset: lastOutputSeq !== BigInt(seq), timestamp, truncated: clipped || truncated, ...(pendingEscape !== undefined && { pendingEscape }),
       } };
     };
     terminals.ports.detach = async ({ sessionId }, { authenticatedOrigin }) => {
@@ -358,25 +358,26 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if (!session || !service) throw new CommandError(E.ERR_PEER_DISCONNECTED);
         const thread = local(selector.thread);
         const items: Terminal[] = [];
-        for (const summary of await service.list(viewer, thread)) {
+        const page = desktopPage(await service.list(viewer, thread), selector);
+        for (const summary of page.items) {
           context.signal.throwIfAborted();
           if (summary.threadKey !== thread.backend + ":" + thread.threadId) throw new CommandError(E.ERR_SCOPE_DENIED);
           const { sessionId, createdAt, shell, cwd, status, panelHidden, exitCode, pid, name } = summary;
-          const { snapshot } = await service.snapshot(viewer, { sessionId });
+          const { snapshot } = service.describe(viewer, { sessionId });
           if (!snapshot || session !== ingress(viewer)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
           const lease = terminals.current(viewer, sessionId) ?? terminals.history(viewer, sessionId, session);
           items.push(omitUndefinedFields({ thread, sessionId, lease, createdAt, shell, cwd, status, panelHidden,
             exitCode: exitCode ?? undefined, ...(exitCode === null && { unknownExit: true as const }), pid, name, columns: snapshot.cols, rows: snapshot.rows, outputSeq: BigInt(snapshot.seq) }));
         }
-        return desktopPage(items, selector);
+        return { ...page, items };
       }
       const page = await list(selector, context);
       for (const item of page.items) {
         context.signal.throwIfAborted();
         const { sessionId, lease } = item;
         if (!terminals.ports.owns(viewer, sessionId, lease)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-        const current = await terminals.ports.service.snapshot(viewer, { sessionId });
-        if (!current.snapshot || current.sessionId !== sessionId || !terminals.ports.owns(viewer, sessionId, lease)) {
+        const current = host.pty()?.describe(viewer, { sessionId });
+        if (!current?.snapshot || current.sessionId !== sessionId || !terminals.ports.owns(viewer, sessionId, lease)) {
           throw new CommandError(E.ERR_CURSOR_EXPIRED);
         }
         const { cols, rows, seq } = current.snapshot;
@@ -448,7 +449,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         }
         if ("target" in request && (request.tag.startsWith("turn.") || request.tag.startsWith("queue.")
           || request.tag === "thread.fork" || request.tag === "handoff.send" || request.tag === "agent.stop" || request.tag === "thread.rename"
-          || request.tag === "thread.lock" || request.tag === "thread.tokenMiser" || request.tag === "thread.model"
+          || request.tag === "thread.hibernate" || request.tag === "thread.lock" || request.tag === "thread.tokenMiser" || request.tag === "thread.model"
           || request.tag === "agent.writeMemory" || request.tag === "mcp.configure" || request.tag.startsWith("environment."))) {
           if (!("threadId" in target) || typeof target.threadId !== "string"
             || !("backend" in target) || typeof target.backend !== "string") return false;
@@ -644,6 +645,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   // Different desktop windows obtain different backend objects. Coalesce
   // only outstanding reads on this engine and authenticated route.
   const digests = new SubmissionDigests(join(host.originRoot, "outbound"));
+  const recoveringTerminals = new WeakMap<Session, Set<string>>();
   const terminalCatalogs = new WeakMap<Session, Map<string, string>>();
   const pending = new Map<string, { link: Session; read: ReturnType<Backend["readThread"]> }>();
   return {
@@ -660,6 +662,22 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     terminalExited(peer: string, sessionId: string, side: "owner" | "viewer", exitCode: number | null = null) {
       if (side === "owner") terminals.exit(peer, { sessionId, exitCode });
       app.terminalExited(peer, sessionId, side);
+    },
+    async recoverTerminal(peer: string, sessionId: string) {
+      // A reconnect snapshot arrives by notification. Bind a fresh Lane 4
+      // stream before the next keystroke, without forwarding renderer credits.
+      const session = ingress(peer);
+      if (!session || !this.client(peer)) return;
+      const active = recoveringTerminals.get(session) ?? new Set<string>();
+      recoveringTerminals.set(session, active);
+      const key = JSON.stringify([peer, sessionId]);
+      if (active.has(key)) return;
+      active.add(key);
+      try {
+        await this.remotePty(peer, unsupported).snapshot!({ sessionId });
+      } finally {
+        active.delete(key);
+      }
     },
     remotePty(peer: string, legacy: () => FederationRemotePtyOperations) {
       if (!this.client(peer)) return legacy();
@@ -852,11 +870,12 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
       const scope = topic === "factory" ? { owner: peer, projectKey: interest.projectKey }
         : topic === "checkout" ? { owner: peer, resourceId: interest.resourceId } : { owner: peer };
       const query = { tag: `${topic}.state`, selector: scope } as Extract<DomainRead, { tag: `${ChangeInterest["topic"]}.state` }>;
-      const read = this.read.bind(this);
       return app.subscriptions.create<null, SubscriptionChange[I["topic"]]>({
         owner: peer, topic, scope, failed,
         async read(signal) {
-          const result = await read(query, signal);
+          const current = app.domain(peer);
+          if (!current) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+          const result = unwrap(await current.read(query, 30000, signal));
           signal.throwIfAborted();
           install(result.typedState);
           return { cursor: result.snapshot, state: null };
@@ -947,13 +966,24 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
     },
     async sendAttachment(target: Destination, data: Uint8Array, mediaType: string, signal: AbortSignal) {
       const ref = await transfers.messagingAttachment(target, "original", mediaType, data, signal);
-      const result = await this.command({
-        owner: peer, tag: "messaging.upload", requestId: randomUUID(), target,
-        typedInput: { ref }, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32),
-      }, signal);
-      if (result.outcome !== "completed") throw new Error("Attachment delivery was not confirmed.");
+      try {
+        const result = await this.command({
+          owner: peer, tag: "messaging.upload", requestId: randomUUID(), target,
+          typedInput: { ref }, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32),
+        }, signal);
+        if (result.outcome !== "completed") throw new Error("Attachment delivery was not confirmed.");
+      } catch (error) {
+        await transfers.releaseUpload(ref);
+        throw error;
+      }
     },
-    async command(input: Dispatch, signal = AbortSignal.timeout(60000)) {
+    async command(input: Dispatch, signal?: AbortSignal) {
+      const long = ["handoff.import", "handoff.send", "thread.create", "thread.fork", "thread.hibernate",
+        "launchpad.materialize"].includes(input.tag);
+      const budget = long ? 600000 : input.tag === "git.clone" ? 300000 : 60000;
+      const started = performance.now();
+      const deadline = AbortSignal.timeout(budget);
+      const active = signal ? AbortSignal.any([signal, deadline]) : deadline;
       // Hash, dispatch and recover the same payload even if the caller edits
       // its nested command fields while the digest is pending.
       const request = structuredClone(input);
@@ -963,13 +993,20 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
       // route once before dispatch, then recover only by receipt.
       const route = request.tag === "file.push" ? app.domain(peer) : domain;
       if (!route) throw new CommandError(E.ERR_PEER_DISCONNECTED);
-      const result = await route.dispatch({ ...request, payloadHash }, request.tag === "git.clone" ? 300000 : 60000, signal);
+      const result = await route.dispatch({ ...request, payloadHash }, budget, active);
       if (result.ok) return result.value;
-      if (result.error.retryable && !signal.aborted) {
+      if (result.error.retryable && !active.aborted) {
         const { owner, tag, target, requestId, callerScope } = request;
         const identity = { owner, tag, target, requestId, ...(callerScope && { callerScope }) } as Lookup;
-        const found = await app.domain(peer)?.receipt(identity, 5000, signal);
-        if (found?.ok && Buffer.from(payloadHash).equals(found.value.payloadHash)) return found.value;
+        // Recover by identity only. A dispatching receipt is not a final answer.
+        for (let delay = 100; !active.aborted; delay = Math.min(delay * 2, 2000)) {
+          const remaining = Math.floor(budget - (performance.now() - started));
+          if (remaining <= 0) break;
+          const found = await app.domain(peer)?.receipt(identity, Math.min(5000, remaining), active);
+          if (!found?.ok || !Buffer.from(payloadHash).equals(found.value.payloadHash)) break;
+          if (!long || found.value.state === "completed" || found.value.result) return found.value;
+          await waitForReceipt(delay, undefined, { signal: active });
+        }
       }
       throw Object.assign(new Error("PWF3 command failed (" + result.error.code + ")"), result.error, { requestId: request.requestId });
     },
@@ -1014,7 +1051,10 @@ function terminalLeases(host: DesktopHost, ingress: (peer: string) => Session | 
     },
     owns(viewer, id, lease, stream) {
       const entry = lookup(viewer, id);
-      if (entry) return entry.item.lease === lease && (stream === undefined || (!entry.exit && entry.stream === stream));
+      // A close can race the exit event before the viewer has listed history.
+      // The retired lease never grants stream credit or shadows a history lease.
+      if (entry && entry.item.lease === lease) return stream === undefined || (!entry.exit && entry.stream === stream);
+      if (entry && !entry.exit) return false;
       const session = ingress(viewer);
       return stream === undefined && !!session && !session.signal.aborted && history.get(session)?.get(JSON.stringify([viewer, id])) === lease;
     },
@@ -1375,7 +1415,7 @@ function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"]
         const { clearSkillProfile, ...draft } = launchpad ?? {};
         const sourceInstanceId = caller.authenticatedOrigin;
         const text = input === undefined ? undefined : [{ type: "text" as const, text: input }];
-        const { scheduledAction: _action, ...created } = await desktop.backend.materializeDirectoryLaunchpad({
+        const { scheduledAction, ...created } = await desktop.backend.materializeDirectoryLaunchpad({
           ...settings, directoryKey: dirId, input: text,
           reviewTarget: settings.reviewTarget?.type === "commit"
             ? { ...settings.reviewTarget, title: settings.reviewTarget.title ?? null } : settings.reviewTarget,
@@ -1393,7 +1433,9 @@ function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"]
           sourceInstanceId, messageOrigin, resolveInput: resolveInput ?? (text && (async () => text)),
           turnInputSource: federationTurnInputSource(sourceInstanceId, messageOrigin, true),
         });
-        return omitUndefinedFields(created);
+        if (!scheduledAction) return omitUndefinedFields(created);
+        const { id, kind, origin, status, scheduledFor, createdAt, updatedAt } = scheduledAction;
+        return omitUndefinedFields({ ...created, scheduledAction: { id, kind, origin, status, scheduledFor, createdAt, updatedAt } });
       },
       manage: unsupported, available: dir => desktop.backend.applicationWorkspaceExists(dir) },
     placement: { releaseAttention: unsupported, archive: unsupported, restore: unsupported,
@@ -1950,14 +1992,22 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       launchpad: launchpad && project(launchpad),
     });
     const resources = staged?.fingerprints.length ? await staged.upload(client.resources, client.peer, directoryKey) : undefined;
-    const receipt = await client.command({
-      ...admission(client, settings.operationId), tag: "launchpad.materialize", target: { dirId: directoryKey },
-      typedInput: { ...typedInput, ...(resources && { resources }) },
-    }, signal);
-    if (receipt.tag !== "launchpad.materialize" || receipt.outcome !== "completed" || !receipt.result) {
-      throw new Error("Launchpad creation was not confirmed.");
+    try {
+      const receipt = await client.command({
+        ...admission(client, settings.operationId), tag: "launchpad.materialize", target: { dirId: directoryKey },
+        typedInput: { ...typedInput, ...(resources && { resources }) },
+      }, signal);
+      if (receipt.tag !== "launchpad.materialize" || receipt.outcome !== "completed" || !receipt.result) {
+        throw new Error("Launchpad creation was not confirmed.");
+      }
+      const { scheduledAction, ...created } = receipt.result;
+      return scheduledAction ? { ...created, scheduledAction: {
+        ...scheduledAction, backend: created.backend, threadId: created.threadId, displayText: "",
+      } } : created;
+    } catch (error) {
+      await Promise.all(resources?.map(ref => client.transfers.releaseUpload(ref)) ?? []);
+      throw error;
     }
-    return receipt.result;
   }
 
   override async startThread(request: Input<"startThread">): ReturnType<Backend["startThread"]> {
@@ -2205,15 +2255,20 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item), this.roots(), signal);
     const target = identity(request);
     const resources = staged.fingerprints.length ? await staged.upload(client.resources, client.peer, target) : undefined;
-    const receipt = await client.command({
-      ...admission(client), tag: "queue.edit", target, typedInput: {
-        queueEntryId: request.queueEntryId, replacement, input: staged.input, ...(resources && { resources }),
-      },
-    }, signal);
-    if (receipt.tag !== "queue.edit" || receipt.outcome !== "completed" || !receipt.result) {
-      throw new Error("Replacement was not confirmed.");
+    try {
+      const receipt = await client.command({
+        ...admission(client), tag: "queue.edit", target, typedInput: {
+          queueEntryId: request.queueEntryId, replacement, input: staged.input, ...(resources && { resources }),
+        },
+      }, signal);
+      if (receipt.tag !== "queue.edit" || receipt.outcome !== "completed" || !receipt.result) {
+        throw new Error("Replacement was not confirmed.");
+      }
+      return { backend: request.backend, threadId: request.threadId, queueStatus: "queued", ...receipt.result };
+    } catch (error) {
+      await Promise.all(resources?.map(ref => client.transfers.releaseUpload(ref)) ?? []);
+      throw error;
     }
-    return { backend: request.backend, threadId: request.threadId, queueStatus: "queued", ...receipt.result };
   }
 
   override async startTurn(request: Input<"startTurn">): ReturnType<Backend["startTurn"]> {

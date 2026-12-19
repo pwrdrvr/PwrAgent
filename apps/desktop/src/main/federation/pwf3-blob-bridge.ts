@@ -160,6 +160,8 @@ interface RawOptions {
   ended?(error?: Error): void;
 }
 
+export class RemoteResourceAbort extends Error {}
+
 export class RawBinding {
   private pending?: { next: bigint; barrier: boolean; resolve(): void };
   private offset: bigint;
@@ -204,7 +206,7 @@ export class RawBinding {
     try {
       this.check();
       const { frameType, payload } = frame;
-      if (frameType === 5) return this.finish(new Error("Resource aborted by peer"));
+      if (frameType === 5) return this.finish(new RemoteResourceAbort("Resource aborted by peer"));
       const data = Buffer.from(payload.buffer, payload.byteOffset, payload.length);
       if (frameType === 3) {
         const pending = this.pending;

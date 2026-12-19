@@ -408,3 +408,19 @@ it("budgets commits per dispatch, retry, completion, legacy reconciliation and s
   await budget("reuse-before-sweep", () => warm.dispatch(caller, reuse, dispatched));
   if (process.env.UPDATE_SQLITE_WRITE_BUDGETS) writeFileSync(file, "{\n" + observed.join(",\n") + "\n}\n");
 });
+
+it("returns setup output live without storing it in a thread creation receipt", async () => {
+  const open = profile();
+  const db = open();
+  const service = engine(new SqliteCommandReceiptStore(db));
+  const viewer = { ...caller, grants: 8191n };
+  const identity = { tag: "thread.create", owner: "owner", requestId: "create", target: { owner: "owner" }, callerScope: caller.callerNamespace } as const;
+  const request = { ...identity, createdAtMs: 100n, payloadHash: new Uint8Array(32), typedInput: { backend: "codex" } } satisfies Dispatch;
+  const result = { ...target, executionMode: "auto", codexEnvironmentRuntime: { executionTarget: "local", setupOutput: "private stdout" } } as const;
+  const live = await service.dispatch(viewer, { ...request, payloadHash: await commandHash(request, encode) },
+    async () => ({ state: "completed", outcome: "completed", result }));
+  expect(live.result).toEqual(result);
+  const rows = db.raw.prepare("SELECT receipt_json FROM pwf3_command_events").pluck().all();
+  expect(JSON.stringify(rows)).not.toContain("private stdout");
+  expect(service.lookup(viewer, identity).result).toMatchObject(target);
+});

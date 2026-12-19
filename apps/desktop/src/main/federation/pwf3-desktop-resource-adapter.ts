@@ -14,13 +14,13 @@ import { threadInboxRoot, THREAD_FILE_MIME } from "../app-server/thread-file-del
 import { MAX_TURN_INPUT_ATTACHMENT_BYTES as maxBytes, sanitizeTurnAttachmentName } from "../app-server/turn-input-attachment-files";
 import { checkHostFilePathSafety, readSafeRegularFileBounded, resolveCanonicalPwragentRoots } from "../host-path-safety";
 import { readTranscriptImageProtocolRequest, toTranscriptImageProtocolUrl } from "../transcript-images";
-import type { FilePushResult } from "@pwragent/federation/federation-file-push";
-import type { ResourceHost, ResourceRpc } from "./pwf3-resource-rpc";
+import { FILE_PUSH_MAX_BYTES, type FilePushResult } from "@pwragent/federation/federation-file-push";
+import { reconnectUpload, type ResourceHost, type ResourceRpc, type UploadProgress } from "./pwf3-resource-rpc";
 
 type Resources = NonNullable<ResourceHost["resources"]>;
 type Download = Parameters<NonNullable<Resources["download"]>>[0];
 type Upload = Extract<Parameters<ResourceRpc["prepare"]>[1], { direction: "upload" }>;
-type Client = Pick<ResourceRpc, "prepare" | "upload" | "download" | "commit" | "abort">;
+type Client = Pick<ResourceRpc, "prepare" | "upload" | "download" | "commit" | "abort" | "status" | "releaseUpload">;
 type Destination = Extract<Dispatch, { tag: "messaging.upload" }>["target"];
 type Ingress = (viewer: string) => Parameters<ResourceRpc["threadPrompt"]>[0] | undefined;
 type Access = {
@@ -148,10 +148,22 @@ function messagingTarget(destination: Destination) {
   return { kind: "project" as const, projectKey: "messaging:" + hash(key).toString("hex") };
 }
 
-async function verifiedCommit(client: Client, ref: ResourceRef, bytes: Uint8Array, signal?: AbortSignal) {
+async function verifiedCommit(client: Client, ref: ResourceRef, bytes: Uint8Array, signal?: AbortSignal, report?: UploadProgress) {
   signal?.throwIfAborted();
   if (BigInt(bytes.length) !== ref.length || !hash(bytes).equals(ref.digest)) fail(E.ERR_CONFLICT);
-  const committed = await client.commit(ref, signal);
+  const committed = await client.commit(ref, signal).catch(async error => {
+    // A reply can be lost after the owner crossed the commit barrier. Check
+    // the exact reference without replaying a potentially durable publish.
+    signal?.throwIfAborted();
+    const disconnected = error instanceof Error && "code" in error && error.code === E.ERR_PEER_DISCONNECTED;
+    let status = disconnected && report?.reconnect ? undefined : await client.status(ref, signal).catch(() => undefined);
+    if (!status && disconnected && report?.reconnect) {
+      status = await reconnectUpload(client, ref, report, signal);
+      if (status.state === "committed" && status.verifiedOffset === ref.length) report.progress(bytes.length, bytes.length);
+    }
+    if (status?.state !== "committed" || status.verifiedOffset !== ref.length) throw error;
+    return ref;
+  });
   if (committed.transferId !== ref.transferId || committed.owner !== ref.owner || committed.purpose !== ref.purpose
     || committed.length !== ref.length || committed.name !== ref.name || committed.mediaType !== ref.mediaType
     || committed.lifetime !== ref.lifetime || !Buffer.from(committed.digest).equals(ref.digest)) fail(E.ERR_CONFLICT);
@@ -161,10 +173,16 @@ async function verifiedCommit(client: Client, ref: ResourceRef, bytes: Uint8Arra
 // ResourceRpc selects the direct or routed session. Neither path serializes
 // the bytes as a string or accepts a filename as an inbox destination.
 export function desktopTransfers(client: Client, owner: string) {
+  async function releaseUpload(ref: ResourceRef) {
+    // The caller may already have cancelled. Only an unclaimed upload on
+    // this authenticated session can be surrendered by the owner.
+    if (ref.owner === owner) await client.releaseUpload(ref, AbortSignal.timeout(5000)).catch(() => {});
+  }
+
   async function upload(request: Pick<Upload, "purpose" | "target" | "name" | "mediaType">,
     bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
     signal?.throwIfAborted();
-    if (bytes.length > maxBytes) fail(E.ERR_ITEM_TOO_LARGE);
+    if (bytes.length > (request.purpose === "filePush" ? FILE_PUSH_MAX_BYTES : maxBytes)) fail(E.ERR_ITEM_TOO_LARGE);
     if (request.purpose === "threadFile" && request.target.kind !== "thread") fail();
     if (request.purpose === "turnInput" && request.target.kind === "owner") fail();
     const name = request.purpose === "filePush" ? pushName(request.name) : sanitizeTurnAttachmentName(request.name);
@@ -176,9 +194,11 @@ export function desktopTransfers(client: Client, owner: string) {
         fail(E.ERR_CONFLICT);
       }
       await client.upload(ref, bytes, 0, signal, report);
-      return await verifiedCommit(client, ref, bytes, signal);
+      const saved = await verifiedCommit(client, ref, bytes, signal, report);
+      signal?.throwIfAborted();
+      return saved;
     } catch (error) {
-      await client.abort(ref).catch(() => {});
+      await releaseUpload(ref);
       throw error;
     }
   }
@@ -207,6 +227,7 @@ export function desktopTransfers(client: Client, owner: string) {
 
   return {
     upload,
+    releaseUpload,
     download,
     launchpadInput(projectKey: string, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal) {
       return upload({ purpose: "turnInput", target: { kind: "project", projectKey }, name, mediaType }, bytes, signal);
