@@ -11682,12 +11682,13 @@ export class CodexAppServerClient {
   }
 
   /** Positive messaging archive membership from the same indexed listing as
-   * navigation, optionally restricted to one page of specific candidates. */
+   * navigation, optionally restricted to one page of specific candidates.
+   * A superseded observation returns undefined so the owner can retry it. */
   async readArchivedThreadMembership(candidates: ReadonlySet<string>, diagnostics: JsonRpcObserverDiagnostics): Promise<{
     threadIds: ReadonlySet<string>;
     coveredThreadIds?: ReadonlySet<string>;
     isCurrent: () => boolean;
-  }> {
+  } | undefined> {
     return await this.host.listingDiagnostics.trace("provider", {
       provider: "codex", caller: diagnostics.callerReason, archived: true,
     }, () => this.loadArchivedThreadMembership(candidates, diagnostics));
@@ -11709,10 +11710,13 @@ export class CodexAppServerClient {
       const threadIds = await this.tryReadArchivedMembershipPage(candidates, diagnostics);
       if (threadIds && isCurrent()) return { threadIds, coveredThreadIds: candidates, isCurrent };
     }
-    if (!isCurrent()) throw new Error("Archive membership observation was superseded.");
-    const inventory = await this.readThreadInventory(params, diagnostics);
+    if (!isCurrent()) return undefined;
+    const inventory = await this.readThreadInventory(params, diagnostics).catch((error) => {
+      if (isCurrent()) throw error;
+      return undefined;
+    });
+    if (!inventory || !isCurrent()) return undefined;
     if (!inventory.completeArchiveMetadata) throw new Error("Archived thread discovery did not exhaust an archive-scoped cursor.");
-    if (!isCurrent()) throw new Error("Archive membership observation was superseded.");
     const visible = filterVisibleCodexThreads(inventory.threads);
     if (inventory.exactCursorExhaustion && !this.isArchivedThreadMetadataFresh(this.archivedThreadMetadataByFilter.get("")?.refreshedAt)) {
       this.rememberArchivedThreadMetadata("", generation, visible);

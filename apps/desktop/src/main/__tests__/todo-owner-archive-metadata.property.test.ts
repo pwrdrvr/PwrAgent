@@ -97,8 +97,8 @@ it.each(["unsupported", "ignored", "incomplete"] as const)("uses the full archiv
   };
 
   const evidence = await client.readArchivedThreadMembership(new Set(["archived", "deleted"]), {});
-  expect(evidence.threadIds).toEqual(new Set(["archived"]));
-  expect(evidence.coveredThreadIds).toBeUndefined();
+  expect(evidence?.threadIds).toEqual(new Set(["archived"]));
+  expect(evidence?.coveredThreadIds).toBeUndefined();
   expect(transport.listings).toHaveLength(2);
 });
 
@@ -126,6 +126,44 @@ it("retries a scoped archive reply overtaken by restore before revoking anything
   await waitForCondition(() => transport.listings.filter(({ archived }) => archived).length === 2);
   await flushAsync();
   expect(store.revokedBindingIds).toEqual([]);
+});
+
+it.each(["scoped", "full"] as const)("reconciles a transition when a name event invalidates the %s provider read", async (read) => {
+  if (read === "scoped") useFilteredArchiveProtocol();
+  const store = createMessagingArchiveCleanupStoreMock({ pendingIntentIds: ["transition-intent"] });
+  const { registry, transport } = await makeOwnerFixture({ messagingStore: store });
+  let archived = false;
+  transport.listReply = ({ archived: archiveQuery, sourceKinds }) => ({ result: {
+    data: sourceKinds?.some(kind => kind.startsWith("subAgent")) ? [] : archiveQuery
+      ? [{ id: "transition", source: "cli" }]
+      : [{ id: "active", source: "cli" }, ...(archived ? [] : [{ id: "transition", source: "cli" }])],
+    nextCursor: null,
+  } });
+  const ownerRead = (forceRefresh = false) => registry.listThreads({
+    backend: "codex", callerReason: "thread-todo-owners", forceRefresh,
+  });
+  expect((await ownerRead()).map(row => row.id)).toContain("transition");
+  await flushAsync();
+
+  archived = true;
+  transport.holdNextListing(true);
+  expect((await ownerRead(true)).map(row => row.id)).toEqual(["active"]);
+  await transport.whenListing(true);
+  const renamed = Promise.withResolvers<void>();
+  const unsubscribe = registry.onEvent(({ notification }) => {
+    if (notification.method === "thread/name/updated") renamed.resolve();
+  });
+  onTestFinished(unsubscribe);
+  transport.emitNotification({ method: "thread/name/updated", params: { threadId: "active", threadName: "New owner title" } });
+  await renamed.promise;
+  expect(store.deletedPendingThreads).toEqual([]);
+  transport.releaseListings(true);
+
+  // No binding can rediscover this candidate. The original transition must
+  // survive the provider-only fence without waiting for another active list.
+  await waitForCondition(() => store.deletedPendingThreads.length > 0);
+  expect(store.deletedPendingThreads).toEqual([{ backend: "codex", threadId: "transition" }]);
+  expect(transport.listings.filter(listing => listing.archived)).toHaveLength(2);
 });
 
 it.each(["feed", "scoped list"] as const)("serves a cold %s without starting an archive metadata walk", async (kind) => {
