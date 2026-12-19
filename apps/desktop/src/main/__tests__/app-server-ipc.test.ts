@@ -151,6 +151,7 @@ const federationMock = vi.hoisted(() => {
       parentThreadBackend: request.parentThreadBackend ?? undefined,
       parentThreadInstanceId: request.parentThreadInstanceId ?? undefined,
     })),
+    protocolEngine() { return this; },
     renameThread: vi.fn(async (request: RenameThreadRequest) => ({
       backend: request.backend,
       threadId: request.threadId,
@@ -1401,6 +1402,7 @@ vi.mock("../app-server/backend-registry", () => {
 
 vi.mock("../federation/federation-runtime", () => ({
   getDesktopFederationRuntime: () => federationMock.runtime,
+  getExistingDesktopFederationRuntime: () => federationMock.runtime,
 }));
 
 vi.mock("../pr-status/forge-pr-fetcher", async () => ({

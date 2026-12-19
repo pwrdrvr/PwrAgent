@@ -153,7 +153,9 @@ export class DomainCommandRpc {
       case "domain.read":
         return { ok: true, value: await server.owner.read(call.request, context, signal) };
       case "command.dispatch":
-        return { ok: true, value: await server.owner.dispatch(call.request, context) };
+        return { ok: true, value: await server.owner.dispatch(call.request, {
+          ...context, route: route?.path ?? [context.authenticatedOrigin], deadlineAt: Date.now() + budget, signal,
+        }) };
       case "command.receipt":
         return { ok: true, value: server.owner.receipt(call.request, context) };
     }

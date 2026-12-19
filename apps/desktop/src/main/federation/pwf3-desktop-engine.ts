@@ -1,3 +1,4 @@
+import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contracts/remote-projects";
 import { steerInputOutcome } from "./turn-input-viewers";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
@@ -390,6 +391,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       terminals.ports.state(context.authenticatedOrigin, sessionId, lease);
     return createDesktopDomainDispatcher({
       ...ports, ...handlers, owner, capabilities,
+      threadService: ownerCapabilities(desktop.registry).threads,
+      origin: ({ backend, threadId }) => app.origins.get(backend, threadId),
       admitSteer: (...args) => desktop.backend.steerTurn(...args),
       store: observe(desktop.store ?? createPwf3CommandReceiptStore()),
       allowExecutionOverrides(context, request, caps) {
@@ -462,7 +465,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           }
         }
         if ("target" in request && (request.tag.startsWith("turn.") || request.tag.startsWith("queue.")
-          || (request.tag === "thread.fork" && !("typedInput" in request)) || request.tag === "handoff.send" || request.tag === "agent.stop" || request.tag === "thread.rename"
+          || (request.tag === "thread.fork" && !("typedInput" in request)) || request.tag === "handoff.send" || request.tag === "agent.stop"
           || request.tag === "thread.hibernate" || request.tag === "thread.lock" || request.tag === "thread.tokenMiser" || request.tag === "thread.model"
           || request.tag === "agent.writeMemory" || request.tag === "mcp.configure" || request.tag.startsWith("environment."))) {
           if (!("threadId" in target) || typeof target.threadId !== "string"
@@ -2320,18 +2323,6 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     });
     if (result.outcome !== "completed") throw new Error("Interrupt was not confirmed.");
     return { backend: request.backend, threadId: request.threadId, turnId: request.turnId };
-  }
-
-  override async renameThread(request: Input<"renameThread">) {
-    const client = this.native();
-    if (!client) return super.renameThread(request);
-    const result = await client.command({
-      ...admission(client), tag: "thread.rename", target: identity(request), typedInput: {
-        title: request.name, ...(request.expectedName !== undefined && { expectedName: request.expectedName }),
-      },
-    });
-    if (result.outcome !== "completed") throw new Error("Rename was not confirmed.");
-    return { backend: request.backend, threadId: request.threadId, renamedAt: Number(result.updatedAtMs) };
   }
 
   override async cancelThreadContentSearch(request: Input<"cancelThreadContentSearch">) {

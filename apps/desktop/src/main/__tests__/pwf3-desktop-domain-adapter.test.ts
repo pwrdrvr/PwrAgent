@@ -1,3 +1,4 @@
+import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -58,12 +59,23 @@ it("commits one admission, dispatch and outcome, and reopens without re-executin
   const renameThread = vi.fn();
   const registry = { renameThread } as unknown as NonNullable<DesktopDomainOptions["registry"]>;
   const command = await rename();
-  const owner = open({ registry });
+  const context = {
+    authenticatedOrigin: "viewer", role: PeerRole.client, grants: 8191n,
+    threadAuthority: decideThreadAuthority({ actor: "viewer", directAdmin: false, canOperate: true, fullThreadAccess: true }),
+  };
+  const options = { threadService: ownerCapabilities(registry).threads, origin: () => undefined };
+  const owner = open(options);
+  await expect(owner.dispatch(command, { ...context, signal: AbortSignal.abort() }))
+    .rejects.toMatchObject({ code: E.ERR_CANCELLED });
+  await expect(owner.dispatch(command, { ...context, deadlineAt: Date.now() - 1 }))
+    .rejects.toMatchObject({ code: E.ERR_DEADLINE_EXCEEDED });
+  expect(() => owner.receipt(lookup, context)).toThrow(expect.objectContaining({ code: E.ERR_RESOURCE_NOT_FOUND }));
+  expect(renameThread).not.toHaveBeenCalled();
   const first = await measureSqliteWrites(() => owner.dispatch(command, context));
   expect(first.result).toMatchObject({ state: "completed", outcome: "completed" });
   expect(first.writes.commits).toBe(3);
   expect(renameThread).toHaveBeenCalledWith({ ...target, name: "New" });
-  const restarted = open({ registry });
+  const restarted = open(options);
   const retry = await measureSqliteWrites(() => restarted.dispatch(command, context));
   expect(retry.result).toEqual(first.result);
   expect(retry.writes.commits).toBe(0);

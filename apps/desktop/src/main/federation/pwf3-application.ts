@@ -1,3 +1,6 @@
+import { FEDERATION_BACKEND_METHODS } from "@pwragent/federation/federation-backend-methods";
+import type { EnvelopeAuthority } from "./legacy-thread-engine";
+import { hasOriginField } from "./pwf3-thread-authority";
 import { remainingBudget, StreamRelay, validPath } from "./pwf3-stream-relay";
 import { denied } from "@pwragent/federation/pwf3-navigation/policy";
 import type { RelayDescribe } from "./pwf3-describe-rpc";
@@ -516,14 +519,34 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if (disposed) return session.close();
     if (!sessions.has(session)) attach(session);
   };
+  function envelopeSession(request: FederationRequestEnvelope, source: string) {
+    const session = ingress.get(request);
+    if (!session) return;
+    const bridge = sessions.get(session)?.navigation;
+    if (!bridge || session.signal.aborted || session.peer !== source) throw new Error("Invalid request session");
+    return { bridge, session };
+  }
+  const envelopeAuthority: EnvelopeAuthority = (request, source) => {
+    const access = envelopeSession(request, source);
+    if (!access) return;
+    if (!request.params || typeof request.params !== "object" || hasOriginField(request.params)) {
+      throw new Error("Origin is owner assigned");
+    }
+    return {
+      threads: access.bridge.authority(request.sourceInstanceId),
+      origin: ({ backend, threadId }) => origins.get(backend, threadId),
+      signal: access.session.signal,
+    };
+  };
   return {
-    origins,
+    origins, envelopeAuthority,
     authorizeEnvelope(request: FederationRequestEnvelope, source: string, capability?: FederationCapability) {
-      const session = ingress.get(request);
-      if (!session) return;
-      const bridge = sessions.get(session)?.navigation;
-      if (!bridge || session.signal.aborted || session.peer !== source) throw new Error("Invalid request session");
-      return origins.authorize(bridge, request, capability, host.inheritedOrigin?.(request.sourceInstanceId, source));
+      // The rename handler obtains the exact ingress via envelopeAuthority
+      // and checks the target in the owner service. Other methods still use
+      // the generic envelope guard.
+      const access = envelopeSession(request, source);
+      if (!access || request.method === FEDERATION_BACKEND_METHODS.renameThread) return;
+      return origins.authorize(access.bridge, request, capability, host.inheritedOrigin?.(request.sourceInstanceId, source));
     },
     history: native.history,
     domain: native.domain,

@@ -1,3 +1,4 @@
+import { localEngine, ownerCapabilities } from "../app-server/owner-capabilities";
 import { dispatchReviewedTodoStart } from "./pwf3-todo-start";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import type { RunThreadTodoActionRequest } from "@pwragent/shared/contracts/thread-todos";
@@ -6319,6 +6320,8 @@ export class DesktopFederationRuntime {
     });
     registerFederationBackendHandlers({
       router,
+      ownerHost: () => ownerCapabilities(getDesktopBackendRegistry()),
+      envelopeAuthority: (request, peer) => this.application?.envelopeAuthority(request, peer),
       backend: localBackendOperations(() => this.receiverPermissions()),
       remoteProjects: async (source, action, input) => {
         const service = this.remoteProjectService;
@@ -12443,7 +12446,8 @@ function localBackendOperations(
     async renameThread(
       request: RenameThreadRequest,
     ): Promise<RenameThreadResponse> {
-      return await getDesktopBackendRegistry().renameThread(request);
+      const owner = getDesktopFederationRuntime().knownLocalInstanceId() ?? "local";
+      return localEngine(owner, ownerCapabilities(getDesktopBackendRegistry())).renameThread(request);
     },
     applicationWorkspaceExists,
     async readApplications(): Promise<DesktopApplicationsSnapshot> {

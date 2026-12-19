@@ -1,3 +1,5 @@
+import { localEngine, ownerCapabilities } from "./owner-capabilities";
+import { FederationCoordinator } from "../federation/federation-coordinator";
 import { describeTurnError, terminalTurnError } from "@pwragent/shared/turn-error";
 import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { observeWorkflowCondition } from "../workflows/workflow-evidence";
@@ -2508,32 +2510,17 @@ class DesktopAppServerService {
   async renameThread(
     request: RenameThreadRequest,
   ): Promise<RenameThreadResponse> {
-    const backend = request.backend ?? "codex";
-    if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-      const { federationTarget: _federationTarget, ...remoteRequest } = request;
-      const response = await getDesktopFederationRuntime()
-        .remoteBackend(request.federationTarget)
-        .renameThread({
-          ...remoteRequest,
-          backend,
-        });
-      logDebug("renameThread", {
-        backend,
-        threadId: request.threadId,
-        federationTarget: request.federationTarget.instanceId,
-      });
-      return response;
-    }
-    const response = await getDesktopBackendRegistry().renameThread({
-      ...request,
-      backend,
+    const { federationTarget, backend = "codex", ...input } = request;
+    const engine = FederationCoordinator.select(federationTarget, {
+      local: () => localEngine(getExistingDesktopFederationRuntime()?.knownLocalInstanceId() ?? "local",
+        ownerCapabilities(getDesktopBackendRegistry())),
+      remote: target => getDesktopFederationRuntime().remoteBackend(target),
     });
-
+    const response = await engine.renameThread({ ...input, backend });
     logDebug("renameThread", {
-      backend,
-      threadId: request.threadId,
+      backend, threadId: request.threadId,
+      ...(federationTarget?.scope === "remote" && { federationTarget: federationTarget.instanceId }),
     });
-
     return response;
   }
 

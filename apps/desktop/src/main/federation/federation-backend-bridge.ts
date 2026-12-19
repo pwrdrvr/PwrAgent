@@ -1,3 +1,7 @@
+import { Pwf3Engine } from "./pwf3-thread-engine";
+import { ownerCapabilities } from "../app-server/owner-capabilities";
+import { FederationCoordinator, type FederationProtocolEngine } from "./federation-coordinator";
+import { LegacyV2Engine, registerLegacyThreads, type EnvelopeAuthority } from "./legacy-thread-engine";
 import type { CommandTag, Dispatch, DomainRead, Lookup, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
@@ -1516,6 +1520,8 @@ export const REMOTE_PROJECT_METHODS = {
 } satisfies Record<RemoteProjectAction, FederationBackendMethod>;
 
 export function registerFederationBackendHandlers(params: {
+  ownerHost?: () => ReturnType<typeof ownerCapabilities>;
+  envelopeAuthority?: EnvelopeAuthority;
   router: FederationRouter;
   backend: FederationBackendOperations;
   remoteProjects?: (source: FederationInstanceId, action: RemoteProjectAction, input: unknown) => Promise<RemoteProjectResult>;
@@ -2887,13 +2893,7 @@ export function registerFederationBackendHandlers(params: {
       },
     );
   }
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.renameThread,
-    async (envelope) =>
-      await params.backend.renameThread(
-        envelope.params as RenameThreadRequest,
-      ),
-  );
+  registerLegacyThreads(params.router, params.ownerHost ?? (() => ownerCapabilities(params.backend)), params.envelopeAuthority);
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.applicationWorkspaceExists,
     async (envelope) => await params.backend.applicationWorkspaceExists((envelope.params as { targetPath: string }).targetPath),
@@ -3098,6 +3098,16 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     private readonly senderInstanceId?: () => FederationInstanceId,
     private readonly desktop?: () => DesktopDomainClient | undefined,
   ) {}
+
+  protocolEngine(): FederationProtocolEngine {
+    return FederationCoordinator.remote({
+      native: () => {
+        const client = this.desktop?.();
+        return client && new Pwf3Engine(client);
+      },
+      legacy: () => new LegacyV2Engine(this.rpc),
+    });
+  }
 
   // Resolve for every invocation. A window can survive migration, revocation
   // and reconnection. Only the standalone transport has no native domain.
@@ -4793,10 +4803,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   async renameThread(
     request: RenameThreadRequest,
   ): Promise<RenameThreadResponse> {
-    return await this.rpc.request<RenameThreadResponse>({
-      method: FEDERATION_BACKEND_METHODS.renameThread,
-      params: request,
-    });
+    return this.protocolEngine().renameThread(request);
   }
 
   async openApplication(

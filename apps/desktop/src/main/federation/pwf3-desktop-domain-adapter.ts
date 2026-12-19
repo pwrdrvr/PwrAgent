@@ -1,3 +1,4 @@
+import { OwnerOperationError, type OwnerOperationContext, type OwnerThreadService } from "@pwragent/owner-core/owner-capabilities";
 import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contracts/remote-projects";
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
@@ -294,6 +295,8 @@ type Policy = {
 };
 
 export type DesktopDomainOptions = Policy & {
+  threadService?: OwnerThreadService;
+  origin?: OwnerOperationContext["origin"];
   owner: string;
   // Supply SqliteCommandReceiptStore from the profile's storage adapter.
   store: CommandReceiptStore;
@@ -535,10 +538,6 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       options.recordCreation(context.threadAuthority, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
       return { ...completed, result: omitUndefinedFields(fork) };
-    },
-    async threadRename(thread, { title, expectedName }) {
-      await registry.renameThread({ ...local(thread), name: title, ...(expectedName !== undefined && { expectedName }) });
-      return completed;
     },
     async threadLock(thread, { enabled }, context) {
       await registry.setThreadLock({ ...local(thread), locked: enabled }, {
@@ -839,7 +838,7 @@ function bindPty(pty: NonNullable<DesktopDomainOptions["pty"]>, writes: Partial<
   };
 }
 
-function check(options: DesktopDomainOptions, context: OwnerContext, request: Request) {
+function check(options: DesktopDomainOptions, context: OwnerContext, request: Request, executing = false) {
   const viewer = context.authenticatedOrigin;
   const read = "selector" in request;
   const target = read ? request.selector : request.target;
@@ -853,6 +852,28 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
     || !viewer || viewer === options.owner || (mask & ~context.grants)
     || ("owner" in target && target.owner !== options.owner)
     || !caps.includes(capability) || !options.authorize(context, request, caps)) deny();
+  if (request.tag === "thread.rename" && options.threadService) {
+    if (!options.origin || !context.threadAuthority) deny(E.ERR_LINK_ORIGIN_FENCED);
+    const operation: OwnerOperationContext = {
+      owner: options.owner, principal: viewer, delegatedNamespace: context.callerNamespace,
+      route: context.route ?? [viewer], grants: { renameThread: caps.includes("turn_control") },
+      threads: context.threadAuthority, origin: options.origin,
+      // A durable admission transfers completion to the owner. Revalidate
+      // authority before the effect, but a disconnected waiter cannot undo it.
+      ...(!executing && { signal: context.signal, deadlineAt: context.deadlineAt }),
+    };
+    const thread = local(request.target);
+    if (!executing) {
+      if (operation.signal?.aborted) deny(E.ERR_CANCELLED);
+      try {
+        options.threadService.authorizeRename(operation, thread);
+      } catch (error) {
+        if (!(error instanceof OwnerOperationError)) throw error;
+        deny(error.reason === "deadline" ? E.ERR_DEADLINE_EXCEEDED : E.ERR_LINK_ORIGIN_FENCED);
+      }
+    }
+    context = { ...context, operation };
+  }
   if ("typedInput" in request) {
     const input = request.typedInput;
     if (request.tag === "turn.start") {
@@ -933,7 +954,19 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
   const reads: Partial<OwnerQueries> = options.registry ? registryReads(options.registry) : {};
   const writes: Partial<OwnerCommands> = options.registry ? registryWrites(options.registry, options,
     (work, progress) => dispatcher.receipts.update(work, progress)) : {};
-  const { admin, recents } = options;
+  const { admin, recents, threadService } = options;
+  if (threadService) {
+    writes.threadRename = async (thread, { title, expectedName }, { operation }) => {
+      if (!operation) return failed;
+      try {
+        await threadService.rename(operation, { ...local(thread), name: title, expectedName });
+      } catch (error) {
+        if (error instanceof OwnerOperationError) return failed;
+        throw error;
+      }
+      return completed;
+    };
+  }
   const registry = options.registry;
   if (registry) {
     writes.threadUndoRewind = async (target, { requestId }, caller) => {
@@ -1040,7 +1073,7 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
       return this.receipts.dispatch(context, request, (work, command) => {
         let admitted: OwnerContext;
         try {
-          admitted = check(options, context, command);
+          admitted = check(options, context, command, true);
         } catch {
           return Promise.resolve(failed);
         }

@@ -144,6 +144,10 @@ export class FederationRouter {
     },
   ) {}
 
+  get localInstanceId() {
+    return this.options.localInstanceId;
+  }
+
   registerConnection(connection: FederationRouterConnection): void {
     this.connections.set(connection.peerId, connection);
   }
