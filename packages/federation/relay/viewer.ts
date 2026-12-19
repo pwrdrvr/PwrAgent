@@ -285,6 +285,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   let sending = Promise.resolve(), receiving = Promise.resolve();
   let partial = new Uint8Array();
   const pending = new Map<number, (reply?: Fields, error?: Error) => void>();
+  const expired = new Set<number>();
+  let probe: { timestamp: number; timeout: ReturnType<typeof setTimeout> } | undefined;
   const ready = Promise.withResolvers<void>();
   const timer = setTimeout(close, 15000);
   function close() {
@@ -293,6 +295,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     keys = undefined;
     signal.removeEventListener("abort", close);
     clearTimeout(timer);
+    clearTimeout(probe?.timeout);
     ws.close();
     for (const finish of pending.values()) finish();
     if (!established) ready.reject(new Error("Could not authenticate computer"));
@@ -380,6 +383,12 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     partial = new Uint8Array();
     const body = unpack(frame.subarray(16));
     if (lane === 1) {
+      if (type === Pwf3FrameType.Control.PONG) {
+        check(id === 0 && probe && body.get(1) === probe.timestamp);
+        clearTimeout(probe.timeout);
+        probe = undefined;
+        return;
+      }
       check(id === 0 && (type === 3 || type === 6 || type === 10));
       if (type === 10) {
         const next = body.get(1);
@@ -418,8 +427,17 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       }
     } else {
       const finish = pending.get(id);
-      check(lane === 2 && finish && (type === 2 || type === 3));
-      if (type === 2) finish(fields(body.get(1)));
+      check(lane === 2 && (type === 2 || type === 3));
+      if (!finish) {
+        // Return credit for one reply that crossed CANCEL. Never install
+        // a subscription from it or silently discard a late access denial.
+        check(expired.delete(id));
+        if (type === 3) {
+          const code = body.get(1);
+          check(code !== WireErrorCode.ERR_SCOPE_DENIED && code !== WireErrorCode.ERR_AUTH_FAILED
+            && code !== WireErrorCode.ERR_PEER_REVOKED);
+        }
+      } else if (type === 2) finish(fields(body.get(1)));
       else finish(undefined, new ReadError(Number(body.get(1))));
     }
     // Only lane 3 stream 0 persists. Even a maximum frame fits the
@@ -456,11 +474,23 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         check(!stopped && pending.size < 8);
         validatePwf3Request(method, params);
         const id = ++stream;
-        // Allow the owner's deadline error to cross the network before
-        // declaring a phone read lost. A late reply still needs its stream.
         const deadline = 10000;
-        const timeout = setTimeout(close, "sign" in pair && (method === "collection.read" || method === "thread.history")
-          ? deadline + 5000 : deadline);
+        const phoneRead = "sign" in pair && (method === "collection.read" || method === "thread.history");
+        // Session can abort a read silently at its deadline. Allow an error
+        // to cross the wire, then cancel just this RPC and probe liveness
+        // separately. Concurrent timeouts share one outstanding PING.
+        const timeout = phoneRead ? setTimeout(() => {
+          pending.get(id)?.(undefined, new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED));
+          if (expired.size >= 32) expired.delete(expired.values().next().value!);
+          expired.add(id);
+          try {
+            send(2, Pwf3FrameType.InteractiveRpc.RPC_CANCEL, id, tuple(WireErrorCode.ERR_CANCELLED));
+            if (!probe) {
+              probe = { timestamp: Math.floor(performance.now()), timeout: setTimeout(close, 20000) };
+              send(1, Pwf3FrameType.Control.PING, 0, tuple(probe.timestamp));
+            }
+          } catch { close(); }
+        }, deadline + 5000) : setTimeout(close, deadline);
         pending.set(id, (reply, error) => {
           clearTimeout(timeout);
           pending.delete(id);

@@ -816,6 +816,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
     if (signal.aborted) return;
     const socket = new PhoneSocket(host, signal);
     let stopped = false, dirty = false;
+    let appending = false, refreshRequested = false;
     function offline(state: Owner["state"] = "Offline") {
       if (signal.aborted || stopped) return;
       stopped = true;
@@ -863,7 +864,11 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
 
     async function load(cursor?: Cursor) {
       const viewer = owner.viewer;
-      if (signal.aborted || stopped || owner.busy || !viewer) return;
+      if (signal.aborted || stopped || !viewer) return;
+      if (owner.busy) {
+        if (!cursor && appending) refreshRequested = true;
+        return;
+      }
       if (cursor && (cursor !== owner.next || (owner.issue && owner.issue !== "more"))) return;
       // A fresh page one covers earlier invalidations. An append does not.
       if (!cursor) {
@@ -871,6 +876,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
         update = undefined;
       }
       owner.busy = true;
+      appending = !!cursor;
       const recovering = !!owner.issue;
       const target = cursor ? 1 : Math.max(1, owner.depth);
       if (!owner.depth || recovering) render();
@@ -924,8 +930,13 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
           : error instanceof ReadError && error.code === WireErrorCode.ERR_CURSOR_EXPIRED ? "expired" : "more";
       } finally {
         if (!signal.aborted && !stopped) {
-          owner.busy = false;
-          if (dirty) {
+          owner.busy = appending = false;
+          if (refreshRequested) {
+            // The append has now committed or failed. Reload the resulting
+            // depth once, including any invalidations received while busy.
+            refreshRequested = dirty = false;
+            void load();
+          } else if (dirty) {
             dirty = false;
             if (cursor || target > 1 || recovering) {
               if (!owner.issue || owner.issue === "more") owner.issue = "activity";
@@ -1140,9 +1151,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     resolving = false;
     send.disabled = true;
     const label = outcome ? "Turn " + outcome : "Unconfirmed reply";
-    receipt.replaceChildren(element("span", label + " · " + pending.thread.title),
-      button("Check delivery", () => void checkDelivery()),
-      button("Resolve", () => resolvePending(outcome)));
+    receipt.replaceChildren(element("span", denied ? label : label + " · " + pending.thread.title));
+    if (!denied) receipt.append(button("Check delivery", () => void checkDelivery()));
+    receipt.append(button("Resolve", () => resolvePending(outcome)));
   }
 
   function resolvePending(outcome?: "failed" | "cancelled") {
@@ -1270,12 +1281,21 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     dirty = false;
     const version = ++revision;
     const thread = selected;
+    const session = viewer;
+    // Promise.all reports only the first rejection. A later refusal from
+    // either read still revokes this snapshot, even after a transient error.
+    function handleRefusal(error: unknown): never {
+      if (version === revision && session === viewer && accessDenied(error)) {
+        denyRead(error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED);
+      }
+      throw error;
+    }
     const wasBottom = content.scrollHeight - content.scrollTop - content.clientHeight < 70;
     const top = content.scrollTop, height = content.scrollHeight;
     try {
       const [header, page] = await Promise.all([
-        cursor ? undefined : selectedRow(viewer, thread, "compact"),
-        readHistory(viewer, thread, cursor),
+        cursor ? undefined : selectedRow(session, thread, "compact").catch(handleRefusal),
+        readHistory(session, thread, cursor).catch(handleRefusal),
       ]);
       if (signal.aborted || revision !== version) return;
       const rows = transcriptItems(page.get(1));
@@ -1318,9 +1338,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (stale) status.textContent = "New activity · Refresh for latest";
       else if (footer.hidden) status.textContent = "Read only · " + displayName(host);
       else online();
-    } catch (error) {
+    } catch {
       if (!signal.aborted && version === revision) {
-        if (accessDenied(error)) return denyRead(error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED);
         stale = send.disabled = true;
         status.textContent = "Couldn’t load these messages · Try again";
       }
@@ -1364,6 +1383,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     clearPage();
     title.textContent = displayName(host);
     status.textContent = threadOnly ? "No access to this thread" : displayName(host) + " removed access";
+    // A thread refusal must not strand this device's local receipt and
+    // block replies on every other thread. No network actions remain.
+    if (threadOnly && pending && same(pending.thread) && viewer && (viewer.scopes & 7) === 7) showPending();
     viewer?.close();
     viewer = undefined;
   }

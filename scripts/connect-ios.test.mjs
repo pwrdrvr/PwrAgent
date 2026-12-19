@@ -35,7 +35,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function phone({ device = "AA", extra = [], label = "Owner", navigation = 3, page, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
+async function phone({ device = "AA", extra = [], label = "Owner", navigation = 3, page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
@@ -57,6 +57,7 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
     if (action === "readLocal") return local.get(slot) ?? "";
     if (action === "writeLocal" || action === "write") await write?.(action, data);
     if (action === "writeLocal") local.set(slot, data);
+    if (action === "write" && data === "") pending = undefined;
     if (action === "public") return device;
     if (action === "open") return "ready";
     if (action === "read" && failVault) {
@@ -81,6 +82,7 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
       if (method === "command.dispatch") return reply?.(args.get(3)) ?? tuple(args.get(3), _host.id, args.get(5), "dispatched");
       const cursor = Number(args.get(3) ?? 0);
       if (exact && args.get(2).get(2) === "compact") {
+        await header?.();
         const key = args.get(2).get(3);
         return new Map([[6, [tuple(key.get(1), undefined, undefined, "Thread " + key.get(1)).set(17, key.get(2))]]]);
       }
@@ -99,7 +101,7 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
       const next = String(cursor + 1);
       if (!list) {
         const limit = args.get(2);
-        history?.(cursor, limit);
+        await history?.(cursor, limit);
         return tuple(rows.slice(0, limit).map(row => tuple(row.get(1), [row])), next, undefined, tuple(1, 0));
       }
       const result = new Map([[6, rows], [7, next]]);
@@ -154,6 +156,63 @@ it.each(["fits", "oversized", "denied"])("shrinks an oversized history page at m
   expect(attempts).toEqual(outcome === "denied" ? [[0, 10], [1, 10]] : [[0, 10], [1, 10], [1, 1]]);
   expect(main.querySelectorAll("article")).toHaveLength(outcome === "fits" ? 4 : outcome === "denied" ? 0 : 3);
 });
+
+it.each(["header", "history"])("honors late %s denial after its sibling times out", async denied => {
+  const gate = Promise.withResolvers();
+  let refreshing = false;
+  const read = part => {
+    if (!refreshing) return;
+    if (part === denied) return gate.promise;
+    throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+  };
+  const { main, tick } = await phone({ header: () => read("header"), history: () => read("history") });
+  main.querySelector(".thread").click();
+  await tick();
+  refreshing = true;
+  document.getElementById("refresh").click();
+  await tick();
+  expect(main.querySelector("article")).toBeTruthy();
+  gate.reject(new ReadError(WireErrorCode.ERR_SCOPE_DENIED));
+  await tick();
+  expect(main.querySelector("article")).toBeNull();
+  expect(document.getElementById("send").disabled).toBe(true);
+  expect(document.getElementById("status").textContent).toContain("No access");
+});
+
+it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_PEER_REVOKED])(
+  "allows only local receipt recovery and only for a denied thread (%i)", async code => {
+    const pending = { host: "owner", device: "AA", id: "receipt", created: 1, text: "local text",
+      thread: { id: "0", backend: "codex", title: "Gone" } };
+    const writes = [];
+    let denied = true;
+    const { main, tick, calls } = await phone({ pending, history() {
+      if (denied) throw new ReadError(code);
+    }, write: (action, data) => writes.push([action, data]) });
+    main.querySelector(".thread").click();
+    await tick();
+    const receipt = document.getElementById("receipt");
+    expect(main.querySelector("article")).toBeNull();
+    expect(receipt.textContent).not.toContain("Check delivery");
+    if (code === WireErrorCode.ERR_PEER_REVOKED) {
+      expect(receipt.childElementCount).toBe(0);
+      return;
+    }
+    const click = name => [...receipt.querySelectorAll("button")].find(b => b.textContent === name).click();
+    expect(receipt.textContent).toContain("Resolve");
+    click("Resolve");
+    expect(receipt.querySelector("textarea").value).toBe(pending.text);
+    click("Restore draft");
+    await tick();
+    expect(writes.at(-1)).toEqual(["write", ""]);
+    expect(document.getElementById("send").disabled).toBe(true);
+    denied = false;
+    document.getElementById("back").click();
+    await tick();
+    main.querySelectorAll(".thread")[1].click();
+    await tick();
+    expect(document.getElementById("send").disabled).toBe(false);
+    expect(calls.some(([, method]) => method.startsWith("command."))).toBe(false);
+  });
 
 it("clears a revoked transcript without a reconnect or a stale reply", async () => {
   const { main, tick, opens, calls } = await phone({ history(cursor) {
@@ -719,6 +778,26 @@ it.each(["dispatched", "failed", "manual"])("persists draft before dropping the 
   gate.resolve();
   await tick();
   expect(atClear).toEqual([outcome === "dispatched" ? [] : ["Test"]]);
+});
+
+it.each(["expired", "success", "revoked"])("coalesces refresh taps during pagination (%s)", async outcome => {
+  const gate = Promise.withResolvers();
+  const { main, tick, reads, opens } = await phone({ page: async (result, cursor) => {
+    if (cursor) await gate.promise;
+    return result;
+  } });
+  main.lastElementChild.click();
+  await tick();
+  document.getElementById("refresh").click();
+  document.getElementById("refresh").click();
+  expect(reads).toHaveLength(2);
+  if (outcome === "success") gate.resolve();
+  else gate.reject(new ReadError(outcome === "expired" ? WireErrorCode.ERR_CURSOR_EXPIRED : WireErrorCode.ERR_PEER_REVOKED));
+  await tick(1300);
+  const expected = outcome === "revoked" ? [0, 1] : outcome === "expired" ? [0, 1, 0] : [0, 1, 0, 1];
+  expect(reads.map(([, cursor]) => cursor)).toEqual(expected);
+  expect(opens()).toBe(1);
+  expect(main.querySelector(".recovery")).toBeNull();
 });
 
 it("keeps Needs you live when a scheduled invalidation overlaps an expired page", async () => {

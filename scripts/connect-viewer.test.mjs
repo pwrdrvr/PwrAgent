@@ -2,6 +2,9 @@ import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { PWF3_MAGIC, WireErrorCode } from "../packages/shared/src/contracts/pwf3";
 import { inventory, openViewer, tuple } from "../packages/federation/relay/viewer";
+import { Session, fields } from "../packages/federation/src/pwf3-transport/session";
+import { CollectionRpc } from "../packages/federation/src/pwf3-navigation/rpc";
+import { failure } from "../packages/federation/src/pwf3/cbor";
 import { encodeBytes } from "../packages/federation/src/pwf3/cbor-values";
 import { decodeClientInit, decodeClientFinish, encodeServerAccept, RecordCipher, respond } from "../packages/federation/src/pwf3-crypto/index";
 
@@ -61,6 +64,99 @@ async function handshake(grantReduced, navigation = 4) {
   }
   return { changed, closed, sent, send, tx, rx, take, opening };
 }
+
+it("keeps the phone session usable after the real owner deadline aborts a read", async () => {
+  const host = identity(randomUUID()), device = identity("device");
+  const started = Promise.withResolvers();
+  const rpc = new CollectionRpc(() => 1);
+  const socket = Object.assign(new EventTarget(), {
+    protocol: "pwragent-fed.v3", bufferedAmount: 0, close: vi.fn(),
+    send(bytes) { session.receive(Buffer.from(bytes)); },
+  });
+  const session = new Session({
+    write(bytes, done) {
+      socket.dispatchEvent(new MessageEvent("message", { data: Uint8Array.from(bytes).buffer }));
+      done();
+    },
+    pause() {}, resume() {}, close() {},
+  }, {
+    identity: host, role: 2, features: 0x120n, profiles: new Map([[1, 4], [2, 1]]), scopes: 7n,
+    pins: () => [{ ...device, id: "device-" + device.key.toString("base64url"), scopes: 7n }],
+    now: () => 0,
+    async handle(frame, signal, active) {
+      if (frame.lane !== 2) return;
+      if (frame.streamId === 1) {
+        await rpc.handle(active, frame, signal, async () => {
+          started.resolve(signal);
+          await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+          return failure(WireErrorCode.ERR_CANCELLED);
+        });
+      } else {
+        active.send({ ...frame, frameType: 2, payload: fields(tuple([], undefined, undefined, tuple(1, 0))) });
+      }
+    },
+  });
+  const viewer = await openViewer({ ...host, label: "", hostname: "example.com", key: host.key.toString("base64url"),
+    provisioned: true, protocol: 3 }, { socket, key: device.key, sign: async data => device.sign(data) },
+    new AbortController().signal, () => {}, () => {});
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const result = viewer.read("collection.read", inventory()).catch(error => error);
+    const signal = await started.promise;
+    vi.advanceTimersByTime(10000);
+    expect(signal.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await result).toMatchObject({ code: WireErrorCode.ERR_DEADLINE_EXCEEDED });
+    const page = await viewer.read("thread.history", tuple(tuple("thread", "codex"), 10));
+    expect(page.get(1)).toEqual([]);
+    expect(socket.close).not.toHaveBeenCalled();
+  } finally {
+    viewer.close();
+    session.close();
+    vi.useRealTimers();
+  }
+});
+
+it.each(["alive", "silent", "denied"])("shares a probe after concurrent phone read deadlines (%s)", async state => {
+  const { send, opening, take, closed, rx, sent } = await handshake();
+  send(message(1, 11, 2, 7));
+  const viewer = await opening;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  try {
+    const timestamp = performance.now() + 15000;
+    const results = Promise.allSettled([
+      viewer.read("thread.history", tuple(tuple("thread", "codex"), 10)),
+      viewer.read("collection.read", inventory()),
+    ]);
+    for (const id of [1, 2]) expect(rx.receive(await take()).readUInt32BE(8)).toBe(id);
+    vi.advanceTimersByTime(15000);
+    for (const result of await results) {
+      expect(result).toMatchObject({ status: "rejected", reason: { code: WireErrorCode.ERR_DEADLINE_EXCEEDED } });
+    }
+    for (const id of [1, 2]) {
+      const cancel = message(2, 4, WireErrorCode.ERR_CANCELLED);
+      cancel.writeUInt32BE(id, 8);
+      expect(rx.receive(await take())).toEqual(cancel);
+      if (id === 1) expect(rx.receive(await take())).toEqual(message(1, 3, timestamp));
+    }
+    expect(closed).not.toHaveBeenCalled();
+    if (state !== "silent") {
+      send(message(1, 4, timestamp));
+      const late = state === "denied" ? message(2, 3, WireErrorCode.ERR_SCOPE_DENIED)
+        : message(2, 2, tuple([], undefined, undefined, tuple(1, 0)));
+      late.writeUInt32BE(1, 8);
+      send(late);
+      if (state === "denied") await vi.waitFor(() => expect(closed).toHaveBeenCalled());
+      else expect(rx.receive(await take())).toEqual(message(1, 6, 2, 1, late.length));
+    }
+    vi.advanceTimersByTime(20000);
+    expect(closed).toHaveBeenCalledTimes(state === "alive" ? 0 : 1);
+    expect(sent).toHaveLength(0);
+  } finally {
+    viewer.close();
+    vi.useRealTimers();
+  }
+});
 
 it("allows the owner deadline response to arrive before the phone disconnects", async () => {
   const { send, opening, take, closed } = await handshake();
