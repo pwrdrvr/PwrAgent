@@ -393,7 +393,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           acknowledged = true;
         } else {
           check(acknowledged && type === 1);
-          validatePwf3StreamItem(method, feed, body, Pwf3CoreFeature.CORE_NATIVE);
+          validatePwf3StreamItem(method, feed, body, Pwf3CoreFeature.CORE_NATIVE, keys.navigation);
           changed();
         }
       }
@@ -443,7 +443,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           pending.delete(id);
           if (!reply) return reject(error ?? new Error("Disconnected"));
           try {
-            validatePwf3Response(method, params, reply);
+            validatePwf3Response(method, params, reply, Pwf3CoreFeature.CORE_NATIVE, keys?.navigation);
             const history = method === "thread.history";
             if ((history || (method === "collection.read" && fields(params.get(2)).get(1) === "lens")) && !params.has(3)) {
               // Subscribe to exactly the snapshot we received. A missed

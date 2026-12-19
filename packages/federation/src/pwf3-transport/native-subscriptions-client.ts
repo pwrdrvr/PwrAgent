@@ -82,7 +82,7 @@ export class NativeSubscriptionClient<S, T> {
           reason = reasonCode;
         } else {
           try {
-            const batch = validatePwf3StreamItem(subscriptionMethod(topic), params, fields, session.features) as Batch<T>;
+            const batch = validatePwf3StreamItem(subscriptionMethod(topic), params, fields, session.features, session.profiles?.get(1)) as Batch<T>;
             const prior = this.applied!;
             const decision = replayDecision(prior.cursor, batch);
             if (decision === "duplicate") return;

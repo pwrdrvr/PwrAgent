@@ -124,21 +124,29 @@ function displayName(host: Computer) {
 // At most 32 paired computers. Resolve collisions once per name change,
 // independent of the number of threads and reviews on screen.
 function refreshNames() {
+  const nameKey = (name: string) => name.replace(/\s+/gu, " ").toLocaleLowerCase("en-US");
   const groups = new Map<string, Computer[]>();
   for (const host of computers) {
     const name = ownerNames.get(host) ?? pairingName(host);
     displayNames.set(host, name);
-    const key = name.replace(/\s+/gu, " ").toLocaleLowerCase("en-US");
+    const key = nameKey(name);
     const group = groups.get(key) ?? [];
     group.push(host);
     groups.set(key, group);
   }
-  for (const group of groups.values()) {
-    if (group.length < 2) continue;
-    const keys = new Set(group.map(host => host.key.slice(0, 6)));
+  // A real name can itself look like a disambiguated one. Reserve all
+  // original names before assigning any suffix, including the picker reset.
+  const reset = nameKey("All computers");
+  const reserved = new Set([reset, ...groups.keys()]);
+  for (const [key, group] of groups) {
+    if (group.length < 2 && key !== reset) continue;
+    const keys = new Set(group.map(host => nameKey(host.key.slice(0, 6))));
     for (const host of group) {
       const suffix = keys.size === group.length ? host.key.slice(0, 6) : host.id;
-      displayNames.set(host, displayName(host) + " · " + suffix);
+      let label = displayName(host) + " · " + suffix;
+      while (reserved.has(nameKey(label))) label += " · " + host.id;
+      reserved.add(nameKey(label));
+      displayNames.set(host, label);
     }
   }
 }
@@ -171,12 +179,16 @@ function saveLocal(host: Computer) {
   clearTimeout(dirtyLocal.get(host));
   dirtyLocal.delete(host);
   const belongs = (key: string) => JSON.parse(key)[0] === host.id;
-  const data = JSON.stringify({
+  const local = {
     device: host.device,
-    ownerName: ownerNames.get(host),
     watched: [...watched].filter(belongs),
     drafts: [...drafts].filter(([key]) => belongs(key)),
-  });
+  };
+  const ownerName = ownerNames.get(host);
+  let data = JSON.stringify({ ...local, ownerName });
+  // Mirror Vault.write's UTF-8 limit. A display cache must never take
+  // space needed by watches, draft edits or delivery transitions.
+  if (ownerName && new TextEncoder().encode(data).byteLength > 131072) data = JSON.stringify(local);
   return vault("writeLocal", host.id, data);
 }
 
@@ -269,6 +281,7 @@ function home() {
   }
   const signal = begin(tab);
   let selection = "";
+  let picker: HTMLSelectElement | undefined;
   const owners: Owner[] = computers.map(host => ({ host, state: "Connecting", items: new Map() }));
   const byHost = new Map(owners.map(owner => [owner.host, owner]));
   const mounted = new Map<string, HTMLElement>();
@@ -330,8 +343,7 @@ function home() {
       filters.hidden = true;
       return;
     }
-    let picker: HTMLSelectElement | undefined;
-    if (owners.length > 1) {
+    if (owners.length > 1 && !picker) {
       const select = element("select", "");
       select.setAttribute("aria-label", "Filter by computer");
       select.append(new window.Option("All computers", ""));
@@ -339,6 +351,14 @@ function home() {
       select.value = filter;
       select.onchange = () => { filter = select.value; render(); };
       picker = select;
+    } else if (picker) {
+      if (picker.value !== filter) picker.value = filter;
+      // The owner order is fixed for the lifetime of this dashboard.
+      for (const [index, owner] of owners.entries()) {
+        const option = picker.options[index + 1];
+        const name = displayName(owner.host);
+        if (option.text !== name) option.text = name;
+      }
     }
     for (const owner of pending) {
       const item = owner.pending!;
@@ -474,7 +494,7 @@ function home() {
     }
     filters.hidden = false;
     // Keep filters in place while events arrive, including an open picker.
-    const signature = JSON.stringify([tab, scope, filter, computers.map(displayName)]);
+    const signature = JSON.stringify([tab, scope, filter]);
     if (selection !== signature) {
       selection = signature;
       if (picker) controls.push(picker);
@@ -711,7 +731,7 @@ function settings(owners: Owner[], signal: AbortSignal) {
     });
     const info = element("small", connectionInfo(owner));
     info.id = "computer-" + host.id;
-    const details = host.hostname + " · Key " + host.key.slice(0, 6);
+    const details = host.hostname + " · Key " + host.key.slice(0, 6) + " · Phone " + host.device.slice(0, 8);
     choose.append(element("span", displayName(host)), info, element("small", details));
     const forget = async () => {
       await remember(computers.filter(item => item.id !== host.id));
