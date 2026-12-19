@@ -3233,8 +3233,14 @@ export class DesktopFederationRuntime {
       }));
     }
     health.activeConnections = this.server?.activeConnections() ?? [];
+    const incomingPeers = new Set(
+      health.activeConnections
+        .filter((conn) => conn.direction === "incoming")
+        .map((conn) => conn.peerId),
+    );
     for (const active of this.pwf3Observability.listActiveSessions()) {
-      if (active.direction === "incoming" && !health.activeConnections.some((conn) => conn.peerId === active.peerId && conn.direction === "incoming")) {
+      if (active.direction === "incoming" && !incomingPeers.has(active.peerId)) {
+        incomingPeers.add(active.peerId);
         health.activeConnections.push({
           peerId: active.peerId,
           direction: "incoming",

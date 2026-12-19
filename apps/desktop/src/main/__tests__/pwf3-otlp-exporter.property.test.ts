@@ -208,6 +208,7 @@ describe("PWF3 OTLP/HTTP JSON payload and collector-down resilience", () => {
       endpoint: "http://127.0.0.1:4318",
       intervalMs: 1_000,
       now: () => now,
+      monotonicNow: () => now,
       fetchImpl: fetchMock,
     });
     exporter.recordFrame({

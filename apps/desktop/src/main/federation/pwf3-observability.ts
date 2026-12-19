@@ -130,6 +130,13 @@ export type Pwf3ActiveSessionInfo = {
 type TrackedSession = Pwf3ActiveSessionInfo & {
   session: Session;
   replaced: boolean;
+  detachedByStop: boolean;
+};
+
+const NOOP_FRAME_OBSERVER: FrameObserver = {
+  selected: () => {},
+  sent: () => {},
+  received: () => {},
 };
 
 type PeerCompressionCounters = {
@@ -213,6 +220,9 @@ export class Pwf3ObservabilityHub {
     if (!this.customOtlp) {
       this.otlp = undefined;
     }
+    for (const tracked of this.activeSessions.values()) {
+      tracked.detachedByStop = true;
+    }
     this.activeSessions.clear();
   }
 
@@ -221,6 +231,9 @@ export class Pwf3ObservabilityHub {
     direction: "incoming" | "outgoing",
     options?: { migrated?: boolean },
   ): FrameObserver {
+    if (session.signal.aborted) {
+      return NOOP_FRAME_OBSERVER;
+    }
     const peerId = sanitizeIdentifier(session.peer);
     const sessionId = formatSessionId(session);
     const connectedAt = this.now();
@@ -253,6 +266,7 @@ export class Pwf3ObservabilityHub {
       profiles,
       zstdEnabled,
       replaced: false,
+      detachedByStop: false,
     };
     if (!this.activeSessions.has(peerId) && this.activeSessions.size >= MAX_TRACKED_PEERS) {
       this.activeSessions.delete(this.activeSessions.keys().next().value!);
@@ -323,7 +337,12 @@ export class Pwf3ObservabilityHub {
         ...(tracked.replaced ? { replaced: true } : {}),
       });
 
-      if (direction === "incoming" && !tracked.replaced && !this.hooks.isStopping?.()) {
+      if (
+        direction === "incoming"
+        && !tracked.replaced
+        && !tracked.detachedByStop
+        && !this.hooks.isStopping?.()
+      ) {
         this.hooks.appendAudit?.({
           peerId,
           sessionId,
@@ -464,6 +483,14 @@ export class Pwf3ObservabilityHub {
     const filterPeer = params.peerId?.trim() || undefined;
     const allPeers: FederationTelemetryPeerSummary[] = [];
     const seenPeers = new Set<string>();
+    const activeConnectionByPeer = new Map<string, NonNullable<FederationHealthStatus["activeConnections"]>[number]>();
+    if (params.health.activeConnections) {
+      for (const conn of params.health.activeConnections) {
+        if (!activeConnectionByPeer.has(conn.peerId)) {
+          activeConnectionByPeer.set(conn.peerId, conn);
+        }
+      }
+    }
 
     for (const peer of params.health.peers) {
       if (filterPeer && peer.id !== filterPeer) continue;
@@ -475,7 +502,7 @@ export class Pwf3ObservabilityHub {
         : peer.status === "connected"
           ? "legacy"
           : "disconnected";
-      const activeConn = params.health.activeConnections?.find((conn) => conn.peerId === peer.id);
+      const activeConn = activeConnectionByPeer.get(peer.id);
       allPeers.push({
         peerId: peer.id,
         label: peer.label,

@@ -152,7 +152,9 @@ export class FederationTrafficHistory {
     let totalUncompressedBytesSent = 0;
     let totalUncompressedBytesReceived = 0;
 
-    for (const { summary } of this.records.values()) {
+    const cutoff = now - WINDOW_MS;
+    for (const { at, summary } of this.records.values()) {
+      if (at <= cutoff) continue;
       if (filterPeer && summary.peerId !== filterPeer) continue;
       recordCount += 1;
       const uncompressed = summary.uncompressedBytes ?? summary.wireBytes;
@@ -164,12 +166,12 @@ export class FederationTrafficHistory {
         totalUncompressedBytesReceived += uncompressed;
       }
       let key = `${summary.peerId}\0${summary.protocol}\0${summary.direction}\0${summary.lane}\0${summary.frameType}\0${summary.method ?? ""}`;
-      if (!groups.has(key) && groups.size >= MAX_SUMMARY_GROUPS) {
+      const overflow = !groups.has(key) && groups.size >= MAX_SUMMARY_GROUPS;
+      if (overflow) {
         key = `other\0${summary.protocol}\0${summary.direction}\0other\0other\0`;
       }
       let bucket = groups.get(key);
       if (!bucket) {
-        const overflow = key.startsWith("other\0") && summary.peerId !== "other";
         bucket = {
           peerId: overflow ? "other" : summary.peerId,
           protocol: summary.protocol,

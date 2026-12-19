@@ -192,6 +192,10 @@ export function resolvePwf3OtlpConfig(
   };
 }
 
+function safeNonNegInt(value: number): number {
+  return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0;
+}
+
 function sanitizeAttrValue(value: string, maxLen = MAX_ATTRIBUTE_LENGTH): string {
   const cleaned = value.replace(/[^\x20-\x7E]/g, "").trim();
   return cleaned.length > 0 ? cleaned.slice(0, maxLen) : "unknown";
@@ -233,6 +237,7 @@ export interface Pwf3OtlpExporterOptions {
   instanceId?: string;
   appVersion?: string;
   now?: () => number;
+  monotonicNow?: () => number;
   fetchImpl?: OtlpFetch;
 }
 
@@ -249,6 +254,7 @@ export class Pwf3OtlpExporter {
   private readonly intervalMs: number;
   private readonly timeoutMs: number;
   private readonly now: () => number;
+  private readonly monotonicNow: () => number;
   private readonly fetchImpl: OtlpFetch;
   private readonly startTimeMs: number;
   private instanceId?: string;
@@ -268,14 +274,17 @@ export class Pwf3OtlpExporter {
   private readonly pendingLogs: OtlpLogRecord[] = [];
 
   private timer?: ReturnType<typeof setInterval>;
+  private stopController = new AbortController();
+  private stopped = false;
   private flushing = false;
   private consecutiveFailures = 0;
-  private nextAllowedExportAt = 0;
+  private nextAllowedExportAtMono = -Infinity;
   private exportedBatches = 0;
   private failedBatches = 0;
   private lastExportAt?: number;
   private lastErrorAt?: number;
-  private dirty = false;
+  private revision = 0;
+  private exportedRevision = 0;
 
   constructor(options: Pwf3OtlpExporterOptions) {
     this.endpoint = options.endpoint.replace(/\/+$/, "");
@@ -287,6 +296,7 @@ export class Pwf3OtlpExporter {
     this.instanceId = options.instanceId;
     this.appVersion = options.appVersion;
     this.now = options.now ?? (() => Date.now());
+    this.monotonicNow = options.monotonicNow ?? (() => performance.now());
     this.fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
     this.startTimeMs = this.now();
   }
@@ -297,6 +307,10 @@ export class Pwf3OtlpExporter {
   }
 
   start(): void {
+    this.stopped = false;
+    if (this.stopController.signal.aborted) {
+      this.stopController = new AbortController();
+    }
     if (this.timer) return;
     this.timer = setInterval(() => {
       void this.flush();
@@ -305,6 +319,8 @@ export class Pwf3OtlpExporter {
   }
 
   stop(): void {
+    this.stopped = true;
+    this.stopController.abort();
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
@@ -324,10 +340,10 @@ export class Pwf3OtlpExporter {
   }
 
   setActiveConnections(protocol: "pwf3" | "legacy", count: number): void {
-    const safe = Number.isFinite(count) && count >= 0 ? Math.trunc(count) : 0;
+    const safe = safeNonNegInt(count);
     if (this.activeConnections.get(protocol) !== safe) {
       this.activeConnections.set(protocol, safe);
-      this.dirty = true;
+      this.revision += 1;
     }
   }
 
@@ -347,9 +363,9 @@ export class Pwf3OtlpExporter {
     const peer = sanitizeAttrValue(params.peerId);
     const lane = sanitizeAttrValue(params.lane, 32);
     const frameType = sanitizeAttrValue(params.frameType, 48);
-    const wire = Math.max(0, Math.trunc(params.wireBytes));
+    const wire = safeNonNegInt(params.wireBytes);
     const uncompressed = params.uncompressedBytes !== undefined
-      ? Math.max(0, Math.trunc(params.uncompressedBytes))
+      ? safeNonNegInt(params.uncompressedBytes)
       : wire;
 
     this.addCounter(
@@ -367,10 +383,10 @@ export class Pwf3OtlpExporter {
         kvString("peer.id", "other"),
         kvString("protocol", params.protocol),
         kvString("direction", params.direction),
-        kvString("lane", lane),
+        kvString("lane", "other"),
         kvString("frame.type", "other"),
       ],
-      `other\0${params.protocol}\0${params.direction}\0${lane}\0other`,
+      `other\0${params.protocol}\0${params.direction}\0other\0other`,
     );
 
     this.addCounter(
@@ -387,9 +403,9 @@ export class Pwf3OtlpExporter {
         kvString("peer.id", "other"),
         kvString("protocol", params.protocol),
         kvString("direction", params.direction),
-        kvString("lane", lane),
+        kvString("lane", "other"),
       ],
-      `other\0${params.protocol}\0${params.direction}\0${lane}`,
+      `other\0${params.protocol}\0${params.direction}\0other`,
     );
 
     const compressedFlag = params.compressed === true;
@@ -409,11 +425,11 @@ export class Pwf3OtlpExporter {
         kvString("peer.id", "other"),
         kvString("protocol", params.protocol),
         kvString("direction", params.direction),
-        kvString("lane", lane),
+        kvString("lane", "other"),
         kvString("frame.type", "other"),
         kvBool("compressed", compressedFlag),
       ],
-      `other\0${params.protocol}\0${params.direction}\0${lane}\0other\0${compressedFlag ? "1" : "0"}`,
+      `other\0${params.protocol}\0${params.direction}\0other\0other\0${compressedFlag ? "1" : "0"}`,
     );
 
     if (params.latencyMs !== undefined && Number.isFinite(params.latencyMs) && params.latencyMs >= 0) {
@@ -452,9 +468,9 @@ export class Pwf3OtlpExporter {
         () => [
           kvString("peer.id", "other"),
           kvString("method", "other"),
-          kvString("error.code", code),
+          kvString("error.code", "other"),
         ],
-        `other\0other\0${code}`,
+        "other\0other\0other",
       );
     }
 
@@ -472,13 +488,13 @@ export class Pwf3OtlpExporter {
         () => [
           kvString("peer.id", "other"),
           kvString("direction", params.direction),
-          kvString("error.code", code),
+          kvString("error.code", "other"),
         ],
-        `other\0${params.direction}\0${code}`,
+        `other\0${params.direction}\0other`,
       );
     }
 
-    this.dirty = true;
+    this.revision += 1;
   }
 
   recordRefusal(params: { peerId?: string; reason: string; surface?: string }): void {
@@ -497,9 +513,9 @@ export class Pwf3OtlpExporter {
       () => [
         kvString("peer.id", "other"),
         kvString("reason", "other"),
-        kvString("surface", surface),
+        kvString("surface", "other"),
       ],
-      `other\0other\0${surface}`,
+      "other\0other\0other",
     );
     this.recordLogEvent({
       severity: "WARN",
@@ -510,7 +526,7 @@ export class Pwf3OtlpExporter {
         surface,
       },
     });
-    this.dirty = true;
+    this.revision += 1;
   }
 
   recordLogEvent(params: {
@@ -518,7 +534,7 @@ export class Pwf3OtlpExporter {
     body: string;
     attributes: Record<string, string | number | boolean | undefined>;
   }): void {
-    const timestamp = toNanoString(this.now());
+    const timestamp = toNanoString(Math.max(this.startTimeMs, this.now()));
     const attrs: OtlpKeyValue[] = [];
     for (const [key, value] of Object.entries(params.attributes).slice(0, 16)) {
       if (value === undefined) continue;
@@ -537,12 +553,12 @@ export class Pwf3OtlpExporter {
       body: { stringValue: sanitizeAttrValue(params.body, 128) },
       attributes: attrs,
     });
-    this.dirty = true;
+    this.revision += 1;
   }
 
   buildMetricsPayload(nowMs = this.now()): OtlpMetricsPayload {
     const startNano = toNanoString(this.startTimeMs);
-    const nowNano = toNanoString(nowMs);
+    const nowNano = toNanoString(Math.max(this.startTimeMs, nowMs));
     const metrics: OtlpMetric[] = [];
 
     const pushSum = (name: string, unit: string, map: Map<string, CounterEntry>) => {
@@ -633,22 +649,33 @@ export class Pwf3OtlpExporter {
   }
 
   async flush(): Promise<boolean> {
-    if (this.flushing) return false;
-    const now = this.now();
-    if (now < this.nextAllowedExportAt) {
+    if (this.flushing || this.stopped) return false;
+    const monoNow = this.monotonicNow();
+    if (monoNow < this.nextAllowedExportAtMono) {
       return false;
     }
-    if (!this.dirty && this.pendingLogs.length === 0) {
+    const isDirty = this.revision !== this.exportedRevision;
+    if (!isDirty && this.pendingLogs.length === 0) {
       return true;
     }
     this.flushing = true;
+    const stopSignal = this.stopController.signal;
+    const now = this.now();
+    const targetRevision = this.revision;
     const logsToSend = this.pendingLogs.splice(0, MAX_PENDING_LOGS);
     try {
       const metricsPayload = this.buildMetricsPayload(now);
-      await this.postJson(`${this.endpoint}/v1/metrics`, metricsPayload);
+      await this.postJson(`${this.endpoint}/v1/metrics`, metricsPayload, stopSignal);
+      if (this.stopped || stopSignal.aborted) {
+        return false;
+      }
+      this.exportedRevision = Math.max(this.exportedRevision, targetRevision);
       if (logsToSend.length > 0) {
         const logsPayload = this.buildLogsPayload(logsToSend);
-        await this.postJson(`${this.endpoint}/v1/logs`, logsPayload);
+        await this.postJson(`${this.endpoint}/v1/logs`, logsPayload, stopSignal);
+        if (this.stopped || stopSignal.aborted) {
+          return false;
+        }
       }
       if (this.consecutiveFailures > 0) {
         log.info("federation OTLP collector recovered", {
@@ -657,12 +684,14 @@ export class Pwf3OtlpExporter {
         });
       }
       this.consecutiveFailures = 0;
-      this.nextAllowedExportAt = 0;
+      this.nextAllowedExportAtMono = -Infinity;
       this.exportedBatches += 1;
       this.lastExportAt = this.now();
-      this.dirty = false;
       return true;
     } catch {
+      if (this.stopped || stopSignal.aborted) {
+        return false;
+      }
       this.consecutiveFailures += 1;
       this.failedBatches += 1;
       this.lastErrorAt = this.now();
@@ -670,7 +699,7 @@ export class Pwf3OtlpExporter {
         MAX_BACKOFF_MS,
         this.intervalMs * 2 ** Math.min(this.consecutiveFailures - 1, 5),
       );
-      this.nextAllowedExportAt = this.lastErrorAt + backoffMs;
+      this.nextAllowedExportAtMono = this.monotonicNow() + backoffMs;
       if (this.consecutiveFailures === 1) {
         log.warn("federation OTLP export failed; backing off silently until collector is reachable", {
           endpoint: this.endpoint,
@@ -683,12 +712,13 @@ export class Pwf3OtlpExporter {
     }
   }
 
-  private async postJson(url: string, body: unknown): Promise<void> {
+  private async postJson(url: string, body: unknown, stopSignal: AbortSignal): Promise<void> {
+    const signal = AbortSignal.any([AbortSignal.timeout(this.timeoutMs), stopSignal]);
     const response = await this.fetchImpl(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal,
     });
     if (!response.ok) {
       throw new Error(`OTLP export HTTP ${response.status}`);
