@@ -393,6 +393,7 @@ export class ThreadArchiveCoordinator {
   private readonly archivedMessagingCleanupGeneration = new Map<string, number>();
 
   private readonly activeObservationsByBackend = new Map<AppServerBackendKind, Map<string, number>>();
+  private readonly pendingMessagingArchiveTransitions = new Map<AppServerBackendKind, Map<string, number>>();
 
   private readonly observedActiveThreadWorkspaces = new Map<string, {
     projectKey: string;
@@ -3019,6 +3020,7 @@ export class ThreadArchiveCoordinator {
     // Only a complete read can forget IDs. Every returned row, including a
     // partial first page, can protect its binding against older archive reads.
     const active = params.completeInventory || !previous ? new Map<string, number>() : previous;
+    let pendingTransitions = this.pendingMessagingArchiveTransitions.get(params.backend);
     let addedActiveThread = false;
     for (const thread of params.threads) {
       const lastSeen = previous?.get(thread.id);
@@ -3027,12 +3029,21 @@ export class ThreadArchiveCoordinator {
         this.recordArchiveWorkspaceChange(buildThreadIdentityKey(params.backend, thread.id), archiveWorkspacePaths(thread));
       }
       active.set(thread.id, Math.max(lastSeen ?? 0, params.observationSequence));
+      const disappearedAt = pendingTransitions?.get(thread.id);
+      if (disappearedAt !== undefined && disappearedAt <= params.observationSequence) pendingTransitions?.delete(thread.id);
     }
     const missingThreadIds = new Set<string>();
     if (params.completeInventory && previous) {
       for (const [id, lastSeen] of previous) {
         if (lastSeen > params.observationSequence) active.set(id, lastSeen);
-        else if (!active.has(id)) missingThreadIds.add(id);
+        else if (!active.has(id)) {
+          missingThreadIds.add(id);
+          if (!pendingTransitions) {
+            pendingTransitions = new Map();
+            this.pendingMessagingArchiveTransitions.set(params.backend, pendingTransitions);
+          }
+          pendingTransitions.set(id, Math.max(pendingTransitions.get(id) ?? 0, params.observationSequence));
+        }
       }
     }
     this.activeObservationsByBackend.set(params.backend, active);
@@ -3044,6 +3055,10 @@ export class ThreadArchiveCoordinator {
       }
     }
     if (!params.completeInventory) return;
+    // Transition-only threads can still have pending intents. Keep the
+    // disappearance until a current read and any required cleanup settle.
+    const transitions = new Map(pendingTransitions);
+    for (const id of transitions.keys()) missingThreadIds.add(id);
     const store = this.resolveMessagingArchiveCleanupStore();
     if (store) {
       try {
@@ -3078,15 +3093,25 @@ export class ThreadArchiveCoordinator {
       });
       if (this.context.lifecycle.closed || !this.archiveCleanupReads.isCurrent(params.backend, evidence)) return;
       const activeThreadIds = this.activeObservationsByBackend.get(params.backend);
-      await Promise.all(
-        [...missingThreadIds]
-          .filter((id) => evidence.threadIds.has(id) && !activeThreadIds?.has(id))
-          .map((threadId) => this.cleanupMessagingForArchivedThread({
-            backend: params.backend,
-            threadId,
-            origin: "state-refresh",
-          })),
-      );
+      const settleTransition = (id: string) => {
+        const observation = transitions.get(id);
+        if (observation !== undefined && pendingTransitions?.get(id) === observation
+          && this.archiveCleanupReads.isCurrent(params.backend, evidence)) pendingTransitions.delete(id);
+      };
+      const cleanup: Promise<void>[] = [];
+      for (const id of missingThreadIds) {
+        if (activeThreadIds?.has(id)) continue;
+        if (!evidence.threadIds.has(id)) {
+          settleTransition(id);
+          continue;
+        }
+        cleanup.push(this.cleanupMessagingForArchivedThread({
+          backend: params.backend,
+          threadId: id,
+          origin: "state-refresh",
+        }).then((result) => { if (!result.error) settleTransition(id); }));
+      }
+      await Promise.all(cleanup);
     } catch (error) {
       backendRegistryLog.warn("archived thread cleanup membership read failed", {
         backend: params.backend,

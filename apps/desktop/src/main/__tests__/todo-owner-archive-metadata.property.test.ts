@@ -166,6 +166,49 @@ it.each(["scoped", "full"] as const)("reconciles a transition when a name event 
   expect(transport.listings.filter(listing => listing.archived)).toHaveLength(2);
 });
 
+it.each(["provider failure", "cleanup failure", "restore after provider failure"] as const)("reconciles a pending intent after %s", async (outcome) => {
+  useFilteredArchiveProtocol();
+  const store = createMessagingArchiveCleanupStoreMock({ pendingIntentIds: ["pending"] });
+  const { client, registry, transport } = await makeOwnerFixture({ messagingStore: store });
+  const archiveReply = Promise.withResolvers<never>();
+  const readStarted = Promise.withResolvers<void>();
+  const membership = vi.spyOn(client, "readArchivedThreadMembership");
+  const cleanupFails = outcome === "cleanup failure";
+  const restore = outcome === "restore after provider failure";
+  if (cleanupFails) {
+    vi.spyOn(store, "deletePendingIntentsForThread").mockRejectedValueOnce(new Error("Store unavailable"));
+  } else {
+    membership.mockImplementationOnce(async () => {
+      readStarted.resolve();
+      return await archiveReply.promise;
+    });
+  }
+  const ownerRead = (forceRefresh = false) => registry.listThreads({ backend: "codex", callerReason: "thread-todo-owners", forceRefresh });
+  const active = { id: "active", cwd: "/fixture/project" };
+  const transition = { id: "thread-1", cwd: "/fixture/project" };
+  transport.rows = { active: [active, transition], archived: [] };
+  expect((await ownerRead()).map(row => row.id)).toContain(transition.id);
+
+  transport.rows = { active: [active], archived: [transition] };
+  expect((await ownerRead(true)).map(row => row.id)).toEqual([active.id]);
+  if (!cleanupFails) {
+    await readStarted.promise;
+    archiveReply.reject(new Error("Provider unavailable"));
+  }
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(store.deletedPendingThreads).toEqual([]);
+
+  if (restore) transport.rows = { active: [active, transition], archived: [] };
+  await ownerRead(true);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(membership).toHaveBeenCalledTimes(restore ? 1 : 2);
+  expect(store.deletedPendingThreads).toEqual(restore ? [] : [{ backend: "codex", threadId: transition.id }]);
+
+  await ownerRead(true);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(membership).toHaveBeenCalledTimes(restore ? 1 : 2);
+});
+
 it.each(["feed", "scoped list"] as const)("serves a cold %s without starting an archive metadata walk", async (kind) => {
   const { transport } = await makeOwnerFixture();
   transport.rows = {

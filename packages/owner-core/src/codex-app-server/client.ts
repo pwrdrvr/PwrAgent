@@ -7618,7 +7618,7 @@ function extractThreadListPage(value: unknown, textCache: ThreadListTextCache): 
   };
 }
 
-const CODEX_THREAD_DISCOVERY_PAGE_SIZE = 50;
+export const CODEX_THREAD_DISCOVERY_PAGE_SIZE = 50;
 
 function buildThreadDiscoveryPayloads(
   filter?: string,

@@ -1,4 +1,5 @@
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import { CODEX_THREAD_DISCOVERY_PAGE_SIZE } from "@pwragent/owner-core/codex-app-server/client";
 
 type ArchiveMembership = {
   threadIds: ReadonlySet<string>;
@@ -6,11 +7,18 @@ type ArchiveMembership = {
   isCurrent?: () => boolean;
 };
 type ArchiveEvidence = ArchiveMembership & { generation: number };
+type PendingRead = {
+  generation: number;
+  ownerCandidates: ReadonlySet<string>;
+  candidates: Set<string>;
+  started: boolean;
+  result: Promise<ArchiveEvidence | undefined>;
+};
 type Scope = {
   generation: number;
   expiresAt: number;
   evidence?: ArchiveEvidence;
-  pending?: { generation: number; candidates: ReadonlySet<string>; result: Promise<ArchiveEvidence | undefined> };
+  pending?: PendingRead;
 };
 
 /** Archive membership has a different lifetime from turn/display metadata. */
@@ -73,21 +81,39 @@ export class ArchiveCleanupReadPool {
         && this.isCurrent(backend, scope.evidence) && coversCandidates(scope.evidence.coveredThreadIds)) return scope.evidence;
       if (!scope.pending) {
         const generation = scope.generation;
-        const pending = Promise.resolve().then(() => load(candidates)).then((membership) => {
-          if (!membership) return undefined;
-          const evidence = { generation, ...membership };
-          if (this.isCurrent(backend, evidence)) {
-            scope.evidence = evidence;
-            scope.expiresAt = this.now() + this.reuseWindowMs;
+        const pending: PendingRead = {
+          generation,
+          ownerCandidates: candidates,
+          candidates: new Set(candidates),
+          started: false,
+          result: Promise.resolve().then(async () => {
+            pending.started = true;
+            const membership = await load(pending.candidates);
+            if (!membership) return undefined;
+            const evidence = { generation, ...membership };
+            if (this.isCurrent(backend, evidence)) {
+              scope.evidence = evidence;
+              scope.expiresAt = this.now() + this.reuseWindowMs;
+            }
+            return evidence;
+          }).finally(() => {
+            if (scope.pending === pending) scope.pending = undefined;
+          }),
+        };
+        scope.pending = pending;
+      } else if (backend === "codex" && !scope.pending.started && scope.pending.generation === scope.generation) {
+        // Callers released from the previous physical read can share the next
+        // page before it starts. Keep a small scope on the indexed path.
+        const batch = scope.pending.candidates;
+        if (candidates.size <= CODEX_THREAD_DISCOVERY_PAGE_SIZE && batch.size < CODEX_THREAD_DISCOVERY_PAGE_SIZE) {
+          const additional = [...candidates].filter(id => !batch.has(id));
+          if (batch.size + additional.length <= CODEX_THREAD_DISCOVERY_PAGE_SIZE) {
+            for (const id of additional) batch.add(id);
           }
-          return evidence;
-        }).finally(() => {
-          if (scope.pending?.result === pending) scope.pending = undefined;
-        });
-        scope.pending = { generation, candidates, result: pending };
+        }
       }
-      const { generation, result } = scope.pending;
-      let coverage: ReadonlySet<string> | undefined = scope.pending.candidates;
+      const { generation, result, ownerCandidates, candidates: batch } = scope.pending;
+      let coverage: ReadonlySet<string> | undefined = batch;
       try {
         const evidence = await result;
         if (evidence) {
@@ -95,7 +121,8 @@ export class ArchiveCleanupReadPool {
           if (this.isCurrent(backend, evidence) && coversCandidates(coverage)) return evidence;
         }
       } catch (error) {
-        if (scope.generation === generation && coversCandidates(coverage)) throw error;
+        if (scope.generation === generation && coversCandidates(ownerCandidates)) throw error;
+        coverage = ownerCandidates;
       }
       if (coversCandidates(coverage)) attempts += 1;
     }
