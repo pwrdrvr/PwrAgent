@@ -297,6 +297,7 @@ export type DesktopDomainOptions = Policy & {
   // Supply SqliteCommandReceiptStore from the profile's storage adapter.
   store: CommandReceiptStore;
   registry?: Registry;
+  admitSteer?: import("./federation-backend-bridge").FederationBackendOperations["steerTurn"];
   navigation?: {
     markLocalThreadSeen: typeof import("../app-server/mark-local-thread-seen").markLocalThreadSeen;
     setLocalDirectoryPin: typeof import("../app-server/local-directory-pins").setLocalDirectoryPin;
@@ -623,10 +624,33 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
     async turnSteer(thread, message, context, work) {
       const target = local(thread);
       const { turnInputSource, messageOrigin } = attribution(context, message.messageOrigin);
-      const result = await registry.steerTurn({
+      const request = {
         ...(message.delivery && { delivery: message.delivery }),
         ...target, input: await input(context, target, message), expectedTurnId: message.expectedTurnId, requestId: work.workId,
-      }, messageOrigin, turnInputSource);
+      };
+      if (message.followUp && options.admitSteer) {
+        const { displayText, text, collaborationMode, clearDeveloperInstructions, ...settings } = message.followUp;
+        const response = await options.admitSteer({
+          ...request, fallback: { displayText, turn: {
+            ...settings,
+            ...(collaborationMode && { collaborationMode: clearDeveloperInstructions ? {
+              mode: collaborationMode.mode, settings: { ...collaborationMode.settings, developerInstructions: null },
+            } : collaborationMode }),
+            input: text?.map(text => ({ type: "text" as const, text })) ?? request.input,
+          } },
+        }, "federation");
+        const { scheduledAction, turnId, disposition, holdReason, fallbackReason, queueEntryId, queueEntryCreatedAt } = response;
+        const action = scheduledAction && {
+          id: scheduledAction.id, status: scheduledAction.status, scheduledFor: scheduledAction.scheduledFor,
+          queueEntryId: scheduledAction.queueEntryId, turnId: scheduledAction.turnId,
+          errorMessage: scheduledAction.errorMessage, manualReleaseRequired: scheduledAction.manualReleaseRequired,
+          holdCause: scheduledAction.holdCause, createdAt: scheduledAction.createdAt, updatedAt: scheduledAction.updatedAt,
+        };
+        return { state: "dispatched", result: omitUndefinedFields({
+          turnId, disposition, holdReason, fallbackReason, queueEntryId, queueEntryCreatedAt, action,
+        }) };
+      }
+      const result = await registry.steerTurn(request, messageOrigin, turnInputSource);
       return { state: "dispatched", result: { turnId: result.turnId } };
     },
   };
@@ -979,7 +1003,13 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
         && !options.stampOrigin) unsupported();
       if (request.tag === "file.push" && (request.typedInput.ref.owner !== options.owner
         || request.typedInput.ref.purpose !== "filePush")) deny();
-      if (request.tag === "turn.steer" && request.typedInput.fallback !== "none" && !options.writes?.turnSteer) unsupported();
+      if (request.tag === "turn.steer" && !options.writes?.turnSteer) {
+        const { fallback, followUp, messageOrigin } = request.typedInput;
+        if (followUp) {
+          if (fallback !== "queue" || messageOrigin || context.callerNamespace || !options.admitSteer
+            || !options.capabilities(context.authenticatedOrigin).includes("scheduled_actions")) deny();
+        } else if (fallback !== "none") unsupported();
+      }
       if ((request.tag === "turn.start" || request.tag === "turn.queue" || request.tag === "turn.steer")
         && request.typedInput.resources?.length && !options.input && !options.writes?.[commandBindings[request.tag][0]]) unsupported();
       if (request.tag === "turn.start" || request.tag === "turn.queue" || request.tag === "turn.steer") {

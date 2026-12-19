@@ -743,9 +743,7 @@ it("does not join a retiring read after the same gateway route is restored", asy
 
 // A shape outside the native schema must reach the full owner operation
 // unchanged. Never turn an error from native dispatch into a second write.
-const input = [{ type: "text", text: "review" }];
 it.each([
-  ["steerTurn", { ...thread, input, expectedTurnId: "stale", fallback: { input } }],
   ["readThread", { ...thread, display: { kind: "pricing" } }],
   ["readThread", { ...thread, includeEvaluation: true, includeAccounting: true }],
 ] as const)("preserves owner semantics for %s %j", async (method, request) => {
@@ -1016,5 +1014,26 @@ it.each([false, true])("binds native handoff import to the verified sender and s
   await expect(client.command(command)).resolves.toMatchObject({ result: imported });
   expect(receive).toHaveBeenCalledExactlyOnceWith("viewer", { handoffId, file });
   expect(owner.engine.origins.get("codex", "copy")).toBe("viewer");
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("recovers one owner-held follow-up for a stale steer (gateway %s)", async routed => {
+  const { backend, owner, gateway, legacy, openBackend } = await network(routed);
+  const fallback = { displayText: "retry", turn: { input: [{ type: "text" as const, text: "next" }], model: "m" } };
+  const request = { ...thread, expectedTurnId: "stale", requestId: "fallback", fallback, input: [{ type: "text" as const, text: "now" }] };
+  const action = {
+    ...thread, ...fallback, id: "held", status: "held", manualReleaseRequired: true, kind: "turn", origin: "desktop",
+    createdAt: 20, updatedAt: 20, scheduledFor: 20,
+  };
+  const steer = vi.fn(async () => ({ ...thread, turnId: "stale", disposition: "held", scheduledAction: action, holdReason: "stale" }));
+  Object.assign(owner.desktop.backend, { steerTurn: steer });
+  await expect(backend.steerTurn(request)).rejects.toThrow();
+  expect(steer).not.toHaveBeenCalled();
+  for (const node of [owner, gateway]) node?.caps.push("scheduled_actions");
+  for (const viewer of [backend, openBackend()]) {
+    await expect(viewer.steerTurn(request)).resolves.toMatchObject({ disposition: "held", holdReason: "stale", scheduledAction: action });
+  }
+  expect(steer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fallback, expectedTurnId: "stale" }), "federation");
+  expect(owner.turnViewers.viewers({ ...thread, turnId: "stale" })).toEqual([]);
   expect(legacy).not.toHaveBeenCalled();
 });

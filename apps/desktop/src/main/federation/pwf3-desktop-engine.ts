@@ -1,3 +1,4 @@
+import { steerInputOutcome } from "./turn-input-viewers";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -64,7 +65,7 @@ interface Services extends Pick<DesktopServices, "admin" | "recents" | "navigati
   handoff(): Handoff | undefined;
   reviewedStart: ReviewedTodoWorkflow;
   backend: Pick<import("./federation-backend-bridge").FederationBackendOperations,
-    "setThreadPin" | "setThreadReaction" | "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
+    "steerTurn" | "setThreadPin" | "setThreadReaction" | "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
   reviews: typeof import("../thread-todos/thread-todo-operations").localThreadTodoOperations;
   questions: typeof import("../operator-requests/operator-request-runtime").localOperatorQuestionOperations;
   notices: typeof import("../scheduled-actions/agent-notification-operations").manageLocalAgentNotifications;
@@ -327,6 +328,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       terminals.ports.state(context.authenticatedOrigin, sessionId, lease);
     return createDesktopDomainDispatcher({
       ...ports, ...handlers, owner, capabilities,
+      admitSteer: (...args) => desktop.backend.steerTurn(...args),
       store: observe(desktop.store ?? createPwf3CommandReceiptStore()),
       allowExecutionOverrides(context, request) {
         if (!("typedInput" in request)) return false;
@@ -408,6 +410,12 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if ((request.tag === "turn.start" || request.tag === "turn.steer") && request.typedInput.mountCreatedThreads === false) return receipt;
         if (receipt.tag === "turn.start" || receipt.tag === "turn.steer" || receipt.tag === "turn.queue") {
           const { backend, threadId } = receipt.target;
+          if (receipt.tag === "turn.steer" && receipt.result && isAppServerBackendKind(backend)) {
+            if (receipt.result.disposition !== "held") {
+              desktop.turnViewers.accepted(context.authenticatedOrigin, { backend, threadId }, steerInputOutcome(receipt.result));
+            }
+            return receipt;
+          }
           const turnId = receipt.result && "turnId" in receipt.result && receipt.result.turnId;
           if (isAppServerBackendKind(backend)) {
             const viewer = context.authenticatedOrigin;
@@ -1321,6 +1329,21 @@ function composerSettings(request: Input<"startTurn">) {
   };
 }
 
+function steerRecovery(request: Input<"steerTurn">) {
+  if (!request.fallback) return { fallback: "none" as const };
+  const { displayText, turn } = request.fallback;
+  const { input, executionMode, approvalPolicy, sandbox, steerFallbackInputSource, messageOrigin, collaborationMode, ...settings } = turn;
+  if (executionMode === "full-access" || approvalPolicy || sandbox || messageOrigin || steerFallbackInputSource) {
+    throw new CommandError(E.ERR_SCOPE_DENIED);
+  }
+  const text = input.every(item => item.type === "text") ? input.map(item => item.text) : undefined;
+  if (!text && digest(input) !== digest(request.input)) throw new CommandError(E.ERR_INVALID_REQUEST);
+  const mode = composerSettings({ backend: request.backend, threadId: request.threadId, input, collaborationMode });
+  return { fallback: "queue" as const, followUp: omitUndefinedFields({
+    ...settings, ...mode, executionMode, displayText, text,
+  }) };
+}
+
 function nativeDurable({ request }: Durable, steer: boolean) {
   const [item] = request.input;
   return steer === ("expectedTurnId" in request)
@@ -1818,7 +1841,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const command: Dispatch = expectedTurnId === undefined
       ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(request as Input<"startTurn">), input: staged.input, queuePolicy: "queue" } }
       : { ...base, tag: "turn.steer", typedInput: {
-        input: staged.input, expectedTurnId, fallback: "none",
+        input: staged.input, expectedTurnId, ...steerRecovery(request as Input<"steerTurn">),
         ...("delivery" in request && request.delivery && request.delivery !== "new_turn" && { delivery: request.delivery }),
         ...(request.mountCreatedThreads === false && { mountCreatedThreads: false }),
       } };
@@ -1896,12 +1919,16 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   override async steerTurn(request: Input<"steerTurn">): ReturnType<Backend["steerTurn"]> {
     const client = this.native();
-    if (!client || request.fallback) {
-      return super.steerTurn(request);
-    }
+    if (!client) return super.steerTurn(request);
     const result = await this.submitInput(client, request, request.requestId, request.expectedTurnId);
     if (result.tag !== "turn.steer" || !result.result?.turnId) throw new Error("Steer was not confirmed.");
-    return { backend: request.backend, threadId: request.threadId, turnId: result.result.turnId };
+    const { action, ...decision } = result.result;
+    const target = { backend: request.backend, threadId: request.threadId };
+    if (action && !request.fallback) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    return { ...target, ...decision, ...(action && request.fallback && { scheduledAction: {
+      ...request.fallback, ...target, ...action, kind: "turn" as const, origin: "desktop" as const,
+      turn: { ...request.fallback.turn, steerFallbackInputSource: "federation" as const },
+    } }) };
   }
 
   override async interruptTurn(request: Input<"interruptTurn">) {

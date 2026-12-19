@@ -4,7 +4,7 @@ import {
 } from "./pwf3";
 import {
   array, bigint, bool, bytes, decodeValue, dictionary, encodeValue, enumeration as one,
-  integer, literal as lit, optional as opt, pair, refine, SchemaError, struct as row,
+  u53, integer, literal as lit, optional as opt, pair, refine, SchemaError, struct as row,
   tagged, text, u8, u16, u32, u64, union, type Infer, type Schema,
 } from "./pwf3-schema";
 
@@ -774,8 +774,23 @@ function buildCommands() {
     "thread.collapse": manage(threadKey, flag),
     "turn.start": submit(row({ threadId: id, backend: id, factoryAdmission: opt(lit(true)) }), turnInput, row({ turnId: id })),
     "turn.steer": submit(threadKey, row({
-      ...message, ...expected, fallback: one("none", "queue", "start"), delivery: opt(one("next", "now")), messageOrigin: opt(attribution), mountCreatedThreads: opt(lit(false)),
-    }), row({ turnId: id })),
+      ...message, ...expected, fallback: one("none", "queue", "start"), delivery: opt(one("next", "now")),
+      messageOrigin: opt(attribution), mountCreatedThreads: opt(lit(false)),
+      followUp: opt(row({
+        displayText: body, text: opt(array(body, 128)), executionMode: opt(one("default", "auto")),
+        model: opt(id), collaborationMode: opt(collaborationMode), clearDeveloperInstructions: opt(lit(true)),
+        serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool), reviewFix: opt(bool),
+      })),
+    }), row({
+      turnId: id, disposition: opt(one("held", "queued", "steered", "scheduled", "started")),
+      queueEntryId: opt(id), queueEntryCreatedAt: opt(u53), holdReason: opt(body), fallbackReason: opt(lit("native-review")),
+      // Retain scheduler identities and decisions without storing prompts or attachments in receipts.
+      action: opt(row({
+        id, status: one("held", "scheduled", "dispatching", "queued", "started", "cancelled", "failed"),
+        scheduledFor: u53, queueEntryId: opt(id), turnId: opt(id), errorMessage: opt(body),
+        manualReleaseRequired: opt(bool), holdCause: opt(lit("thread_lock")), createdAt: u53, updatedAt: u53,
+      })),
+    })),
     "turn.queue": submit(threadKey, row({ ...message, ...turnOptions }), row({ queueEntryId: id })),
     "turn.restart": operate(threadKey, row(expected)),
     "queue.edit": operate(threadKey, row({ ...queued, ...message })),
