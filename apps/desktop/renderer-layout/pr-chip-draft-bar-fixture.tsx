@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import "../src/renderer/src/styles/app.css";
 import { ComposerTiptapInput } from "../src/renderer/src/features/composer/ComposerTiptapInput";
+import { DataTooltipLayer } from "../src/renderer/src/lib/DataTooltipLayer";
 import { PrChip } from "../src/renderer/src/features/pr-status/PrChip";
 
 /**
@@ -74,12 +75,12 @@ const root = createRoot(document.getElementById("root")!);
 
 const preference = Promise.withResolvers<{ fallback: "squash" }>();
 const prChipDraftBar = {
-  renderOpenPullRequest(held: boolean) {
+  renderOpenPullRequest(held: boolean, subject = "Catalog validation ".repeat(12)) {
     const api = {
       readThreadPullRequestMerge: () => preference.promise,
       manageThreadDependencies: async () => ({
         dependencies: [],
-        mergeHolds: held ? [{ conditions: [{ when: "marked_done", subject: "Catalog validation ".repeat(12) }] }] : [],
+        mergeHolds: held ? [{ conditions: [{ when: "marked_done", subject }] }] : [],
       }),
       onAgentEvent: () => () => {},
     } as unknown as DesktopApi;
@@ -94,6 +95,7 @@ const prChipDraftBar = {
           merge={{ thread: { backend: "codex", threadId: "catalog" }, service: { api, merge: async () => false } }}
         />
         <p>Following message</p>
+        <DataTooltipLayer />
       </div>,
     ));
   },

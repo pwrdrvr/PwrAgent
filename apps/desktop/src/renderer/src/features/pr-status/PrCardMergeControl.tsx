@@ -13,7 +13,8 @@ import {
 import type { CompactStackMembership } from "@pwragent/shared/stacks/stack-status";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { CheckIcon, ChevronDownIcon, MergeIcon, MergeQueueIcon } from "../../icons";
-import type { TooltipKeep } from "../../lib/useViewportTooltip";
+import { isTooltipTextClipped } from "../../lib/DataTooltipLayer";
+import { useViewportTooltip, type TooltipKeep } from "../../lib/useViewportTooltip";
 import type { PrCardMerge } from "./pull-request-merge-context";
 import { usePullRequestMergeOffer } from "./usePullRequestMergeOffer";
 
@@ -70,11 +71,52 @@ export function pullRequestMergeCheckWarning(pr: PrSummary): string | undefined 
   return undefined;
 }
 
+function MergeReason({ reason, interactive }: { reason: string; interactive: boolean }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const { show, hide, tooltipNode } = useViewportTooltip({ className: "viewport-tooltip data-tooltip-layer" });
+  // Hover cards keep keyboard focus on their trigger. Reveal clipped text
+  // there too, including when a hold arrives after the trigger gained focus.
+  useEffect(() => {
+    const node = ref.current;
+    const card = node?.closest('[role="tooltip"]');
+    if (!node || !card || interactive) return;
+    const reveal = () => {
+      const trigger = document.activeElement;
+      if (trigger?.matches(":focus-visible")
+        && trigger.getAttribute("aria-describedby")?.split(/\s+/).includes(card.id)
+        && isTooltipTextClipped(node)) {
+        show(node, reason);
+      }
+    };
+    reveal();
+    document.addEventListener("focusin", reveal);
+    return () => {
+      document.removeEventListener("focusin", reveal);
+      hide();
+    };
+  }, [hide, interactive, reason, show]);
+  return (
+    <>
+      <span
+        ref={ref}
+        className="pr-status-card__merge-status pr-status-card__merge-reason tooltip-target"
+        data-tooltip={reason}
+        data-tooltip-clip
+        data-tooltip-if-clipped
+        tabIndex={interactive ? 0 : undefined}
+      >
+        {reason}
+      </span>
+      {tooltipNode}
+    </>
+  );
+}
+
 function unavailableReason(pr: PrSummary): string {
   const state = resolveLifecycleState(pr);
   if (state === "merged") return "Merged";
   if (state === "closed") return "Closed";
-  if (pr.viewerCanMerge === false) return "Read-only access";
+  if (pr.viewerCanMerge === false) return "No merge permission";
   if (pr.reviewState === "draft" || pr.state === "draft") return "Draft";
   if (pr.mergeState === "conflicting") return "Resolve conflicts first";
   if (pr.mergeQueue) return "Already queued";
@@ -216,7 +258,7 @@ export function PrCardMergeControl(props: PrCardMerge & {
       </span>
     );
   } else if (reason) {
-    control = <span className="pr-status-card__merge-status pr-status-card__merge-reason" title={reason}>{reason}</span>;
+    control = <MergeReason reason={reason} interactive={interactive} />;
   } else if (offer.kind === "queue") {
     const noun = offer.noun;
     control = (

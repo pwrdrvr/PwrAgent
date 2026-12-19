@@ -127,7 +127,7 @@ for (const held of [false, true]) {
     const chip = page.getByRole("button", { name: /Open ExampleOrg/ });
     await chip.focus();
     await chip.hover();
-    const card = page.getByRole("tooltip");
+    const card = page.locator(".pr-status-card");
     await expect(card.getByText("Copy URL")).toBeVisible();
     const measure = () => card.evaluate(async (element) => {
       await document.fonts.ready;
@@ -145,3 +145,32 @@ for (const held of [false, true]) {
     await expect(chip).toBeFocused();
   });
 }
+
+test("keyboard focus reveals a clipped merge hold without leaving the chip", async ({ page }) => {
+  await page.goto("/pr-chip-draft-bar.html");
+  await page.evaluate(() => window.prChipDraftBar.renderOpenPullRequest(true));
+  await page.keyboard.press("Tab");
+  const chip = page.getByRole("button", { name: /Open ExampleOrg/ });
+  await expect(chip).toBeFocused();
+  await page.evaluate(() => window.prChipDraftBar.finishLookup());
+  const reason = page.locator(".pr-status-card__merge-reason");
+  await expect(reason).toBeVisible();
+  expect(await reason.evaluate((node) => node.scrollWidth > node.clientWidth)).toBe(true);
+  const tooltip = page.locator(".viewport-tooltip");
+  await expect(tooltip).toHaveText((await reason.innerText()).trim());
+  await expect(chip).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(tooltip).toHaveCount(0);
+});
+
+test("a reason that fits does not repeat in a tooltip", async ({ page }) => {
+  await page.goto("/pr-chip-draft-bar.html");
+  await page.evaluate(() => window.prChipDraftBar.renderOpenPullRequest(true, "CI"));
+  await page.keyboard.press("Tab");
+  await page.evaluate(() => window.prChipDraftBar.finishLookup());
+  const reason = page.getByText("Merge waits for CI", { exact: true });
+  await expect(reason).toBeVisible();
+  await expect(reason).not.toHaveAttribute("title");
+  await reason.hover();
+  await expect(page.locator(".viewport-tooltip")).toHaveCount(0);
+});
