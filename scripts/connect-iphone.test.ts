@@ -151,6 +151,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     },
   }, { hostname: "gateway.example.com", verify: async (_, token) => token === "edge-assertion" });
   // The read-only computer has the same backend and thread id.
+  const updatedAt = Date.now();
   const second = new ConnectReads({
     canonicalReview: async pr => pr,
     ownerName: () => "Office",
@@ -160,14 +161,18 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     }),
     index: async () => ({
       threads: [
-        { id: "a", title: "Verify the checkout", source: "codex", updatedAt: Date.now(), inbox: { inInbox: true },
+        { id: "a", title: "Verify the checkout", source: "codex", updatedAt, inbox: { inInbox: true },
           checkoutProject: { label: "Workspace", key: "workspace" },
           prs: [{ provider: "gitlab.example.com", org: "mobile", repo: "ios", number: 16, title: "Refine checkout",
             url: "https://gitlab.example.com/mobile/ios/-/merge_requests/16",
             changedFiles: 3, additions: 43, deletions: 6, commitCount: 2, headSha: "1234567890abcdef".repeat(2) + "12345678",
             baseRefName: "main", headRefName: "checkout", state: "passing" }] },
         { id: "b", title: "Run the integration suite", source: "claude", threadStatus: "active",
-          inbox: { inInbox: false }, updatedAt: Date.now(), summary: "The first 12 tests passed." },
+          inbox: { inInbox: false }, updatedAt, summary: "The first 12 tests passed." },
+        // Recent threads give Office a second page outside Attention.
+        ...Array.from({ length: 49 }, (_, i) => ({
+          id: "recent-" + i, source: "codex" as const, title: "Recent thread " + i, updatedAt,
+        })),
       ],
       approvalRequestThreadKeys: new Set([buildThreadIdentityKey("codex", "a")]),
     }),
@@ -264,6 +269,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       const event = request.url.slice(6);
       // Keep the review on screen until simctl has captured it.
       if (event === "review") capture("review");
+      if (event === "activity") second.invalidate();
+      if (event === "paged") capture("paged");
       if (event === "switch-owner") {
         void rotationStarted.promise.then(() => socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
         return;
@@ -404,7 +411,9 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
             paired = true;
             const gate = new RealSocket("${endpoint}/test/switch-owner");
             gate.onclose = () => window.pairPhone("pwragent-mobile://pair?${secondParams}");
-            q("#refresh").click();
+            // Opening a thread starts a new connection. Dashboard refresh
+            // now keeps the authenticated socket and cannot trigger rotation.
+            q(".thread").click();
             return;
           }
           const rows = [...document.querySelectorAll(".thread")];
@@ -413,7 +422,34 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           const studio = rows.find(row => row.textContent.includes("Studio"));
           if (!studio || !office) return notify("error/owner-collision");
           if (!window.dashboardSeen) { window.dashboardSeen = true; notify("dashboard"); return; }
-          if (!reviewed) { q("#tabs button:nth-child(3)").click(); return; }
+          if (!window.paging) {
+            window.paging = true;
+            q("#main > button:last-child").click();
+            return;
+          }
+          if (!window.invalidated) {
+            if (q("#main").textContent.includes("Loading") || q("#main").textContent.includes("More threads")) return;
+            window.invalidated = true;
+            notify("activity");
+            return;
+          }
+          if (!window.refreshed) {
+            const recover = q(".recovery button");
+            if (!recover) return;
+            if (!q("#main").textContent.includes("Office has new activity")
+              || q("#status").textContent !== "2 computers live"
+              || recover.getBoundingClientRect().height < 44) return notify("error/freshness");
+            capturing = true;
+            const gate = new RealSocket("${endpoint}/test/paged");
+            gate.onclose = () => { window.refreshed = true; capturing = false; recover.click(); };
+            return;
+          }
+          if (!reviewed) {
+            if (q(".recovery button:disabled")) return;
+            if (q(".recovery") || q("#main").textContent.includes("More threads")) return notify("error/range");
+            q("#tabs button:nth-child(3)").click();
+            return;
+          }
           (readOnly ? studio : office).click();
         }
         if (!readOnly && q("article")?.textContent.includes("Read-only office")) {

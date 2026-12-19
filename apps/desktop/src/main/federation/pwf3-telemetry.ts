@@ -81,10 +81,27 @@ const observer: FrameObserver = {
   },
 };
 
-export function observePwf3Session(session: Session) {
+export function observePwf3Session(session: Session, extraObserver?: FrameObserver) {
   for (const id of Object.values(Pwf3ProfileId)) {
     const version = session.profiles?.get(id);
     if (version) add(counts.profiles, id + "/" + (version === 1 ? "1" : "other"));
   }
-  session.observeFrames?.(observer);
+  if (!extraObserver) {
+    session.observeFrames?.(observer);
+    return;
+  }
+  session.observeFrames?.({
+    selected(method, routed) {
+      observer.selected(method, routed);
+      extraObserver.selected(method, routed);
+    },
+    sent(lane, frameType, size, method, meta) {
+      observer.sent(lane, frameType, size, method, meta);
+      extraObserver.sent(lane, frameType, size, method, meta);
+    },
+    received(lane, frameType, size, error, meta) {
+      observer.received(lane, frameType, size, error, meta);
+      extraObserver.received(lane, frameType, size, error, meta);
+    },
+  });
 }

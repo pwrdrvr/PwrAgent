@@ -6,7 +6,7 @@ import { registeredProjection, type CollectionRoute, type RelayRead } from "@pwr
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
 import { resize, tcpClose, tcpOpen, writeRealtime } from "@pwragent/federation/pwf3-streams/realtime-io";
-import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import type { FrameObserver, Session } from "@pwragent/federation/pwf3-transport/session";
 import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
 import type { FederationCapability, FederationPeerSummary } from "@pwragent/shared/contracts/federation";
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
@@ -38,6 +38,7 @@ interface Host extends NativeHost {
   dependencies: (peer: string, thread: Parameters<AuthorizedInventory["dependencies"]>[0]) => Promise<readonly ThreadDependency[]>;
   connected(connection: FederationGatewayConnection): void;
   disconnected(connection: FederationGatewayConnection): void;
+  observePwf3Session?(session: Session, direction: "incoming" | "outgoing"): FrameObserver | undefined;
   directory(peer: string): FederationPeerSummary[];
   callbacks(peer: string): Callbacks;
   permissions(): { remoteShells: boolean; portForwarding: boolean; filePush: boolean };
@@ -385,7 +386,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     // A new SAS/CPace pin has no authenticated legacy capability list. Keep
     // it out of the router, including all implicit relay and mutation rights.
     if ((callbacks && !capabilities) || session.signal.aborted) throw new Error("No authenticated application grant");
-    observePwf3Session(session);
+    observePwf3Session(session, host.observePwf3Session?.(session, callbacks ? "outgoing" : "incoming"));
     const link = new EnvelopeLink(session, capabilities ?? [], callbacks ?? host.callbacks(peer),
       capabilities && host.resourceCheckoutProtocol(peer, !!callbacks), host.routing?.local);
     const inventory = () => capabilities ? host.directory(peer).map(entry) : [];
