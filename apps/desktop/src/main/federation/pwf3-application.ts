@@ -404,7 +404,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       byPeer.set(peer, session);
       old?.close();
     }
-    const connection = callbacks || !capabilities ? undefined : { ...link.client, peerId: peer };
+    const client = { ...link.client, wireVersion: 3 as const };
+    const connection = callbacks || !capabilities ? undefined : { ...client, peerId: peer };
     session.signal.addEventListener("abort", () => {
       const state = sessions.get(session);
       for (const receiver of state?.receivers.values() ?? []) receiver.close();
@@ -420,7 +421,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       link.client.startReceiving();
     }
     for (const row of inventory()) directory.change(row);
-    return link.client;
+    return client;
   }
 
   async function connectTcp(peer: string, leaseId: string, port: number,

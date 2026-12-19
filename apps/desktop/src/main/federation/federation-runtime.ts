@@ -7220,6 +7220,7 @@ export class DesktopFederationRuntime {
     this.router?.registerConnection({
       peerId: gatewayInstanceId,
       capabilities: client.capabilities,
+      wireVersion: client.wireVersion,
       streamBarrier: client.streamBarrier,
       pwf3ThreadFiles: client.pwf3ThreadFiles,
       peerDirectoryPaging: client.peerDirectoryPaging,
@@ -7641,6 +7642,7 @@ export class DesktopFederationRuntime {
       peerId: connection.peerId,
       capabilities: connection.capabilities,
       relaySupported: connection.relaySupported ?? connection.capabilities.includes("gateway_relay"),
+      wireVersion: connection.wireVersion,
       streamBarrier: connection.streamBarrier,
       pwf3ThreadFiles: connection.pwf3ThreadFiles,
       peerDirectoryPaging: connection.peerDirectoryPaging,
@@ -8664,6 +8666,8 @@ export class DesktopFederationRuntime {
       // unless this instance holds its own direct connection or an independent
       // live route to that peer.
       const direct = Boolean(this.router?.getConnection(peer.id));
+      const via = direct ? peer.id : this.remotePeerRoutes.get(peer.id);
+      if (via && this.router?.getConnection(recipientPeerId) && !this.router.sameWireVersion(recipientPeerId, via)) continue;
       if (!direct && this.remotePeerRoutes.get(peer.id) === recipientPeerId) continue;
       if (!direct && this.remotePeerSources.get(peer.id) === recipientPeerId) continue;
       if (
@@ -10251,6 +10255,7 @@ export class DesktopFederationRuntime {
       }),
     );
     if (!subscription?.eventClasses.has(eventClass)) return false;
+    if (!this.router?.sameWireVersion(sourcePeerId, subscription.viaPeerId)) return false;
     if (envelope.kind === "notification"
       && envelope.method === FEDERATION_BACKEND_EVENT_METHOD
       && eventClass !== "star_map") {
@@ -10350,6 +10355,9 @@ export class DesktopFederationRuntime {
     subscription: RelayedEventSubscription,
     desired: DesiredEventSubscription,
   ): void {
+    const target = subscription.sourceInstanceId;
+    const hop = this.router?.getConnection(target) ? target : this.nextHopPeerId(target);
+    if (!hop || !this.router?.sameWireVersion(subscription.viaPeerId, hop)) return;
     const supportsSelection = this.remotePeerSupportsThreadSelection(subscription.sourceInstanceId);
     const eventClassSelections = eventClassSelectionsForWire(desired, supportsSelection);
     try {

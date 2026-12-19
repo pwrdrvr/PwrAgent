@@ -172,13 +172,14 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
     A: new URL((await state("A")).listenUrl!).port,
     C: new URL((await state("C")).listenUrl!).port,
   };
-  async function converges(phase: string) {
+  async function converges(phase: string, standaloneEdge = false) {
     await wait(async () => {
       for (const name of names) {
         const { peers, direct, outbound, upstream: currentUpstream } = await state(name);
         expect(outbound).toEqual([]);
         expect(peers.filter(peer => peer.status === "connected").map(peer => names.find(other => ids[other] === peer.instanceId)).sort(), `${phase}: ${name}`)
-          .toEqual(names.filter(other => other !== name));
+          .toEqual(names.filter(other => other !== name && (!standaloneEdge
+            || name === "C" || other === "C" || (name !== "D" && other !== "D"))));
         const adjacent = { A: [ids.B, ids.C], B: [ids.A], C: [ids.A, ids.D], D: [ids.C] };
         expect(Object.keys(direct).sort(), name).toEqual(adjacent[name].sort());
         expect(currentUpstream, name).toBe(name === "A" ? undefined : ids[upstream[name]]);
@@ -652,7 +653,14 @@ topologyTest("keeps the paired four-node topology on PWF3 through migration, pro
 
   const beforeRollback = (await state("C")).paths.length;
   await replace("D", undefined, "force_legacy");
-  await converges("explicit rollback");
+  // C can serve both listeners. D can still use C on /, and B reaches C
+  // via A on v3. Neither side can relay through C across the two protocols.
+  await converges("explicit rollback", true);
+  for (const viewer of ["D", "B"] as const) {
+    await expect(backend(viewer, "C", "getProjectPage", {})).resolves.toHaveProperty("directories");
+  }
+  await expect(backend("D", "A", "getTurnRequest", receiptKey)).rejects.toThrow();
+  await expect(backend("B", "D", "getProjectPage", {})).rejects.toThrow();
   expect((await state("D")).pwf3).toBeUndefined();
   expect((await state("C")).paths.slice(beforeRollback)).toEqual(["/"]);
   await replace("D", undefined, "auto");

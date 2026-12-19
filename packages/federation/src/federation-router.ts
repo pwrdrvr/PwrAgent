@@ -27,6 +27,8 @@ export function carriesThreadFiles(envelope: FederationProtocolEnvelope): boolea
 const threadFilesDenied = "Thread files require PWF3 THREADS_CORE v2 and blob write on every hop.";
 
 export type FederationRouterConnection = {
+  /** Local carrier identity. A standalone listener defaults to version 1. */
+  wireVersion?: 1 | 3;
   /** Set by the authenticated session, never by advertised peer metadata. */
   pwf3ThreadFiles?: () => boolean;
   streamBarrier?: boolean;
@@ -132,6 +134,12 @@ export class FederationRouter {
 
   getConnection(peerId: FederationInstanceId): FederationRouterConnection | undefined {
     return this.connections.get(peerId);
+  }
+
+  sameWireVersion(source: FederationInstanceId, destination: FederationInstanceId): boolean {
+    const from = this.connections.get(source);
+    const to = this.connections.get(destination);
+    return !!from && !!to && (from.wireVersion ?? 1) === (to.wireVersion ?? 1);
   }
 
   listConnections(): FederationRouterConnection[] {
@@ -534,6 +542,14 @@ export class FederationRouter {
       };
     }
 
+    if (params.sourcePeerId && !this.sameWireVersion(params.sourcePeerId, target.peerId)) {
+      const failure = this.errorEnvelope(params.envelope, {
+        code: "protocol_mismatch",
+        message: "Federation forwarding requires the same protocol on both hops.",
+      });
+      this.replyToSource(params, failure);
+      return { status: "rejected", code: failure.error.code, message: failure.error.message };
+    }
     if (carriesThreadFiles(params.envelope) && !target.pwf3ThreadFiles?.()) return this.refuseThreadFiles(params);
     const relayed = { ...params.envelope, hopCount: hopCount + 1 };
     if (relayed.kind === "blob_chunk" && target.streamBarrier && params.forwardBlob) {
