@@ -159,18 +159,20 @@ describe("named Codex model providers in the composer", () => {
     expect(mathos.getAttribute("aria-description")).toContain("Runs on Codex · 301 models");
     const unavailable = openUnavailableProviders();
     expect(composerDropdownOptionLabels(unavailable)).toEqual(["Refuseless", "Acme Lab", "Flint"]);
-    expect(within(unavailable).getByRole("option", { name: /Refuseless/ }))
-      .toHaveTextContent("Runs on Codex · 1 model · catalog unavailable");
+    // So is why an unavailable one cannot run.
+    const refuseless = within(unavailable).getByRole("option", { name: /Refuseless/ });
+    expect(refuseless).not.toHaveTextContent("catalog unavailable");
+    expect(refuseless.getAttribute("aria-description"))
+      .toContain("Runs on Codex · 1 model · catalog unavailable");
     const acme = within(unavailable).getByRole("option", { name: /Acme Lab/ });
-    expect(acme).toHaveTextContent("No models. Catalog unavailable: HTTP 401");
+    expect(acme.getAttribute("aria-description")).toContain("No models. Catalog unavailable: HTTP 401");
     expect(acme).toHaveAttribute("aria-disabled", "true");
-    // A stopped local server is offline, not an error: the reason waits in the tooltip.
+    // A stopped local server is offline, not an error.
     const flint = within(unavailable).getByRole("option", { name: /Flint/ });
-    expect(flint).toHaveTextContent("Runs on Codex · offline");
-    expect(flint).not.toHaveTextContent("fetch failed");
+    expect(flint).toHaveTextContent(/^Flint$/);
     expect(flint).toHaveAttribute("aria-disabled", "true");
     expect(flint).toHaveAttribute("aria-description",
-      "Flint did not answer (fetch failed). Start it, or list a model in Settings.");
+      "Runs on Codex · offline. Flint did not answer (fetch failed). Start it, or list a model in Settings.");
   });
 
   it("starts a MathOS thread on Codex with a MathOS model, and offers MathOS's whole catalog alone", async () => {

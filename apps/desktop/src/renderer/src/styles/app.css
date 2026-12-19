@@ -66677,6 +66677,40 @@ button.composer__subthread-source-parent:hover {
   transform: rotate(90deg);
 }
 
+/* The rail is 132px: a provider's name stays on one line and, cut short,
+   leads its tooltip. A wrapped name broke mid-word ("Unavailabl / e"). */
+.model-settings__rail .model-settings__option-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Unavailable heads the providers that cannot run now, in the rail's
+   PROVIDER heading type, so it fits the rail and is not read as a provider. */
+.model-settings__disclosure--heading {
+  min-height: 26px;
+  padding: 6px 10px 3px;
+  gap: 6px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.model-settings__disclosure--heading:hover {
+  color: var(--text-secondary);
+}
+
+.model-settings__disclosure--heading .model-settings__disclosure-mark {
+  margin-left: 0;
+}
+
+[data-model-settings-list="provider-unavailable"] .model-settings__option:not([aria-selected="true"]) {
+  color: var(--text-muted);
+}
+
 .model-settings__check {
   display: inline-grid;
   width: 14px;

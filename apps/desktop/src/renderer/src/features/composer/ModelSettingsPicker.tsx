@@ -903,8 +903,27 @@ function ChoiceOption(props: {
   onPick: (value: string) => void;
   /** Called for every click, the chosen row's included. */
   onActivate?: () => void;
+  /** One line, cut with an ellipsis; a cut name leads the tooltip. */
+  clip?: boolean;
 }) {
   const descriptionId = useId();
+  const labelRef = useRef<HTMLSpanElement>(null);
+  const [clipped, setClipped] = useState(false);
+  const clip = Boolean(props.clip);
+  useLayoutEffect(() => {
+    const label = labelRef.current;
+    if (!clip || !label) return;
+    let live = true;
+    const measure = () => {
+      if (live) setClipped(label.scrollWidth > label.clientWidth);
+    };
+    measure();
+    // A name measured in the fallback font can be cut in the real one.
+    void document.fonts?.ready.then(measure);
+    return () => {
+      live = false;
+    };
+  }, [clip, props.choice.label]);
   const pair = props.choice.contextPair;
   if (pair) {
     const isSelected = props.selectedValue === pair.standardValue || props.selectedValue === pair.oneMillionValue;
@@ -964,14 +983,17 @@ function ChoiceOption(props: {
     );
   }
   const selected = props.choice.value === props.selectedValue;
+  const tooltip = clipped
+    ? [props.choice.label, props.choice.tooltip].filter(Boolean).join(" — ")
+    : props.choice.tooltip;
   return (
     <button
       aria-describedby={props.choice.description ? descriptionId : undefined}
       aria-description={props.choice.tooltip}
       aria-disabled={props.choice.disabled ? true : undefined}
       aria-selected={selected}
-      className={`model-settings__option${props.choice.tooltip ? " tooltip-target" : ""}`}
-      data-tooltip={props.choice.tooltip}
+      className={`model-settings__option${tooltip ? " tooltip-target" : ""}`}
+      data-tooltip={tooltip}
       role="option"
       tabIndex={props.choice.value === props.tabbableValue ? 0 : -1}
       type="button"
@@ -991,7 +1013,7 @@ function ChoiceOption(props: {
         {selected ? <CheckIcon size={12} /> : null}
       </span>
       <span className="model-settings__option-body">
-        <span className="model-settings__option-label">{props.choice.label}</span>
+        <span className="model-settings__option-label" ref={labelRef}>{props.choice.label}</span>
         {props.choice.description ? (
           <span aria-hidden="true" className="model-settings__option-description" id={descriptionId}>
             {props.choice.description}
@@ -1014,6 +1036,8 @@ function ChoiceListbox(props: {
   value: string;
   onPick: (value: string) => void;
   onActivate?: () => void;
+  /** Each row is one line, cut with an ellipsis. */
+  clip?: boolean;
 }) {
   const all = props.groups.flatMap((group) => group.choices);
   const tabbableValue = all.some((choice) => choiceMatchesValue(choice, props.value))
@@ -1027,6 +1051,7 @@ function ChoiceListbox(props: {
       tabbableValue={tabbableValue}
       onPick={props.onPick}
       {...(props.onActivate ? { onActivate: props.onActivate } : {})}
+      {...(props.clip ? { clip: true } : {})}
     />
   ));
   return (
@@ -1052,7 +1077,14 @@ function ChoiceListbox(props: {
 }
 
 /** A row that shows more rows in place: Other models, Unavailable providers. */
-function Disclosure(props: { label: string; hint?: ReactNode; children: ReactNode; startOpen?: boolean }) {
+function Disclosure(props: {
+  label: string;
+  hint?: ReactNode;
+  children: ReactNode;
+  startOpen?: boolean;
+  /** Drawn as a section heading over its rows, not as one of them. */
+  heading?: boolean;
+}) {
   const [expanded, setExpanded] = useState(Boolean(props.startOpen));
   useEffect(() => {
     if (props.startOpen) setExpanded(true);
@@ -1061,11 +1093,11 @@ function Disclosure(props: { label: string; hint?: ReactNode; children: ReactNod
     <>
       <button
         aria-expanded={expanded}
-        className="model-settings__disclosure"
+        className={`model-settings__disclosure${props.heading ? " model-settings__disclosure--heading" : ""}`}
         type="button"
         onClick={() => setExpanded(!expanded)}
       >
-        <span aria-hidden="true" className="model-settings__check" />
+        {props.heading ? null : <span aria-hidden="true" className="model-settings__check" />}
         <span className="model-settings__option-label">{props.label}</span>
         {props.hint}
         <span aria-hidden="true" className={`model-settings__disclosure-mark${expanded ? " is-open" : ""}`}>
@@ -1088,13 +1120,14 @@ function ProviderRail({ choices, recent, searching, onActivate }: {
 }) {
   const unavailable = choices.unavailable ?? [];
   const unavailableLabel = choices.unavailableLabel ?? "Unavailable";
-  // The rail is narrow: a provider's details ("Runs on Codex · 9 models")
-  // are its tooltip, not a second line.
-  const options = choices.options.map((choice) => choice.description ? {
+  // The rail is narrow: a provider's details ("Runs on Codex · 9 models",
+  // or why it cannot run) are its tooltip, not a second line.
+  const toRailChoice = (choice: ModelSettingsChoice): ModelSettingsChoice => choice.description ? {
     ...choice,
     description: undefined,
     tooltip: [choice.description, choice.tooltip].filter(Boolean).join(". "),
-  } : choice);
+  } : choice;
+  const options = choices.options.map(toRailChoice);
   return (
     <div className={`model-settings__rail${recent?.active || searching ? " model-settings__rail--recent" : ""}`}>
       {recent ? (
@@ -1115,6 +1148,7 @@ function ProviderRail({ choices, recent, searching, onActivate }: {
       ) : null}
       {recent ? null : <div aria-hidden="true" className="model-settings__label">Provider</div>}
       <ChoiceListbox
+        clip
         groups={[{ choices: options }]}
         label="Provider"
         list="provider"
@@ -1126,12 +1160,15 @@ function ProviderRail({ choices, recent, searching, onActivate }: {
         <>
           <div aria-hidden="true" className="model-settings__separator" />
           <Disclosure
+            heading
             label={unavailableLabel}
             startOpen={unavailable.some((choice) => choice.value === choices.value)}
           >
             <ChoiceListbox
-              groups={[{ choices: unavailable }]}
+              clip
+              groups={[{ choices: unavailable.map(toRailChoice) }]}
               label={`Provider: ${unavailableLabel}`}
+              list="provider-unavailable"
               value={choices.value}
               onActivate={onActivate}
               onPick={choices.onChange}

@@ -52,6 +52,8 @@ export type WorkbenchConfig = {
    */
   launchpadOnly?: boolean;
   daybreakCatalog?: boolean | "alias" | "locked";
+  /** Codex model providers, one with a long name and two that cannot run. */
+  namedProviders?: boolean;
   composerReviewOpen?: boolean;
   composerMcpPanelOpen?: boolean;
   composerDictationEnabled?: boolean;
@@ -151,6 +153,28 @@ const DAYBREAK_BACKEND: BackendSummary = {
     })),
   },
 };
+
+const NAMED_PROVIDERS_BACKEND = {
+  ...CODEX_BACKEND,
+  launchpadOptions: {
+    ...CODEX_BACKEND.launchpadOptions,
+    models: [
+      ...CODEX_BACKEND.launchpadOptions!.models!,
+      {
+        id: "@workstation/qwen3-coder",
+        label: "qwen3-coder",
+        providerId: "workstation",
+        providerLabel: "Workstation llama.cpp Qwen3 Coder",
+        supportsReasoning: false,
+      },
+    ],
+  },
+  codexModelProviders: [
+    { id: "workstation", name: "Workstation llama.cpp Qwen3 Coder", status: "ready", listedCount: 1 },
+    { id: "flint", name: "Flint", status: "unavailable", listedCount: 0, error: "fetch failed" },
+    { id: "lab", name: "Lab Inference Cluster East", status: "unavailable", listedCount: 0, error: "HTTP 401" },
+  ],
+} as BackendSummary;
 
 const LOCKED_DAYBREAK_BACKEND: BackendSummary = {
   ...DAYBREAK_BACKEND,
@@ -577,7 +601,8 @@ function WorkbenchApp({
       }
     : { [defaultSelectedKey]: true };
   const codexBackend = config.daybreakCatalog === "locked" ? LOCKED_DAYBREAK_BACKEND
-    : config.daybreakCatalog ? DAYBREAK_BACKEND : CODEX_BACKEND;
+    : config.daybreakCatalog ? DAYBREAK_BACKEND
+    : config.namedProviders ? NAMED_PROVIDERS_BACKEND : CODEX_BACKEND;
   const [launchpad, setLaunchpad] = useState<NavigationLaunchpadDraft>({
     directoryKey: directories[0]!.key,
     directoryKind: "directory",

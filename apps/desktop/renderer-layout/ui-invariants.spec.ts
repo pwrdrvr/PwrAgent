@@ -90,6 +90,49 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
     }
   });
 
+  test("the provider rail keeps every name on one line and names a cut one in its tooltip", async ({ page }) => {
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+    for (const theme of ["dark", "light"] as const) {
+      await page.setViewportSize({ width: 900, height: 760 });
+      await page.evaluate((theme) => window.uiInvariantsWorkbench!.mount({
+        theme, composerMode: "launchpad", namedProviders: true, sidebarHidden: true,
+      }), theme);
+      await page.getByTestId("composer-model-settings").click();
+      const panel = page.getByTestId("composer-model-settings-panel");
+      const rail = panel.locator(".model-settings__rail");
+      await rail.getByRole("button", { name: "Unavailable" }).click();
+      await expect(rail.getByRole("listbox", { name: "Provider: Unavailable" })).toBeVisible();
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      const rows = await rail.locator(".model-settings__option, .model-settings__disclosure").evaluateAll((nodes) =>
+        nodes.map((node) => {
+          const label = node.querySelector<HTMLElement>(".model-settings__option-label")!;
+          const lineHeight = parseFloat(getComputedStyle(label).lineHeight);
+          return {
+            name: label.textContent,
+            lines: Math.round(label.getBoundingClientRect().height / lineHeight),
+            cut: label.scrollWidth > label.clientWidth,
+            tooltip: node.getAttribute("data-tooltip"),
+          };
+        }));
+      expect(rows.map((row) => row.name)).toEqual([
+        "OpenAI", "Workstation llama.cpp Qwen3 Coder", "Claude", "Unavailable", "Flint", "Lab Inference Cluster East",
+      ]);
+      // A wrapped name broke mid-word: "Unavailabl" over "e".
+      for (const row of rows) expect(row, row.name ?? "").toMatchObject({ lines: 1 });
+      expect(rows.find((row) => row.name === "Unavailable")).toMatchObject({ cut: false });
+      for (const row of rows.filter((row) => row.cut)) {
+        expect(row.tooltip, row.name ?? "").toMatch(new RegExp(`^${row.name} — `));
+      }
+      expect(rows.filter((row) => row.cut).map((row) => row.name)).toContain("Workstation llama.cpp Qwen3 Coder");
+      // A name shown whole is not repeated in its tooltip.
+      expect(rows.find((row) => row.name === "Flint")!.tooltip).not.toMatch(/^Flint/);
+      const axe = await runAxeAudit(page, ".model-settings__panel");
+      expect(axe.violations.map((v) => v.id)).toEqual([]);
+      await page.keyboard.press("Escape");
+    }
+  });
+
   test("Daybreak stays hidden without enrollment and retired models have neutral guidance", async ({ page }) => {
     await page.goto("/ui-invariants-workbench.html");
     await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
