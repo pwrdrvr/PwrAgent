@@ -79,8 +79,10 @@ export function registeredProjection(request: CollectionRead) {
   const { collection_id: id, scope_params: scope } = request;
   if (!(scope instanceof Map)) return false;
   return (id === Id.PEER_DIRECTORY && scope.get(1) === "visible")
+    || (id === Id.PROJECT_DIRS && scope.get(1) === "roots")
     || (id === Id.THREAD_LIST && (scope.get(1) === "lens" || scope.get(1) === "exact"))
-    || (id === Id.THREAD_QUEUE && scope.get(1) instanceof Map);
+    || (id === Id.THREAD_QUEUE && scope.get(1) instanceof Map)
+    || ((id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.SCHEDULED_ACTIONS) && scope.get(1) === "thread");
 }
 
 // One client per session. The composition root shares the ID allocator with other RPC clients.

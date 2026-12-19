@@ -91,7 +91,10 @@ export class DescribeRpc {
     } catch (error) {
       const code = error instanceof Error && "code" in error && typeof error.code === "number"
         && Object.hasOwn(wireRetryable, error.code) ? error.code as E : undefined;
-      result = failure(code ?? (error instanceof SchemaError || error instanceof RangeError ? E.ERR_INVALID_REQUEST : E.ERR_INTERNAL));
+      const errCode = code ?? (error instanceof SchemaError || error instanceof RangeError ? E.ERR_INVALID_REQUEST : E.ERR_INTERNAL);
+      result = error instanceof SchemaError
+        ? { ok: false, error: { code: errCode, retryable: wireRetryable[errCode], message: error.message.slice(0, 200) } }
+        : failure(errCode);
     }
     if (!signal.aborted) {
       this.session.send({ lane: 2, streamId: frame.streamId, flags: 0, frameType: result.ok ? 2 : 3,

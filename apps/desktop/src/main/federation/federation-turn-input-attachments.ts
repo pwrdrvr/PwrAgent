@@ -1,3 +1,5 @@
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { reconnectUpload } from "./pwf3-resource-rpc";
 import { createInboxDirectory, steerFileTransfer, THREAD_FILE_MIME, verifiedThreadFilePrompt } from "../app-server/thread-file-delivery";
 import { normalizeFederationImageFile } from "./federation-image-normalization";
 import { createHash, randomUUID } from "node:crypto";
@@ -788,8 +790,10 @@ export async function prepareDesktopTurnInput(
     input: text.join("\n"),
     fingerprints: batch.map(({ meta }) => [meta.purpose, meta.name, meta.mediaType, meta.digest.toString("hex")]),
     async upload(rpc: Pick<import("./pwf3-resource-rpc").ResourceRpc, "prepare" | "upload" | "commit" | "status" | "releaseUpload">,
-      owner: string, thread: import("@pwragent/shared/contracts/pwf3-registry").ThreadKey | string) {
+      owner: string, thread: import("@pwragent/shared/contracts/pwf3-registry").ThreadKey | string,
+      options?: { reconnect?: (signal: AbortSignal) => Promise<void> }) {
       const refs = [];
+      let reconnected = false;
       try {
         // Keep every reservation abortable until the final upload succeeds.
         for (const { bytes, meta } of batch) {
@@ -801,12 +805,18 @@ export async function prepareDesktopTurnInput(
           if (ref.name !== meta.name || ref.mediaType !== meta.mediaType) throw new Error("Attachment identity changed.");
           await rpc.upload(ref, bytes, 0, signal);
         }
-        for (const ref of refs) {
+        for (let i = 0; i < refs.length; i++) {
+          const ref = refs[i]!;
           const saved = await rpc.commit(ref, signal).catch(async error => {
             // A response can disappear after the owner has verified this
             // exact reference. Never repeat a commit on ambiguous delivery.
             signal.throwIfAborted();
-            const status = await rpc.status(ref, signal).catch(() => undefined);
+            const disconnected = error instanceof Error && "code" in error && error.code === E.ERR_PEER_DISCONNECTED;
+            let status = disconnected && options?.reconnect ? undefined : await rpc.status(ref, signal).catch(() => undefined);
+            if (!status && disconnected && options?.reconnect) {
+              status = await reconnectUpload(rpc, ref, { progress() {}, reconnect: options.reconnect }, signal);
+              reconnected = true;
+            }
             if (status?.state !== "committed" || status.verifiedOffset !== ref.length) throw error;
             return ref;
           });
@@ -814,6 +824,17 @@ export async function prepareDesktopTurnInput(
             || saved.length !== ref.length || saved.name !== ref.name || saved.mediaType !== ref.mediaType
             || saved.lifetime !== ref.lifetime || !Buffer.from(saved.digest).equals(ref.digest)) {
             throw new Error("Attachment verification failed.");
+          }
+        }
+        // After a reconnect during commit recovery, rebind every earlier
+        // committed ref in the batch onto the live authenticated session.
+        if (reconnected) {
+          for (const ref of refs) {
+            signal.throwIfAborted();
+            const status = await rpc.status(ref, signal);
+            if (status.state !== "committed" || status.verifiedOffset !== ref.length) {
+              throw new Error("Attachment batch state lost across reconnect.");
+            }
           }
         }
         return refs;

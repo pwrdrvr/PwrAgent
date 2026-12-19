@@ -20,7 +20,7 @@ import { resetPwf3Telemetry } from "../../federation/pwf3-telemetry";
 type Host = Parameters<typeof bindDesktopEngine>[2];
 const thread = { backend: "codex", threadId: "t" } as const;
 export async function network(routed: boolean, queued = false, factoryGrant?: boolean,
-  observe?: (receiver: string, sender: string, frame: Pwf3Frame) => void) {
+  observe?: (receiver: string, sender: string, frame: Pwf3Frame) => void, peerAdmin = false) {
   const root = mkdtempSync(join(tmpdir(), "pwf3-engine-"));
   const db = StateDb.open(join(root, "db"));
   attachSqliteWriteMetrics({ db: db.raw, dbPath: db.raw.name });
@@ -43,10 +43,16 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const { privateKey } = generateKeyPairSync("ed25519");
     const pem = createPublicKey(privateKey).export({ type: "spki", format: "pem" }).toString();
     const key = createPublicKey(privateKey).export({ type: "spki", format: "der" }).subarray(-32);
-    const identity = { id: local, scopes: 4095n, key, sign: (data: Uint8Array) => sign(null, data, privateKey) };
+    const identity = { id: local, scopes: peerAdmin ? 8191n : 4095n, key, sign: (data: Uint8Array) => sign(null, data, privateKey) };
     const caps: FederationCapability[] = [
       "gateway_relay", "thread_navigation", "thread_detail", "turn_control", "remote_project_management_v1",
       "federated_search", "turn_input_blobs", "messaging_route", "messaging_files", "file_pull", "file_push",
+      ...(peerAdmin ? [
+        "peer_roles_v1" as const,
+        "outpost_host_policy_v1" as const,
+        "outpost_model_sync_v1" as const,
+        "outpost_self_update_v1" as const,
+      ] : []),
     ];
     if (factoryGrant !== undefined && (local === "owner" || factoryGrant)) caps.push("factory_federation_v2");
     const permissions = { filePull: true, filePullOutsideThreadDirectories: false, filePush: false, portForwarding: false, remoteShells: false };
@@ -86,9 +92,23 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
         listMcpConnections: async () => ({ connections: [] }),
         listRecentFileReferences: async () => ({ files: [{ path: join(root, "example.txt") }] }),
       },
-      overlay: { readThreadPricing: async () => ({ lines: [
-        { inputTokens: 3, outputTokens: 4, totalCostMicros: 5 }, { inputTokens: 7, outputTokens: 8, totalCostMicros: 9 },
-      ] }) },
+      overlay: {
+        readThreadToolAccounting: async () => [],
+        readThreadPricing: async () => ({ lines: [
+          { inputTokens: 3, outputTokens: 4, totalCostMicros: 5 }, { inputTokens: 7, outputTokens: 8, totalCostMicros: 9 },
+        ] }),
+      },
+      admin: {
+        readApplications: async () => ({ editors: [{ id: "vscode", name: "VS Code" }], terminals: [] }),
+        getLoadStatus: async () => ({ cpuCount: 8, loadAvg1: 2 }),
+      },
+      ...(peerAdmin && {
+        outpostHost: {
+          modelSync: vi.fn(async () => true),
+          update: vi.fn(async () => true),
+          shutdown: vi.fn(async () => true),
+        },
+      }),
       checkoutCatalog: (viewer: string, offset: number) => ({
         version: 1, generation: "v1", more: offset === 0, views: [{ resource: { resourceId: viewer + offset, displayName: "CPU", allocations: [] } }],
       }),
@@ -144,6 +164,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const engine = bindDesktopEngine(policy, carrier, {
       desktop, originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
       full: () => true, capabilities: () => caps, permissions: () => permissions,
+      ...(peerAdmin && { allowPeerAdmin: () => true }),
       routing: { local, next: peer => routes.get(peer), revoked: () => false,
         source: (peer, via) => routes.get(peer) === via ? caps : undefined },
       callbacks: () => ({ onEnvelope: legacy }), connected() {}, disconnected() {},

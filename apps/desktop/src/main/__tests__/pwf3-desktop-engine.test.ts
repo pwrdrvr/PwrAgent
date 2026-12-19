@@ -360,8 +360,7 @@ it.each([false, true])("preserves typed desktop projections and lease identity (
   owner.permissions.filePull = false;
   await expect(backend.readDesktop({ tag: "files.recent", selector: { thread } })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   expect(legacy).not.toHaveBeenCalled();
-  const { emissions, innerMethods } = snapshotPwf3Telemetry();
-  expect(innerMethods).toEqual({});
+  const { emissions } = snapshotPwf3Telemetry();
   for (const method of ["federation.envelope", "backend.readThread", "blob_chunk"]) expect(emissions[method]).toBeUndefined();
 });
 
@@ -492,7 +491,6 @@ it.each([false, true])("keeps reads, receipts and binary transfers native (gatew
     "thread.history", "search.content", "resource.prepare", "resource.open", "resource.commit"]));
   expect(legacy).not.toHaveBeenCalled();
   const telemetry = snapshotPwf3Telemetry();
-  expect(telemetry.innerMethods).toEqual({});
   expect(telemetry.sentBytes.lane5).toBeGreaterThan(bytes.length);
   expect(telemetry.receivedBytes.lane5).toBeGreaterThan(bytes.length);
   expect(telemetry.emissions["federation.envelope"]).toBeUndefined();
@@ -613,18 +611,20 @@ it("does not join a retiring read after the same gateway route is restored", asy
   expect(legacy).not.toHaveBeenCalled();
 });
 
-// A shape outside the native schema must reach the full owner operation
-// unchanged. Never turn an error from native dispatch into a second write.
+// Pricing and accounting reads execute natively over PWF3 without legacy fallback.
 it.each([
   ["readThread", { ...thread, display: { kind: "pricing" } }],
   ["readThread", { ...thread, includeEvaluation: true, includeAccounting: true }],
-] as const)("preserves owner semantics for %s %j", async (method, request) => {
+] as const)("serves rich %s %j natively over PWF3 without legacy fallback", async (method, request) => {
   const { backend, methods } = await network(true);
-  const marker = new Error("owner response");
-  const operation = vi.spyOn(FederationRemoteBackendClient.prototype, method).mockRejectedValue(marker);
+  const operation = vi.spyOn(FederationRemoteBackendClient.prototype, method);
   onTestFinished(() => operation.mockRestore());
-  await expect(backend[method](request as never)).rejects.toBe(marker);
-  expect(operation).toHaveBeenCalledWith(request);
+  const result = await backend[method](request as never);
+  expect(result).toMatchObject({
+    ...thread,
+    toolAccounting: expect.objectContaining({ inputTokens: 10, outputTokens: 12, totalCostMicros: 14 }),
+  });
+  expect(operation).not.toHaveBeenCalled();
   expect(methods).not.toContain("command.dispatch");
 });
 

@@ -475,7 +475,6 @@ export type FederationTelemetryWindowSummary = {
 export type Pwf3TelemetryCounterSnapshot = {
   selections: Record<string, number>;
   emissions: Record<string, number>;
-  innerMethods: Record<string, number>;
   profiles: Record<string, number>;
   fallbacks: Record<string, number>;
   outcomes: Record<string, number>;

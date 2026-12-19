@@ -22,6 +22,7 @@ export interface SubscriptionView<S, T> extends SubscriptionTarget {
   caller: string;
   read(session: Session, signal: AbortSignal): Promise<Snapshot<S>>;
   apply(state: S, batch: Batch<T>): S;
+  acknowledged?(): void;
   failed(error: unknown): void;
 }
 
@@ -75,7 +76,11 @@ export class NativeSubscriptionClient<S, T> {
       watchSubscription(session, {
         topic, scope, resume: this.applied.cursor, ...(route && { route }),
       }, signal, (type, fields, params) => {
-        if (signal.aborted || type === SUB_ACK) return;
+        if (signal.aborted) return;
+        if (type === SUB_ACK) {
+          this.view.acknowledged?.();
+          return;
+        }
         let reason: number = E.ERR_CURSOR_EXPIRED;
         if (type === SUB_RESET) {
           const { reasonCode } = decodeValue(reset, fields);
