@@ -192,6 +192,9 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.name !== "idx_threads_subthread_parent"
     && row.name !== "remote_thread_pin_mount_insert"
     && row.name !== "remote_thread_pin_mount_update"
+    && row.name !== "navigation_unread_baseline_threads"
+    && row.name !== "navigation_unread_startup_creations"
+    && row.name !== "index_navigation_unread_baseline"
   ).map(row => {
     switch (row.name) {
       case "app_runtime_instances":

@@ -153,6 +153,11 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
         { type: "agentMessage", text: JSON.stringify({ title: OwnerConformanceCodexTransport.helperTitle }) },
       ] } };
     } else if (request.method === "model/list") {
+      if (process.env.PWRAGENT_TEST_CODEX_MODEL_LIST_FAILURE === "1") {
+        this.handler(JSON.stringify({ jsonrpc: "2.0", id: request.id,
+          error: { code: -32603, message: "Fixture model discovery failed" } }));
+        return;
+      }
       result = { data: [
         { id: "fixture-model", model: "fixture-model", displayName: "Fixture model", isDefault: true, hidden: false,
           supportedReasoningEfforts: [], defaultReasoningEffort: "medium", inputModalities: ["text"], additionalSpeedTiers: [], serviceTiers: [],
