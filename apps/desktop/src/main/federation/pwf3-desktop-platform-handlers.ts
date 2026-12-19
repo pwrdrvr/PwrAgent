@@ -111,7 +111,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     attach: ThreadChange<"directory.attach">;
     detach: ThreadChange<"directory.detach">;
     materialize(request: Omit<Input<"launchpad.materialize">, "resources" | "messageOrigin"> & {
-      dirId: string; messageOrigin?: AppServerThreadMessageOrigin; resolveInput?(): Promise<AppServerTurnInputItem[]>;
+      dirId: string; messageOrigin?: AppServerThreadMessageOrigin; resolveInput?: () => Promise<AppServerTurnInputItem[]>;
     }, caller: Write): Promise<Result<"launchpad.materialize"> | false>;
     manage: BranchChange<"launchpad.manage">;
     available(dirId: string, caller: Read): Promise<boolean>;

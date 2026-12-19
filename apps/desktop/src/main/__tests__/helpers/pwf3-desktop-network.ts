@@ -1,0 +1,200 @@
+import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
+import { createHash, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { onTestFinished, vi } from "vitest";
+import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
+import { body } from "@pwragent/federation/pwf3-navigation/wire";
+import { Session } from "@pwragent/federation/pwf3-transport/session";
+import type { FederationCapability } from "@pwragent/shared/contracts/federation";
+import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
+import { StateDb } from "@pwragent/sqlite-storage/state-db";
+import { attachSqliteWriteMetrics } from "@pwragent/sqlite-storage/sqlite-write-metrics";
+import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "../../federation/pwf3-desktop-engine";
+import { FederationFilePullReader } from "../../federation/federation-file-pull";
+import { TurnInputViewers } from "../../federation/turn-input-viewers";
+import { ProductionPolicy, trustedPeerPin } from "../../federation/pwf3-production-policy";
+import { resetPwf3Telemetry } from "../../federation/pwf3-telemetry";
+
+type Host = Parameters<typeof bindDesktopEngine>[2];
+const thread = { backend: "codex", threadId: "t" } as const;
+export async function network(routed: boolean, queued = false, factoryGrant?: boolean,
+  observe?: (receiver: string, sender: string, frame: Pwf3Frame) => void) {
+  const root = mkdtempSync(join(tmpdir(), "pwf3-engine-"));
+  const db = StateDb.open(join(root, "db"));
+  attachSqliteWriteMetrics({ db: db.raw, dbPath: db.raw.name });
+  const methods: string[] = [];
+  const received = vi.fn(async () => true);
+  const submitTurn = vi.fn(async (_request: { input: { text: string; data: string }[] }) => queued ? { status: "queued" } : { status: "started", turnId: "next" });
+  const renameThread = vi.fn();
+  const legacy = vi.fn(() => { throw new Error("Unexpected legacy traffic"); });
+  const close: (() => void)[] = [];
+  onTestFinished(() => {
+    for (const dispose of close) dispose();
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  function node(local: string) {
+    const policy = new ProductionPolicy();
+    const carrier = policy.build({
+      readSecretStorageState: () => ({ available: true, encrypted: true, backend: "file-key" }),
+    } as Parameters<typeof policy.build>[0], local, root, [], pin => pin)!;
+    const { privateKey } = generateKeyPairSync("ed25519");
+    const pem = createPublicKey(privateKey).export({ type: "spki", format: "pem" }).toString();
+    const key = createPublicKey(privateKey).export({ type: "spki", format: "der" }).subarray(-32);
+    const identity = { id: local, scopes: 4095n, key, sign: (data: Uint8Array) => sign(null, data, privateKey) };
+    const caps: FederationCapability[] = [
+      "gateway_relay", "thread_navigation", "thread_detail", "turn_control", "remote_project_management_v1",
+      "federated_search", "turn_input_blobs", "messaging_route", "messaging_files", "file_pull", "file_push",
+    ];
+    if (factoryGrant !== undefined && (local === "owner" || factoryGrant)) caps.push("factory_federation_v2");
+    const permissions = { filePull: true, filePullOutsideThreadDirectories: false, filePush: false, portForwarding: false, remoteShells: false };
+    const threadExists = vi.fn(async () => true);
+    const services = new DesktopThreadServices({
+      instanceId: local, allowForwarding: () => permissions.portForwarding, threadExists,
+    });
+    close.push(() => services.dispose());
+    const routes = new Map<string, string>();
+    type Listener = Parameters<Host["desktop"]["registry"]["onEvent"]>[0];
+    const listeners = new Set<Listener>();
+    const turnViewers = new TurnInputViewers();
+    const reads = new Map<string, Promise<void>>();
+    const entries: unknown[] = [{ id: "msg", type: "message", text: "needle", role: "assistant", turn: { id: "old" } }];
+    const preview = new FederationFilePullReader({
+      permissions: () => permissions,
+      resolveThread: async () => ({ linkedDirectories: [], projectKey: root } as never),
+    });
+    const screen = { cols: 80, rows: 24, seq: 1, data: "hello" };
+    const writers: ((id: string, seq: number, data: Buffer) => void)[] = [];
+    const ack = vi.fn();
+    const terminal = async (_peer: string, _request: unknown, writer?: typeof writers[number]) => {
+      if (writer) writers.push(writer);
+      return { sessionId: "term", cwd: root, shell: "sh", status: "running", snapshot: { ...screen } };
+    };
+    const pty = {
+      ack, open: terminal, snapshot: terminal, detachRawOutput() {},
+      resize(_viewer: string, { cols, rows }: { cols: number; rows: number }) { Object.assign(screen, { cols, rows }); },
+    } as unknown as ReturnType<Host["pty"]>;
+    const desktop = {
+      turnViewers, preview,
+      backend: {
+        setThreadReaction: vi.fn(async () => ({ ...thread, reactions: ["👍"] })),
+        setThreadPin: vi.fn(async () => ({ ...thread, pinnedRank: "rank" })),
+        listMcpConnections: async () => ({ connections: [] }),
+        listRecentFileReferences: async () => ({ files: [{ path: join(root, "example.txt") }] }),
+      },
+      overlay: { readThreadPricing: async () => ({ lines: [
+        { inputTokens: 3, outputTokens: 4, totalCostMicros: 5 }, { inputTokens: 7, outputTokens: 8, totalCostMicros: 9 },
+      ] }) },
+      checkoutCatalog: (viewer: string, offset: number) => ({
+        version: 1, generation: "v1", more: offset === 0, views: [{ resource: { resourceId: viewer + offset, displayName: "CPU", allocations: [] } }],
+      }),
+      questions: {
+        list: () => ({ questions: [{ ...thread, messageId: "q", createdAt: 10, questions: [{ title: "Continue?" }] }] }),
+        listPending: () => [],
+      },
+      notices: async () => ({ ok: true, snapshot: { unread: [{ ...thread, id: "n", title: "Ready", deliveredAt: 11 }],
+        scheduled: [], earlier: [] } }),
+      reviews: { listReviews: () => ({ reviews: [{ ...thread, id: "r", updatedAt: 1, status: "open" }] }) },
+      research: { listMathosSwarms: async () => ({ ok: true, swarms: [{ session: "s", swarm: "alpha" }] }) },
+      factoryProjects: async () => ({ projects: [{ ownerProjectKey: "pr", label: "Example", repositoryKey: "github.com/a/b" }] }),
+      factoryPeer: () => ({
+        readPeerLocalItems: async () => ({ items: [{ projectKey: "pr", key: "thread:codex:t", lastActivityAt: 5,
+          plan: [{ step: { id: "review" }, status: "current" }] }] }),
+        readPeerPolicies: async () => ({ policies: [{ ownerProjectKey: "pr", effectiveMode: "observe" }] }),
+      }),
+      messagingPlatforms: async () => [{ platform: "slack", health: "connected", changedAt: 12 }],
+      recents: { listModelSettingsRecents: () => [{ backend: "codex", model: "model" }] },
+      projects: {
+        handle: async (_viewer: string, action: string) => action === "listRoots"
+          ? { action, roots: [root] }
+          : action === "register" ? { action, project: { directoryKey: "persisted" } }
+            : { action, folders: ["src", "test"], truncated: false },
+      },
+      push: { directory: () => join(root, local, "downloads"), onCompleted: vi.fn() },
+      inbox: join(root, local, "inbox"), store: new SqliteCommandReceiptStore(db),
+      registry: {
+        getLocalFilePrivateStorageRoots: () => [],
+        describeThreadMcpConnections: async () => ({ connections: [{ connectionId: "conn", displayName: "Local" }] }),
+        accessAgentMemorySettings: async () => ({ content: "memory", revision: "rev" }),
+        startThread: vi.fn(async () => ({ backend: "codex", threadId: "created", executionMode: "default" })),
+        forkThread: vi.fn(async () => ({ backend: "codex", threadId: "fork", sourceThreadId: "created", executionMode: "default", workMode: "local" })),
+        setThreadCheckoutHibernation: vi.fn(async () => ({ ...thread, keepAwake: true, hibernated: false })),
+        setThreadTokenMiser: vi.fn(async () => thread),
+        renameThread, submitTurn, onEvent: (fn: Listener) => { listeners.add(fn); return () => listeners.delete(fn); },
+        steerTurn: async () => ({ turnId: "active" }),
+        getActiveTurnForThread: () => ({ turnId: "active" }),
+        resolveThread: async () => ({ id: "t", source: "codex", linkedDirectories: [{ path: root }] }),
+        readThread: async ({ threadId }: { threadId: string }) => {
+          if (reads.has(threadId)) await reads.get(threadId);
+          return { ...thread, threadId, replay: { entries, messages: [], pagination: { hasPreviousPage: false } } };
+        },
+      },
+      receiveAttachment: received,
+    } as unknown as Host["desktop"];
+    // The viewer created this thread before switching to a gateway.
+    if (local === "owner") {
+      mkdirSync(join(root, local));
+      const name = createHash("sha256").update(JSON.stringify([thread.backend, thread.threadId])).digest("hex");
+      writeFileSync(join(root, local, name), "viewer");
+    }
+    const engine = bindDesktopEngine(policy, carrier, {
+      desktop, originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
+      full: () => true, capabilities: () => caps, permissions: () => permissions,
+      routing: { local, next: peer => routes.get(peer), revoked: () => false,
+        source: (peer, via) => routes.get(peer) === via ? caps : undefined },
+      callbacks: () => ({ onEnvelope: legacy }), connected() {}, disconnected() {},
+      todos: async () => [], dependencies: async () => [],
+      services: () => services, pty: () => pty, output: vi.fn(),
+    });
+    close.push(() => engine.dispose());
+    return { identity, pem, engine, writers, ack, services, threadExists, screen, desktop, carrier, routes, permissions, listeners, caps, entries, turnViewers, reads };
+  }
+
+  type Node = ReturnType<typeof node>;
+  async function link(a: Node, b: Node) {
+    function connect(here: Node, there: Node, remote: () => Session, dial = false) {
+      here.routes.set(there.identity.id, there.identity.id);
+      const trusted = trustedPeerPin(there.identity.id, there.pem, "full", here.caps, here.permissions);
+      const grants = factoryGrant === undefined ? undefined : desktopGatewayGrants(trusted.scopes, 0n);
+      const pin = !grants ? there.identity : dial ? { ...trusted, scopes: grants.pinScopes } : trusted;
+      return new Session({
+        pause() {}, resume() {}, close() {},
+        write(data, done) { queueMicrotask(() => { remote().receive(data); done(); }); },
+      }, {
+        ...here.carrier, identity: here.identity, pins: () => [pin],
+        scopes: dial && grants ? grants.requestScopes : here.carrier.scopes, receiveScopes: here.carrier.receiveScopes,
+        async handle(frame, abort, session) {
+          observe?.(here.identity.id, there.identity.id, frame);
+          if (frame.lane === 3) methods.push(here.identity.id + ":" + frame.frameType);
+          if (frame.lane === 2 && frame.frameType === 1) methods.push(String(body(frame.payload).get(1)));
+          await here.carrier.handle(frame, abort, session);
+        },
+        ready(session) {
+          if (dial) here.carrier.adaptClient!(session, { onEnvelope: legacy });
+          here.carrier.ready!(session);
+        },
+      }, dial ? there.identity : undefined);
+    }
+    const server: Session = connect(b, a, () => client);
+    const client: Session = connect(a, b, () => server, true);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    return { server, client, pin: a.identity, send: vi.spyOn(client, "sendStream") };
+  }
+  const viewer = node("viewer");
+  const owner = node("owner");
+  const gateway = routed ? node("gateway") : undefined;
+  const last = await link(gateway ?? viewer, owner);
+  const first = gateway ? await link(viewer, gateway) : last;
+  if (gateway) {
+    viewer.routes.set("owner", "gateway");
+    owner.routes.set("viewer", "gateway");
+  }
+  const native = () => viewer.engine.client("owner");
+  const openBackend = () => new DesktopRemoteBackend(native, () => [], new FederationRpcEndpoint({
+    localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: legacy,
+  }), async response => response);
+  resetPwf3Telemetry();
+  return { backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
+}
