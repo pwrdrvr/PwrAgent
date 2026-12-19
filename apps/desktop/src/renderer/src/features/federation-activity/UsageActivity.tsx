@@ -377,7 +377,9 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
       : known ?? end - (preset === "five" ? 5 * 3_600_000 : 8 * DAY);
     if (preset !== "custom") start = Math.max(start, end - MAX_WINDOW);
     if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end || end - start > MAX_WINDOW) {
-      setError("Choose a start before the end, within 90 days."); return;
+      // This supersedes any read in flight, which then returns without
+      // clearing the busy state, so clear it here.
+      setPending(false); setError("Choose a start before the end, within 90 days."); return;
     }
     // A refresh of the same selection keeps what the operator was looking at.
     const sameQuery = snapshot?.queryKey === queryKey;
