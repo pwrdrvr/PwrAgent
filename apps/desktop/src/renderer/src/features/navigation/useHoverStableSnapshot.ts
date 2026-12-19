@@ -25,6 +25,8 @@ function closestHoverStableRow(target: EventTarget | null): Element | null {
  * as the operator leaves the rows.
  */
 export type HoverStableChoreography<T> = {
+  /** Seed newly visible structure without releasing or reordering the rest of the list. */
+  admitArrivals?: (shown: T, latest: T) => T;
   sameStructure: (a: T, b: T) => boolean;
   /** Rows `shown` holds that `latest` no longer does. */
   leavingKeys: (shown: T, latest: T) => string[];
@@ -387,8 +389,9 @@ export function useHoverStableSnapshot<T>(params: {
   }, []);
 
   if (choreography) {
-    const shown = shownValueRef.current;
     const latest = params.value;
+    const shown = choreography.admitArrivals?.(shownValueRef.current, latest) ?? shownValueRef.current;
+    shownValueRef.current = shown;
     const nextLeavingKeys = choreography.leavingKeys(shown, latest);
     const previousLeavingKeys = leavingKeysRef.current;
     const leavingKeys = nextLeavingKeys.length === previousLeavingKeys.length

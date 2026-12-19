@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef } from "react";
-import { isNavigationThreadRunning, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { isNavigationThreadRunning, isSubthreadLaunchpadKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import {
   createHoverStableSidebarHydrator,
@@ -31,6 +31,16 @@ type DirectoryThreadMatcher = {
 };
 
 const NO_LEAVING_REASONS: ReadonlyMap<string, ListDepartureReason> = new Map();
+
+function showsProjects(snapshot: HoverStableSidebarSnapshot, directoriesLens: boolean): boolean {
+  // Directories draws a lone selection descriptor. The separate project
+  // index appears with two projects. Inline composers count toward neither.
+  let needed = directoriesLens ? 1 : 2;
+  for (const directory of snapshot.directories) {
+    if (!isSubthreadLaunchpadKey(directory.key) && --needed === 0) return true;
+  }
+  return false;
+}
 
 function sameReasons(a: ReadonlyMap<string, ListDepartureReason>, b: ReadonlyMap<string, ListDepartureReason>): boolean {
   if (a.size !== b.size) return false;
@@ -88,6 +98,14 @@ export function useSidebarListChoreography(params: {
   const sidebarRef = useRef(sidebar);
   sidebarRef.current = sidebar;
   const choreography = useMemo((): HoverStableChoreography<HoverStableSidebarSnapshot> => ({
+    // The lens can land before the project index. Give the first visible
+    // projects their owner ranks and freeze those ranks for later updates.
+    admitArrivals: (shown, latest) => {
+      return shown.directories !== latest.directories
+        && !showsProjects(shown, directoriesLens) && showsProjects(latest, directoriesLens)
+        ? { ...shown, directories: latest.directories }
+        : shown;
+    },
     sameStructure: sameSidebarStructure,
     leavingKeys: directoriesLens ? sidebarDirectoriesLeavingKeys : sidebarLeavingKeys,
     withSticky: withStickySidebarRows,
