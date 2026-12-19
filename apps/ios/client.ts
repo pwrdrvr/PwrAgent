@@ -1,4 +1,4 @@
-import { fields, inventory, openViewer, readHistory, selectedRow, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
+import { fields, inventory, openViewer, readHistory, selectedReview, selectedRow, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import { connectAuthor, connectKey, hostId } from "../../packages/federation/src/connect";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
@@ -249,7 +249,16 @@ async function remember(next: Computer[]) {
 }
 
 type Tab = "Attention" | "Threads" | "Reviews" | "Settings";
+type Observation = { review: Review; observed: number; baseline: string };
+// Compare only fields shared by inventory and detail. The selected review
+// also carries a head, refs and other fields absent from inventory.
+function reviewBaseline(pr: Review) {
+  return JSON.stringify([pr.title, pr.checks, pr.lifecycle, pr.review, pr.merge, pr.running, pr.queueState]);
+}
+const reviewKey = (pr: Review) => JSON.stringify([pr.provider, pr.org, pr.repo, pr.number]);
+
 type Owner = {
+  observations: Map<string, Observation>;
   host: Computer;
   state: "Connecting" | "Live" | "Offline" | "Sign in" | "Identity changed" | "Storage unavailable" | "Stale";
   items: Map<string, Work>;
@@ -282,13 +291,14 @@ function home() {
   const signal = begin(tab);
   let selection = "";
   let picker: HTMLSelectElement | undefined;
-  const owners: Owner[] = computers.map(host => ({ host, state: "Connecting", items: new Map() }));
+  const owners: Owner[] = computers.map(host => ({ host, state: "Connecting", items: new Map(), observations: new Map() }));
   const byHost = new Map(owners.map(owner => [owner.host, owner]));
   const mounted = new Map<string, HTMLElement>();
   const versions = new WeakMap<HTMLElement, string>();
   let selectionId = 0;
+  let detail: { owner: Owner; viewer: Viewer; item: Work; key: string; baseline: string } | undefined;
   const reviewRows = new Map<string, HTMLButtonElement>();
-  const reviewVersions = new WeakMap<Review, { key: string; signature: string }>();
+  const reviewVersions = new WeakMap<Review, { key: string; signature: string; displayed: Review }>();
   const threadVersions = new WeakMap<Work, string>();
   // Tick only the timestamp text. Keep focus and the current page intact.
   function refreshAges() {
@@ -305,6 +315,7 @@ function home() {
   refresh.onclick = home;
   for (const node of tabs.querySelectorAll("button")) {
     node.onclick = () => {
+      if (detail) leaveReview();
       tab = node.textContent as Tab;
       scope = "All";
       filter = "";
@@ -313,8 +324,74 @@ function home() {
     };
   }
 
+  function leaveReview() {
+    detail = undefined;
+    selectionId++;
+    document.body.classList.add("dashboard");
+    tabs.hidden = refresh.hidden = false;
+    back.hidden = true;
+    back.onclick = null;
+  }
+
+  async function checkReview(owner: Owner, item: Work, pr: Review) {
+    const viewer = owner.viewer;
+    if (!viewer) return;
+    const key = reviewKey(pr);
+    const request = ++selectionId;
+    const link = owner.items.get(route(owner.host, item))?.reviews.find(review => reviewKey(review) === key);
+    if (!link) return;
+    const baseline = reviewBaseline(link);
+    detail = { owner, viewer, item, key, baseline };
+    const current = () => request === selectionId && !signal.aborted && viewer === owner.viewer;
+    const previous = owner.observations.get(key);
+    const show = (selected: Work, review: Review, state: Verification, observed?: number) => {
+      reviewDetail(selected, review, state, observed, () => { leaveReview(); render(); },
+        viewer.navigation === 4 && state !== "checking" ? () => void checkReview(owner, selected, review) : undefined);
+    };
+    const verifying = viewer.navigation === 4;
+    show(item, previous?.review ?? pr, verifying ? "checking" : "reading", previous?.observed);
+    try {
+      const result = await selectedReview(viewer, item, pr);
+      if (!current()) return;
+      const selected = result && work(owner.host, result.row);
+      const match = selected?.reviews.find(link => reviewKey(link) === key);
+      if (!result || !selected || !match) {
+        owner.observations.delete(key);
+        const id = route(owner.host, item);
+        const currentItem = owner.items.get(id);
+        if (currentItem) owner.items.set(id, {
+          ...currentItem, reviews: currentItem.reviews.filter(link => reviewKey(link) !== key),
+        });
+        leaveReview();
+        render();
+        status.textContent = "Review changed · Refresh";
+        return;
+      }
+      if (result.observed && (!previous || result.observed > previous.observed)) {
+        // Store a whole observation. Never combine checks with a different head.
+        if (owner.observations.size >= 100 && !previous) {
+          owner.observations.delete(owner.observations.keys().next().value!);
+        }
+        owner.observations.set(key, { review: match, observed: result.observed, baseline });
+        show(selected, match, "checked", result.observed);
+      } else {
+        show(selected, previous?.review ?? match, verifying ? "failed" : "unknown", previous?.observed);
+      }
+    } catch {
+      if (current()) show(item, previous?.review ?? pr, verifying ? "failed" : "unavailable", previous?.observed);
+    }
+  }
+
   function render() {
     if (signal.aborted) return;
+    if (detail) {
+      const { owner, viewer, item, key } = detail;
+      const live = owner.items.get(route(item.host, item));
+      const link = live?.reviews.find(review => reviewKey(review) === key);
+      if (owner.viewer === viewer && link && reviewBaseline(link) === detail.baseline) return;
+      owner.observations.delete(key);
+      leaveReview();
+    }
     title.textContent = tab;
     for (const node of tabs.querySelectorAll("button")) {
       if (node.textContent === tab) node.setAttribute("aria-current", "page");
@@ -429,44 +506,32 @@ function home() {
       choices(["All", "Needs action"]);
       const seen = new Set<string>();
       for (const item of visible) {
-        for (const pr of item.reviews) {
+        const owner = byHost.get(item.host)!;
+        for (const link of item.reviews) {
+          const observation = owner.observations.get(reviewKey(link));
+          const pr = observation?.review ?? link;
           const needsAction = pr.checks === "failing" || pr.merge === "conflicting"
             || pr.queueState === "removed" || pr.queueState === "unmergeable";
           if (scope !== "All" && (!needsAction || pr.lifecycle === "closed" || pr.lifecycle === "merged")) continue;
           // Each projection owns fresh review objects. Cache the comparison
           // across appends, including the head and the linked thread route.
-          let version = reviewVersions.get(pr);
-          if (!version) {
+          let version = reviewVersions.get(link);
+          if (version?.displayed !== pr) {
             version = {
+              displayed: pr,
               key: JSON.stringify([item.host.id, pr.provider, pr.org, pr.repo, pr.number]),
-              signature: JSON.stringify([item.backend, item.id, item.title, pr]),
+              signature: JSON.stringify([item.backend, item.id, item.title, pr, observation?.observed]),
             };
-            reviewVersions.set(pr, version);
+            reviewVersions.set(link, version);
           }
           const { key, signature } = version;
           if (seen.has(key)) continue;
           seen.add(key);
           let row = reviewRows.get(key);
           if (!row || versions.get(row) !== signature) {
-            const owner = byHost.get(item.host)!;
-            row = button(pr.title || item.title, async () => {
-              const viewer = owner.viewer;
-              if (!viewer) return;
-              const request = ++selectionId;
-              const current = () => request === selectionId && !signal.aborted && row?.isConnected && viewer === owner.viewer;
-              status.textContent = "Reading review…";
-              try {
-                const selected = work(owner.host, await selectedRow(viewer, item, "summary"));
-                if (!current()) return;
-                const match = selected.reviews.find(link => link.provider === pr.provider && link.org === pr.org
-                  && link.repo === pr.repo && link.number === pr.number);
-                if (!match) { status.textContent = "Review changed · Refresh"; return; }
-                reviewDetail(selected, match);
-              } catch {
-                if (current()) status.textContent = "Review unavailable · Try again";
-              }
-            }, "review");
-            row.append(element("small", repository(pr)), element("small", reviewStatus(pr)));
+            row = button(pr.title || item.title, () => void checkReview(owner, item, pr), "review");
+            row.append(element("small", repository(pr)), element("small", reviewStatus(pr)),
+              element("small", checkedAt(observation?.observed)));
             versions.set(row, signature);
             reviewRows.set(key, row);
           }
@@ -561,15 +626,39 @@ function checks(pr: Review) {
 }
 
 function reviewStatus(pr: Review) {
-  return [pr.lifecycle, pr.review.replaceAll("_", " "), pr.merge, "Checks · " + checks(pr), pr.queue]
+  return [pr.lifecycle, pr.review.replaceAll("_", " "), pr.lifecycle === "open" ? pr.merge : "",
+    (pr.kind === "gitlab" ? "Pipeline · " : "Checks · ") + checks(pr), pr.queue]
     .filter(Boolean).join(" · ");
 }
 
-function reviewDetail(item: Work, pr: Review) {
-  begin("Review", home);
-  rejoin = home;
+function checkedAt(observed?: number) {
+  return observed ? "Last checked " + new Date(observed).toLocaleString() : "Last check unknown";
+}
+
+type Verification = "checking" | "checked" | "failed" | "reading" | "unavailable" | "unknown";
+
+function reviewDetail(item: Work, pr: Review, state: Verification, observed: number | undefined,
+  close: () => void, retry?: () => void) {
+  // Keep the authenticated dashboard session alive. Its disconnect or
+  // removal of the attachment immediately dismisses this detail.
+  content.replaceChildren();
+  content.scrollTop = 0;
+  document.body.classList.remove("dashboard");
+  tabs.hidden = filters.hidden = refresh.hidden = true;
+  title.textContent = "Review";
+  back.hidden = false;
+  back.onclick = close;
   back.textContent = "‹ Reviews";
-  status.textContent = displayName(item.host) + " · Snapshot " + new Date().toLocaleTimeString();
+  const forge = pr.kind === "gitlab" ? "GitLab" : pr.kind === "github" ? "GitHub" : "forge";
+  const messages: Record<Verification, string> = {
+    reading: "Reading saved review…",
+    unavailable: "Couldn’t read saved review",
+    checking: "Checking with " + forge + "…",
+    failed: "Couldn’t verify with " + forge,
+    checked: pr.lifecycle + " on " + forge,
+    unknown: "",
+  };
+  status.textContent = [displayName(item.host), messages[state]].filter(Boolean).join(" · ");
   const kind = pr.kind === "gitlab" ? "GitLab MR" : pr.kind === "github" ? "GitHub PR" : "Review";
   const summary = element("section", "", "facts");
   const add = (label: string, value: string | undefined, mono = false) => {
@@ -579,15 +668,17 @@ function reviewDetail(item: Work, pr: Review) {
     summary.append(field);
   };
   add("State", [pr.lifecycle, pr.review.replaceAll("_", " ")].filter(Boolean).join(" · "));
-  add("Checks", checks(pr));
+  add(pr.kind === "gitlab" ? "Pipeline" : "Checks", checks(pr));
   add("Changes", pr.changes);
   add("Head", [pr.head, pr.sha].filter(Boolean).join(" · "), true);
   add("Base", [pr.base, pr.baseSha].filter(Boolean).join(" · "), true);
-  add("Mergeability", pr.merge);
+  if (pr.lifecycle === "open") add("Mergeability", pr.merge);
   add("Queue", pr.queue);
-  add("Repository merge methods", pr.methods);
+  if (pr.lifecycle === "open") add("Repository merge methods", pr.methods);
   content.append(element("h2", kind), element("h1", pr.title || item.title),
-    element("p", repository(pr)), summary, element("h2", "Thread"),
+    element("p", repository(pr)), element("p", checkedAt(observed)));
+  if (retry) content.append(button(state === "failed" ? "Try again" : "Check now", retry));
+  content.append(summary, element("h2", "Thread"),
     button(item.title + " ›", () => connect(item.host,
       { id: item.id, title: item.title, backend: item.backend }), "notice"));
 }
@@ -611,6 +702,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
       owner.busy = owner.paged = owner.refreshPending = false;
       owner.coverage = undefined;
       owner.items.clear();
+      owner.observations.clear();
       owner.state = state;
       socket.close();
       render();
@@ -647,7 +739,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
         check(Array.isArray(rows));
         const incoming = rows.map(row => work(host, row));
         const metadata = page.get(10);
-        const name = metadata instanceof Map && owner.viewer.navigation === 3 ? safeName(metadata.get(2)) : undefined;
+        const name = metadata instanceof Map && (owner.viewer.navigation ?? 0) >= 3 ? safeName(metadata.get(2)) : undefined;
         if (name !== ownerNames.get(host)) {
           if (name) ownerNames.set(host, name);
           else ownerNames.delete(host);
@@ -659,7 +751,18 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
         if (!cursor) owner.items.clear();
         owner.paged = !!cursor;
         owner.refreshPending = false;
-        for (const item of incoming) owner.items.set(route(host, item), item);
+        for (const item of incoming) {
+          // Replaying the inventory that preceded a check cannot supersede
+          // it. A changed live status invalidates the whole dated result.
+          if (owner.observations.size) {
+            for (const link of item.reviews) {
+              const key = reviewKey(link);
+              const prior = owner.observations.get(key);
+              if (prior && prior.baseline !== reviewBaseline(link)) owner.observations.delete(key);
+            }
+          }
+          owner.items.set(route(host, item), item);
+        }
         owner.next = page.get(7) as Cursor | undefined;
         owner.state = "Live";
         owner.updated = Date.now();

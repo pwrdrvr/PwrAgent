@@ -48,19 +48,21 @@ const foreign: NavigationThreadSummary = {
 const empty = { replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } } };
 
 async function fixture(read: ConstructorParameters<typeof ConnectReads>[0]["read"],
-  delivery?: ConstructorParameters<typeof ConnectReads>[0]["replies"], send = false, navigation = 2) {
+  delivery?: ConstructorParameters<typeof ConnectReads>[0]["replies"], send = false, navigation = 2,
+  verify?: ConstructorParameters<typeof ConnectReads>[0]["verify"],
+  canonicalReview: ConstructorParameters<typeof ConnectReads>[0]["canonicalReview"] = async pr => pr) {
   const lifetime = new AbortController();
   let index = createNavigationQuerySnapshot({
     directories: [], threads: [{ ...local, linkedDirectories: [] }, foreign],
   });
   let granted = true;
   let name = "Studio";
-  const handler = new ConnectReads({ ownerName: () => name, index: async () => index, read, replies: delivery });
+  const handler = new ConnectReads({ verify, canonicalReview, ownerName: () => name, index: async () => index, read, replies: delivery });
   let refresh = () => {};
   const port = await startConnectHost({
     identity: owner, origin: "https://connect.example", signal: lifetime.signal,
     grants: async () => granted ? [{ key, until: Date.now() + 120000 }] : [],
-    local: delivery ? {
+    local: delivery || verify ? {
       pins: () => granted ? [{ ...viewer, scopes: send ? 7n : 3n }] : [],
       pairing: () => false, observe: () => {},
       subscribe: callback => { refresh = callback; return () => {}; },
@@ -421,6 +423,85 @@ it("keeps the entire local inventory readable at UTF-16 presentation boundaries"
       expect((await f.call("thread.history", tuple(target, 10))).frameType).toBe(2);
     }
   } finally { f.close(); }
+});
+
+it("checks just the selected attached MR and binds its observation to the exact read", async () => {
+  const pr = local.prs![0]!;
+  const verify = vi.fn(async () => ({ pr: { ...pr, lifecycleState: "merged" as const }, fetchedAt: 123456789 }));
+  const f = await fixture(async () => empty, undefined, false, 4, verify);
+  const request = (number: number) => tuple(Id.THREAD_LIST,
+    tuple("exact", "summary", target, tuple(pr.provider, pr.org, pr.repo, number)), undefined, 1);
+  try {
+    await f.call("collection.read", inventory);
+    expect(verify).not.toHaveBeenCalled();
+    const result = await f.call("collection.read", request(42));
+    expect(result.frameType).toBe(2);
+    const page = record(body(result.payload).get(1));
+    expect(page.get(10)).toEqual(tuple(123456789));
+    expect(page.get(6)).toMatchObject([expect.any(Map)]);
+    const rows = page.get(6);
+    if (!Array.isArray(rows)) throw Error("no rows");
+    const links = record(rows[0]).get(21);
+    if (!Array.isArray(links)) throw Error("no reviews");
+    expect(record(links[0]).get(7)).toBe("merged");
+    expect(code(await f.call("collection.read", request(43)))).toBe(E.ERR_SCOPE_DENIED);
+    expect(verify).toHaveBeenCalledTimes(1);
+  } finally { f.close(); }
+});
+
+it.each(["merge", "push", "failure"])("never dates a stale provider result after a registry %s on an unchanged overlay", async event => {
+  const initial = { ...local.prs![0]!, headSha: "before", checksAllSkipped: undefined };
+  let status = initial;
+  const verify = vi.fn(async () => {
+    status = event === "merge" ? { ...initial, lifecycleState: "merged" }
+      : event === "push" ? { ...initial, headSha: "after" } : { ...initial, checkState: "failing" };
+    return { pr: initial, fetchedAt: 123 };
+  });
+  const canonical = vi.fn(async () => status);
+  const f = await fixture(async () => empty, undefined, false, 4, verify, canonical);
+  const request = tuple(Id.THREAD_LIST,
+    tuple("exact", "summary", target, tuple(initial.provider, initial.org, initial.repo, initial.number)), undefined, 1);
+  try {
+    await f.call("collection.read", inventory);
+    expect(canonical).not.toHaveBeenCalled();
+    const page = record(body((await f.call("collection.read", request)).payload).get(1));
+    expect(page.has(10)).toBe(false);
+    const rows = page.get(6);
+    if (!Array.isArray(rows)) throw Error("no rows");
+    const links = record(rows[0]).get(21);
+    if (!Array.isArray(links)) throw Error("no reviews");
+    const link = record(links[0]);
+    expect(link.get(7)).toBe(event === "merge" ? "merged" : "open");
+    expect(link.get(12)).toBe(status.headSha);
+    expect(link.get(6)).toBe(event === "failure" ? "failing" : "passing");
+    expect(verify).toHaveBeenCalledWith(expect.anything(), initial, expect.anything());
+    expect(canonical).toHaveBeenCalledTimes(2);
+  } finally { f.close(); }
+});
+
+it("shares overlapping lookups but rechecks attachment before releasing either response", async () => {
+  const pr = local.prs![0]!;
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const verify = vi.fn(async () => {
+    started.resolve();
+    await gate.promise;
+    return { pr, fetchedAt: 123 };
+  });
+  const f = await fixture(async () => empty, undefined, false, 4, verify);
+  const request = tuple(Id.THREAD_LIST,
+    tuple("exact", "summary", target, tuple(pr.provider, pr.org, pr.repo, pr.number)), undefined, 1);
+  try {
+    const first = f.call("collection.read", request);
+    await started.promise;
+    const second = f.call("collection.read", request);
+    // A later reply on the same session witnesses admission of both requests.
+    await f.call("collection.read", inventory);
+    f.remove();
+    gate.resolve();
+    expect([code(await first), code(await second)]).toEqual([E.ERR_SCOPE_DENIED, E.ERR_SCOPE_DENIED]);
+    expect(verify).toHaveBeenCalledTimes(1);
+  } finally { gate.resolve(); f.close(); }
 });
 
 it.each([2, 3])("binds owner renames to the negotiated inventory without rescanning rows (v%i)", async navigation => {

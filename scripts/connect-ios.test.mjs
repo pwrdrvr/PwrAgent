@@ -102,8 +102,8 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
         return tuple(rows.slice(0, limit).map(row => tuple(row.get(1), [row])), next, undefined, tuple(1, 0));
       }
       const result = new Map([[6, rows], [7, next]]);
-      const response = page ? await page(result, cursor, _host.id) : result;
-      if (exact) return new Map([[6, response.get(6).filter(row => row.get(1) === args.get(2).get(3).get(1))]]);
+      const response = page ? await page(result, cursor, _host.id, args.get(2).get(4)) : result;
+      if (exact) return new Map(response).set(6, response.get(6).filter(row => row.get(1) === args.get(2).get(3).get(1)));
       return response;
     } };
   });
@@ -423,6 +423,161 @@ it("never offers a previous device's receipt for recovery after re-pairing", asy
   expect(document.getElementById("receipt").textContent).toBe("");
   expect(document.getElementById("send").disabled).toBe(false);
   expect(calls.map(([, method]) => method)).toEqual(["collection.read", "collection.read", "thread.history"]);
+});
+
+it("dates a selected review from the owner, reconciles the list and drops it on disconnect", async () => {
+  const old = tuple("github.com", "org", "repo", 7, "Repair", "passing", "open");
+  const observed = Date.UTC(2026, 11, 19, 0, 15);
+  let verifies = 0;
+  const { main, tick, disconnect } = await phone({ navigation: 4, reviews: [old], page: (result, _, id, review) => {
+    if (review) {
+      verifies++;
+      expect(review).toEqual(tuple("github.com", "org", "repo", 7));
+      result.get(6)[0].set(21, [new Map(old).set(7, "merged").set(13, "github")]);
+      result.set(10, tuple(observed));
+    }
+    return result;
+  } });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  expect(verifies).toBe(0);
+  expect(main.textContent).toContain("Last check unknown");
+  main.querySelector(".review").click();
+  await tick();
+  expect(verifies).toBe(1);
+  expect(main.textContent).toContain("merged");
+  expect(main.textContent).toContain(new Date(observed).toLocaleString());
+  document.getElementById("back").click();
+  expect(main.querySelector(".review").textContent).toContain("merged");
+  main.querySelector(".review").click();
+  await tick();
+  disconnect("owner");
+  expect(main.textContent).not.toContain("Repair");
+});
+
+it("does not mask a subsequent merge with a checked open observation", async () => {
+  const pr = tuple("github.com", "org", "repo", 6, "Fix", "passing", "open");
+  let merged = false;
+  const { main, tick, invalidate } = await phone({ navigation: 4, width: 1,
+    page: (page, _, id, key) => {
+      page.get(6)[0].set(21, [new Map(pr).set(7, merged ? "merged" : "open")]);
+      if (key) page.set(10, tuple(100));
+      return page;
+    } });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  main.querySelector(".review").click();
+  await tick();
+  merged = true;
+  invalidate();
+  await tick(650);
+  expect(main.textContent).not.toContain("open");
+  expect(main.textContent).toContain("merged");
+  expect(main.textContent).toContain("Last check unknown");
+});
+
+it.each(["during", "after"])("shows live failing checks arriving %s verification even on an open review", async timing => {
+  const gate = Promise.withResolvers();
+  const pr = tuple("github.com", "org", "repo", 6, "Fix", "pending", "open");
+  let checks = "pending";
+  const { main, tick, invalidate } = await phone({ navigation: 4, width: 1,
+    page: async (page, _, id, key) => {
+      if (key) await gate.promise;
+      page.get(6)[0].set(21, [new Map(pr).set(6, key ? "passing" : checks)]);
+      if (key) page.set(10, tuple(100));
+      return page;
+    } });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  main.querySelector(".review").click();
+  await tick();
+  if (timing === "after") {
+    gate.resolve();
+    await tick();
+    document.getElementById("back").click();
+    // A repeated, older inventory is not a new status observation.
+    invalidate();
+    await tick(650);
+    expect(main.querySelector(".review").textContent).toContain("passing");
+  }
+  checks = "failing";
+  invalidate();
+  await tick(650);
+  gate.resolve();
+  await tick();
+  expect(document.getElementById("title").textContent).toBe("Reviews");
+  expect(main.querySelector(".review").textContent).toContain("failing");
+  expect(main.querySelector(".review").textContent).toContain("Last check unknown");
+  [...document.querySelectorAll("#filters button")].find(node => node.textContent === "Needs action").click();
+  expect(main.querySelector(".review").textContent).toContain("failing");
+});
+
+it("keeps a verified head through failures, older observations and superseded checks", async () => {
+  const pr = tuple("gitlab.com", "group", "repo", 1, "Repair", "passing", "open");
+  const gate = Promise.withResolvers();
+  let request = 0;
+  const { main, tick } = await phone({ navigation: 4, reviews: [pr],
+    page: async (result, _, id, key) => {
+      if (!key) return result;
+      const step = ++request;
+      if (step === 1) await gate.promise;
+      const current = step === 2;
+      result.get(6)[0].set(21, [new Map(pr).set(12, current ? "new-sha" : "old-sha").set(13, "gitlab")]);
+      return step === 3 ? result : result.set(10, tuple(step === 4 ? 100 : step === 1 ? 300 : 200));
+    } });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  main.querySelector(".review").click();
+  document.getElementById("back").click();
+  main.querySelector(".review").click();
+  await tick();
+  gate.resolve();
+  await tick();
+  for (const label of ["Check now", "Try again"]) {
+    expect(main.textContent).toContain("new-sha");
+    [...main.querySelectorAll("button")].find(b => b.textContent === label).click();
+    await tick();
+    expect(document.getElementById("status").textContent).toContain("Couldn’t verify");
+  }
+  expect(main.textContent).toContain("new-sha");
+  expect(main.textContent).not.toContain("old-sha");
+});
+
+it("removes detached review details on an owner refusal", async () => {
+  const { main, tick } = await phone({ navigation: 4, width: 1, reviews: [tuple("github.com", "org", "repo", 5, "Gone")],
+    page: (page, _, id, review) => {
+      if (review) throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+      return page;
+    } });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  main.querySelector(".review").click();
+  await tick();
+  expect(main.textContent).not.toContain("Gone");
+  expect(document.getElementById("title").textContent).toBe("Reviews");
+});
+
+it.each([2, 3])("describes a delayed and failed v%i read as an owner snapshot", async navigation => {
+  const gate = Promise.withResolvers();
+  let reads = 0;
+  const { main, tick } = await phone({ navigation, width: 1,
+    reviews: [tuple("github.com", "org", "repo", 5, "Review 5")],
+    page: result => ++reads === 1 ? result : gate.promise });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  main.querySelector(".review").click();
+  await tick();
+  const status = document.getElementById("status");
+  const pending = status.textContent;
+  gate.reject(new Error("offline"));
+  await tick();
+  expect(pending).toContain("Reading saved review");
+  expect(status.textContent).toContain("Couldn’t read saved review");
+  expect(main.textContent).toContain("Last check unknown");
+  expect(main.textContent).not.toContain("Try again");
+});
+
+it("leaves older owners unverified without using the screen clock", async () => {
+  const { main, tick } = await phone({ reviews: [tuple("github.com", "org", "repo", 5, "Review 5")] });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  main.querySelector(".review").click();
+  await tick();
+  expect(main.textContent).toContain("Last check unknown");
+  expect(document.getElementById("status").textContent).not.toContain("Snapshot");
 });
 
 it("keeps focused reviews attached across overlapping pages and live invalidations", async () => {

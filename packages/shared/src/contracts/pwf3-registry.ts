@@ -232,9 +232,11 @@ const baseListScope = tagged("kind", 1, [
   listSelector("archive", array(threadKey, 200, 1)),
   listSelector("search", row({ query: id, projectKey: opt(id), lensId: opt(id) })),
 ]);
+const reviewKey = row({ provider: id, org: id, repo: id, number: integer(1, 0xffffffff) });
+const reviewObservation = row({ observedAtMs: integer(1, 8640000000000000) });
 const listScope = union(baseListScope,
   row({ kind: lit("lens"), projection: lit("summary"), selector: row({ lensId: lit("inventory") }) }),
-  row({ kind: lit("exact"), projection: lit("summary"), selector: threadKey }),
+  row({ kind: lit("exact"), projection: lit("summary"), selector: threadKey, verify: opt(reviewKey) }),
 );
 const inventoryLinkRow = refine(inventoryRow, "list links omit review details", item =>
   !item.reviews || item.reviews.every(pr => pr.baseRefName === undefined && pr.headRefName === undefined
@@ -1046,6 +1048,20 @@ function buildRegistry() {
           // Exact selections and peers without a negotiated version keep
           // the closed, coverage-only metadata shape.
           metadata = !target && (navigationVersion ?? 0) >= 3 ? namedInventoryMetadata : inventoryMetadata;
+          if (selected.kind === "exact" && selected.verify) {
+            if (value.pageLimit !== 1 || value.cursor || value.anchor || value.knownRev || value.knownBaseline || value.resume) {
+              throw new SchemaError("constraint", ["collection.read"], "single selected review");
+            }
+            profileVersion = 4;
+            const key = selected.verify;
+            projection = refine(inventoryRow, "selected review", item => {
+              const pr = item.reviews?.[0];
+              return item.threadId === selected.selector.threadId && item.backend === selected.selector.backend
+                && item.reviews?.length === 1 && !!pr && pr.provider === key.provider && pr.org === key.org
+                && pr.repo === key.repo && pr.number === key.number;
+            });
+            metadata = reviewObservation;
+          }
         }
       } else if (key === Id.THREAD_QUEUE) {
         const entry = queueScope.parse(value.scope, "encode", []).value.kind === "entry";
@@ -1055,6 +1071,9 @@ function buildRegistry() {
       return {
         requiredGrantScopes, profileVersion,
         responseSchema: refine(collectionResponse(projection, metadata), "matching reuse revision", response => {
+          if (profileVersion === 4) {
+            return (navigationVersion ?? 0) >= 4 && response.kind === 3 && response.items.length === 1 && !response.nextCursor;
+          }
           if (response.kind === 1) return !!value.knownRev && sameValue(value.knownRev, response.collectionRev);
           if (response.kind === 2) {
             return !!value.knownBaseline && sameValue(value.knownBaseline.rangeRev, response.rangeRev);
@@ -1174,6 +1193,9 @@ function buildRegistry() {
       streamItemSchema: eventBatch(union(...sources.map(op => op.responseSchema))),
     }, (v, navigationVersion) => {
       const source = resolveOperation(method, encodeValue(scope, v.scope), v.route ? undefined : navigationVersion);
+      if (topic === "collection" && source.profileId === ProfileId.NAVIGATION && source.profileVersion === 4) {
+        throw new SchemaError("constraint", [method], "verification is a one-shot read");
+      }
       return {
         profileId: source.profileId, profileVersion: source.profileVersion, additionalProfiles: source.additionalProfiles,
         requiredGrantScopes: source.requiredGrantScopes, allowedResponderRoles: source.allowedResponderRoles,

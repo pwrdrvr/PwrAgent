@@ -156,6 +156,7 @@ test("Connect account, PWF3 browser and owner interoperate over a managed tunnel
   ] };
   const reads = [];
   const service = new ConnectReads({
+    canonicalReview: async pr => pr,
     index: async () => index,
     read: async request => {
       reads.push(request);
