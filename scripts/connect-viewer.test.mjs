@@ -355,7 +355,7 @@ it("requires both grants and isolates colliding histories on one gateway", async
     bridge.activate({ owner, offer: () => offered ? { id: host.id, key: machine(host).key, label, grant: 7 } : undefined,
       forward: () => false }, life.signal);
     life.signal.addEventListener("abort", () => { peer.close(); source.close(); });
-    return { device, host, calls, withdraw() { offered = false; bridge.refresh(); },
+    return { device, host, calls, peer, withdraw() { offered = false; bridge.refresh(); },
       revoke() { approved = false; bridge.refresh(); } };
   });
   const socket = Object.assign(new EventTarget(), {
@@ -386,7 +386,31 @@ it("requires both grants and isolates colliding histories on one gateway", async
     await expect(open(targets[0], handset)).rejects.toThrow();
     const [first, second] = await Promise.all(targets.map(target => open(target)));
     expect([first.scopes, second.scopes]).toEqual([7, 3]);
-    const pages = await Promise.all([history(first), history(second)]);
+    // Stall the first fragment at the target's real Session port. The
+    // nested writer must not enqueue a second fragment or the next record.
+    const gate = Promise.withResolvers();
+    const targetPeer = targets[0].peer;
+    const write = targetPeer.sendStream.bind(targetPeer);
+    let held = 0;
+    const pause = vi.spyOn(targetPeer, "sendStream").mockImplementation(async frame => {
+      const packet = unpackPacket(frame.payload);
+      if (packet.kind === 5 && (packet.more || held)) {
+        held++;
+        await gate.promise;
+      }
+      return write(frame);
+    });
+    const pendingPage = history(first);
+    let otherPage;
+    try {
+      await vi.waitFor(() => expect(held).toBe(1), { interval: 1 });
+      otherPage = await history(second);
+      expect(held).toBe(1);
+    } finally {
+      pause.mockRestore();
+      gate.resolve();
+    }
+    const pages = [await pendingPage, otherPage];
     expect(pages.map(page => page.get(1)[0].get(1))).toEqual(["First", "Second"]);
     for (const target of targets) expect(target.calls).toEqual([pin(target.device, 0n).id]);
     targets[0].revoke();
@@ -401,28 +425,85 @@ it("requires both grants and isolates colliding histories on one gateway", async
 // A single clock step delivers one authenticated packet or a policy change.
 // The oracle tracks only the live binding for an owner, never the gateway's
 // rewritten channel number. A delayed reply must reach that binding or none.
+function circuitLink(wait) {
+  const abort = new AbortController();
+  const writes = [];
+  let receive;
+  return {
+    session: {
+      signal: abort.signal, profiles: new Map([[13, 1]]), receiveScopes: 7n, peerReceiveScopes: 7n,
+      bindConnect(handler) { receive = handler; },
+      send(frame) { writes.push(unpackPacket(frame.payload)); },
+      sendStream(frame) { this.send(frame); return wait ?? Promise.resolve(); },
+    },
+    writes,
+    emit(value) { return receive({ payload: pack(value) }); },
+  };
+}
+
+const ownerOffer = { id: "12345678-1234-4234-8234-000000000001", key: "a".repeat(43), grant: 7, label: "Owner" };
+
+it.each([2, 4, 8])("bounds startup policy lookups for %i peers with and without owner sharing", size => {
+  const counts = [false, true].map(sharing => {
+    const bridge = new ConnectBridge();
+    const policy = vi.fn(() => 7);
+    if (sharing) bridge.activate({ offer: () => ownerOffer }, new AbortController().signal);
+    for (let i = 0; i < size; i++) bridge.peer(circuitLink().session, policy);
+    return policy.mock.calls.length;
+  });
+  expect(counts).toEqual([0, size]);
+});
+
+it.each([3, 7])("keeps the requested grant %i across changes to the offered ceiling", grant => {
+  const bridge = new ConnectBridge();
+  const phone = circuitLink(), peer = circuitLink();
+  bridge.activate({ forward: () => true, offer: () => undefined }, new AbortController().signal);
+  bridge.peer(peer.session, () => 7);
+  bridge.phone(phone.session);
+  const offer = ceiling => peer.emit({ kind: 1, offers: [{ ...ownerOffer, grant: ceiling }] });
+  offer(3);
+  offer(7);
+  const { id, key } = ownerOffer;
+  phone.emit({ kind: 2, id, key, channel: 1, grant });
+  expect(peer.writes.at(-1)).toMatchObject({ kind: 2, grant });
+  const chunk = { channel: 1, bytes: Uint8Array.of(42), more: false };
+  phone.emit({ kind: 3, ...chunk });
+  expect(peer.writes.at(-1).kind).toBe(3);
+  peer.emit({ kind: 5, ...chunk });
+  expect(phone.writes.at(-1).kind).toBe(5);
+  offer(3);
+  expect(peer.writes.at(-1).kind).toBe(grant === 3 ? 3 : 4);
+});
+
+it.each([3, 5])("withholds inbound credit until the downstream write completes for kind %i", async kind => {
+  const bridge = new ConnectBridge();
+  const gate = Promise.withResolvers();
+  const phone = circuitLink(kind === 5 ? gate.promise : undefined);
+  const peer = circuitLink(kind === 3 ? gate.promise : undefined);
+  bridge.activate({ forward: () => true, offer: () => undefined }, new AbortController().signal);
+  bridge.peer(peer.session, () => 7);
+  bridge.phone(phone.session);
+  peer.emit({ kind: 1, offers: [ownerOffer] });
+  const { id, key } = ownerOffer;
+  phone.emit({ kind: 2, id, key, channel: 1, grant: 7 });
+  const source = kind === 3 ? phone : peer;
+  const consumed = vi.fn();
+  const work = Promise.resolve(source.emit({ kind, channel: 1, bytes: new Uint8Array(60000), more: true })).then(consumed);
+  await Promise.resolve();
+  expect(consumed).not.toHaveBeenCalled();
+  gate.resolve();
+  await work;
+  expect(consumed).toHaveBeenCalledOnce();
+});
+
 it.each([2, 4, 8])("bounds forwarded work with %i owners across withdrawal and late delivery", size => {
   const bridge = new ConnectBridge();
   const life = new AbortController();
   let forward = true;
   bridge.activate({ forward: () => forward, offer: () => undefined }, life.signal);
-  const link = () => {
-    const abort = new AbortController();
-    const writes = [];
-    let receive;
-    return {
-      session: {
-        signal: abort.signal, profiles: new Map([[13, 1]]), receiveScopes: 7n, peerReceiveScopes: 7n,
-        bindConnect(handler) { receive = handler; },
-        send(frame) { writes.push(unpackPacket(frame.payload)); },
-      },
-      writes,
-      emit(value) { receive({ payload: pack(value) }); },
-    };
-  };
-  const phone = link();
+  const phone = circuitLink();
   const owners = Array.from({ length: size }, (_, i) => {
-    const peer = link();
+    const peer = circuitLink();
     bridge.peer(peer.session, () => 7);
     const id = "12345678-1234-4234-8234-" + String(i).padStart(12, "0");
     const offer = { id, key: "a".repeat(43), grant: 7, label: "Machine " + i };

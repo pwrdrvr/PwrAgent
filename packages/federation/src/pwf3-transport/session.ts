@@ -225,10 +225,10 @@ export class Session {
     if (this.client) port.write(crypto.encodeClientInit(this.client.init), () => {});
   }
 
-  private connectFrame?: (frame: Pwf3Frame) => void;
+  private connectFrame?: (frame: Pwf3Frame) => void | Promise<void>;
   private connectNarrowed?: () => void;
 
-  bindConnect(receive: (frame: Pwf3Frame) => void, narrowed: () => void) {
+  bindConnect(receive: (frame: Pwf3Frame) => void | Promise<void>, narrowed: () => void) {
     if (!this.profiles?.has(Profile.CONNECT) || this.connectFrame) throw protocol;
     this.connectFrame = receive;
     this.connectNarrowed = narrowed;

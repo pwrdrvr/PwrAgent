@@ -1,4 +1,5 @@
 import { Pwf3FrameType, Pwf3ProfileId } from "@pwragent/shared/contracts/pwf3";
+import type { Pwf3Frame } from "../pwf3/codec";
 import { assemble, pack, unpackPacket, writeRecord, type Offer, type Packet } from "./connect-channel";
 import { Session, type Options } from "./session";
 
@@ -19,9 +20,18 @@ type Link = {
 };
 type Circuit = { phone: Link; owner: Link; upstream: number; downstream: number; grant: number };
 
+function frame(packet: Packet): Pwf3Frame {
+  return { lane: 4, frameType: Pwf3FrameType.RealtimeIo.CONNECT, flags: 0, streamId: 1, payload: pack(packet) };
+}
+
 function send(link: Link, packet: Packet) {
-  if (link.session.signal.aborted) return;
-  link.session.send({ lane: 4, frameType: Pwf3FrameType.RealtimeIo.CONNECT, flags: 0, streamId: 1, payload: pack(packet) });
+  if (!link.session.signal.aborted) link.session.send(frame(packet));
+}
+
+// Session.deliver returns inbound credit only after the next link writes.
+// A failed destination retires this circuit, never the unrelated source link.
+function forward(link: Link, packet: Packet, circuit: Circuit) {
+  return link.session.sendStream(frame(packet)).catch(() => end(circuit));
 }
 
 function end(circuit: Circuit) {
@@ -74,11 +84,11 @@ export class ConnectBridge {
     session.bindConnect(frame => {
       try {
         const packet = unpackPacket(frame.payload);
-        if (links === this.phones) this.fromPhone(link, packet);
-        else this.fromPeer(link, packet);
+        return links === this.phones ? this.fromPhone(link, packet) : this.fromPeer(link, packet);
       } catch { session.close(); }
     }, () => this.refresh());
-    this.refresh();
+    if (links === this.phones) this.publish([link]);
+    else this.advertise(link, this.local?.offer());
   }
 
   private available(phone: Link, owner: Link) {
@@ -86,12 +96,13 @@ export class ConnectBridge {
     return mask === 7 || mask === 3 ? mask : 0;
   }
 
-  private publish() {
-    for (const phone of this.phones) {
+  private publish(phones: Iterable<Link> = this.phones) {
+    for (const phone of phones) {
       const offers: Offer[] = [];
       if (phone.grant()) for (const link of this.peers) {
+        if (!link.offered) continue;
         const grant = this.available(phone, link);
-        if (grant && link.offered) offers.push({ ...link.offered, grant });
+        if (grant) offers.push({ ...link.offered, grant });
         if (offers.length === 32) break;
       }
       for (const circuit of phone.outgoing.values()) {
@@ -105,21 +116,23 @@ export class ConnectBridge {
     }
   }
 
+  private advertise(peer: Link, offer: Offer | undefined) {
+    const grant = offer ? peer.grant() : 0;
+    const offers: Offer[] = offer && (grant === 7 || grant === 3) ? [{ ...offer, grant }] : [];
+    for (const { session } of peer.incoming.values()) {
+      if (!offers.length || (Number(session.receiveScopes) & ~grant)) session.close();
+      else session.refresh();
+    }
+    const signature = JSON.stringify(offers);
+    if (signature !== peer.last) {
+      if (offers.length || peer.last) send(peer, { kind: 1, offers });
+      peer.last = signature;
+    }
+  }
+
   refresh() {
     const offer = this.local?.offer();
-    for (const peer of this.peers) {
-      const grant = peer.grant();
-      const offers: Offer[] = offer && (grant === 7 || grant === 3) ? [{ ...offer, grant }] : [];
-      for (const { session } of peer.incoming.values()) {
-        if (!offers.length || (Number(session.receiveScopes) & ~grant)) session.close();
-        else session.refresh();
-      }
-      const signature = JSON.stringify(offers);
-      if (signature !== peer.last) {
-        if (offers.length || peer.last) send(peer, { kind: 1, offers });
-        peer.last = signature;
-      }
-    }
+    for (const peer of this.peers) this.advertise(peer, offer);
     this.publish();
   }
 
@@ -131,21 +144,20 @@ export class ConnectBridge {
       phone.received = channel;
       const matches = [...this.peers].filter(peer => peer.offered?.id === packet.id && peer.offered.key === packet.key);
       const owner = matches[0];
-      const grant = owner && this.available(phone, owner);
-      if (!grant || matches.length !== 1 || phone.outgoing.size >= 32 || owner.outgoing.size >= 64) {
+      const grant = owner && (packet.grant & this.available(phone, owner));
+      if ((grant !== 3 && grant !== 7) || matches.length !== 1 || phone.outgoing.size >= 32 || owner.outgoing.size >= 64) {
         return send(phone, { kind: 6, channel });
       }
       const downstream = ++owner.next;
       const circuit = { owner, phone, upstream: channel, downstream, grant };
       owner.outgoing.set(downstream, circuit);
       phone.outgoing.set(channel, circuit);
-      send(owner, { ...packet, channel: downstream, grant });
-      return;
+      return forward(owner, { ...packet, channel: downstream, grant }, circuit);
     }
     const circuit = phone.outgoing.get(channel);
     if (!circuit) return;
-    if (packet.kind !== 3 || this.available(phone, circuit.owner) !== circuit.grant) return end(circuit);
-    send(circuit.owner, { ...packet, channel: circuit.downstream });
+    if (packet.kind !== 3 || (this.available(phone, circuit.owner) & circuit.grant) !== circuit.grant) return end(circuit);
+    return forward(circuit.owner, { ...packet, channel: circuit.downstream }, circuit);
   }
 
   private fromPeer(peer: Link, packet: Packet) {
@@ -162,8 +174,8 @@ export class ConnectBridge {
     if (packet.kind === 5 || packet.kind === 6) {
       const circuit = peer.outgoing.get(channel);
       if (!circuit) return;
-      if (packet.kind === 6 || this.available(circuit.phone, peer) !== circuit.grant) return end(circuit);
-      return send(circuit.phone, { ...packet, channel: circuit.upstream });
+      if (packet.kind === 6 || (this.available(circuit.phone, peer) & circuit.grant) !== circuit.grant) return end(circuit);
+      return forward(circuit.phone, { ...packet, channel: circuit.upstream }, circuit);
     }
     if (packet.kind === 2) return this.accept(peer, packet);
     const entry = peer.incoming.get(channel);
@@ -183,8 +195,17 @@ export class ConnectBridge {
       || peer.incoming.size >= 64) return send(peer, { kind: 6, channel });
     const session = new Session({
       write(bytes, done) {
-        writeRecord(value => send(peer, value), 5, channel, bytes);
-        done();
+        // Only one fragment per nested writer may wait in the outer mux.
+        const fragments: Packet[] = [];
+        writeRecord(value => fragments.push(value), 5, channel, bytes);
+        const write = async () => {
+          for (const packet of fragments) {
+            if (session.signal.aborted) return;
+            await peer.session.sendStream(frame(packet));
+          }
+          done();
+        };
+        void write().catch(() => session.close());
       },
       pause() { session.close(); }, resume() {},
       close() {

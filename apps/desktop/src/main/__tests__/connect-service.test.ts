@@ -126,6 +126,47 @@ it("offers an owner without a listener and preserves its identity when attaching
   expect(state.saved?.privateKeyPem).toBe(original?.privateKeyPem);
 });
 
+it("keeps one routed owner alive through direct gateway loss, restore and retry", async () => {
+  await prepare();
+  const service = getManagedConnect();
+  await service.run({ action: "connect-owner" });
+  await service.run({ action: "connect-gateway" });
+  const original = state.saved?.host;
+  await disposeManagedConnect();
+  state.offline = true;
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+  const activate = vi.spyOn(connectBridge, "activate");
+  const restored = getManagedConnect();
+  await restored.run({ action: "restore" });
+  expect(activate).toHaveBeenCalledOnce();
+  const [owner, signal] = activate.mock.calls[0];
+  expect(owner.offer()?.id).toBe(original);
+  await expect(restored.run({ action: "connect-pair" })).rejects.toThrow();
+  await restored.run({ action: "connect-route-pair" });
+  const invite = owner.offer()?.nonce;
+  expect(invite).toBeTruthy();
+  await restored.run({ action: "connect-retry" });
+  state.offline = false;
+  await restored.run({ action: "connect-retry" });
+  expect(restored.status.state).toBe("online");
+  expect(signal.aborted).toBe(false);
+  expect(owner.offer()?.nonce).toBe(invite);
+  expect(activate).toHaveBeenCalledOnce();
+  state.offline = true;
+  expect(owner.offer()?.id).toBe(original);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(restored.status.readiness?.kind).toBe("gateway-unavailable");
+  expect(signal.aborted).toBe(false);
+  expect(owner.offer()?.nonce).toBe(invite);
+  state.offline = false;
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(restored.status.state).toBe("online");
+  expect(activate).toHaveBeenCalledOnce();
+  await restored.run({ action: "connect-unlink" });
+  expect(signal.aborted).toBe(true);
+  expect(owner.offer()).toBeUndefined();
+});
+
 it("binds only to the existing verified gateway and unlinks without stopping it", async () => {
   await prepare();
   const service = getManagedConnect();

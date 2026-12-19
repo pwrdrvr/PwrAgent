@@ -111,6 +111,8 @@ class ManagedConnect {
   private refresh?: () => void;
   private controller?: AbortController;
   private active?: () => boolean;
+  private direct?: { active(): boolean; abort(): void };
+  private attach?: (target: Awaited<ReturnType<typeof protectedGateway>>) => void;
   private work = Promise.resolve();
   private retry?: NodeJS.Timeout;
   private failures = 0;
@@ -130,12 +132,12 @@ class ManagedConnect {
       : { ...this.state, compatibility: { observedAt, detail: connectCompatibilityDetail } };
     if (!record) return state;
     const status = { ...state, hostname: record.hostname, devices: record.devices,
-      viaOnly: record.viaOnly, share: record.share };
+      viaOnly: record.viaOnly, share: record.share && !!this.active?.() };
     const pending = this.pairing.current;
     if (pending && this.routedInvite && this.active?.()) {
       return { ...status, invite: { ...pending, routed: true, url: "" } };
     }
-    if (!pending || !this.publicKey || !record.gateway || !this.active?.()) return status;
+    if (!pending || !this.publicKey || !record.gateway || !this.direct?.active()) return status;
     const params = new URLSearchParams({ id: record.host, host: record.hostname, key: this.publicKey,
       access: "oauth", team: record.gateway.team,
       name: ownerName(), nonce: pending.nonce, expires: String(pending.expires) });
@@ -152,6 +154,7 @@ class ManagedConnect {
   cancel() { this.controller?.abort(); }
 
   private claim = () => {
+    if (this.held) return;
     if (!getRuntimeLeaseManager().acquire("federation", "connect").acquired) {
       throw new SetupFailure("Another instance is using Federation for this profile.");
     }
@@ -173,6 +176,8 @@ class ManagedConnect {
     this.pairing.cancel();
     this.refresh = undefined;
     this.active = undefined;
+    this.direct = undefined;
+    this.attach = undefined;
     this.publicKey = undefined;
     if (this.held) getRuntimeLeaseManager().release("federation", "connect");
     this.held = false;
@@ -203,7 +208,7 @@ class ManagedConnect {
         || !getRuntimeLeaseManager().snapshot("federation").leaseHeld) throw new Error("Connect is offline.");
       if (action === "connect-pair" || action === "connect-route-pair") {
         const routed = action === "connect-route-pair";
-        if (this.state.state !== "online" || record.devices.length >= 16 || (routed ? !record.share : record.viaOnly)) {
+        if (record.devices.length >= 16 || (routed ? !record.share : !this.direct?.active())) {
           throw new Error("Cannot add a phone.");
         }
         this.routedInvite = routed;
@@ -227,7 +232,8 @@ class ManagedConnect {
       if (!("key" in request)) throw new Error("Device key required.");
       const devices = record.devices.filter(device => device.key !== request.key);
       if (action === "connect-approve") {
-        if (typeof request.send !== "boolean" || !this.pairing.consume(request.nonce, request.key)
+        if ((!this.routedInvite && !this.direct?.active()) || typeof request.send !== "boolean"
+          || !this.pairing.consume(request.nonce, request.key)
           || devices.length !== record.devices.length || devices.length >= 16) throw new Error("Pairing expired.");
         devices.push({ key: request.key, send: request.send });
       } else if (devices.length === record.devices.length) return;
@@ -241,12 +247,22 @@ class ManagedConnect {
     }
     if (action === "connect-status") return;
 
+    // Retrying the Access listener must not reset an independently pinned
+    // owner, its pending approval, or its active encrypted phone sessions.
+    const reuse = (action === "connect-retry" || action === "connect-gateway")
+      && this.registration?.share && this.active?.();
     let linked = this.state.linked;
-    this.stop();
-    const controller = this.controller = new AbortController();
-    const { signal } = controller;
+    if (reuse) {
+      clearTimeout(this.retry);
+      this.detach();
+    } else {
+      this.stop();
+      this.controller = new AbortController();
+    }
+    const { signal } = this.controller!;
+    let keepOwner = false;
     try {
-      let record = await loadConnectRegistration();
+      let record = reuse ? this.registration : await loadConnectRegistration();
       linked = !!record;
       signal.throwIfAborted();
       if (!record && action !== "connect-gateway" && action !== "connect-owner") {
@@ -276,15 +292,18 @@ class ManagedConnect {
         await saveConnectRegistration(record);
         linked = true;
       }
-      if (record?.viaOnly && action !== "connect-gateway") {
-        if (!this.held) this.claim();
+      if (!reuse && (record?.share || record?.viaOnly)) {
+        this.claim();
         signal.throwIfAborted();
         this.setRegistration(record);
-        this.start(record, undefined, signal);
+        this.attach = this.start(record, signal);
+      }
+      if (record?.viaOnly && action !== "connect-gateway") {
         this.state = { linked: true, state: "online" };
         this.failures = 0;
         return;
       }
+      keepOwner = !!record?.share;
       const target = await protectedGateway(record?.viaOnly ? undefined : record, signal, this.claim);
       if (record?.viaOnly) {
         record = { ...record, hostname: target.hostname, gateway: target.policy, viaOnly: false };
@@ -299,12 +318,14 @@ class ManagedConnect {
       signal.throwIfAborted();
       if (!target.active()) throw new Error("Gateway changed");
       this.setRegistration(record);
-      this.start(record, target, signal);
+      this.attach ??= this.start(record, signal);
+      this.attach(target);
       this.state = { linked: true, state: "online" };
       this.failures = 0;
     } catch (error) {
       const cancelled = signal.aborted;
-      this.stop();
+      if (keepOwner && this.active?.()) this.detach();
+      else this.stop();
       if (cancelled && !linked) {
         this.state = { linked: false, state: "off" };
         return;
@@ -321,7 +342,13 @@ class ManagedConnect {
     }
   }
 
-  private start(record: ConnectRegistration, target: Awaited<ReturnType<typeof protectedGateway>> | undefined, signal: AbortSignal) {
+  private detach() {
+    this.direct?.abort();
+    this.direct = undefined;
+    if (!this.routedInvite) this.pairing.cancel();
+  }
+
+  private start(record: ConnectRegistration, signal: AbortSignal) {
     const registry = getDesktopBackendRegistry();
     const runtime = getDesktopFederationRuntime();
     let name = ownerName();
@@ -359,7 +386,8 @@ class ManagedConnect {
     const identity = Pwf3IdentityKeyStore.fromPem(record.host, record.privateKeyPem);
     this.publicKey = Buffer.from(identity.key).toString("base64url");
     // A detached route must never consult the replacement gateway's grants.
-    const active = () => !signal.aborted && !!this.active?.();
+    const active = () => !signal.aborted && getRuntimeLeaseManager().snapshot("federation").leaseHeld;
+    this.active = active;
     const options: ConnectHostOptions = {
       identity, origin: "null", signal,
       // Requests arrive only after the session role exchange, so the phone
@@ -390,8 +418,21 @@ class ManagedConnect {
       },
     };
     const bridge = runtime.connectBridge;
-    const attached = target?.gateway.attachPhone(record.hostname, { ...options, connected: bridge?.phone });
-    this.active = () => (!target || (!!attached?.() && target.active())) && getRuntimeLeaseManager().snapshot("federation").leaseHeld;
+    const attach = (target: Awaited<ReturnType<typeof protectedGateway>>) => {
+      const ingress = new AbortController();
+      const lifetime = AbortSignal.any([signal, ingress.signal]);
+      const allowed = () => !lifetime.aborted && active() && target.active() && attached();
+      const attached = target.gateway.attachPhone(target.hostname, {
+        ...options, signal: lifetime, connected: bridge?.phone,
+        local: {
+          ...options.local!,
+          pins: () => allowed() ? this.pins : [],
+          pairing: () => allowed() && !this.routedInvite && !!this.pairing.current,
+          observe: peer => { if (allowed() && !this.routedInvite) this.pairing.observe(peer); },
+        },
+      });
+      this.direct = { active: allowed, abort: () => ingress.abort() };
+    };
     if (bridge) {
       const owner = phoneOptions(options, options.local!.pins);
       owner.ready = session => session.signal.addEventListener("abort", () => reads.closed(session), { once: true });
@@ -400,7 +441,7 @@ class ManagedConnect {
       };
       bridge.activate({
         owner,
-        forward: peer => active() && !!this.registration?.devices.some(d => d.forward && peer === "device-" + d.key),
+        forward: peer => !!this.direct?.active() && !!this.registration?.devices.some(d => d.forward && peer === "device-" + d.key),
         offer: () => {
           if (!active() || !this.registration?.share || !this.publicKey) return;
           const pending = this.routedInvite ? this.pairing.current : undefined;
@@ -437,6 +478,10 @@ class ManagedConnect {
     });
     const timer = setInterval(() => {
       if (this.active?.()) {
+        if (this.direct && !this.direct.active()) {
+          this.detach();
+          void this.run({ action: "connect-retry" });
+        }
         if (this.routedInvite && !this.pairing.current) {
           this.routedInvite = false;
           bridge?.refresh();
@@ -455,6 +500,7 @@ class ManagedConnect {
       clearInterval(timer);
       clearTimeout(pending);
     }, { once: true });
+    return attach;
   }
 }
 

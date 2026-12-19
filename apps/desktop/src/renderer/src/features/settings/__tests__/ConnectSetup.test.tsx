@@ -31,6 +31,15 @@ it("uses an existing protected gateway and unlinks only phone access", async () 
     .toEqual(["connect-gateway", "connect-pair", "connect-unlink"]);
 });
 
+it("offers only routed pairing while the owner's direct gateway is unavailable", async () => {
+  const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({
+    ...off, connect: { linked: true, state: "reconnecting", share: true, hostname: "studio.example.com" },
+  }));
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  expect(await screen.findByRole("button", { name: "Pair through a gateway" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Pair iPhone" })).not.toBeInTheDocument();
+});
+
 it("keeps pairing unavailable when Access could not be verified", async () => {
   const configure = vi.fn(async ({ action }: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
     if (action === "connect-gateway") return { ...off, connect: { linked: false, state: "failed", detail: "Access unavailable" } };

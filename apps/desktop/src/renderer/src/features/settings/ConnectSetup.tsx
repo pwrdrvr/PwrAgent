@@ -298,7 +298,8 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
         </div>
       </> : <>
         <p>End-to-end encrypted · {status.viaOnly ? "Through a paired gateway" : status.hostname}</p>
-        {status.state === "online" && <>
+        {(status.state === "online" || status.share) && <>
+          {status.state !== "online" && <p>Direct access is unavailable. Pairing through trusted gateways is still available.</p>}
           <p>Offering shares this computer’s name with trusted gateways. Each phone still needs your approval here.</p>
           <div className="settings-button-row">
             {button(status.share ? "Stop offering this computer" : "Offer through trusted gateways",
