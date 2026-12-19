@@ -695,6 +695,14 @@ function buildCommands() {
     })),
     factoryBuilderIsolation: opt(lit(FACTORY_BUILDER_ISOLATION)),
   });
+  const pushedFile = row({ path: text(4096, 1), sizeBytes: u32, sha256: text(64, 64) });
+  const receiveHandoff = command(2, Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
+    | Pwf3GrantScope.SCOPE_BLOB_WRITE);
+  const handoffResult = row({
+    handoffId: id, sourceThreadId: id, instanceId: peer, backend: nativeBackend, threadId: id,
+    directoryPath: text(4096, 1), sourceArchived: bool, sourceLocked: opt(bool), summarySource: opt(one("agent", "digest")),
+    title: opt(label), warnings: array(body, 128),
+  });
   const queued = { queueEntryId: id, expectedRevision: revision };
   const scheduled = { actionId: id, expectedRevision: revision };
   const scheduleTarget = tagged("kind", 1, [
@@ -877,12 +885,31 @@ function buildCommands() {
     "notifications.seen": operate(threadKey, request),
     "notifications.dismiss": operate(threadKey, request),
     "notifications.manage": operate(threadKey, row({ requestId: id, enabled: bool })),
-    "handoff.prepare": manage(threadKey, row({ destination: peer }), ref),
-    "handoff.send": manage(threadKey, row({ destination: peer, resources })),
-    "handoff.import": manage(ownerTarget, row({ resources }), threadKey),
+    "handoff.prepare": receiveHandoff(ownerTarget, row({
+      repository: opt(text(4096, 1)), automatedInitiator: opt(bool), continuation: opt(row({ backend: nativeBackend })),
+      git: opt(row({ head: id, ref: id, origin: text(4096, 1), sourceBranch: opt(id), cwdRelative: opt(text(4096)) })),
+      gitBundle: opt(row({
+        head: id, indexCommit: id, worktreeCommit: id, bundleRefPrefix: id, origin: opt(text(4096)),
+        sourceBranch: opt(id), upstreamRef: opt(id), fetchRefs: array(id, 4096), prerequisites: array(id, 4096),
+        cwdRelative: opt(text(4096)),
+      })),
+    }), row({
+      version: one(2, 3), platform: id, git: opt(row({ head: id })), gitBundle: opt(row({ head: id })),
+      backends: opt(array(nativeBackend, 256)),
+    })),
+    "handoff.send": command(2, 12n)(threadKey, row({
+      targetInstanceId: peer, handoffId: opt(id), operation: one("copy", "move"), targetRepositoryPath: opt(text(4096, 1)),
+      automatedInitiator: opt(bool), continuation: opt(row({
+        backend: opt(nativeBackend), model: opt(id), reasoningEffort: opt(id), executionMode: opt(one("default", "auto")),
+        summaryMode: opt(one("agent", "digest")), instructions: opt(body), runningPolicy: opt(one("wrap_up", "wait", "stop")),
+      })),
+    }), handoffResult),
+    "handoff.import": receiveHandoff(ownerTarget, row({
+      handoffId: id, file: pushedFile, targetRepositoryPath: opt(text(4096, 1)), automatedInitiator: opt(bool),
+    }), handoffResult),
     "messaging.deliver": deliver(destination, row(message)),
     "file.push": command(2, 512n)(ownerTarget, row({ ref: row({ ...resourceIdentity, purpose: lit("filePush") }) }),
-      row({ path: text(4096, 1), sizeBytes: u32, sha256: text(64, 64) })),
+      pushedFile),
     "messaging.exportOriginal": deliver(originalContext, row({ attachmentId: id, receiptId: id }), original),
     "pty.rename": shell(terminal, row({ lease: id, name: label })),
     "messaging.upload": deliver(destination, ref),

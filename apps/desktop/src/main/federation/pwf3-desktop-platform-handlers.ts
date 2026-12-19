@@ -228,9 +228,9 @@ export interface DesktopPlatformServices extends DesktopServices {
     manage: ThreadChange<"notifications.manage">;
   };
   handoff: {
-    prepare(thread: Thread, destination: string, caller: Write): Promise<Result<"handoff.prepare">>;
-    send: ThreadChange<"handoff.send">;
-    import(input: Input<"handoff.import">, caller: Write): Promise<Thread>;
+    prepare(input: Input<"handoff.prepare">, caller: Write): Promise<Result<"handoff.prepare">>;
+    send(input: Thread & Input<"handoff.send">, caller: Write): Promise<Result<"handoff.send">>;
+    import(input: Input<"handoff.import">, caller: Write): Promise<Result<"handoff.import">>;
   };
   messaging: {
     originals?(selector: Selector<"messaging.originals">, caller: Read): Promise<QueryResult<"messaging.originals">>;
@@ -902,9 +902,13 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     notificationsSeen: (t, i, c, w) => confirm(d.notifications.seen({ ...local(t), ...i }, { ...c, ...w })),
     notificationsDismiss: (t, i, c, w) => confirm(d.notifications.dismiss({ ...local(t), ...i }, { ...c, ...w })),
     notificationsManage: (t, i, c, w) => confirm(d.notifications.manage({ ...local(t), ...i }, { ...c, ...w })),
-    handoffPrepare: async (t, i, c, w) => ({ ...completed, result: await d.handoff.prepare(local(t), i.destination, { ...c, ...w }) }),
-    handoffSend: (t, i, c, w) => confirm(d.handoff.send({ ...local(t), ...i }, { ...c, ...w })),
-    handoffImport: async (_, i, c, w) => ({ ...completed, result: await d.handoff.import(i, { ...c, ...w }) }),
+    handoffPrepare: async (_, i, c, w) => ({ ...completed, result: await d.handoff.prepare(i, { ...c, ...w }) }),
+    handoffSend: async (t, i, c, w) => ({ ...completed, result: await d.handoff.send({ ...local(t), ...i }, { ...c, ...w }) }),
+    handoffImport: async (_, i, c, w) => {
+      const result = await d.handoff.import(i, { ...c, ...w });
+      d.stampOrigin!(c.authenticatedOrigin, { backend: result.backend, threadId: result.threadId });
+      return { ...completed, result };
+    },
     messagingDeliver: (t, i, c, w) => confirm(d.messaging.deliver({ ...t, ...i }, { ...c, ...w })),
     async messagingExportOriginal(t, i, c, w) {
       local(t.thread);

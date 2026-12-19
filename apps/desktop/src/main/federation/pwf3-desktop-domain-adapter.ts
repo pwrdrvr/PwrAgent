@@ -468,7 +468,7 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
 
 // Desktop services can explicitly set optional fields to undefined. Wire
 // structs require omission, and must still reject undeclared fields.
-function launchResult<T extends object>(result: T): T {
+export function omitUndefinedFields<T extends object>(result: T): T {
   const copy = structuredClone(result);
   function omit(value: object) {
     for (const [key, field] of Object.entries(value)) {
@@ -514,7 +514,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       const result = { backend: created.backend, threadId: created.threadId };
       options.stampOrigin(context.authenticatedOrigin, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
-      return { ...completed, result: launchResult(created) };
+      return { ...completed, result: omitUndefinedFields(created) };
     },
     async threadFork(thread, { turnId, title, projectKey, ...settings }, context) {
       if (!options.stampOrigin) return failed;
@@ -532,7 +532,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       const result = { backend: fork.backend, threadId: fork.threadId };
       options.stampOrigin(context.authenticatedOrigin, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
-      return { ...completed, result: launchResult(fork) };
+      return { ...completed, result: omitUndefinedFields(fork) };
     },
     async threadRename(thread, { title, expectedName }) {
       await registry.renameThread({ ...local(thread), name: title, ...(expectedName !== undefined && { expectedName }) });
@@ -975,7 +975,7 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
     override async dispatch(request: Dispatch, context: OwnerContext) {
       check(options, context, request);
       if (!writes[commandBindings[request.tag][0]]) unsupported();
-      if ((request.tag === "thread.create" || request.tag === "thread.fork" || request.tag === "launchpad.materialize")
+      if ((request.tag === "thread.create" || request.tag === "thread.fork" || request.tag === "launchpad.materialize" || request.tag === "handoff.import")
         && !options.stampOrigin) unsupported();
       if (request.tag === "file.push" && (request.typedInput.ref.owner !== options.owner
         || request.typedInput.ref.purpose !== "filePush")) deny();

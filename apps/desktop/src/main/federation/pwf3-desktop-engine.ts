@@ -1,3 +1,4 @@
+import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { basename, isAbsolute, join, posix, relative, sep, win32 } from "node:path";
@@ -36,7 +37,7 @@ import { queueRow } from "../app-server/pwf3-owner-projections";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { createPwf3CommandReceiptStore } from "../storage/desktop-federation-storage";
 import { bindApplication } from "./pwf3-application";
-import { createDesktopDomainDispatcher, local, type DesktopServices } from "./pwf3-desktop-domain-adapter";
+import { createDesktopDomainDispatcher, local, omitUndefinedFields, type DesktopServices } from "./pwf3-desktop-domain-adapter";
 import { createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
 import { createDesktopHistoryAdapter } from "./pwf3-desktop-history-adapter";
 import { boundedBody, operatorText, policy as policyState, createDesktopPlatformHandlers, type DesktopPlatformServices } from "./pwf3-desktop-platform-handlers";
@@ -53,11 +54,14 @@ type Host = Binding[2];
 type Application = ReturnType<typeof bindApplication>;
 type Destination = Extract<Dispatch, { tag: "messaging.upload" }>["target"];
 
+type Handoff = Pick<import("./thread-instance-handoff-service").ThreadInstanceHandoffService, "send" | "prepare" | "receive">;
+
 interface Services extends Pick<DesktopServices, "admin" | "recents" | "navigation" | "factoryProjects" | "messagingPlatforms" | "projects"> {
   registry: DesktopBackendRegistry;
   overlay: DesktopPlatformServices["overlay"] & Pick<import("../storage/desktop-overlay-store").DesktopOwnerStorage, "readThreadPricing">;
   factoryPeer: import("./federation-runtime").DesktopFederationRuntime["getFactoryPeerHandler"];
   checkoutCatalog(viewer: string, offset: number): unknown;
+  handoff(): Handoff | undefined;
   reviewedStart: ReviewedTodoWorkflow;
   backend: Pick<import("./federation-backend-bridge").FederationBackendOperations,
     "setThreadPin" | "setThreadReaction" | "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
@@ -98,7 +102,7 @@ const enabled = new Set<Dispatch["tag"] | DomainRead["tag"]>([
   "thread.snooze", "thread.settle", "thread.lock", "thread.tokenMiser", "thread.jobMonitor",
   "model.recents", "model.record", "directory.roots", "directory.browse", "directory.pin",
   "mcp.servers", "mcp.describe", "mcp.threadConnections", "factory.projects", "messaging.platforms",
-  "file.push", "messaging.upload", "todo.action", "directory.register", "git.clone", "git.cancelClone",
+  "handoff.prepare", "handoff.import", "handoff.send", "file.push", "messaging.upload", "todo.action", "directory.register", "git.clone", "git.cancelClone",
   "git.status", "git.workingState", "git.pullRequests", "git.forge",
   "thread.skills", "files.browse", "files.recent", "mcp.connections", "agent.memory", "agent.writeMemory",
   "thread.model", "mcp.configure", "environment.run", "environment.set", "environment.stop",
@@ -344,6 +348,11 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if ((request.tag === "thread.skills" || request.tag.startsWith("files.")) && !host.permissions().filePull) return false;
         if (request.tag.startsWith("pty.") && !host.permissions().remoteShells) return false;
         if (request.tag.startsWith("tcp.") && !host.permissions().portForwarding) return false;
+        if (request.tag.startsWith("handoff.")) {
+          const caps = capabilities(context.authenticatedOrigin);
+          if (context.callerNamespace || !desktop.handoff() || !caps.includes("turn_control") || !caps.includes("environment_actions")
+            || (request.tag !== "handoff.send" && !filePushEnabled(context.authenticatedOrigin))) return false;
+        }
         if (request.tag === "file.push" && !filePushEnabled(context.authenticatedOrigin)) return false;
         if ((request.tag === "operator.requests" || request.tag === "operator.state") && !capabilities(context.authenticatedOrigin).includes("pending_request_control")) return false;
         if (request.tag === "todo.review" || request.tag === "todo.autoFix") {
@@ -363,7 +372,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             || !capabilities(viewer).includes("remote_project_management_v1"))) return false;
         }
         if ("target" in request && (request.tag.startsWith("turn.") || request.tag.startsWith("queue.")
-          || request.tag === "thread.fork" || request.tag === "agent.stop" || request.tag === "thread.rename"
+          || request.tag === "thread.fork" || request.tag === "handoff.send" || request.tag === "agent.stop" || request.tag === "thread.rename"
           || request.tag === "thread.lock" || request.tag === "thread.tokenMiser" || request.tag === "thread.model"
           || request.tag === "agent.writeMemory" || request.tag === "mcp.configure" || request.tag.startsWith("environment."))) {
           if (!("threadId" in target) || typeof target.threadId !== "string"
@@ -724,6 +733,37 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
         },
       });
     },
+    async prepareHandoff(request: Parameters<Handoff["prepare"]>[0]) {
+      const receipt = await this.command({
+        ...admission(this), tag: "handoff.prepare", target: { owner: peer }, typedInput: omitUndefinedFields(request),
+      });
+      if (receipt.tag !== "handoff.prepare" || receipt.outcome !== "completed" || !receipt.result) {
+        throw new Error("Handoff preparation was not confirmed.");
+      }
+      return receipt.result;
+    },
+    async importHandoff(request: Parameters<Handoff["receive"]>[1]) {
+      const receipt = await this.command({
+        ...admission(this, request.handoffId), tag: "handoff.import", target: { owner: peer }, typedInput: omitUndefinedFields(request),
+      }, AbortSignal.timeout(600000));
+      if (receipt.tag !== "handoff.import" || receipt.outcome !== "completed" || !receipt.result) {
+        throw new Error("Handoff import was not confirmed.");
+      }
+      return receipt.result;
+    },
+    async sendHandoff(request: Parameters<Handoff["send"]>[0]) {
+      const { sourceThreadId, sourceBackend = "codex", continuation, ...settings } = request;
+      const { executionMode, ...options } = continuation ?? {};
+      if (executionMode === "full-access") throw new CommandError(E.ERR_SCOPE_DENIED);
+      const receipt = await this.command({
+        ...admission(this, request.handoffId), tag: "handoff.send", target: { backend: sourceBackend, threadId: sourceThreadId },
+        typedInput: omitUndefinedFields({ ...settings, ...(continuation && { continuation: { ...options, executionMode } }) }),
+      }, AbortSignal.timeout(600000));
+      if (receipt.tag !== "handoff.send" || receipt.outcome !== "completed" || !receipt.result) {
+        throw new Error("Handoff was not confirmed.");
+      }
+      return receipt.result;
+    },
     async sendAttachment(target: Destination, data: Uint8Array, mediaType: string, signal: AbortSignal) {
       const ref = await transfers.messagingAttachment(target, "original", mediaType, data, signal);
       const result = await this.command({
@@ -1053,6 +1093,15 @@ async function checkoutViews(desktop: Services,
   throw new CommandError(E.ERR_ITEM_TOO_LARGE);
 }
 
+function handoffService(desktop: Services, input: { automatedInitiator?: boolean }) {
+  if (input.automatedInitiator) {
+    assertDesktopProviderAutomationAllowed({ provider: "codex", callerOrigin: "federated_agent" });
+  }
+  const service = desktop.handoff();
+  if (!service) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+  return service;
+}
+
 function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"],
   leaseTarget: AsyncLocalStorage<string>, input: DesktopServices["input"],
   upload: DesktopPlatformServices["messaging"]["upload"]): DesktopPlatformServices {
@@ -1165,7 +1214,19 @@ function platformServices(host: DesktopHost, pty: DesktopPlatformServices["pty"]
         return result.snapshot;
       },
       seen: unsupported, dismiss: unsupported, manage: unsupported },
-    handoff: { prepare: unsupported, send: unsupported, import: unsupported },
+    handoff: {
+      async prepare(input) {
+        return omitUndefinedFields(await handoffService(desktop, input).prepare(input));
+      },
+      async import(input, caller) {
+        return omitUndefinedFields(await handoffService(desktop, input).receive(caller.authenticatedOrigin, input));
+      },
+      async send({ threadId, backend, ...input }) {
+        return omitUndefinedFields(await handoffService(desktop, input).send({
+          ...input, sourceBackend: backend, sourceThreadId: threadId,
+        }));
+      },
+    },
     messaging: { supportsPdf: unsupported, destinations: unsupported, binding: unsupported, deliver: unsupported,
       upload },
     factory: {
@@ -1266,7 +1327,7 @@ function nativeDurable({ request }: Durable, steer: boolean) {
     && request.input.length === 1 && item?.type === "text" && Object.keys(item).every(key => key === "type" || key === "text");
 }
 
-function admission(client: Client, requestId: string = randomUUID()) {
+function admission(client: { peer: string }, requestId: string = randomUUID()) {
   return { owner: client.peer, requestId, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32) };
 }
 

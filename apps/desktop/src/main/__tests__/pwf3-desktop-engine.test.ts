@@ -991,3 +991,30 @@ it.each([false, true])("routes desktop create and fork through native receipts (
   expect(owner.desktop.registry.forkThread).toHaveBeenCalledWith(expect.objectContaining({ sourceThreadId: "created", lastTurnId: "old" }));
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("binds native handoff import to the verified sender and stamps its result (gateway %s)", async routed => {
+  const { owner, gateway, client, legacy } = await network(routed);
+  for (const node of [owner, gateway]) node?.caps.push("thread_handoff", "environment_actions");
+  const handoffId = "61d449db-b067-4e51-a408-a5a9763767db";
+  const imported = {
+    handoffId, sourceThreadId: "t", instanceId: "owner", backend: "codex", threadId: "copy",
+    directoryPath: "/new", sourceArchived: false, warnings: [],
+  };
+  const receive = vi.fn(async () => imported);
+  const prepare = vi.fn(async () => ({ version: 2, platform: "linux" }));
+  Object.assign(owner.desktop, { handoff: () => ({ receive, prepare }) });
+  const target = { owner: client.peer };
+  const base = { ...target, target, requestId: handoffId, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32) };
+  const preflight = { ...base, tag: "handoff.prepare", typedInput: {} } as const;
+  await expect(client.command(preflight)).rejects.toThrow();
+  expect(prepare).not.toHaveBeenCalled();
+  owner.permissions.filePush = true;
+  await expect(client.command(preflight)).resolves.toMatchObject({ result: { version: 2, platform: "linux" } });
+  const file = await pushFederationFile(client, bytes, "test.pwragent-handoff");
+  const command = { ...base, requestId: "import", tag: "handoff.import", typedInput: { handoffId, file } } as const;
+  await expect(client.command(command)).resolves.toMatchObject({ result: imported });
+  await expect(client.command(command)).resolves.toMatchObject({ result: imported });
+  expect(receive).toHaveBeenCalledExactlyOnceWith("viewer", { handoffId, file });
+  expect(owner.engine.origins.get("codex", "copy")).toBe("viewer");
+  expect(legacy).not.toHaveBeenCalled();
+});

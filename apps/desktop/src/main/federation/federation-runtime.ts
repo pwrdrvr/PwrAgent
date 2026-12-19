@@ -4977,6 +4977,8 @@ export class DesktopFederationRuntime {
     }
     const peer = this.visiblePeers().find((candidate) => candidate.id === sourceInstanceId);
     if (!peer?.capabilities.includes("thread_handoff")) throw new Error("Update PwrAgent on the source machine to enable thread handoff.");
+    const native = this.application?.client(sourceInstanceId);
+    if (native) return native.sendHandoff(request);
     return await this.rpcFor({ scope: "remote", instanceId: sourceInstanceId }).request<HandoffInstanceThreadResult>({
       method: THREAD_HANDOFF_METHODS.send, params: request, timeoutMs: null,
     });
@@ -6255,7 +6257,7 @@ export class DesktopFederationRuntime {
       push: (instanceId, source, options) => this.pushFile({ scope: "remote", instanceId }, source, undefined, options),
       supportsResumable: (instanceId) => this.supportsResumableBlobs(instanceId),
       retryNow: (instanceId) => this.retryHandoffNow(instanceId),
-      remoteImport: (instanceId, request) => this.rpcFor({ scope: "remote", instanceId }).request({
+      remoteImport: (instanceId, request) => this.application?.client(instanceId)?.importHandoff(request) ?? this.rpcFor({ scope: "remote", instanceId }).request({
         method: THREAD_HANDOFF_METHODS.import, params: request, timeoutMs: null,
       }),
       assertTarget: (instanceId) => {
@@ -6287,7 +6289,7 @@ export class DesktopFederationRuntime {
         const peer = this.visiblePeers().find((candidate) => candidate.id === instanceId);
         return peer ? this.shortNames.shortLabelFor(peer.id, peer.label) ?? peer.label : "the receiving machine";
       },
-      prepareTarget: async (instanceId, request) => await this.rpcFor({ scope: "remote", instanceId }).request({
+      prepareTarget: (instanceId, request) => this.application?.client(instanceId)?.prepareHandoff(request) ?? this.rpcFor({ scope: "remote", instanceId }).request({
         method: THREAD_HANDOFF_METHODS.prepare, params: request, timeoutMs: null,
       }),
       receipt: (sourceInstanceId, file) => {
@@ -6531,6 +6533,7 @@ export class DesktopFederationRuntime {
               admin: { readApplications: () => getDesktopSettingsService().readApplications(), getLoadStatus: collectFederationLoadStatus },
               recents: { listModelSettingsRecents, recordModelSettingsRecent },
               messagingPlatforms: async () => await messagingPlatformStatusReader?.() ?? [],
+              handoff: () => this.threadHandoffService,
               factoryPeer: () => this.factoryPeerHandler,
               factoryProjects: async () => {
                 if (!this.factoryPeerHandler?.listPeerProjects) throw new Error("Factory unavailable");
