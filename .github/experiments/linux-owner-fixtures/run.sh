@@ -47,6 +47,23 @@ for variant in "${variants[@]}"; do
   diff -u "$experiment/expected-files.tsv" "$out/$variant.files"
   jq -r '.suites[]|.file as $f|.project as $p|.tests[]|[($f|sub("^" + env.GITHUB_WORKSPACE + "/";"")),$p,.name,.mode]|@tsv' "$out/$variant.json" | sort > "$out/$variant.inventory"
   jq -r '[.suites[].tests[].state] | group_by(.)[] | [(.[0]),length] | @tsv' "$out/$variant.json" | tee "$out/$variant.counts"
+  if [ -f "$experiment/candidate.patch" ]; then
+    python3 "$experiment/instrument.py" install
+    export PWRAGENT_CI_TEST_REPORT="$out/$variant-profile.json"
+    export PWRAGENT_LANE1_PHASES="$out/$variant-phases.jsonl"
+    export GIT_TRACE2_EVENT="$out/$variant-git.jsonl"
+    set +e
+    pnpm exec vitest run --config vitest.linux-ci.mts --maxWorkers=4 --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs \
+      apps/desktop/src/main/__tests__/{owner-conformance,gitlab-stack-publish,automatic-command-reducer,backend-registry-token-miser}.test.ts \
+      apps/desktop/src/main/__tests__/navigation-stack-git-reuse.property.test.ts > "$out/$variant-profile.log" 2>&1
+    status=$?
+    set -e
+    echo "$status" > "$out/$variant-profile.status"
+    unset PWRAGENT_LANE1_PHASES GIT_TRACE2_EVENT
+    python3 "$experiment/instrument.py" restore
+    tail -22 "$out/$variant-profile.log"
+    jq -e '.complete and .shutdownComplete and .unhandledErrors == 0' "$out/$variant-profile.json"
+  fi
   if [ "$variant" = candidate ]; then git apply -R "$experiment/candidate.patch"; fi
 done
 if [ -f "$out/candidate.inventory" ]; then
