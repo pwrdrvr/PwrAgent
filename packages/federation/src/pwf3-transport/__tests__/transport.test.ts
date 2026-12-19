@@ -97,7 +97,8 @@ it("renews the narrowed grant first, rekeys, then wipes binding on revocation", 
 });
 
 it.each(["drop", "reorder"])("closes on ordered carrier fault %s", async fault => {
-  const p = pair();
+  // Disable ZSTD so the 128 KiB synthetic zero buffer spans multiple encrypted records.
+  const p = pair(undefined, 8191n, 2n);
   await p.drain();
   p.client.send(bulk(1));
   await Promise.resolve();
@@ -379,6 +380,7 @@ it.each([2, 3])("replaces blocked items and terminal type %i while preserving a 
   const errors: E[] = [];
   const crossed = vi.fn();
   const interrupted = vi.fn();
+  // Disable ZSTD so the synthetic zero-filled stream items deterministically fill the 512 KiB wire credit window.
   const p = pair(async ({ frameType, streamId, payload }, signal, session) => {
     if (frameType !== 1) {
       if (session.peer === viewer.id) return crossed(frameType);
@@ -403,7 +405,7 @@ it.each([2, 3])("replaces blocked items and terminal type %i while preserving a 
     session.send({ ...frame, frameType: terminal, payload: terminal === 2
       ? fields(true) : encodeWireError({ code: E.ERR_INTERNAL, retryable: true }) });
     await blocked.catch(() => interrupted(signal.aborted));
-  });
+  }, 8191n, 2n);
   await p.drain();
   p.client.request(1, "navigation.read", 1000, null, p.client.signal);
   await p.drain();
@@ -511,9 +513,10 @@ it("allocates increasing RPC IDs even across explicit callers", async () => {
 
 it.each(["cancellation", "renewal"])("flushes a crossed reply when %s removes a credit-blocked request", async mode => {
   const received: number[] = [];
+  // Disable ZSTD so the two 262 KB zero-filled items fill the 512 KiB wire window.
   const p = pair(async ({ frameType }, _, session) => {
     if (session.peer === viewer.id) received.push(frameType);
-  });
+  }, 8191n, 2n);
   await p.drain();
   p.server.request(1, "navigation.read", 1000, null, p.server.signal);
   await p.drain();
@@ -547,7 +550,8 @@ it.each(["cancellation", "renewal"])("flushes a crossed reply when %s removes a 
 it.each([1, 2, 4])("assembles %i full records plus a tail without recopying prefixes", async count => {
   const payload = Buffer.alloc(count * 65535, 42);
   const received: Uint8Array[] = [];
-  const p = pair(async frame => { received.push(frame.payload); });
+  // Disable ZSTD so the repeated-byte payload spans the intended record count on the wire.
+  const p = pair(async frame => { received.push(frame.payload); }, 8191n, 2n);
   await p.drain();
   p.client.send({ ...bulk(1), payload });
   const concat = vi.spyOn(Buffer, "concat");

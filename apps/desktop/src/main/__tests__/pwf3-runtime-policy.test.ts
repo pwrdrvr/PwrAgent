@@ -60,7 +60,7 @@ it.each(["safeStorage", "file-key"] as const)("requires encrypted %s storage, pe
         while (queue.length) queue.shift()!();
         await Promise.resolve();
       } while (queue.length);
-      expect(client.features).toBe(0x1a8n);
+      expect(client.features).toBe(0x1a9n);
       expect(client.peerRole).toBe(4);
       expect(client.profiles).toEqual(new Map(Array.from({ length: 12 }, (_, i) => [i + 1, i === 1 ? 2 : 1])));
       expect(server.peer).toBe("viewer");
@@ -147,4 +147,24 @@ it("binds administration to both identities and never infers it from a legacy ro
     expect(pin.scopes).toBe(role === "full" ? 4095n : 1n);
   }
   expect(trustedPeerPin("empty", publicKeyPem, "full", [], enabled).scopes).toBe(0n);
+});
+
+it("advertises CORE_ZSTD by default and omits it when compressionEnabled is false", () => {
+  const directory = mkdtempSync(join(tmpdir(), "pwf3-policy-zstd-"));
+  const policy = new ProductionPolicy();
+  const keys = pair();
+  const settings = {
+    readSecretStorageState: () => ({ available: true, encrypted: true, backend: "safeStorage" as const }),
+    getOrCreateFederationIdentityKeyPair: async () => keys,
+  };
+  try {
+    const defaultConfig = policy.build(settings, "host", directory, [], pin => pin);
+    const enabledConfig = policy.build(settings, "host", directory, [], pin => pin, undefined, { compressionEnabled: true });
+    const disabledConfig = policy.build(settings, "host", directory, [], pin => pin, undefined, { compressionEnabled: false });
+    expect(defaultConfig?.features).toBe(0x1a9n);
+    expect(enabledConfig?.features).toBe(0x1a9n);
+    expect(disabledConfig?.features).toBe(0x1a8n);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

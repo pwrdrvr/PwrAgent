@@ -6446,6 +6446,7 @@ export class DesktopFederationRuntime {
             }
             return pins;
           },
+          { compressionEnabled: config.compressionEnabled },
         );
         const carrier = this.productionCarrier;
         if (carrier) {

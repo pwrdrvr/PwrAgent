@@ -157,7 +157,8 @@ export class ProductionPolicy {
   }
 
   build(settings: Settings, id: string, directory: string, hosts: string[],
-    restrict: (pin: Pin) => Pin, trustedPeers?: () => Map<string, Pin | undefined>) {
+    restrict: (pin: Pin) => Pin, trustedPeers?: () => Map<string, Pin | undefined>,
+    options?: { compressionEnabled?: boolean }) {
     const state = settings.readSecretStorageState?.();
     if (!state?.available || !state.encrypted || (state.backend !== "safeStorage" && state.backend !== "file-key")) return;
     const root = join(directory, createHash("sha256").update(id).digest("hex"));
@@ -219,7 +220,8 @@ export class ProductionPolicy {
           return Pwf3IdentityKeyStore.fromPem(id, pair.privateKeyPem);
         },
       },
-      features: 168n | Pwf3CoreFeature.CORE_NATIVE,
+      features: 168n | Pwf3CoreFeature.CORE_NATIVE
+        | (options?.compressionEnabled !== false ? Pwf3CoreFeature.CORE_ZSTD : 0n),
       profiles: new Map(Object.values(Pwf3ProfileId).map(profile => [profile, profile === Pwf3ProfileId.THREADS_CORE ? 2 : 1])),
       supportsNative: method => method === "relay.pty" || method === "relay.tcp",
       role: Pwf3PeerRole.dual, receiveScopes: ceiling, scopes: ceiling,
