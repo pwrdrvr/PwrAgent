@@ -8,7 +8,7 @@ import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/dir
 import { resize, tcpClose, tcpOpen, writeRealtime } from "@pwragent/federation/pwf3-streams/realtime-io";
 import type { FrameObserver, Session } from "@pwragent/federation/pwf3-transport/session";
 import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
-import type { FederationCapability, FederationPeerSummary } from "@pwragent/shared/contracts/federation";
+import type { FederationCapability, FederationPeerSummary, FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { CollectionRevisions, LiveCollections } from "../app-server/pwf3-live-collections";
 import { localAttentionOrder } from "../app-server/pwf3-attention-order";
@@ -70,6 +70,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   let disposed = false;
   const terminalKey = (peer: string, id: string) => JSON.stringify([peer, id]);
   const origins = new ThreadOrigins(host.originRoot);
+  // The legacy router also serves standalone / connections. Only requests
+  // delivered by this carrier inherit its authenticated session.
+  const ingress = new WeakMap<FederationRequestEnvelope, Session>();
   const byPeer = new Map<string, Session>();
   type Output = { dispose(): void; id?: string; queued: { seq: number; bytes: Uint8Array }[]; size: number };
   const sessions = new Map<Session, {
@@ -391,7 +394,14 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     // it out of the router, including all implicit relay and mutation rights.
     if ((callbacks && !capabilities) || session.signal.aborted) throw new Error("No authenticated application grant");
     observePwf3Session(session, host.observePwf3Session?.(session, callbacks ? "outgoing" : "incoming"));
-    const link = new EnvelopeLink(session, capabilities ?? [], callbacks ?? host.callbacks(peer),
+    const receiver = callbacks ?? host.callbacks(peer);
+    const link = new EnvelopeLink(session, capabilities ?? [], {
+      ...receiver,
+      onEnvelope(envelope) {
+        if (envelope.kind === "request") ingress.set(envelope, session);
+        receiver.onEnvelope?.(envelope);
+      },
+    },
       capabilities && host.resourceCheckoutProtocol(peer, !!callbacks), host.routing?.local);
     const inventory = () => capabilities ? host.directory(peer).map(entry) : [];
     const directory = new PeerDirectoryPublisher(BigInt(Date.now()));
@@ -508,6 +518,13 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   };
   return {
     origins,
+    authorizeEnvelope(request: FederationRequestEnvelope, source: string, capability?: FederationCapability) {
+      const session = ingress.get(request);
+      if (!session) return;
+      const bridge = sessions.get(session)?.navigation;
+      if (!bridge || session.signal.aborted || session.peer !== source) throw new Error("Invalid request session");
+      return origins.authorize(bridge, request, capability, host.inheritedOrigin?.(request.sourceInstanceId, source));
+    },
     history: native.history,
     domain: native.domain,
     subscriptions: native.subscriptions,

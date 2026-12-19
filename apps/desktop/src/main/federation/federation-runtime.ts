@@ -6150,12 +6150,7 @@ export class DesktopFederationRuntime {
         this.authenticatesRelayedOrigin(claimedSourceInstanceId, sourcePeerId),
       resolveRelayNextHop: (targetInstanceId) =>
         this.nextHopPeerId(targetInstanceId),
-      authorizeRequest: (request, source, capability) => {
-        const bridge = this.application?.navigation(source);
-        const verifiedOrigin = source !== request.sourceInstanceId && this.authenticatesRelayedOrigin(request.sourceInstanceId, source)
-          ? request.sourceInstanceId : undefined;
-        return bridge && this.application?.origins.authorize(bridge, request, capability, verifiedOrigin);
-      },
+      authorizeRequest: (request, source, capability) => this.application?.authorizeEnvelope(request, source, capability),
       methodCapabilities: {
         [FEDERATION_PEER_ROLE_METHOD]: "peer_roles_v1",
         ...OUTPOST_HOST_POLICY_METHOD_CAPABILITIES,
@@ -6692,6 +6687,7 @@ export class DesktopFederationRuntime {
               action: "list", backend: thread.source, threadId: thread.id,
             }, peer)).dependencies,
             full: peer => this.peerRole(peer) === "full",
+            inheritedOrigin: (actor, via) => actor !== via && this.authenticatesRelayedOrigin(actor, via) ? actor : undefined,
             permissions: () => this.receiverPermissions(),
             pty: () => this.ptyService,
             output: (peer, sessionId, seq, bytes) => {

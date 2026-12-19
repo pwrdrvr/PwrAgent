@@ -1,3 +1,4 @@
+import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -14,6 +15,7 @@ import { RemoteProjectService } from "../federation/remote-project-service";
 import { pushFederationFile } from "../federation/federation-file-push";
 import { pullDesktopMarkdown } from "../federation/federation-file-pull";
 import { snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
+import { ThreadOrigins } from "../federation/pwf3-thread-origins";
 import { network } from "./helpers/pwf3-desktop-network";
 import * as factoryStorage from "../storage/factory-admission-storage";
 import * as events from "../federation/pwf3-desktop-event-publisher";
@@ -652,16 +654,87 @@ it.each([false, true])("returns owner placement and checkout results without a s
   expect(legacy).not.toHaveBeenCalled();
 });
 
-it.each([false, true])("stamps the requesting viewer on thread creation and fork (gateway %s)", async routed => {
-  const { owner, backend, legacy } = await network(routed);
+it.each([false, true])("keeps full-peer create and fork unfenced across reload (gateway %s)", async routed => {
+  const { owner, backend, legacy, root } = await network(routed);
+  const reads = vi.spyOn(owner.engine.origins, "get");
   const createdAtMs = BigInt(Date.now());
   await expect(backend.dispatchDesktop({ tag: "thread.create", target: { owner: "owner" },
     requestId: "create", createdAtMs, typedInput: { backend: "codex" } })).resolves.toMatchObject({ outcome: "completed" });
   await expect(backend.dispatchDesktop({ tag: "thread.fork", target: thread,
     requestId: "fork", createdAtMs, typedInput: { turnId: "old" } })).resolves.toMatchObject({ outcome: "completed" });
-  expect(owner.engine.origins.get("codex", "created")).toBe("viewer");
-  expect(owner.engine.origins.get("codex", "fork")).toBe("viewer");
+  expect(reads).not.toHaveBeenCalled();
+  const recovered = new ThreadOrigins(join(root, "owner"));
+  // Full desktop creation must leave no fencing record. Existing origins survive.
+  for (const origins of [owner.engine.origins, recovered]) {
+    expect(["created", "fork", "t"].map(id => origins.get("codex", id))).toEqual([undefined, undefined, "viewer"]);
+  }
   expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("fences full-peer creations after the originating grant narrows (gateway %s)", async routed => {
+  const { owner, backend, first, last, renameThread, submitTurn, legacy } = await network(routed);
+  const created = { ...thread, threadId: "created" };
+  await backend.startThread({ backend: "codex" });
+  await backend.renameThread({ ...created, name: "before" });
+  const turn = { ...created, input: [{ type: "text" as const, text: "go" }] };
+  await backend.startTurn(turn);
+  // Narrow only the viewer-to-owner direction, on the first hop. A gateway
+  // still has its own operate grant and cannot lend that grant to the viewer.
+  first.pin.scopes = first.server.receiveScopes & ~Pwf3GrantScope.SCOPE_THREAD_OPERATE;
+  first.server.refresh();
+  expect(first.server.peerReceiveScopes & Pwf3GrantScope.SCOPE_THREAD_OPERATE).not.toBe(0n);
+  if (routed) expect(last.server.receiveScopes & Pwf3GrantScope.SCOPE_THREAD_OPERATE).not.toBe(0n);
+  const fenced = { code: E.ERR_LINK_ORIGIN_FENCED };
+  await expect(backend.renameThread({ ...created, name: "after" })).rejects.toMatchObject(fenced);
+  await expect(backend.startTurn(turn)).rejects.toThrow();
+  expect(renameThread).toHaveBeenCalledOnce();
+  expect(submitTurn).toHaveBeenCalledOnce();
+  const base = { createdAtMs: BigInt(Date.now()), tag: "thread.fork" as const };
+  await expect(backend.dispatchDesktop({ ...base, tag: "thread.create", target: { owner: "owner" }, requestId: "child",
+    typedInput: { backend: "codex", parentThreadId: "created" } })).rejects.toMatchObject(fenced);
+  expect(owner.desktop.registry.startThread).toHaveBeenCalledOnce();
+  await expect(backend.dispatchDesktop({ ...base, target: created, requestId: "source", typedInput: {} }))
+    .rejects.toMatchObject(fenced);
+  await expect(backend.dispatchDesktop({ ...base, target: thread, requestId: "parent",
+    typedInput: { parentThreadId: "created" } })).rejects.toMatchObject(fenced);
+  expect(owner.desktop.registry.forkThread).not.toHaveBeenCalled();
+  const fork = { ...base, target: thread, requestId: "own", typedInput: { parentThreadId: "t" } };
+  for (let i = 0; i < 2; i++) await expect(backend.dispatchDesktop(fork)).resolves.toMatchObject({ outcome: "completed" });
+  expect(owner.desktop.registry.forkThread).toHaveBeenCalledOnce();
+  expect(owner.engine.origins.get("codex", "fork")).toBe("viewer");
+  await backend.renameThread({ ...thread, threadId: "fork", name: "own" });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("matches native and compatibility creation with verified inheritance %s", async inherited => {
+  const { owner, last, backend, legacy, root } = await network(true);
+  if (inherited) owner.inheritedOrigin.mockImplementation((actor, via) => via === "gateway" ? actor : undefined);
+  const request = {
+    kind: "request" as const, method: "backend.startThread", protocolVersion: 1, id: "start",
+    sourceInstanceId: "viewer", targetInstanceId: "owner", createdAt: Date.now(), params: { backend: "codex" },
+  };
+  // Standalone legacy has no PWF3 session, even with a matching peer ID.
+  expect(owner.engine.authorizeEnvelope(request, "gateway", "turn_control")).toBeUndefined();
+  const delivered = Promise.withResolvers<void>();
+  owner.receiveEnvelope.mockImplementationOnce(envelope => {
+    try {
+      if (envelope.kind !== "request") throw new Error("Expected request");
+      const complete = owner.engine.authorizeEnvelope(envelope, "gateway", "turn_control");
+      expect(complete).toBeTypeOf("function");
+      complete!({ backend: "codex", threadId: "compatibility" });
+      delivered.resolve();
+    } catch (error) {
+      delivered.reject(error);
+    }
+  });
+  last.transport.sendEnvelope(request);
+  await delivered.promise;
+  expect(legacy).not.toHaveBeenCalled();
+  await backend.startThread({ backend: "codex" });
+  const recovered = new ThreadOrigins(join(root, "owner"));
+  for (const id of ["compatibility", "created"]) {
+    expect(recovered.get("codex", id)).toBe(inherited ? "viewer" : undefined);
+  }
 });
 
 it.each([false, true])("keeps conditional rename and inherited Token Miser native (gateway %s)", async routed => {
@@ -862,7 +935,7 @@ it.each([false, true])("routes desktop create and fork through native receipts (
   expect(legacy).not.toHaveBeenCalled();
 });
 
-it.each([false, true])("binds native handoff import to the verified sender and stamps its result (gateway %s)", async routed => {
+it.each([false, true])("binds native handoff import to the verified sender without fencing a full peer (gateway %s)", async routed => {
   const { owner, gateway, client, legacy } = await network(routed);
   for (const node of [owner, gateway]) node?.caps.push("thread_handoff", "environment_actions");
   const handoffId = "61d449db-b067-4e51-a408-a5a9763767db";
@@ -885,7 +958,7 @@ it.each([false, true])("binds native handoff import to the verified sender and s
   await expect(client.command(command)).resolves.toMatchObject({ result: imported });
   await expect(client.command(command)).resolves.toMatchObject({ result: imported });
   expect(receive).toHaveBeenCalledExactlyOnceWith("viewer", { handoffId, file });
-  expect(owner.engine.origins.get("codex", "copy")).toBe("viewer");
+  expect(owner.engine.origins.get("codex", "copy")).toBeUndefined();
   expect(legacy).not.toHaveBeenCalled();
 });
 
@@ -940,7 +1013,9 @@ it("requires turn control for hibernation and fences other origins after full ac
   await expect(backend.setThreadCheckoutHibernation(local)).resolves.toMatchObject(local);
   last.pin.scopes = last.server.receiveScopes & ~(Pwf3GrantScope.SCOPE_THREAD_OPERATE | Pwf3GrantScope.SCOPE_PEER_ADMIN);
   last.server.refresh();
-  owner.engine.origins.stamp("another-viewer", thread.backend, "foreign");
+  owner.engine.origins.created(decideThreadAuthority({
+    actor: "another-viewer", directAdmin: false, fullThreadAccess: false, canOperate: true,
+  }), thread.backend, "foreign");
   for (const threadId of ["local", "foreign"]) {
     await expect(backend.setThreadCheckoutHibernation({ ...local, threadId })).rejects.toMatchObject({ code: E.ERR_LINK_ORIGIN_FENCED });
   }
@@ -987,17 +1062,27 @@ it("uses the long dispatch budget for checkout restoration", async () => {
 });
 
 it("returns only schedule metadata for a deferred launchpad", async () => {
-  const { owner, backend } = await network(false);
+  const { owner, backend, last } = await network(false);
   owner.caps.push("launchpad_metadata", "scheduled_actions");
   const scheduledFor = Date.now() + 60000;
   const scheduledAction = { ...thread, id: "deferred", kind: "turn", status: "scheduled", origin: "desktop",
     scheduledFor, createdAt: 1, updatedAt: 1, displayText: "private prompt", turn: { input: [] } };
   Object.assign(owner.desktop.backend, { materializeDirectoryLaunchpad: async () => ({
-    ...thread, executionMode: "auto", workMode: "local", scheduledAction,
+    ...thread, threadId: "scheduled", executionMode: "auto", workMode: "local", scheduledAction,
   }) });
   const result = await backend.materializeDirectoryLaunchpad({ directoryKey: "dir", operationId: "op", scheduledFor });
   expect(result.scheduledAction).toMatchObject({ id: "deferred", scheduledFor });
   expect(JSON.stringify(result)).not.toContain("private prompt");
+  expect(owner.engine.origins.get("codex", "scheduled")).toBeUndefined();
+  last.pin.scopes = last.server.receiveScopes & ~Pwf3GrantScope.SCOPE_THREAD_OPERATE;
+  last.server.refresh();
+  await expect(backend.dispatchDesktop({
+    tag: "launchpad.materialize", requestId: "nested", createdAtMs: BigInt(Date.now()), target: { dirId: "dir" },
+    typedInput: { parentThreadId: "t", launchpad: {
+      backend: "codex", parentThreadId: "scheduled", directoryKind: "directory", directoryLabel: "repo",
+      createdAt: 1, updatedAt: 1, workMode: "local", executionMode: "auto",
+    } },
+  })).rejects.toMatchObject({ code: E.ERR_LINK_ORIGIN_FENCED });
 });
 
 it.each(["queue", "launchpad"])("releases unclaimed uploads when the owner refuses %s", async kind => {

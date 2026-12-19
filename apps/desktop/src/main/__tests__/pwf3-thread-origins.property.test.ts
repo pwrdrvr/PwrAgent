@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import fc from "fast-check";
 import { expect, it, onTestFinished } from "vitest";
-import { guardMutation, stampOrigin } from "@pwragent/federation/pwf3-navigation/origin";
+import { guardMutation, stampOrigin, threadAuthority } from "../federation/pwf3-thread-authority";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import {
   FEDERATION_CAPABILITIES,
@@ -49,6 +49,46 @@ function fakeSession(peer: string | undefined, receiveScopes: bigint, peerReceiv
     scopes: isClient ? peerReceiveScopes : receiveScopes,
   } as unknown as Session;
 }
+
+it("keeps an enrolled device fenced to its existing key-bound origin across routes", () => {
+  const actor = "device-C";
+  for (const hop of [actor, "gateway"]) {
+    const authority = threadAuthority(hop, Pwf3GrantScope.SCOPE_THREAD_OPERATE, {
+      actor, fullThreadAccess: true, delegatedCaller: "phone:" + actor,
+      inheritedOrigin: hop === actor ? undefined : actor,
+    });
+    expect(authority.creationOrigin).toBe(actor);
+    expect(authority.allows(() => [actor])).toBe(true);
+    expect(authority.allows(() => [undefined])).toBe(false);
+    expect(authority.allows(() => ["gateway"])).toBe(false);
+  }
+});
+
+it("separates delegated principals, inherited origins and direct administration across grant combinations", () => {
+  for (const hop of ["actor", "relay"]) {
+    for (const fullThreadAccess of [false, true]) {
+      for (const operate of [false, true]) {
+        for (const admin of [false, true]) {
+          const grants = (operate ? Pwf3GrantScope.SCOPE_THREAD_OPERATE : 0n)
+            | (admin ? Pwf3GrantScope.SCOPE_PEER_ADMIN : 0n);
+          const unfenced = (admin && hop === "actor") || (operate && fullThreadAccess);
+          const base = { actor: "actor", fullThreadAccess };
+          const direct = threadAuthority(hop, grants, base);
+          expect(direct.creationOrigin).toBe(unfenced ? undefined : "actor");
+          const inherited = threadAuthority(hop, grants, { ...base, inheritedOrigin: "prior" });
+          expect(inherited.creationOrigin).toBe("prior");
+          expect(inherited.allows(() => ["prior"])).toBe(unfenced);
+          const delegated = threadAuthority(hop, grants, { ...base, delegatedCaller: "one", inheritedOrigin: "actor" });
+          const other = threadAuthority(hop, grants, { ...base, delegatedCaller: "two" });
+          expect(delegated.allows(() => [delegated.creationOrigin])).toBe(true);
+          for (const origin of [undefined, "actor", "relay", other.creationOrigin]) {
+            expect(delegated.allows(() => [origin])).toBe(false);
+          }
+        }
+      }
+    }
+  }
+});
 
 it("matches the origin-fencing oracle across scopes, authority, direction, and spoofed params", () => {
   const scopeBits = [
@@ -286,6 +326,16 @@ it("allows role: full PWF3 peers on local and cross-full-peer threads without gr
       "turn_control",
     )).toThrow();
   }
+});
+
+it("pins launchpad origin at admission across a role change before completion", async () => {
+  const host = await createAppHost();
+  const peer = await host.connectPeer("desktop", { role: "full", capabilities: [...FEDERATION_CAPABILITIES] });
+  const request = envelope(peer.id, "backend.materializeDirectoryLaunchpad", { backend: "codex" });
+  const complete = host.app.origins.authorize(peer.bridge, request, "turn_control")!;
+  host.roles.set(peer.id, "contained");
+  complete({ backend: "codex", threadId: "child" });
+  expect(host.app.origins.get("codex", "child")).toBeUndefined();
 });
 
 it("keeps contained, SAS-only guest, downgraded, and relayed restricted peers strictly origin-fenced", async () => {
@@ -746,7 +796,7 @@ it("DST: preserves origin invariants under fc.scheduler interleavings of launchp
         // Persisted state on disk must recover cleanly without partial/corrupt files and agree with in-memory state.
         const recovered = new ThreadOrigins(dir);
         expect(recovered.get("codex", "shared_child")).toBe(origins.get("codex", "shared_child"));
-        expect([undefined, "peer_dst"]).toContain(recovered.get("codex", "shared_child"));
+        expect(recovered.get("codex", "shared_child")).toBeUndefined();
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

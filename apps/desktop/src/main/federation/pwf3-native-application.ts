@@ -10,6 +10,7 @@ import { Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragen
 import { PeerRole, type Dispatch, type DomainRead, type Lookup } from "@pwragent/shared/contracts/pwf3-registry";
 import { HistoryProjection, type CaptureHistory, type HistoryRequest } from "../app-server/pwf3-history-projection";
 import { searchProjection, type ConsumeHit, type SearchIndex, type SearchRequest } from "../app-server/pwf3-search-projection";
+import { deviceCallerNamespace, threadAuthority } from "./pwf3-thread-authority";
 import { DomainCommandRpc, type DomainServer } from "./pwf3-domain-command-rpc";
 import { HistorySearchRpc, supportsHistorySearch, type HistorySearchOwner } from "./pwf3-history-search-rpc";
 import { StreamRelay, validPath, type Routing } from "./pwf3-stream-relay";
@@ -17,6 +18,7 @@ import { StreamRelay, validPath, type Routing } from "./pwf3-stream-relay";
 export interface NativeHost {
   routing?: Routing;
   full(peer: string): boolean;
+  inheritedOrigin?(actor: string, via: string): string | undefined;
   capabilities(peer: string, upstream: boolean): FederationCapability[] | undefined;
   // Capture the cursor, immutable turn view and anchor index together. The
   // index must constrain project searches at the producer for this viewer.
@@ -93,7 +95,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
       mask |= manage;
     }
     const grants = session.receiveScopes & mask;
-    return { source, grants, caps, onward, role: transit ? PeerRole.client : session.peerRole };
+    return { source, grants, caps, direct, onward, role: transit ? PeerRole.client : session.peerRole };
   }
 
   const server = new NativeSubscriptionServer({
@@ -194,6 +196,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
             const reviewed = call.method !== "domain.read" && call.request.tag === "todo.action";
             const current = access(link, path, target, reviewed);
             if (!current || (authorized && !authorized())) return;
+            const rechecking = authorized !== undefined;
             const { source, grants, role, onward } = current;
             const required = call.method === "command.receipt" ? grants & (route?.effectiveScopeMask ?? grants)
               : call.operation.requiredGrantScopes;
@@ -203,11 +206,35 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
             };
             // Device IDs are key-bound by enrollment. Only a verified transit
             // path may attest a namespace on behalf of another origin.
-            const callerNamespace = source.startsWith("device-") ? "phone:" + source
-              : path.length > 1 ? route?.delegatedCaller
+            const callerNamespace = deviceCallerNamespace(source)
+              ?? (path.length > 1 ? route?.delegatedCaller
                 : call.method !== "domain.read" && call.request.tag === "turn.start" && call.request.target.factoryAdmission
-                  && (grants & Pwf3GrantScope.SCOPE_FACTORY_OPERATE) ? FACTORY_ADMISSION_CALLER_SCOPE : undefined;
-            return { authenticatedOrigin: source, callerNamespace, grants, role };
+                  && (grants & Pwf3GrantScope.SCOPE_FACTORY_OPERATE) ? FACTORY_ADMISSION_CALLER_SCOPE : undefined);
+            const caller = { authenticatedOrigin: source, callerNamespace, grants, role };
+            if (rechecking || onward || call.method === "domain.read") return caller;
+            // The last hop can narrow a route grant, never restore an upstream bit.
+            const effective = grants & (route?.effectiveScopeMask ?? grants);
+            const full = current.direct.includes("turn_control") && current.caps.includes("turn_control");
+            const factory = callerNamespace === FACTORY_ADMISSION_CALLER_SCOPE
+              && call.request.tag === "turn.start" && call.request.target.factoryAdmission;
+            const authority = threadAuthority(link.peer, effective, {
+              actor: source, fullThreadAccess: full,
+              inheritedOrigin: host.inheritedOrigin?.(source, link.peer!),
+              // Factory admission is a bounded operation by the peer itself.
+              delegatedCaller: factory ? undefined : callerNamespace,
+            });
+            return {
+              ...caller, threadAuthority: authority,
+              currentCapabilities() {
+                // Recheck this exact path before executing accepted work. A
+                // replacement session cannot lend the original caller rights.
+                const live = access(link, path, target, reviewed);
+                if (!live || (required & ~live.grants)
+                  || (full && (effective & Pwf3GrantScope.SCOPE_THREAD_OPERATE)
+                    && (!(live.grants & Pwf3GrantScope.SCOPE_THREAD_OPERATE) || !live.direct.includes("turn_control")))) return [];
+                return live.caps;
+              },
+            };
           },
           next(target) {
             const link = next(target);

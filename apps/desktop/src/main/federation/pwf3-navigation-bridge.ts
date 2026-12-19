@@ -7,7 +7,7 @@ import { failure } from "@pwragent/federation/pwf3/cbor";
 import { projectCollection } from "../app-server/pwf3-collection-service";
 import { EventStream } from "@pwragent/federation/pwf3-navigation/events";
 import { CollectionRpc, registeredProjection, type CollectionRoute, type RelayRead, type Read } from "@pwragent/federation/pwf3-navigation/rpc";
-import { guardMutation, guardMutations, stampOrigin } from "@pwragent/federation/pwf3-navigation/origin";
+import { guardMutation, stampOrigin, threadAuthority } from "./pwf3-thread-authority";
 import { peerRow, readDelta, readPeer, type PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
@@ -86,8 +86,10 @@ export class Pwf3NavigationBridge {
     guardMutation(this.session, thread, patch, this.originAuthority(sourceInstanceId));
   }
 
-  guardAll(origins: () => Iterable<string | undefined>, patch: object, sourceInstanceId?: string) {
-    guardMutations(this.session, origins, patch, this.originAuthority(sourceInstanceId));
+  authority(actor: string, inheritedOrigin?: string) {
+    return threadAuthority(this.session.peer, this.session.receiveScopes, {
+      actor, inheritedOrigin, fullThreadAccess: this.fullThreadAccess?.(actor),
+    });
   }
 
   read(request: CollectionRead, budget: number, signal: AbortSignal, route?: CollectionRoute) {

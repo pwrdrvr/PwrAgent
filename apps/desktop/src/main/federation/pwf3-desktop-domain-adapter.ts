@@ -290,7 +290,7 @@ type Policy = {
   capabilities(viewer: string): readonly FederationCapability[];
   // Check the complete target (including nested targets and any revisions)
   // on the owner. Receipt lookups have no typedInput.
-  authorize(context: OwnerContext, request: Request): boolean;
+  authorize(context: OwnerContext, request: Request, caps: readonly FederationCapability[]): boolean;
 };
 
 export type DesktopDomainOptions = Policy & {
@@ -329,8 +329,8 @@ export type DesktopDomainOptions = Policy & {
     owns(viewer: string, session: string, lease: string, stream?: number): boolean;
   };
   // The composition root owns the durable link-origin index.
-  stampOrigin?(viewer: string, created: ThreadKey): void;
-  allowExecutionOverrides?(context: OwnerContext, request: Dispatch): boolean;
+  recordCreation?(authority: NonNullable<OwnerContext["threadAuthority"]>, created: ThreadKey): void;
+  allowExecutionOverrides?(context: OwnerContext, request: Dispatch, caps: readonly FederationCapability[]): boolean;
   // Resolve only owner-verified, caller/target-bound references. An absent
   // resolver disables submissions with resources, never strips them.
   input?(context: OwnerContext, thread: ThreadKey, text: string, refs: ResourceRef[]): Promise<AppServerTurnInputItem[]>;
@@ -511,15 +511,15 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         if (cwd && cwd !== project.path) return failed;
         cwd = project.path;
       }
-      if (!options.stampOrigin) return failed;
+      if (!options.recordCreation || !context.threadAuthority) return failed;
       const created = await registry.startThread({ ...settings, backend, cwd, directoryKey: projectKey, rejectExecutionModePromotion: true });
       const result = { backend: created.backend, threadId: created.threadId };
-      options.stampOrigin(context.authenticatedOrigin, result);
+      options.recordCreation(context.threadAuthority, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
       return { ...completed, result: omitUndefinedFields(created) };
     },
     async threadFork(thread, { turnId, title, projectKey, ...settings }, context) {
-      if (!options.stampOrigin) return failed;
+      if (!options.recordCreation || !context.threadAuthority) return failed;
       const project = projectKey === undefined ? undefined : (await options.inventory?.(
         context.authenticatedOrigin, new AbortController().signal,
       ))?.index.directories.find(dir => dir.key === projectKey);
@@ -532,7 +532,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         backend: local(thread).backend, sourceThreadId: thread.threadId, lastTurnId: turnId,
       });
       const result = { backend: fork.backend, threadId: fork.threadId };
-      options.stampOrigin(context.authenticatedOrigin, result);
+      options.recordCreation(context.threadAuthority, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
       return { ...completed, result: omitUndefinedFields(fork) };
     },
@@ -845,10 +845,11 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   const target = read ? request.selector : request.target;
   const mask = read ? queries[request.tag].mask : commands[request.tag].mask;
   const capability = read ? queryBindings[request.tag][1] : commandBindings[request.tag][1];
+  const caps = context.currentCapabilities?.() ?? options.capabilities(viewer);
   if (("owner" in request && request.owner !== options.owner)
     || !viewer || viewer === options.owner || (mask & ~context.grants)
     || ("owner" in target && target.owner !== options.owner)
-    || !options.capabilities(viewer).includes(capability) || !options.authorize(context, request)) deny();
+    || !caps.includes(capability) || !options.authorize(context, request, caps)) deny();
   if ("typedInput" in request) {
     const input = request.typedInput;
     if (request.tag === "turn.start") {
@@ -868,7 +869,7 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
     if (("executionMode" in input || "sandbox" in input || "approvalPolicy" in input
       || ("launchpad" in input && input.launchpad && ("executionMode" in input.launchpad
         || "sandbox" in input.launchpad || "approvalPolicy" in input.launchpad)))
-      && !options.allowExecutionOverrides?.(context, request)) deny();
+      && !options.allowExecutionOverrides?.(context, request, caps)) deny();
   }
 }
 
@@ -1011,7 +1012,7 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
       check(options, context, request);
       if (!writes[commandBindings[request.tag][0]]) unsupported();
       if ((request.tag === "thread.create" || request.tag === "thread.fork" || request.tag === "launchpad.materialize" || request.tag === "handoff.import")
-        && !options.stampOrigin) unsupported();
+        && (!options.recordCreation || !context.threadAuthority)) unsupported();
       if (request.tag === "file.push" && (request.typedInput.ref.owner !== options.owner
         || request.typedInput.ref.purpose !== "filePush")) deny();
       if (request.tag === "turn.steer" && !options.writes?.turnSteer) {

@@ -1,3 +1,4 @@
+import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -184,17 +185,18 @@ const inventory: DesktopDomainOptions["inventory"] = async () => ({
 
 it("creates only in the requested viewer-visible checkout and never falls back to scratch", async () => {
   const startThread = vi.fn().mockResolvedValue({ ...target, executionMode: "default" });
-  const stampOrigin = vi.fn();
-  const owner = profile()({ inventory, stampOrigin, registry: { startThread } as unknown as Registry });
+  const recordCreation = vi.fn();
+  const threadAuthority = decideThreadAuthority({ actor: "viewer", directAdmin: false, fullThreadAccess: false, canOperate: true });
+  const owner = profile()({ inventory, recordCreation, registry: { startThread } as unknown as Registry });
   for (const projectKey of ["p", "missing"]) {
     const request: Dispatch = {
       ...lookup, tag: "thread.create", requestId: projectKey, target: { owner: lookup.owner },
       typedInput: { backend: "codex", projectKey }, payloadHash: new Uint8Array(32), createdAtMs: BigInt(Date.now()),
     };
     request.payloadHash = await commandHash(request, encodeCbor);
-    expect(await owner.dispatch(request, context)).toMatchObject({ outcome: projectKey === "p" ? "completed" : "failed" });
+    expect(await owner.dispatch(request, { ...context, threadAuthority })).toMatchObject({ outcome: projectKey === "p" ? "completed" : "failed" });
   }
-  expect(stampOrigin).toHaveBeenCalledExactlyOnceWith("viewer", target);
+  expect(recordCreation).toHaveBeenCalledExactlyOnceWith(threadAuthority, target);
   expect(startThread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ directoryKey: "p", cwd: "/repo" }));
 });
 
@@ -700,21 +702,22 @@ it("rechecks execution overrides and stamps attributed submissions with the auth
 
 it("stamps the fork before renaming and never accepts both fork boundaries", async () => {
   const created = { backend: "codex", threadId: "child" };
-  const stampOrigin = vi.fn();
+  const recordCreation = vi.fn();
+  const threadAuthority = decideThreadAuthority({ actor: "viewer", directAdmin: false, fullThreadAccess: false, canOperate: true });
   const forkThread = vi.fn().mockResolvedValue({ ...created, executionMode: "default", workMode: "local", sourceThreadId: target.threadId });
   const renameThread = vi.fn();
-  const owner = profile()({ stampOrigin, inventory, registry: { forkThread, renameThread } as unknown as Registry });
+  const owner = profile()({ recordCreation, inventory, registry: { forkThread, renameThread } as unknown as Registry });
   const request: Dispatch = {
     ...lookup, tag: "thread.fork", createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32),
     typedInput: { projectKey: "p", beforeTurnId: "turn", deferGoalContinuation: false, title: "child" },
   };
   request.payloadHash = await commandHash(request, encodeCbor);
-  await owner.dispatch(request, context);
+  await owner.dispatch(request, { ...context, threadAuthority });
   expect(forkThread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     sourceThreadId: target.threadId, beforeTurnId: "turn", directoryPath: "/repo", deferGoalContinuation: false,
   }));
-  expect(stampOrigin).toHaveBeenCalledExactlyOnceWith("viewer", created);
-  expect(stampOrigin).toHaveBeenCalledBefore(renameThread);
+  expect(recordCreation).toHaveBeenCalledExactlyOnceWith(threadAuthority, created);
+  expect(recordCreation).toHaveBeenCalledBefore(renameThread);
   request.typedInput.turnId = "turn";
   await expect(commandHash(request, encodeCbor)).rejects.toThrow();
 });

@@ -7,7 +7,7 @@ import { onTestFinished, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import { body } from "@pwragent/federation/pwf3-navigation/wire";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
-import type { FederationCapability } from "@pwragent/shared/contracts/federation";
+import type { FederationCapability, FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { attachSqliteWriteMetrics } from "@pwragent/sqlite-storage/sqlite-write-metrics";
@@ -141,21 +141,24 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       const name = createHash("sha256").update(JSON.stringify([thread.backend, thread.threadId])).digest("hex");
       writeFileSync(join(root, local, name), "viewer");
     }
+    const receiveEnvelope = vi.fn((_envelope: FederationProtocolEnvelope): void => legacy());
+    const inheritedOrigin = vi.fn((_actor: string, _via: string): string | undefined => undefined);
     const engine = bindDesktopEngine(policy, carrier, {
-      desktop, originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
+      desktop, inheritedOrigin, originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
       full: () => true, capabilities: () => caps, permissions: () => permissions,
       routing: { local, next: peer => routes.get(peer), revoked: () => false,
         source: (peer, via) => routes.get(peer) === via ? caps : undefined },
-      callbacks: () => ({ onEnvelope: legacy }), connected() {}, disconnected() {},
+      callbacks: () => ({ onEnvelope: receiveEnvelope }), connected() {}, disconnected() {},
       todos: async () => [], dependencies: async () => [],
       services: () => services, pty: () => pty, output: vi.fn(),
     });
     close.push(() => engine.dispose());
-    return { identity, pem, engine, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, permissions, listeners, caps, entries, turnViewers, reads };
+    return { identity, pem, engine, inheritedOrigin, receiveEnvelope, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, permissions, listeners, caps, entries, turnViewers, reads };
   }
 
   type Node = ReturnType<typeof node>;
   async function link(a: Node, b: Node) {
+    let transport: ReturnType<NonNullable<Node["carrier"]["adaptClient"]>> | undefined;
     function connect(here: Node, there: Node, remote: () => Session, dial = false) {
       here.routes.set(there.identity.id, there.identity.id);
       const trusted = trustedPeerPin(there.identity.id, there.pem, "full", here.caps, here.permissions);
@@ -174,7 +177,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
           await here.carrier.handle(frame, abort, session);
         },
         ready(session) {
-          if (dial) here.carrier.adaptClient!(session, { onEnvelope: legacy });
+          if (dial) transport = here.carrier.adaptClient!(session, { onEnvelope: legacy });
           here.carrier.ready!(session);
         },
       }, dial ? there.identity : undefined);
@@ -182,7 +185,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const server: Session = connect(b, a, () => client);
     const client: Session = connect(a, b, () => server, true);
     await new Promise<void>(resolve => setImmediate(resolve));
-    return { server, client, pin: a.identity, send: vi.spyOn(client, "sendStream") };
+    return { server, client, transport: transport!, pin: a.identity, send: vi.spyOn(client, "sendStream") };
   }
   const viewer = node("viewer");
   const owner = node("owner");

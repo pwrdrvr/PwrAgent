@@ -278,8 +278,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const filePush = desktop.push && desktopFilePush({
     deliverFilePush: (...args) => app.resources.deliverFilePush(...args),
   }, ingress, desktop.push);
-  const filePushEnabled = (viewer: string) => !!filePush && enabled.has("file.push")
-    && host.permissions().filePush && capabilities(viewer).includes("file_push");
+  const filePushEnabled = (viewer: string, caps: readonly FederationCapability[] = capabilities(viewer)) => !!filePush && enabled.has("file.push")
+    && host.permissions().filePush && caps.includes("file_push");
   const terminals = terminalLeases(host, ingress, () => publisher);
   // The adapter shares one lease table across commands and asks for
   // threads(viewer) during admission. Scope the lookup to this dispatch
@@ -297,7 +297,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     ports.filePush = filePush;
     ports.launchpadInput = turn;
     ports.replaceQueuedMessage = desktop.backend.replaceQueuedMessage?.bind(desktop.backend);
-    ports.stampOrigin = (viewer, thread) => app.origins.stamp(viewer, thread.backend, thread.threadId);
+    ports.recordCreation = (authority, thread) => app.origins.created(authority, thread.backend, thread.threadId);
     ports.snapshots = desktopSnapshots(desktop, ports, publisher, viewer => ingress(viewer)?.signal, owner);
     const handlers = createDesktopPlatformHandlers(ports);
     acknowledge = handlers.acknowledgePty.bind(handlers);
@@ -392,39 +392,39 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       ...ports, ...handlers, owner, capabilities,
       admitSteer: (...args) => desktop.backend.steerTurn(...args),
       store: observe(desktop.store ?? createPwf3CommandReceiptStore()),
-      allowExecutionOverrides(context, request) {
+      allowExecutionOverrides(context, request, caps) {
         if (!("typedInput" in request)) return false;
-        if (request.tag === "launchpad.materialize") return !context.callerNamespace && capabilities(context.authenticatedOrigin).includes("turn_control");
+        if (request.tag === "launchpad.materialize") return !context.callerNamespace && caps.includes("turn_control");
         if (request.tag === "thread.create" || request.tag === "thread.fork") {
           const { executionMode, approvalPolicy, sandbox } = request.typedInput;
           return !context.callerNamespace && executionMode !== "full-access" && !approvalPolicy && !sandbox
-            && capabilities(context.authenticatedOrigin).includes("turn_control");
+            && caps.includes("turn_control");
         }
         if (request.tag !== "turn.start") return false;
         const { executionMode, sandbox, approvalPolicy, boundedStart } = request.typedInput;
         if (boundedStart) return !!(context.grants & Pwf3GrantScope.SCOPE_FACTORY_OPERATE)
-          && capabilities(context.authenticatedOrigin).includes("factory_federation_v2")
+          && caps.includes("factory_federation_v2")
           && executionMode === "auto" && sandbox === "workspace-write" && approvalPolicy === "never";
         return executionMode !== "full-access" && sandbox === undefined && approvalPolicy === undefined
-          && !context.callerNamespace && capabilities(context.authenticatedOrigin).includes("turn_control");
+          && !context.callerNamespace && caps.includes("turn_control");
       },
-      authorize(context, request) {
+      authorize(context, request, caps) {
         if (!enabled.has(request.tag) || (request.tag === "todo.review" && !("selector" in request))) unsupported();
         if ((request.tag === "thread.skills" || request.tag.startsWith("files.")) && !host.permissions().filePull) return false;
         if (request.tag.startsWith("pty.") && !host.permissions().remoteShells) return false;
         if (request.tag.startsWith("tcp.") && !host.permissions().portForwarding) return false;
         if (request.tag.startsWith("handoff.")) {
-          const caps = capabilities(context.authenticatedOrigin);
           if (context.callerNamespace || !desktop.handoff() || !caps.includes("turn_control") || !caps.includes("environment_actions")
-            || (request.tag !== "handoff.send" && !filePushEnabled(context.authenticatedOrigin))) return false;
+            || (request.tag !== "handoff.send" && !filePushEnabled(context.authenticatedOrigin, caps))) return false;
         }
-        if (request.tag === "file.push" && !filePushEnabled(context.authenticatedOrigin)) return false;
-        if ((request.tag === "operator.requests" || request.tag === "operator.state") && !capabilities(context.authenticatedOrigin).includes("pending_request_control")) return false;
+        if (request.tag === "file.push" && !filePushEnabled(context.authenticatedOrigin, caps)) return false;
+        if ((request.tag === "operator.requests" || request.tag === "operator.state") && !caps.includes("pending_request_control")) return false;
         if (request.tag === "todo.review" || request.tag === "todo.autoFix") {
-          if (!capabilities(context.authenticatedOrigin).includes("thread_detail")) return false;
+          if (!caps.includes("thread_detail")) return false;
         }
         if (request.tag === "todo.action" && "typedInput" in request && !request.typedInput.start) unsupported();
         const viewer = context.authenticatedOrigin;
+        const authority = context.threadAuthority;
         const target = "selector" in request ? request.selector : request.target;
         if ("backend" in target && (typeof target.backend !== "string" || !isAppServerBackendKind(target.backend))) return false;
         if ("thread" in target && (!target.thread || typeof target.thread !== "object" || !("backend" in target.thread)
@@ -434,30 +434,35 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             || !request.typedInput.replacement.sourceThread)) return false;
         if (request.tag === "launchpad.materialize" && "typedInput" in request) {
           const { launchpad, parentThreadInstanceId, scheduledFor } = request.typedInput;
-          if (context.callerNamespace || !capabilities(viewer).includes("turn_control")
-            || (scheduledFor !== undefined && !capabilities(viewer).includes("scheduled_actions"))
+          if (context.callerNamespace || !caps.includes("turn_control")
+            || (scheduledFor !== undefined && !caps.includes("scheduled_actions"))
             || (parentThreadInstanceId && parentThreadInstanceId !== viewer)
             || (launchpad?.parentThreadInstanceId && launchpad.parentThreadInstanceId !== viewer)
             || (launchpad?.directoryPath && !checkHostFilePathSafety(launchpad.directoryPath).ok)) return false;
+          if (!authority) return false;
+          app.origins.guardCreation(authority, launchpad?.backend ?? "codex", request.typedInput, undefined, launchpad);
         }
         if ((request.tag === "thread.create" || request.tag === "thread.fork") && "typedInput" in request) {
           const input = request.typedInput;
           if (input.parentThreadInstanceId && input.parentThreadInstanceId !== viewer) return false;
           const path = request.tag === "thread.create" ? request.typedInput.cwd : request.typedInput.directoryPath;
           if (path && (!isAbsolute(path) || !checkHostFilePathSafety(path).ok
-            || !capabilities(viewer).includes("remote_project_management_v1"))) return false;
+            || !caps.includes("remote_project_management_v1"))) return false;
+          if (!authority) return false;
+          if (request.tag === "thread.fork") {
+            app.origins.guardCreation(authority, request.target.backend, input, request.target.threadId);
+          } else {
+            app.origins.guardCreation(authority, request.typedInput.backend, input);
+          }
         }
         if ("target" in request && (request.tag.startsWith("turn.") || request.tag.startsWith("queue.")
-          || request.tag === "thread.fork" || request.tag === "handoff.send" || request.tag === "agent.stop" || request.tag === "thread.rename"
+          || (request.tag === "thread.fork" && !("typedInput" in request)) || request.tag === "handoff.send" || request.tag === "agent.stop" || request.tag === "thread.rename"
           || request.tag === "thread.hibernate" || request.tag === "thread.lock" || request.tag === "thread.tokenMiser" || request.tag === "thread.model"
           || request.tag === "agent.writeMemory" || request.tag === "mcp.configure" || request.tag.startsWith("environment."))) {
           if (!("threadId" in target) || typeof target.threadId !== "string"
             || !("backend" in target) || typeof target.backend !== "string") return false;
-          const origin = app.origins.get(target.backend, target.threadId);
-          const hasTurnControl = capabilities(viewer).includes("turn_control");
-          const unfenced = host.full(viewer) && !routing.revoked(viewer) && hasTurnControl
-            && Boolean(context.grants & (Pwf3GrantScope.SCOPE_THREAD_OPERATE | Pwf3GrantScope.SCOPE_PEER_ADMIN));
-          if (!hasTurnControl || (!unfenced && (!origin || origin !== viewer))) {
+          const { backend, threadId } = target;
+          if (!caps.includes("turn_control") || !authority?.allows(() => [app.origins.get(backend, threadId)])) {
             throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
           }
         }

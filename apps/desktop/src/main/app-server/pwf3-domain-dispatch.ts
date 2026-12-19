@@ -1,3 +1,5 @@
+import type { ThreadAuthority } from "@pwragent/owner-core/thread-origin";
+import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import {
   CommandReceipts, type CommandCaller, type CommandProgress, type CommandReceiptStore, type CommandWork,
@@ -15,6 +17,8 @@ type Progress<K extends CommandTag> = CommandProgress<Infer<(typeof commands)[K]
 type Method<K extends string> = K extends `${infer Domain}.${infer Action}` ? `${Domain}${Capitalize<Action>}` : never;
 
 export interface OwnerContext extends CommandCaller {
+  readonly threadAuthority?: ThreadAuthority;
+  currentCapabilities?(): readonly FederationCapability[];
   role: PeerRole;
 }
 
