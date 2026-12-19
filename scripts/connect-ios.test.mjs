@@ -474,6 +474,41 @@ it("does not mask a subsequent merge with a checked open observation", async () 
   expect(main.textContent).toContain("Last check unknown");
 });
 
+it.each(["during", "after"])("shows live failing checks arriving %s verification even on an open review", async timing => {
+  const gate = Promise.withResolvers();
+  const pr = tuple("github.com", "org", "repo", 6, "Fix", "pending", "open");
+  let checks = "pending";
+  const { main, tick, invalidate } = await phone({ navigation: 4, width: 1,
+    page: async (page, _, id, key) => {
+      if (key) await gate.promise;
+      page.get(6)[0].set(21, [new Map(pr).set(6, key ? "passing" : checks)]);
+      if (key) page.set(10, tuple(100));
+      return page;
+    } });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  main.querySelector(".review").click();
+  await tick();
+  if (timing === "after") {
+    gate.resolve();
+    await tick();
+    document.getElementById("back").click();
+    // A repeated, older inventory is not a new status observation.
+    invalidate();
+    await tick(650);
+    expect(main.querySelector(".review").textContent).toContain("passing");
+  }
+  checks = "failing";
+  invalidate();
+  await tick(650);
+  gate.resolve();
+  await tick();
+  expect(document.getElementById("title").textContent).toBe("Reviews");
+  expect(main.querySelector(".review").textContent).toContain("failing");
+  expect(main.querySelector(".review").textContent).toContain("Last check unknown");
+  [...document.querySelectorAll("#filters button")].find(node => node.textContent === "Needs action").click();
+  expect(main.querySelector(".review").textContent).toContain("failing");
+});
+
 it("keeps a verified head through failures, older observations and superseded checks", async () => {
   const pr = tuple("gitlab.com", "group", "repo", 1, "Repair", "passing", "open");
   const gate = Promise.withResolvers();
@@ -515,6 +550,25 @@ it("removes detached review details on an owner refusal", async () => {
   await tick();
   expect(main.textContent).not.toContain("Gone");
   expect(document.getElementById("title").textContent).toBe("Reviews");
+});
+
+it.each([2, 3])("describes a delayed and failed v%i read as an owner snapshot", async navigation => {
+  const gate = Promise.withResolvers();
+  let reads = 0;
+  const { main, tick } = await phone({ navigation, width: 1,
+    reviews: [tuple("github.com", "org", "repo", 5, "Review 5")],
+    page: result => ++reads === 1 ? result : gate.promise });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  main.querySelector(".review").click();
+  await tick();
+  const status = document.getElementById("status");
+  const pending = status.textContent;
+  gate.reject(new Error("offline"));
+  await tick();
+  expect(pending).toContain("Reading saved review");
+  expect(status.textContent).toContain("Couldn’t read saved review");
+  expect(main.textContent).toContain("Last check unknown");
+  expect(main.textContent).not.toContain("Try again");
 });
 
 it("leaves older owners unverified without using the screen clock", async () => {

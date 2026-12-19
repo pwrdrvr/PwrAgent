@@ -278,6 +278,15 @@ class ManagedConnect {
     let name = ownerName();
     const reads = new ConnectReads({
       ownerName,
+      canonicalReview: async (pr, signal) => {
+        // The overlay owns membership. Consult the status registry without
+        // triggering checkout discovery or any additional forge work.
+        let inconclusive = false;
+        const [current] = await registry.canonicalizeNavigationPullRequests([pr], {
+          signal, onInconclusive: () => { inconclusive = true; },
+        }, false);
+        return inconclusive ? undefined : current;
+      },
       verify: async (thread, pr, abort) => {
         // The peer read handler enforces operator policy, linked repository
         // scope, provider availability and the shared forge request budget.

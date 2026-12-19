@@ -249,7 +249,12 @@ async function remember(next: Computer[]) {
 }
 
 type Tab = "Attention" | "Threads" | "Reviews" | "Settings";
-type Observation = { review: Review; observed: number };
+type Observation = { review: Review; observed: number; baseline: string };
+// Compare only fields shared by inventory and detail. The selected review
+// also carries a head, refs and other fields absent from inventory.
+function reviewBaseline(pr: Review) {
+  return JSON.stringify([pr.title, pr.checks, pr.lifecycle, pr.review, pr.merge, pr.running, pr.queueState]);
+}
 const reviewKey = (pr: Review) => JSON.stringify([pr.provider, pr.org, pr.repo, pr.number]);
 
 type Owner = {
@@ -291,7 +296,7 @@ function home() {
   const mounted = new Map<string, HTMLElement>();
   const versions = new WeakMap<HTMLElement, string>();
   let selectionId = 0;
-  let detail: { owner: Owner; viewer: Viewer; item: Work; key: string; lifecycle: string } | undefined;
+  let detail: { owner: Owner; viewer: Viewer; item: Work; key: string; baseline: string } | undefined;
   const reviewRows = new Map<string, HTMLButtonElement>();
   const reviewVersions = new WeakMap<Review, { key: string; signature: string; displayed: Review }>();
   const threadVersions = new WeakMap<Work, string>();
@@ -335,14 +340,16 @@ function home() {
     const request = ++selectionId;
     const link = owner.items.get(route(owner.host, item))?.reviews.find(review => reviewKey(review) === key);
     if (!link) return;
-    detail = { owner, viewer, item, key, lifecycle: link.lifecycle };
+    const baseline = reviewBaseline(link);
+    detail = { owner, viewer, item, key, baseline };
     const current = () => request === selectionId && !signal.aborted && viewer === owner.viewer;
     const previous = owner.observations.get(key);
     const show = (selected: Work, review: Review, state: Verification, observed?: number) => {
       reviewDetail(selected, review, state, observed, () => { leaveReview(); render(); },
         viewer.navigation === 4 && state !== "checking" ? () => void checkReview(owner, selected, review) : undefined);
     };
-    show(item, previous?.review ?? pr, "checking", previous?.observed);
+    const verifying = viewer.navigation === 4;
+    show(item, previous?.review ?? pr, verifying ? "checking" : "reading", previous?.observed);
     try {
       const result = await selectedReview(viewer, item, pr);
       if (!current()) return;
@@ -365,13 +372,13 @@ function home() {
         if (owner.observations.size >= 100 && !previous) {
           owner.observations.delete(owner.observations.keys().next().value!);
         }
-        owner.observations.set(key, { review: match, observed: result.observed });
+        owner.observations.set(key, { review: match, observed: result.observed, baseline });
         show(selected, match, "checked", result.observed);
       } else {
-        show(selected, previous?.review ?? match, viewer.navigation === 4 ? "failed" : "unknown", previous?.observed);
+        show(selected, previous?.review ?? match, verifying ? "failed" : "unknown", previous?.observed);
       }
     } catch {
-      if (current()) show(item, previous?.review ?? pr, "failed", previous?.observed);
+      if (current()) show(item, previous?.review ?? pr, verifying ? "failed" : "unavailable", previous?.observed);
     }
   }
 
@@ -381,8 +388,7 @@ function home() {
       const { owner, viewer, item, key } = detail;
       const live = owner.items.get(route(item.host, item));
       const link = live?.reviews.find(review => reviewKey(review) === key);
-      if (owner.viewer === viewer && link && (link.lifecycle === detail.lifecycle
-        || owner.observations.get(key)?.review.lifecycle === link.lifecycle)) return;
+      if (owner.viewer === viewer && link && reviewBaseline(link) === detail.baseline) return;
       owner.observations.delete(key);
       leaveReview();
     }
@@ -629,7 +635,7 @@ function checkedAt(observed?: number) {
   return observed ? "Last checked " + new Date(observed).toLocaleString() : "Last check unknown";
 }
 
-type Verification = "checking" | "checked" | "failed" | "unknown";
+type Verification = "checking" | "checked" | "failed" | "reading" | "unavailable" | "unknown";
 
 function reviewDetail(item: Work, pr: Review, state: Verification, observed: number | undefined,
   close: () => void, retry?: () => void) {
@@ -644,9 +650,15 @@ function reviewDetail(item: Work, pr: Review, state: Verification, observed: num
   back.onclick = close;
   back.textContent = "‹ Reviews";
   const forge = pr.kind === "gitlab" ? "GitLab" : pr.kind === "github" ? "GitHub" : "forge";
-  status.textContent = displayName(item.host) + (state === "checking" ? " · Checking with " + forge + "…"
-    : state === "failed" ? " · Couldn’t verify with " + forge
-      : state === "checked" ? " · " + pr.lifecycle + " on " + forge : "");
+  const messages: Record<Verification, string> = {
+    reading: "Reading saved review…",
+    unavailable: "Couldn’t read saved review",
+    checking: "Checking with " + forge + "…",
+    failed: "Couldn’t verify with " + forge,
+    checked: pr.lifecycle + " on " + forge,
+    unknown: "",
+  };
+  status.textContent = [displayName(item.host), messages[state]].filter(Boolean).join(" · ");
   const kind = pr.kind === "gitlab" ? "GitLab MR" : pr.kind === "github" ? "GitHub PR" : "Review";
   const summary = element("section", "", "facts");
   const add = (label: string, value: string | undefined, mono = false) => {
@@ -740,13 +752,14 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
         owner.paged = !!cursor;
         owner.refreshPending = false;
         for (const item of incoming) {
-          // A terminal transition from the live inventory supersedes an
-          // earlier open observation. Do not carry its timestamp or checks.
-          for (const link of item.reviews) {
-            if (link.lifecycle !== "merged" && link.lifecycle !== "closed") continue;
-            const key = reviewKey(link);
-            const prior = owner.observations.get(key)?.review;
-            if (prior && prior.lifecycle !== "merged" && prior.lifecycle !== link.lifecycle) owner.observations.delete(key);
+          // Replaying the inventory that preceded a check cannot supersede
+          // it. A changed live status invalidates the whole dated result.
+          if (owner.observations.size) {
+            for (const link of item.reviews) {
+              const key = reviewKey(link);
+              const prior = owner.observations.get(key);
+              if (prior && prior.baseline !== reviewBaseline(link)) owner.observations.delete(key);
+            }
           }
           owner.items.set(route(host, item), item);
         }

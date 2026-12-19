@@ -90,6 +90,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   const rotationStarted = Promise.withResolvers<void>();
   const resumeRotation = Promise.withResolvers<void>();
   const service = new ConnectReads({
+    canonicalReview: async pr => pr,
     ownerName: () => "Studio",
     index: async () => {
       listed = true;
@@ -151,6 +152,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   }, { hostname: "gateway.example.com", verify: async (_, token) => token === "edge-assertion" });
   // The read-only computer has the same backend and thread id.
   const second = new ConnectReads({
+    canonicalReview: async pr => pr,
     ownerName: () => "Office",
     verify: async (_, pr) => ({
       pr: { ...pr, state: "merged", lifecycleState: "merged", checkState: "passing" },
