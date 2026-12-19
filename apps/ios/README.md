@@ -109,7 +109,11 @@ A phone can save 32 computers. The dashboard starts up to four initial
 connections at once. Each owner allows up to 16 devices. Opening a thread
 closes dashboard sessions and subscribes to just the selected computer.
 Disconnect clears that owner’s rows because a lost session can also mean
-the owner revoked access. A failed page on a connected session shows Stale.
+the owner revoked access. A failed read on a connected session keeps the loaded rows.
+Try again retries a failed page. For an expired page or new activity, refresh
+the affected computer to reload the browsed range. The phone replaces those
+pages together only after they all load. The header refreshes all lists
+in place and retries lost connections.
 
 An approved sender can submit one pending text reply per computer, up to
 16 KiB. The phone stores an ID and pending reply in the device Keychain before

@@ -1,4 +1,5 @@
-import { fields, inventory, openViewer, readHistory, selectedReview, selectedRow, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
+import { WireErrorCode } from "../../packages/shared/src/contracts/pwf3";
+import { ReadError, fields, inventory, openViewer, readHistory, selectedReview, selectedRow, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import { connectAuthor, connectKey, hostId } from "../../packages/federation/src/connect";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
@@ -6,13 +7,6 @@ import { age, groups, route, work, type Computer, type Review, type Thread, type
 type Pending = { id: string; created: number; text: string; thread: Thread; device: string; host: string };
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 type Cursor = string | Uint8Array;
-
-function phoneGrantReduced(changed: () => void) {
-  return (scopes: number, close: () => void) => {
-    if ((scopes & 3) !== 3) return close();
-    changed();
-  };
-}
 
 declare global {
   interface Window {
@@ -232,6 +226,7 @@ function begin(name: string, previous?: () => void) {
   document.body.classList.toggle("dashboard", !previous);
   title.textContent = name;
   status.textContent = "";
+  byId("page-update").textContent = "";
   back.textContent = "Back";
   back.hidden = !previous;
   back.onclick = previous ?? null;
@@ -257,10 +252,15 @@ function reviewBaseline(pr: Review) {
 }
 const reviewKey = (pr: Review) => JSON.stringify([pr.provider, pr.org, pr.repo, pr.number]);
 
+function accessDenied(error: unknown) {
+  return error instanceof ReadError && (error.code === WireErrorCode.ERR_SCOPE_DENIED
+    || error.code === WireErrorCode.ERR_AUTH_FAILED || error.code === WireErrorCode.ERR_PEER_REVOKED);
+}
+
 type Owner = {
   observations: Map<string, Observation>;
   host: Computer;
-  state: "Connecting" | "Live" | "Offline" | "Sign in" | "Identity changed" | "Storage unavailable" | "Stale";
+  state: "Connecting" | "Live" | "Offline" | "Sign in" | "Identity changed" | "Storage unavailable" | "Access removed";
   items: Map<string, Work>;
   next?: Cursor;
   updated?: number;
@@ -269,8 +269,10 @@ type Owner = {
   load?: (cursor?: Cursor) => Promise<void>;
   busy?: boolean;
   coverage?: "checking" | "degraded";
-  paged?: boolean;
-  refreshPending?: boolean;
+  depth: number;
+  issue?: "activity" | "expired" | "more" | "refresh";
+  reconnect?: () => void;
+  deny?: () => void;
 };
 
 let tab: Tab = "Attention";
@@ -291,7 +293,7 @@ function home() {
   const signal = begin(tab);
   let selection = "";
   let picker: HTMLSelectElement | undefined;
-  const owners: Owner[] = computers.map(host => ({ host, state: "Connecting", items: new Map(), observations: new Map() }));
+  const owners: Owner[] = computers.map(host => ({ host, state: "Connecting", depth: 0, items: new Map(), observations: new Map() }));
   const byHost = new Map(owners.map(owner => [owner.host, owner]));
   const mounted = new Map<string, HTMLElement>();
   const versions = new WeakMap<HTMLElement, string>();
@@ -302,6 +304,11 @@ function home() {
   const threadVersions = new WeakMap<Work, string>();
   // Tick only the timestamp text. Keep focus and the current page intact.
   function refreshAges() {
+    for (const stamp of content.querySelectorAll<HTMLElement>("[data-loaded]")) {
+      const relative = age(Number(stamp.dataset.loaded));
+      const label = relative === "Now" ? "Loaded just now" : "Loaded " + relative + " ago";
+      if (stamp.textContent !== label) stamp.textContent = label;
+    }
     for (const stamp of content.querySelectorAll<HTMLTimeElement>("time[data-updated]")) {
       const relative = age(Number(stamp.dataset.updated));
       if (stamp.textContent !== relative) stamp.textContent = relative;
@@ -312,7 +319,12 @@ function home() {
   const all = () => owners.flatMap(owner => [...owner.items.values()]);
   rejoin = home;
   tabs.hidden = refresh.hidden = false;
-  refresh.onclick = home;
+  refresh.onclick = () => {
+    for (const owner of owners) {
+      if (owner.viewer) void owner.load?.();
+      else owner.reconnect?.();
+    }
+  };
   for (const node of tabs.querySelectorAll("button")) {
     node.onclick = () => {
       if (detail) leaveReview();
@@ -377,9 +389,72 @@ function home() {
       } else {
         show(selected, previous?.review ?? match, verifying ? "failed" : "unknown", previous?.observed);
       }
-    } catch {
+    } catch (error) {
+      if (owner.viewer === viewer && accessDenied(error)) return owner.deny?.();
       if (current()) show(item, previous?.review ?? pr, verifying ? "failed" : "unavailable", previous?.observed);
     }
+  }
+
+  let recovery: HTMLElement | undefined;
+  let recoveryKey = "";
+  let announced = new Set<Owner>();
+  const observer = window.ResizeObserver && new window.ResizeObserver(([entry]) => {
+    if (entry && recovery && entry.target === recovery) {
+      recovery.classList.toggle("unpinned", entry.contentRect.height > window.innerHeight * 0.3);
+    }
+  });
+  signal.addEventListener("abort", () => observer?.disconnect());
+
+  function recoveryPanel(included: Owner[]) {
+    const affected = included.filter(owner => owner.issue);
+    const updated = included.filter(o => announced.has(o) && !o.issue && o.depth && o.state === "Live");
+    if (updated.length) {
+      byId("page-update").textContent = updated.map(o =>
+        displayName(o.host) + " updated, " + o.items.size + (o.items.size === 1 ? " thread" : " threads")).join(". ");
+    }
+    announced = new Set(affected);
+    const key = JSON.stringify(affected.map(o => [o.host.id, displayName(o.host), o.issue, o.busy, o.updated]));
+    if (key === recoveryKey) return recovery;
+    recoveryKey = key;
+    observer?.disconnect();
+    recovery = undefined;
+    if (!affected.length) return;
+    const panel = element("section", "", "recovery");
+    const groups = affected.length > 2 ? [affected] : affected.map(owner => [owner]);
+    for (const group of groups) {
+      const owner = group[0]!;
+      const name = displayName(owner.host);
+      const busy = group.some(item => item.busy);
+      const retry = owner.issue === "more" || owner.issue === "refresh";
+      const message = group.length > 1
+        ? group.length + (group.every(o => o.issue === "activity") ? " computers have new activity" : " lists need a refresh")
+        : owner.issue === "activity" ? name + " has new activity"
+          : owner.issue === "expired" ? name + "’s list changed"
+            : owner.issue === "more" ? "Couldn’t load more from " + name : "Couldn’t refresh " + name;
+      const action = group.length > 1 ? "Refresh all " + group.length : retry ? "Try again" : "Refresh " + name;
+      const line = element("div", "", "notice");
+      const info = element("div", "");
+      info.append(element("h2", message));
+      if (group.length === 1 && owner.updated) {
+        const stamp = element("small", "");
+        stamp.dataset.loaded = String(owner.updated);
+        info.append(stamp);
+      }
+      const recover = button(busy ? "Refreshing…" : action, () => {
+        for (const target of group) void target.load?.(target.issue === "more" ? target.next : undefined);
+      });
+      recover.disabled = busy;
+      recover.setAttribute("aria-label", action + ". " + message);
+      line.append(info, recover);
+      panel.append(line);
+    }
+    const announcement = byId("page-update");
+    const summary = [...panel.querySelectorAll("button")].map(b => b.getAttribute("aria-label")).join(". ");
+    if (affected.some(o => o.busy)) announcement.textContent = "";
+    else if (announcement.textContent !== summary) announcement.textContent = summary;
+    observer?.observe(panel);
+    recovery = panel;
+    return panel;
   }
 
   function render() {
@@ -400,8 +475,13 @@ function home() {
     const live = owners.filter(owner => owner.state === "Live");
     const problems = owners.filter(owner => owner.state !== "Live");
     const overview = live.length + (live.length === 1 ? " computer live" : " computers live");
-    const message = [overview, ...problems.map(owner => displayName(owner.host) + " · " + owner.state
-      + (owner.updated ? " · last update " + age(owner.updated) : ""))].join("   ·   ");
+    const message = [overview, ...problems.map(owner => {
+      const name = displayName(owner.host);
+      if (owner.state === "Access removed") return name + " removed access";
+      if (owner.state === "Sign in") return name + " needs sign-in";
+      return name + " · " + owner.state + (owner.state === "Offline" ? " · retrying" : "")
+        + (owner.updated ? " · last seen " + age(owner.updated) : "");
+    })].join(" · ");
     if (status.textContent !== message) status.textContent = message;
     const items = all();
     const visible = filter ? items.filter(item => item.host.id === filter) : items;
@@ -437,6 +517,9 @@ function home() {
         if (option.text !== name) option.text = name;
       }
     }
+    const included = owners.filter(owner => !filter || filter === owner.host.id);
+    const panel = recoveryPanel(included);
+    if (panel) nodes.push(panel);
     for (const owner of pending) {
       const item = owner.pending!;
       nodes.push(button("Check delivery · " + displayName(owner.host) + " · " + item.thread.title,
@@ -445,7 +528,6 @@ function home() {
     for (const owner of problems) {
       if (owner.state === "Sign in") nodes.push(button("Sign in · " + displayName(owner.host), () => connect(owner.host), "notice"));
     }
-    const included = owners.filter(owner => !filter || filter === owner.host.id);
     for (const owner of included) {
       if (owner.coverage) {
         const warning = owner.coverage === "checking" ? "Providers are still updating." : "Some providers are unavailable.";
@@ -460,10 +542,7 @@ function home() {
     const start = nodes.length;
     const append = (item: Work) => {
       const key = route(item.host, item);
-      // A paged snapshot already names its owner in the refresh prompt.
-      // Don't replace every retained focus target just to add that label.
-      const owner = byHost.get(item.host)!;
-      const label = duplicates.has(item.id) || filter || (owner.state !== "Live" && !owner.paged)
+      const label = duplicates.has(item.id) || filter
         ? displayName(item.host) : "";
       let version = threadVersions.get(item);
       if (!version) {
@@ -532,6 +611,7 @@ function home() {
             row = button(pr.title || item.title, () => void checkReview(owner, item, pr), "review");
             row.append(element("small", repository(pr)), element("small", reviewStatus(pr)),
               element("small", checkedAt(observation?.observed)));
+            row.dataset.key = key;
             versions.set(row, signature);
             reviewRows.set(key, row);
           }
@@ -543,19 +623,34 @@ function home() {
     }
     if (tab !== "Reviews") reviewRows.clear();
     if (nodes.length === start && !included.some(owner => owner.coverage)) {
-      nodes.push(element("p", included.some(owner => owner.state === "Live")
-        ? "No matches in the loaded threads." : "Waiting for a live computer…"));
+      const name = included.length === 1 ? displayName(included[0]!.host) : undefined;
+      const removed = included.every(owner => owner.state === "Access removed");
+      let empty: string;
+      if (removed) empty = name ? name + " removed this iPhone’s access." : "Access removed on all computers.";
+      else if (included.every(o => o.state === "Offline")) empty = name
+        ? name + " is offline. Its threads return when it reconnects." : "Threads return when your computers reconnect.";
+      else if (!included.some(o => o.state === "Live")) empty = included.some(o => o.state === "Connecting")
+        ? (name ? "Connecting to " + name + "…" : "Connecting…") : "Check the connection in Settings.";
+      else if (included.some(o => o.state === "Live" && !o.depth)) empty = panel ? "" : "Loading threads…";
+      else if (included.some(o => o.next || o.issue || o.state !== "Live")) empty = "Nothing here in the loaded threads.";
+      else {
+        const label = scope === "Needs you" ? "Nothing needs you" : scope === "All"
+          ? (tab === "Reviews" ? "No reviews" : "No threads") : "Nothing in " + scope;
+        empty = label + (filter && name ? " on " + name : " right now") + ".";
+      }
+      if (empty) nodes.push(element("p", empty));
+      if (removed) nodes.push(button("Open Settings", () => { tab = "Settings"; render(); }));
     }
     for (const owner of included) {
-      if (owner.refreshPending) {
-        const reload = button("New activity · Refresh " + displayName(owner.host), () => void owner.load?.(), "notice");
-        reload.disabled = !!owner.busy;
-        nodes.push(reload);
-      } else if (owner.next) {
-        const more = button("More threads · " + displayName(owner.host), () => void owner.load?.(owner.next));
-        more.disabled = !!owner.busy;
-        nodes.push(more);
-      }
+      if (!owner.next || owner.issue) continue;
+      const cursor = owner.next;
+      const more = button(owner.busy ? "Loading…" : "More threads · " + displayName(owner.host), () => {
+        more.disabled = true;
+        more.textContent = "Loading…";
+        void owner.load?.(cursor);
+      });
+      more.disabled = !!owner.busy;
+      nodes.push(more);
     }
     filters.hidden = false;
     // Keep filters in place while events arrive, including an open picker.
@@ -566,6 +661,7 @@ function home() {
       filters.replaceChildren(...controls);
     }
     // Leave unchanged rows attached, including the VoiceOver focus target.
+    const restore = preservePosition(content);
     const retained = new Set(nodes);
     for (const node of [...content.children]) if (!retained.has(node as HTMLElement)) node.remove();
     let current = content.firstElementChild;
@@ -574,6 +670,7 @@ function home() {
       else current = current.nextElementSibling;
     }
     refreshAges();
+    restore?.();
     const keys = new Set(items.map(item => route(item.host, item)));
     for (const key of mounted.keys()) if (!keys.has(key)) mounted.delete(key);
   }
@@ -586,6 +683,32 @@ function home() {
     while (!signal.aborted && queue.length) await watch(queue.shift()!, signal, render);
   };
   for (let i = 0; i < Math.min(4, owners.length); i++) void worker();
+}
+
+// Measure at commit time so scrolling during a slow refresh wins. Use the
+// next surviving row if the first visible thread has left the snapshot.
+function preservePosition(list: HTMLElement) {
+  const focused = list.contains(document.activeElement) ? document.activeElement as HTMLElement : undefined;
+  if (!list.scrollTop && !focused) return;
+  const visibleTop = () => {
+    const top = list.getBoundingClientRect().top;
+    return Math.max(top, list.querySelector(".recovery")?.getBoundingClientRect().bottom ?? top);
+  };
+  const visible = visibleTop();
+  const old = [...list.querySelectorAll<HTMLElement>("[data-key]")];
+  const first = list.scrollTop ? old.findIndex(row => row.getBoundingClientRect().top >= visible) : -1;
+  const offset = first < 0 ? 0 : old[first]!.getBoundingClientRect().top - visible;
+  const scroll = list.scrollTop;
+  return () => {
+    const current = new Map([...list.querySelectorAll<HTMLElement>("[data-key]")].map(row => [row.dataset.key, row]));
+    let anchor: HTMLElement | undefined;
+    for (let i = first; i >= 0 && i < old.length && !anchor; i++) anchor = current.get(old[i]!.dataset.key);
+    if (anchor) list.scrollTop += anchor.getBoundingClientRect().top - visibleTop() - offset;
+    else list.scrollTop = scroll;
+    if (focused && document.activeElement !== focused) {
+      (current.get(focused.dataset.key) ?? anchor)?.focus({ preventScroll: true });
+    }
+  };
 }
 
 function workButton(item: Work, label: string) {
@@ -693,13 +816,16 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
     if (signal.aborted) return;
     const socket = new PhoneSocket(host, signal);
     let stopped = false, dirty = false;
+    let appending = false, refreshRequested = false;
     function offline(state: Owner["state"] = "Offline") {
       if (signal.aborted || stopped) return;
       stopped = true;
       clearTimeout(update);
       update = undefined;
       owner.viewer = owner.next = owner.pending = undefined;
-      owner.busy = owner.paged = owner.refreshPending = false;
+      owner.busy = false;
+      owner.depth = 0;
+      owner.issue = owner.load = owner.deny = undefined;
       owner.coverage = undefined;
       owner.items.clear();
       owner.observations.clear();
@@ -707,7 +833,16 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
       socket.close();
       render();
       if (state === "Offline" || state === "Storage unavailable") {
-        retry = setTimeout(() => void dial(), Math.min(30000, 2000 * 2 ** failures++));
+        const reconnect = () => {
+          if (signal.aborted || owner.reconnect !== reconnect) return;
+          clearTimeout(retry);
+          owner.reconnect = undefined;
+          owner.state = "Connecting";
+          render();
+          void dial();
+        };
+        owner.reconnect = reconnect;
+        retry = setTimeout(reconnect, Math.min(30000, 2000 * 2 ** failures++));
       }
     }
     function changed() {
@@ -718,28 +853,50 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
         update = undefined;
         if (signal.aborted || stopped) return;
         if (owner.busy) { dirty = true; return; }
-        // Cursors are revision-bound. Replacing only page one would lose
-        // older work. Let the operator decide when to leave a paged snapshot.
-        if (owner.paged) {
-          if (!owner.refreshPending) {
-            owner.refreshPending = true;
-            owner.state = "Stale";
+        if (owner.depth > 1 || owner.issue) {
+          if (!owner.issue || owner.issue === "more") {
+            owner.issue = "activity";
             render();
           }
         } else void load();
       }, 650);
     }
+
     async function load(cursor?: Cursor) {
-      if (signal.aborted || stopped || owner.busy || !owner.viewer) return;
+      const viewer = owner.viewer;
+      if (signal.aborted || stopped || !viewer) return;
+      if (owner.busy) {
+        if (!cursor && appending) refreshRequested = true;
+        return;
+      }
+      if (cursor && (cursor !== owner.next || (owner.issue && owner.issue !== "more"))) return;
+      // A fresh page one covers earlier invalidations. An append does not.
+      if (!cursor) {
+        clearTimeout(update);
+        update = undefined;
+      }
       owner.busy = true;
+      appending = !!cursor;
+      const recovering = !!owner.issue;
+      const target = cursor ? 1 : Math.max(1, owner.depth);
+      if (!owner.depth || recovering) render();
       try {
-        const page = await owner.viewer.read("collection.read", inventory(cursor));
-        if (signal.aborted || stopped) return;
-        const rows = page.get(6);
-        check(Array.isArray(rows));
-        const incoming = rows.map(row => work(host, row));
-        const metadata = page.get(10);
-        const name = metadata instanceof Map && (owner.viewer.navigation ?? 0) >= 3 ? safeName(metadata.get(2)) : undefined;
+        // Follow only cursors from this revision. Keep the last committed
+        // range visible until every requested page has arrived.
+        const incoming: Work[] = [];
+        let next = cursor, depth = 0;
+        let metadata;
+        do {
+          const page = await viewer.read("collection.read", inventory(next));
+          if (signal.aborted || stopped) return;
+          const rows = page.get(6);
+          check(Array.isArray(rows));
+          for (const row of rows) incoming.push(work(host, row));
+          if (!depth) metadata = page.get(10);
+          next = page.get(7) as Cursor | undefined;
+          depth++;
+        } while (next && depth < target);
+        const name = metadata instanceof Map && (viewer.navigation ?? 0) >= 3 ? safeName(metadata.get(2)) : undefined;
         if (name !== ownerNames.get(host)) {
           if (name) ownerNames.set(host, name);
           else ownerNames.delete(host);
@@ -749,8 +906,8 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
         const coverage = metadata instanceof Map ? metadata.get(1) : undefined;
         owner.coverage = coverage === "checking" || coverage === "degraded" ? coverage : undefined;
         if (!cursor) owner.items.clear();
-        owner.paged = !!cursor;
-        owner.refreshPending = false;
+        owner.depth = cursor ? owner.depth + 1 : depth;
+        owner.issue = undefined;
         for (const item of incoming) {
           // Replaying the inventory that preceded a check cannot supersede
           // it. A changed live status invalidates the whole dated result.
@@ -763,17 +920,29 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
           }
           owner.items.set(route(host, item), item);
         }
-        owner.next = page.get(7) as Cursor | undefined;
-        owner.state = "Live";
+        owner.next = next;
         owner.updated = Date.now();
         failures = 0;
-      } catch {
-        if (!signal.aborted && !stopped) owner.state = "Stale";
+      } catch (error) {
+        if (signal.aborted || stopped) return;
+        if (accessDenied(error)) return offline("Access removed");
+        owner.issue = !cursor ? "refresh"
+          : error instanceof ReadError && error.code === WireErrorCode.ERR_CURSOR_EXPIRED ? "expired" : "more";
       } finally {
         if (!signal.aborted && !stopped) {
-          owner.busy = false;
+          owner.busy = appending = false;
+          if (refreshRequested) {
+            // The append has now committed or failed. Reload the resulting
+            // depth once, including any invalidations received while busy.
+            refreshRequested = dirty = false;
+            void load();
+          } else if (dirty) {
+            dirty = false;
+            if (cursor || target > 1 || recovering) {
+              if (!owner.issue || owner.issue === "more") owner.issue = "activity";
+            } else if (!owner.issue) changed();
+          }
           render();
-          if (dirty) { dirty = false; changed(); }
         }
       }
     }
@@ -791,8 +960,12 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
       if (!await socket.open(false)) return offline("Sign in");
       const viewer = await openViewer(host, {
         socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))),
-      }, signal, changed, () => offline(), phoneGrantReduced(changed));
+      }, signal, changed, () => offline(), scopes => {
+        if ((scopes & 3) !== 3) offline("Access removed");
+        else if (!stopped && !signal.aborted) render();
+      });
       if (signal.aborted || stopped) return;
+      if ((viewer.scopes & 3) !== 3) return offline("Access removed");
       let pending: Pending | undefined;
       try { pending = await readPending(host); }
       catch { return offline("Storage unavailable"); }
@@ -800,6 +973,8 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void) {
       if ((viewer.scopes & 7) === 7) owner.pending = pending;
       owner.viewer = viewer;
       owner.load = load;
+      owner.deny = () => offline("Access removed");
+      owner.state = "Live";
       await load();
     } catch { offline(); }
   }
@@ -856,7 +1031,8 @@ function settings(owners: Owner[], signal: AbortSignal) {
 
 function connectionInfo(owner: Owner) {
   const hint = owner.viewer?.navigation === 2 ? " · Update PwrAgent on this computer for current names" : "";
-  return owner.state + hint + (owner.viewer ? ((owner.viewer.scopes & 7) === 7 ? " · Read and reply" : " · Read only") : "");
+  return owner.state + hint + (owner.viewer ? ((owner.viewer.scopes & 7) === 7 ? " · Read and reply" : " · Read only") : "")
+    + (owner.issue ? " · list needs refresh" : "");
 }
 
 function invitation() {
@@ -934,7 +1110,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let retry: ReturnType<typeof setTimeout> | undefined;
   let update: ReturnType<typeof setTimeout> | undefined;
   let pending: Pending | undefined;
-  let resolving = false, stale = false;
+  let resolving = false, stale = true, denied = false;
   let pairing = invite;
   const displayed = new Set<string>();
   let more: HTMLButtonElement | undefined;
@@ -975,9 +1151,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     resolving = false;
     send.disabled = true;
     const label = outcome ? "Turn " + outcome : "Unconfirmed reply";
-    receipt.replaceChildren(element("span", label + " · " + pending.thread.title),
-      button("Check delivery", () => void checkDelivery()),
-      button("Resolve", () => resolvePending(outcome)));
+    receipt.replaceChildren(element("span", denied ? label : label + " · " + pending.thread.title));
+    if (!denied) receipt.append(button("Check delivery", () => void checkDelivery()));
+    receipt.append(button("Resolve", () => resolvePending(outcome)));
   }
 
   function resolvePending(outcome?: "failed" | "cancelled") {
@@ -1105,12 +1281,21 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     dirty = false;
     const version = ++revision;
     const thread = selected;
+    const session = viewer;
+    // Promise.all reports only the first rejection. A later refusal from
+    // either read still revokes this snapshot, even after a transient error.
+    function handleRefusal(error: unknown): never {
+      if (version === revision && session === viewer && accessDenied(error)) {
+        denyRead(error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED);
+      }
+      throw error;
+    }
     const wasBottom = content.scrollHeight - content.scrollTop - content.clientHeight < 70;
     const top = content.scrollTop, height = content.scrollHeight;
     try {
       const [header, page] = await Promise.all([
-        cursor ? undefined : selectedRow(viewer, thread, "compact"),
-        readHistory(viewer, thread, cursor),
+        cursor ? undefined : selectedRow(session, thread, "compact").catch(handleRefusal),
+        readHistory(session, thread, cursor).catch(handleRefusal),
       ]);
       if (signal.aborted || revision !== version) return;
       const rows = transcriptItems(page.get(1));
@@ -1156,7 +1341,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     } catch {
       if (!signal.aborted && version === revision) {
         stale = send.disabled = true;
-        status.textContent = "Stale · Unable to read this page. Try refreshing.";
+        status.textContent = "Couldn’t load these messages · Try again";
       }
     } finally {
       loading = false;
@@ -1185,9 +1370,28 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
   latest.onclick = () => { content.scrollTop = content.scrollHeight; void load(); };
   refresh.onclick = () => void load();
+  function denyRead(threadOnly = false) {
+    if (denied || signal.aborted) return;
+    denied = true;
+    clearUpdate();
+    clearTimeout(retry);
+    revision++;
+    dirty = false;
+    stale = send.disabled = true;
+    footer.hidden = refresh.hidden = latest.hidden = watchButton.hidden = true;
+    receipt.replaceChildren();
+    clearPage();
+    title.textContent = displayName(host);
+    status.textContent = threadOnly ? "No access to this thread" : displayName(host) + " removed access";
+    // A thread refusal must not strand this device's local receipt and
+    // block replies on every other thread. No network actions remain.
+    if (threadOnly && pending && same(pending.thread) && viewer && (viewer.scopes & 7) === 7) showPending();
+    viewer?.close();
+    viewer = undefined;
+  }
   function offline() {
     // A failed Keychain read can close the socket and also reject dial().
-    if (signal.aborted || retry !== undefined) return;
+    if (signal.aborted || denied || retry !== undefined) return;
     clearUpdate();
     revision++;
     viewer = undefined;
@@ -1247,8 +1451,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         pairingNonce: attempts++ % 4 === 0 ? pairing?.nonce : undefined,
       };
       if (signal.aborted) return;
-      viewer = await openViewer(host, identity, signal, changed, offline, phoneGrantReduced(changed));
-      if (signal.aborted) return;
+      viewer = await openViewer(host, identity, signal, changed, offline, scopes => {
+        if ((scopes & 3) !== 3) denyRead();
+        else changed();
+      });
+      if (signal.aborted || denied) return;
+      if ((viewer.scopes & 3) !== 3) return denyRead();
       if (pairing) {
         await remember([...computers.filter(item => item.id !== host.id), host]);
         if (signal.aborted) return;
@@ -1270,7 +1478,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           receipt.replaceChildren(button("Resolve reply in " + target.title, () => connect(host, target)));
         }
       }
-      send.disabled = !!pending;
+      stale = send.disabled = true;
       attempts = 0;
       refresh.hidden = false;
       online();
