@@ -7,9 +7,7 @@ import { requestMap, responseMap, tuple } from "../wire";
 
 const gateway = {
   collection_id: Pwf3CollectionId.THREAD_LIST,
-  scope_params: tuple("gateway", "summary", [
-    tuple("00000000-0000-4000-8000-000000000001", "A".repeat(43)),
-  ]),
+  scope_params: tuple("gateway", "summary"),
 } as const;
 
 it("rejects dashboard scopes before legacy navigation can invoke its reader", async () => {

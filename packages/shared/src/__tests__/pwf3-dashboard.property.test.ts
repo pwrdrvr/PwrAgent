@@ -14,7 +14,7 @@ function tuple(...values: (DetCbor | undefined)[]) {
 
 const owner = "00000000-0000-4000-8000-000000000001";
 const pin = tuple(owner, "A".repeat(43));
-const scope = tuple("gateway", "summary", [pin]);
+const scope = tuple("gateway", "summary");
 const read = tuple(1, scope, undefined, 50);
 const cursor = tuple(17, 1);
 const open = tuple(1, "dashboard", scope, cursor);
@@ -49,18 +49,12 @@ it("does not infer Connect ingress from a client role, profiles or full grants",
   expect(authorizePwf3Operation(PeerRole.client, support, 8191n, "events.subscribe", open)).toBe(E.ERR_SCOPE_DENIED);
 });
 
-it("requires one canonical spelling per 32-byte public key before comparing owners", () => {
-  const other = "00000000-0000-4000-8000-000000000002";
-  const distinct = tuple(other, "E".repeat(43));
-  expect(admit(tuple(1, tuple("gateway", "summary", [pin, distinct])), 2, 3n)).toBeUndefined();
-  for (const last of "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") {
-    const key = "A".repeat(42) + last;
-    const canonical = Buffer.from(key, "base64url").toString("base64url");
-    const candidate = tuple(other, key);
-    const single = tuple(1, tuple("gateway", "summary", [candidate]));
-    expect(admit(single, 2, 3n)).toBe(key === canonical ? undefined : E.ERR_INVALID_REQUEST);
-    const duplicate = tuple(1, tuple("gateway", "summary", [tuple(owner, canonical), candidate]));
-    expect(admit(duplicate, 2, 3n)).toBe(E.ERR_INVALID_REQUEST);
+it("discovers authorized owners at the gateway without phone-supplied pins or identities", () => {
+  expect(admit(read, 2, 3n)).toBeUndefined();
+  for (const extra of [[pin], [owner], owner, true]) {
+    const supplied = tuple("gateway", "summary", extra);
+    expect(admit(tuple(1, supplied), 2, 3n)).toBe(E.ERR_INVALID_REQUEST);
+    expect(admit(tuple(1, "dashboard", supplied, cursor), 2, 3n, 3, "events.subscribe")).toBe(E.ERR_INVALID_REQUEST);
   }
 });
 
@@ -91,25 +85,25 @@ it("allows a coverage-only event and rejects an upsert absent from the new order
 });
 
 const second = "00000000-0000-4000-8000-000000000002";
-const both = tuple(1, tuple("gateway", "summary", [pin, tuple(second, "E".repeat(43))]));
 const included = tuple([tuple(owner, "included"), tuple(second, "included")], 90);
 type Row = [string, string, string, boolean, number];
 
 function checkOrder(rows: Row[]) {
   // Model the display order as lexicographic ranks. No locale collation.
-  const rank = ([machine, backend, thread, attention, time]: Row) =>
-    [attention ? "0" : "1", String(99 - time).padStart(2, "0"), machine, backend, thread].join("\0");
+  const rank = ([machine, backend, thread, , time]: Row) =>
+    [String(99 - time).padStart(2, "0"), machine, backend, thread].join("\0");
   const ranks = rows.map(rank);
   const valid = ranks.join("|") === [...ranks].sort().join("|");
   const items = rows.map(([machine, backend, thread, attention, time]) =>
     tuple(machine, new Map(summary).set(1, thread).set(8, time).set(17, backend).set(18, attention ? "review" : "recent")));
-  const accept = () => validatePwf3Response("collection.read", both, page(items, included), CORE_NATIVE, 3);
+  const accept = () => validatePwf3Response("collection.read", read, page(items, included), CORE_NATIVE, 3);
   if (valid) expect(accept).not.toThrow();
   else expect(accept).toThrow(SchemaError);
 }
 
-it("rejects a page that places a newer Recent before an Attention row", () => {
+it("places a newer Recent before an Attention row regardless of group", () => {
   checkOrder([[owner, "a", "t", false, 2], [second, "a", "t", true, 1]]);
+  checkOrder([[second, "a", "t", true, 1], [owner, "a", "t", false, 2]]);
 });
 
 it("rejects a Recent page that puts an older update first", () => {

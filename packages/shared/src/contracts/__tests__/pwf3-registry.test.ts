@@ -430,8 +430,6 @@ function sample(d: Descriptor): DetCbor {
     case "union": return sample(d.variants[0]);
     case "tagged": return sample(d.cases[0][1]);
     case "refine":
-      if (d.name === "Connect UUID") return "00000000-0000-4000-8000-000000000001";
-      if (d.name === "Connect key") return "A".repeat(43);
       return d.name === "backend" ? "codex" : sample(d.type);
     case "record": {
       const entries = new Map<number, DetCbor>();
