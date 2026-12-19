@@ -1296,7 +1296,8 @@ export class NavigationWindowQueries {
         && !resource.pending && !resource.value.state.stale) return false;
     }
     const childRows = request.query.kind === "children" && page ? this.ownerPageProofs.get(page)?.childRowDependencies : undefined;
-    const completeChildSet = Boolean((page?.complete && (page.rangeStart ?? 0) === 0) || childRows);
+    const completeChildPage = page?.complete && (page.rangeStart ?? 0) === 0;
+    const completeChildSet = Boolean(completeChildPage || childRows);
     if (method === "pullRequest/status/updated") {
       // Directory counts and descriptors contain no PR status, even while a
       // read is in flight. An attachment change is a separate event.
@@ -1423,8 +1424,8 @@ export class NavigationWindowQueries {
       // their subsequent events must fence that read and request a replacement.
       // Unknown membership events still discover newly created/reparented children.
       const hasChild = (ref: NavigationIdentity): boolean => {
-        if (page.complete && (page.rangeStart ?? 0) === 0) {
-          return navigationPageContainsIdentity(page, navigationIdentityKey(ref));
+        if (completeChildPage) {
+          return page.entries.some(({ row }) => navigationIdentitiesEqual(row.ref, ref));
         }
         if (!childRows) return true;
         if (request.federationTarget?.scope === "remote") {
@@ -1439,8 +1440,10 @@ export class NavigationWindowQueries {
         && event.federationTarget?.scope !== "remote" && request.federationTarget?.scope !== "remote") {
         // The cache compared complete published populations, including
         // placement. Ordinary pin mutations and new members carry no proof.
+        // Index batched changes. Single-row notices avoid serializing identities.
         const parent = request.query.parent;
-        return params.rowChanges.some((ref) => navigationIdentitiesEqual(parent, ref) || hasChild(ref));
+        return params.rowChanges.some((ref) => navigationIdentitiesEqual(parent, ref) || (completeChildPage
+          ? navigationPageContainsIdentity(page, navigationIdentityKey(ref)) : hasChild(ref)));
       }
       if (typeof params?.threadId === "string") {
         const ref = { backend: event.backend, threadId: params.threadId, ownerInstanceId };
