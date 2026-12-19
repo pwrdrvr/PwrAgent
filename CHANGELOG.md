@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.32 - 2026-12-19
+- Models - Search across providers in one panel. Recent models show the reasoning effort that applies to the current setting.
+- PwrAgent Connect - Reach independently paired computers through one gateway on iPhone. Recover when a saved computer is unavailable at startup, and keep connections live when switching dashboard pages.
+- Federation - Route more file, terminal, snapshot, and thread operations over PWF3. Compress compatible traffic and inspect live connection telemetry. OpenTelemetry export is opt-in.
+- Desktop - Restore pinned projects in their saved order as soon as the sidebar loads. Improve Factory titlebar layout on narrow windows and keep Usage responsive during reads.
+- Outpost - Allow more time for npm tags to become visible before reconciling `next`. When verification needs to check later, it records when to retry and frees the runner.
+
 ## v1.6.31 - 2026-12-19
 - Factory - Investigate, review, repair, and verify changes before opening a pull request. Configure this workflow per project, and require a fresh review and verification when the base branch advances.
 - Automations - Author scripts in the Scripts workbench and edit workflows with typed inputs. Preview prompts, model routing, and pinned script revisions before manual runs. Open the script, prompt, or turn directly from its step receipt.
