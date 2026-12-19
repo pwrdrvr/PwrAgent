@@ -429,7 +429,7 @@ function sample(d: Descriptor): DetCbor {
     case "pair": return [sample(d.first), sample(d.second)];
     case "union": return sample(d.variants[0]);
     case "tagged": return sample(d.cases[0][1]);
-    case "refine": return sample(d.type);
+    case "refine": return d.name === "backend" ? "codex" : sample(d.type);
     case "record": {
       const entries = new Map<number, DetCbor>();
       for (const field of d.fields) {

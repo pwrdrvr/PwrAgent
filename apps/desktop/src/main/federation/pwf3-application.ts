@@ -8,14 +8,14 @@ import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/dir
 import { resize, tcpClose, tcpOpen, writeRealtime } from "@pwragent/federation/pwf3-streams/realtime-io";
 import type { FrameObserver, Session } from "@pwragent/federation/pwf3-transport/session";
 import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
-import type { FederationBlobChunkEnvelope, FederationCapability, FederationPeerSummary } from "@pwragent/shared/contracts/federation";
+import type { FederationCapability, FederationPeerSummary } from "@pwragent/shared/contracts/federation";
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { CollectionRevisions, LiveCollections } from "../app-server/pwf3-live-collections";
 import { localAttentionOrder } from "../app-server/pwf3-attention-order";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { readPwf3Selection, readPwf3DetailPage, readPwf3Queue, readPwf3QueueMode, readPwf3Scheduled, type AuthorizedInventory } from "../app-server/pwf3-owner-projections";
 import { Pwf3CollectionId, Pwf3CoreFeature, WireErrorCode, type CollectionRead, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { federationEnvelopeCodec, type FederationGatewayConnection } from "./federation-transport";
+import type { FederationGatewayConnection } from "./federation-transport";
 import type { FederationServices } from "./federation-services";
 import type { FederationPtyService, FederationPtyOpenRequest, FederationPtyCloseRequest, FederationRemotePtyOperations } from "./federation-pty-service";
 import type { CarrierConfig } from "./pwf3-carrier-host";
@@ -36,8 +36,6 @@ interface Host extends NativeHost {
   resourceCheckoutProtocol(peer: string, upstream: boolean): 2 | undefined;
   todos: AuthorizedInventory["todos"];
   dependencies: (peer: string, thread: Parameters<AuthorizedInventory["dependencies"]>[0]) => Promise<readonly ThreadDependency[]>;
-  commit(peer: string, envelope: FederationBlobChunkEnvelope,
-    forwardBlob: (hop: string, envelope: FederationBlobChunkEnvelope) => Promise<void>): Promise<void>;
   connected(connection: FederationGatewayConnection): void;
   disconnected(connection: FederationGatewayConnection): void;
   observePwf3Session?(session: Session, direction: "incoming" | "outgoing"): FrameObserver | undefined;
@@ -46,6 +44,7 @@ interface Host extends NativeHost {
   permissions(): { remoteShells: boolean; portForwarding: boolean; filePush: boolean };
   services(): FederationServices;
   pty(): FederationPtyService | undefined;
+  consumedPty?(peer: string, session: Session, stream: number, id: string, bytes: number): void;
   output(peer: string, id: string, seq: number, bytes: Uint8Array): void;
 }
 
@@ -74,7 +73,6 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   type Output = { dispose(): void; id?: string; queued: { seq: number; bytes: Uint8Array }[]; size: number };
   const sessions = new Map<Session, {
     link: EnvelopeLink;
-    legacy: boolean;
     navigation: Pwf3NavigationBridge;
     directory: PeerDirectoryPublisher;
     tunnels: Map<number, Tunnel>;
@@ -99,7 +97,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const from = session.peer!;
     const source = path[0];
     const reject = () => failure(WireErrorCode.ERR_SCOPE_DENIED);
-    if (!routing || !get(session).legacy || !validPath(path, routing.local, from, target)) return reject();
+    if (!routing || byPeer.get(session.peer!) !== session || !validPath(path, routing.local, from, target)) return reject();
     const { viewers, revisions, navigation } = get(session);
     if (routing.revoked(source) || routing.revoked(from) || routing.revoked(target)) {
       viewers.delete(source);
@@ -193,10 +191,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const stopRefresh = carrier.subscribePins?.(native.refresh);
   const removeRpc = policy.setPwf3RpcDelegate(async (frame, signal, session) => {
     const started = performance.now();
-    const { link, navigation, legacy } = get(session);
+    const { link, navigation } = get(session);
     if (await native.handle(frame, signal, session)) return;
     if (await resources.handle(session, frame, signal) || await realtime.handle(session, frame, signal)) return;
-    if (!await navigation.handle(frame, signal, relay(session, started), relayDescribe(session, started)) && (!legacy || !await link.handle(frame, signal))) {
+    if (!await navigation.handle(frame, signal, relay(session, started), relayDescribe(session, started)) && (byPeer.get(session.peer!) !== session || !await link.handle(frame, signal))) {
       throw new Error("Unregistered federation RPC");
     }
   });
@@ -205,7 +203,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   });
   const streams: ReturnType<ProductionPolicy["attachStreams"]> = policy.attachStreams(async (session, event, signal, peer) => {
     const { terminals, tunnels, outputs, upstream } = get(session);
-    if (!get(session).legacy || !host.full(peer)) throw new Error("Remote stream denied");
+    if (byPeer.get(session.peer!) !== session || !host.full(peer)) throw new Error("Remote stream denied");
     const { streamId } = event;
     if (event.frameType === 1 || event.frameType === 2) {
       // Locally allocated IDs carry shell output only. Close can overtake
@@ -282,36 +280,6 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       else await new Promise<void>((resolve, reject) =>
         existing.socket.write(event.bytes, error => error ? reject(error) : resolve()));
     } else if (event.frameType !== 5) throw new Error("Unknown TCP stream");
-  }, session => async (size, _digest, offset) => {
-    // OPEN only carries length and digest. Check the authenticated purpose
-    // after staging and let the router enforce its distinct capability.
-    const allowed = () => get(session).legacy && host.full(session.peer!);
-    if (!allowed() || offset || size > 4 * 1024 * 1024) throw new Error("Blob transfer denied");
-    const chunks: Buffer[] = [];
-    return {
-      prefix: Buffer.alloc(0),
-      async append(bytes) { chunks.push(Buffer.from(bytes)); },
-      async discard() { chunks.length = 0; },
-      async commit(signal) {
-        signal.throwIfAborted();
-        const envelope = federationEnvelopeCodec.decodeEnvelope(Buffer.concat(chunks, size));
-        if (!allowed() || envelope?.kind !== "blob_chunk") throw new Error("Invalid staged blob");
-        if (envelope.purpose === "file_push" && !host.permissions().filePush) throw new Error("File push disabled");
-        // Only the router authorizes the origin, purpose and next hop. Keep
-        // the incoming grant alive through the downstream barrier, without
-        // parking staged bytes in the ordinary envelope queue.
-        await get(session).link.commitBlob(envelope, size, () => host.commit(session.peer!, envelope, async (hop, chunk) => {
-          const next = byPeer.get(hop);
-          if (!next || next === session || !host.full(hop)) throw new Error("Blob relay unavailable");
-          signal.throwIfAborted();
-          const bytes = federationEnvelopeCodec.encodeEnvelope(chunk);
-          if (bytes.length > 4 * 1024 * 1024) throw new Error("Blob relay stage too large");
-          selectPwf3Method("blob_chunk", "routed", "pwf3_ws");
-          await streams.blobs.push(next, next.allocateRpcId(), bytes, signal);
-          get(next).link.sent(chunk, bytes.length);
-        }));
-      },
-    };
   }, (session, frame) => realtime.forward(session, frame));
 
   const resources = new ResourceRpc({
@@ -419,7 +387,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     // it out of the router, including all implicit relay and mutation rights.
     if ((callbacks && !capabilities) || session.signal.aborted) throw new Error("No authenticated application grant");
     observePwf3Session(session, host.observePwf3Session?.(session, callbacks ? "outgoing" : "incoming"));
-    const link = new EnvelopeLink(session, capabilities ?? [], callbacks ?? host.callbacks(peer), streams.blobs,
+    const link = new EnvelopeLink(session, capabilities ?? [], callbacks ?? host.callbacks(peer),
       capabilities && host.resourceCheckoutProtocol(peer, !!callbacks), host.routing?.local);
     const inventory = () => capabilities ? host.directory(peer).map(entry) : [];
     const directory = new PeerDirectoryPublisher(BigInt(Date.now()));
@@ -436,7 +404,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     };
     const navigation = new Pwf3NavigationBridge(session, getDesktopNavigationQueryPool(), owner,
       () => session.allocateRpcId(), directory, fullThreadAccess);
-    sessions.set(session, { revisions: new CollectionRevisions(), viewers: new Map(), link, legacy: !!capabilities, navigation, directory,
+    sessions.set(session, { revisions: new CollectionRevisions(), viewers: new Map(), link, navigation, directory,
       tunnels: new Map(), terminals: new Map(),
       outputs: new Map(), viewerStreams: new Map(), ownerStreams: new Map(),
       receivers: new Map(), upstream: !!callbacks });
@@ -446,7 +414,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       byPeer.set(peer, session);
       old?.close();
     }
-    const connection = callbacks || !capabilities ? undefined : { ...link.client, peerId: peer };
+    const client = { ...link.client, wireVersion: 3 as const };
+    const connection = callbacks || !capabilities ? undefined : { ...client, peerId: peer };
     session.signal.addEventListener("abort", () => {
       const state = sessions.get(session);
       for (const receiver of state?.receivers.values() ?? []) receiver.close();
@@ -462,7 +431,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       link.client.startReceiving();
     }
     for (const row of inventory()) directory.change(row);
-    return link.client;
+    return client;
   }
 
   async function connectTcp(peer: string, leaseId: string, port: number,
@@ -608,7 +577,12 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
             const payload = Buffer.allocUnsafe(8 + bytes.length);
             payload.writeBigUInt64BE(BigInt(seq));
             payload.set(bytes, 8);
-            await session.sendStream({ lane: 4, frameType: 1, flags: 0, streamId, payload });
+            const size = bytes.length;
+            await session.sendStream({ lane: 4, frameType: 1, flags: 0, streamId, payload }, () => {
+              if (!grant.aborted && terminals.get(streamId)?.id === _id && realtime.owns(session, streamId, peer)) {
+                host.consumedPty?.(peer, session, streamId, _id, size);
+              }
+            });
           }).catch(() => { if (!grant.aborted) session.close(); });
         });
         const result = "sessionId" in request ? await service.snapshot(peer, request, send) : await service.open(peer, request, send);
@@ -718,9 +692,17 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           ? legacy().snapshot!(request) : attachPty(request),
         open: attachPty,
         rename: request => legacy().rename!(request),
-        ack: request => legacy().ack(request),
+        // The remote consumer has already returned the exact frame credit
+        // on Lane 1. A later renderer ack has no stream identity.
+        async ack(request) {
+          if (!host.consumedPty) await legacy().ack(request);
+        },
         async input(request) {
-          const streamId = lookup(request.sessionId);
+          let streamId = lookup(request.sessionId);
+          if (!streamId && host.consumedPty) {
+            await attachPty({ sessionId: request.sessionId });
+            streamId = lookup(request.sessionId);
+          }
           if (!(session.peerReceiveScopes & 64n)) throw new Error("Terminal grant unavailable");
           if (!streamId) return legacy().input(request);
           const bytes = Buffer.from(request.dataBase64, "base64");
@@ -728,7 +710,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
             frame => session.sendStream(frame), session.streamSignal(64n, streamId));
         },
         async resize(request) {
-          const streamId = lookup(request.sessionId);
+          let streamId = lookup(request.sessionId);
+          if (!streamId && host.consumedPty) {
+            await attachPty({ sessionId: request.sessionId });
+            streamId = lookup(request.sessionId);
+          }
           if (!(session.peerReceiveScopes & 64n)) throw new Error("Terminal grant unavailable");
           if (!streamId) return legacy().resize(request);
           await session.sendStream(resize(streamId, request.cols, request.rows));

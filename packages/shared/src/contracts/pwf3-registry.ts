@@ -4,13 +4,14 @@ import {
 } from "./pwf3";
 import {
   array, bigint, bool, bytes, decodeValue, dictionary, encodeValue, enumeration as one,
-  integer, literal as lit, optional as opt, pair, refine, SchemaError, struct as row,
+  u53, integer, literal as lit, optional as opt, pair, refine, SchemaError, struct as row,
   tagged, text, u8, u16, u32, u64, union, type Infer, type Schema,
 } from "./pwf3-schema";
 
+import { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import { QUEUED_DISPLAY_TEXT_MAX_RAW } from "../queued-display-text";
-import { selection, selectionRequest } from "./pwf3-selected-detail";
-import { backend as nativeBackend, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
+import { acpRuntime, runtime, selection, selectionRequest } from "./pwf3-selected-detail";
+import { backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary } from "./pwf3-navigation-fields";
 
 export const CORE_NATIVE = 0x100n;
 export const PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
@@ -91,7 +92,7 @@ export const wireError = refine(row({
 
 export const threadKey = row({ threadId: id, backend: id });
 export type ThreadKey = Infer<typeof threadKey>;
-const project = row({ kind: lit("project"), projectKey: id });
+const project = row({ kind: lit("project"), projectKey: text(4106, 1) });
 const ownerTarget = row({ owner: peer });
 
 // Owner-authored change markers. Sensitive state stays behind the matching
@@ -107,7 +108,7 @@ export const subscriptionChanges = {
 export type SubscriptionChange = {
   [K in keyof typeof subscriptionChanges]: Infer<(typeof subscriptionChanges)[K]>
 };
-const directory = row({ dirId: id });
+const directory = row({ dirId: text(4106, 1) });
 const threadScope = row({ kind: lit("thread"), thread: threadKey });
 // A bare ThreadKey can contain any two strings, including ["project", "p"].
 // Keep the exact pair inside the thread variant wherever target types mix.
@@ -366,8 +367,11 @@ const size = { columns: positive, rows: positive };
 const pty = row({
   sessionId: id, lease: id, ...size, outputSeq: u64, thread: opt(threadKey), cwd: opt(text(4096)), shell: opt(label),
   name: opt(label), foregroundCommand: opt(bool), status: opt(one("running", "exited", "restored")),
+  createdAt: opt(u53), pid: opt(u53), panelHidden: opt(bool), exitCode: opt(integer(-2147483648, 4294967295)), unknownExit: opt(lit(true)),
 });
-const snapshot = row({ session: pty, screen: bytes(131072), reset: bool });
+const snapshot = row({
+  session: pty, screen: bytes(131072), reset: bool, timestamp: opt(u53), truncated: opt(bool), pendingEscape: opt(text(131072)),
+});
 const lease = row({ serviceId: id, lease: id, port: positive, expiresAtMs: u64 });
 const allocation = row({ allocationId: id, authority: peer, holder: peer, generation: u64, expiry: u64 });
 const policy = row({ enabled: bool, revision });
@@ -411,6 +415,14 @@ const launch = {
   ...creation, agent: opt(agent), mcpConnectionIds: opt(array(id, 100)), mcpProviderServersEnabled: opt(bool),
   codexSkillProfileId: opt(id),
 };
+const launchFailure = row({ message: body });
+const createdThread = {
+  threadId: id, backend: nativeBackend, executionMode: one("default", "auto", "full-access"),
+  pinnedRank: opt(id), autoPinFailure: opt(launchFailure), codexEnvironmentRuntime: opt(runtime),
+  codexEnvironmentStartupFailure: opt(row({
+    message: body, phase: one("setup", "action"), worktreeCleanupAvailable: bool,
+  })),
+};
 const launchSettings = row({
   backend: id, model: opt(id), ...launch, codexModelProviderId: opt(id), codexEnvironmentId: opt(id),
   codexEnvironmentActionId: opt(id), codexEnvironmentExecutionTarget: opt(id), tokenMiserEnabled: opt(bool),
@@ -431,7 +443,7 @@ const reviewTarget = tagged("type", 1, [
 ]);
 const attribution = row({
   kind: one("agent", "sub-agent", "automation"),
-  sourceThread: row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id), rootTurnId: opt(id), title: opt(label) }),
+  sourceThread: opt(row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id), rootTurnId: opt(id), title: opt(label) })),
   threadTodo: opt(row({ id, title: opt(label) })),
 });
 const reactions = row({ include: opt(array(text(128), 32)), exclude: opt(array(text(128), 32)) });
@@ -505,7 +517,9 @@ function buildQueries() {
 
   return {
     "directory.roots": nav(listing, list(named)),
-    "directory.browse": nav(row({ path: id, ...page }), list(file)),
+    "directory.browse": nav(row({ path: text(4096, 1), ...page, filter: opt(text(1020)) }), row({
+      items: array(row({ path: text(4352, 1), name: id, length: u64 }), 100), nextCursor: opt(cursor), truncated: bool,
+    })),
     "directory.launchpad": nav(directory, row({ command: label, path: id })),
     "thread.admission": metadata(threadKey, state),
     "thread.skills": metadata(threadPage, list(named)),
@@ -680,7 +694,26 @@ function buildCommands() {
     ...execution, model: opt(id), clientUserMessageId: opt(id), reasoningSummary: opt(one("auto", "concise", "detailed", "none")),
     reviewFix: opt(bool), messageOrigin: opt(attribution), collaborationMode: opt(collaborationMode),
   };
-  const turnInput = row({ ...message, queuePolicy: one("reject", "queue"), ...turnOptions });
+  const turnInput = row({
+    ...message, queuePolicy: one("reject", "queue"), ...turnOptions,
+    mountCreatedThreads: opt(lit(false)), delivery: opt(lit("new_turn")), clearDeveloperInstructions: opt(lit(true)),
+    acpRuntime: opt(row({
+      configValues: opt(array(row({ key: id, value: label }), 128)), currentModeId: opt(id),
+      currentModelId: opt(id), reasoningEffort: opt(id), updatedAt: opt(integer(0, Number.MAX_SAFE_INTEGER)),
+    })),
+    boundedStart: opt(row({
+      before: integer(1, Number.MAX_SAFE_INTEGER), worktreePath: text(4096, 1), repository: text(140, 1),
+    })),
+    factoryBuilderIsolation: opt(lit(FACTORY_BUILDER_ISOLATION)),
+  });
+  const pushedFile = row({ path: text(4096, 1), sizeBytes: u32, sha256: text(64, 64) });
+  const receiveHandoff = command(2, Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
+    | Pwf3GrantScope.SCOPE_BLOB_WRITE);
+  const handoffResult = row({
+    handoffId: id, sourceThreadId: id, instanceId: peer, backend: nativeBackend, threadId: id,
+    directoryPath: text(4096, 1), sourceArchived: bool, sourceLocked: opt(bool), summarySource: opt(one("agent", "digest")),
+    title: opt(label), warnings: array(body, 128),
+  });
   const queued = { queueEntryId: id, expectedRevision: revision };
   const scheduled = { actionId: id, expectedRevision: revision };
   const scheduleTarget = tagged("kind", 1, [
@@ -708,26 +741,37 @@ function buildCommands() {
   const tcpBinding = row({ ...binding, port: positive, expiresAtMs: u64 });
 
   return {
-    "directory.register": place(ownerTarget, row({ path: id, name: label }), directory),
+    "directory.register": place(ownerTarget, row({ path: text(4096, 1), name: label }), row({ dirId: text(4106, 1) })),
     "directory.remove": place(directory, changed),
     "directory.archive": place(directory, changed),
     "directory.seen": place(directory, changed),
     "attention.release": place(ownerTarget, row({ lease: id })),
-    "thread.create": manage(ownerTarget, row({ backend: id, projectKey: opt(id), model: opt(id), title: opt(label), ...launch }), threadKey),
+    "thread.create": manage(ownerTarget, row({
+      backend: nativeBackend, projectKey: opt(text(4106, 1)), model: opt(id), title: opt(label), ...launch,
+      cwd: opt(text(4096, 1)), codexEnvironmentRuntime: opt(runtime), acpRuntime: opt(acpRuntime),
+    }), row({
+      ...createdThread, codexSkillProfile: opt(row({ profileId: id, profileName: label, hiddenSkills: array(label, 4096) })),
+      codexSkillProfilePersistenceFailure: opt(launchFailure),
+    })),
     "thread.fork": manage(threadKey, refine(row({
       turnId: opt(id), title: opt(label), ...creation, beforeTurnId: opt(id), deferGoalContinuation: opt(bool),
-      model: opt(id), modelProvider: opt(id), projectKey: opt(id), worktreeBranchMode: opt(one("attached", "detached")),
+      model: opt(id), modelProvider: opt(id), projectKey: opt(text(4106, 1)), worktreeBranchMode: opt(one("attached", "detached")),
       excludedWorktreePaths: opt(array(text(4096), 100)), codexEnvironmentSetupProgressKey: opt(id),
-    }), "single fork boundary", v => !v.turnId || !v.beforeTurnId), threadKey),
+      directoryPath: opt(text(4096, 1)), directoryKind: opt(one("directory", "workspace", "unlinked")), directoryLabel: opt(label),
+    }), "single fork boundary", v => !v.turnId || !v.beforeTurnId), row({
+      ...createdThread, sourceThreadId: id, workMode: one("local", "worktree"), linkedDirectory: opt(linkedDirectory),
+      gitBranch: opt(id), observedGitBranch: opt(id),
+    })),
     "thread.archive": manage(threadKey, changed),
     "thread.restore": manage(threadKey, changed),
     "thread.undoArchive": manage(threadKey, request),
-    "thread.rename": manage(threadKey, row({ title: label })),
+    "thread.rename": manage(threadKey, row({ title: label, expectedName: opt(label) })),
     "thread.seen": manage(threadKey, row({ seq: u64 })),
-    "thread.reaction": manage(threadKey, row({ reaction: label })),
+    "thread.reaction": manage(threadKey, row({ reaction: label, present: opt(bool) }), row({ reactions: array(text(128), 200) })),
     "thread.lock": manage(threadKey, flag),
-    "thread.hibernate": manage(threadKey, flag),
-    "thread.pin": manage(threadKey, flag),
+    "thread.hibernate": manage(threadKey, row({ enabled: opt(bool), restore: opt(bool) }),
+      row({ hibernated: bool, keepAwake: bool, restoreError: opt(body) })),
+    "thread.pin": manage(threadKey, row({ enabled: bool, rank: opt(id) }), row({ pinnedRank: opt(id) })),
     "thread.settle": manage(threadKey, flag),
     "directory.settle": manage(directory, changed),
     "thread.snooze": manage(threadKey, row({ until: u64 })),
@@ -739,13 +783,34 @@ function buildCommands() {
     "thread.parent": manage(threadKey, row({ parent: opt(threadKey), revision })),
     "thread.order": manage(threadKey, order),
     "thread.collapse": manage(threadKey, flag),
-    "turn.start": submit(threadKey, turnInput, row({ turnId: id })),
+    "turn.start": submit(row({ threadId: id, backend: id, factoryAdmission: opt(lit(true)) }), turnInput, row({ turnId: id })),
     "turn.steer": submit(threadKey, row({
-      ...message, ...expected, fallback: one("none", "queue", "start"), delivery: opt(one("next", "now")), messageOrigin: opt(attribution),
-    }), row({ turnId: id })),
+      ...message, ...expected, fallback: one("none", "queue", "start"), delivery: opt(one("next", "now")),
+      messageOrigin: opt(attribution), mountCreatedThreads: opt(lit(false)),
+      followUp: opt(row({
+        displayText: body, text: opt(array(body, 128)), executionMode: opt(one("default", "auto")),
+        model: opt(id), collaborationMode: opt(collaborationMode), clearDeveloperInstructions: opt(lit(true)),
+        serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool), reviewFix: opt(bool),
+      })),
+    }), row({
+      turnId: id, disposition: opt(one("held", "queued", "steered", "scheduled", "started")),
+      queueEntryId: opt(id), queueEntryCreatedAt: opt(u53), holdReason: opt(body), fallbackReason: opt(lit("native-review")),
+      // Retain scheduler identities and decisions without storing prompts or attachments in receipts.
+      action: opt(row({
+        id, status: one("held", "scheduled", "dispatching", "queued", "started", "cancelled", "failed"),
+        scheduledFor: u53, queueEntryId: opt(id), turnId: opt(id), errorMessage: opt(body),
+        manualReleaseRequired: opt(bool), holdCause: opt(lit("thread_lock")), createdAt: u53, updatedAt: u53,
+      })),
+    })),
     "turn.queue": submit(threadKey, row({ ...message, ...turnOptions }), row({ queueEntryId: id })),
     "turn.restart": operate(threadKey, row(expected)),
-    "queue.edit": operate(threadKey, row({ ...queued, ...message })),
+    "queue.edit": operate(threadKey, union(
+      row({ ...queued, ...message }), row({ queueEntryId: id, replacement: attribution, ...message }),
+    ), row({
+      turnId: id, queueEntryId: opt(id), position: opt(u32), sendPosition: opt(u32), queueEntryCreatedAt: opt(u53),
+      queueBlocker: opt(one("review_auto_fix", "earlier_turn", "active_turn", "held", "paused",
+        "provider_capacity", "dispatch_in_flight", "dispatch_suspended")),
+    })),
     "queue.cancel": operate(threadKey, row(queued)),
     "queue.release": operate(threadKey, row(queued)),
     "queue.reorder": operate(threadKey, row({ ...queued, position: u32 })),
@@ -776,7 +841,7 @@ function buildCommands() {
     "runtime.option": manage(threadKey, setting),
     "thread.agent": manage(threadKey, row({ agentId: id })),
     "agent.writeMemory": manage(threadKey, row({ text: body, revision })),
-    "thread.tokenMiser": manage(threadKey, flag),
+    "thread.tokenMiser": manage(threadKey, row({ enabled: union(bool, lit("inherit")) })),
     "thread.jobMonitor": manage(threadKey, flag),
     "thread.model": manage(threadKey, model),
     "model.record": manage(ownerTarget, model),
@@ -792,16 +857,38 @@ function buildCommands() {
     "directory.attach": manage(threadKey, directory),
     "directory.detach": manage(threadKey, directory),
     "launchpad.materialize": manage(directory, row({
-      revision, operationId: opt(id), submittedAt: opt(u64), input: opt(body), resources: opt(resources),
-      launchpad: opt(launchSettings), agent: opt(agent), ...parent, messageOrigin: opt(attribution),
-      scheduledFor: opt(u64), releaseLaunchpadOnSubmit: opt(bool), codexEnvironmentSetupProgressKey: opt(id),
+      operationId: opt(id), submittedAt: opt(u53), input: opt(body), resources: opt(resources),
+      launchpad: opt(row({
+        backend: nativeBackend, directoryKind: one("directory", "workspace", "unlinked"), directoryLabel: label,
+        directoryPath: opt(text(4096)), createdAt: u53, updatedAt: u53, workMode: one("local", "worktree"),
+        executionMode: one("default", "auto"), agent: opt(agent), branchName: opt(id), acpRuntime: opt(acpRuntime),
+        model: opt(id), reasoningEffort: opt(id), fastMode: opt(bool), serviceTier: opt(id),
+        mcpConnectionIds: opt(array(id, 100)), mcpProviderServersEnabled: opt(bool),
+        cyberAccessProgram: opt(one("standard", "daybreakBlue", "daybreakRed")),
+        codexSkillProfileId: opt(id), clearSkillProfile: opt(lit(true)), codexModelProviderId: opt(id),
+        codexEnvironmentId: opt(id), codexEnvironmentActionId: opt(id), codexEnvironmentExecutionTarget: opt(one("local", "remote")),
+        messagingToolUpdateMode: opt(one("show_none", "show_less", "show_some", "show_more", "show_all")),
+        tokenMiserEnabled: opt(bool), prAutoDispatchEnabled: opt(bool), ...parent,
+      })), agent: opt(agent), ...parent, messageOrigin: opt(attribution), clearDeveloperInstructions: opt(lit(true)),
+      scheduledFor: opt(u53), releaseLaunchpadOnSubmit: opt(bool), codexEnvironmentSetupProgressKey: opt(id),
       codexEnvironmentSelector: opt(id), worktreeBase: opt(one("current_branch", "default_branch")),
       requiredWorkMode: opt(one("local", "worktree")), collaborationMode: opt(collaborationMode), reviewTarget: opt(reviewTarget),
-    }), threadKey),
+    }), row({
+      ...createdThread, workMode: one("local", "worktree"), linkedDirectory: opt(linkedDirectory), turnId: opt(id),
+      scheduledAction: opt(row({
+        id, kind: one("turn", "review", "notification"), origin: one("desktop", "messaging", "agent"),
+        status: one("held", "scheduled", "dispatching", "queued", "started", "cancelled", "failed"),
+        scheduledFor: u53, createdAt: u53, updatedAt: u53,
+      })),
+      codexSkillProfile: opt(row({ profileId: id, profileName: label, hiddenSkills: array(label, 4096) })),
+      codexSkillProfilePersistenceFailure: opt(launchFailure), turnStartFailure: opt(row({ message: body, phase: one("turn", "review") })),
+    })),
     "launchpad.manage": manage(directory, row({ action: one("create", "cancel"), revision, operationId: opt(id) })),
     "files.record": manage(threadKey, row({ files: array(file, 100) })),
-    "git.clone": writeGit(project, row({ repository: id, branch: opt(id) })),
-    "git.cancelClone": writeGit(project, request),
+    "git.clone": writeGit(union(project, ownerTarget), row({
+      repository: text(2048, 1), branch: opt(id), root: opt(text(4096, 1)), folderName: opt(text(255, 1)),
+    }), union(row({ directoryKey: text(4106, 1), directoryPath: text(4096, 1), directoryLabel: label }), row({ cancelled: lit(true) }))),
+    "git.cancelClone": writeGit(union(project, ownerTarget), request, row({ requested: bool })),
     "git.detach": writeGit(threadKey, pull),
     "git.autoDispatch": writeGit(pull, flag),
     "git.cancelDispatch": writeGit(pull, request),
@@ -824,7 +911,7 @@ function buildCommands() {
       streamId: opt(bindingId), resumeSessionId: opt(id) }), pty),
     "pty.resize": shell(terminal, row({ ...binding, ...size })),
     "pty.detach": shell(terminal, row(binding)),
-    "pty.reattach": shell(terminal, row({ ...binding, lastOutputSeq: u64 }), snapshot),
+    "pty.reattach": shell(terminal, row({ lease: opt(id), streamId: bindingId, lastOutputSeq: u64 }), snapshot),
     "pty.close": shell(terminal, row({ lease: id, retainHistory: opt(bool), streamId: opt(bindingId) })),
     "tcp.lease": forward(service, row({ port: positive, requestedExpiry: u64 }), lease),
     "tcp.renew": forward(service, lease, lease),
@@ -852,12 +939,31 @@ function buildCommands() {
     "notifications.seen": operate(threadKey, request),
     "notifications.dismiss": operate(threadKey, request),
     "notifications.manage": operate(threadKey, row({ requestId: id, enabled: bool })),
-    "handoff.prepare": manage(threadKey, row({ destination: peer }), ref),
-    "handoff.send": manage(threadKey, row({ destination: peer, resources })),
-    "handoff.import": manage(ownerTarget, row({ resources }), threadKey),
+    "handoff.prepare": receiveHandoff(ownerTarget, row({
+      repository: opt(text(4096, 1)), automatedInitiator: opt(bool), continuation: opt(row({ backend: nativeBackend })),
+      git: opt(row({ head: id, ref: id, origin: text(4096, 1), sourceBranch: opt(id), cwdRelative: opt(text(4096)) })),
+      gitBundle: opt(row({
+        head: id, indexCommit: id, worktreeCommit: id, bundleRefPrefix: id, origin: opt(text(4096)),
+        sourceBranch: opt(id), upstreamRef: opt(id), fetchRefs: array(id, 4096), prerequisites: array(id, 4096),
+        cwdRelative: opt(text(4096)),
+      })),
+    }), row({
+      version: one(2, 3), platform: id, git: opt(row({ head: id })), gitBundle: opt(row({ head: id })),
+      backends: opt(array(nativeBackend, 256)),
+    })),
+    "handoff.send": command(2, 12n)(threadKey, row({
+      targetInstanceId: peer, handoffId: opt(id), operation: one("copy", "move"), targetRepositoryPath: opt(text(4096, 1)),
+      automatedInitiator: opt(bool), continuation: opt(row({
+        backend: opt(nativeBackend), model: opt(id), reasoningEffort: opt(id), executionMode: opt(one("default", "auto")),
+        summaryMode: opt(one("agent", "digest")), instructions: opt(body), runningPolicy: opt(one("wrap_up", "wait", "stop")),
+      })),
+    }), handoffResult),
+    "handoff.import": receiveHandoff(ownerTarget, row({
+      handoffId: id, file: pushedFile, targetRepositoryPath: opt(text(4096, 1)), automatedInitiator: opt(bool),
+    }), handoffResult),
     "messaging.deliver": deliver(destination, row(message)),
     "file.push": command(2, 512n)(ownerTarget, row({ ref: row({ ...resourceIdentity, purpose: lit("filePush") }) }),
-      row({ path: text(4096, 1), sizeBytes: u32, sha256: text(64, 64) })),
+      pushedFile),
     "messaging.exportOriginal": deliver(originalContext, row({ attachmentId: id, receiptId: id }), original),
     "pty.rename": shell(terminal, row({ lease: id, name: label })),
     "messaging.upload": deliver(destination, ref),
@@ -911,11 +1017,19 @@ export function dispatchHashInput(dispatch: Dispatch): DetCbor {
   });
 }
 
-export function commandSchemas<K extends CommandTag>(tag: K) {
+export function commandSchemas<K extends CommandTag>(tag: K):
+  ReturnType<typeof commandRecords<K, Command[K]["target"], Command[K]["input"], Command[K]["result"]>> {
   const spec: Command[K] = commands[tag];
   const target: Command[K]["target"] = spec.target;
   const input: Command[K]["input"] = spec.input;
   const result: Command[K]["result"] = spec.result;
+  return commandRecords(tag, target, input, result);
+}
+
+// Infer the common envelope independently of the growing command union.
+function commandRecords<K extends string, T extends Schema, I extends Schema, R extends Schema>(
+  tag: K, target: T, input: I, result: R,
+) {
   const identity = { tag: lit(tag), owner: peer, requestId: id };
   const callerScope = opt(id);
   const dispatch = row({
@@ -1087,7 +1201,7 @@ function buildRegistry() {
   register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
   register("thread.history", 2, 3n, history, historyWindow);
   register("search.content", 1, 3n,
-    row({ scope: tagged("kind", 1, searchTargets), query: id, limit }), row({ count: u32 }), {
+    row({ scope: tagged("kind", 1, [["thread", threadScope], ["project", row({ kind: lit("project"), projectKey: id, backend: opt(id) })]] as const), query: id, limit }), row({ count: u32 }), {
       streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL,
       streamItemSchema: row({ thread: threadKey, turnId: id, itemId: id, excerpt: text(4096) }),
     });
@@ -1118,14 +1232,21 @@ function buildRegistry() {
       variant: tag, additionalProfiles,
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
+    function factoryGate(target: object) {
+      return tag === "turn.start" && "factoryAdmission" in target ? {
+        requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_FACTORY_OPERATE,
+        additionalProfiles: [[8, 1]] as const,
+      } : undefined;
+    }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
-      if (!attached(v.typedInput)) return {};
+      const gate = factoryGate(v.target);
+      if (!attached(v.typedInput)) return gate ?? {};
       return {
-        requiredGrantScopes: mask | 512n | (profileId === 7 ? 1n : 0n),
-        additionalProfiles: [...additionalProfiles, [2, 2]],
+        requiredGrantScopes: (gate?.requiredGrantScopes ?? mask) | 512n | (profileId === 7 ? 1n : 0n),
+        additionalProfiles: [...(gate?.additionalProfiles ?? additionalProfiles), [2, 2]],
       };
     });
-    register("command.receipt", profileId, mask, lookup, receipt, shared);
+    register("command.receipt", profileId, mask, lookup, receipt, shared, v => factoryGate(v.target) ?? {});
   }
 
   const bulk = { profileVersion: 2 };
@@ -1155,7 +1276,11 @@ function buildRegistry() {
       ...resourceGate(v.ref.purpose, !!v.verifiedOffset),
       responseSchema: refine(opened, "offset within resource", reply => reply.acceptedOffset <= v.ref.length),
     }));
-  for (const method of ["resource.status", "resource.commit", "resource.abort"]) {
+  // A normal abort preserves a committed receipt for recovery. A failed
+  // upload batch can explicitly surrender unclaimed staging reservations.
+  register("resource.abort", 2, 512n, row({ ref: resourceRef, release: opt(lit(true)) }), status, bulk,
+    v => resourceGate(v.ref.purpose));
+  for (const method of ["resource.status", "resource.commit"]) {
     register(method, 2, 512n, ref, method === "resource.commit" ? resourceRef : status, bulk,
       v => resourceGate(v.ref.purpose));
   }

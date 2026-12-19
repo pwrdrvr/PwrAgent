@@ -361,6 +361,7 @@ type FederationSocketMessage =
 
 export type FederationGatewayConnection = {
   streamBarrier?: boolean;
+  wireVersion?: 1 | 3;
   pwf3ThreadFiles?: () => boolean;
   remoteAddress?: string;
   localAddress?: string;
@@ -1502,6 +1503,7 @@ export class FederationGatewayWebSocketServer {
 
 export type FederationClientWebSocketClient = {
   streamBarrier?: boolean;
+  wireVersion?: 1 | 3;
   pwf3ThreadFiles?: () => boolean;
   /** Start delivery after the caller installs its authenticated connection. Idempotent. */
   startReceiving: () => void;

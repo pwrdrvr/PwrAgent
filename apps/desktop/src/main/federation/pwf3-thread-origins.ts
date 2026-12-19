@@ -118,6 +118,11 @@ export class ThreadOrigins {
     return this.peers.get(this.key(backend, id));
   }
 
+  stamp(viewer: string, backend: string, threadId: string) {
+    if (!viewer || !backend || !threadId) throw new Error("Missing created thread identity");
+    this.persist(this.key(backend, threadId), viewer);
+  }
+
   private persist(key: string, owner: string) {
     // A retried launchpad operation can return the same child.
     if (this.peers.get(key) === owner) return;
@@ -138,7 +143,7 @@ export class ThreadOrigins {
     this.peers.set(key, owner);
   }
 
-  authorize(bridge: Pwf3NavigationBridge, request: FederationRequestEnvelope, capability?: string) {
+  authorize(bridge: Pwf3NavigationBridge, request: FederationRequestEnvelope, capability?: string, verifiedOrigin?: string) {
     if (!request.params || typeof request.params !== "object") return;
     const patch = request.params as Record<string, unknown>;
     if (hasClientOriginField(patch)) throw new Error("Origin is owner assigned");
@@ -164,10 +169,9 @@ export class ThreadOrigins {
         if (!result || typeof result !== "object" || !("threadId" in result) || typeof result.threadId !== "string") {
           throw new Error("Missing created thread identity");
         }
-        const owner = bridge.spawn({}, request.sourceInstanceId).link_origin;
+        const owner = verifiedOrigin ?? bridge.spawn({}, request.sourceInstanceId).link_origin;
         if (!owner) return;
-        const key = this.key("backend" in result && typeof result.backend === "string" ? result.backend : backend, result.threadId);
-        this.persist(key, owner);
+        this.stamp(owner, "backend" in result && typeof result.backend === "string" ? result.backend : backend, result.threadId);
       };
     }
     if (!capability || !["turn_control", "thread_grouping", "turn_queue_reorder", "turn_queue_pause",

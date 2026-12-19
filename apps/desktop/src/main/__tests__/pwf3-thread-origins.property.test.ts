@@ -157,7 +157,6 @@ async function createAppHost() {
     resourceCheckoutProtocol: () => undefined,
     todos: async () => [],
     dependencies: async () => [],
-    commit: async () => {},
     connected() {},
     disconnected() {},
     callbacks: () => ({ onEnvelope() {} }),

@@ -111,10 +111,10 @@ export class ProductionPolicy {
     if (applicationLanes.some(lane => this.handlers.has(lane))) throw new Error("Lane already registered");
   }
 
-  attachStreams(deliver: Parameters<typeof realtimeBridge>[0], open: ConstructorParameters<typeof BlobBridge>[0],
+  attachStreams(deliver: Parameters<typeof realtimeBridge>[0],
     forward?: Parameters<typeof realtimeBridge>[1]) {
     if (this.handlers.has(4) || this.handlers.has(5)) throw new Error("Streams already attached");
-    const blobs = new BlobBridge(open);
+    const blobs = new BlobBridge();
     const removeIo = this.registerPwf3LaneHandler(4, realtimeBridge(deliver, forward));
     const removeBlob = this.registerPwf3LaneHandler(5, blobs.handle);
     return { blobs, dispose() { removeIo(); removeBlob(); } };

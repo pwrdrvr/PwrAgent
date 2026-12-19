@@ -391,6 +391,19 @@ export class FederationPtyService {
     ];
   }
 
+  // Discovery never acquires a writer, cancels a reap or serializes scrollback.
+  describe(peerId: FederationInstanceId, request: FederationPtyCloseRequest) {
+    if (this.options.allowOpen?.() === false) throw new Error("Remote shells are disabled.");
+    const record = this.archived.get(request.sessionId);
+    if (record?.peerId === peerId) {
+      const { cols, rows, seq } = record.snapshot;
+      return { ...record.summary, foregroundCommand: undefined, snapshot: { cols, rows, seq } };
+    }
+    const session = this.requireSession(peerId, request.sessionId);
+    if (session.reapReason === "close") throw new Error("Remote terminal session not found for this peer.");
+    return { ...this.summary(session), foregroundCommand: session.foregroundCommand, snapshot: session.replay.geometry() };
+  }
+
   async snapshot(peerId: FederationInstanceId, request: FederationPtyCloseRequest, rawOutput?: RawOutput): Promise<FederationPtyOpenResponse> {
     await this.ready;
     await Promise.all([...this.checkpoints.get(request.sessionId) ?? []]);
@@ -399,7 +412,14 @@ export class FederationPtyService {
     if (record?.peerId === peerId) return { ...record.summary, snapshot: record.snapshot };
     const session = this.requireSession(peerId, request.sessionId);
     if (session.reapReason === "close") throw new Error("Remote terminal session not found for this peer.");
-    if (rawOutput) session.rawOutput = rawOutput;
+    if (rawOutput) {
+      session.rawOutput = rawOutput;
+      // A new snapshot supersedes notification debt and any retired stream.
+      // Reset before accepting the first byte on the new writer.
+      session.unackedBytes = 0;
+      this.clearAckWatchdog(session);
+      if (session.paused) { session.paused = false; session.pty.resume(); }
+    }
     if (session.reapReason === "disconnect" && session.reapTimer) {
       clearTimeout(session.reapTimer);
       session.reapTimer = undefined;
@@ -708,7 +728,7 @@ export class FederationPtyService {
         session.reapTimer = undefined;
         session.reapReason = undefined;
         void session.replay.snapshot().then((snapshot) => {
-          if (this.sessionsById.get(session.sessionId) !== session) return;
+          if (this.sessionsById.get(session.sessionId) !== session || session.rawOutput || session.reapTimer) return;
           this.options.sendNotification(peerId, FEDERATION_PTY_OUTPUT_METHOD, {
             sessionId: session.sessionId, seq: snapshot.seq, dataBase64: "", snapshot,
           } satisfies FederationPtyOutputParams);

@@ -315,7 +315,7 @@ it("defers launchpad bytes until owner registration and stamps the resulting thr
   const resources = [{ owner: "owner", transferId: "id", purpose: "turnInput" as const, digest: new Uint8Array(32),
     length: 1n, lifetime: 10n, name: "file", mediaType: "text/plain" }];
   await expect(writes.launchpadMaterialize({ dirId: "p" }, {
-    revision: version, resources, input: "go", messageOrigin: { kind: "agent", sourceThread: thread },
+    resources, input: "go", messageOrigin: { kind: "agent", sourceThread: thread },
   }, caller, work)).resolves.toMatchObject({ result: thread });
   expect(launchpadInput).toHaveBeenCalledExactlyOnceWith({ ...caller, ...work }, "p", "go", resources);
   expect(stampOrigin).toHaveBeenCalledExactlyOnceWith("alice", thread);

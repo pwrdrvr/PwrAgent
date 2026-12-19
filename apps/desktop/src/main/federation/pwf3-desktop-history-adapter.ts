@@ -231,6 +231,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
           : options.projectThreads?.(viewer, scope.projectKey, signal) ?? projectMembers(scope.projectKey, signal);
         const needle = query.toLowerCase();
         for await (const thread of candidates) {
+          if (scope.kind === "project" && scope.backend && thread.backend !== scope.backend) continue;
           const view = await observe(thread, signal, false, project);
           if (!view) continue;
           for (let i = view.length - 1; i >= 0; i--) {

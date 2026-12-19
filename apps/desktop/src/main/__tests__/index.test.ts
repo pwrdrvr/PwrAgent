@@ -699,6 +699,7 @@ vi.mock("../federation/federation-runtime", () => { const mocked = {
     setAgentEventPublisher: vi.fn(),
     setEnvironmentSetupProgressPublisher: vi.fn(),
     setFactoryPeerHandler: vi.fn(),
+    factoryRevision: vi.fn(),
     prepareFactoryLocalIdentity: vi.fn().mockResolvedValue(undefined),
     localFederationInstanceId: () => "pwr_local",
     factoryLocalIdentity: () => ({ instanceId: "pwr_local", machineId: "mach_local" }),
@@ -1082,6 +1083,7 @@ describe("bootstrapApp", async () => {
     expect(events.filter((name) => name.endsWith(".start"))).toEqual(originalStarts);
     expect(events.filter((name) => name.startsWith("config."))).toEqual([
       ...(hostName === "desktop" && process.platform === "darwin" && process.arch === "arm64" ? ["config.subscribe"] : []),
+      "config.subscribe",
       "config.subscribe",
       "config.subscribe",
       "config.subscribeCodexModelProviders",

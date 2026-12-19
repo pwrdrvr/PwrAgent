@@ -787,21 +787,29 @@ export async function prepareDesktopTurnInput(
   return {
     input: text.join("\n"),
     fingerprints: batch.map(({ meta }) => [meta.purpose, meta.name, meta.mediaType, meta.digest.toString("hex")]),
-    async upload(rpc: Pick<import("./pwf3-resource-rpc").ResourceRpc, "prepare" | "upload" | "commit" | "abort">,
-      owner: string, thread: import("@pwragent/shared/contracts/pwf3-registry").ThreadKey) {
+    async upload(rpc: Pick<import("./pwf3-resource-rpc").ResourceRpc, "prepare" | "upload" | "commit" | "status" | "releaseUpload">,
+      owner: string, thread: import("@pwragent/shared/contracts/pwf3-registry").ThreadKey | string) {
       const refs = [];
       try {
         // Keep every reservation abortable until the final upload succeeds.
         for (const { bytes, meta } of batch) {
           const { ref } = await rpc.prepare(owner, {
-            ...meta, target: { kind: "thread", thread }, direction: "upload", requestedLifetime: 600000n,
+            ...meta, target: typeof thread === "string" ? { kind: "project", projectKey: thread } : { kind: "thread", thread },
+            direction: "upload", requestedLifetime: 600000n,
           }, signal);
           refs.push(ref);
           if (ref.name !== meta.name || ref.mediaType !== meta.mediaType) throw new Error("Attachment identity changed.");
           await rpc.upload(ref, bytes, 0, signal);
         }
         for (const ref of refs) {
-          const saved = await rpc.commit(ref, signal);
+          const saved = await rpc.commit(ref, signal).catch(async error => {
+            // A response can disappear after the owner has verified this
+            // exact reference. Never repeat a commit on ambiguous delivery.
+            signal.throwIfAborted();
+            const status = await rpc.status(ref, signal).catch(() => undefined);
+            if (status?.state !== "committed" || status.verifiedOffset !== ref.length) throw error;
+            return ref;
+          });
           if (saved.transferId !== ref.transferId || saved.owner !== ref.owner || saved.purpose !== ref.purpose
             || saved.length !== ref.length || saved.name !== ref.name || saved.mediaType !== ref.mediaType
             || saved.lifetime !== ref.lifetime || !Buffer.from(saved.digest).equals(ref.digest)) {
@@ -810,7 +818,8 @@ export async function prepareDesktopTurnInput(
         }
         return refs;
       } catch (error) {
-        await Promise.allSettled(refs.map(ref => rpc.abort(ref)));
+        const cleanup = AbortSignal.timeout(5000);
+        await Promise.allSettled(refs.map(ref => rpc.releaseUpload(ref, cleanup)));
         throw error;
       }
     },

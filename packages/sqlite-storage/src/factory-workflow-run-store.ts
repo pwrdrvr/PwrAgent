@@ -105,7 +105,7 @@ function serializeRunPayload(run: FactoryWorkflowRun) {
  * - `upsert()` compares serialized columns and performs 0 commits on no-op, 1 commit on change.
  */
 export class SqliteFactoryWorkflowRunStore {
-  constructor(private readonly db: StateDb) {}
+  constructor(private readonly db: StateDb, private readonly changed?: () => void) {}
 
   get(backend: AppServerBackendKind, threadId: string): FactoryWorkflowRun | undefined {
     const key = workflowRunThreadKey(backend, threadId);
@@ -194,6 +194,7 @@ export class SqliteFactoryWorkflowRunStore {
       run.updatedAt,
       JSON.stringify([...turns].slice(-MAX_LOG_ENTRIES)),
     );
+    this.changed?.();
     return { changed: true, run };
   }
 
@@ -202,6 +203,7 @@ export class SqliteFactoryWorkflowRunStore {
     const result = this.db.raw.prepare(
       `DELETE FROM factory_workflow_runs WHERE thread_key = ?`,
     ).run(key);
+    if (result.changes) this.changed?.();
     return result.changes > 0;
   }
 }

@@ -183,7 +183,7 @@ const inventory: DesktopDomainOptions["inventory"] = async () => ({
 });
 
 it("creates only in the requested viewer-visible checkout and never falls back to scratch", async () => {
-  const startThread = vi.fn().mockResolvedValue(target);
+  const startThread = vi.fn().mockResolvedValue({ ...target, executionMode: "default" });
   const stampOrigin = vi.fn();
   const owner = profile()({ inventory, stampOrigin, registry: { startThread } as unknown as Registry });
   for (const projectKey of ["p", "missing"]) {
@@ -701,7 +701,7 @@ it("rechecks execution overrides and stamps attributed submissions with the auth
 it("stamps the fork before renaming and never accepts both fork boundaries", async () => {
   const created = { backend: "codex", threadId: "child" };
   const stampOrigin = vi.fn();
-  const forkThread = vi.fn().mockResolvedValue(created);
+  const forkThread = vi.fn().mockResolvedValue({ ...created, executionMode: "default", workMode: "local", sourceThreadId: target.threadId });
   const renameThread = vi.fn();
   const owner = profile()({ stampOrigin, inventory, registry: { forkThread, renameThread } as unknown as Registry });
   const request: Dispatch = {

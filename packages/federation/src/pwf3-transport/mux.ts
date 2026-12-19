@@ -97,6 +97,7 @@ export class ConsumedCredit {
 }
 
 interface Item {
+  consumed?: () => void;
   detach?: () => void;
   complete?: (sent: boolean) => void;
   frame: Pwf3Frame;
@@ -239,7 +240,7 @@ export class Mux {
     return this.lanes[3]!.bytes + payloadBytes + PWF3_HEADER_BYTES <= connectionLimit - streamLimit;
   }
 
-  push(frame: Pwf3Frame, queued: number, required = 0n, complete?: Item["complete"], publication?: AbortSignal) {
+  push(frame: Pwf3Frame, queued: number, required = 0n, complete?: Item["complete"], publication?: AbortSignal, consumed?: () => void) {
     if (publication?.aborted) return complete?.(false);
     const bytes = unwrap(Pwf3Codec.encode(frame, this.codec));
     const { lane, streamId } = frame;
@@ -262,7 +263,7 @@ export class Mux {
       ...(frame.route ? { route: Uint8Array.from(frame.route) } : {}),
       payload: request ? Buffer.from(frame.payload) : frame.payload,
     };
-    const item: Item = { complete, frame: retainedFrame, bytes, queued, required, retained };
+    const item: Item = { consumed, complete, frame: retainedFrame, bytes, queued, required, retained };
     const stream: Stream = queue.streams.get(streamId) ?? { items: new Queue<Item>() };
     if (request && stream.request) throw protocol;
     queue.streams.set(streamId, stream);

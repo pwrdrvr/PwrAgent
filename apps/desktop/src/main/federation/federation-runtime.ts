@@ -1593,6 +1593,14 @@ export class DesktopFederationRuntime {
 
   private resourceCheckoutHandler?: (source: string, request: unknown) => unknown;
 
+  factoryRevision(kind: "items" | "policies"): void {
+    this.application?.publisher.factoryRevision(kind);
+  }
+
+  resourceCheckoutRevision(): void {
+    this.application?.publisher.checkoutRevision();
+  }
+
   setResourceCheckoutHandler(handler: (source: string, request: unknown) => unknown): void {
     this.resourceCheckoutHandler = handler;
   }
@@ -4939,6 +4947,12 @@ export class DesktopFederationRuntime {
     const peer = this.visiblePeers().find((candidate) => candidate.id === target.instanceId);
     if (!peer?.capabilities.includes("file_push")) throw new Error("The target does not support file push.");
     if (peer.receiverPermissions?.filePush !== true) throw new Error("The target does not allow incoming files.");
+    const native = this.application?.client(target.instanceId);
+    if (native) {
+      const signal = options?.signal ? AbortSignal.any([options.signal, this.blobLifetime.signal]) : this.blobLifetime.signal;
+      return pushFederationFile(native, sourcePath, name, { ...options, signal },
+        this.resumableBlobTransport(target, true).waitForReconnect);
+    }
     if (this.supportsResumableBlobs(target.instanceId)) {
       const signal = options?.signal ? AbortSignal.any([options.signal, this.blobLifetime.signal]) : this.blobLifetime.signal;
       return await pushResumableBlob(this.resumableBlobTransport(target), sourcePath, name, { ...options, signal });
@@ -4971,7 +4985,7 @@ export class DesktopFederationRuntime {
       || this.visiblePeers().some((peer) => peer.id === gateway && peer.capabilities.includes("resumable_blobs"));
   }
 
-  private resumableBlobTransport(target: FederationRemoteTarget): ResumableBlobTransport {
+  private resumableBlobTransport(target: FederationRemoteTarget, native = false): ResumableBlobTransport {
     // The PWF3 session aborts before the carrier's closed promise removes the
     // upstream route and rejects outstanding RPCs. A send in that interval
     // still belongs to the link being replaced and must resume from a checkpoint.
@@ -4987,7 +5001,8 @@ export class DesktopFederationRuntime {
         if (this.stopping) throw new Error("Federation stopped.");
         const peer = this.visiblePeers().find((candidate) => candidate.id === target.instanceId);
         if (peer?.status === "revoked") throw new Error("The receiving peer was revoked.");
-        if (peer?.status === "connected" && !upstreamSignal()?.aborted && this.supportsResumableBlobs(target.instanceId)) return;
+        if (peer?.status === "connected" && !upstreamSignal()?.aborted
+          && (native ? this.application?.client(target.instanceId) : this.supportsResumableBlobs(target.instanceId))) return;
         await new Promise<void>((resolve, reject) => {
           const cleanup = (): void => {
             this.peerStatusListeners.delete(done);
@@ -5058,6 +5073,8 @@ export class DesktopFederationRuntime {
     }
     const peer = this.visiblePeers().find((candidate) => candidate.id === sourceInstanceId);
     if (!peer?.capabilities.includes("thread_handoff")) throw new Error("Update PwrAgent on the source machine to enable thread handoff.");
+    const native = this.application?.client(sourceInstanceId);
+    if (native) return native.sendHandoff(request);
     return await this.rpcFor({ scope: "remote", instanceId: sourceInstanceId }).request<HandoffInstanceThreadResult>({
       method: THREAD_HANDOFF_METHODS.send, params: request, timeoutMs: null,
     });
@@ -6132,7 +6149,9 @@ export class DesktopFederationRuntime {
         this.nextHopPeerId(targetInstanceId),
       authorizeRequest: (request, source, capability) => {
         const bridge = this.application?.navigation(source);
-        return bridge && this.application?.origins.authorize(bridge, request, capability);
+        const verifiedOrigin = source !== request.sourceInstanceId && this.authenticatesRelayedOrigin(request.sourceInstanceId, source)
+          ? request.sourceInstanceId : undefined;
+        return bridge && this.application?.origins.authorize(bridge, request, capability, verifiedOrigin);
       },
       methodCapabilities: {
         [FEDERATION_PEER_ROLE_METHOD]: "peer_roles_v1",
@@ -6326,15 +6345,15 @@ export class DesktopFederationRuntime {
         this.turnViewers.accepted(sourceInstanceId, thread, outcome);
       },
     });
-    this.filePushReceiver = new FederationFilePushReceiver({
-      allowed: () => this.receiverPermissions().filePush,
+    const push = {
       directory: () => getDesktopSettingsService().readFederationConfig().filePushDirectory?.trim() || app.getPath("downloads"),
-      onCompleted: (peerId, result) => {
+      onCompleted: (peerId: string, result: FilePushResult) => {
         if (this.handoffFileReceipts.size >= 128) this.handoffFileReceipts.delete(this.handoffFileReceipts.keys().next().value!);
         this.handoffFileReceipts.set(result.path, { peerId, sizeBytes: result.sizeBytes, sha256: result.sha256 });
         this.messagingFileReceipts.record(peerId, result);
       },
-    });
+    };
+    this.filePushReceiver = new FederationFilePushReceiver({ ...push, allowed: () => this.receiverPermissions().filePush });
     registerFilePushHandlers(router, this.filePushReceiver);
     this.threadHandoffService = new ThreadInstanceHandoffService({
       backend: getDesktopBackendRegistry(),
@@ -6345,7 +6364,7 @@ export class DesktopFederationRuntime {
       push: (instanceId, source, options) => this.pushFile({ scope: "remote", instanceId }, source, undefined, options),
       supportsResumable: (instanceId) => this.supportsResumableBlobs(instanceId),
       retryNow: (instanceId) => this.retryHandoffNow(instanceId),
-      remoteImport: (instanceId, request) => this.rpcFor({ scope: "remote", instanceId }).request({
+      remoteImport: (instanceId, request) => this.application?.client(instanceId)?.importHandoff(request) ?? this.rpcFor({ scope: "remote", instanceId }).request({
         method: THREAD_HANDOFF_METHODS.import, params: request, timeoutMs: null,
       }),
       assertTarget: (instanceId) => {
@@ -6377,7 +6396,7 @@ export class DesktopFederationRuntime {
         const peer = this.visiblePeers().find((candidate) => candidate.id === instanceId);
         return peer ? this.shortNames.shortLabelFor(peer.id, peer.label) ?? peer.label : "the receiving machine";
       },
-      prepareTarget: async (instanceId, request) => await this.rpcFor({ scope: "remote", instanceId }).request({
+      prepareTarget: (instanceId, request) => this.application?.client(instanceId)?.prepareHandoff(request) ?? this.rpcFor({ scope: "remote", instanceId }).request({
         method: THREAD_HANDOFF_METHODS.prepare, params: request, timeoutMs: null,
       }),
       receipt: (sourceInstanceId, file) => {
@@ -6612,7 +6631,7 @@ export class DesktopFederationRuntime {
                 return this.resourceCheckoutHandler(source, { operation: "catalog", offset });
               },
               turnViewers: this.turnViewers,
-              preview: filePullReader,
+              preview: filePullReader, push,
               overlay: {
                 getThreadOverlayState: (...args) => getDesktopOverlayStore().getThreadOverlayState(...args),
                 readThreadToolAccounting: (...args) => getDesktopOverlayStore().readThreadToolAccounting(...args),
@@ -6622,6 +6641,8 @@ export class DesktopFederationRuntime {
               admin: { readApplications: () => getDesktopSettingsService().readApplications(), getLoadStatus: collectFederationLoadStatus },
               recents: { listModelSettingsRecents, recordModelSettingsRecent },
               messagingPlatforms: async () => await messagingPlatformStatusReader?.() ?? [],
+              handoff: () => this.threadHandoffService,
+              factoryPeer: () => this.factoryPeerHandler,
               factoryProjects: async () => {
                 if (!this.factoryPeerHandler?.listPeerProjects) throw new Error("Factory unavailable");
                 return await this.factoryPeerHandler.listPeerProjects({ includeUntracked: true });
@@ -6646,10 +6667,6 @@ export class DesktopFederationRuntime {
                 return peer.capabilities;
               }
               return undefined;
-            },
-            commit: async (sourcePeerId, envelope, forwardBlob) => {
-              const result = await router.routeEnvelope({ sourcePeerId, envelope, forwardBlob });
-              if (result.status === "rejected") throw new Error(result.message);
             },
             connected: connection => this.registerGatewayConnection(connection),
             disconnected: connection => this.unregisterGatewayConnection(connection),
@@ -7343,6 +7360,7 @@ export class DesktopFederationRuntime {
     this.router?.registerConnection({
       peerId: gatewayInstanceId,
       capabilities: client.capabilities,
+      wireVersion: client.wireVersion,
       streamBarrier: client.streamBarrier,
       pwf3ThreadFiles: client.pwf3ThreadFiles,
       peerDirectoryPaging: client.peerDirectoryPaging,
@@ -7787,6 +7805,7 @@ export class DesktopFederationRuntime {
       peerId: connection.peerId,
       capabilities: connection.capabilities,
       relaySupported: connection.relaySupported ?? connection.capabilities.includes("gateway_relay"),
+      wireVersion: connection.wireVersion,
       streamBarrier: connection.streamBarrier,
       pwf3ThreadFiles: connection.pwf3ThreadFiles,
       peerDirectoryPaging: connection.peerDirectoryPaging,
@@ -8196,6 +8215,11 @@ export class DesktopFederationRuntime {
       peerId: originInstanceId,
       params: envelope.params,
     } as FederationPtyStreamEvent;
+    if (event.kind === "output" && event.params?.snapshot && typeof event.params.sessionId === "string") {
+      void this.application?.recoverTerminal(originInstanceId, event.params.sessionId).catch(error => {
+        log.warn("Unable to restore remote terminal output", { error: String(error) });
+      });
+    }
     if (event.kind === "exit" && typeof event.params?.sessionId === "string") {
       this.application?.terminalExited(originInstanceId, event.params.sessionId, "viewer");
     }
@@ -8820,6 +8844,8 @@ export class DesktopFederationRuntime {
       // unless this instance holds its own direct connection or an independent
       // live route to that peer.
       const direct = Boolean(this.router?.getConnection(peer.id));
+      const via = direct ? peer.id : this.remotePeerRoutes.get(peer.id);
+      if (via && this.router?.getConnection(recipientPeerId) && !this.router.sameWireVersion(recipientPeerId, via)) continue;
       if (!direct && this.remotePeerRoutes.get(peer.id) === recipientPeerId) continue;
       if (!direct && this.remotePeerSources.get(peer.id) === recipientPeerId) continue;
       if (
@@ -10442,6 +10468,7 @@ export class DesktopFederationRuntime {
       }),
     );
     if (!subscription?.eventClasses.has(eventClass)) return false;
+    if (!this.router?.sameWireVersion(sourcePeerId, subscription.viaPeerId)) return false;
     if (envelope.kind === "notification"
       && envelope.method === FEDERATION_BACKEND_EVENT_METHOD
       && eventClass !== "star_map") {
@@ -10541,6 +10568,9 @@ export class DesktopFederationRuntime {
     subscription: RelayedEventSubscription,
     desired: DesiredEventSubscription,
   ): void {
+    const target = subscription.sourceInstanceId;
+    const hop = this.router?.getConnection(target) ? target : this.nextHopPeerId(target);
+    if (!hop || !this.router?.sameWireVersion(subscription.viaPeerId, hop)) return;
     const supportsSelection = this.remotePeerSupportsThreadSelection(subscription.sourceInstanceId);
     const eventClassSelections = eventClassSelectionsForWire(desired, supportsSelection);
     try {

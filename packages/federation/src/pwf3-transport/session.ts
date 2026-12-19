@@ -171,6 +171,9 @@ export class Session {
   private lastRequestId = 0;
   private allocatedId = 0;
   private observer?: FrameObserver;
+  // WINDOW_UPDATE returns encoded bytes, which can span multiple writes.
+  // Keep only boundaries and callbacks, never the output buffers.
+  private readonly realtimeCredit = new Map<number, Set<{ remaining: number; done?: () => void }>>();
 
   observeFrames(observer: FrameObserver) {
     this.observer = observer;
@@ -373,6 +376,7 @@ export class Session {
     this.rx?.zeroize();
     this.keys?.zeroize();
     this.lifetime.abort();
+    this.realtimeCredit.clear();
     this.subscriptions.close();
     for (const { task } of this.running.values()) task.abort();
     for (const task of this.dataTasks.values()) task.abort();
@@ -504,7 +508,7 @@ export class Session {
 
   // Await each write before pulling the next chunk. The mux owns the credit
   // decision, so competing producers cannot race on a stale readiness check.
-  sendStream(frame: Pwf3Frame): Promise<void> {
+  sendStream(frame: Pwf3Frame, consumed?: () => void): Promise<void> {
     return new Promise((resolve, reject) => {
       if (this.closed || !this.remoteRole || !(frame.lane === 4 || frame.lane === 5 || isPublication(frame)
         || (frame.lane === 2 && frame.frameType === 5))) throw new Error("Invalid stream send");
@@ -515,7 +519,8 @@ export class Session {
         else reject(new Error("PWF3 stream interrupted"));
       };
       this.lifetime.signal.addEventListener("abort", closed, { once: true });
-      this.enqueue(frame, undefined, complete);
+      if (consumed && frame.lane !== 4) throw new Error("Consumption callback requires a realtime stream");
+      this.enqueue(frame, undefined, complete, consumed);
     });
   }
 
@@ -557,7 +562,7 @@ export class Session {
     this.enqueue(frame, eventCollection);
   }
 
-  private enqueue(frame: Pwf3Frame, eventCollection?: number, complete?: (sent: boolean) => void) {
+  private enqueue(frame: Pwf3Frame, eventCollection?: number, complete?: (sent: boolean) => void, consumed?: () => void) {
     if (this.closed || !this.tx) return complete?.(false);
     try {
       if (!this.remoteRole && frame.lane !== 1) throw protocol;
@@ -621,7 +626,7 @@ export class Session {
         // Cancellation can expose a smaller frame that already has credit.
         if (!sent) this.scheduleFlush();
         complete?.(sent);
-      } : complete, lifetime);
+      } : complete, lifetime, consumed);
       this.flush(now);
     } catch (error) {
       this.close(error === flow ? flow : protocol);
@@ -702,6 +707,11 @@ export class Session {
       };
     }
     if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, bytes.length);
+    if (frame.lane === 4) {
+      const queue = this.realtimeCredit.get(frame.streamId) ?? new Set();
+      queue.add({ remaining: bytes.length, done: item.consumed });
+      this.realtimeCredit.set(frame.streamId, queue);
+    }
     this.writing = true;
     // Hold the time-based rotation decision stable across a segmented frame.
     this.frameTime = now;
@@ -823,10 +833,28 @@ export class Session {
         if (first !== this.ping) throw protocol;
         this.ping = undefined;
         break;
-      case 6:
-        this.mux.credit.change(uint(first), uint(map.get(2)), -uint(map.get(3)));
+      case 6: {
+        const lane = uint(first);
+        const stream = uint(map.get(2));
+        let delta = uint(map.get(3));
+        this.mux.credit.change(lane, stream, -delta);
+        const queue = lane === 4 && this.realtimeCredit.get(stream);
+        if (queue) {
+          for (const write of queue) {
+            if (delta < write.remaining) {
+              write.remaining -= delta;
+              break;
+            }
+            delta -= write.remaining;
+            queue.delete(write);
+            write.done?.();
+            if (!delta) break;
+          }
+          if (!queue.size) this.realtimeCredit.delete(stream);
+        }
         this.flush();
         break;
+      }
       case 7:
         if (first !== ((this.rxEpoch + 1) & 255)) throw protocol;
         this.rxEpoch = first;
