@@ -1464,6 +1464,7 @@ export class DesktopBackendRegistry {
   private readCreationNavigation?: (signal: AbortSignal) => Promise<CreationNavigationIndex | undefined>;
   private readPublishedCreationNavigation?: DesktopBackendRegistry["readCreationNavigation"];
   private readonly pendingCreationPlacement = new Set<string>();
+  private threadsCreatedBeforeUnreadBaseline: Set<string> | undefined = new Set();
   private readonly creationVisibilityRows = new WeakMap<NavigationThreadSummary[], ReadonlyMap<string, NavigationThreadSummary>>();
   private navigationDirectoriesByKey = new Map<
     string,
@@ -7150,6 +7151,18 @@ export class DesktopBackendRegistry {
     return this.startupProviderRefreshStatus;
   }
 
+  initializeNavigationUnreadBaseline(threads: readonly NavigationThreadSummary[]): void {
+    const created = this.threadsCreatedBeforeUnreadBaseline;
+    if (!created) return;
+    // The first complete index can contain starts accepted while discovery
+    // was still running. A later provider listing can already have consumed
+    // their pending rows, so keep their identities until the baseline commits.
+    this.overlayStore.initializeNavigationUnreadBaseline?.(created.size
+      ? threads.filter(thread => !created.has(buildThreadIdentityKey(thread.source, thread.id)))
+      : threads);
+    this.threadsCreatedBeforeUnreadBaseline = undefined;
+  }
+
   private async publishRefreshedProviderThreadsToCache(
     refreshes: readonly StartupProviderThreadRefresh[],
     observationSequence = this.reserveThreadInfoObservation(),
@@ -12273,6 +12286,7 @@ export class DesktopBackendRegistry {
       bindPdf: ({ threadId }) => { pdfMcpRegistration?.bindThread(threadId); },
       rememberPending: async ({ threadId }) => {
         const pendingThreadKey = buildThreadIdentityKey(backend, threadId);
+        this.threadsCreatedBeforeUnreadBaseline?.add(pendingThreadKey);
         this.pendingCreationPlacement.add(pendingThreadKey);
         // Before the thread can reach a list, so its starting row hands over.
         await pending?.land(threadId, codexEnvironmentStartupFailure);
@@ -12837,6 +12851,7 @@ export class DesktopBackendRegistry {
     }
     if (backend === "claude" || isAcpBackendId(backend)) await pending?.land(result.threadId, codexEnvironmentStartupFailure);
     const pendingThreadKey = buildThreadIdentityKey(backend, result.threadId);
+    this.threadsCreatedBeforeUnreadBaseline?.add(pendingThreadKey);
     this.pendingCreationPlacement.add(pendingThreadKey);
     let gitBranch: string | undefined;
     try {

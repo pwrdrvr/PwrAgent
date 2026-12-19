@@ -3302,41 +3302,126 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     }
   }));
 
-  async function recordLifecycle(hostKind: "desktop" | "headless") {
-    const profileRoot = await mkdtemp("/tmp/pa-lifecycle-");
-    let discovery: Awaited<ReturnType<typeof openCodexGate>> | undefined;
-    let close: OwnerHost["close"] | undefined;
+  async function withUnreadStartupOwner<T>(
+    hostKind: "desktop" | "headless",
+    run: (host: OwnerHost, order: { publishInventory(): Promise<void>; initializeBaseline(): Promise<void> }) => Promise<T>,
+    profileRoot?: string,
+  ): Promise<T> {
+    const [discovery, beforeBaseline, afterBaseline] = await Promise.all([
+      openCodexGate(), openCodexGate(), openCodexGate(),
+    ]);
+    const closeGates = async () => { await Promise.all([discovery.close(), beforeBaseline.close(), afterBaseline.close()]); };
+    let host: OwnerHost | undefined;
     try {
-      // The lifecycle starts with the sidebar's empty unread baseline. A
-      // cold owner may otherwise initialize it during the first creation
-      // and classify the newly created thread as pre-existing inventory.
-      const db = StateDb.open(path.join(profileRoot, "profiles/t/state/state.db"), { profileName: "t" });
+      const owner = host = await startOutpostOwner(hostKind, { profileRoot, beforeFailedStartupClose: closeGates, env: {
+        PWRAGENT_TEST_STARTUP_INVENTORY_PORT: discovery.port,
+        PWRAGENT_TEST_BEFORE_UNREAD_BASELINE_PORT: beforeBaseline.port,
+        PWRAGENT_TEST_AFTER_UNREAD_BASELINE_PORT: afterBaseline.port,
+      } });
+      await owner.drainEvents();
+      await discovery.held;
+      await inbox(owner);
+      return await run(owner, {
+        async publishInventory() {
+          await discovery.release();
+          await owner.waitForEvent("navigation/providerThreads/refreshed", () => true, AbortSignal.timeout(5_000));
+          await beforeBaseline.held;
+        },
+        async initializeBaseline() {
+          await beforeBaseline.release();
+          await afterBaseline.release();
+        },
+      });
+    } finally {
+      try { await closeGates(); }
+      finally { await host?.close(); }
+    }
+  }
+
+  const unreadStartupOrders = ["before inventory publication", "before baseline initialization", "after baseline initialization"] as const;
+  it.for((["desktop", "headless"] as const).flatMap(hostKind => unreadStartupOrders.map(creation => ({ hostKind, creation }))))(
+    "$hostKind keeps viewer creation $creation out of the startup unread baseline",
+    ownTestCase(async ({ hostKind, creation }) => {
+      await withUnreadStartupOwner(hostKind, async (host, order) => {
+        if (creation !== "before inventory publication") await order.publishInventory();
+        if (creation === "after baseline initialization") await order.initializeBaseline();
+
+        const { threadId } = await host.client.startThread({ backend: "codex", cwd: host.workspace, executionMode: "auto" });
+        const identity = { backend: "codex" as const, threadId };
+        await waitForStartedThread(host, threadId);
+        const read = async () => {
+          const row = (await inbox(host)).entries.find(entry => entry.row.id === threadId)?.row;
+          expect(row, "the new thread is visible before its first turn").toBeDefined();
+          return row!;
+        };
+        const first = await read();
+        if (creation === "before inventory publication") await order.publishInventory();
+        if (creation !== "after baseline initialization") await order.initializeBaseline();
+        const settled = await read();
+        // An inventory refresh and opening a thread do not write a read.
+        // The viewer acknowledges its own creation with a separate read action.
+        expect({ first: first.inbox.lastSeenUpdatedAt, settled: settled.inbox.lastSeenUpdatedAt,
+          unread: settled.inbox.inInbox, reason: settled.inbox.reason }).toEqual({
+          first: undefined,
+          settled: undefined,
+          unread: true,
+          reason: "new-thread",
+        });
+        await host.client.markThreadSeen({ ...identity, seenUpdatedAt: settled.updatedAt });
+        expect((await read()).inbox).toMatchObject({ inInbox: false, lastSeenUpdatedAt: settled.updatedAt });
+      });
+    }),
+  );
+
+  it.for(["desktop", "headless"] as const)("%s seeds existing inventory on a cold start and keeps that baseline on restart",
+    ownTestCase(async (hostKind) => {
+      const root = await mkdtemp("/tmp/pa-unread-startup-");
       try {
-        expect(new SqliteOverlayStore(db).initializeNavigationUnreadBaseline([])).toBe(true);
+        const profileRoot = await realpath(root);
+        const data = path.join(profileRoot, "f");
+        await mkdir(data);
+        const existing = { id: "existing", cwd: path.join(profileRoot, "w"), name: "Existing thread",
+          preview: "", createdAt: 100, updatedAt: 100, turns: [] };
+        const inventory = path.join(data, "fixture-threads.json");
+        await writeFile(inventory, JSON.stringify({ existing }));
+        const readExisting = async (host: OwnerHost) => {
+          const row = (await inbox(host)).entries.find(entry => entry.row.id === existing.id)?.row;
+          expect(row).toBeDefined();
+          return row!.inbox;
+        };
+        await withUnreadStartupOwner(hostKind, async (host, order) => {
+          await order.publishInventory();
+          await order.initializeBaseline();
+          expect(await readExisting(host)).toMatchObject({ inInbox: false, lastSeenUpdatedAt: 100_000 });
+        }, profileRoot);
+
+        // Activity happened while this profile was offline. The first index
+        // after restart must compare it with the original provider revision.
+        await writeFile(inventory, JSON.stringify({ existing: { ...existing, updatedAt: 101 } }));
+        await withUnreadStartupOwner(hostKind, async (host, order) => {
+          await order.publishInventory();
+          await order.initializeBaseline();
+          expect(await readExisting(host)).toMatchObject({
+            inInbox: true, reason: "updated-since-seen", lastSeenUpdatedAt: 100_000,
+          });
+        }, profileRoot);
       } finally {
-        db.close();
+        await rm(root, { recursive: true, force: true });
       }
-      discovery = await openCodexGate();
-      const host = await startOutpostOwner(hostKind, { profileRoot, beforeFailedStartupClose: discovery.close,
-        env: { PWRAGENT_TEST_STARTUP_INVENTORY_PORT: discovery.port } });
-      close = host.close;
-      // Establish the event cursor before releasing the provider refresh.
-      await host.drainEvents();
-      await discovery.release();
-      await host.waitForEvent("navigation/providerThreads/refreshed", () => true, AbortSignal.timeout(5_000));
+    }),
+  );
+
+  async function recordLifecycle(hostKind: "desktop" | "headless") {
+    return await withUnreadStartupOwner(hostKind, async (host, order) => {
+      await order.publishInventory();
+      await order.initializeBaseline();
       expect((await inbox(host)).entries, `${host.name} starts with an empty Inbox`).toEqual([]);
       const missing = [...new Set(FIRST_PROMPT_SCENARIO.map(step => step.method))].filter(method => !host.methods.has(method));
       expect(missing, `${host.name} does not implement methods the scenario uses`).toEqual([]);
       await host.drainEvents();
       const records = await runScenario(host, FIRST_PROMPT_SCENARIO);
       return { methods: host.methods, records };
-    } finally {
-      try { await discovery?.close(); }
-      finally {
-        try { await close?.(); }
-        finally { await rm(profileRoot, { recursive: true, force: true }); }
-      }
-    }
+    });
   }
 
   it("fresh desktop and headless owner roots conform strictly across the whole thread lifecycle", ownTestBody(async () => {

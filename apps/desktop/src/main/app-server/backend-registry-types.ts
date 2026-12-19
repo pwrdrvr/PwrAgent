@@ -1543,6 +1543,7 @@ export type BackendRegistryOverlayStoreLike = OverlayStoreLike & Partial<Pick<Ow
     DesktopOwnerStorage,
     | "acknowledgeThreadEnvironmentFailure"
     | "adoptLegacyRemoteDirectoryLaunchpad"
+    | "initializeNavigationUnreadBaseline"
     | "readThreadGitWorkingStateCache"
     | "markStackUpdateUnread"
     | "completeThreadUsageTurn"
