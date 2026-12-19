@@ -1,5 +1,5 @@
 import { performance } from "node:perf_hooks";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { ThreadSearchStore } from "../storage/thread-search-store";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
@@ -55,7 +55,7 @@ it.each([100, 1000, 10000].flatMap((n) => [false, true].map((analyzed) => ({ n, 
     expect(queries).toHaveLength(12);
     expect(prepare("SELECT identity_key FROM thread_usage_titles ORDER BY identity_key").pluck().all()).toEqual(["codex:execution-1", "codex:owner-1"]);
     phase("queries/assertions");
-  } finally { db.close(); phase("close", true); }
+  } finally { db.close(); phase("close"); }
 });
 
 it.each([100, 1000, 10000])("filters inventory before limiting search with %i omitted matches", (n) => {
@@ -98,7 +98,7 @@ it.each([100, 1000, 10000])("filters inventory before limiting search with %i om
       expect(match).toBeLessThan(document);
     }
     phase("queries/assertions");
-  } finally { db.close(); phase("close", true); }
+  } finally { db.close(); phase("close"); }
 });
 
 it.each([100, 1000, 10000])("inspects at most 64 documents per maintenance slice even when all %i are retained", (n) => {
@@ -134,7 +134,7 @@ it.each([100, 1000, 10000])("inspects at most 64 documents per maintenance slice
     expect(visited).toBeLessThanOrEqual(640);
     expect(prepare("SELECT count(*) FROM thread_search_documents").pluck().get()).toBe(n);
     phase("queries/assertions");
-  } finally { db.close(); phase("close", true); }
+  } finally { db.close(); phase("close"); }
 });
 
 it("allocates FTS keys with an indexed maximum and a descending LIMIT 1 cursor", () => {
@@ -153,19 +153,20 @@ it("allocates FTS keys with an indexed maximum and a descending LIMIT 1 cursor",
     expect(plans).not.toContain("USE TEMP B-TREE");
     expect(plans).toMatch(/SCAN thread_search_fts VIRTUAL TABLE INDEX [1-9]\d*:/);
     phase("queries/assertions");
-  } finally { db.close(); phase("close", true); }
+  } finally { db.close(); phase("close"); }
 });
 
 function tracePhases() {
   let start = performance.now();
+  const test = expect.getState().currentTestName;
   const phases: Record<string, number> = {};
-  return (name: string, done = false) => {
+  onTestFinished(({ task }) => {
+    if (task.result?.state !== "fail" && !process.env.THREAD_SEARCH_BENCHMARK) return;
+    console.log(JSON.stringify({ test, platform: process.platform, node: process.version, pid: process.pid, phases }));
+  });
+  return (name: string) => {
     const now = performance.now();
     phases[name] = Math.round((now - start) * 100) / 100;
     start = now;
-    if (done && (process.env.CI || process.env.THREAD_SEARCH_BENCHMARK)) {
-      console.log(JSON.stringify({ test: expect.getState().currentTestName,
-        platform: process.platform, node: process.version, pid: process.pid, phases }));
-    }
   };
 }

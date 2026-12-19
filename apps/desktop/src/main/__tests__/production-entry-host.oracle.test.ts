@@ -9,7 +9,7 @@ import { headlessEntries } from "../../../scripts/build-headless.mjs";
 import { requireOracleFixture } from "../../test-setup/oracle-fixture-context";
 import {
   accessMarker, bundleProductionEntry, FILE_KEY_NAME, instrumentCandidate, instrumentOwnerGetters, source,
-  type BundleCost, type OracleBuildOptions,
+  productionEntryOracleBenchmark, type BundleCost, type OracleBuildOptions,
 } from "./helpers/production-entry-bundle";
 
 const desktop = path.resolve(import.meta.dirname, "../../..");
@@ -108,8 +108,12 @@ function bundle(owner: BuildOwner, entry: string, extraSource?: string): Promise
   return bundleProductionEntry((options) => ownedBuild(owner, options), entry, extraSource);
 }
 
-it("covers every configured production entry, inline worker, and audio worklet", () => {
+it("covers every configured production entry, inline worker, and audio worklet", ({ onTestFinished }) => {
   const started = performance.now();
+  onTestFinished(({ task }) => {
+    if (task.result?.state !== "fail" && !productionEntryOracleBenchmark) return;
+    console.info("production-entry-oracle inventory", JSON.stringify({ wallMs: performance.now() - started }));
+  });
   const found: string[] = [];
   const config = source(path.join(desktop, "electron.vite.config.ts"));
   const visit = (node: ts.Node): void => {
@@ -177,7 +181,6 @@ it("covers every configured production entry, inline worker, and audio worklet",
   // A newly introduced bundler must enter this inventory rather than escaping it.
   const otherBuilders = walkFiles(desktop).filter((file) => /(?:from\s*["']esbuild["']|import\(["']esbuild["']\))/.test(fs.readFileSync(file, "utf8")));
   expect(otherBuilders).toEqual([path.join(desktop, "scripts/build-headless.mjs")]);
-  console.info("production-entry-oracle inventory", JSON.stringify({ wallMs: performance.now() - started }));
 });
 
 for (const entry of [...entries.filter((entry) => entry !== "src/main/index.ts"), ...inlineWorkers, audioWorklet, outpostSandboxEntry]) {
