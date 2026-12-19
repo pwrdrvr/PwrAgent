@@ -41,6 +41,7 @@ export const PWRAGENT_FEDERATION_OPERATION_NAMES = [
   "push_instance_file",
   "handoff_instance_thread",
   "get_federation_telemetry",
+  "configure_federation_observability",
 ] as const;
 
 export type PwrAgentFederationOperationName =
@@ -482,6 +483,31 @@ export type Pwf3TelemetryCounterSnapshot = {
   receivedBytes: Record<string, number>;
 };
 
+export type FederationOtlpConfigSource = "runtime" | "env" | "disabled";
+
+export type ConfigureFederationObservabilityToolArgs = {
+  /** Enable or disable live loopback OTLP/HTTP JSON export on this running instance. Omit to read current settings. */
+  otlpEnabled?: boolean;
+  /** Loopback OTLP/HTTP base URL (e.g. http://127.0.0.1:18889 or http://127.0.0.1:4318). */
+  otlpEndpoint?: string;
+  /** Export interval in milliseconds (1000-300000, default 15000). */
+  otlpIntervalMs?: number;
+  /** Trigger an immediate OTLP flush after applying changes. */
+  flushNow?: boolean;
+};
+
+export type ConfigureFederationObservabilityResult = {
+  localInstanceId?: FederationInstanceId;
+  otlpSource: FederationOtlpConfigSource;
+  otlpExporter: GetFederationTelemetryResult["otlpExporter"];
+  envVars: {
+    endpoint: string;
+    intervalMs: string;
+    allowRemote: string;
+  };
+  flushed?: boolean;
+};
+
 export type GetFederationTelemetryResult = {
   capturedAt: number;
   federationEnabled: boolean;
@@ -489,6 +515,7 @@ export type GetFederationTelemetryResult = {
   localAppVersion?: string;
   otlpExporter: {
     enabled: boolean;
+    source?: FederationOtlpConfigSource;
     endpoint?: string;
     intervalMs?: number;
     exportedBatches?: number;
@@ -523,6 +550,7 @@ export type PwrAgentFederationToolArgs<
   search_federation_threads: SearchFederationThreadsToolArgs;
   list_attention_threads: ListAttentionThreadsToolArgs;
   get_federation_telemetry: GetFederationTelemetryToolArgs;
+  configure_federation_observability: ConfigureFederationObservabilityToolArgs;
 }[TOperation];
 
 export type PwrAgentFederationRequest<
@@ -550,7 +578,8 @@ export type PwrAgentFederationResponse =
         | CreateInstanceThreadResult
         | SearchFederationThreadsResult
         | ListAttentionThreadsResult
-        | GetFederationTelemetryResult;
+        | GetFederationTelemetryResult
+        | ConfigureFederationObservabilityResult;
     }
   | {
       ok: false;

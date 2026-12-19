@@ -22,6 +22,7 @@ describe("federation tool contracts", () => {
       "push_instance_file",
       "handoff_instance_thread",
       "get_federation_telemetry",
+      "configure_federation_observability",
     ]);
   });
 

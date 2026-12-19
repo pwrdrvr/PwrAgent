@@ -270,6 +270,10 @@ export function createFederationAgentToolsHandler(
       if (request.operation === "get_federation_telemetry") {
         return ok(await runtime().readFederationTelemetry(request.args));
       }
+      if (request.operation === "configure_federation_observability") {
+        const result = await runtime().configureFederationObservability(request.args);
+        return result.ok ? ok(result.data) : failure("invalid_arguments", result.message);
+      }
       if (request.operation === "list_instance_projects") {
         return await listInstanceProjects(runtime(), request.args, collectHostInfo);
       }

@@ -161,6 +161,11 @@ and session lifecycle logs to a local OpenTelemetry OTLP/HTTP JSON collector
 - `PWRAGENT_FEDERATION_OTLP_ALLOW_REMOTE=1` — By default only loopback hosts
   (`localhost`, `127.0.0.1`, `::1`) are accepted. Set to `1` to allow a
   non-loopback `https://` collector endpoint.
+- Runtime toggling via MCP: agents can inspect current settings or enable/disable
+  loopback-only OTLP export on a running instance without restarting via
+  `configure_federation_observability` (and read live wire telemetry via
+  `get_federation_telemetry`). Runtime MCP configuration never allows remote
+  non-loopback endpoints.
 
 ### Dev-only env vars
 

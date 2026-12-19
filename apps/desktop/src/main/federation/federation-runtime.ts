@@ -7,7 +7,12 @@ import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
 import { dial as dialPwf3, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
 import { PWF3_VERSION, Pwf3CoreFeature, Pwf3GrantScope, WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
-import type { GetFederationTelemetryResult, GetFederationTelemetryToolArgs } from "@pwragent/shared/contracts/federation-tools";
+import type {
+  ConfigureFederationObservabilityResult,
+  ConfigureFederationObservabilityToolArgs,
+  GetFederationTelemetryResult,
+  GetFederationTelemetryToolArgs,
+} from "@pwragent/shared/contracts/federation-tools";
 import { Pwf3ObservabilityHub, pwf3WireErrorName } from "./pwf3-observability";
 import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "./pwf3-desktop-engine";
 import { migrationMethod, migrationProof, restoreGatewayMigration, verifyMigration, type GatewayMigration } from "./pwf3-migration";
@@ -3315,6 +3320,18 @@ export class DesktopFederationRuntime {
       peerId: args?.peerId,
       topTalkersLimit: args?.topTalkersLimit,
       includeCounters: args?.includeCounters,
+    });
+  }
+
+  async configureFederationObservability(
+    args: ConfigureFederationObservabilityToolArgs,
+  ): Promise<
+    | { ok: true; data: ConfigureFederationObservabilityResult }
+    | { ok: false; message: string }
+  > {
+    return this.pwf3Observability.configureOtlp(args, {
+      instanceId: this.ensureLocalInstanceId(),
+      appVersion: this.localHostInfo?.appVersion,
     });
   }
 

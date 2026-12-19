@@ -7,6 +7,7 @@ import type {
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
+  ConfigureFederationObservabilityToolArgs,
   CreateInstanceThreadToolArgs,
   FederationSearchScope,
   GetFederationTelemetryToolArgs,
@@ -147,6 +148,8 @@ function descriptionForOperation(
       return "Search thread metadata on local and connected PwrAgent instances. Use scope=all, local, or remote to select the search area. Pass instanceId to select one instance. Scope and instanceId both apply when you set both. Filters apply before the result limit. Results include owner data, threadLink, and peer failures. Use search_threads for local transcript or advanced searches. Return threadLink verbatim. Keep instanceId for later remote calls.";
     case "get_federation_telemetry":
       return "Read bounded, content-free live Federation and PWF3 wire telemetry for this instance. Includes per-peer protocol, negotiated features, session uptime, wire transfer totals, and compression savings. Also returns PWF3 counters, SUB_RESET and refusal counts, OTLP status, and rolling 60-second top talkers. Filter with peerId, cap rows with topTalkersLimit, or set includeCounters=false for a compact summary.";
+    case "configure_federation_observability":
+      return "Read or toggle live loopback OTLP telemetry export on this running PwrAgent instance without restarting. Pass no arguments to inspect current OTLP status and environment variable names. Enable with a loopback otlpEndpoint for Aspire Dashboard or Grafana LGTM, or set otlpEnabled=false to stop export.";
   }
 }
 
@@ -409,6 +412,31 @@ function inputSchemaForOperation(
           },
         },
       };
+    case "configure_federation_observability":
+      return {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          otlpEnabled: {
+            type: "boolean",
+            description: "Set true to enable live loopback OTLP export, false to stop it, or omit to inspect current settings.",
+          },
+          otlpEndpoint: {
+            type: "string",
+            description: "Loopback OTLP/HTTP base URL (for example http://127.0.0.1:18889 for Aspire Dashboard or http://127.0.0.1:4318 for Grafana LGTM).",
+          },
+          otlpIntervalMs: {
+            type: "integer",
+            minimum: 1000,
+            maximum: 300000,
+            description: "Export interval in milliseconds between 1000 and 300000. Defaults to 15000.",
+          },
+          flushNow: {
+            type: "boolean",
+            description: "Trigger an immediate OTLP metrics and logs flush after applying changes.",
+          },
+        },
+      };
   }
 }
 
@@ -427,6 +455,7 @@ function normalizeArgsForOperation(
   | SearchFederationThreadsToolArgs
   | ListAttentionThreadsToolArgs
   | GetFederationTelemetryToolArgs
+  | ConfigureFederationObservabilityToolArgs
   | undefined {
   switch (operation) {
     case "advertise_service": {
@@ -482,6 +511,8 @@ function normalizeArgsForOperation(
       return normalizeListAttentionThreadsArgs(args);
     case "get_federation_telemetry":
       return normalizeGetFederationTelemetryArgs(args);
+    case "configure_federation_observability":
+      return normalizeConfigureFederationObservabilityArgs(args);
   }
 }
 
@@ -508,6 +539,8 @@ function invalidArgumentsMessageForOperation(
       return "search_federation_threads requires a non-empty query string; scope must be all, local, or remote; backend and filters must be valid; limit must be an integer between 1 and 200.";
     case "get_federation_telemetry":
       return "get_federation_telemetry accepts an optional non-empty peerId, an optional integer topTalkersLimit between 1 and 50, and an optional boolean includeCounters.";
+    case "configure_federation_observability":
+      return "configure_federation_observability accepts optional boolean otlpEnabled, optional non-empty loopback otlpEndpoint string, optional integer otlpIntervalMs between 1000 and 300000, and optional boolean flushNow.";
   }
 }
 
@@ -538,6 +571,44 @@ function normalizeGetFederationTelemetryArgs(
     ...(peerId ? { peerId } : {}),
     ...(topTalkersLimit !== undefined ? { topTalkersLimit } : {}),
     ...(args.includeCounters !== undefined ? { includeCounters: args.includeCounters } : {}),
+  };
+}
+
+function normalizeConfigureFederationObservabilityArgs(
+  args: Record<string, unknown>,
+): ConfigureFederationObservabilityToolArgs | undefined {
+  if (
+    Object.keys(args).some(
+      (key) => key !== "otlpEnabled" && key !== "otlpEndpoint" && key !== "otlpIntervalMs" && key !== "flushNow",
+    )
+  ) {
+    return undefined;
+  }
+  if (args.otlpEnabled !== undefined && typeof args.otlpEnabled !== "boolean") {
+    return undefined;
+  }
+  const otlpEndpoint = args.otlpEndpoint === undefined ? undefined : readTrimmedString(args.otlpEndpoint);
+  if (args.otlpEndpoint !== undefined && (!otlpEndpoint || otlpEndpoint.length > 256)) {
+    return undefined;
+  }
+  const otlpIntervalMs = args.otlpIntervalMs;
+  if (
+    otlpIntervalMs !== undefined
+    && (typeof otlpIntervalMs !== "number"
+      || !Number.isInteger(otlpIntervalMs)
+      || otlpIntervalMs < 1_000
+      || otlpIntervalMs > 300_000)
+  ) {
+    return undefined;
+  }
+  if (args.flushNow !== undefined && typeof args.flushNow !== "boolean") {
+    return undefined;
+  }
+  return {
+    ...(args.otlpEnabled !== undefined ? { otlpEnabled: args.otlpEnabled } : {}),
+    ...(otlpEndpoint ? { otlpEndpoint } : {}),
+    ...(otlpIntervalMs !== undefined ? { otlpIntervalMs } : {}),
+    ...(args.flushNow !== undefined ? { flushNow: args.flushNow } : {}),
   };
 }
 

@@ -9,6 +9,9 @@ import {
 import type { FederationHealthStatus } from "@pwragent/shared/contracts/federation";
 import type { FederationSessionAuditKind } from "@pwragent/shared/contracts/federation-storage";
 import type {
+  ConfigureFederationObservabilityResult,
+  ConfigureFederationObservabilityToolArgs,
+  FederationOtlpConfigSource,
   FederationTelemetryPeerCompression,
   FederationTelemetryPeerSummary,
   GetFederationTelemetryResult,
@@ -22,7 +25,12 @@ import {
 import { snapshotPwf3Telemetry } from "./pwf3-telemetry";
 import {
   createPwf3OtlpExporterFromEnv,
-  type Pwf3OtlpExporter,
+  PWF3_OTLP_ALLOW_REMOTE_ENV,
+  PWF3_OTLP_ENDPOINT_ENV,
+  PWF3_OTLP_INTERVAL_MS_ENV,
+  Pwf3OtlpExporter,
+  resolvePwf3OtlpConfig,
+  type OtlpFetch,
 } from "./pwf3-otlp-exporter";
 
 const MAX_TRACKED_PEERS = 128;
@@ -170,6 +178,7 @@ export interface Pwf3ObservabilityHooks {
   isStopping?: () => boolean;
   now?: () => number;
   otlpExporter?: Pwf3OtlpExporter;
+  otlpFetch?: OtlpFetch;
   env?: Record<string, string | undefined>;
 }
 
@@ -191,26 +200,38 @@ export class Pwf3ObservabilityHub {
   private readonly now: () => number;
   private readonly onTrafficRecord: NonNullable<Pwf3ObservabilityHooks["onTrafficRecord"]>;
   private otlp?: Pwf3OtlpExporter;
+  private otlpSource: FederationOtlpConfigSource = "disabled";
   private readonly customOtlp: boolean;
+  private lastIdentity?: { instanceId?: string; appVersion?: string };
 
   constructor(private readonly hooks: Pwf3ObservabilityHooks = {}) {
     this.now = hooks.now ?? (() => Date.now());
     this.onTrafficRecord = hooks.onTrafficRecord ?? recordFederationTraffic;
     this.customOtlp = hooks.otlpExporter !== undefined;
     this.otlp = hooks.otlpExporter;
+    if (this.otlp) {
+      this.otlpSource = "runtime";
+    }
     this.otlp?.setBeforeFlush(() => this.syncConnectionGauges());
   }
 
   start(identity?: { instanceId?: string; appVersion?: string }): void {
+    if (identity) {
+      this.lastIdentity = { ...this.lastIdentity, ...identity };
+    }
     if (!this.customOtlp && !this.otlp) {
       this.otlp = createPwf3OtlpExporterFromEnv({
         env: this.hooks.env,
-        instanceId: identity?.instanceId,
-        appVersion: identity?.appVersion,
+        instanceId: this.lastIdentity?.instanceId,
+        appVersion: this.lastIdentity?.appVersion,
         now: this.now,
+        fetchImpl: this.hooks.otlpFetch,
       });
-    } else if (this.otlp && identity) {
-      this.otlp.setResourceIdentity(identity);
+      if (this.otlp) {
+        this.otlpSource = "env";
+      }
+    } else if (this.otlp && this.lastIdentity) {
+      this.otlp.setResourceIdentity(this.lastIdentity);
     }
     this.otlp?.setBeforeFlush(() => this.syncConnectionGauges());
     this.otlp?.start();
@@ -222,11 +243,119 @@ export class Pwf3ObservabilityHub {
     this.otlp?.stop();
     if (!this.customOtlp) {
       this.otlp = undefined;
+      this.otlpSource = "disabled";
     }
     for (const tracked of this.activeSessions.values()) {
       tracked.detachedByStop = true;
     }
     this.activeSessions.clear();
+  }
+
+  async configureOtlp(
+    args: ConfigureFederationObservabilityToolArgs,
+    identity?: { instanceId?: string; appVersion?: string },
+  ): Promise<
+    | { ok: true; data: ConfigureFederationObservabilityResult }
+    | { ok: false; message: string }
+  > {
+    if (identity) {
+      this.lastIdentity = { ...this.lastIdentity, ...identity };
+    }
+    const envVars = {
+      endpoint: PWF3_OTLP_ENDPOINT_ENV,
+      intervalMs: PWF3_OTLP_INTERVAL_MS_ENV,
+      allowRemote: PWF3_OTLP_ALLOW_REMOTE_ENV,
+    };
+    const buildResult = (flushed?: boolean): ConfigureFederationObservabilityResult => ({
+      ...(this.lastIdentity?.instanceId ? { localInstanceId: this.lastIdentity.instanceId } : {}),
+      otlpSource: this.otlp ? this.otlpSource : "disabled",
+      otlpExporter: this.otlp
+        ? { ...this.otlp.status(), source: this.otlpSource }
+        : { enabled: false, source: "disabled" },
+      envVars,
+      ...(flushed !== undefined ? { flushed } : {}),
+    });
+
+    const isReadOnly =
+      args.otlpEnabled === undefined
+      && args.otlpEndpoint === undefined
+      && args.otlpIntervalMs === undefined;
+    if (isReadOnly) {
+      const flushed = args.flushNow && this.otlp ? await this.otlp.flush() : undefined;
+      return { ok: true, data: buildResult(flushed) };
+    }
+
+    if (args.otlpEnabled === false) {
+      this.otlp?.setBeforeFlush(undefined);
+      this.otlp?.stop();
+      this.otlp = undefined;
+      this.otlpSource = "disabled";
+      log.info("federation OTLP runtime exporter disabled");
+      return { ok: true, data: buildResult() };
+    }
+
+    const envResolved = resolvePwf3OtlpConfig(this.hooks.env);
+    const candidateEndpoint =
+      args.otlpEndpoint
+      ?? this.otlp?.status().endpoint
+      ?? (envResolved.enabled ? envResolved.endpoint : undefined);
+    if (!candidateEndpoint) {
+      return {
+        ok: false,
+        message:
+          "otlpEndpoint is required when enabling OTLP export (for example http://127.0.0.1:18889 for Aspire Dashboard or http://127.0.0.1:4318 for Grafana LGTM).",
+      };
+    }
+
+    // Runtime MCP configuration is strictly loopback-only: never pass
+    // PWRAGENT_FEDERATION_OTLP_ALLOW_REMOTE so agents cannot redirect OTLP off-host.
+    const candidateInterval =
+      args.otlpIntervalMs
+      ?? this.otlp?.status().intervalMs
+      ?? (envResolved.enabled ? envResolved.intervalMs : undefined);
+    const validated = resolvePwf3OtlpConfig({
+      [PWF3_OTLP_ENDPOINT_ENV]: candidateEndpoint,
+      ...(candidateInterval !== undefined
+        ? { [PWF3_OTLP_INTERVAL_MS_ENV]: String(candidateInterval) }
+        : {}),
+    });
+    if (!validated.enabled) {
+      return {
+        ok: false,
+        message:
+          `Rejected OTLP endpoint (${validated.invalidReason ?? "invalid"}): runtime OTLP export accepts only loopback http(s) URLs without credentials, query strings, or fragments.`,
+      };
+    }
+
+    this.otlp?.setBeforeFlush(undefined);
+    this.otlp?.stop();
+    this.otlp = new Pwf3OtlpExporter({
+      endpoint: validated.endpoint,
+      intervalMs: validated.intervalMs,
+      timeoutMs: validated.timeoutMs,
+      instanceId: this.lastIdentity?.instanceId,
+      appVersion: this.lastIdentity?.appVersion,
+      now: this.now,
+      fetchImpl: this.hooks.otlpFetch,
+    });
+    this.otlpSource = "runtime";
+    this.otlp.setBeforeFlush(() => this.syncConnectionGauges());
+    this.otlp.start();
+    this.syncConnectionGauges();
+    this.otlp.recordLogEvent({
+      severity: "INFO",
+      body: "federation.observability.otlp.enabled",
+      attributes: {
+        "otlp.source": "runtime",
+        "otlp.interval_ms": validated.intervalMs,
+      },
+    });
+    log.info("federation OTLP runtime exporter enabled", {
+      endpoint: validated.endpoint,
+      intervalMs: validated.intervalMs,
+    });
+    const flushed = args.flushNow ? await this.otlp.flush() : undefined;
+    return { ok: true, data: buildResult(flushed) };
   }
 
   observeSession(
@@ -566,7 +695,9 @@ export class Pwf3ObservabilityHub {
       federationEnabled: params.health.enabled,
       ...(params.health.instanceId ? { localInstanceId: params.health.instanceId } : {}),
       ...(params.localAppVersion ? { localAppVersion: params.localAppVersion } : {}),
-      otlpExporter: this.otlp ? this.otlp.status() : { enabled: false },
+      otlpExporter: this.otlp
+        ? { ...this.otlp.status(), source: this.otlpSource }
+        : { enabled: false, source: "disabled" },
       peers: allPeers.slice(0, MAX_TELEMETRY_PEERS_RESULT),
       peersTruncated,
       ...(params.includeCounters !== false ? { pwf3Counters: snapshotPwf3Telemetry() } : {}),

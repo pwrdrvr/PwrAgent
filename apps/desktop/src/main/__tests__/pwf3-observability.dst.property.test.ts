@@ -793,4 +793,79 @@ describe("MBT: stateful session lifecycle and traffic history oracles", () => {
       { numRuns: 10 },
     );
   });
+
+  it("property: runtime configureOtlp toggles live loopback export without restart and rejects all non-loopback URLs", async () => {
+    const requests: Array<{ url: string; body: unknown }> = [];
+    const hub = new Pwf3ObservabilityHub({
+      env: { PWRAGENT_FEDERATION_OTLP_ALLOW_REMOTE: "1" },
+      otlpFetch: async (url, init) => {
+        requests.push({ url, body: JSON.parse(init?.body ?? "{}") });
+        return { ok: true, status: 200 };
+      },
+      onTrafficRecord: () => {},
+      now: () => 1_700_000_000_000,
+    });
+    hub.start({ instanceId: "pwr_m4_mini", appVersion: "1.6.31" });
+    try {
+      // Read-only discovery works before enabling.
+      const initial = await hub.configureOtlp({});
+      expect(initial.ok).toBe(true);
+      if (initial.ok) {
+        expect(initial.data.otlpSource).toBe("disabled");
+        expect(initial.data.otlpExporter.enabled).toBe(false);
+        expect(initial.data.envVars.endpoint).toBe("PWRAGENT_FEDERATION_OTLP_ENDPOINT");
+      }
+
+      // Property: non-loopback endpoints are ALWAYS rejected via MCP runtime toggle,
+      // even when PWRAGENT_FEDERATION_OTLP_ALLOW_REMOTE=1 is set in env.
+      await fc.assert(
+        fc.asyncProperty(
+          fc.constantFrom("http", "https"),
+          fc.stringMatching(/^[a-z]{3,12}\.example\.test$/),
+          async (scheme, host) => {
+            const rejected = await hub.configureOtlp({
+              otlpEnabled: true,
+              otlpEndpoint: `${scheme}://${host}:4318`,
+            });
+            expect(rejected.ok).toBe(false);
+          },
+        ),
+        { numRuns: 10 },
+      );
+
+      // Enable live loopback OTLP export and flush immediately without restart.
+      const enabled = await hub.configureOtlp({
+        otlpEnabled: true,
+        otlpEndpoint: "http://127.0.0.1:18889",
+        otlpIntervalMs: 5_000,
+        flushNow: true,
+      });
+      expect(enabled.ok).toBe(true);
+      if (enabled.ok) {
+        expect(enabled.data.otlpSource).toBe("runtime");
+        expect(enabled.data.otlpExporter).toMatchObject({
+          enabled: true,
+          source: "runtime",
+          endpoint: "http://127.0.0.1:18889",
+          intervalMs: 5_000,
+          exportedBatches: 1,
+        });
+        expect(enabled.data.flushed).toBe(true);
+      }
+      expect(requests.map((r) => r.url)).toEqual([
+        "http://127.0.0.1:18889/v1/metrics",
+        "http://127.0.0.1:18889/v1/logs",
+      ]);
+
+      // Disable cleanly without leaving timers active.
+      const disabled = await hub.configureOtlp({ otlpEnabled: false });
+      expect(disabled.ok).toBe(true);
+      if (disabled.ok) {
+        expect(disabled.data.otlpSource).toBe("disabled");
+        expect(disabled.data.otlpExporter.enabled).toBe(false);
+      }
+    } finally {
+      hub.stop();
+    }
+  });
 });

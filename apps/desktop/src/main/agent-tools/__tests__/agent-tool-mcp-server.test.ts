@@ -775,6 +775,7 @@ describe("AgentToolMcpServer", () => {
         expect.objectContaining({ uri: "skill://outpost-security-research/SKILL.md" }),
         expect.objectContaining({ uri: "skill://factory-project-setup/SKILL.md" }),
         expect.objectContaining({ uri: "skill://provider-tuning/SKILL.md" }),
+        expect.objectContaining({ uri: "skill://federation-observability/SKILL.md" }),
       ]);
       const { resources } = await client.listResources();
       // Every file a skill names is listed, and nothing else.
@@ -800,7 +801,7 @@ describe("AgentToolMcpServer", () => {
         digests.set(resource.uri, `sha256:${createHash("sha256").update(content.text, "utf8").digest("hex")}`);
       }
       const skillFiles = resources.filter((resource) => resource.uri.endsWith("/SKILL.md"));
-      expect(skillFiles).toHaveLength(5);
+      expect(skillFiles).toHaveLength(6);
       for (const resource of skillFiles) {
         const result = await client.request({
           method: "skills/get", params: { uri: resource.uri },
@@ -834,6 +835,7 @@ describe("AgentToolMcpServer", () => {
           resource.name === "outpost-security-research"
           || resource.name === "factory-project-setup"
           || resource.name === "provider-tuning"
+          || resource.name === "federation-observability"
         ) {
           expect(PWRAGENT_TOOL_GUIDE).not.toContain(body);
         } else {
