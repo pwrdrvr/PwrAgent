@@ -912,14 +912,17 @@ function ChoiceOption(props: {
   const clip = Boolean(props.clip);
   useLayoutEffect(() => {
     const label = labelRef.current;
-    if (!clip || !label) return;
+    if (!clip || !label) {
+      setClipped(false);
+      return;
+    }
     let live = true;
     const measure = () => {
       if (live) setClipped(label.scrollWidth > label.clientWidth);
     };
     measure();
     // A name measured in the fallback font can be cut in the real one.
-    void document.fonts?.ready.then(measure);
+    void document.fonts?.ready?.then(measure);
     return () => {
       live = false;
     };
@@ -1076,7 +1079,7 @@ function ChoiceListbox(props: {
   );
 }
 
-/** A row that shows more rows in place: Other models, Unavailable providers. */
+/** A row that shows more rows in place, such as Other models. */
 function Disclosure(props: { label: string; hint?: ReactNode; children: ReactNode; startOpen?: boolean }) {
   const [expanded, setExpanded] = useState(Boolean(props.startOpen));
   useEffect(() => {

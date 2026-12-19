@@ -36,8 +36,8 @@ import {
 import { sourceBadge } from "./settings-fields";
 import {
   CAPTURE_ORIGINS,
-  CAPTURE_RUNNERS,
   captureRowState,
+  captureRunnerChoices,
   captureRunnerLabel,
   tokenMiserModelChoices,
   withCaptureRow,
@@ -221,15 +221,7 @@ function CaptureOriginRow(props: {
             label: runnerLabel,
             showInPill: true,
             choices: {
-              // A runner that is not connected keeps its place, dimmed, and
-              // cannot be picked; the chosen one stays pickable.
-              options: CAPTURE_RUNNERS.map((runner) => {
-                const label = captureRunnerLabel(runner, props.backends);
-                return runner === state.backend
-                  || props.backends.some((backend) => backend.kind === runner && backend.available)
-                  ? { value: runner, label }
-                  : { value: runner, label, disabled: true, unavailable: true, description: "Not connected" };
-              }),
+              options: captureRunnerChoices(state.backend, props.backends),
               value: state.backend,
               onChange: (backend) => {
                 if (backend === saved?.backend && backend) return;
