@@ -423,7 +423,7 @@ const reviewTarget = tagged("type", 1, [
 ]);
 const attribution = row({
   kind: one("agent", "sub-agent", "automation"),
-  sourceThread: row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id), rootTurnId: opt(id), title: opt(label) }),
+  sourceThread: opt(row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id), rootTurnId: opt(id), title: opt(label) })),
   threadTodo: opt(row({ id, title: opt(label) })),
 });
 const reactions = row({ include: opt(array(text(128), 32)), exclude: opt(array(text(128), 32)) });
@@ -674,7 +674,14 @@ function buildCommands() {
     ...execution, model: opt(id), clientUserMessageId: opt(id), reasoningSummary: opt(one("auto", "concise", "detailed", "none")),
     reviewFix: opt(bool), messageOrigin: opt(attribution), collaborationMode: opt(collaborationMode),
   };
-  const turnInput = row({ ...message, queuePolicy: one("reject", "queue"), ...turnOptions });
+  const turnInput = row({
+    ...message, queuePolicy: one("reject", "queue"), ...turnOptions,
+    mountCreatedThreads: opt(lit(false)), delivery: opt(lit("new_turn")), clearDeveloperInstructions: opt(lit(true)),
+    acpRuntime: opt(row({
+      configValues: opt(array(row({ key: id, value: label }), 128)), currentModeId: opt(id),
+      currentModelId: opt(id), reasoningEffort: opt(id), updatedAt: opt(integer(0, Number.MAX_SAFE_INTEGER)),
+    })),
+  });
   const queued = { queueEntryId: id, expectedRevision: revision };
   const scheduled = { actionId: id, expectedRevision: revision };
   const scheduleTarget = tagged("kind", 1, [
@@ -716,7 +723,7 @@ function buildCommands() {
     "thread.archive": manage(threadKey, changed),
     "thread.restore": manage(threadKey, changed),
     "thread.undoArchive": manage(threadKey, request),
-    "thread.rename": manage(threadKey, row({ title: label })),
+    "thread.rename": manage(threadKey, row({ title: label, expectedName: opt(label) })),
     "thread.seen": manage(threadKey, row({ seq: u64 })),
     "thread.reaction": manage(threadKey, row({ reaction: label })),
     "thread.lock": manage(threadKey, flag),
@@ -735,7 +742,7 @@ function buildCommands() {
     "thread.collapse": manage(threadKey, flag),
     "turn.start": submit(threadKey, turnInput, row({ turnId: id })),
     "turn.steer": submit(threadKey, row({
-      ...message, ...expected, fallback: one("none", "queue", "start"), delivery: opt(one("next", "now")), messageOrigin: opt(attribution),
+      ...message, ...expected, fallback: one("none", "queue", "start"), delivery: opt(one("next", "now")), messageOrigin: opt(attribution), mountCreatedThreads: opt(lit(false)),
     }), row({ turnId: id })),
     "turn.queue": submit(threadKey, row({ ...message, ...turnOptions }), row({ queueEntryId: id })),
     "turn.restart": operate(threadKey, row(expected)),
@@ -770,7 +777,7 @@ function buildCommands() {
     "runtime.option": manage(threadKey, setting),
     "thread.agent": manage(threadKey, row({ agentId: id })),
     "agent.writeMemory": manage(threadKey, row({ text: body, revision })),
-    "thread.tokenMiser": manage(threadKey, flag),
+    "thread.tokenMiser": manage(threadKey, row({ enabled: union(bool, lit("inherit")) })),
     "thread.jobMonitor": manage(threadKey, flag),
     "thread.model": manage(threadKey, model),
     "model.record": manage(ownerTarget, model),
@@ -1062,7 +1069,7 @@ function buildRegistry() {
   register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
   register("thread.history", 2, 3n, history, historyWindow);
   register("search.content", 1, 3n,
-    row({ scope: tagged("kind", 1, searchTargets), query: id, limit }), row({ count: u32 }), {
+    row({ scope: tagged("kind", 1, [["thread", threadScope], ["project", row({ kind: lit("project"), projectKey: id, backend: opt(id) })]] as const), query: id, limit }), row({ count: u32 }), {
       streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL,
       streamItemSchema: row({ thread: threadKey, turnId: id, itemId: id, excerpt: text(4096) }),
     });
@@ -1130,7 +1137,11 @@ function buildRegistry() {
       ...resourceGate(v.ref.purpose, !!v.verifiedOffset),
       responseSchema: refine(opened, "offset within resource", reply => reply.acceptedOffset <= v.ref.length),
     }));
-  for (const method of ["resource.status", "resource.commit", "resource.abort"]) {
+  // A normal abort preserves a committed receipt for recovery. A failed
+  // upload batch can explicitly surrender unclaimed staging reservations.
+  register("resource.abort", 2, 512n, row({ ref: resourceRef, release: opt(lit(true)) }), status, bulk,
+    v => resourceGate(v.ref.purpose));
+  for (const method of ["resource.status", "resource.commit"]) {
     register(method, 2, 512n, ref, method === "resource.commit" ? resourceRef : status, bulk,
       v => resourceGate(v.ref.purpose));
   }

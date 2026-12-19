@@ -517,8 +517,8 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
       return { ...completed, result };
     },
-    async threadRename(thread, { title }) {
-      await registry.renameThread({ ...local(thread), name: title });
+    async threadRename(thread, { title, expectedName }) {
+      await registry.renameThread({ ...local(thread), name: title, ...(expectedName !== undefined && { expectedName }) });
       return completed;
     },
     async threadLock(thread, { enabled }, context) {
@@ -528,7 +528,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       return completed;
     },
     async threadTokenMiser(thread, { enabled }) {
-      await registry.setThreadTokenMiser({ ...local(thread), enabled });
+      await registry.setThreadTokenMiser({ ...local(thread), enabled: enabled === "inherit" ? null : enabled });
       return completed;
     },
     async threadJobMonitor(thread, { enabled }) {
@@ -561,7 +561,17 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
     async turnStart(thread, message, context, work) {
       const target = local(thread);
       const items = await input(context, target, message);
-      const { queuePolicy, input: _text, resources: _refs, messageOrigin: claimed, ...settings } = message;
+      const { queuePolicy, input: _text, resources: _refs, messageOrigin: claimed, mountCreatedThreads: _mount,
+        acpRuntime, clearDeveloperInstructions, collaborationMode, ...rest } = message;
+      const settings = {
+        ...rest,
+        ...(collaborationMode && { collaborationMode: clearDeveloperInstructions ? {
+          mode: collaborationMode.mode, settings: { ...collaborationMode.settings, developerInstructions: null },
+        } : collaborationMode }),
+        ...(acpRuntime && { acpRuntime: {
+          ...acpRuntime, configValues: acpRuntime.configValues && Object.fromEntries(acpRuntime.configValues.map(({ key, value }) => [key, value])),
+        } }),
+      };
       const { turnInputSource, messageOrigin } = attribution(context, claimed);
       const origin: "manual" | "automation" = turnInputSource === "federation" ? "manual" : "automation";
       if (queuePolicy === "reject") {

@@ -125,6 +125,7 @@ async function network(routed: boolean, queued = false, factoryGrant?: boolean) 
         getLocalFilePrivateStorageRoots: () => [],
         describeThreadMcpConnections: async () => ({ connections: [{ connectionId: "conn", displayName: "Local" }] }),
         accessAgentMemorySettings: async () => ({ content: "memory", revision: "rev" }),
+        setThreadTokenMiser: vi.fn(async () => thread),
         renameThread, submitTurn, onEvent: (fn: Listener) => { listeners.add(fn); return () => listeners.delete(fn); },
         steerTurn: async () => ({ turnId: "active" }),
         getActiveTurnForThread: () => ({ turnId: "active" }),
@@ -739,18 +740,11 @@ it("does not join a retiring read after the same gateway route is restored", asy
 // unchanged. Never turn an error from native dispatch into a second write.
 const input = [{ type: "text", text: "review" }];
 it.each([
-  ["startTurn", { ...thread, input, fastMode: false, executionMode: "auto", model: "x", reasoningEffort: "high" }],
-  ["startTurn", { ...thread, input, messageOrigin: { kind: "agent" } }],
-  ["startTurn", { ...thread, input, mountCreatedThreads: false }],
   ["steerTurn", { ...thread, input, expectedTurnId: "stale", fallback: { input } }],
   ["readThread", { ...thread, display: { kind: "pricing" } }],
   ["readThread", { ...thread, includeEvaluation: true, includeAccounting: true }],
   ["submitTurnRequest", { request: { ...thread, input, boundedStart: true, factoryBuilderIsolation: true },
     clientRequest: { id: "factory" }, callerScope: "builder" }],
-  ["searchThreadContent", { searchId: "p", request: { query: "needle", limit: 1,
-    filters: { backend: "codex", projectKeys: ["project"] } } }],
-  ["setThreadTokenMiser", { ...thread, enabled: null }],
-  ["renameThread", { ...thread, name: "previous", expectedName: "current" }],
 ] as const)("preserves owner semantics for %s %j", async (method, request) => {
   const { backend, methods } = await network(true);
   const marker = new Error("owner response");
@@ -759,6 +753,29 @@ it.each([
   await expect(backend[method](request as never)).rejects.toBe(marker);
   expect(operation).toHaveBeenCalledWith(request);
   expect(methods).not.toContain("command.dispatch");
+});
+
+it.each([false, true])("preserves composer settings, attribution and mount opt-out (gateway %s)", async routed => {
+  const { backend, owner, submitTurn, legacy } = await network(routed);
+  const settings = { fastMode: false, executionMode: "auto", model: "x", reasoningEffort: "high",
+    delivery: "new_turn", acpRuntime: { configValues: { project: "x" }, currentModeId: "mode", updatedAt: 10 } } as const;
+  await backend.startTurn({ ...thread, input: [{ type: "text", text: "review" }], ...settings,
+    messageOrigin: { kind: "agent", sourceThread: { ...thread, instanceId: "spoof" } }, mountCreatedThreads: false });
+  expect(submitTurn.mock.calls[0][0]).toMatchObject({ ...settings, messageOrigin: {
+    kind: "agent", sourceThread: { ...thread, instanceId: "viewer" },
+  } });
+  expect(owner.turnViewers.viewers({ ...thread, turnId: "next" })).toEqual([]);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("keeps conditional rename and inherited Token Miser native (gateway %s)", async routed => {
+  const { backend, owner, renameThread, legacy } = await network(routed);
+  const rename = { ...thread, name: "previous", expectedName: "current" };
+  await backend.renameThread(rename);
+  expect(renameThread).toHaveBeenCalledWith(rename);
+  await expect(backend.setThreadTokenMiser({ ...thread, enabled: null })).resolves.toEqual(thread);
+  expect(owner.desktop.registry.setThreadTokenMiser).toHaveBeenCalledWith({ ...thread, enabled: null });
+  expect(legacy).not.toHaveBeenCalled();
 });
 
 it("never projects reasoning as an assistant reply", async () => {
@@ -854,15 +871,36 @@ it("aborts the whole batch when the second Lane 5 upload fails", async () => {
   await expect(backend.startTurn({ ...thread, input: Array(8).fill(file) })).resolves.toMatchObject({ turnId: "next" });
 });
 
-it("counts a project thread once even with multiple matching items", async () => {
-  const { backend, owner, legacy } = await network(true);
+it.each([false, true])("releases a partially committed batch and recovers a lost commit reply (gateway %s)", async routed => {
+  const { root, backend, client, submitTurn } = await network(routed);
+  const path = join(root, "file.txt");
+  writeFileSync(path, bytes);
+  const file = { type: "localFile" as const, path, name: "a.txt", sizeBytes: bytes.length };
+  const commit = client.resources.commit.bind(client.resources);
+  const fault = vi.spyOn(client.resources, "commit").mockImplementationOnce(commit)
+    .mockRejectedValueOnce(new Error("commit failed"));
+  await expect(backend.startTurn({ ...thread, input: [file, file] })).rejects.toThrow("commit failed");
+  expect(submitTurn).not.toHaveBeenCalled();
+  fault.mockImplementationOnce(async (...args) => {
+    await commit(...args);
+    throw new Error("reply lost");
+  });
+  // All eight per-caller reservations must be available immediately.
+  await expect(backend.startTurn({ ...thread, input: Array(8).fill(file) })).resolves.toMatchObject({ turnId: "next" });
+  expect(submitTurn).toHaveBeenCalledOnce();
+  expect(fault).toHaveBeenCalledTimes(10);
+});
+
+it.each([false, true])("filters project candidates before counting distinct threads (gateway %s)", async routed => {
+  const { backend, owner, legacy } = await network(routed);
   const inventory = vi.spyOn(navigation, "loadLocalNavigationQueryIndex").mockResolvedValue({
-    threads: ["first", "second"].map(id => ({ source: "codex", id, projectKey: "p" })),
+    threads: [{ source: "claude", id: "other", projectKey: "p" },
+      ...["first", "second"].map(id => ({ source: "codex", id, projectKey: "p" }))],
   } as never);
   onTestFinished(() => inventory.mockRestore());
   owner.entries.push({ id: "again", type: "message", role: "user", text: "needle", turn: { id: "old" } });
   const result = await backend.searchThreadContent({
-    searchId: "two", request: { query: "needle", filters: { projectKeys: ["p"] }, limit: 2 },
+    searchId: "two", request: { query: "needle", filters: { projectKeys: ["p"], backend: "codex" }, limit: 2 },
   });
   expect(result.results.map(row => row.threadId)).toEqual(["first", "second"]);
   expect(legacy).not.toHaveBeenCalled();

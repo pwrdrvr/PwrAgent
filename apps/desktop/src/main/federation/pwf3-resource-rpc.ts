@@ -231,6 +231,10 @@ export class ResourceRpc {
     return await this.request(ref.owner, "resource.abort", { ref }, signal) as Status;
   }
 
+  async releaseUpload(ref: ResourceRef, signal?: AbortSignal) {
+    return await this.request(ref.owner, "resource.abort", { ref, release: true }, signal) as Status;
+  }
+
   async upload(ref: ResourceRef, bytes: Uint8Array, start = 0, signal?: AbortSignal) {
     if (BigInt(bytes.length) !== ref.length) fail(E.ERR_INVALID_REQUEST);
     await this.transfer(ref, "upload", bytes, start, signal);
@@ -500,7 +504,9 @@ export class ResourceRpc {
     if (call.method === "resource.abort") {
       if (entry.publishing) await entry.publishing.catch(() => {});
       // A sender cleaning up after a lost commit reply must still be able to recover it.
-      if (status.state !== "committed") this.discard(entry, "aborted");
+      const surrender = "release" in open && open.release === true && !entry.claim
+        && entry.stage?.session === session && entry.request.direction === "upload";
+      if (status.state !== "committed" || surrender) this.discard(entry, "aborted");
       return status;
     }
     if (status.state === "aborted") fail(E.ERR_CONFLICT);

@@ -21,7 +21,7 @@ import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { Pwf3CollectionId as Id, Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { collections, type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type SubscriptionChange, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
-import type { AppServerThreadEntry, AppServerThreadMessage, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerThreadEntry, AppServerThreadMessage } from "@pwragent/shared/contracts/normalized-app-server";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
 import { normalizeThreadSearchLimit, type ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
 import { MCP_RESOURCE_IMAGE_MIME_TYPES } from "@pwragent/shared/transcript-image-sources";
@@ -29,6 +29,7 @@ import type { HistorySegment, HistoryWindow } from "../app-server/pwf3-history-p
 import { parseRemoteProjectRequest } from "./remote-project-input";
 import { FederationRemoteBackendClient, type DesktopCommand } from "./federation-backend-bridge";
 import { federationReadThreadDedupKey } from "./federation-thread-read";
+import { pickFederatedStartTurnIngress } from "./federation-turn-ingress";
 import { prepareDesktopTurnInput } from "./federation-turn-input-attachments";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
@@ -286,7 +287,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     ports.filePush = filePush;
     ports.snapshots = desktopSnapshots(desktop, ports, publisher, viewer => ingress(viewer)?.signal, owner);
     const handlers = createDesktopPlatformHandlers(ports);
-    acknowledge = handlers.acknowledgePty;
+    acknowledge = handlers.acknowledgePty.bind(handlers);
     const list = handlers.reads.ptyList;
     handlers.reads.ptyList = async (selector, context) => {
       const page = await list(selector, context);
@@ -309,6 +310,12 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     return createDesktopDomainDispatcher({
       ...ports, ...handlers, owner, capabilities,
       store: observe(desktop.store ?? createPwf3CommandReceiptStore()),
+      allowExecutionOverrides(context, request) {
+        if (request.tag !== "turn.start" || !("typedInput" in request)) return false;
+        const { executionMode, sandbox, approvalPolicy } = request.typedInput;
+        return executionMode !== "full-access" && sandbox === undefined && approvalPolicy === undefined
+          && !context.callerNamespace && capabilities(context.authenticatedOrigin).includes("turn_control");
+      },
       authorize(context, request) {
         if (!enabled.has(request.tag) || (request.tag === "todo.review" && !("selector" in request))) unsupported();
         if ((request.tag === "thread.skills" || request.tag.startsWith("files.")) && !host.permissions().filePull) return false;
@@ -358,6 +365,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         const receipt = request.tag === "tcp.lease"
           ? await leaseTarget.run(request.target.serviceId, () => get().dispatch(request, context))
           : await get().dispatch(request, context);
+        if ((request.tag === "turn.start" || request.tag === "turn.steer") && request.typedInput.mountCreatedThreads === false) return receipt;
         if (receipt.tag === "turn.start" || receipt.tag === "turn.steer" || receipt.tag === "turn.queue") {
           const { backend, threadId } = receipt.target;
           const turnId = receipt.result && "turnId" in receipt.result && receipt.result.turnId;
@@ -969,8 +977,9 @@ function desktopSnapshots(desktop: Services, ports: DesktopPlatformServices, pub
       return { items };
     },
     async factory(key, caller) {
-      const { items, pulls, policies } = ports.factory;
-      const [rows, prStates, modes] = await Promise.all([items(key, caller), pulls(key, caller), policies(key, caller)]);
+      const [rows, prStates, modes] = await Promise.all([
+        ports.factory.items(key, caller), ports.factory.pulls(key, caller), ports.factory.policies(key, caller),
+      ]);
       return { items: [...rows], prStates: [...prStates], policies: modes.map(policyState) };
     },
     async checkout(key, caller) {
@@ -1178,6 +1187,37 @@ const identity = ({ backend, threadId }: ThreadKey) => ({ backend, threadId });
 function representable(request: object, ...fields: string[]) {
   return Object.entries(request).every(([name, value]) => value === undefined
     || name === "backend" || name === "threadId" || fields.includes(name));
+}
+
+function composerSettings(request: Input<"startTurn">) {
+  const { backend: _backend, threadId: _thread, queueEntryId: _queue, input: _input,
+    acpRuntime, collaborationMode, messageOrigin: _origin, boundedStart: _bounded,
+    factoryBuilderIsolation: _isolation, federationTarget: _target, ...settings } = pickFederatedStartTurnIngress(request, [], undefined);
+  const origin = request.messageOrigin;
+  function attribution({ kind, sourceThread, threadTodo }: NonNullable<typeof origin>) {
+    if (kind === "messaging" || kind === "pwragent") throw new CommandError(E.ERR_SCOPE_DENIED);
+    if (!sourceThread) return { kind };
+    const { instanceId: _owner, instanceLabel: _label, celestialIcon: _icon, ...source } = sourceThread;
+    return { kind, sourceThread: source, ...(threadTodo && { threadTodo }) };
+  }
+  const mode = collaborationMode?.settings;
+  const { developerInstructions, ...modeSettings } = mode ?? {};
+  const { configValues, ...runtime } = acpRuntime ?? {};
+  return {
+    ...settings,
+    ...(request.mountCreatedThreads === false && { mountCreatedThreads: false as const }),
+    ...(origin && { messageOrigin: attribution(origin) }),
+    ...(collaborationMode && { collaborationMode: {
+      mode: collaborationMode.mode,
+      ...(mode && { settings: {
+        ...modeSettings, ...(developerInstructions != null && { developerInstructions }),
+      } }),
+    } }),
+    ...(developerInstructions === null && { clearDeveloperInstructions: true as const }),
+    ...(acpRuntime && { acpRuntime: {
+      ...runtime, ...(configValues && { configValues: Object.entries(configValues).map(([key, value]) => ({ key, value })) }),
+    } }),
+  };
 }
 
 function nativeDurable({ request }: Durable, steer: boolean) {
@@ -1503,13 +1543,13 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   override async setThreadTokenMiser(request: Input<"setThreadTokenMiser">) {
     const client = this.native();
-    if (!client || request.enabled === null) return super.setThreadTokenMiser(request);
+    if (!client) return super.setThreadTokenMiser(request);
     const { backend = "codex", threadId, enabled } = request;
     const receipt = await client.command({
-      ...admission(client), tag: "thread.tokenMiser", target: { backend, threadId }, typedInput: { enabled },
+      ...admission(client), tag: "thread.tokenMiser", target: { backend, threadId }, typedInput: { enabled: enabled ?? "inherit" },
     });
     if (receipt.outcome !== "completed") throw new Error("Token Miser setting was not confirmed.");
-    return { backend, threadId, tokenMiserEnabled: enabled };
+    return { backend, threadId, ...(enabled !== null && { tokenMiserEnabled: enabled }) };
   }
 
   override async readThread(request: Input<"readThread">): ReturnType<Backend["readThread"]> {
@@ -1587,7 +1627,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     return { ...request, ...result };
   }
 
-  private async submitInput(client: Client, request: ThreadKey & { input: AppServerTurnInputItem[] },
+  private async submitInput(client: Client, request: Input<"startTurn"> | Input<"steerTurn">,
     requestId: string | undefined, expectedTurnId?: string) {
     const signal = AbortSignal.timeout(60000);
     const sender = this.localId?.();
@@ -1596,8 +1636,12 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const target = identity(request);
     const base = { ...admission(client, requestId), target };
     const command: Dispatch = expectedTurnId === undefined
-      ? { ...base, tag: "turn.start", typedInput: { input: staged.input, queuePolicy: "queue" } }
-      : { ...base, tag: "turn.steer", typedInput: { input: staged.input, expectedTurnId, fallback: "none" } };
+      ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(request as Input<"startTurn">), input: staged.input, queuePolicy: "queue" } }
+      : { ...base, tag: "turn.steer", typedInput: {
+        input: staged.input, expectedTurnId, fallback: "none",
+        ...("delivery" in request && request.delivery && request.delivery !== "new_turn" && { delivery: request.delivery }),
+        ...(request.mountCreatedThreads === false && { mountCreatedThreads: false }),
+      } };
     if (!staged.fingerprints.length) return client.command(command, signal);
     const upload = async () => {
       command.typedInput.resources = await staged.upload(client.resources, client.peer, target);
@@ -1662,7 +1706,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   override async startTurn(request: Input<"startTurn">): ReturnType<Backend["startTurn"]> {
     const client = this.native();
-    if (!client || !representable(request, "input", "queueEntryId", "federationTarget")) return super.startTurn(request);
+    if (!client) return super.startTurn(request);
     const result = await this.submitInput(client, request, request.queueEntryId);
     if (result.tag !== "turn.start" || result.outcome === "failed" || result.outcome === "cancelled"
       || (!result.result && !(result.state === "accepted" && result.queueEntryId))) throw new Error("Turn submission was not confirmed.");
@@ -1672,7 +1716,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   override async steerTurn(request: Input<"steerTurn">): ReturnType<Backend["steerTurn"]> {
     const client = this.native();
-    if (!client || !representable(request, "input", "expectedTurnId", "requestId", "federationTarget")) {
+    if (!client || request.fallback) {
       return super.steerTurn(request);
     }
     const result = await this.submitInput(client, request, request.requestId, request.expectedTurnId);
@@ -1692,9 +1736,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   override async renameThread(request: Input<"renameThread">) {
     const client = this.native();
-    if (!client || request.expectedName !== undefined) return super.renameThread(request);
+    if (!client) return super.renameThread(request);
     const result = await client.command({
-      ...admission(client), tag: "thread.rename", target: identity(request), typedInput: { title: request.name },
+      ...admission(client), tag: "thread.rename", target: identity(request), typedInput: {
+        title: request.name, ...(request.expectedName !== undefined && { expectedName: request.expectedName }),
+      },
     });
     if (result.outcome !== "completed") throw new Error("Rename was not confirmed.");
     return { backend: request.backend, threadId: request.threadId, renamedAt: Number(result.updatedAtMs) };
@@ -1712,10 +1758,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const [{ request, searchId }, options] = args;
     const query = request.query?.trim() ?? "";
     const filters = request.filters ?? {};
-    // Project selectors have no backend field. Filtering truncated hits
-    // on the viewer would hide eligible results from the owner.
-    if ((filters.projectKeys?.length && filters.backend && filters.backend !== "all")
-      || !query || request.contentMode === "metadata" || request.semanticMode === "required"
+    if (!query || request.contentMode === "metadata" || request.semanticMode === "required"
       || filters.models?.length || filters.directoryIds?.length || filters.directoryPaths?.length || filters.dateRange) {
       this.searches.get(searchId)?.abort();
       this.searches.set(searchId, null);
@@ -1751,7 +1794,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     try {
       if (filters.projectKeys?.length) {
         for (const projectKey of filters.projectKeys) {
-          await search({ kind: "project", projectKey });
+          await search({ kind: "project", projectKey, ...(filters.backend && filters.backend !== "all" && { backend: filters.backend }) });
           if (results.length >= limit) { truncated = true; break; }
         }
       } else {
