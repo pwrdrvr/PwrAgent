@@ -2,7 +2,7 @@ import { setImmediate } from "node:timers/promises";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { Pwf3FrameType, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import { CORE_NATIVE, dashboardPin, PeerRole, type DashboardChange } from "@pwragent/shared/contracts/pwf3-registry";
+import { CORE_NATIVE, dashboardScope, PeerRole, type DashboardChange } from "@pwragent/shared/contracts/pwf3-registry";
 import type { Pwf3Frame } from "../../pwf3/codec";
 import { NativeSubscriptionClient } from "../native-subscriptions-client";
 import { NativeSubscriptionServer } from "../native-subscriptions-server";
@@ -19,9 +19,9 @@ type Action = typeof actions[number] | "revoke";
 async function replay(steps: readonly Action[], scheduler?: fc.Scheduler, owners = 1) {
   const targets = Array.from({ length: owners }, (_, i) => ({
     owner: "00000000-0000-4000-8000-" + String(i).padStart(12, "0"),
-    key: Buffer.alloc(32, i).toString("base64url"),
+    state: "included" as const,
   }));
-  const target = { owner: "gateway", topic: "dashboard", scope: { kind: "gateway", projection: "summary", targets } };
+  const target = { owner: "gateway", topic: "dashboard", scope: { kind: "gateway", projection: "summary" } };
   const log = new ReplayLog<DashboardChange, number[]>([], (s, e) => [...s, e.collectionRev[0]!], 4, 7n);
   const server = new NativeSubscriptionServer({ localId: target.owner, authorize: () => ({ caller: "phone", grants: 3n }) });
   const unregister = server.register("phone", target, log);
@@ -90,7 +90,7 @@ async function replay(steps: readonly Action[], scheduler?: fc.Scheduler, owners
           const seq = writes.push(writes.length + 1);
           log.append({
             collectionRev: new Uint8Array(32).fill(seq), order: [], upserts: [],
-            metadata: { coverage: [{ owner: targets[0]!.owner, state: "included" }], graceSeconds: 90 },
+            metadata: { coverage: targets, graceSeconds: 90 },
           });
           break;
         }
@@ -154,8 +154,8 @@ it("commits a contiguous prefix through replay faults and racing snapshots", asy
   }), (scheduler, steps) => replay(steps, scheduler)), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });
 
-it("does not reparse unchanged dashboard pins for each delivery", async () => {
-  const parse = vi.spyOn(dashboardPin, "parse");
+it("does not reparse unchanged dashboard scope for each delivery", async () => {
+  const parse = vi.spyOn(dashboardScope, "parse");
   try {
     await replay(["write", "step"], undefined, 5);
     const first = parse.mock.calls.length;

@@ -38,7 +38,7 @@ function message(lane, type, ...values) {
 async function handshake(grantReduced, navigation = 4) {
   const host = identity(randomUUID()), device = identity("device");
   const sent = [];
-  const closed = vi.fn(), changed = vi.fn();
+  const closed = vi.fn(), changed = vi.fn(), disconnected = vi.fn();
   const socket = Object.assign(new EventTarget(), {
     protocol: "pwragent-fed.v3", bufferedAmount: 0, close: closed,
     send(bytes) { sent.push(bytes); },
@@ -50,7 +50,7 @@ async function handshake(grantReduced, navigation = 4) {
   }
   const opening = openViewer({ ...host, label: "", hostname: "example.com", key: host.key.toString("base64url"),
     provisioned: true, protocol: 3 }, { socket, key: device.key, sign: async data => device.sign(data) },
-    new AbortController().signal, changed, () => {}, grantReduced);
+    new AbortController().signal, changed, disconnected, grantReduced);
   const init = decodeClientInit(await take());
   expect(init.features).toBe(0x120n);
   expect(init.profiles.get(1)).toBe(4);
@@ -65,7 +65,7 @@ async function handshake(grantReduced, navigation = 4) {
   function send(data, epoch = 1) {
     for (const record of tx.send(data, frame(1, 7, epoch))) deliver(record);
   }
-  return { changed, closed, sent, send, tx, rx, take, opening };
+  return { changed, closed, disconnected, sent, send, tx, rx, take, opening };
 }
 
 it("keeps the phone session usable after the real owner deadline aborts a read", async () => {
@@ -120,8 +120,8 @@ it("keeps the phone session usable after the real owner deadline aborts a read",
   }
 });
 
-it.each(["alive", "silent", "denied"])("shares a probe after concurrent phone read deadlines (%s)", async state => {
-  const { send, opening, take, closed, rx, sent } = await handshake();
+it.each(["alive", "silent", WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_AUTH_FAILED, WireErrorCode.ERR_PEER_REVOKED])("shares a probe after concurrent phone read deadlines (%s)", async state => {
+  const { send, opening, take, closed, rx, sent, disconnected } = await handshake();
   send(message(1, 11, 2, 7));
   const viewer = await opening;
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
@@ -145,11 +145,11 @@ it.each(["alive", "silent", "denied"])("shares a probe after concurrent phone re
     expect(closed).not.toHaveBeenCalled();
     if (state !== "silent") {
       send(message(1, 4, timestamp));
-      const late = state === "denied" ? message(2, 3, WireErrorCode.ERR_SCOPE_DENIED)
+      const late = typeof state === "number" ? message(2, 3, state)
         : message(2, 2, tuple([], undefined, undefined, tuple(1, 0)));
-      late.writeUInt32BE(1, 8);
+      late.writeUInt32BE(typeof state === "number" ? 2 : 1, 8);
       send(late);
-      if (state === "denied") await vi.waitFor(() => expect(closed).toHaveBeenCalled());
+      if (typeof state === "number") await vi.waitFor(() => expect(disconnected).toHaveBeenCalledWith(expect.objectContaining({ code: state })));
       else expect(rx.receive(await take())).toEqual(message(1, 6, 2, 1, late.length));
     }
     vi.advanceTimersByTime(20000);

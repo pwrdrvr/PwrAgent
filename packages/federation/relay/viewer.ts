@@ -275,7 +275,7 @@ function browserSocket(hostname: string) {
 // The viewer subscribes to one invalidation feed and has at most eight
 // bounded reads in flight. Serialize WebCrypto so counters cannot race.
 export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdentity, signal: AbortSignal,
-  changed: () => void, disconnected: () => void, grantReduced?: (scopes: number, close: () => void) => void) {
+  changed: () => void, disconnected: (reason?: ReadError) => void, grantReduced?: (scopes: number, close: () => void) => void) {
   check(host.protocol === 3 && host.provisioned && hostId.test(host.id) && connectKey.test(host.key)
     && ("sign" in pair || host.hostname.startsWith("pwa-" + host.id + "."))
     && /^[a-z0-9.-]+$/.test(host.hostname));
@@ -299,7 +299,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   let probe: { timestamp: number; timeout: ReturnType<typeof setTimeout> } | undefined;
   const ready = Promise.withResolvers<void>();
   const timer = setTimeout(close, 15000);
-  function close() {
+  function close() { stop(); }
+  function stop(refusal?: ReadError) {
     if (stopped) return;
     stopped = true;
     keys = undefined;
@@ -311,7 +312,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     for (const channel of channels.values()) channel.close();
     for (const finish of pending.values()) finish();
     if (!established) ready.reject(new Error("Could not authenticate computer"));
-    else if (!signal.aborted) disconnected();
+    else if (!signal.aborted) disconnected(refusal);
   }
 
   function encode(lane: number, type: number, id: number, body: Fields) {
@@ -460,8 +461,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         check(expired.delete(id));
         if (type === 3) {
           const code = body.get(1);
-          check(code !== WireErrorCode.ERR_SCOPE_DENIED && code !== WireErrorCode.ERR_AUTH_FAILED
-            && code !== WireErrorCode.ERR_PEER_REVOKED);
+          if (code === WireErrorCode.ERR_SCOPE_DENIED || code === WireErrorCode.ERR_AUTH_FAILED
+            || code === WireErrorCode.ERR_PEER_REVOKED) return stop(new ReadError(code));
         }
       } else if (type === 2) finish(fields(body.get(1)));
       else finish(undefined, new ReadError(Number(body.get(1))));

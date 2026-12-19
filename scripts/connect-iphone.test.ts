@@ -36,7 +36,12 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   t.after(() => {
     try { sim("shutdown", device); } finally { sim("delete", device); rmSync(dir, { recursive: true, force: true }); }
   });
-  const capture = (name: string) => sim("io", device, "screenshot", resolve(".local/iphone-" + name + ".png"));
+  const capture = (name: string) => {
+    // simctl is synchronous. A layout comparison only needs the list and
+    // failure evidence; keep the complete diagnostic set for normal runs.
+    if (process.env.PHONE_CAPTURE === "layout" && name !== "threads" && name !== "failure") return;
+    sim("io", device, "screenshot", resolve(".local/iphone-" + name + ".png"));
+  };
   sim("bootstatus", device, "-b");
   const id = randomUUID();
   const identity = Pwf3IdentityKeyStore.fromPem(id, generateFederationIdentityKeyPair().privateKeyPem);
@@ -309,7 +314,11 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   proxy.on("upgrade", (request, socket, head) => {
     if (request.url?.startsWith("/test/")) {
       const event = request.url.slice(6);
-      // Keep the review on screen until simctl has captured it.
+      // Closing this socket advances the page. Capture the measured view first.
+      if (event.startsWith("visible/")) {
+        console.log("Threads top (pt) and fully visible rows", event);
+        capture("threads");
+      }
       if (event === "review" || event === "locked" || event === "storage") capture(event);
       if (event === "routes" || event === "add" || event === "federation") capture(event);
       if (event === "activity") second.invalidate();
@@ -555,6 +564,27 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
             q("#tabs button:last-child").click();
             return;
           }
+          if (q("#title").textContent === "Threads") {
+            if (q("#status").textContent !== (window.adding ? "3" : "2") + " computers live") return;
+            if (!window.broadList) {
+              if (rows.length < 51) return;
+              const area = q("#main");
+              const bounds = area.getBoundingClientRect();
+              const readable = rows.filter(row => {
+                const rect = row.getBoundingClientRect();
+                return rect.top >= bounds.top && rect.bottom <= bounds.bottom;
+              });
+              if (!readable.length) return notify("error/no-readable-row");
+              capturing = true;
+              const top = Math.round(rows[0].getBoundingClientRect().top);
+              const gate = new RealSocket("${endpoint}/test/visible/" + top + "/" + readable.length);
+              gate.onclose = () => { capturing = false; q("#tabs button").click(); };
+              window.broadList = true;
+              return;
+            }
+            q("#tabs button").click();
+            return;
+          }
           if (rows.length !== (window.adding ? 4 : 3)) return;
           if (window.adding && !window.routed) {
             const target = rows.find(row => row.textContent.includes("Build Box"));
@@ -667,6 +697,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     sim("terminate", device, bundleId);
     raw.close();
   }
+  assert.ok([...seen].some(event => event.startsWith("visible/")));
   assert.ok(seen.has("locked"));
   assert.ok(seen.has("storage"));
   assert.ok(origins >= 3);

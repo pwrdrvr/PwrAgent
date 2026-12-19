@@ -151,8 +151,7 @@ it.each([
   }, caller);
   try {
     p.send(role(PeerRole.client));
-    const pin = tuple("00000000-0000-4000-8000-000000000001", host.key.toString("base64url"));
-    const scope = tuple("gateway", "summary", [pin]);
+    const scope = tuple("gateway", "summary");
     const params = tuple(Id.THREAD_LIST, scope, undefined, 50);
     expect(p.session.profiles?.get(13)).toBe(version);
     const read = (route?: ReturnType<typeof tuple>) =>

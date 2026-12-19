@@ -119,7 +119,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
   await tick();
   const main = document.getElementById("main");
   await tick();
-  return { main, tick, reads, calls, opened, downgrade: scopes => downgrade(scopes), disconnect: id => failures.get(id)(), invalidate: (id = ownerId) => changes.get(id)(), opens: () => opens };
+  return { main, tick, reads, calls, opened, downgrade: scopes => downgrade(scopes), disconnect: (id, error) => failures.get(id)(error), invalidate: (id = ownerId) => changes.get(id)(), opens: () => opens };
 }
 
 function visibility(hidden) {
@@ -634,7 +634,7 @@ it("keeps colliding routes distinct and scopes writes and failures to their owne
 it("reconciles one disconnected owner without refreshing its live sibling", async () => {
   const { main, tick, calls, disconnect } = await phone({ multiple: true });
   disconnect(officeId);
-  expect(main.querySelectorAll(".thread")).toHaveLength(1);
+  expect(main.querySelectorAll(".thread")).toHaveLength(2);
   await tick(2100);
   expect(main.querySelectorAll(".thread")).toHaveLength(2);
   expect(calls.map(([id]) => id)).toEqual([ownerId, officeId, officeId]);
@@ -680,6 +680,7 @@ it("keeps local watches and drafts on the right owner after reload", async () =>
   dom.window.close();
   vi.resetModules();
   const second = await phone({ multiple: true, local });
+  selectTab("Attention");
   const watched = [...document.querySelectorAll("#filters button")].find(b => b.textContent === "Watched");
   watched.click();
   expect(second.main.querySelectorAll(".thread")).toHaveLength(1);
@@ -702,7 +703,8 @@ it("isolates an unreadable owner vault and restores its watches on retry", async
   local.set(officeId, JSON.stringify({ device: phoneKey, watched: [JSON.stringify([officeId, "codex", "0"])], drafts: [] }));
   await tick(2100);
   expect(calls.map(([id]) => id)).toEqual([ownerId, officeId]);
-  document.querySelector("#filters button:nth-of-type(2)").click();
+  selectTab("Attention");
+  selectLens("Watched");
   expect(main.querySelectorAll(".thread")).toHaveLength(1);
   expect(main.textContent).toContain("Office");
 });
@@ -744,7 +746,8 @@ it("dates a selected review from the owner, reconciles the list and drops it on 
   main.querySelector(".review").click();
   await tick();
   disconnect(ownerId);
-  expect(main.textContent).not.toContain("Repair");
+  expect(main.querySelector("h1")).toBeNull();
+  expect(main.textContent).not.toContain(new Date(observed).toLocaleString());
 });
 
 it("does not mask a subsequent merge with a checked open observation", async () => {
@@ -1020,6 +1023,7 @@ it.each(["expired", "success", "revoked"])("coalesces refresh taps during pagina
 it("keeps Needs you live when a scheduled invalidation overlaps an expired page", async () => {
   const gate = Promise.withResolvers();
   const { main, invalidate, tick, reads } = await phone({ page: (result, cursor) => cursor ? gate.promise : result });
+  selectTab("Attention");
   const chip = [...document.querySelectorAll("#filters button")].find(node => node.textContent === "Needs you");
   chip.click();
   invalidate();
@@ -1155,7 +1159,8 @@ it("reconnects a dropped owner once on header refresh and retains the selected f
   select.value = officeId;
   select.dispatchEvent(new window.Event("change"));
   disconnect(officeId);
-  expect(main.textContent).toContain("Office is offline");
+  expect(document.getElementById("status").textContent).toContain("Office · Offline");
+  expect(main.querySelectorAll(".thread")).toHaveLength(1);
   document.getElementById("refresh").click();
   await tick(5000);
   expect(document.querySelector("#filters select")).toBe(select);
@@ -1222,4 +1227,198 @@ it("refreshes age in place without a network read and stops the clock on exit", 
   row.click();
   await tick(120000);
   expect(row.textContent).toContain("2m");
+});
+
+const selectTab = name => [...document.querySelectorAll("#tabs button")].find(b => b.textContent === name).click();
+const selectLens = name => [...document.querySelectorAll("#filters button")].find(b => b.textContent === name).click();
+
+it("starts with all 45 Recent and 5 Attention rows, then appends only once near the end", async () => {
+  const { main, reads, tick } = await phone({ width: 50, page: (page, cursor) => {
+    for (const row of page.get(6)) {
+      const i = Number(row.get(1));
+      row.set(18, i < 5 ? "review" : "recent").set(8, 100 + i).set(27, 200 - i);
+    }
+    if (cursor) page.delete(7);
+    return page;
+  } });
+  const rows = () => main.querySelectorAll(".thread");
+  expect(document.getElementById("title").textContent).toBe("Threads");
+  expect(rows()).toHaveLength(50);
+  expect(rows()[0].textContent).toContain("Thread 49");
+  selectTab("Attention");
+  expect(rows()).toHaveLength(5);
+  selectTab("Threads");
+  Object.defineProperties(main, { scrollHeight: { value: 2000 }, clientHeight: { value: 500 } });
+  main.scrollTop = 1450;
+  for (let i = 0; i < 4; i++) main.dispatchEvent(new window.Event("scroll"));
+  await tick(100);
+  expect(reads).toEqual([["collection.read", 0], ["collection.read", 1]]);
+  expect(rows()).toHaveLength(99);
+});
+
+it("keeps a warm lens through empty lenses, settings, thread return and foreground while reads stall", async () => {
+  const gate = Promise.withResolvers();
+  let first = true;
+  const { main, tick } = await phone({ page: page => {
+    if (!first) return gate.promise;
+    first = false;
+    return page;
+  } });
+  selectLens("Projects");
+  const row = () => main.querySelectorAll(".thread")[1];
+  const key = row().dataset.key;
+  row().focus();
+  main.scrollTop = 315;
+  const restored = () => {
+    expect(row()?.dataset.key).toBe(key);
+    expect(main.scrollTop).toBe(315);
+    expect(document.activeElement).toBe(row());
+    expect(document.querySelector("#filters [aria-pressed=true]").textContent).toBe("Projects");
+  };
+  selectLens("Drafts");
+  expect(main.querySelector(".thread")).toBeNull();
+  selectLens("Projects");
+  restored();
+  selectTab("Settings");
+  selectTab("Threads");
+  restored();
+  row().click();
+  await tick();
+  document.getElementById("back").click();
+  restored();
+  visibility(true);
+  visibility(false);
+  await tick();
+  restored();
+});
+
+it("keeps stale rows during transport loss but purges on a thread session grant loss", async () => {
+  let reads = 0;
+  const { main, tick, disconnect, downgrade } = await phone({ page: page =>
+    ++reads === 1 ? page : new Promise(() => {}) });
+  disconnect(ownerId);
+  expect(main.querySelectorAll(".thread")).toHaveLength(3);
+  main.querySelector(".thread").click();
+  await tick();
+  downgrade(1);
+  document.getElementById("back").click();
+  await tick();
+  expect(main.querySelector(".thread")).toBeNull();
+});
+
+it("expires disconnected rows during a stalled reconnect and fences expiry after successful refresh", async () => {
+  let seen = 0;
+  const { main, tick, disconnect, calls } = await phone({ multiple: true, page: (result, _, id) => {
+    if (id === officeId && seen++) return new Promise(() => {});
+    return result;
+  } });
+  disconnect(officeId);
+  disconnect(ownerId);
+  await tick(89999);
+  expect(main.querySelectorAll(".thread")).toHaveLength(2);
+  await tick(1);
+  expect(main.querySelectorAll(".thread")).toHaveLength(1);
+  expect(JSON.parse(main.querySelector(".thread").dataset.key)[0]).toBe(ownerId);
+  expect(calls.filter(([, method]) => method === "command.dispatch")).toHaveLength(0);
+});
+
+it("does not renew the disconnected range lifetime on repeated background cycles", async () => {
+  let loads = 0;
+  const { main, tick } = await phone({ page: page => ++loads === 1 ? page : new Promise(() => {}) });
+  visibility(true);
+  await tick(60000);
+  visibility(false);
+  await tick();
+  expect(main.querySelectorAll(".thread")).toHaveLength(3);
+  visibility(true);
+  await tick(30001);
+  visibility(false);
+  await tick();
+  expect(main.querySelectorAll(".thread")).toHaveLength(0);
+});
+
+it("expires the fifth retained owner even while the first four handshakes stall", async () => {
+  let count = 0;
+  const extra = [2, 3, 4, 5].map(i => ({ id: computerId(i), key: String(i).repeat(43), label: "Team " + i }));
+  const { main, tick } = await phone({ extra, width: 1, page: result => ++count <= 5 ? result : new Promise(() => {}) });
+  expect(main.querySelectorAll(".thread")).toHaveLength(5);
+  visibility(true);
+  visibility(false);
+  await tick(90000);
+  expect(main.querySelectorAll(".thread")).toHaveLength(0);
+});
+
+it("does not count a reconnected owner as live until the retained range is confirmed", async () => {
+  let count = 0;
+  const { tick, disconnect } = await phone({ page: result => ++count === 1 ? result : new Promise(() => {}) });
+  disconnect(ownerId);
+  await tick(2100);
+  expect(document.getElementById("status").textContent).toContain("Catching up");
+});
+
+it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_AUTH_FAILED, WireErrorCode.ERR_PEER_REVOKED])(
+  "purges a late refusal (%i) instead of retaining it as offline data", async code => {
+    const { main, tick, disconnect, opens } = await phone({ multiple: true });
+    disconnect(officeId, new ReadError(code));
+    expect(main.querySelectorAll(".thread")).toHaveLength(1);
+    expect(main.textContent).not.toContain("Office");
+    await tick(5000);
+    expect(opens()).toBe(2);
+  });
+
+it("bounds automatic paging to one wave when an append pushes the anchor down", async () => {
+  const { main, tick, reads } = await phone({ multiple: true, page(result, cursor, id) {
+    const item = result.get(6)[0];
+    item.set(1, id + "-" + cursor).set(8, id === officeId ? 0 : 100 - cursor);
+    if (id === officeId) result.delete(7);
+    return result;
+  } });
+  Object.defineProperties(main, {
+    clientHeight: { value: 150 },
+    scrollHeight: { get: () => main.querySelectorAll(".thread").length * 200 },
+  });
+  vi.spyOn(window.HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function () {
+    const index = [...main.querySelectorAll(".thread")].indexOf(this);
+    return { top: index === -1 ? 0 : index * 200 - main.scrollTop };
+  });
+  const scroll = async top => {
+    main.scrollTop = top;
+    main.dispatchEvent(new window.Event("scroll"));
+    await tick();
+  };
+  await scroll(190);
+  expect(main.scrollTop).toBe(390);
+  await scroll(main.scrollTop);
+  expect(reads.map(([, cursor]) => cursor)).toEqual([0, 0, 1]);
+  await scroll(0);
+  await scroll(main.scrollHeight - 210);
+  expect(reads.map(([, cursor]) => cursor)).toEqual([0, 0, 1, 2]);
+});
+
+it.each([false, true])("restores only after expired rows return unless the operator scrolls (interrupted=%s)", async interrupted => {
+  const gate = Promise.withResolvers();
+  let first = true;
+  const { main, tick } = await phone({ page: async result => {
+    if (!first) await gate.promise;
+    first = false;
+    return result;
+  } });
+  let offset = 0;
+  Object.defineProperties(main, {
+    clientHeight: { value: 100 },
+    scrollHeight: { get: () => main.querySelector(".thread") ? 800 : 150 },
+    scrollTop: { get: () => offset, set: value => { offset = Math.min(value, main.scrollHeight - main.clientHeight); } },
+  });
+  main.scrollTop = 460;
+  visibility(true);
+  await tick(91000);
+  visibility(false);
+  await tick();
+  if (interrupted) {
+    main.scrollTop = 20;
+    main.dispatchEvent(new window.Event("scroll"));
+  }
+  gate.resolve();
+  await tick();
+  expect(main.scrollTop).toBe(interrupted ? 20 : 460);
 });
