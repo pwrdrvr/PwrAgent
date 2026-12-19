@@ -359,7 +359,7 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
     owner: source.label, target: source.target, observations: source.data!.accountTokenUsage,
   })));
 
-  const refresh = async () => {
+  const readSelection = async () => {
     if (!desktopApi?.readUsageActivity) return;
     const seq = ++readSeq.current;
     const now = Date.now();
@@ -424,6 +424,19 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
         .filter((row) => row.line.completedAt === undefined || row.line.completedAt >= start)
         .map((row) => ({ ...row, owner: source.label, target: source.target }))) });
     setPending(false);
+  };
+  // A read that throws while building the page stops being busy and says so,
+  // unless a later read has superseded it. readSelection takes its sequence
+  // number before its first await, so it is current here.
+  const refresh = async () => {
+    const reading = readSelection();
+    const seq = readSeq.current;
+    try {
+      await reading;
+    } catch (cause) {
+      if (!mounted.current || seq !== readSeq.current) return;
+      setPending(false); setError(`Could not read usage: ${plainError(cause)}`);
+    }
   };
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;

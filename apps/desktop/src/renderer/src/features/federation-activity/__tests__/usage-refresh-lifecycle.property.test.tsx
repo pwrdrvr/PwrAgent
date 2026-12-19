@@ -172,13 +172,13 @@ it("shows the page busy exactly while its latest read is in flight", async () =>
 
 // Scaling: a superseded read stops issuing owner calls, so changing the period
 // k times while a long read is in flight costs about one call per change, not
-// one per change for every 31-day piece of its window.
+// one per change for every 31-day piece of its window. Measured: k = 5, 10, 20
+// issued 8, 11, 21 calls; with superseded reads still fetching, k = 20 issued 41.
 it("issues about one owner call per superseded read", async () => {
   const k = Number(process.env.USAGE_SUPERSEDE_COUNT ?? 6);
   const changes: Command[] = Array.from({ length: k }, (_, index) =>
     ({ kind: "period" as const, label: index % 2 ? "30 days" as const : "90 days" as const }));
   const calls = await replay([changes, false]);
-  if (process.env.USAGE_SUPERSEDE_COUNT) process.stdout.write(`supersede k=${k} calls=${calls}\n`);
   // The opening read, one in-flight call per superseded read, and the last
   // read's own pieces (at most three).
   expect(calls).toBeLessThanOrEqual(1 + k + 3);
