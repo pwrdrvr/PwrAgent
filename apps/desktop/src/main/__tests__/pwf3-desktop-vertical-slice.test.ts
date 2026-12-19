@@ -886,15 +886,29 @@ it("shares one ranked inventory across exact sidebar lookups", async () => {
 
 it("delivers one admitted selected description through both IPC surfaces and the viewer", async () => {
   const { desktop, target, viewer } = await desktopWindow(true);
+  const schema = await import("@pwragent/shared/contracts/pwf3-schema");
+  const encode = vi.spyOn(schema, "encodeValue");
   const title = '"'.repeat(248 * 1024);
   config.mockReturnValue({ title });
   const frames = vi.spyOn(Session.prototype, "send");
   const reads = vi.spyOn(NavigationDetailService.prototype, "readSelectedDetail");
+  function expectOneOwnerEncode() {
+    const descriptions = encode.mock.invocationCallOrder.filter((_, i) => encode.mock.calls[i][0] === detail);
+    const hops = frames.mock.invocationCallOrder.filter((_, i) => {
+      const [frame] = frames.mock.calls[i];
+      return frame.lane === 2 && frame.frameType === 2;
+    });
+    // One encode before the owner sends. The relay and IPC reuse its bytes.
+    expect(hops).toHaveLength(2);
+    expect(descriptions).toHaveLength(1);
+    expect(descriptions[0]).toBeLessThan(hops[0]);
+  }
   const request = { ...selectedRequest, federationTarget: target };
   const results = await Promise.all(["a", "b"].map(token => desktop.getNavigationSelectedDetail(request, token)));
   const replies = frames.mock.calls.map(([frame]) => frame).filter(frame => frame.lane === 2 && frame.frameType === 2);
   expect(reads).toHaveBeenCalledOnce();
   expect(replies).toHaveLength(2);
+  expectOneOwnerEncode();
   expect(frames.mock.calls.some(([frame]) => frame.lane === 3)).toBe(false);
   const bytes = replies[0].payload.subarray(2);
   expect(bytes.length).toBeGreaterThan(247 * 1024);
@@ -912,10 +926,14 @@ it("delivers one admitted selected description through both IPC surfaces and the
   expect(applied.detail?.thread?.federation?.ref.target).toEqual(target);
   expect(navigationSelectedDetailBudgetBytes(applied.detail!)).toBe(bytes.length);
   const reader = viewer.app.reader("owner")!;
+  encode.mockClear();
+  frames.mockClear();
   const ipc = await describeThreadIpc(encodeCbor(encodeValue(describe, {
     thread: ref, viewOnly: false, selection: {},
   })), request => reader.describe(request, 2000, AbortSignal.timeout(2000)));
   if (!ipc.ok) throw new Error("Expected admitted detail");
+  expect(reads).toHaveBeenCalledTimes(2);
+  expectOneOwnerEncode();
   const last = frames.mock.calls.map(([frame]) => frame).filter(frame => frame.lane === 2 && frame.frameType === 2).at(-1)!;
   expect(Buffer.from(ipc.value).equals(last.payload.subarray(2))).toBe(true);
   expect(decodeValue(detail, body(ipc.value)).header.selection?.configuration?.title).toBe(title);

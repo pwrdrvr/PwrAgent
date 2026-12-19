@@ -3664,6 +3664,12 @@ export type NavigationSelectedDetailResponse = {
   unchanged?: boolean;
 };
 
+/** An ordinary selection can resolve to archived display facts. Full archived
+ * configurations include a collection manifest, even when it is empty. */
+export function isArchivedLinkDetail(detail: NavigationSelectedDetailResponse): boolean {
+  return detail.identity === "archived" && detail.collections === undefined && !detail.collectionPage && !detail.unchanged;
+}
+
 export type NavigationQueueProjectionRequest = {
   protocol: typeof NAVIGATION_QUERY_PROTOCOL_VERSION;
   ref: NavigationIdentity;

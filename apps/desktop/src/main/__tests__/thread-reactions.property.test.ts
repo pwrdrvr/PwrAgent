@@ -8,6 +8,7 @@ import { PwrAgentFederatedThreadInspectionError } from "../agent-tools/pwragent-
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import { getDesktopAppServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
+import { detailReadKey } from "../app-server/detail-admission";
 import { getDesktopNavigationQueryPool, resetDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { createFederatedThreadReactionsHandler } from "../federation/federated-thread-reactions-service";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
@@ -376,6 +377,38 @@ describe("thread reactions model-based and scaling invariants", () => {
     }
   });
 
+  it("requires authoritative reaction state before reading or changing an archived thread", async () => {
+    const target = { scope: "remote", instanceId: "peer-1" } as const;
+    const thread = makeThreadSummary("archived");
+    const request = { backend: "codex", threadId: thread.id, instanceId: target.instanceId, dryRun: false } as const;
+    const link = {
+      protocol: 2, revision: "link", identity: "archived", readiness: "ready",
+      ref: { backend: request.backend, threadId: thread.id, ownerInstanceId: target.instanceId },
+      thread: { ...thread, inbox: { inInbox: false } },
+    } as const;
+    const setThreadReaction = vi.fn(async () => ({ reactions: [] }));
+    const runtime = {
+      connectedPeerTargets: () => [{ target, label: "Peer", capabilities: ["thread_navigation", "thread_detail"] }],
+      remoteBackend: () => ({
+        resolveThread: async () => ({}), lookupArchivedThreads: async () => ({ threads: [thread] }), setThreadReaction,
+      }),
+      remoteNavigationSelectedDetail: vi.fn(async (): Promise<NavigationSelectedDetailResponse> => link),
+    };
+    const handler = createFederatedThreadReactionsHandler({ runtime: () => runtime as never });
+    const remove = { ...request, mutation: { action: "remove" as const, emojis: ["👀"] } };
+    await expect(handler(request)).rejects.toMatchObject({ code: "peer_unavailable" });
+    await expect(handler(remove)).rejects.toMatchObject({ code: "peer_unavailable" });
+    await expect(handler({ ...request, mutation: { action: "add", emojis: ["🚀"] } }))
+      .rejects.toMatchObject({ code: "peer_unavailable" });
+    expect(setThreadReaction).not.toHaveBeenCalled();
+    runtime.remoteNavigationSelectedDetail.mockResolvedValue({
+      ...link, revision: "full", collections: [], thread: { ...link.thread, reactions: ["👀"] },
+    });
+    await expect(handler(request)).resolves.toMatchObject({ reactions: ["👀"] });
+    await expect(handler(remove)).resolves.toMatchObject({ changed: true, reactions: [] });
+    expect(setThreadReaction).toHaveBeenCalledOnce();
+  });
+
   // Pinned counterexample: an in-flight detail read that started before a remote reaction mutation
   // finished must be invalidated so a follow-up manage_thread_reactions read starts a fresh read
   // instead of coalescing onto the stale in-flight read.
@@ -430,9 +463,7 @@ describe("thread reactions model-based and scaling invariants", () => {
                 kind: "detail",
                 consumerId: "renderer-sidebar",
                 owner: peerTarget,
-                ref,
-                identity: JSON.stringify([ref.backend, ref.threadId]),
-                operation: JSON.stringify([null, false, false]),
+                ...detailReadKey({ protocol: 2, ref, federationTarget: peerTarget }),
                 load: async () => await runtime.remoteNavigationSelectedDetail(),
               });
               await new Promise<void>((resolve) => setImmediate(resolve));

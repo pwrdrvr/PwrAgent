@@ -2,13 +2,25 @@ import { expect, it, vi } from "vitest";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { FEDERATION_PROTOCOL_VERSION } from "@pwragent/shared/contracts/federation";
 import * as registry from "../app-server/backend-registry";
+import { detailReadKey } from "../app-server/detail-admission";
 import { NavigationDetailService } from "../app-server/navigation-detail-service";
+import { NavigationQueryError } from "../app-server/navigation-query-store";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { registerNavigationBackendHandlers } from "../federation/federation-navigation-handlers";
 import { legacyClient, network } from "./helpers/pwf3-desktop-network";
 
 const request = { protocol: 2, ref: { backend: "codex", threadId: "same" } } as const;
 const page = { ...request, identity: "unresolved", readiness: "ready", revision: "r" } as const;
+
+it("keeps each collection and cursor distinct in the pooled operation", () => {
+  const keys = new Set([detailReadKey(request).operation]);
+  for (const name of ["subAgents", "worktreeSnapshots"] as const) {
+    for (const cursor of [undefined, "next"]) {
+      keys.add(detailReadKey({ ...request, collection: { name, cursor } }).operation);
+    }
+  }
+  expect(keys.size).toBe(5);
+});
 
 it.each([false, true])("does not retry a detail refusal as an archive lookup (gateway %s)", async routed => {
   const graph = await network(routed);
@@ -46,6 +58,36 @@ it("separates replacement connections while pooling identical legacy detail read
   resume.resolve();
   expect(await stale).toMatchObject({ status: "rejected" });
   for (const result of await Promise.all(fresh)) expect(result).toMatchObject({ status: "handled" });
+  expect(load).toHaveBeenCalledTimes(2);
+});
+
+it.each([false, true])("isolates missing collection names from concurrent configuration reads (malformed first %s)", async malformedFirst => {
+  const graph = await network(false);
+  const { router, capabilities } = legacyClient(graph, false);
+  vi.spyOn(registry, "getDesktopBackendRegistry").mockReturnValue(graph.owner.desktop.registry as registry.DesktopBackendRegistry);
+  capabilities.push("thread_detail");
+  registerNavigationBackendHandlers({ router, backend: new DesktopFederationRuntime().localBackend() });
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const load = vi.spyOn(NavigationDetailService.prototype, "readSelectedDetail").mockImplementation(async input => {
+    started.resolve();
+    await resume.promise;
+    if (input.collection) throw new NavigationQueryError("navigation_invalid_request", "Unknown selected-detail collection.");
+    return page;
+  });
+  const read = (malformed: boolean) => router.routeEnvelope({ sourcePeerId: "viewer", envelope: {
+    kind: "request", id: malformed ? "bad" : "good", protocolVersion: FEDERATION_PROTOCOL_VERSION, createdAt: Date.now(),
+    sourceInstanceId: "viewer", targetInstanceId: "owner", method: "backend.getNavigationSelectedDetail",
+    params: malformed ? { ...request, collection: {} } : request,
+  } });
+  const first = read(malformedFirst);
+  await started.promise;
+  const second = read(!malformedFirst);
+  await new Promise(resolve => setImmediate(resolve));
+  resume.resolve();
+  const [bad, good] = await Promise.all(malformedFirst ? [first, second] : [second, first]);
+  expect(bad).toMatchObject({ status: "rejected", cause: { code: "navigation_invalid_request" } });
+  expect(good).toMatchObject({ status: "handled", response: { result: page } });
   expect(load).toHaveBeenCalledTimes(2);
 });
 

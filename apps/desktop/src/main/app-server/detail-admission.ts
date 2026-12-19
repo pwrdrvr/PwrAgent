@@ -19,6 +19,7 @@ export function detailReadKey(request: NavigationSelectedDetailRequest, connecti
   return {
     ref, identity: JSON.stringify([ref.backend, ref.threadId, connectionId]),
     detailResource: collection?.name === "stackLayers" ? "stackLayers" as const : undefined,
-    operation: JSON.stringify([git, operation, collection?.name, collection?.cursor, inline]),
+    // An unnamed collection must reach validation, never share a configuration read.
+    operation: JSON.stringify([git, operation, collection ? [collection.name, collection.cursor] : null, inline]),
   };
 }

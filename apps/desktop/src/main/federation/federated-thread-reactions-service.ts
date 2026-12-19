@@ -1,6 +1,6 @@
 import { detailReadKey } from "../app-server/detail-admission";
 import { randomUUID } from "node:crypto";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { isArchivedLinkDetail, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import {
   applyThreadReactionMutation,
   diffThreadReactionsForRemoteSync,
@@ -106,7 +106,7 @@ export function createFederatedThreadReactionsHandler(
       if (detail.identity === "deleted") {
         return undefined;
       }
-      if ((detail.identity !== "present" && detail.identity !== "archived") || !detail.thread) {
+      if ((detail.identity !== "present" && detail.identity !== "archived") || !detail.thread || isArchivedLinkDetail(detail)) {
         throw new PwrAgentFederatedThreadInspectionError(
           "peer_unavailable",
           `Federation instance ${match.peer.label} did not return reaction state for thread ${request.threadId}.`,
