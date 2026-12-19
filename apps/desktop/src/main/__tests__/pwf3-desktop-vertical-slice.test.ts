@@ -868,3 +868,42 @@ it.each([1, 5, 20])("merges summaries for one verified phone across %i encrypted
   if (process.env.MBT_RUNS) console.info("Connect page evidence", { count, bytes, reads: index.mock.calls.length + local.mock.calls.length });
   reads.closed(phone);
 });
+
+it("reports partial coverage when an encrypted owner read outlives the gateway deadline", async () => {
+  const gateway = await endpoint("gateway");
+  const owner = await endpoint("owner");
+  gateway.grants.push("gateway_relay");
+  owner.grants.push("gateway_relay");
+  await connect(gateway, owner);
+  const phone = await phoneIngress(gateway, true);
+  gateway.connectBridge.phone(phone);
+  const sends = vi.spyOn(phone, "send");
+  const started = Promise.withResolvers<void>();
+  const delayed = Promise.withResolvers<NavigationQueryIndex>();
+  index.mockImplementationOnce(() => {
+    started.resolve();
+    return delayed.promise;
+  });
+  const reads = new ConnectReads({
+    canonicalReview: async () => undefined, index: async () => ({ directories: [], threads: [] }),
+    read: async () => ({}), gateway: { local: () => "gateway", owners: active => gateway.connectBridge.summaryOwners(active) },
+  });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const params = tuple(Id.THREAD_LIST, tuple("gateway", "summary"), undefined, 50);
+    const payload = encodeCbor(tuple("collection.read", 10000, params));
+    const request = reads.handle({ lane: 2, streamId: 1, frameType: 1, flags: 0, payload }, phone.signal, phone);
+    await started.promise;
+    await vi.advanceTimersByTimeAsync(4500);
+    await request;
+    const reply = sends.mock.calls.at(-1)![0];
+    expect(reply.frameType).toBe(2);
+    expect(decodeCollectionResponse(reply.payload.subarray(2))).toMatchObject({
+      ok: true, value: { items: [], metadata: tuple([tuple("gateway", "catching-up")], 90) },
+    });
+  } finally {
+    delayed.resolve({ directories: [], threads: [] });
+    reads.closed(phone);
+    vi.useRealTimers();
+  }
+});

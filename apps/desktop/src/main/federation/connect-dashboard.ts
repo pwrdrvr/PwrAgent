@@ -90,10 +90,10 @@ export class ConnectDashboard {
         const id = ids[i]!;
         const cursor = prior?.positions.get(id)?.cursor;
         try {
-          results.set(id, id === local ? await this.local(phone, cursor, signal)
+          results.set(id, id === local ? await this.local(phone, cursor, upstream)
             : await owners.get(id)!(phone, 50, cursor, upstream));
         } catch {
-          results.set(id, failure(E.ERR_INTERNAL));
+          results.set(id, failure(deadline.signal.aborted ? E.ERR_DEADLINE_EXCEEDED : E.ERR_INTERNAL));
         }
       }
     };
@@ -165,6 +165,7 @@ export class ConnectDashboard {
     const items = rows.slice(0, Math.min(safe, limit)).map(item => tuple(item.owner, item.row));
     let page!: Page;
     const token = randomBytes(32);
+    const metadata = tuple(coverage, 90);
     const encoded = encodeCollectionPage(items, count => {
       items.length = count;
       for (const { owner } of rows.slice(0, count)) positions.get(owner)!.offset++;
@@ -181,12 +182,12 @@ export class ConnectDashboard {
       const range = createHash("sha256").update(rev);
       for (const { owner, backend, id } of rows.slice(0, count)) range.update(encodeCbor([owner, backend, id]));
       page = {
-        kind: "Page", items, metadata: tuple(coverage, 90), collection_rev: rev,
+        kind: "Page", items, metadata, collection_rev: rev,
         resume_epoch: rev.readBigUInt64BE(), resume_seq: 0n, range_rev: range.digest(),
         baseline_token: randomBytes(16), next_cursor: more ? token : undefined,
       };
       return page;
-    }, limit);
+    }, limit, metadata);
     if (!encoded.ok) return encoded;
     this.close(phone);
     if (page.next_cursor) {

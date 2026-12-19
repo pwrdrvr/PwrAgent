@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { Pwf3CollectionId as Id, WireErrorCode as E, type CollectionResponse, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_HEADER_BYTES, Pwf3CollectionId as Id, WireErrorCode as E, type CollectionResponse, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { decodeCollectionResponse } from "@pwragent/federation/pwf3/budget-encoder";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
@@ -15,18 +16,18 @@ function page(times: number[], next?: Uint8Array): Result {
   } };
 }
 
-function fixture() {
+function fixture(localId = "gateway") {
   vi.useFakeTimers();
   const phone = {
     authenticatedConnectIngress: true, peerRole: 1, profiles: new Map([[1, 3], [13, 2]]),
     receiveScopes: 7n, refresh() {},
   };
-  const local = vi.fn(async () => page([5, 2]));
+  const local = vi.fn(async (_phone: Session, _cursor: Uint8Array | undefined, _signal: AbortSignal) => page([5, 2]));
   const peers = new Map<string, (session: Session, n: number, cursor: Uint8Array | undefined, signal: AbortSignal) => Promise<Result>>();
-  const dashboard = new ConnectDashboard({ local: () => "gateway", owners: () => new Map(peers) }, local);
+  const dashboard = new ConnectDashboard({ local: () => localId, owners: () => new Map(peers) }, local);
   const capture = vi.fn();
   const signal = new AbortController().signal;
-  const read = (cursor?: Uint8Array) => dashboard.read(phone as unknown as Session,
+  const read = (cursor?: Uint8Array, active = phone) => dashboard.read(active as unknown as Session,
     { collection_id: Id.THREAD_LIST, scope_params: tuple("gateway", "summary"), page_limit: 2, cursor }, signal, capture);
   return { phone, local, peers, capture, read };
 }
@@ -123,4 +124,28 @@ it("shares one deadline across stalled owner waves and keeps the local page", as
   expect(await Promise.race([result, Promise.resolve("unsettled")])).toMatchObject({
     ok: true, value: { metadata: tuple([tuple("gateway", "catching-up")], 90) },
   });
+});
+
+it("bounds a stalled local read and releases the gateway for another phone", async () => {
+  const { read, local, phone } = fixture();
+  local.mockImplementationOnce((_phone, _cursor, signal) => new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  }));
+  const pending = read();
+  await vi.advanceTimersByTimeAsync(4500);
+  expect(await Promise.race([pending, Promise.resolve("unsettled")])).toEqual(failure(E.ERR_DEADLINE_EXCEEDED));
+  expect(await read(undefined, { ...phone })).toMatchObject({ ok: true });
+  expect(local).toHaveBeenCalledTimes(2);
+});
+
+it("fits all 32 coverage entries at the 128-byte federation identity limit", async () => {
+  const ids = Array.from({ length: 32 }, (_, i) => "é".repeat(63) + String(i).padStart(2, "0"));
+  const { read, local, peers, capture } = fixture(ids[0]);
+  local.mockResolvedValue(page([]));
+  for (const id of ids.slice(1)) peers.set(id, async () => page([]));
+  const metadata = tuple(ids.map(id => tuple(id, "included")), 90);
+  expect(await read()).toMatchObject({ ok: true, value: { items: [], metadata } });
+  const bytes = capture.mock.calls[0][0];
+  expect(bytes.length + PWF3_HEADER_BYTES + 2).toBeLessThanOrEqual(256 * 1024);
+  expect(decodeCollectionResponse(bytes)).toMatchObject({ ok: true, value: { items: [], metadata } });
 });

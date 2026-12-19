@@ -106,7 +106,7 @@ export class Pwf3NavigationBridge {
       // Re-reading all on-disk pins per peer would make each page quadratic.
       return phone.authenticatedConnectIngress && phone.peerRole === Pwf3PeerRole.client
         && (phone.profiles?.get(Profile.NAVIGATION) ?? 0) >= 3 && (phone.profiles?.get(Profile.CONNECT) ?? 0) >= 2
-        && (phone.receiveScopes & 3n) === 3n && !link.signal.aborted && !signal.aborted
+        && (phone.receiveScopes & 3n) === 3n && !link.signal.aborted
         && (link.receiveScopes & link.peerReceiveScopes & 3n) === 3n && ((this.connectGrant?.() ?? 0) & 3) === 3;
     };
     if (!allowed() || !phone.peer || !link.peer) return failure(WireErrorCode.ERR_SCOPE_DENIED);
@@ -115,7 +115,10 @@ export class Pwf3NavigationBridge {
       collection_id: Id.THREAD_LIST, scope_params: tuple("connect-owner", "summary", link.peer, device),
       page_limit: limit, cursor,
     }, 5000, AbortSignal.any([signal, phone.signal]));
-    return allowed() ? result : failure(WireErrorCode.ERR_SCOPE_DENIED);
+    // A cancelled upstream read leaves coverage incomplete. Only a lost
+    // grant may turn the result into an authorization refusal.
+    if (!allowed()) return failure(WireErrorCode.ERR_SCOPE_DENIED);
+    return result.ok && signal.aborted ? failure(WireErrorCode.ERR_CANCELLED) : result;
   }
 
   describe(request: DescribeRequest, budget: number, signal: AbortSignal, route?: CollectionRoute) {

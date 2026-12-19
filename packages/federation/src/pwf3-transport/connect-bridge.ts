@@ -1,4 +1,6 @@
-import { Pwf3FrameType, Pwf3ProfileId, type Pwf3IpcResult, type CollectionResponse } from "@pwragent/shared/contracts/pwf3";
+import {
+  Pwf3CoreFeature, Pwf3FrameType, Pwf3PeerRole, Pwf3ProfileId, type Pwf3IpcResult, type CollectionResponse,
+} from "@pwragent/shared/contracts/pwf3";
 import type { Pwf3Frame } from "../pwf3/codec";
 import { assemble, pack, unpackPacket, writeRecord, type Offer, type Packet } from "./connect-channel";
 import { Session, type Options } from "./session";
@@ -78,8 +80,12 @@ export class ConnectBridge {
     const owners = new Map<string, SummaryReader>();
     if (!phone.authenticatedConnectIngress || ![...this.phones].some(link => link.session === phone)) return;
     for (const link of this.peers) {
-      const id = link.session.peer;
-      if (!id || !link.summaries || (link.grant() & 3) !== 3) continue;
+      const { peer: id, profiles, features, role, peerRole } = link.session;
+      if (!id || !link.summaries || (profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 2
+        || !profiles?.get(Pwf3ProfileId.NAVIGATION) || !(features & Pwf3CoreFeature.CORE_NATIVE)
+        || (role !== Pwf3PeerRole.gateway && role !== Pwf3PeerRole.dual)
+        || (peerRole !== Pwf3PeerRole.owner && peerRole !== Pwf3PeerRole.dual)
+        || (link.grant() & 3) !== 3) continue;
       if (owners.has(id) || owners.size >= 31) return;
       owners.set(id, link.summaries);
     }
