@@ -1,7 +1,6 @@
 import { Pwf3Engine } from "./pwf3-thread-engine";
-import { assertPortableTurnInput } from "@pwragent/owner-core/owner-capabilities";
+import { assertPortableTurnInput, createOwnerThreadCommands } from "@pwragent/owner-core/owner-capabilities";
 import type { TurnEngine } from "./federation-coordinator";
-import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { FederationCoordinator, type FederationProtocolEngine } from "./federation-coordinator";
 import { singleFlightRpcKey, LegacyV2Engine, legacyTurnContext, registerLegacyThreads, type EnvelopeAuthority } from "./legacy-thread-engine";
 import type { CommandTag, Dispatch, DomainRead, Lookup, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
@@ -1525,7 +1524,7 @@ export const REMOTE_PROJECT_METHODS = {
 
 export function registerFederationBackendHandlers(params: {
   historyPaging?: "entry" | "provider";
-  ownerHost?: () => ReturnType<typeof ownerCapabilities>;
+  ownerHost?: () => ReturnType<typeof createOwnerThreadCommands>;
   envelopeAuthority?: EnvelopeAuthority;
   detailAuthority?: DetailAuthority;
   sidebarAuthority?: (request: FederationRequestEnvelope, peer: string) => (() => boolean) | undefined;
@@ -1570,7 +1569,9 @@ export function registerFederationBackendHandlers(params: {
       // Bookkeeping for a later mount must never fail the accepted input.
     }
   };
-  const turns = () => (params.ownerHost?.() ?? ownerCapabilities(params.backend)).turns;
+  let standalone: ReturnType<typeof createOwnerThreadCommands> | undefined;
+  const ownerHost = params.ownerHost ?? (() => standalone ??= createOwnerThreadCommands(params.backend));
+  const turns = () => ownerHost().turns;
   if (params.durableTurnRequests) {
     const service = params.durableTurnRequests;
     params.router.registerHandler(FEDERATION_BACKEND_METHODS.submitTurnRequest, async (envelope, peer) => {
@@ -2877,7 +2878,7 @@ export function registerFederationBackendHandlers(params: {
       },
     );
   }
-  registerLegacyThreads(params.router, params.ownerHost ?? (() => ownerCapabilities(params.backend)), params.envelopeAuthority);
+  registerLegacyThreads(params.router, ownerHost, params.envelopeAuthority);
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.applicationWorkspaceExists,
     async (envelope) => await params.backend.applicationWorkspaceExists((envelope.params as { targetPath: string }).targetPath),

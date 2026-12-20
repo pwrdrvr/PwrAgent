@@ -138,7 +138,7 @@ export function legacyTurnContext(params: { router: FederationRouter; envelopeAu
   };
 }
 
-export function registerLegacyThreads(router: FederationRouter, host: () => OwnerCapabilitiesHost, authority?: EnvelopeAuthority) {
+export function registerLegacyThreads(router: FederationRouter, host: () => Pick<OwnerCapabilitiesHost, "threads">, authority?: EnvelopeAuthority) {
   router.registerHandler(FEDERATION_BACKEND_METHODS.renameThread, async (request, peer) => {
     const connection = peer && router.getConnection(peer);
     if (!peer || !connection) throw new Error("Missing rename connection");

@@ -295,9 +295,23 @@ export interface OwnerCapabilitiesHost {
   readonly threads: OwnerThreadService;
 }
 
-export function createOwnerCapabilitiesHost(port: {
+interface ThreadCommandPort {
   renameThread(request: RenameThread): Promise<RenameThreadResponse>;
-} & Partial<TranscriptSource>, navigation: OwnerNavigationService, history: OwnerHistory): OwnerCapabilitiesHost {
+}
+
+export function createOwnerCapabilitiesHost(port: ThreadCommandPort & Partial<TranscriptSource>,
+  navigation: OwnerNavigationService, history: OwnerHistory): OwnerCapabilitiesHost {
+  return {
+    navigation,
+    history,
+    directory: new OwnerDirectory(),
+    transcripts: new OwnerTranscripts(port.onEvent ? { onEvent: listener => port.onEvent!(listener) } : undefined),
+    ...createOwnerThreadCommands(port),
+  };
+}
+
+// Standalone bridge hosts can bind the same commands without loading desktop navigation.
+export function createOwnerThreadCommands(port: ThreadCommandPort): Pick<OwnerCapabilitiesHost, "threads" | "turns"> {
   function authorizeRename(context: OwnerOperationContext, target: Thread) {
     context.signal?.throwIfAborted();
     if (context.deadlineAt !== undefined && context.deadlineAt <= Date.now()) {
@@ -312,10 +326,6 @@ export function createOwnerCapabilitiesHost(port: {
   }
 
   return {
-    navigation,
-    history,
-    directory: new OwnerDirectory(),
-    transcripts: new OwnerTranscripts(port.onEvent ? { onEvent: listener => port.onEvent!(listener) } : undefined),
     turns: new OwnerTurns(),
     threads: {
       authorizeRename,
