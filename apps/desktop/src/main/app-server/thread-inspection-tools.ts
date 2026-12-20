@@ -5,6 +5,7 @@ import type { RegistryHostPorts } from "./registry-host-ports";
 import { randomUUID } from "node:crypto";
 import { parseManageThreadReactionsToolArgs } from "@pwragent/agent-tools/pwragent-thread-reaction-tools";
 import { MAX_THREAD_REACTIONS } from "@pwragent/shared/thread-reactions";
+import { truncateThreadDependencyTitle } from "@pwragent/shared/contracts/thread-dependencies";
 import { threadArchiveRefusalText } from "@pwragent/shared/contracts/thread-settle";
 import type { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
 import {
@@ -1044,7 +1045,9 @@ export class ThreadInspectionTools {
       try {
         const wanted = new Set(missing.filter((condition) => condition.backend === backend).map((condition) => condition.threadId));
         for (const thread of await this.host().listThreads({ backend, archived: false, callerReason: "thread-dependency-titles" })) {
-          if (wanted.has(thread.id) && thread.title.trim()) titles.set(JSON.stringify([backend, thread.id]), thread.title.trim().slice(0, 200));
+          if (!wanted.has(thread.id)) continue;
+          const title = truncateThreadDependencyTitle(thread.title.trim());
+          if (title) titles.set(JSON.stringify([backend, thread.id]), title);
         }
       } catch {
         // Titles are display-only; registration validates the thread itself.

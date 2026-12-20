@@ -11,7 +11,7 @@ import {
   type StarMapCardMenuAction,
 } from "./StarMapCardMenu";
 import { ThreadMetaChips } from "../navigation/ThreadMetaChips";
-import { needsRepoPrefix } from "../navigation/ThreadRow";
+import { createRepoPrefixMatcher } from "../pr-status/thread-pr-repository";
 import {
   getThreadRowStatus,
   isThreadRemoteWorkHere,
@@ -352,20 +352,23 @@ const StarMapThreadCardContent = memo(function StarMapThreadCardContent(
                 : 1,
             }}
           />
-          {visiblePullRequests(thread.prs, props.cardFields).filter((pr) => !stackHoldForPr(thread, pr)).map((pr) => (
-            // The sidebar row's chip: its watch, stack tag, and enterable
-            // card with Copy URL and merge. The card opens beside the chip,
-            // not beside a sidebar, and portals out of the map's DOM; it
-            // stops its own presses, and the map leaves its Escape alone.
-            <ThreadRowPrChip
-              key={`${pr.org}/${pr.repo}#${pr.number}`}
-              thread={thread}
-              pr={pr}
-              showRepoPrefix={needsRepoPrefix(thread, pr, thread.prs ?? [])}
-              cardPlacement="inline"
-              onOpen={openPullRequestInBrowser}
-            />
-          ))}
+          {(() => {
+            const matchesRepoPrefix = createRepoPrefixMatcher(thread, thread.prs ?? []);
+            return visiblePullRequests(thread.prs, props.cardFields).filter((pr) => !stackHoldForPr(thread, pr)).map((pr) => (
+              // The sidebar row's chip: its watch, stack tag, and enterable
+              // card with Copy URL and merge. The card opens beside the chip,
+              // not beside a sidebar, and portals out of the map's DOM; it
+              // stops its own presses, and the map leaves its Escape alone.
+              <ThreadRowPrChip
+                key={`${pr.org}/${pr.repo}#${pr.number}`}
+                thread={thread}
+                pr={pr}
+                showRepoPrefix={matchesRepoPrefix(pr)}
+                cardPlacement="inline"
+                onOpen={openPullRequestInBrowser}
+              />
+            ));
+          })()}
         </span>
       </div>
     </div>

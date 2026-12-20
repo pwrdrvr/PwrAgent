@@ -1,3 +1,4 @@
+import { transcriptCommit, transcriptRecording } from "../../lib/transcript-metrics";
 import type { VisibleTranscriptPagination } from "./useTranscriptWindow";
 import { TranscriptResourceProvider } from "../resources/transcript-resource-context";
 import {
@@ -623,6 +624,7 @@ function localTranscriptSourceLabel(backend: AppServerBackendKind): string {
 }
 
 export function TranscriptList(props: TranscriptListProps) {
+  const renderStart = transcriptRecording ? performance.now() : undefined;
   const localInstanceId = useThreadLinkLocalInstanceId();
   const pendingLinkSource = useMemo(
     () => pendingEntryLinkSource(props.threadLinkSource, localInstanceId),
@@ -972,7 +974,10 @@ export function TranscriptList(props: TranscriptListProps) {
     }
     return { entries: props.entries, anchored, totalTurns, reviewTurnIds, turnStartedAt, replyPairs };
   }, [props.entries, replayOnly]);
-  useLayoutEffect(() => { replayRef.current = replay; }, [replay]);
+  useLayoutEffect(() => {
+    replayRef.current = replay;
+    if (renderStart !== undefined) transcriptCommit(renderStart);
+  });
 
   const transcriptEntries = useMemo(() => {
     if (replayOnly && replay.anchored) {

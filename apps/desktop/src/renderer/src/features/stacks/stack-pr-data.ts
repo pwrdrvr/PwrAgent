@@ -1,10 +1,18 @@
-import { buildThreadIdentityKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import {
+  buildPullRequestStatusKey,
+  buildThreadIdentityKey,
+  type NavigationThreadSummary,
+  type PrSummary,
+} from "@pwragent/shared/contracts/navigation";
+import { selectLeadPullRequest } from "@pwragent/shared/pull-request-rollup";
 import { describeStackAutomationBlock } from "@pwragent/shared/stacks/stack-automation";
 import { compactStackMembership, readCompactStackMemberships, type CompactStackMembership, type StackLayer, type StackLayerHealth, type StackSummary } from "@pwragent/shared/stacks/stack-status";
 import { federationTargetsEqual } from "../../lib/federated-thread-events";
 import { prPhaseLabel, resolveLifecycleState } from "../pr-status/pr-chip-state";
 
 export const stackRepository = (pr: PrSummary) => `${pr.provider}:${pr.org}/${pr.repo}`.toLowerCase();
+
+export const stackPrIdentity = (pr: PrSummary) => `${stackRepository(pr)}#${pr.number}`;
 
 type StackPullRequestSnapshot = NonNullable<StackLayer["pullRequest"]>;
 
@@ -24,7 +32,62 @@ export function stackMembershipForPr(thread: NavigationThreadSummary, pr: PrSumm
 }
 
 export function stackHoldForPr(thread: NavigationThreadSummary, pr: PrSummary) {
-  return stackMembershipForPr(thread, pr)?.heldBy;
+  return resolveLifecycleState(pr) === "open" ? stackMembershipForPr(thread, pr)?.heldBy : undefined;
+}
+
+/**
+ * Indexes held stack memberships once so multi-PR callers stay O(P + M)
+ * instead of rescanning `readCompactStackMemberships` per PR.
+ */
+export function collectHeldStackPrKeys(
+  thread?: NavigationThreadSummary,
+  stacks?: readonly StackSummary[],
+): ReadonlySet<string> | undefined {
+  let held: Set<string> | undefined;
+  if (thread) {
+    for (const member of readCompactStackMemberships(thread)) {
+      if (!member.heldBy || !member.repository || !member.number) continue;
+      if (!held) held = new Set();
+      held.add(`${member.repository}#${member.number}`);
+    }
+  }
+  if (stacks) {
+    for (const stack of stacks) {
+      const repo = stack.repository.toLowerCase();
+      for (const layer of stack.layers) {
+        if (!layer.heldBy || !layer.pullRequest?.number) continue;
+        if (!held) held = new Set();
+        held.add(`${repo}#${layer.pullRequest.number}`);
+      }
+    }
+  }
+  return held;
+}
+
+export function resolveThreadLeadPr(
+  thread: NavigationThreadSummary,
+  heldPrKeys: ReadonlySet<string> | undefined = collectHeldStackPrKeys(thread),
+): PrSummary | undefined {
+  const attachedPrs = thread.prs ?? [];
+  if (attachedPrs.length === 0) return undefined;
+  const ownerLead = thread.stackLeadPrKey
+    ? attachedPrs.find((pr) => buildPullRequestStatusKey(pr) === thread.stackLeadPrKey)
+    : undefined;
+  // A stale or older-peer stackLeadPrKey must not pick a terminal PR while an
+  // open PR is attached.
+  if (
+    ownerLead
+    && (resolveLifecycleState(ownerLead) === "open"
+      || !attachedPrs.some((pr) => resolveLifecycleState(pr) === "open"))
+  ) {
+    return ownerLead;
+  }
+  return selectLeadPullRequest(
+    attachedPrs,
+    heldPrKeys
+      ? (pr) => resolveLifecycleState(pr) === "open" && heldPrKeys.has(stackPrIdentity(pr))
+      : undefined,
+  );
 }
 
 export function showsStackTag(member: CompactStackMembership, pr: PrSummary, thread: NavigationThreadSummary) {

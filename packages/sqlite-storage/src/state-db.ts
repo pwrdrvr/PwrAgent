@@ -1,3 +1,5 @@
+import { SETUP_PROPOSAL_SCHEMA } from "./setup-proposal-store";
+import { SETUP_BOOTSTRAP_SCHEMA } from "./setup-bootstrap-store";
 import { ASSIGNED_AGENT_SCHEMA, TASK_HANDOFF_SCHEMA } from "./assigned-agent-store";
 import { AUTOMATION_SAVINGS_SCHEMA, expireSavingsSql } from "./automation-savings-store";
 import { savingsWindowStart } from "@pwragent/owner-core/automation-savings-ledger";
@@ -2506,17 +2508,8 @@ export class StateDb {
       applySchema();
     }
 
-    // Dev-only write accounting, attached only after schema setup so the
-    // report ranks steady-state writes. Creating a database still commits
-    // once, and an upgrade once per version, which on a suite that opens a
-    // temp db per test would otherwise skew the signal toward whichever file
-    // opened the most databases. Off unless
-    // PWRAGENT_DEV_SQLITE_WRITE_METRICS is set, and
-    // `rejectDevOnlyEnvVarsInProduction` clears that variable on packaged
-    // builds before anything reads it, so a shipped app never patches its db.
-    if (isSqliteWriteMetricsEnabled()) {
-      attachSqliteWriteMetrics({ db, dbPath });
-    }
+    // Runtime telemetry can be enabled after open. WAL sampling stays dev-only.
+    attachSqliteWriteMetrics({ db, dbPath, budgets: isSqliteWriteMetricsEnabled() });
     return new StateDb(db);
   }
 
@@ -3409,6 +3402,8 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     }
     db.exec("CREATE INDEX IF NOT EXISTS workflow_event_cooldown ON workflow_event_claims(scope, slug, rule_key, at)");
     db.exec(ASSIGNED_AGENT_SCHEMA);
+    db.exec(SETUP_PROPOSAL_SCHEMA);
+    db.exec(SETUP_BOOTSTRAP_SCHEMA);
     if (tableExists(db, "threads") && !tableColumnExists(db, "task_handoffs", "parent_turn")) {
       db.exec(TASK_HANDOFF_SCHEMA);
     }

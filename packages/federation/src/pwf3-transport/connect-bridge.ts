@@ -1,4 +1,6 @@
-import { Pwf3FrameType, Pwf3ProfileId } from "@pwragent/shared/contracts/pwf3";
+import {
+  Pwf3CoreFeature, Pwf3FrameType, Pwf3PeerRole, Pwf3ProfileId, type Pwf3IpcResult, type CollectionResponse,
+} from "@pwragent/shared/contracts/pwf3";
 import type { Pwf3Frame } from "../pwf3/codec";
 import { assemble, pack, unpackPacket, writeRecord, type Offer, type Packet } from "./connect-channel";
 import { Session, type Options } from "./session";
@@ -8,7 +10,12 @@ type Local = {
   owner: Options;
   forward(peer: string): boolean;
 };
+type SummaryReader = ((phone: Session, limit: number, cursor: Uint8Array | undefined,
+  signal: AbortSignal, knownRev?: Uint8Array) => Promise<Pwf3IpcResult<CollectionResponse>>)
+  & { readonly supportsKnownRev?: boolean };
+
 type Link = {
+  summaries?: SummaryReader;
   session: Session;
   grant(): number;
   offered?: Offer;
@@ -45,6 +52,17 @@ function end(circuit: Circuit) {
 // One instance per desktop runtime. Only a phone ingress can request
 // forwarding. A peer can terminate a circuit locally but never transit it.
 export class ConnectBridge {
+  private readonly summaryListeners = new Set<() => void>();
+
+  onSummaryPolicyChanged(listener: () => void) {
+    this.summaryListeners.add(listener);
+    return () => { this.summaryListeners.delete(listener); };
+  }
+
+  private checkSummaries() {
+    for (const listener of this.summaryListeners) listener();
+  }
+
   private peers = new Set<Link>();
   private phones = new Set<Link>();
   private local?: Local;
@@ -64,19 +82,56 @@ export class ConnectBridge {
     this.bind(session, this.phones, () => this.local?.forward(session.peer!) ? Number(session.receiveScopes & 7n) : 0);
   };
 
-  peer(session: Session, policy: () => number) {
-    this.bind(session, this.peers, () => policy() & Number(session.receiveScopes & session.peerReceiveScopes & 7n));
+  peer(session: Session, policy: () => number, summaries?: SummaryReader) {
+    // Bind once per link. The same callback can serve peers with different
+    // profiles, and discovery must preserve reader identity across refreshes.
+    const reader = summaries && Object.assign((...args: Parameters<SummaryReader>) => summaries(...args), {
+      supportsKnownRev: (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) >= 3,
+    });
+    this.bind(session, this.peers, () => policy() & Number(session.receiveScopes & session.peerReceiveScopes & 7n), reader);
   }
 
-  private bind(session: Session, links: Set<Link>, policy: () => number) {
+  // Federation summaries use the authenticated peer link. Private offers
+  // and the forwarding flag are exclusively for opaque Lane 4 circuits.
+  summaryOwners(phone: Session) {
+    if (!phone.authenticatedConnectIngress || ![...this.phones].some(link => link.session === phone)) return;
+    return this.summaryLinks();
+  }
+
+  // A detached phone has no authority to discover readers or perform a
+  // read. It may retain its epoch only while the original links still match.
+  retainsSummaryOwners(previous: ReadonlyMap<string, SummaryReader>) {
+    const current = this.summaryLinks();
+    if (!current || current.size !== previous.size) return false;
+    for (const [id, read] of previous) if (current.get(id) !== read) return false;
+    return true;
+  }
+
+  private summaryLinks() {
+    const owners = new Map<string, SummaryReader>();
+    for (const link of this.peers) {
+      const { peer: id, profiles, features, role, peerRole } = link.session;
+      if (!id || !link.summaries || (profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 2
+        || !profiles?.get(Pwf3ProfileId.NAVIGATION) || !(features & Pwf3CoreFeature.CORE_NATIVE)
+        || (role !== Pwf3PeerRole.gateway && role !== Pwf3PeerRole.dual)
+        || (peerRole !== Pwf3PeerRole.owner && peerRole !== Pwf3PeerRole.dual)
+        || (link.grant() & 3) !== 3) continue;
+      if (owners.has(id) || owners.size >= 31) return;
+      owners.set(id, link.summaries);
+    }
+    return owners;
+  }
+
+  private bind(session: Session, links: Set<Link>, policy: () => number, summaries?: SummaryReader) {
     if (!session.profiles?.has(Pwf3ProfileId.CONNECT) || session.signal.aborted) return;
     const link: Link = {
-      session, next: 0, received: 0, incoming: new Map(), outgoing: new Map(),
+      session, summaries, next: 0, received: 0, incoming: new Map(), outgoing: new Map(),
       grant: () => session.signal.aborted ? 0 : policy(),
     };
     links.add(link);
     session.signal.addEventListener("abort", () => {
       links.delete(link);
+      if (summaries) this.checkSummaries();
       for (const circuit of link.outgoing.values()) end(circuit);
       for (const entry of link.incoming.values()) entry.session.close();
       this.publish();
@@ -89,6 +144,7 @@ export class ConnectBridge {
     }, () => this.refresh());
     if (links === this.phones) this.publish([link]);
     else this.advertise(link, this.local?.offer());
+    if (summaries) this.checkSummaries();
   }
 
   private available(phone: Link, owner: Link) {
@@ -131,6 +187,7 @@ export class ConnectBridge {
   }
 
   refresh() {
+    this.checkSummaries();
     const offer = this.local?.offer();
     for (const peer of this.peers) this.advertise(peer, offer);
     this.publish();

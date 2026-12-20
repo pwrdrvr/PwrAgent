@@ -7,6 +7,7 @@ import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-stor
 import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { AssignedMemory } from "../assigned-agents/assigned-memory";
 import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
@@ -894,3 +895,95 @@ it("does not delegate a tool removed from the caller while preparing B's role", 
     expect(f.turn).not.toHaveBeenCalled();
   } finally { f.close(); }
 });
+
+it("keeps an operator pause across ordinary MCP edits until an explicit resume", async () => {
+  const { dbPath, tempDir } = createTempStateDb("assigned-paused-edit-");
+  const db = StateDb.open(dbPath);
+  try {
+    const store = new AssignedAgentStore(db, () => true);
+    const host = {
+      getCachedThreadSummary: () => undefined, resolveAgentCallerExecutionMode: async () => "full-access",
+      committedHandoffDirectory: async () => undefined,
+      getCachedNavigationThread: () => undefined, readMemoryThreadSummary: async () => undefined,
+      getThreadAgentMetadata: async () => ({}),
+    } as unknown as DesktopBackendRegistry;
+    const agents = new DesktopAssignedAgents(host, store);
+    const router = resolveAgentToolCatalogs({ assignedAgentHandler: agents.handle })
+      .find(catalog => catalog.id === "automation_inspection")!.router;
+    const original = store.upsert({ ...role, toolAllowlist: [] });
+    store.changeRole({ ...original, paused: true }, original);
+    const args = { ...role, description: "New description", toolAllowlist: [] };
+    const edited = await router.handleMcpToolCall({ ...actor, tool: "assigned_agent_upsert", args });
+    expect(edited.structuredContent).toMatchObject({ id: original.id, description: args.description, paused: true });
+    expect(store.upsert({ ...args, paused: false }).paused).toBe(true);
+    expect(await agents.previewWorker(actor, role.slug)).toBeUndefined();
+    const paused = store.get(role.slug)!;
+    store.changeRole({ ...paused, paused: false }, paused);
+    expect(await agents.previewWorker(actor, role.slug)).toBeDefined();
+    expect(store.upsert({ ...args, paused: true }).paused).toBe(false);
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it.each(["workspace", "turn preparation", "memory binding", "selected start", "fallback mode"] as const)(
+  "checks the live isolated revision after awaiting %s", async cut => {
+    const { dbPath, tempDir } = createTempStateDb("assigned-paused-admission-");
+    const db = StateDb.open(dbPath);
+    const peer = StateDb.open(dbPath);
+    try {
+      const store = new AssignedAgentStore(db, () => true);
+      const operator = new AssignedAgentStore(peer, () => true);
+      const isolated = store.upsert({ ...role, mode: "isolated", instructionsTemplateId: undefined, toolAllowlist: [] });
+      const pause = () => operator.changeRole({ ...isolated, paused: true }, isolated);
+      const memory = new AssignedMemory(tempDir);
+      const bind = vi.spyOn(memory, "bind");
+      if (cut === "memory binding") bind.mockImplementationOnce(async () => { pause(); });
+      const begin = vi.spyOn(store, "beginIsolated");
+      const create = vi.fn(async () => ({ backend: "codex", threadId: "worker" }));
+      const start = vi.fn(async () => { throw new Error("started after pause"); });
+      let retrying = false;
+      const host = {
+        getCachedThreadSummary: () => undefined,
+        committedHandoffDirectory: async () => undefined,
+        getCachedNavigationThread: () => undefined, readMemoryThreadSummary: async () => undefined,
+        resolveAgentCallerExecutionMode: async (ref: { threadId: string }) => {
+          if (retrying && ref.threadId === "worker") pause();
+          return "full-access";
+        },
+        getThreadAgentMetadata: async () => ({}),
+        resolveThreadWorkspaceCwd: async () => {
+          if (cut === "workspace") pause();
+          return tempDir;
+        },
+        buildAgentMessageOrigin: async () => {
+          if (cut === "turn preparation") pause();
+          return { kind: "agent" };
+        },
+        turnRouting: {
+          prepareSelection: async () => undefined,
+          startSelected: async (_routing: unknown, _id: string, _signal: AbortSignal, submit: (retry: boolean) => Promise<unknown>) => {
+            retrying = cut === "fallback mode";
+            if (!retrying) pause();
+            return submit(retrying);
+          },
+        },
+        startThread: create, startAssignedTurn: start, onEvent: () => () => {},
+      } as unknown as DesktopBackendRegistry;
+      const agents = new DesktopAssignedAgents(host, store, memory);
+      const selection = cut === "selected start" || cut === "fallback mode"
+        ? { worker: { kind: "role" as const, role: role.slug } } : undefined;
+      await expect(agents.dispatch(actor, role.slug, "Task", {}, "assigned_agent", undefined, undefined, undefined, undefined,
+        selection)).rejects.toThrow(/paused|changed/);
+      expect(create).toHaveBeenCalledTimes(cut === "workspace" ? 0 : 1);
+      expect(bind).toHaveBeenCalledTimes(cut === "workspace" || cut === "turn preparation" ? 0 : 1);
+      if (cut === "memory binding") expect(begin).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+    } finally {
+      peer.close();
+      db.close();
+      removeTempStateDbDir(tempDir);
+    }
+  },
+);

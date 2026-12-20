@@ -11,6 +11,7 @@ import type {
   AppServerCollaborationModeRequest,
   ReviewAfterAction,
   ReviewRunMode,
+  StartReviewRequest,
 } from "./agent";
 import type { FederationRemoteTarget, FederationTarget } from "./federation";
 import type {
@@ -256,6 +257,7 @@ export type ScheduledThreadTurnPayload = {
 
 export type ScheduledThreadReviewPayload = {
   target: AppServerReviewTarget;
+  messagingSource?: StartReviewRequest["messagingSource"];
   /** An operator's review card, completed by the owner when this review starts. */
   todo?: { id: string; allowOpenItems?: boolean };
   draftText?: string;
@@ -347,6 +349,7 @@ export type ListScheduledThreadActionsRequest = {
   backend?: AppServerBackendKind;
   federationTarget?: FederationTarget;
   threadId?: ThreadIdentifier;
+  kind?: ScheduledThreadActionKind;
   includeTerminal?: boolean;
   /** Include retained failed actions alongside all active actions. */
   includeFailed?: boolean;

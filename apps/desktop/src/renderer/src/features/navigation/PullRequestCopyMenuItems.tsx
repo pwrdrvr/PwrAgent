@@ -6,7 +6,7 @@ import {
 } from "../pr-status/pr-chip-state";
 import { prNumberLabel, resolvePrRollup } from "../pr-status/pr-rollup";
 import { ContextMenuCascade } from "./ContextMenuCascade";
-import { needsRepoPrefix } from "./ThreadRow";
+import { createRepoPrefixMatcher } from "../pr-status/thread-pr-repository";
 
 /** The flyout lists this many PRs; Copy All is available for a complete list. */
 export const PR_COPY_MENU_LIMIT = 10;
@@ -37,14 +37,14 @@ export function PullRequestCopyMenuItems(props: {
       </button>
     );
   }
-  const all = [...props.prs];
+  const matchesRepoPrefix = createRepoPrefixMatcher(props.thread, props.prs);
   return (
     <ContextMenuCascade
       label="Copy Pull Request URL"
       groupLabel={props.preview ? "Available pull requests" : `${ordered.length} pull requests`}
     >
       {ordered.slice(0, PR_COPY_MENU_LIMIT).map((pr) => {
-        const label = prNumberLabel(pr, needsRepoPrefix(props.thread, pr, all));
+        const label = prNumberLabel(pr, matchesRepoPrefix(pr));
         const title = pr.title ?? `${pr.org}/${pr.repo}`;
         const presentation = resolvePrChipPresentation(pr);
         return (

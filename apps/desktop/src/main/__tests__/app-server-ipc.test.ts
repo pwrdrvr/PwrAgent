@@ -1165,6 +1165,7 @@ vi.mock("electron", () => ({
 }));
 
 vi.mock("../shell/window-channels", () => ({
+  isLocalAutomationsWindowWebContents: (sender: { id?: number }) => sender?.id === 46,
   isLocalMainWindowWebContents: (sender: { id?: number } | undefined) => sender?.id === 44,
   federationTargetForChannelSubscriber: () => undefined,
   subscribersForChannel: vi.fn(() => [
@@ -1479,7 +1480,7 @@ async function disposeAppServerIpcHandlers(): Promise<void> {
 }
 
 describe("app server ipc", () => {
-  it("releases Scripts results only to the same local main frame", async () => {
+  it("releases Scripts results only to the same local main or Automations frame", async () => {
     registerAppServerIpcHandlers();
     const { appServerService } = await import("../shell/ipc/app-server");
     const handler = handlers.get("app-server:script-workbench")!;
@@ -1494,6 +1495,7 @@ describe("app server ipc", () => {
       expect(read).not.toHaveBeenCalled();
       await expect(handler({ sender, senderFrame: sender.mainFrame }, request)).resolves.toEqual({ op: "list", items: [] });
       expect(read).toHaveBeenCalledWith(request);
+      await expect(handler({ sender: { ...sender, id: 46 }, senderFrame: sender.mainFrame }, request)).resolves.toEqual({ op: "list", items: [] });
       const pending = handler({ sender, senderFrame: sender.mainFrame }, request);
       sender.mainFrame = {};
       await expect(pending).rejects.toThrow("window changed");
@@ -10057,7 +10059,7 @@ describe("app server ipc", () => {
     expect(getThreadTranscriptImageRoots).not.toHaveBeenCalled();
   });
 
-  it("forwards includeAccounting, readReason, and countsAsActivity through both local and remote readThread paths", async () => {
+  it("forwards includeAccounting, readReason, allowProviderWake, and countsAsActivity through both local and remote readThread paths", async () => {
     const { APP_SERVER_READ_THREAD_CHANNEL } = await import("../../shared/ipc");
     const emptyReplay = {
       entries: [],
@@ -10090,6 +10092,7 @@ describe("app server ipc", () => {
         backend: "codex",
         threadId: "thread-local-policy",
         countsAsActivity: false,
+        allowProviderWake: false,
         readReason: "star-map-card",
         includeAccounting: false,
         viewOnly: true,
@@ -10102,6 +10105,7 @@ describe("app server ipc", () => {
       backend: "codex",
       threadId: "thread-local-policy",
       countsAsActivity: false,
+      allowProviderWake: false,
       readReason: "star-map-card",
       includeAccounting: false,
       viewOnly: true,
@@ -10117,6 +10121,7 @@ describe("app server ipc", () => {
         backend: "codex",
         threadId: "thread-remote-policy",
         countsAsActivity: false,
+        allowProviderWake: false,
         readReason: "star-map-card",
         includeAccounting: false,
         viewOnly: true,
@@ -10131,6 +10136,7 @@ describe("app server ipc", () => {
       backend: "codex",
       threadId: "thread-remote-policy",
       countsAsActivity: false,
+      allowProviderWake: false,
       readReason: "star-map-card",
       includeAccounting: false,
       viewOnly: true,

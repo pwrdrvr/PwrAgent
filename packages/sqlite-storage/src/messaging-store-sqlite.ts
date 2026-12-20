@@ -826,6 +826,17 @@ export class SqliteMessagingStore<Records extends SqliteMessagingStorageRecords<
     return structuredClone(sanitized);
   }
 
+  async updatePendingIntentIfActive(
+    pendingIntent: Records["pendingIntent"],
+    now: number,
+  ): Promise<Records["pendingIntent"] | undefined> {
+    const sanitized = this.policy.sanitizePendingIntent(pendingIntent);
+    const { changes } = this.stateDb.raw.prepare(
+      "UPDATE pending_intents SET payload = ? WHERE intent_id = ? AND expires_at > ?",
+    ).run(JSON.stringify(sanitized), sanitized.id, now);
+    return changes ? structuredClone(sanitized) : undefined;
+  }
+
   async getPendingIntent(
     id: string,
     options?: { now?: number },

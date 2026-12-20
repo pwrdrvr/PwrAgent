@@ -25,6 +25,9 @@ export interface FactorySetupOrigin {
 
 export interface FactorySetupEnvironment {
   repositoryKey?: string;
+  jevModel?: string;
+  githubEnabled?: boolean;
+  recoveryEnabled?: boolean;
   decisionRevision?(model?: string): string | undefined;
   owner: Setup["owner"];
   ownership: Setup["ownership"];

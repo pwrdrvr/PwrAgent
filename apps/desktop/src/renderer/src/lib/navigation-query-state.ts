@@ -140,6 +140,25 @@ export function navigationIdentityFromThreadKey(key: string, target?: Federation
   return identity && identity.threadId ? { ...identity, ...(ownerInstanceId ? { ownerInstanceId } : {}) } : undefined;
 }
 
+/**
+ * Canonicalize a selection key against the window's federation target so
+ * sidebar selection, selected-detail reads, history, find deep-links, and
+ * unread tracking always speak one exact identity key for a selected thread.
+ * Non-thread keys (launchpads, pending starts) pass through unchanged.
+ */
+export function canonicalizeNavigationSelectionKey(
+  key: string | undefined,
+  target?: FederationTarget,
+): string | undefined {
+  if (!key) return undefined;
+  const identity = navigationIdentityFromThreadKey(key, target);
+  if (!identity) return key;
+  const canonical = navigationThreadSelectionKey(identity);
+  return target?.scope === "remote" && !identity.ownerInstanceId
+    ? `local:${canonical}`
+    : canonical;
+}
+
 export function createNavigationPageState(request: NavigationQueryRequest): NavigationPageState {
   return { request, pendingSequence: 0, acceptedSequence: 0, stale: false };
 }

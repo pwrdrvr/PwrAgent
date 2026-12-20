@@ -38,6 +38,7 @@ import {
   placeModelSettingsPanel,
   type ModelSettingsPanelPlacement,
 } from "./model-settings-picker-model";
+import { providerChoiceState, providerRailTooltip } from "./provider-picker-options";
 import { SteppedLevelBar } from "./SteppedLevelBar";
 import { cyberLabel, DaybreakIcon } from "../DaybreakIndicator";
 import { CyberAccess, cyberStatus, hasCyberChoices, type CyberPickerSettings } from "./CyberAccess";
@@ -171,6 +172,7 @@ export type ModelSettingsPickerProps = {
     entries: () => ModelSettingsSearchEntry[];
     onPick: (entry: ModelSettingsSearchEntry, picker: ModelSettingsPickContext) => void;
   };
+  onOpenProviderSettings?: (focus?: string) => void;
   footnote?: ReactNode;
   onOpenChange?: (open: boolean) => void;
 };
@@ -599,6 +601,18 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
           {props.reset.detail ? <span className="model-settings__reset-detail">{props.reset.detail}</span> : null}
         </button>
       ) : null}
+      {props.onOpenProviderSettings ? (
+        <div className="settings-inline-actions">
+          <button type="button" className="button button--ghost" onClick={() => {
+            close();
+            props.onOpenProviderSettings?.("model-providers/add");
+          }}>Add model provider…</button>
+          <button type="button" className="button button--ghost" onClick={() => {
+            close();
+            props.onOpenProviderSettings?.("model-providers");
+          }}>Manage model providers</button>
+        </div>
+      ) : null}
       {props.footnote ? <p className="model-settings__footnote">{props.footnote}</p> : null}
     </div>
   ) : null;
@@ -740,11 +754,23 @@ function RecentView({ recents, pickContext, ...sectionProps }: SectionProps & {
   pickContext: ModelSettingsPickContext;
 }) {
   const { provider, model, speed } = sectionProps.props;
+  // Current is dimmed when its provider cannot run, as that provider's rail
+  // row and Recent rows are. The row takes no focus, so its tooltip is for
+  // the pointer; the section's description carries the reason to a screen
+  // reader, and the focusable rail row has the same tooltip for the keyboard.
+  const current = provider?.choices ? providerChoiceState(provider.choices.options, provider.choices.value) : {};
   return (
     <div className="model-settings__recent">
-      <section aria-label="Current" className="model-settings__section model-settings__current">
+      <section
+        aria-description={current.unavailableReason}
+        aria-label="Current"
+        className="model-settings__section model-settings__current"
+      >
         <div aria-hidden="true" className="model-settings__label">Current</div>
-        <div className="model-settings__current-row">
+        <div
+          className={`model-settings__current-row${current.unavailable ? " is-unavailable" : ""}${current.unavailableReason ? " tooltip-target" : ""}`}
+          data-tooltip={current.unavailableReason}
+        >
           <span aria-hidden="true" className="model-settings__check"><CheckIcon size={12} /></span>
           <QuickSummary
             model={model.label}
@@ -1119,7 +1145,7 @@ function ProviderRail({ choices, recent, searching, onActivate }: {
   const toRailChoice = (choice: ModelSettingsChoice): ModelSettingsChoice => choice.description ? {
     ...choice,
     description: undefined,
-    tooltip: [choice.description, choice.tooltip].filter(Boolean).join(". "),
+    tooltip: providerRailTooltip(choice),
   } : choice;
   const options = choices.options.map(toRailChoice);
   return (
@@ -1461,6 +1487,12 @@ export type ModelSettingsQuickRow = {
   speed?: CodexSpeed;
   /** Muted text at the row's end, such as "This thread". */
   detail?: string;
+  /**
+   * Its provider cannot run now, so the row is dimmed as the provider's rail
+   * row is; it can still be picked. `unavailableReason` is its tooltip.
+   */
+  unavailable?: boolean;
+  unavailableReason?: string;
   selected: boolean;
   onPick: (picker: ModelSettingsPickContext) => void;
 };
@@ -1529,7 +1561,8 @@ function ModelSettingsQuickList(props: {
   const renderRow = (row: ModelSettingsQuickRow) => {
     return (
       <button
-        aria-description={row.detail}
+        aria-description={[row.detail, row.unavailable ? row.unavailableReason : undefined]
+          .filter(Boolean).join(". ") || undefined}
         aria-label={[
           row.provider,
           row.model,
@@ -1537,7 +1570,8 @@ function ModelSettingsQuickList(props: {
           row.speed && row.speed !== "standard" ? CODEX_SPEED_LABELS[row.speed] : undefined,
         ].filter(Boolean).join(", ")}
         aria-selected={row.selected}
-        className="model-settings__option model-settings__quick-row"
+        className={`model-settings__option model-settings__quick-row${row.unavailable ? " is-unavailable" : ""}${row.unavailable && row.unavailableReason ? " tooltip-target" : ""}`}
+        data-tooltip={row.unavailable ? row.unavailableReason : undefined}
         key={row.key}
         role="option"
         tabIndex={row.key === tabbable ? 0 : -1}

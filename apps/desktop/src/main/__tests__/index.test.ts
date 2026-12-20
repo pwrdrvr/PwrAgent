@@ -52,6 +52,7 @@ const startDesktopAutomationServiceMock = vi.fn();
 const registerApplicationIpcHandlersMock = vi.fn();
 const disposeApplicationIpcHandlersMock = vi.fn();
 const registerAutomationIpcHandlersMock = vi.fn();
+const registerPersonaIpcMock = vi.fn();
 const disposeAutomationIpcHandlersMock = vi.fn();
 const registerAppMetadataIpcHandlersMock = vi.fn();
 const disposeAppMetadataIpcHandlersMock = vi.fn();
@@ -510,6 +511,10 @@ vi.mock("../shell/ipc/automation-ipc", () => ({
   disposeAutomationIpcHandlers: disposeAutomationIpcHandlersMock,
 }));
 
+vi.mock("../shell/ipc/persona-ipc", () => ({
+  registerPersonaIpc: registerPersonaIpcMock,
+}));
+
 vi.mock("../shell/ipc/app-metadata", () => ({
   registerAppMetadataIpcHandlers: registerAppMetadataIpcHandlersMock,
   disposeAppMetadataIpcHandlers: disposeAppMetadataIpcHandlersMock,
@@ -798,6 +803,7 @@ vi.mock("../profile", () => ({
   resolveProfileDir: vi.fn((name: string) => resolve(process.env.PWRAGENT_HOME ?? "test-pwragent-root", "profiles", name)),
   setActiveProfileNameForBootstrapGraduation: vi.fn((name: string) => name),
   getProcessRuntimeIdentity: () => ({ instanceId: "runtime-v2-startup-fixture", startedAt: 1 }),
+  isProcessAlive: vi.fn((pid: number) => pid === process.pid),
   isProfileRuntimeIdentityLive: vi.fn(() => false),
   startProfileFocusRequestWatcher: startProfileFocusRequestWatcherMock,
   resolveProfileBootDecision: resolveProfileBootDecisionMock,
@@ -874,6 +880,7 @@ vi.mock("../app-server/backend-registry", () => { const mocked = {
     prepareAgentRestartVerification: vi.fn(async () => () => {}),
     setPwrAgentStarMapHandler: setPwrAgentStarMapHandlerMock,
     setPwrAgentFactoryHandler: setPwrAgentFactoryHandlerMock,
+    setSetupProposals: vi.fn(),
     setPwrAgentThreadTodoHandler: vi.fn(),
     listPendingServerRequests: vi.fn(() => []),
     setPwrAgentOpenAIDecisionsHandler: setPwrAgentOpenAIDecisionsHandlerMock,
@@ -1049,7 +1056,9 @@ describe("bootstrapApp", async () => {
     const coreHandlers = legacyHandlers.flatMap((name) => {
       if (name === "registry.setThreadPullRequestCanonicalizer") return [name, "registry.setStackThreadActivityReader"];
       if (name === "registry.setPwrAgentAppManagementHandler") return ["registry.setResourceCheckoutHandler", name];
-      if (name === "registry.setPwrAgentOpenAIDecisionsHandler") return [name, "registry.setPwrAgentFactoryHandler", "registry.setResearchHandler"];
+      if (name === "registry.setPwrAgentOpenAIDecisionsHandler") {
+        return [name, "registry.setSetupProposals", "registry.setPwrAgentFactoryHandler", "registry.setResearchHandler"];
+      }
       if (name === "registry.setFederatedThreadMutationHandler") return [name, "registry.setFederatedThreadReactionsHandler"];
       if (name === "setNavigationDetailPendingWakesProjector") return [name, "federation.setFactoryPeerHandler"];
       if (name === "registry.setMessagingAgentToolService") return [name, "registry.setMessagingWorkingUpdatesSettings"];
@@ -1230,6 +1239,7 @@ describe("bootstrapApp", async () => {
     checkForAppUpdatesNowMock.mockReset();
     showAppLogWindowMock.mockReset();
     registerAutomationIpcHandlersMock.mockReset();
+    registerPersonaIpcMock.mockReset();
     disposeAutomationIpcHandlersMock.mockReset();
     showChangelogWindowMock.mockReset();
     showLicenseWindowMock.mockReset();
@@ -1721,6 +1731,8 @@ describe("bootstrapApp", async () => {
     );
     expect(startAppServerOwnerNavigationMock).toHaveBeenCalledTimes(1);
     expect(registerAgentIpcHandlersMock).toHaveBeenCalledTimes(1);
+    expect(registerPersonaIpcMock).toHaveBeenCalledOnce();
+    expect(registerPersonaIpcMock).toHaveBeenCalledBefore(createMainWindowMock);
     expect(registerScheduledActionIpcHandlersMock).toHaveBeenCalledTimes(1);
     expect(registerApplicationIpcHandlersMock).toHaveBeenCalledTimes(1);
     expect(registerComposerDraftIpcHandlersMock).toHaveBeenCalledTimes(1);
@@ -3222,6 +3234,7 @@ describe("bootstrapApp", async () => {
     await vi.waitFor(() => expect(quitMock).toHaveBeenCalledOnce());
     expect(createMainWindowMock).not.toHaveBeenCalled();
     expect(registerAgentIpcHandlersMock).not.toHaveBeenCalled();
+    expect(registerPersonaIpcMock).not.toHaveBeenCalled();
   });
 
   it("flushes every capture before closing windows and permits the reentrant quit", async () => {

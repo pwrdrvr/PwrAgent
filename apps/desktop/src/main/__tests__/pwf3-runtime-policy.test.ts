@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { FEDERATION_CAPABILITIES, type FederationCapability } from "@pwragent/shared/contracts/federation";
-import { Pwf3GrantScope, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3GrantScope, Pwf3ProfileId, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { decodeWireError } from "@pwragent/federation/pwf3/codec";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
@@ -62,7 +62,10 @@ it.each(["safeStorage", "file-key"] as const)("requires encrypted %s storage, pe
       } while (queue.length);
       expect(client.features).toBe(0x1a9n);
       expect(client.peerRole).toBe(4);
-      expect(client.profiles).toEqual(new Map(Array.from({ length: 13 }, (_, i) => [i + 1, i === 1 ? 2 : 1])));
+      const expected = new Map<number, number>(Array.from({ length: 13 }, (_, i) => [i + 1, 1]));
+      expected.set(Pwf3ProfileId.THREADS_CORE, 2);
+      expected.set(Pwf3ProfileId.CONNECT, 3);
+      expect(client.profiles).toEqual(expected);
       expect(server.peer).toBe("viewer");
       client.request(1, "thread.describe", 1000, tuple(tuple("t", "codex"), true), client.signal);
       do {

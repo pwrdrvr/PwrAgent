@@ -1,3 +1,4 @@
+import { ThreadSetup } from "../../components/personas/SetupProposalCard";
 import { transcriptDirectoryPaths } from "../../lib/transcript-directory-paths";
 import {
   assertNever,
@@ -3464,6 +3465,7 @@ export function ThreadView(props: ThreadViewProps) {
         skillCatalogTargetKey={props.skillCatalogTargetKey}
         onEnsureSkillsLoaded={props.onEnsureSkillsLoaded}
         codexSkillProfiles={props.codexSkillProfiles}
+        onOpenProviderSettings={props.onOpenProviderSettings}
         onOpenCodexSkillProfiles={props.onOpenCodexSkillProfiles}
         onPickDirectoryForReference={props.onPickDirectoryForReference}
         pastedImageMaxPatches={props.pastedImageMaxPatches}
@@ -4037,6 +4039,9 @@ export function ThreadView(props: ThreadViewProps) {
               /> : null}
               {selectedThread ? <ContinueAfterStatus thread={selectedThread} api={props.desktopApi} /> : null}
               {primaryContent}
+              {selectedThread && threadOwnerTarget?.scope !== "remote" ? (
+                <ThreadSetup origin={{ backend: selectedThread.source, threadId: selectedThread.id }} />
+              ) : null}
               {selectedThread && props.turnRecovery ? (
                 <TurnRecoveryBanner
                   canControl={Boolean(props.onControlTurnRecovery)}

@@ -1,3 +1,5 @@
+import type { PersonaDirectory, PersonaMutation } from "@pwragent/shared/persona-directory";
+import type { SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
 import { describePwf3Thread, desktopNavigationReads, readCollection } from "./pwf3-collection";
 import type {
   FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
@@ -1205,7 +1207,7 @@ import {
   AUTOMATIONS_DELETE_CHANNEL,
   AUTOMATIONS_DRAFT_PROMPT_CHANNEL,
   AUTOMATIONS_GET_RUN_ARTIFACT_CHANNEL,
-  AUTOMATIONS_LIST_CHANNEL,
+  AUTOMATIONS_LIST_CHANNEL, AUTOMATIONS_OPEN_CHANNEL, AUTOMATIONS_READY_CHANNEL, AUTOMATIONS_LINK_CHANNEL,
   AUTOMATIONS_LIST_RUNS_CHANNEL,
   AUTOMATIONS_LOAD_ISSUES_CHANNEL,
   AUTOMATIONS_SCHEDULING_STATUS_EVENT_CHANNEL,
@@ -2832,6 +2834,26 @@ const desktopApi = Object.freeze({
     request: import("@pwragent/shared/turn-routing").FactoryRoutingRequest,
   ): Promise<import("@pwragent/shared/turn-routing").FactoryRoutingResult> =>
     await ipcRenderer.invoke(FACTORY_ROUTING_CHANNEL, request),
+  readWorkerGrants: async (ref: import("@pwragent/shared/assigned-agents").TaskThread): Promise<string[]> =>
+    await ipcRenderer.invoke("personas:grants", ref),
+  readPersonaDirectory: async (): Promise<PersonaDirectory> =>
+    await ipcRenderer.invoke("personas:read"),
+  mutatePersona: async (input: PersonaMutation): Promise<PersonaDirectory> =>
+    await ipcRenderer.invoke("personas:change", input),
+  listSetupProposals: async (): Promise<SetupProposal[]> =>
+    await ipcRenderer.invoke("setup-proposals:list"),
+  decideSetupProposal: async (input: SetupProposalDecision): Promise<SetupProposal> =>
+    await ipcRenderer.invoke("setup-proposals:decide", input),
+  onPersonaDirectoryChanged: (listener: () => void): (() => void) => {
+    const onChange = () => listener();
+    ipcRenderer.on("personas:changed", onChange);
+    return () => { ipcRenderer.removeListener("personas:changed", onChange); };
+  },
+  onSetupProposalsChanged: (listener: () => void): (() => void) => {
+    const onChange = () => listener();
+    ipcRenderer.on("setup-proposals:changed", onChange);
+    return () => { ipcRenderer.removeListener("setup-proposals:changed", onChange); };
+  },
   listSavedPrompts: async (
     request: SavedPromptsListRequest,
   ): Promise<SavedPromptsListResult> =>
@@ -3330,6 +3352,17 @@ const desktopApi = Object.freeze({
     request: import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostRequest,
   ): Promise<import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostResponse> =>
     ipcRenderer.invoke(FACTORY_SET_REFINERY_HOST_CHANNEL, request),
+  openAutomationsWindow: (destination?: import("../shared/automations-window").AutomationsDestination): Promise<void> =>
+    ipcRenderer.invoke(AUTOMATIONS_OPEN_CHANNEL, destination),
+  openAutomationsLink: (link: import("../shared/automations-window").AutomationsLink): Promise<void> =>
+    ipcRenderer.invoke(AUTOMATIONS_LINK_CHANNEL, link),
+  onAutomationsDestination: (callback: (destination: import("../shared/automations-window").AutomationsDestination) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, destination: import("../shared/automations-window").AutomationsDestination) =>
+      callback(destination);
+    ipcRenderer.on(AUTOMATIONS_OPEN_CHANNEL, listener);
+    void ipcRenderer.invoke(AUTOMATIONS_READY_CHANNEL);
+    return () => { ipcRenderer.removeListener(AUTOMATIONS_OPEN_CHANNEL, listener); };
+  },
   openFactoryWindow: (): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL),
   openFactorySettings: (
     request: import("@pwragent/shared/factory-settings-return").FactoryOpenSettingsRequest,
@@ -5169,6 +5202,24 @@ function readBootstrapLogFilePath(): string {
 const bootstrapLogFilePath = readBootstrapLogFilePath();
 
 if (process.contextIsolated) {
+  contextBridge.exposeInMainWorld("__pwragentMetrics", {
+    subscribe: (receive: (active: boolean) => void) => {
+      let changed = false;
+      const listener = (_event: unknown, active: boolean) => {
+        changed = true;
+        receive(active);
+      };
+      ipcRenderer.on("observability:active", listener);
+      void ipcRenderer.invoke("observability:batch").then(active => {
+        if (!changed) receive(active === true);
+      }).catch(() => {});
+      return () => {
+        changed = true;
+        ipcRenderer.removeListener("observability:active", listener);
+      };
+    },
+    send: (batch: unknown) => ipcRenderer.invoke("observability:batch", batch),
+  });
   contextBridge.exposeInMainWorld("pwragent", desktopApi);
   contextBridge.exposeInMainWorld("__pwragentAppearance", bootstrapAppearance);
   // Surface the OS platform synchronously so the index.html bootstrap can set

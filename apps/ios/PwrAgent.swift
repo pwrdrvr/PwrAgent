@@ -1,4 +1,5 @@
 import CryptoKit
+import Network
 import Security
 import SwiftUI
 import WebKit
@@ -13,6 +14,7 @@ struct PwrAgentPhone: App {
       ZStack {
         Color.black.ignoresSafeArea()
         Reader(bridge: bridge)
+          .ignoresSafeArea(.container, edges: .bottom)
         if phase != .active { Color.black.ignoresSafeArea() }
       }
       .preferredColorScheme(.dark)
@@ -126,10 +128,30 @@ enum Vault {
 private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
   // Each paired owner has independent Access refresh and socket state.
   private var connections: [String: Access] = [:]
+  private let paths = NWPathMonitor()
+  private var lastPath: NWPath?
   private weak var view: WKWebView?
   private var invitation: String?
   private var ready = false
   private var page: URL { Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web")! }
+
+  override init() {
+    super.init()
+    // A satisfied path can still be a handoff between Wi-Fi and cellular.
+    // Pass a hint only. The authenticated viewer tests the actual socket.
+    paths.pathUpdateHandler = { [weak self] path in
+      Task { @MainActor [weak self] in
+        guard let self else { return }
+        let previous = self.lastPath
+        self.lastPath = path
+        guard let previous, previous != path, path.status == .satisfied else { return }
+        self.view?.evaluateJavaScript("window.dispatchEvent(new Event('pwragent-network-change'))")
+      }
+    }
+    paths.start(queue: .main)
+  }
+
+  deinit { paths.cancel() }
 
   func makeView() -> WKWebView {
     let configuration = WKWebViewConfiguration()
@@ -139,6 +161,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
     reader.navigationDelegate = self
     reader.isOpaque = false
     reader.scrollView.backgroundColor = .black
+    reader.scrollView.contentInsetAdjustmentBehavior = .never
     view = reader
     reader.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
     return reader
@@ -174,6 +197,15 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
 
   func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+    // A transcript link can leave the reader only through a user activation.
+    // Keep remote pages out of the WebView that owns the phone bridge.
+    if webView === view, webView.url == page, action.sourceFrame.isMainFrame,
+      action.navigationType == .linkActivated, let url = action.request.url,
+      url.scheme == "https", url.host?.isEmpty == false, url.user == nil, url.password == nil {
+      decisionHandler(.cancel)
+      UIApplication.shared.open(url)
+      return
+    }
     decisionHandler(action.targetFrame?.isMainFrame == true && action.request.url == page ? .allow : .cancel)
   }
 

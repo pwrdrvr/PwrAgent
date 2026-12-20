@@ -1,4 +1,4 @@
-import { BrowserWindow, ipcMain } from "electron";
+import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
 import type {
   AutomationIdRequest,
   DraftAutomationPromptRequest,
@@ -25,6 +25,9 @@ import type {
   SearchMessagingSendersResponse,
 } from "@pwragent/shared/contracts/messaging";
 import {
+  AUTOMATIONS_OPEN_CHANNEL,
+  AUTOMATIONS_READY_CHANNEL,
+  AUTOMATIONS_LINK_CHANNEL,
   AUTOMATIONS_CREATE_CHANNEL,
   AUTOMATIONS_DELETE_CHANNEL,
   AUTOMATIONS_DRAFT_PROMPT_CHANNEL,
@@ -51,17 +54,68 @@ import { getDesktopMessagingRuntime } from "../../messaging/messaging-runtime";
 import { createScratchProjectDirectory } from "../../app-server/scratch-projects";
 import { showAutomationRunWindow } from "../automation-run-window";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
+import { isFederationWindowWebContents } from "../federation-window-registry";
+import { automationsWindowReady, showAutomationsWindow } from "../automations-window";
+import { isLocalAutomationsWindowWebContents, isFactoryWindowWebContents, isLocalMainWindowWebContents } from "../window-channels";
+import { requestOpenSettings } from "../window-open-settings";
+import { sendFactoryUiCommand } from "../factory-command-bus";
+import { factoryWindowWebContents, showFactoryWindow } from "../factory-window";
+import type { AutomationsLink, AutomationsDestination } from "../../../shared/automations-window";
+
+function handleLocalAutomation<T extends unknown[], R>(
+  channel: string,
+  handler: (event: IpcMainInvokeEvent, ...args: T) => R,
+) {
+  ipcMain.handle(channel, (event, ...args: T) => {
+    if (isFederationWindowWebContents(event.sender)) throw new Error("Open Automations on the owning instance.");
+    return handler(event, ...args);
+  });
+}
+
+function removeWindowHandlers() {
+  ipcMain.removeHandler(AUTOMATIONS_OPEN_CHANNEL);
+  ipcMain.removeHandler(AUTOMATIONS_READY_CHANNEL);
+  ipcMain.removeHandler(AUTOMATIONS_LINK_CHANNEL);
+}
 
 export function registerAutomationIpcHandlers(): void {
+  removeWindowHandlers();
+  ipcMain.handle(AUTOMATIONS_OPEN_CHANNEL, (event, destination?: AutomationsDestination) => {
+    if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame
+      || !(isLocalMainWindowWebContents(event.sender) || isFactoryWindowWebContents(event.sender))) {
+      throw new Error("Open Automations on the owning instance.");
+    }
+    showAutomationsWindow({ sourceWindow: BrowserWindow.fromWebContents(event.sender) }, destination);
+  });
+  ipcMain.handle(AUTOMATIONS_READY_CHANNEL, event => {
+    if (event.senderFrame && event.senderFrame === event.sender.mainFrame && isLocalAutomationsWindowWebContents(event.sender)) {
+      automationsWindowReady(event.sender);
+    }
+  });
+  ipcMain.handle(AUTOMATIONS_LINK_CHANNEL, async (event, link: AutomationsLink) => {
+    if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame
+      || !isLocalAutomationsWindowWebContents(event.sender)) throw new Error("Open this link from Automations.");
+    if (link === "messaging") return requestOpenSettings("messaging");
+    if (link === "saved-prompts-stock" || link === "model-selectors") return requestOpenSettings("saved-prompts", link);
+    const match = /^github\.com\/([^/#]+\/[^/#]+)#([1-9]\d*)$/i.exec(link.prKey);
+    if (!match) throw new Error("This pull request cannot be opened in Factory.");
+    const sourceWindow = BrowserWindow.fromWebContents(event.sender);
+    const openWindow = () => showFactoryWindow({ sourceWindow });
+    if (factoryWindowWebContents()) openWindow();
+    const result = await sendFactoryUiCommand({
+      kind: "focus_item", args: { repository: match[1], prNumber: Number(match[2]) },
+    }, { openWindow });
+    if (!result?.ok) throw new Error(result?.error.message ?? "Factory did not open.");
+  });
   ipcMain.removeHandler(AUTOMATIONS_LIST_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATIONS_LIST_CHANNEL,
     (_event, request?: ListAutomationsRequest): ListAutomationsResponse =>
       getDesktopAutomationService().list(request),
   );
 
   ipcMain.removeHandler(AUTOMATIONS_LOAD_ISSUES_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATIONS_LOAD_ISSUES_CHANNEL,
     (): ListAutomationLoadIssuesResponse => ({
       issues: getDesktopAutomationService().getLoadIssues(),
@@ -69,13 +123,13 @@ export function registerAutomationIpcHandlers(): void {
   );
 
   ipcMain.removeHandler(AUTOMATIONS_SCHEDULING_STATUS_READ_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATIONS_SCHEDULING_STATUS_READ_CHANNEL,
     (): AutomationSchedulingStatus => getDesktopAutomationService().getSchedulingStatus(),
   );
 
   ipcMain.removeHandler(AUTOMATIONS_CREATE_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATIONS_CREATE_CHANNEL,
     async (
       _event,
@@ -85,7 +139,7 @@ export function registerAutomationIpcHandlers(): void {
   );
 
   ipcMain.removeHandler(AUTOMATIONS_UPDATE_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATIONS_UPDATE_CHANNEL,
     async (
       _event,
@@ -95,7 +149,7 @@ export function registerAutomationIpcHandlers(): void {
   );
 
   ipcMain.removeHandler(AUTOMATIONS_DELETE_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATIONS_DELETE_CHANNEL,
     async (
       _event,
@@ -105,7 +159,7 @@ export function registerAutomationIpcHandlers(): void {
   );
 
   ipcMain.removeHandler(AUTOMATIONS_PAUSE_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATIONS_PAUSE_CHANNEL,
     async (
       _event,
@@ -115,7 +169,7 @@ export function registerAutomationIpcHandlers(): void {
   );
 
   ipcMain.removeHandler(AUTOMATIONS_RESUME_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATIONS_RESUME_CHANNEL,
     async (
       _event,
@@ -125,7 +179,7 @@ export function registerAutomationIpcHandlers(): void {
   );
 
   ipcMain.removeHandler(AUTOMATIONS_RUN_NOW_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATIONS_RUN_NOW_CHANNEL,
     async (
       _event,
@@ -135,7 +189,7 @@ export function registerAutomationIpcHandlers(): void {
   );
 
   ipcMain.removeHandler(AUTOMATIONS_ALLOCATE_WORKSPACE_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATIONS_ALLOCATE_WORKSPACE_CHANNEL,
     // Allocates a fresh sandbox under the profile's Workspaces root
     // (~/.pwragent/profiles/<name>/projects) — the same allocator directory-less
@@ -146,7 +200,7 @@ export function registerAutomationIpcHandlers(): void {
   );
 
   ipcMain.removeHandler(AUTOMATIONS_LIST_REPLAY_CANDIDATES_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATIONS_LIST_REPLAY_CANDIDATES_CHANNEL,
     async (
       _event,
@@ -161,7 +215,7 @@ export function registerAutomationIpcHandlers(): void {
   );
 
   ipcMain.removeHandler(AUTOMATION_RUN_WINDOW_OPEN_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATION_RUN_WINDOW_OPEN_CHANNEL,
     async (
       event,
@@ -175,7 +229,7 @@ export function registerAutomationIpcHandlers(): void {
   );
 
   ipcMain.removeHandler(AUTOMATIONS_REPLAY_INBOUND_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATIONS_REPLAY_INBOUND_CHANNEL,
     async (
       _event,
@@ -185,7 +239,7 @@ export function registerAutomationIpcHandlers(): void {
   );
 
   ipcMain.removeHandler(AUTOMATIONS_SEARCH_SENDERS_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATIONS_SEARCH_SENDERS_CHANNEL,
     async (
       _event,
@@ -198,14 +252,14 @@ export function registerAutomationIpcHandlers(): void {
   );
 
   ipcMain.removeHandler(AUTOMATIONS_LIST_RUNS_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATIONS_LIST_RUNS_CHANNEL,
     (_event, request: ListAutomationRunsRequest): ListAutomationRunsResponse =>
       getDesktopAutomationService().listRuns(request),
   );
 
   ipcMain.removeHandler(AUTOMATIONS_GET_RUN_ARTIFACT_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATIONS_GET_RUN_ARTIFACT_CHANNEL,
     async (
       _event,
@@ -215,7 +269,7 @@ export function registerAutomationIpcHandlers(): void {
   );
 
   ipcMain.removeHandler(AUTOMATIONS_DRAFT_PROMPT_CHANNEL);
-  ipcMain.handle(
+  handleLocalAutomation(
     AUTOMATIONS_DRAFT_PROMPT_CHANNEL,
     async (
       _event,
@@ -234,6 +288,7 @@ export function registerAutomationIpcHandlers(): void {
 }
 
 export function disposeAutomationIpcHandlers(): void {
+  removeWindowHandlers();
   ipcMain.removeHandler(AUTOMATIONS_LIST_CHANNEL);
   ipcMain.removeHandler(AUTOMATIONS_LOAD_ISSUES_CHANNEL);
   ipcMain.removeHandler(AUTOMATIONS_CREATE_CHANNEL);

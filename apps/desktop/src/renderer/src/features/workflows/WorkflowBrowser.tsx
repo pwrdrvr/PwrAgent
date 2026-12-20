@@ -18,7 +18,7 @@ import { WorkflowStepDetails, TurnLink, WorkflowTask, stepMode, type TaskRequest
 import { ReceiptDisclosure } from "./ReceiptDisclosure";
 import { Identity, ReceiptAction, ReceiptNavigation, RunIdentity, RunLinks, type OpenTurn } from "./WorkflowReceiptLinks";
 import { linkedRun, readRunPage, type ReceiptStep } from "./receipt-links";
-import type { WorkflowSetupTarget } from "./workflow-navigation";
+import type { WorkflowDestination, WorkflowSetupTarget } from "./workflow-navigation";
 import { WorkflowWebhook, type EndpointRequest } from "./WorkflowWebhook";
 import { WorkflowRead } from "./workflow-draft";
 import type { WorkflowProjects } from "./WorkflowProjects";
@@ -64,10 +64,17 @@ function StepCost({ charge, request }: { charge: StepAccounting; request?: TaskR
   </div>;
 }
 
-export function WorkflowBrowser({ desktopApi, request, threads, directories, project, onOpenPrompts, onOpenAgent, onOpenTurn, prKey, headSha, setupTarget }: WorkflowProjects & {
+function prFilterLabel(prKey: string) {
+  return prKey.replace(/^.*\/([^/]+)#(\d+)$/, "#$2 · $1");
+}
+
+export function WorkflowBrowser({ desktopApi, heldDestination, onLockedChange, request, threads, directories, project, onOpenPrompts, onOpenAgent, onOpenTurn, onOpenFactory, prKey, headSha, setupTarget }: WorkflowProjects & {
   setupTarget?: WorkflowSetupTarget;
+  heldDestination?: WorkflowDestination;
+  onLockedChange?: (locked: boolean) => void;
   headSha?: string;
   onOpenTurn?: OpenTurn;
+  onOpenFactory?: (prKey: string) => void;
   prKey?: string;
   onOpenAgent?: (actor: NonNullable<WorkflowDesktopRequest["actor"]>) => void;
   request: Request; threads: NavigationThreadSummary[]; onOpenPrompts?: (section: "saved-prompts-stock" | "model-selectors") => void;
@@ -91,6 +98,7 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   const [draftEntry, setDraftEntry] = useState<WorkflowEntry>();
   const [creating, setCreating] = useState<WorkflowDesktopRequest["actor"]>();
   const locked = !!draftEntry || !!creating;
+  useEffect(() => onLockedChange?.(locked), [locked, onLockedChange]);
   const [actorKey, setActorKey] = useState("");
   const [runActor, setRunActor] = useState<WorkflowDesktopRequest["actor"]>();
   const [setupRoute, setSetupRoute] = useState<WorkflowSetupTarget>();
@@ -115,6 +123,10 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   if (linked && !agents.some(option => option.value === actorKey)) {
     agents.push({ label: "Agent · " + linked.backend + " · " + linked.threadId.slice(-8), actor: linked, value: actorKey });
   }
+  // Only the first PR read of this visit may choose a run. A catalog
+  // refresh must not move the operator back from a manually selected run.
+  const initialLookup = useRef(true);
+  const previousLinks = useRef<WorkflowPrRun[] | undefined>(undefined);
   useEffect(() => {
     if (!prKey) return;
     let current = true;
@@ -124,16 +136,27 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
       setLinkError(false);
       setLinks(rows);
       const link = linkedRun(rows, headSha);
-      if (generation === 0 && link) {
+      const select = initialLookup.current;
+      initialLookup.current = false;
+      if (select && link) {
         setRunActor(link.actor);
         setActorKey(buildThreadIdentityKey(link.actor.backend, link.actor.threadId));
         open({ action: "inspect", slug: link.slug, runId: link.id });
       }
     }, () => {
-      if (current) { setLinks([]); setLinkError(true); }
+      if (current) { initialLookup.current = false; setLinks([]); setLinkError(true); }
     });
     return () => { current = false; };
   }, [prKey, headSha, request, generation]);
+  useEffect(() => {
+    if (locked || linkError || !links) return;
+    const id = target?.runId;
+    if (id && previousLinks.current?.some(row => row.id === id) && !links.some(row => row.id === id)) {
+      open(undefined);
+      setRunActor(undefined);
+    }
+    previousLinks.current = links;
+  }, [links, locked, linkError, target?.runId]);
   const selectedAgent = agents.find(a => a.value === actorKey) ?? (!actorKey && agents.length === 1 ? agents[0] : undefined);
   // Inventory changes must not remount an editor or transfer a draft to
   // another implicit single-Agent selection.
@@ -170,11 +193,14 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
     open({ slug: graph.slug, action: "inspect", event: target?.event ?? (target && stockEvent(target.slug)) });
   };
   if (prKey && !links && !linkError && !error) return <p role="status">Loading pull request runs…</p>;
+  const pendingName = heldDestination
+    ? heldDestination.prKey ? prFilterLabel(heldDestination.prKey) : heldDestination.setup?.slug ?? "Workflows"
+    : setupTarget && applied.current !== setupTarget ? setupTarget.slug : undefined;
   return <section className="wf" aria-label="Workflow browser">
-    {setupTarget && locked && applied.current !== setupTarget && <p role="status">Save or discard the current edits to open {setupTarget.slug}.</p>}
+    {locked && pendingName && <p role="status">Save or discard the current edits to open {pendingName}.</p>}
     {target && catalog && !entry && <p role="alert">This workflow is unavailable.</p>}
     {prKey && <div className="wf-tools">
-      <span title={prKey}>{prKey.replace(/^.*\/([^/]+)#(\d+)$/, "#$2 · $1")} · {workflowCount(links?.length ?? 0, "run")}</span>
+      <span title={prKey}>{prFilterLabel(prKey)} · {workflowCount(links?.length ?? 0, "run")}</span>
       {draftEntry && <span>Save or discard edits to switch runs.</span>}
       {linkError && <span role="alert">Couldn’t load pull request runs. Refresh to try again.</span>}
       {headSha && <Identity label="PR rail head" value={headSha} />}
@@ -228,7 +254,7 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
     {catalog && !creating && !entry && <WorkflowCatalog key={agent?.value} catalog={catalog} canCopy={allowed}
       actor={agent?.actor} request={request} project={project} open={open} />}
     {catalog && !creating && entry && target && <WorkflowView catalog={catalog} allowed={allowed} key={entry.slug + ":" + entry.version + ":" + agent?.value + ":" + navigation}
-      prKey={prKey} headSha={headSha} onOpenTurn={onOpenTurn}
+      prKey={prKey} headSha={headSha} onOpenTurn={onOpenTurn} onOpenFactory={onOpenFactory}
       changeRun={id => open(active => active === target ? { ...target, runId: id } : active)}
       entry={entry} setDraftEntry={markDraft} actor={agent?.actor} agentName={agent?.label} target={target}
       projects={{ desktopApi, directories, project }} onOpenPrompts={onOpenPrompts}
@@ -238,9 +264,10 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
 }
 
 function WorkflowView({
-  catalog, entry, setDraftEntry, allowed, actor, agentName, request, generation, target, projects, published, onOpenPrompts, onOpenAgent, onOpenTurn, prKey, headSha, changeRun,
+  catalog, entry, setDraftEntry, allowed, actor, agentName, request, generation, target, projects, published, onOpenPrompts, onOpenAgent, onOpenTurn, onOpenFactory, prKey, headSha, changeRun,
 }: {
   onOpenTurn?: OpenTurn;
+  onOpenFactory?: (prKey: string) => void;
   prKey?: string;
   headSha?: string;
   allowed: boolean;
@@ -554,7 +581,7 @@ function WorkflowView({
         prompt: projects.desktopApi.factoryPrompt,
         authorize,
       }}>
-      <RunLinks run={run} headSha={run.prKey === prKey ? headSha : undefined} />
+      <RunLinks run={run} onOpenFactory={run.prKey === prKey ? undefined : onOpenFactory} headSha={run.prKey === prKey ? headSha : undefined} />
       {receipt?.retries?.map(child => <RunIdentity key={child.id} label={"Retry · " + child.status} id={child.id} />)}
       {run && <p>{run.source ?? "Unknown source"} · v{run.version} · Setup {run.setupRevision ?? "unavailable"} · {run.status}
         {" · "}{run.node} · {workflowCount(run.count, "step")}

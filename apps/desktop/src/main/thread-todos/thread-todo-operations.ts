@@ -352,9 +352,20 @@ export const localThreadTodoOperations = {
     if (typeof request.itemId !== "string" || typeof request.checked !== "boolean") {
       throw new Error("A to-do step toggle needs a step id and a checked state.");
     }
+    if (request.prerequisiteAcknowledgement) {
+      const todo = getThreadTodoService().get(request.id);
+      const item = todo?.items?.find((entry) => entry.id === request.itemId);
+      if (!request.checked || todo?.status !== "open" || todo.action?.type !== "start_thread"
+        || todo.updatedAt !== request.prerequisiteAcknowledgement.updatedAt
+        || !item?.prerequisite || item.checked
+        || item.text !== request.prerequisiteAcknowledgement.text) {
+        throw new Error("This prerequisite changed. Refresh and review it again.");
+      }
+    }
     return {
       todo: getThreadTodoService().setItemsChecked({
         id: request.id,
+        prerequisiteAcknowledgement: request.prerequisiteAcknowledgement,
         check: request.checked ? [request.itemId] : [],
         uncheck: request.checked ? [] : [request.itemId],
       }),

@@ -1,3 +1,5 @@
+import { useSetupApprovalKeys } from "./useSetupProposals";
+import { collectTranscriptMetrics } from "./transcript-metrics";
 import { codexAudioFilePart } from "@pwragent/shared/codex-audio";
 import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
 import { recordTranscriptPrefix } from "./transcript-append";
@@ -8234,10 +8236,12 @@ export function useThreadSessionState(params: {
     delete reconciledLaunchpadMessageIdsRef.current[key];
   }, [cancelPendingDeltaFlush]);
   const [sessionCache] = useState(() => new ThreadSessionCache<ThreadSessionEntry>(discardSessionData));
+  useEffect(() => collectTranscriptMetrics(sessionCache), [sessionCache]);
   const selectedSession = useSyncExternalStore(sessionCache.subscribe, () => sessionCache.get(threadKey));
   const {
-    thinkingThreadKeys, approvalRequestThreadKeys, inputRequestThreadKeys, staleThinkingRechecks,
+    thinkingThreadKeys, approvalRequestThreadKeys: sessionApprovalKeys, inputRequestThreadKeys, staleThinkingRechecks,
   } = useSyncExternalStore(sessionCache.subscribe, sessionCache.getSummary);
+  const approvalRequestThreadKeys = useSetupApprovalKeys(sessionApprovalKeys);
 
   selectedThreadKeyRef.current = threadKey;
   if (launchpadMessageCandidateRef.current?.threadKey !== threadKey) {
@@ -9007,6 +9011,10 @@ export function useThreadSessionState(params: {
   const prefetchInFlightRef = useRef<string | undefined>(undefined);
   const prefetch = useCallback((target: NavigationThreadSummary): void => {
     if (suspended) return;
+    // Cold ACP reads can spawn a live agent process, boot its MCP servers,
+    // and emit interactive prompts (such as folder trust), so speculative
+    // read-ahead never reads ACP threads before the operator selects them.
+    if (isAcpBackendId(target.source)) return;
     // One read-ahead at a time. Once the operator opens the thread being read
     // ahead, that read is the open thread's own, so others may start.
     const inFlight = prefetchInFlightRef.current;

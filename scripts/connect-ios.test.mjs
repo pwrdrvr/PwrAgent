@@ -39,19 +39,25 @@ const computerId = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0")
 const ownerId = computerId(1), officeId = computerId(2);
 const phoneKey = "A".repeat(43);
 
-async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
+async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
   dom = new JSDOM(source("Web/index.html"), { pretendToBeVisual: true });
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", window.document);
+  // jsdom has no modal top layer. Native focus and presentation are exercised on iOS.
+  window.HTMLDialogElement.prototype.showModal ??= function() { this.open = true; };
+  window.HTMLDialogElement.prototype.close ??= function() {
+    this.open = false;
+    this.dispatchEvent(new window.Event("close"));
+  };
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const host = { id: ownerId, hostname: "test.example.com", label, key: "A".repeat(43), team: "team.cloudflareaccess.com", device, protocol: 3, provisioned: true };
   const opened = [], failures = new Map();
   const hosts = multiple ? [host, { ...host, label: "Office", key: "B".repeat(43), id: officeId }] : [host];
   hosts.push(...extra.map(entry => ({ ...host, ...entry })));
-  const reads = [], calls = [];
+  const reads = [], calls = [], probe = vi.fn();
   const changes = new Map();
   let active, downgrade;
   let opens = 0;
@@ -72,14 +78,21 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
   }) } } };
   openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline, grantReduced) => {
     opens++;
-    failures.set(_host.id, offline);
-    changes.set(_host.id, invalidate);
+    const addListener = (map, fn) => {
+      let set = map.get(_host.id);
+      if (!set) { set = new Set(); map.set(_host.id, set); }
+      set.add(fn);
+      signal.addEventListener("abort", () => set.delete(fn), { once: true });
+    };
+    addListener(failures, offline);
+    addListener(changes, invalidate);
     downgrade = (scopes = 3) => {
       active.scopes = scopes;
       grantReduced(scopes, offline);
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
-    return active = { navigation, offers, openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
+    return active = { navigation, offers, checkLiveness: probe, dashboard: !!followDashboard, followDashboard, closeDashboard() {},
+      openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
       const exact = method === "collection.read" && args.get(2).get(1) === "exact";
       const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
       calls.push([_host.id, method, target.get(1), target.get(2)]);
@@ -105,11 +118,11 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       const next = String(cursor + 1);
       if (!list) {
         const limit = args.get(2);
-        await history?.(cursor, limit);
+        await history?.(cursor, limit, rows);
         return tuple(rows.slice(0, limit).map(row => tuple(row.get(1), [row])), next, undefined, tuple(1, 0));
       }
       const result = new Map([[6, rows], [7, next]]);
-      const response = page ? await page(result, cursor, _host.id, args.get(2).get(4)) : result;
+      const response = page ? await page(result, cursor, _host.id, args.get(2).get(4), exact) : result;
       if (exact) return new Map(response).set(6, response.get(6).filter(row => row.get(1) === args.get(2).get(3).get(1)));
       return response;
     } };
@@ -118,8 +131,22 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
   await import("../apps/ios/client");
   await tick();
   const main = document.getElementById("main");
+  const detail = document.getElementById("detail-main");
+  const detailStatus = document.getElementById("detail-status");
+  const detailTitle = document.getElementById("detail-title");
   await tick();
-  return { main, tick, reads, calls, opened, downgrade: scopes => downgrade(scopes), disconnect: id => failures.get(id)(), invalidate: (id = ownerId) => changes.get(id)(), opens: () => opens };
+  return { main, detail, detailStatus, detailTitle, tick, reads, calls, opened, probe, downgrade: scopes => downgrade(scopes), disconnect: (id, error) => { for (const fn of [...(failures.get(id) ?? [])]) fn(error); }, invalidate: (id = ownerId) => { for (const fn of [...(changes.get(id) ?? [])]) fn(); }, opens: () => opens };
+}
+
+function pageMore(main) {
+  Object.defineProperties(main, {
+    clientHeight: { configurable: true, value: 500 },
+    scrollHeight: { configurable: true, value: 1200 },
+  });
+  main.scrollTop = 0;
+  main.dispatchEvent(new window.Event("scroll"));
+  main.scrollTop = 700;
+  main.dispatchEvent(new window.Event("scroll"));
 }
 
 function visibility(hidden) {
@@ -267,7 +294,7 @@ it.each([
 it.each([false, true])("checks a queued pairing link after recovery and keeps the result visible (expired %s)", async expired => {
   const gate = Promise.withResolvers();
   const readHosts = vi.fn(JSON.stringify).mockReturnValueOnce(gate.promise);
-  const { main, tick, opened } = await phone({ readHosts });
+  const { main, detail, detailStatus, tick, opened } = await phone({ readHosts });
   const link = "pwragent-mobile://pair?" + new URLSearchParams({ id: ownerId, key: "B".repeat(43),
     nonce: "N".repeat(32), access: "oauth", team: "team.cloudflareaccess.com",
     host: "test.example.com", expires: String(Date.now() + 60000) });
@@ -281,9 +308,9 @@ it.each([false, true])("checks a queued pairing link after recovery and keeps th
   expect(await delivered).toBe(true);
   await tick();
   if (expired) {
-    expect(document.getElementById("status").textContent).toContain("Scan a new code");
-    expect(main.querySelector("#pairing")?.value).toBe("");
-  } else expect(main.textContent).toContain("The saved key");
+    expect(detailStatus.textContent).toContain("Scan a new code");
+    expect(detail.querySelector("#pairing")?.value).toBe("");
+  } else expect(detail.textContent).toContain("The saved key");
   expect(startupActions()).toEqual(["read/hosts", "read/hosts"]);
   document.getElementById("back").click();
   await tick();
@@ -336,20 +363,22 @@ it("never connects to a routed owner when the gateway withdraws its offer", asyn
 });
 
 it.each(["threads", "transcript"])("mounts each distinct row once while paging %s", async view => {
-  const { main, tick } = await phone();
+  const { main, detail, tick } = await phone();
   const history = view === "transcript";
+  const target = history ? detail : main;
   if (history) {
     main.querySelector(".thread").click();
     await tick();
   }
-  const rows = () => Array.from(main.querySelectorAll("[data-key]"));
+  const rows = () => Array.from(target.querySelectorAll("[data-key]"));
   let added = rows().length;
   const observer = new window.MutationObserver(records => {
     for (const record of records) added += Array.from(record.addedNodes).filter(node => node.dataset?.key).length;
   });
-  observer.observe(main, { childList: true });
+  observer.observe(target, { childList: true });
   for (let page = 1; page <= 3; page++) {
-    (history ? main.firstElementChild : main.lastElementChild).click();
+    if (history) detail.firstElementChild.click();
+    else pageMore(main);
     await tick();
     const expected = Array.from({ length: 3 + 2 * page }, (_, i) => String(history ? i - 2 * page : i));
     expect(rows().map(node => history ? node.dataset.key : JSON.parse(node.dataset.key)[2])).toEqual(expected);
@@ -360,7 +389,7 @@ it.each(["threads", "transcript"])("mounts each distinct row once while paging %
 
 it.each(["fits", "oversized", "denied"])("shrinks an oversized history page at most once (%s)", async outcome => {
   const attempts = [];
-  const { main, tick } = await phone({ history(cursor, limit) {
+  const { main, detail, tick } = await phone({ history(cursor, limit) {
     attempts.push([cursor, limit]);
     if (!cursor) return;
     if (outcome === "denied") throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
@@ -368,10 +397,10 @@ it.each(["fits", "oversized", "denied"])("shrinks an oversized history page at m
   } });
   main.querySelector(".thread").click();
   await tick();
-  main.firstElementChild.click();
+  detail.firstElementChild.click();
   await tick();
   expect(attempts).toEqual(outcome === "denied" ? [[0, 10], [1, 10]] : [[0, 10], [1, 10], [1, 1]]);
-  expect(main.querySelectorAll("article")).toHaveLength(outcome === "fits" ? 4 : outcome === "denied" ? 0 : 3);
+  expect(detail.querySelectorAll("article")).toHaveLength(outcome === "fits" ? 4 : outcome === "denied" ? 0 : 3);
 });
 
 it.each(["header", "history"])("honors late %s denial after its sibling times out", async denied => {
@@ -382,18 +411,18 @@ it.each(["header", "history"])("honors late %s denial after its sibling times ou
     if (part === denied) return gate.promise;
     throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
   };
-  const { main, tick } = await phone({ header: () => read("header"), history: () => read("history") });
+  const { main, detail, detailStatus, tick } = await phone({ header: () => read("header"), history: () => read("history") });
   main.querySelector(".thread").click();
   await tick();
   refreshing = true;
   document.getElementById("refresh").click();
   await tick();
-  expect(main.querySelector("article")).toBeTruthy();
+  expect(detail.querySelector("article")).toBeTruthy();
   gate.reject(new ReadError(WireErrorCode.ERR_SCOPE_DENIED));
   await tick();
-  expect(main.querySelector("article")).toBeNull();
+  expect(detail.querySelector("article")).toBeNull();
   expect(document.getElementById("send").disabled).toBe(true);
-  expect(document.getElementById("status").textContent).toContain("No access");
+  expect(detailStatus.textContent).toContain("No access");
 });
 
 it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_PEER_REVOKED])(
@@ -402,13 +431,13 @@ it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_PEER_REVOKED])(
       thread: { id: "0", backend: "codex", title: "Gone" } };
     const writes = [];
     let denied = true;
-    const { main, tick, calls } = await phone({ pending, history() {
+    const { main, detail, tick, calls } = await phone({ pending, history() {
       if (denied) throw new ReadError(code);
     }, write: (action, data) => writes.push([action, data]) });
     main.querySelector(".thread").click();
     await tick();
     const receipt = document.getElementById("receipt");
-    expect(main.querySelector("article")).toBeNull();
+    expect(detail.querySelector("article")).toBeNull();
     expect(receipt.textContent).not.toContain("Check delivery");
     if (code === WireErrorCode.ERR_PEER_REVOKED) {
       expect(receipt.childElementCount).toBe(0);
@@ -425,37 +454,306 @@ it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_PEER_REVOKED])(
     denied = false;
     document.getElementById("back").click();
     await tick();
-    main.querySelectorAll(".thread")[1].click();
+    main.querySelectorAll(".thread")[0].click();
     await tick();
     expect(document.getElementById("send").disabled).toBe(false);
     expect(calls.some(([, method]) => method.startsWith("command."))).toBe(false);
   });
 
 it("clears a revoked transcript without a reconnect or a stale reply", async () => {
-  const { main, tick, opens, calls } = await phone({ history(cursor) {
+  const { main, detail, detailStatus, tick, opens, calls } = await phone({ history(cursor) {
     if (cursor) throw new ReadError(WireErrorCode.ERR_PEER_REVOKED);
   } });
   main.querySelector(".thread").click();
   await tick();
-  expect(main.querySelector("article")).toBeTruthy();
-  main.firstElementChild.click();
+  expect(detail.querySelector("article")).toBeTruthy();
+  detail.firstElementChild.click();
   await tick(30000);
-  expect(main.querySelector("article")).toBeNull();
+  expect(detail.querySelector("article")).toBeNull();
   expect(document.getElementById("send").disabled).toBe(true);
-  expect(document.getElementById("status").textContent).toContain("removed access");
+  expect(detailStatus.textContent).toContain("removed access");
   expect(opens()).toBe(2);
   expect(calls.some(([, method]) => method === "command.dispatch")).toBe(false);
 });
 
-it("keeps the earlier page after a double tap on its cursor", async () => {
-  const { main, tick, reads } = await phone();
+it("renders ordinary transcript structure without interpreting markup as executable content", async () => {
+  const { main, detail, tick } = await phone({ history(_cursor, _limit, rows) {
+    rows[0] = tuple("0", "user", "Review handoff\n" + "Detail ".repeat(50), "automation");
+    rows[1] = tuple("1", "user", "<script>alert(1)</script> [bad](javascript:alert) [local](file:///tmp/test)");
+    rows[2].set(3, [
+      "## Result", "1. **Passed**", "2. *Next* with `code`", "", "- [Docs](https://example.org/docs)",
+      "![Chart](https://tracker.example/pixel)", "```html", "<img src=x> **literal**", "```",
+    ].join("\n"));
+  } });
   main.querySelector(".thread").click();
   await tick();
-  main.firstElementChild.click();
-  main.firstElementChild.click();
+  expect(detail.querySelector("article h2")?.textContent).toBe("Result");
+  expect(detail.querySelector("ol strong")?.textContent).toBe("Passed");
+  expect(detail.querySelector("ol em")?.textContent).toBe("Next");
+  expect(detail.querySelector("li code")?.textContent).toBe("code");
+  expect(detail.querySelector("pre code")?.textContent).toContain("<img src=x> **literal**");
+  expect(detail.querySelector("ul a")?.href).toBe("https://example.org/docs");
+  expect(detail.querySelectorAll("a")).toHaveLength(1);
+  expect(detail.querySelector("script,img,iframe,object")).toBeNull();
+  expect(detail.textContent).toContain("<script>alert(1)</script>");
+  expect(detail.textContent).toContain("Chart");
+  expect(detail.querySelector("details summary")?.textContent).toContain("Automation");
+  expect(detail.querySelector("details")?.open).toBe(false);
+  expect(detail.querySelector(".latest-answer small")?.textContent).toContain("Latest answer");
+});
+
+it.each([
+  ["github.com", "org", "pull", "#"],
+  ["gitlab.com", "group/subgroup", "-/merge_requests", "!"],
+])("reads only a tapped %s review and ignores a closed sheet's answer", async (provider, org, path, mark) => {
+  const gate = Promise.withResolvers();
+  const url = "https://" + provider + "/" + org.toUpperCase() + "/App/" + path + "/42";
+  let lookups = 0;
+  const { main, detail: detailPaneMain, tick, calls, disconnect } = await phone({
+    navigation: 4,
+    reviews: [tuple(provider, org, "app", 42, "Saved")],
+    history(_cursor, _limit, rows) {
+      for (const row of rows) row.set(3, ("[Change](" + url + ") ").repeat(12));
+    },
+    page: async (result, _, id, review) => {
+      if (!review) return result;
+      lookups++;
+      expect(review).toEqual(tuple(provider, org, "app", 42));
+      if (lookups === 1) await gate.promise;
+      result.get(6)[0].set(21, [tuple(provider, org, "app", 42, "Review from owner", "passing", "open")
+        .set(12, "a".repeat(40)).set(13, mark === "!" ? "gitlab" : "github")]);
+      return result.set(10, tuple(123456));
+    },
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  const chips = detailPaneMain.querySelectorAll("button.forge-chip");
+  expect(chips).toHaveLength(36);
+  expect(chips[0].textContent).toContain("App" + mark + "42");
+  expect(lookups).toBe(0);
+  chips[0].focus();
+  chips[0].click();
+  chips[0].click();
+  await tick();
+  expect(lookups).toBe(1);
+  const sheet = document.querySelector("dialog.forge-sheet");
+  expect(sheet.querySelector("a").href).toBe(url);
+  sheet.querySelector("button").click();
+  gate.resolve();
+  await tick();
+  expect(document.querySelector("dialog.forge-sheet")).toBeNull();
+  expect(document.activeElement).toBe(chips[0]);
+  chips[0].click();
+  await tick();
+  const detail = document.querySelector("dialog.forge-sheet");
+  expect(detail.textContent).toContain("Review from owner");
+  expect(detail.textContent).toContain("a".repeat(40));
+  expect(detail.textContent).toContain("Last checked");
+  expect(calls.some(([, method]) => method === "command.dispatch")).toBe(false);
+  disconnect(ownerId);
+  expect(document.querySelector("dialog.forge-sheet")).toBeNull();
+});
+
+it.each([false, true])("shares a pending review summary only until thread activity (changed=%s)", async changed => {
+  const gate = Promise.withResolvers();
+  const verified = [];
+  let summaries = 0;
+  let block = false;
+  const { main, detail, tick, invalidate } = await phone({
+    navigation: 4,
+    reviews: [7, 8].map(number => tuple("github.com", "Acme", "Web", number, "Review " + number)),
+    history(_cursor, _limit, rows) {
+      rows[0].set(3, "https://github.com/Acme/Web/pull/7 https://github.com/Acme/Web/pull/8");
+    },
+    async page(result, _, id, review) {
+      if (review) verified.push(review.get(4));
+      else if (block && ++summaries === 1) {
+        if (changed) result.get(6)[0].set(21, [tuple("github.com", "Acme", "Web", 7, "Review 7")]);
+        await gate.promise;
+      }
+      return result;
+    },
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  const chips = detail.querySelectorAll("button.forge-chip");
+  block = true;
+  chips[0].click();
+  await tick();
+  document.querySelector("dialog.forge-sheet button").click();
+  if (changed) {
+    invalidate();
+    await tick(450);
+  }
+  chips[1].click();
+  gate.resolve();
+  await tick();
+  expect(verified).toEqual([8]);
+  expect(summaries).toBe(changed ? 2 : 1);
+  expect(document.querySelector("dialog.forge-sheet").textContent).not.toContain("Review 7");
+});
+
+it.each([false, true])("a failed live attachment read dismisses only its own sheet (reopened=%s)", async reopened => {
+  const gate = Promise.withResolvers();
+  let fail = false;
+  const { main, detail, tick, invalidate } = await phone({
+    navigation: 4, reviews: [tuple("github.com", "Acme", "Web", 7, "Attached review")],
+    history(_cursor, _limit, rows) {
+      rows[0].set(3, "https://github.com/Acme/Web/pull/7");
+    },
+    async page(result, _, id, review) {
+      if (fail && !review) {
+        fail = false;
+        await gate.promise;
+        throw new Error("Temporary failure");
+      }
+      return result;
+    },
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  const chip = detail.querySelector("button.forge-chip");
+  chip.click();
+  await tick();
+  expect(document.querySelector("dialog.forge-sheet").textContent).toContain("Attached review");
+  fail = true;
+  invalidate();
+  await tick(450);
+  if (reopened) {
+    document.querySelector("dialog.forge-sheet button").click();
+    chip.click();
+    await tick();
+  }
+  gate.resolve();
+  await tick();
+  if (reopened) expect(document.querySelector("dialog.forge-sheet").textContent).toContain("Attached review");
+  else expect(document.querySelector("dialog.forge-sheet")).toBeNull();
+});
+
+it.each(["live", "scrolled"])("keeps a sheet through activity until detachment (%s)", async position => {
+  const gate = Promise.withResolvers();
+  const reviews = [tuple("github.com", "Acme", "Web", 7, "Attached review")];
+  let checks = 0, summaries = 0, compact = 0;
+  const { main, detail, tick, invalidate } = await phone({
+    navigation: 4, reviews,
+    header() { compact++; },
+    history(_cursor, _limit, rows) {
+      rows[0].set(3, "https://github.com/Acme/Web/pull/7");
+    },
+    async page(result, _, id, review, exact) {
+      if (exact && !review) summaries++;
+      if (review) {
+        checks++;
+        await gate.promise;
+        result.set(10, tuple(123456));
+      }
+      return result;
+    },
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  detail.querySelector("button.forge-chip").click();
+  await tick();
+  const sheet = document.querySelector("dialog.forge-sheet");
+  expect(checks).toBe(1);
+  if (position === "scrolled") {
+    Object.defineProperties(detail, { scrollHeight: { value: 2000 }, clientHeight: { value: 500 } });
+    detail.scrollTop = 200;
+  }
+  invalidate();
+  await tick(450);
+  expect(document.querySelector("dialog.forge-sheet")).toBe(sheet);
+  gate.resolve();
+  await tick();
+  expect(sheet.textContent).toContain("Attached review");
+  const before = summaries + compact;
+  for (let i = 0; i < 50; i++) invalidate();
+  await tick(450);
+  expect(document.querySelector("dialog.forge-sheet")).toBe(sheet);
+  expect(summaries + compact - before).toBe(1);
+  expect(checks).toBe(1);
+  reviews.length = 0;
+  invalidate();
+  await tick(450);
+  expect(document.querySelector("dialog.forge-sheet")).toBeNull();
+});
+
+it("keeps authored links separate from review authority and code", async () => {
+  const { main, detail: detailMain, tick, calls } = await phone({
+    navigation: 4,
+    history(_cursor, _limit, rows) {
+      rows[0].set(3, "https://github.com/acme/web/pull/7#files");
+      rows[1].set(3, "`https://github.com/acme/web/pull/9` https://github.com.invalid/acme/web/pull/8");
+      rows[2].set(3, "https://github.com/acme/web/issues/4 https://gitlab.com/acme/web/-/issues/3");
+    },
+    reviews: [tuple("github.com", "other", "web", 7, "Different review")],
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  expect(detailMain.querySelectorAll("button.forge-chip")).toHaveLength(1);
+  expect(detailMain.querySelectorAll("a.forge-chip")).toHaveLength(2);
+  detailMain.querySelector("button.forge-chip").click();
+  await tick();
+  const detail = document.querySelector("dialog.forge-sheet");
+  expect(detail.textContent).not.toContain("Different review");
+  expect(detail.querySelector("a").href).toBe("https://github.com/acme/web/pull/7#files");
+  expect(calls.some(([, method]) => method === "command.dispatch")).toBe(false);
+});
+
+it("bounds rich nodes and keeps long or incomplete input readable without fetching it", async () => {
+  const dense = "- **value**\n".repeat(1500);
+  const large = "# " + "x".repeat(40000);
+  const { main, detail, tick } = await phone({ history(_cursor, _limit, rows) {
+    rows[0].set(3, dense);
+    rows[1].set(3, large);
+    rows[2].set(3, "[private](https://user:password@example.org) [bad](data:text/html,x)\n```\nhttps://example.org");
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  const messages = detail.querySelectorAll(".message-body");
+  expect(messages[0].textContent).toBe(dense);
+  expect(messages[1].textContent).toBe(large);
+  expect(detail.querySelectorAll("article *").length).toBeLessThan(20);
+  expect(detail.querySelector("a,img")).toBeNull();
+  expect(detail.querySelector("pre code")?.textContent).toBe("https://example.org");
+});
+
+it("replaces only the streamed article and leaves earlier links focused across paging", async () => {
+  let last = "A **partial";
+  const { main, detail, tick, invalidate } = await phone({ history(cursor, _limit, rows) {
+    if (cursor) return;
+    rows[0].set(3, "[Docs](https://example.org/docs)");
+    rows[2].set(3, last);
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  const original = [...detail.querySelectorAll("article")];
+  expect(original[2].textContent).toContain("**partial");
+  const link = original[0].querySelector("a");
+  link?.focus();
+  last += " answer**";
+  invalidate();
+  await tick(401);
+  const updated = [...detail.querySelectorAll("article")];
+  expect(updated.filter(node => !original.includes(node))).toHaveLength(1);
+  expect(updated[2].querySelector("strong")?.textContent).toBe("partial answer");
+  expect(link).toBeTruthy();
+  expect(document.activeElement).toBe(link);
+  detail.firstElementChild.click();
+  await tick();
+  expect(detail.querySelectorAll("article")).toHaveLength(5);
+  expect(document.activeElement).toBe(link);
+});
+
+it("keeps the earlier page after a double tap on its cursor", async () => {
+  const { main, detail, tick, reads } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  detail.firstElementChild.click();
+  detail.firstElementChild.click();
   await tick(500);
   expect(reads.slice(1)).toEqual([["thread.history", 0], ["thread.history", 1]]);
-  expect(main.querySelectorAll("article")).toHaveLength(5);
+  expect(detail.querySelectorAll("article")).toHaveLength(5);
 });
 
 it("does not replay the list's pending refresh on a newly opened thread", async () => {
@@ -474,8 +772,9 @@ it("refreshes an active transcript during a steady stream of invalidations", asy
     invalidate();
     await tick(300);
   }
-  expect(reads.length).toBeGreaterThan(2);
-  expect(reads.length).toBeLessThanOrEqual(6);
+  const historyReads = reads.filter(([method]) => method === "thread.history");
+  expect(historyReads.length).toBeGreaterThan(2);
+  expect(historyReads.length).toBeLessThanOrEqual(6);
   expect(document.getElementById("send").disabled).toBe(false);
 });
 
@@ -486,20 +785,22 @@ it("schedules only one reconnect when reading the pending receipt fails and clos
 });
 
 it("shows both the phone identifier for revocation and the computer key", async () => {
-  const { main } = await phone({ device: "ABCDefgh1234".padEnd(43, "A") });
-  document.querySelector("#tabs button:last-child").click();
-  expect(main.textContent).toContain("Phone ABCDefgh");
-  expect(main.textContent).not.toContain("ABCDefgh1234");
-  expect(main.textContent).toContain("Key AAAA");
+  const { detail } = await phone({ device: "ABCDefgh1234".padEnd(43, "A") });
+  document.querySelector("#settings").click();
+  expect(detail.textContent).toContain("Phone ABCDefgh");
+  expect(detail.textContent).not.toContain("ABCDefgh1234");
+  expect(detail.textContent).toContain("Key AAAA");
 });
 
 it("renames options without detaching the active computer picker or filter buttons", async () => {
   let name = "Office";
   const { invalidate, tick } = await phone({ multiple: true,
     page: (page, _, id) => page.set(10, tuple("complete", id === officeId ? name : "Studio")) });
+  document.getElementById("options").click();
   const select = document.querySelector("select");
   select.value = ownerId;
   select.dispatchEvent(new window.Event("change"));
+  document.getElementById("options").click();
   const picker = document.querySelector("select");
   const filter = document.querySelector("#filters button");
   for (const control of [picker, filter]) {
@@ -519,7 +820,7 @@ it("preserves a full UTF-8 draft slot when a cached owner name would overflow it
   saved.drafts[0][1] += "a".repeat(131072 - Buffer.byteLength(JSON.stringify(saved)));
   const local = new Map([[ownerId, JSON.stringify(saved)]]);
   const { main } = await phone({ local, page: result => result.set(10, tuple("complete", "Studio")) });
-  expect(main.textContent).toContain("More threads · Studio");
+  expect(main.textContent).toContain("Studio");
   expect(Buffer.byteLength(local.get(ownerId))).toBe(131072);
   expect(JSON.parse(local.get(ownerId))).toEqual(saved);
 });
@@ -541,7 +842,7 @@ it.each([false, true])("keeps generated labels distinct with case-folded key col
 it("upgrades a saved hostname, disambiguates renames and keeps the original route", async () => {
   let name = "studio";
   const local = new Map();
-  const { main, tick, calls, invalidate } = await phone({ label: "Mac-Mini.local", multiple: true, local,
+  const { main, detailStatus, tick, calls, invalidate } = await phone({ label: "Mac-Mini.local", multiple: true, local,
     page: (page, _, id) => page.set(10, tuple("complete", id === ownerId ? "Studio" : name)) });
   const labels = () => Array.from(document.querySelectorAll("select option"), option => option.textContent);
   expect(main.textContent).not.toContain(".local");
@@ -555,7 +856,7 @@ it("upgrades a saved hostname, disambiguates renames and keeps the original rout
   main.querySelectorAll(".thread")[1].click();
   await tick();
   expect(calls.at(-1)).toEqual([officeId, "thread.history", "0", "codex"]);
-  expect(document.getElementById("status").textContent).toContain("Office");
+  expect(detailStatus.textContent).toContain("Office");
 });
 
 it.each([2, 3])("keeps the verified name offline and replaces it only from a current v%i inventory", async navigation => {
@@ -565,17 +866,17 @@ it.each([2, 3])("keeps the verified name offline and replaces it only from a cur
   const gate = Promise.withResolvers();
   const write = vi.fn();
   let name = "Studio";
-  const { main, tick, invalidate } = await phone({ navigation, local, write, label: "Mac-Mini.local",
+  const { detail, tick, invalidate } = await phone({ navigation, local, write, label: "Mac-Mini.local",
     page: async result => { await gate.promise; return result.set(10, tuple("complete", name)); } });
-  document.querySelector("#tabs button:last-child").click();
+  document.querySelector("#settings").click();
   const input = document.getElementById("pairing");
   input.focus();
-  expect(main.textContent).toContain("Previous");
+  expect(detail.textContent).toContain("Previous");
   gate.resolve();
   await tick();
-  expect(main.textContent).toContain(navigation === 3 ? "Studio" : "Update PwrAgent");
-  expect(main.textContent).not.toContain("Previous");
-  expect(main.textContent).toContain("test.example.com");
+  expect(detail.textContent).toContain(navigation === 3 ? "Studio" : "Update PwrAgent");
+  expect(detail.textContent).not.toContain("Previous");
+  expect(detail.textContent).toContain("test.example.com");
   expect(document.activeElement).toBe(input);
   invalidate();
   await tick(650);
@@ -583,7 +884,7 @@ it.each([2, 3])("keeps the verified name offline and replaces it only from a cur
   name = undefined;
   invalidate();
   await tick(650);
-  expect(main.textContent).not.toContain("Studio");
+  expect(detail.textContent).not.toContain("Studio");
   expect(JSON.parse(local.get(ownerId))).toEqual(saved);
   expect(write.mock.calls.every(([action]) => action === "writeLocal")).toBe(true);
 });
@@ -601,7 +902,7 @@ it("ignores a superseded connection's delayed owner name after reconnect", async
   gate.resolve(new Map([[6, []], [10, tuple("complete", "Old")]]));
   await tick();
   expect(JSON.parse(local.get(ownerId)).ownerName).toBe("New");
-  expect(main.textContent).toContain("More threads · New");
+  expect(main.textContent).toContain("New");
   expect(main.textContent).not.toContain("Old");
 });
 
@@ -620,7 +921,7 @@ it("keeps colliding routes distinct and scopes writes and failures to their owne
   await tick();
   disconnect(officeId);
   await tick();
-  expect(document.getElementById("status").textContent).toContain("Offline");
+  expect(document.getElementById("status").textContent).toContain("Office offline");
   rows()[0].click();
   await tick();
   const editor = document.querySelector("footer textarea");
@@ -634,12 +935,566 @@ it("keeps colliding routes distinct and scopes writes and failures to their owne
 it("reconciles one disconnected owner without refreshing its live sibling", async () => {
   const { main, tick, calls, disconnect } = await phone({ multiple: true });
   disconnect(officeId);
-  expect(main.querySelectorAll(".thread")).toHaveLength(1);
+  expect(main.querySelectorAll(".thread")).toHaveLength(2);
   await tick(2100);
   expect(main.querySelectorAll(".thread")).toHaveLength(2);
   expect(calls.map(([id]) => id)).toEqual([ownerId, officeId, officeId]);
   await tick(60000);
   expect(calls).toHaveLength(3);
+});
+
+it("isolates remote summaries and resumes only the applied dashboard membership", async () => {
+  const meta = tuple([tuple("local", "included"), tuple("remote", "catching-up")], 90, "local", "Studio");
+  const row = (owner, title, time) => tuple(owner, tuple("same", undefined, undefined, title, undefined, 1, undefined, time)
+    .set(17, "codex").set(18, "recent").set(19, false));
+  const rows = [row("remote", "Remote task", 2), row("local", "Local task", 1)];
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const page = vi.fn(() => tuple(3, new Uint8Array(32), tuple(9, 0), undefined, undefined, rows).set(10, meta));
+  const { main, calls, opened, tick, disconnect, downgrade } = await phone({ page, followDashboard: follow });
+  expect(follow).toHaveBeenCalledOnce();
+  expect(calls[0][3]).toEqual(tuple("gateway", "summary"));
+  const [remote, local] = main.querySelectorAll(".thread");
+  expect(remote.textContent).toContain("Remote task");
+  expect(local.textContent).toContain("Local task");
+  remote.click();
+  await tick();
+  expect(calls).toHaveLength(1);
+  const order = ["local", "remote"].map(owner => tuple(owner, "codex", "same"));
+  const change = tuple(new Uint8Array(32).fill(1), order, [row("local", "Renamed", 3)], meta);
+  follow.mock.calls[0][1].batch(tuple(1, 0, 1, [change], undefined, 9));
+  expect(main.querySelector(".thread").textContent).toContain("Renamed");
+  expect(main.querySelectorAll(".thread")[1]).toBe(remote);
+  disconnect(ownerId);
+  await tick(3100);
+  expect(opened).toEqual([ownerId, ownerId]);
+  expect(follow.mock.calls[1][0]).toEqual(tuple(9n, 1n));
+  expect(page).toHaveBeenCalledOnce();
+  downgrade(1);
+  expect(main.querySelectorAll(".thread")).toHaveLength(0);
+});
+
+it("rechecks a window whose grace ended while waiting for the resume ACK", async () => {
+  const metadata = tuple([tuple("local", "included")], 90, "local");
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const page = vi.fn(() => {
+    const summary = tuple("a", undefined, undefined, "Load " + page.mock.calls.length, undefined, 1, undefined, 1)
+      .set(17, "codex").set(18, "recent").set(19, false);
+    return tuple(3, new Uint8Array(32), tuple(3, 0), undefined, undefined, [tuple("local", summary)]).set(10, metadata);
+  });
+  const { main, tick } = await phone({ page, followDashboard: follow });
+  expect(main.textContent).toContain("Load 1");
+  follow.mockImplementationOnce(() => {});
+  visibility(true);
+  await tick(89000);
+  visibility(false);
+  await tick(1100);
+  expect(main.querySelector(".thread")).toBeNull();
+  follow.mock.calls[1][1].ready();
+  await tick();
+  expect(page).toHaveBeenCalledTimes(2);
+  expect(main.textContent).toContain("Load 2");
+});
+
+it("stages a replay until its target and drops a late page superseded by an update", async () => {
+  const meta = tuple([tuple("local", "included")], 90, "local");
+  const row = (id, time) => tuple("local", tuple(id, undefined, undefined, id, undefined, 1, undefined, time)
+    .set(17, "codex").set(18, "recent").set(19, false));
+  const batch = (seq, name) => tuple(1, seq - 1, seq, [tuple(new Uint8Array(32).fill(seq),
+    [tuple("local", "codex", name)], [row(name, seq)], meta, Uint8Array.of(1))], undefined, 9);
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const late = Promise.withResolvers();
+  const page = vi.fn((_, cursor) => cursor ? late.promise : tuple(3, new Uint8Array(32), tuple(9, 0),
+    undefined, undefined, [row("Original", 1)], Uint8Array.of(1)).set(10, meta));
+  const { main, tick, disconnect } = await phone({ page, followDashboard: follow });
+  follow.mockImplementationOnce(() => {});
+  disconnect(ownerId);
+  await tick(3100);
+  const feed = follow.mock.calls[1][1];
+  feed.batch(batch(1, "Intermediate"));
+  expect(main.textContent).toContain("Original");
+  feed.batch(batch(2, "Latest"));
+  feed.ready();
+  expect(main.textContent).toContain("Latest");
+  pageMore(main);
+  await tick();
+  expect(page).toHaveBeenCalledTimes(2);
+  feed.batch(batch(3, "Newest"));
+  late.resolve(tuple(3, new Uint8Array(32).fill(2), tuple(9, 2), undefined, undefined, [row("Stale", 1)]).set(10, meta));
+  await tick();
+  expect(main.textContent).toContain("Newest");
+  expect(main.textContent).not.toContain("Stale");
+});
+
+function dashboardFixture() {
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const meta = tuple([tuple("local", "included"), tuple("remote", "included")], 90, "local");
+  const row = (id, title, time, owner = "local") => tuple(owner, tuple(id, undefined, undefined, title, undefined, 1, undefined, time)
+    .set(17, "codex").set(18, "recent").set(19, false));
+  const revision = seq => new Uint8Array(32).fill(seq);
+  const next = Uint8Array.of(1);
+  const snapshot = (seq, rows, more = false) => tuple(3, revision(seq), tuple(9, seq),
+    undefined, undefined, rows, more ? next : undefined).set(10, meta);
+  function change(seq, rows, more = false) {
+    const order = rows.map(item => tuple(item.get(1), "codex", item.get(2).get(1)));
+    const update = tuple(revision(seq), order, rows, meta, more ? next : undefined);
+    follow.mock.calls.at(-1)[1].batch(tuple(1, seq - 1, seq, [update], undefined, 9));
+  }
+  const more = () => pageMore(document.getElementById("main"));
+  return { follow, row, snapshot, change, more };
+}
+
+function pathRestored() {
+  window.dispatchEvent(new window.Event("online"));
+  window.dispatchEvent(new window.Event("pwragent-network-change"));
+}
+
+it.each(["before", "during"])("admits one sibling retry for a disconnect %s interactive sign-in", async when => {
+  const { main, detail, tick, opened, disconnect } = await phone({ multiple: true });
+  const bridge = window.webkit.messageHandlers.phone.postMessage;
+  const original = bridge.getMockImplementation();
+  const signing = Promise.withResolvers();
+  bridge.mockImplementation(request => {
+    if (request.action !== "open") return original(request);
+    if (request.interactive === "yes") return signing.promise;
+    return Promise.resolve("sign-in");
+  });
+  main.querySelector("button.thread").click();
+  await tick();
+  const signIn = [...detail.querySelectorAll("button")].find(button => button.textContent === "Sign in");
+  signIn.click();
+  await tick();
+  const interactive = bridge.mock.calls.find(([request]) => request.interactive === "yes")[0];
+  const sibling = interactive.slot === ownerId ? officeId : ownerId;
+  bridge.mockImplementation(original);
+  if (when === "before") disconnect(sibling);
+  visibility(true);
+  if (when === "during") disconnect(sibling);
+  await tick(2000);
+  expect(opened).toHaveLength(2);
+  signing.resolve("ready");
+  await tick();
+  visibility(false);
+  await tick();
+  expect(opened.slice(2)).toEqual([sibling]);
+  await tick(2000);
+  expect(opened).toHaveLength(3);
+});
+
+it("probes the final handoff after a successful early probe, coalescing a burst", async () => {
+  const { probe, tick } = await phone();
+  window.dispatchEvent(new window.Event("online"));
+  expect(probe).toHaveBeenCalledOnce();
+  await tick(300);
+  for (let i = 0; i < 20; i++) window.dispatchEvent(new window.Event("pwragent-network-change"));
+  await tick(200);
+  expect(probe).toHaveBeenCalledTimes(2);
+  await tick(1000);
+  expect(probe).toHaveBeenCalledTimes(2);
+  pathRestored();
+  visibility(true);
+  await tick(500);
+  expect(probe).toHaveBeenCalledTimes(3);
+});
+
+it("checks one live gateway after a short return and a burst of path changes without remounting", async () => {
+  const { follow, row, snapshot } = dashboardFixture();
+  const { main, tick, opened, probe, calls } = await phone({
+    followDashboard: follow, page: () => snapshot(0, [row("a", "Work", 1)]),
+  });
+  const node = main.querySelector(".thread");
+  visibility(true);
+  pathRestored();
+  await tick(4999);
+  expect(probe).not.toHaveBeenCalled();
+  visibility(false);
+  pathRestored();
+  pathRestored();
+  await tick();
+  expect(opened).toEqual([ownerId]);
+  expect(probe).toHaveBeenCalledTimes(1);
+  expect(main.querySelector(".thread")).toBe(node);
+  expect(follow).toHaveBeenCalledOnce();
+  expect(calls).toHaveLength(1);
+});
+
+it("stops background retry on loss during a brief return and resumes the applied cursor once", async () => {
+  const { follow, row, snapshot } = dashboardFixture();
+  const { tick, opened, disconnect, calls } = await phone({
+    followDashboard: follow, page: () => snapshot(0, [row("a", "Work", 1)]),
+  });
+  visibility(true);
+  disconnect(ownerId);
+  await tick(3000);
+  pathRestored();
+  expect(opened).toEqual([ownerId]);
+  visibility(false);
+  pathRestored();
+  await tick(3000);
+  expect(opened).toEqual([ownerId, ownerId]);
+  expect(follow.mock.calls[1][0]).toEqual(tuple(9n, 0n));
+  expect(calls).toHaveLength(1);
+});
+
+it("wakes a disconnected dashboard immediately, coalesces retries and leaves refused owners alone", async () => {
+  const { tick, opened, disconnect, probe } = await phone({ multiple: true });
+  disconnect(officeId);
+  disconnect(ownerId, new ReadError(WireErrorCode.ERR_PEER_REVOKED));
+  pathRestored();
+  pathRestored();
+  await tick();
+  expect(opened).toEqual([ownerId, officeId, officeId]);
+  await tick(30000);
+  expect(opened).toHaveLength(3);
+  expect(probe).not.toHaveBeenCalled();
+});
+
+it("backs off flapping connections until the dashboard has stayed live for ten seconds", async () => {
+  const { tick, disconnect, opens } = await phone();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  const delays = [750, 1500, 3000, 6000, 12000, 22500, 22500];
+  for (const [index, delay] of delays.entries()) {
+    disconnect(ownerId);
+    await tick(delay - 1);
+    expect(opens()).toBe(index + 1);
+    await tick(1);
+    expect(opens()).toBe(index + 2);
+  }
+  await tick(10000);
+  disconnect(ownerId);
+  await tick(750);
+  expect(opens()).toBe(delays.length + 2);
+});
+
+it("permits one prompt reconnect after a silent handoff without clearing accumulated backoff", async () => {
+  const { disconnect, tick, opens, probe } = await phone();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  for (const delay of [750, 1500, 3000, 6000]) {
+    disconnect(ownerId);
+    await tick(delay);
+  }
+  expect(opens()).toBe(5);
+  pathRestored();
+  expect(probe).toHaveBeenCalledOnce();
+  await tick(3000);
+  disconnect(ownerId);
+  await tick(1);
+  expect(opens()).toBe(6);
+  disconnect(ownerId);
+  await tick(9999);
+  expect(opens()).toBe(6);
+});
+
+function openRecheck() {
+  const options = document.getElementById("options");
+  expect(options.closest("[hidden], [inert]")).toBeNull();
+  options.click();
+  const sheet = document.getElementById("filter-sheet");
+  expect(sheet.open).toBe(true);
+  const button = [...sheet.querySelectorAll("button")].find(item => item.textContent === "Recheck dashboard");
+  expect(button).toBeDefined();
+  expect(button.closest("[hidden], [inert]")).toBeNull();
+  return button;
+}
+
+it("shares one visible Filters recheck until the gateway range is applied or aborted", async () => {
+  const { follow, row, snapshot } = dashboardFixture();
+  const { tick, calls, main } = await phone({ followDashboard: follow, page: () => snapshot(0, [row("a", "Work", 1)]) });
+  const check = openRecheck();
+  follow.mockImplementation(() => {});
+  check.click();
+  expect(check.disabled).toBe(true);
+  check.click();
+  await tick();
+  expect(check.disabled).toBe(true);
+  expect(calls).toHaveLength(2);
+  follow.mock.calls.at(-1)[1].ready();
+  await tick();
+  expect(check.disabled).toBe(false);
+  check.click();
+  document.getElementById("close-filters").click();
+  main.querySelector(".thread").click();
+  await tick();
+  expect(check.disabled).toBe(true);
+  visibility(true);
+  await tick();
+  expect(check.disabled).toBe(false);
+});
+
+it("reports one pending transition and settles only after every participating route", async () => {
+  await phone();
+  const { DashboardRecheck } = await import("../apps/ios/connection-supervisor");
+  const lifetime = new AbortController();
+  const connected = { state: "Live", load: vi.fn() };
+  const offline = { state: "Offline", reconnect: vi.fn() };
+  const denied = { state: "Access removed" };
+  const action = new DashboardRecheck(lifetime.signal, [connected, offline, denied]);
+  const transitions = [];
+  const unsubscribe = action.subscribe(value => transitions.push(value));
+  const first = action.run();
+  expect(action.run()).toBe(first);
+  expect(connected.load).toHaveBeenCalledOnce();
+  expect(offline.reconnect).toHaveBeenCalledOnce();
+  action.settle(offline);
+  action.settle(offline);
+  expect(action.pending).toBe(true);
+  action.settle(connected);
+  await first;
+  expect(action.pending).toBe(false);
+  expect(transitions).toEqual([false, true, false]);
+  unsubscribe();
+  const second = action.run();
+  lifetime.abort();
+  await second;
+  expect(transitions).toHaveLength(3);
+  expect(action.pending).toBe(false);
+});
+
+it("allows an explicit recheck after a private reconnect failed during catch-up", async () => {
+  const page = vi.fn(result => result);
+  const { tick, disconnect } = await phone({ page });
+  page.mockRejectedValueOnce(new Error("page unavailable"));
+  disconnect(ownerId);
+  await tick(1000); // After redial, before the automatic page retry.
+  expect(page).toHaveBeenCalledTimes(2);
+  const check = openRecheck();
+  check.click();
+  await tick();
+  expect(page).toHaveBeenCalledTimes(3);
+  expect(check.disabled).toBe(false);
+  await tick(1000);
+  expect(page).toHaveBeenCalledTimes(3);
+});
+
+it("keeps retry admission within the four dashboard dial slots across a simultaneous wake", async () => {
+  const extra = Array.from({ length: 16 }, (_, i) => ({
+    id: computerId(i + 2), label: "Host " + i, key: "B".repeat(43),
+  }));
+  let stall = false;
+  const release = Promise.withResolvers();
+  const { tick, opened, disconnect } = await phone({ extra, width: 1, page: async result => {
+    if (stall) await release.promise;
+    return result;
+  } });
+  stall = true;
+  const initial = opened.slice();
+  expect(initial).toHaveLength(17);
+  for (const id of initial) disconnect(id);
+  pathRestored();
+  await tick(3000);
+  expect(opened).toHaveLength(21);
+  release.resolve();
+  await tick();
+  expect(opened).toHaveLength(34);
+  expect(new Set(opened.slice(17))).toEqual(new Set(initial));
+});
+
+it.each([true, false])("purges a refused view before rechecking gateway access once (allowed=%s)", async allowed => {
+  const { follow, row, snapshot } = dashboardFixture();
+  const replacement = Promise.withResolvers();
+  const page = vi.fn(() => replacement.promise).mockReturnValueOnce(snapshot(0, [row("a", "Remote", 1, "remote")]));
+  const { main, tick, opened } = await phone({ page, followDashboard: follow });
+  const refusal = new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+  expect(main.textContent).toContain("Remote");
+  follow.mock.calls[0][1].reset(refusal);
+  expect(main.querySelector(".thread")).toBeNull();
+  await tick();
+  expect(page).toHaveBeenCalledTimes(2);
+  if (allowed) replacement.resolve(snapshot(1, [row("b", "Local", 1)]).set(10, tuple([tuple("local", "included")], 90, "local")));
+  else replacement.reject(refusal);
+  await tick(31000);
+  expect(opened).toEqual([ownerId]);
+  expect(page).toHaveBeenCalledTimes(2);
+  expect(main.textContent.includes("Local")).toBe(allowed);
+  expect(main.textContent).not.toContain("Remote");
+  expect(follow).toHaveBeenCalledTimes(allowed ? 2 : 1);
+});
+
+it.each([true, false])("purges once if contributor loss races a page denial (reset first=%s)", async resetFirst => {
+  const { follow, row, snapshot, more } = dashboardFixture();
+  const late = Promise.withResolvers();
+  const page = vi.fn(() => snapshot(1, [row("b", "Replacement", 1)]))
+    .mockReturnValueOnce(snapshot(0, [row("a", "Old", 2, "remote")], true))
+    .mockReturnValueOnce(late.promise);
+  const { main, tick } = await phone({ page, followDashboard: follow });
+  const feed = follow.mock.calls[0][1];
+  more();
+  await tick();
+  const refusal = new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+  if (resetFirst) feed.reset(refusal);
+  expect(page).toHaveBeenCalledTimes(2);
+  late.reject(refusal);
+  await tick();
+  if (!resetFirst) feed.reset(refusal);
+  await tick();
+  expect(page).toHaveBeenCalledTimes(3);
+  expect(main.textContent).toContain("Replacement");
+  expect(main.textContent).not.toContain("Old");
+});
+
+it.each(["update", "resume", "expiry", "failure"])("keeps a complete applied range while repairing after %s", async cause => {
+  const { follow, row, snapshot, change, more } = dashboardFixture();
+  const old = row("a", "Original", 3), fresh = row("a", "Updated", 4), tail = row("b", "Anchor", 1);
+  const pending = Promise.withResolvers();
+  let repair = false;
+  const page = vi.fn((_, cursor) => cursor ? (repair ? pending.promise : snapshot(0, [tail]))
+    : repair ? snapshot(1, [fresh], true) : snapshot(0, [old], true));
+  const { main, tick, disconnect } = await phone({ page, followDashboard: follow });
+  more();
+  await tick();
+  repair = true;
+  if (cause === "resume") {
+    follow.mockImplementationOnce(() => {});
+    disconnect(ownerId);
+    await tick(3100);
+  }
+  const anchor = main.querySelectorAll(".thread")[1];
+  expect(anchor.textContent).toContain("Anchor");
+  if (cause === "expiry") follow.mock.calls[0][1].reset(new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED));
+  else change(1, [fresh], true);
+  if (cause === "resume") follow.mock.calls[1][1].ready();
+  await tick();
+  expect(main.querySelectorAll(".thread")[1]).toBe(anchor);
+  expect(main.textContent).toContain("Original");
+  if (cause === "failure") pending.reject(new Error("offline"));
+  else pending.resolve(snapshot(1, [tail]));
+  await tick();
+  expect(main.querySelectorAll(".thread")[1]).toBe(anchor);
+  expect(main.textContent).toContain(cause === "failure" ? "Original" : "Updated");
+  if (cause === "failure") {
+    await tick(3100);
+    expect(follow.mock.calls.at(-1)[0]).toEqual(tuple(9n, 0n));
+  }
+});
+
+it("keeps an open review on a later page mounted during a stalled repair", async () => {
+  const { follow, row, snapshot, change, more } = dashboardFixture();
+  const review = tuple("github.com", "org", "repo", 7, "Review on page two", "passing", "open");
+  const tail = row("0", "Tail", 1);
+  tail.get(2).set(21, [review]);
+  const pending = Promise.withResolvers();
+  let repair = false;
+  const { main, detail, tick } = await phone({ followDashboard: follow, navigation: 4, reviews: [review],
+    page(result, cursor, _, key) {
+      if (key) return result.set(10, tuple(100));
+      if (cursor) return repair ? pending.promise : snapshot(0, [tail]);
+      return snapshot(0, [row("a", "Original", 2)], true);
+    } });
+  more();
+  await tick();
+  document.querySelector("#tabs button:nth-child(3)").click();
+  main.querySelector(".review").click();
+  await tick();
+  const heading = detail.querySelector("h1");
+  expect(heading.textContent).toContain("Review on page two");
+  repair = true;
+  change(1, [row("a", "Updated", 3)], true);
+  await tick();
+  expect(detail.querySelector("h1")).toBe(heading);
+  pending.resolve(snapshot(1, [tail]));
+  await tick();
+  expect(detail.querySelector("h1")).toBe(heading);
+});
+
+it("keeps a verified review across unrelated revisions until the local baseline changes", async () => {
+  const { follow, row, snapshot, change } = dashboardFixture();
+  const pr = tuple("github.com", "org", "repo", 7, "Repair", "passing", "open");
+  const local = row("0", "Local", 3);
+  local.get(2).set(21, [pr]);
+  const { main, tick } = await phone({ navigation: 4, followDashboard: follow, page(result, _, id, review) {
+    if (!review) return snapshot(0, [local]);
+    result.get(6)[0].set(21, [new Map(pr).set(7, "merged")]);
+    return result.set(10, tuple(100));
+  } });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  main.querySelector(".review").click();
+  await tick();
+  document.getElementById("back").click();
+  expect(main.textContent).toContain("merged");
+  const remote = row("0", "Remote", 1, "remote");
+  remote.get(2).set(21, [new Map(pr).set(6, "failing")]);
+  change(1, [local, remote]);
+  expect(main.textContent).toContain("merged");
+  document.getElementById("refresh").click();
+  await tick();
+  expect(main.textContent).toContain("merged");
+  const newer = row("0", "Local", 4);
+  newer.get(2).set(21, [new Map(pr).set(6, "failing")]);
+  change(1, [newer]);
+  expect(main.textContent).not.toContain("merged");
+  expect(main.textContent).toContain("Last check unknown");
+});
+
+it("coalesces manual refreshes behind a pending continuation and restores the resulting depth", async () => {
+  const { follow, row, snapshot, more } = dashboardFixture();
+  const pending = Promise.withResolvers();
+  const log = [];
+  let active = 0, peak = 0;
+  const { main, tick } = await phone({ followDashboard: follow, async page(_, cursor) {
+    log.push(cursor);
+    peak = Math.max(peak, ++active);
+    if (log.length === 2) await pending.promise;
+    active--;
+    return cursor ? snapshot(0, [row("b", "Tail", 1)]) : snapshot(0, [row("a", "Head", 2)], true);
+  } });
+  more();
+  for (let i = 0; i < 5; i++) document.getElementById("refresh").click();
+  await tick();
+  expect(log).toEqual([0, 1]);
+  pending.resolve();
+  await tick();
+  expect(log).toEqual([0, 1, 0, 1]);
+  expect(peak).toBe(1);
+  expect(main.textContent).toContain("Tail");
+});
+
+it("bounds repair when a continuation keeps expiring after the replacement head", async () => {
+  const meta = tuple([tuple("local", "included")], 90, "local");
+  const head = tuple("local", tuple("first", undefined, undefined, "First", undefined, 1, undefined, 2)
+    .set(17, "codex").set(18, "recent").set(19, false));
+  const tail = tuple("local", tuple("next", undefined, undefined, "Next", undefined, 1, undefined, 1)
+    .set(17, "codex").set(18, "recent").set(19, false));
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  let expired = 0, initial = true;
+  const page = vi.fn((_, cursor) => {
+    if (cursor && !initial) {
+      // Cap the counterexample itself even if recovery recurses.
+      if (++expired > 2) throw new Error("Unbounded repair");
+      throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+    }
+    return tuple(3, new Uint8Array(32), tuple(3, 0), undefined, undefined, cursor ? [tail] : [head],
+      cursor ? undefined : Uint8Array.of(1)).set(10, meta);
+  });
+  const { main, tick } = await phone({ page, followDashboard: follow });
+  pageMore(main);
+  await tick();
+  expect(main.textContent).toContain("Next");
+  initial = false;
+  follow.mock.calls[0][1].reset(new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED));
+  await tick();
+  expect(expired).toBe(1);
+  expect(page).toHaveBeenCalledTimes(4);
+});
+
+it("ignores a detached dashboard callback and purges late refusals on the current feed", async () => {
+  const metadata = tuple([tuple("local", "included")], 90, "local");
+  const summary = tuple("a", undefined, undefined, "First", undefined, 1, undefined, 1)
+    .set(17, "codex").set(18, "recent").set(19, false);
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const page = vi.fn(() => tuple(3, new Uint8Array(32), tuple(3, 0), undefined, undefined,
+    [tuple("local", summary)]).set(10, metadata));
+  const { main, tick } = await phone({ page, followDashboard: follow });
+  expect(follow).toHaveBeenCalledOnce();
+  visibility(true);
+  await tick(5000); // A shorter absence keeps the same live feed.
+  visibility(false);
+  await tick();
+  expect(follow).toHaveBeenCalledTimes(2);
+  expect(page).toHaveBeenCalledOnce();
+  const reset = new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+  follow.mock.calls[0][1].reset(reset);
+  expect(main.textContent).toContain("First");
+  follow.mock.calls[1][1].reset(reset);
+  expect(main.querySelectorAll(".thread")).toHaveLength(0);
 });
 
 it("clears the owner's dashboard rows immediately on loss of read access", async () => {
@@ -680,6 +1535,7 @@ it("keeps local watches and drafts on the right owner after reload", async () =>
   dom.window.close();
   vi.resetModules();
   const second = await phone({ multiple: true, local });
+  selectTab("Attention");
   const watched = [...document.querySelectorAll("#filters button")].find(b => b.textContent === "Watched");
   watched.click();
   expect(second.main.querySelectorAll(".thread")).toHaveLength(1);
@@ -696,13 +1552,14 @@ it("isolates an unreadable owner vault and restores its watches on retry", async
   });
   const { main, calls, tick } = await phone({ multiple: true, local });
   expect(calls.map(([id]) => id)).toEqual([ownerId]);
-  expect(document.getElementById("status").textContent).toContain("Office · Storage unavailable");
+  expect(document.getElementById("status").textContent).toContain("Office storage unavailable");
   expect(main.querySelectorAll(".thread")).toHaveLength(1);
   get.mockRestore();
   local.set(officeId, JSON.stringify({ device: phoneKey, watched: [JSON.stringify([officeId, "codex", "0"])], drafts: [] }));
   await tick(2100);
   expect(calls.map(([id]) => id)).toEqual([ownerId, officeId]);
-  document.querySelector("#filters button:nth-of-type(2)").click();
+  selectTab("Attention");
+  selectLens("Watched");
   expect(main.querySelectorAll(".thread")).toHaveLength(1);
   expect(main.textContent).toContain("Office");
 });
@@ -722,7 +1579,7 @@ it("dates a selected review from the owner, reconciles the list and drops it on 
   const old = tuple("github.com", "org", "repo", 7, "Repair", "passing", "open");
   const observed = Date.UTC(2026, 11, 19, 0, 15);
   let verifies = 0;
-  const { main, tick, disconnect } = await phone({ navigation: 4, reviews: [old], page: (result, _, id, review) => {
+  const { main, detail, tick, disconnect } = await phone({ navigation: 4, reviews: [old], page: (result, _, id, review) => {
     if (review) {
       verifies++;
       expect(review).toEqual(tuple("github.com", "org", "repo", 7));
@@ -731,20 +1588,21 @@ it("dates a selected review from the owner, reconciles the list and drops it on 
     }
     return result;
   } });
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("[data-tab=Reviews]").click();
   expect(verifies).toBe(0);
   expect(main.textContent).toContain("Last check unknown");
   main.querySelector(".review").click();
   await tick();
   expect(verifies).toBe(1);
-  expect(main.textContent).toContain("merged");
-  expect(main.textContent).toContain(new Date(observed).toLocaleString());
+  expect(detail.textContent).toContain("merged");
+  expect(detail.textContent).toContain(new Date(observed).toLocaleString());
   document.getElementById("back").click();
   expect(main.querySelector(".review").textContent).toContain("merged");
   main.querySelector(".review").click();
   await tick();
   disconnect(ownerId);
-  expect(main.textContent).not.toContain("Repair");
+  expect(detail.querySelector("h1")).toBeNull();
+  expect(main.textContent).not.toContain(new Date(observed).toLocaleString());
 });
 
 it("does not mask a subsequent merge with a checked open observation", async () => {
@@ -756,7 +1614,7 @@ it("does not mask a subsequent merge with a checked open observation", async () 
       if (key) page.set(10, tuple(100));
       return page;
     } });
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("[data-tab=Reviews]").click();
   main.querySelector(".review").click();
   await tick();
   merged = true;
@@ -778,7 +1636,7 @@ it.each(["during", "after"])("shows live failing checks arriving %s verification
       if (key) page.set(10, tuple(100));
       return page;
     } });
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("[data-tab=Reviews]").click();
   main.querySelector(".review").click();
   await tick();
   if (timing === "after") {
@@ -806,7 +1664,7 @@ it("keeps a verified head through failures, older observations and superseded ch
   const pr = tuple("gitlab.com", "group", "repo", 1, "Repair", "passing", "open");
   const gate = Promise.withResolvers();
   let request = 0;
-  const { main, tick } = await phone({ navigation: 4, reviews: [pr],
+  const { main, detail, detailStatus, tick } = await phone({ navigation: 4, reviews: [pr],
     page: async (result, _, id, key) => {
       if (!key) return result;
       const step = ++request;
@@ -815,7 +1673,7 @@ it("keeps a verified head through failures, older observations and superseded ch
       result.get(6)[0].set(21, [new Map(pr).set(12, current ? "new-sha" : "old-sha").set(13, "gitlab")]);
       return step === 3 ? result : result.set(10, tuple(step === 4 ? 100 : step === 1 ? 300 : 200));
     } });
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("[data-tab=Reviews]").click();
   main.querySelector(".review").click();
   document.getElementById("back").click();
   main.querySelector(".review").click();
@@ -823,54 +1681,54 @@ it("keeps a verified head through failures, older observations and superseded ch
   gate.resolve();
   await tick();
   for (const label of ["Check now", "Try again"]) {
-    expect(main.textContent).toContain("new-sha");
-    [...main.querySelectorAll("button")].find(b => b.textContent === label).click();
+    expect(detail.textContent).toContain("new-sha");
+    [...detail.querySelectorAll("button")].find(b => b.textContent === label).click();
     await tick();
-    expect(document.getElementById("status").textContent).toContain("Couldn’t verify");
+    expect(detailStatus.textContent).toContain("Couldn’t verify");
   }
-  expect(main.textContent).toContain("new-sha");
-  expect(main.textContent).not.toContain("old-sha");
+  expect(detail.textContent).toContain("new-sha");
+  expect(detail.textContent).not.toContain("old-sha");
 });
 
 it("removes detached review details on an owner refusal", async () => {
-  const { main, tick } = await phone({ navigation: 4, width: 1, reviews: [tuple("github.com", "org", "repo", 5, "Gone")],
+  const { main, detail, tick } = await phone({ navigation: 4, width: 1, reviews: [tuple("github.com", "org", "repo", 5, "Gone")],
     page: (page, _, id, review) => {
       if (review) throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
       return page;
     } });
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("[data-tab=Reviews]").click();
   main.querySelector(".review").click();
   await tick();
-  expect(main.textContent).not.toContain("Gone");
+  expect(detail.textContent).not.toContain("Gone");
+  expect(document.getElementById("detail").hidden).toBe(true);
   expect(document.getElementById("title").textContent).toBe("Reviews");
 });
 
 it.each([2, 3])("describes a delayed and failed v%i read as an owner snapshot", async navigation => {
   const gate = Promise.withResolvers();
   let reads = 0;
-  const { main, tick } = await phone({ navigation, width: 1,
+  const { main, detail, detailStatus, tick } = await phone({ navigation, width: 1,
     reviews: [tuple("github.com", "org", "repo", 5, "Review 5")],
     page: result => ++reads === 1 ? result : gate.promise });
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("[data-tab=Reviews]").click();
   main.querySelector(".review").click();
   await tick();
-  const status = document.getElementById("status");
-  const pending = status.textContent;
+  const pending = detailStatus.textContent;
   gate.reject(new Error("offline"));
   await tick();
   expect(pending).toContain("Reading saved review");
-  expect(status.textContent).toContain("Couldn’t read saved review");
-  expect(main.textContent).toContain("Last check unknown");
-  expect(main.textContent).not.toContain("Try again");
+  expect(detailStatus.textContent).toContain("Couldn’t read saved review");
+  expect(detail.textContent).toContain("Last check unknown");
+  expect(detail.textContent).not.toContain("Try again");
 });
 
 it("leaves older owners unverified without using the screen clock", async () => {
-  const { main, tick } = await phone({ reviews: [tuple("github.com", "org", "repo", 5, "Review 5")] });
-  document.querySelector("#tabs button:nth-child(3)").click();
+  const { main, detail, detailStatus, tick } = await phone({ reviews: [tuple("github.com", "org", "repo", 5, "Review 5")] });
+  document.querySelector("[data-tab=Reviews]").click();
   main.querySelector(".review").click();
   await tick();
-  expect(main.textContent).toContain("Last check unknown");
-  expect(document.getElementById("status").textContent).not.toContain("Snapshot");
+  expect(detail.textContent).toContain("Last check unknown");
+  expect(detailStatus.textContent).not.toContain("Snapshot");
 });
 
 it("keeps focused reviews attached across overlapping pages and live invalidations", async () => {
@@ -881,7 +1739,7 @@ it("keeps focused reviews attached across overlapping pages and live invalidatio
     }
     return page;
   } });
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("[data-tab=Reviews]").click();
   const first = main.querySelector(".review");
   first.focus();
   let added = 0;
@@ -889,7 +1747,7 @@ it("keeps focused reviews attached across overlapping pages and live invalidatio
     for (const record of records) added += Array.from(record.addedNodes).filter(node => node.className === "review").length;
   });
   observer.observe(main, { childList: true });
-  main.lastElementChild.click();
+  pageMore(main);
   await tick();
   invalidate();
   await tick(650);
@@ -901,23 +1759,70 @@ it("keeps focused reviews attached across overlapping pages and live invalidatio
 
 it.each(["head", "thread"])("opens the current review after only its %s changes", async change => {
   let updated = false;
-  const { main, tick, invalidate, calls } = await phone({ page: page => {
+  const { main, detail, tick, invalidate, calls } = await phone({ page: page => {
     const row = page.get(6)[updated && change === "thread" ? 1 : 0];
     const pr = tuple("github.com", "org", "repo", 7, "Repair");
     pr.set(12, updated && change === "head" ? "new-sha" : "old-sha");
     row.set(21, [pr]);
     return page;
   } });
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("[data-tab=Reviews]").click();
   updated = true;
   invalidate();
   await tick(650);
   main.querySelector(".review").click();
   await tick();
-  expect(main.textContent).toContain(change === "head" ? "new-sha" : "old-sha");
-  main.querySelector(".notice").click();
+  expect(detail.textContent).toContain(change === "head" ? "new-sha" : "old-sha");
+  detail.querySelector(".notice").click();
   await tick();
   expect(calls.at(-1)).toEqual([ownerId, "thread.history", change === "thread" ? "1" : "0", "codex"]);
+});
+
+it.each(["attached", "moved", "gateway"])("returns from a linked thread only to the original current review (%s)", async outcome => {
+  const pr = tuple("github.com", "org", "repo", 7, "Repair", "passing", "open");
+  let updated = false, exact = 0;
+  const routed = outcome === "gateway" ? [{ id: computerId(3), key: "B".repeat(43), via: ownerId, hostname: "", team: "" }] : [];
+  const targetOwnerId = routed[0]?.id ?? ownerId;
+  const { main, detail, tick, invalidate } = await phone({ navigation: 4, extra: routed, offers: routed, page: async (page, _, id, review) => {
+    if (id !== targetOwnerId) return page;
+    const target = updated && outcome === "moved" ? 1 : 0;
+    page.get(6)[target].set(21, [new Map(pr).set(12, updated ? "new-sha" : "old-sha")]);
+    if (review) {
+      exact++;
+      page.set(10, tuple(100 + exact));
+    }
+    return page;
+  } });
+  selectTab("Reviews");
+  main.scrollTop = 60;
+  main.querySelector(".review").focus();
+  main.querySelector(".review").click();
+  await tick();
+  expect(detail.textContent).toContain("old-sha");
+  detail.scrollTop = 140;
+  detail.querySelector(".notice").click();
+  await tick();
+  const back = document.getElementById("back");
+  expect(back.textContent).toContain("Review #7");
+  // Live update arrives on the still-mounted dashboard while inside the thread.
+  updated = true;
+  invalidate(targetOwnerId);
+  await tick(650);
+  back.click();
+  await tick();
+  if (outcome === "moved") {
+    expect(exact).toBe(1);
+    expect(detail.querySelector(".facts")).toBeNull();
+    expect(main.querySelector(".review")).toBeTruthy();
+    return;
+  }
+  expect(exact).toBe(2);
+  expect(detail.textContent).toContain("new-sha");
+  expect(document.activeElement).toBe(detail.querySelector(".notice"));
+  expect(detail.scrollTop).toBe(140);
+  back.click();
+  expect(main.scrollTop).toBe(60);
+  expect(document.activeElement).toBe(main.querySelector(".review"));
 });
 
 it("discards review details when the operator leaves the list during the exact read", async () => {
@@ -928,9 +1833,9 @@ it("discards review details when the operator leaves the list during the exact r
       if (++requests === 2) await gate.promise;
       return result;
     } });
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("[data-tab=Reviews]").click();
   main.querySelector(".review").click();
-  document.querySelector("#tabs button").click();
+  document.querySelector("[data-tab=Attention]").click();
   gate.resolve();
   await tick();
   expect(requests).toBe(2);
@@ -942,17 +1847,17 @@ it("keeps queue, checks in progress, revision and known zero changes separate", 
   const pr = tuple("github.com", "group", "repo", 7, "Repair", "failing", "open",
     "ready_for_review", "main", "fix", "mergeable", "0123456789", "github", true,
     "merge_queue", "removed", "checks_failed", 0);
-  const { main, tick } = await phone({ reviews: [pr] });
-  document.querySelector("#tabs button:nth-child(3)").click();
+  const { main, detail, tick } = await phone({ reviews: [pr] });
+  document.querySelector("[data-tab=Reviews]").click();
   expect(main.querySelectorAll(".review")).toHaveLength(1);
   main.querySelector(".review").click();
   await tick();
-  expect(main.textContent).toContain("failing");
-  expect(main.textContent).toContain("still running");
-  expect(main.textContent).toContain("checks failed");
-  expect(main.textContent).toContain("0 files");
-  expect(main.textContent).toContain("0123456789");
-  expect(main.textContent).not.toContain("0 commits");
+  expect(detail.textContent).toContain("failing");
+  expect(detail.textContent).toContain("still running");
+  expect(detail.textContent).toContain("checks failed");
+  expect(detail.textContent).toContain("0 files");
+  expect(detail.textContent).toContain("0123456789");
+  expect(detail.textContent).not.toContain("0 commits");
 });
 
 it.each(["dispatched", "failed", "manual"])("persists draft before dropping the %s receipt", async outcome => {
@@ -1003,7 +1908,7 @@ it.each(["expired", "success", "revoked"])("coalesces refresh taps during pagina
     if (cursor) await gate.promise;
     return result;
   } });
-  main.lastElementChild.click();
+  pageMore(main);
   await tick();
   document.getElementById("refresh").click();
   document.getElementById("refresh").click();
@@ -1020,10 +1925,11 @@ it.each(["expired", "success", "revoked"])("coalesces refresh taps during pagina
 it("keeps Needs you live when a scheduled invalidation overlaps an expired page", async () => {
   const gate = Promise.withResolvers();
   const { main, invalidate, tick, reads } = await phone({ page: (result, cursor) => cursor ? gate.promise : result });
+  selectTab("Attention");
   const chip = [...document.querySelectorAll("#filters button")].find(node => node.textContent === "Needs you");
   chip.click();
   invalidate();
-  main.lastElementChild.click();
+  pageMore(main);
   await tick(650);
   gate.reject(new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED));
   await tick(650);
@@ -1044,7 +1950,7 @@ it("keeps the browsed range through changes and swaps only a complete refresh", 
     for (const row of result.get(6)) row.set(4, revision + row.get(1));
     return result;
   } });
-  main.lastElementChild.click();
+  pageMore(main);
   await tick();
   const last = [...main.querySelectorAll(".thread")].at(-1);
   last.focus();
@@ -1064,12 +1970,11 @@ it("keeps the browsed range through changes and swaps only a complete refresh", 
   fail = true;
   main.querySelector(".recovery button").click();
   await tick();
-  expect(main.textContent).toContain("Couldn’t refresh Owner");
   expect(main.textContent).toContain("old4");
   expect(main.textContent).not.toContain("new0");
+  // Automatic backoff retries the failed refresh without a manual button.
   fail = false;
-  document.getElementById("refresh").click();
-  await tick();
+  await tick(1100);
   expect(reads.map(([, cursor]) => cursor)).toEqual([0, 1, 0, 1, 0, 1]);
   expect(main.textContent).toContain("new4");
   expect(main.querySelector(".recovery")).toBeNull();
@@ -1082,7 +1987,7 @@ it("anchors the first visible thread below the recovery panel during a paged ref
     if (inserted && !cursor) result.get(6).unshift(new Map(result.get(6)[0]).set(1, "new"));
     return result;
   } });
-  main.lastElementChild.click();
+  pageMore(main);
   await tick();
   // jsdom supplies no layout. Give each thread a fixed height and model
   // the sticky panel's occupied space separately from the scroll offset.
@@ -1106,23 +2011,23 @@ it("anchors the first visible thread below the recovery panel during a paged ref
   expect(document.activeElement).toBe(anchor);
 });
 
-it("retries a dropped page at its cursor without touching a sibling or losing an in-flight change", async () => {
+it("retries a dropped page automatically with backoff without touching a sibling or losing an in-flight change", async () => {
   const gate = Promise.withResolvers();
   let tries = 0;
-  const { main, tick, calls, reads, invalidate } = await phone({ multiple: true, async page(result, cursor) {
-    if (cursor && ++tries === 1) throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
-    if (cursor) await gate.promise;
+  const { main, tick, calls, reads, invalidate } = await phone({ multiple: true, async page(result, cursor, id) {
+    if (id === ownerId && cursor && ++tries === 1) throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+    if (id === ownerId && cursor) await gate.promise;
+    if (id === officeId) result.delete(7);
     return result;
   } });
   const other = main.querySelectorAll(".thread")[1];
   other.focus();
-  [...main.querySelectorAll("button")].find(b => b.textContent === "More threads · Owner").click();
+  pageMore(main);
   await tick();
   expect(document.getElementById("status").textContent).toBe("2 computers live");
-  expect(main.textContent).toContain("Couldn’t load more from Owner");
-  const retry = main.querySelector(".recovery button");
-  retry.click();
-  retry.click();
+  expect(main.querySelector(".recovery")).toBeNull();
+  // Exponential backoff automatically retries the dropped page after 1000ms.
+  await tick(1000);
   invalidate();
   gate.resolve();
   await tick(1300);
@@ -1137,26 +2042,30 @@ it("retries a dropped page at its cursor without touching a sibling or losing an
 
 it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_AUTH_FAILED, WireErrorCode.ERR_PEER_REVOKED])(
   "clears only the denied inventory on read refusal %i without retry", async code => {
-    const { main, tick, calls, opens } = await phone({ multiple: true, page(result, cursor) {
-      if (cursor) throw new ReadError(code);
+    const { main, tick, calls, opens } = await phone({ multiple: true, page(result, cursor, id) {
+      if (id === ownerId) result.delete(7);
+      if (id === officeId && cursor) throw new ReadError(code);
       return result;
     } });
-    main.lastElementChild.click();
+    pageMore(main);
     await tick(35000);
     expect(main.querySelectorAll(".thread")).toHaveLength(1);
-    expect(document.getElementById("status").textContent).toContain("1 computer live · Office removed access");
+    expect(document.getElementById("status").textContent).toContain("1 of 2 computers · Office removed access ›");
     expect(calls).toHaveLength(3);
     expect(opens()).toBe(2);
   });
 
-it("reconnects a dropped owner once on header refresh and retains the selected filter", async () => {
+it("reconnects a dropped owner immediately from Filters and retains the selected filter", async () => {
   const { main, tick, disconnect, opens } = await phone({ multiple: true });
   const select = document.querySelector("#filters select");
   select.value = officeId;
   select.dispatchEvent(new window.Event("change"));
   disconnect(officeId);
-  expect(main.textContent).toContain("Office is offline");
-  document.getElementById("refresh").click();
+  expect(document.getElementById("status").textContent).toContain("Office offline");
+  expect(main.querySelectorAll(".thread")).toHaveLength(1);
+  openRecheck().click();
+  await tick();
+  expect(opens()).toBe(3);
   await tick(5000);
   expect(document.querySelector("#filters select")).toBe(select);
   expect(select.value).toBe(officeId);
@@ -1166,7 +2075,7 @@ it("reconnects a dropped owner once on header refresh and retains the selected f
 
 it("keeps pages on a read-only downgrade and stops retrying below read access", async () => {
   const { main, tick, downgrade, opens, reads } = await phone();
-  main.lastElementChild.click();
+  pageMore(main);
   await tick();
   downgrade(3);
   await tick(650);
@@ -1181,8 +2090,11 @@ it("keeps pages on a read-only downgrade and stops retrying below read access", 
 
 it("coalesces three affected owners into one recovery and leaves a fourth live", async () => {
   const extra = [{ id: computerId(6), key: "C".repeat(43), label: "Lab" }, { id: computerId(7), key: "D".repeat(43), label: "Desk" }];
-  const { main, tick, invalidate, calls } = await phone({ multiple: true, extra });
-  for (const button of [...main.querySelectorAll("button")].filter(b => b.textContent.startsWith("More threads")).slice(0, 3)) button.click();
+  const { main, tick, invalidate, calls } = await phone({ multiple: true, extra, page(result, cursor, id) {
+    if (id === computerId(7)) result.delete(7);
+    return result;
+  } });
+  pageMore(main);
   await tick();
   for (const id of [ownerId, officeId, computerId(6)]) invalidate(id);
   await tick(650);
@@ -1210,7 +2122,7 @@ it("distinguishes empty incomplete inventory from a completed empty inventory", 
   expect(main.textContent).toContain("Nothing here in the loaded threads");
 });
 
-it("refreshes age in place without a network read and stops the clock on exit", async () => {
+it("refreshes age in place without a network read and stops the clock on background exit", async () => {
   const { main, reads, tick } = await phone({ updated: Date.now() });
   const row = main.querySelector(".thread");
   row.focus();
@@ -1219,7 +2131,515 @@ it("refreshes age in place without a network read and stops the clock on exit", 
   expect(row.textContent).toContain("2m");
   expect(document.activeElement).toBe(row);
   expect(reads).toHaveLength(1);
-  row.click();
+  visibility(true);
   await tick(120000);
   expect(row.textContent).toContain("2m");
+});
+
+const selectTab = name => {
+  if (name === "Settings") {
+    document.getElementById("projects").click();
+    document.getElementById("settings").click();
+  } else document.querySelector('[data-tab="' + name + '"]').click();
+};
+const selectLens = name => [...document.querySelectorAll("#filters button")].find(b => b.textContent === name).click();
+
+it("starts with all 45 Recent and 5 Attention rows, then appends only once near the end", async () => {
+  const { main, reads, tick } = await phone({ width: 50, page: (page, cursor) => {
+    for (const row of page.get(6)) {
+      const i = Number(row.get(1));
+      row.set(18, i < 5 ? "review" : "recent").set(8, 100 + i).set(27, 200 - i);
+    }
+    if (cursor) page.delete(7);
+    return page;
+  } });
+  const rows = () => main.querySelectorAll(".thread");
+  expect(document.getElementById("title").textContent).toBe("Threads");
+  expect(rows()).toHaveLength(50);
+  expect(rows()[0].textContent).toContain("Thread 49");
+  selectTab("Attention");
+  expect(rows()).toHaveLength(5);
+  selectTab("Threads");
+  Object.defineProperties(main, { scrollHeight: { value: 2000 }, clientHeight: { value: 500 } });
+  main.scrollTop = 1450;
+  for (let i = 0; i < 4; i++) main.dispatchEvent(new window.Event("scroll"));
+  await tick(100);
+  expect(reads).toEqual([["collection.read", 0], ["collection.read", 1]]);
+  expect(rows()).toHaveLength(99);
+});
+
+it("keeps a warm lens through empty lenses, settings, thread return and foreground while reads stall", async () => {
+  const gate = Promise.withResolvers();
+  let first = true;
+  const { main, tick } = await phone({ page: page => {
+    if (!first) return gate.promise;
+    first = false;
+    return page;
+  } });
+  selectLens("Projects");
+  const row = () => main.querySelectorAll(".thread")[1];
+  const key = row().dataset.key;
+  row().focus();
+  main.scrollTop = 315;
+  const restored = () => {
+    expect(row()?.dataset.key).toBe(key);
+    expect(main.scrollTop).toBe(315);
+    expect(document.activeElement).toBe(row());
+    expect(document.querySelector("#filters [aria-pressed=true]").textContent).toBe("Projects");
+  };
+  selectLens("Drafts");
+  expect(main.querySelector(".thread")).toBeNull();
+  selectLens("Projects");
+  restored();
+  selectTab("Settings");
+  selectTab("Threads");
+  restored();
+  row().click();
+  await tick();
+  document.getElementById("back").click();
+  restored();
+  visibility(true);
+  visibility(false);
+  await tick();
+  restored();
+});
+
+it("keeps stale rows during transport loss but purges on a thread session grant loss", async () => {
+  let reads = 0;
+  const { main, tick, disconnect, downgrade } = await phone({ page: page =>
+    ++reads === 1 ? page : new Promise(() => {}) });
+  disconnect(ownerId);
+  expect(main.querySelectorAll(".thread")).toHaveLength(3);
+  main.querySelector(".thread").click();
+  await tick();
+  downgrade(1);
+  document.getElementById("back").click();
+  await tick();
+  expect(main.querySelector(".thread")).toBeNull();
+});
+
+it("expires disconnected rows during a stalled reconnect and fences expiry after successful refresh", async () => {
+  let seen = 0;
+  const { main, tick, disconnect, calls } = await phone({ multiple: true, page: (result, _, id) => {
+    if (id === officeId && seen++) return new Promise(() => {});
+    return result;
+  } });
+  disconnect(officeId);
+  disconnect(ownerId);
+  await tick(89999);
+  expect(main.querySelectorAll(".thread")).toHaveLength(2);
+  await tick(1);
+  expect(main.querySelectorAll(".thread")).toHaveLength(1);
+  expect(JSON.parse(main.querySelector(".thread").dataset.key)[0]).toBe(ownerId);
+  expect(calls.filter(([, method]) => method === "command.dispatch")).toHaveLength(0);
+});
+
+it("does not renew the disconnected range lifetime on repeated background cycles", async () => {
+  let loads = 0;
+  const { main, tick } = await phone({ page: page => ++loads === 1 ? page : new Promise(() => {}) });
+  visibility(true);
+  await tick(60000);
+  visibility(false);
+  await tick();
+  expect(main.querySelectorAll(".thread")).toHaveLength(3);
+  visibility(true);
+  await tick(30001);
+  visibility(false);
+  await tick();
+  expect(main.querySelectorAll(".thread")).toHaveLength(0);
+});
+
+it("expires the fifth retained owner even while the first four handshakes stall", async () => {
+  let count = 0;
+  const extra = [2, 3, 4, 5].map(i => ({ id: computerId(i), key: String(i).repeat(43), label: "Team " + i }));
+  const { main, tick } = await phone({ extra, width: 1, page: result => ++count <= 5 ? result : new Promise(() => {}) });
+  expect(main.querySelectorAll(".thread")).toHaveLength(5);
+  visibility(true);
+  visibility(false);
+  await tick(90000);
+  expect(main.querySelectorAll(".thread")).toHaveLength(0);
+});
+
+it("does not count a reconnected owner as live until the retained range is confirmed", async () => {
+  let count = 0;
+  const { tick, disconnect } = await phone({ page: result => ++count === 1 ? result : new Promise(() => {}) });
+  disconnect(ownerId);
+  await tick(2100);
+  expect(document.getElementById("status").textContent).toContain("catching up");
+});
+
+it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_AUTH_FAILED, WireErrorCode.ERR_PEER_REVOKED])(
+  "purges a late refusal (%i) instead of retaining it as offline data", async code => {
+    const { main, tick, disconnect, opens } = await phone({ multiple: true });
+    disconnect(officeId, new ReadError(code));
+    expect(main.querySelectorAll(".thread")).toHaveLength(1);
+    expect(main.textContent).not.toContain("Office");
+    await tick(5000);
+    expect(opens()).toBe(2);
+  });
+
+it("bounds automatic paging to one wave when an append pushes the anchor down", async () => {
+  const { main, tick, reads } = await phone({ multiple: true, page(result, cursor, id) {
+    const item = result.get(6)[0];
+    item.set(1, id + "-" + cursor).set(8, id === officeId ? 0 : 100 - cursor);
+    if (id === officeId) result.delete(7);
+    return result;
+  } });
+  Object.defineProperties(main, {
+    clientHeight: { value: 150 },
+    scrollHeight: { get: () => main.querySelectorAll(".thread").length * 200 },
+  });
+  vi.spyOn(window.HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function () {
+    const index = [...main.querySelectorAll(".thread")].indexOf(this);
+    return { top: index === -1 ? 0 : index * 200 - main.scrollTop };
+  });
+  const scroll = async top => {
+    main.scrollTop = top;
+    main.dispatchEvent(new window.Event("scroll"));
+    await tick();
+  };
+  await scroll(190);
+  expect(main.scrollTop).toBe(390);
+  await scroll(main.scrollTop);
+  expect(reads.map(([, cursor]) => cursor)).toEqual([0, 0, 1]);
+  await scroll(0);
+  await scroll(main.scrollHeight - 210);
+  expect(reads.map(([, cursor]) => cursor)).toEqual([0, 0, 1, 2]);
+});
+
+it.each([false, true])("restores only after expired rows return unless the operator scrolls (interrupted=%s)", async interrupted => {
+  const gate = Promise.withResolvers();
+  let first = true;
+  const { main, tick } = await phone({ page: async result => {
+    if (!first) await gate.promise;
+    first = false;
+    return result;
+  } });
+  let offset = 0;
+  Object.defineProperties(main, {
+    clientHeight: { value: 100 },
+    scrollHeight: { get: () => main.querySelector(".thread") ? 800 : 150 },
+    scrollTop: { get: () => offset, set: value => { offset = Math.min(value, main.scrollHeight - main.clientHeight); } },
+  });
+  main.scrollTop = 460;
+  visibility(true);
+  await tick(91000);
+  visibility(false);
+  await tick();
+  if (interrupted) {
+    main.scrollTop = 20;
+    main.dispatchEvent(new window.Event("scroll"));
+  }
+  gate.resolve();
+  await tick();
+  expect(main.scrollTop).toBe(interrupted ? 20 : 460);
+});
+
+it("browses loaded projects and searches each lens without losing rows or making a request", async () => {
+  const { main, calls } = await phone({ page: page => {
+    for (const row of page.get(6)) row.set(20, row.get(1) === "1" ? "Map" : "Clock");
+    return page;
+  } });
+  const count = calls.length;
+  const rows = () => [...main.querySelectorAll(".thread")];
+  const projects = document.getElementById("projects");
+  expect(projects).not.toBeNull();
+  projects.click();
+  const choices = [...document.querySelectorAll("#project-list button")];
+  expect(choices).toHaveLength(2);
+  choices.find(b => b.textContent.includes("Clock")).click();
+  expect(rows()).toHaveLength(2);
+  document.getElementById("search").click();
+  const query = document.getElementById("query");
+  query.value = "Thread 2";
+  query.dispatchEvent(new window.Event("input"));
+  expect(rows()).toHaveLength(1);
+  expect(rows()[0].textContent).toContain("Thread 2");
+  selectTab("Attention");
+  expect(rows()).toHaveLength(3);
+  selectTab("Threads");
+  expect(rows()).toHaveLength(1);
+  expect(query.value).toBe("Thread 2");
+  document.getElementById("clear-view").click();
+  expect(rows()).toHaveLength(3);
+  expect(calls).toHaveLength(count);
+});
+
+it("cancels interrupted edge pulls without changing the lens, route or selection", async () => {
+  const { main, calls, downgrade } = await phone({ page: page => {
+    for (const row of page.get(6)) row.set(20, "Secret project");
+    return page;
+  } });
+  const count = calls.length;
+  const first = main.querySelector(".thread");
+  const drawer = document.getElementById("drawer");
+  const point = (type, x, y, id = 1) => main.dispatchEvent(Object.assign(new window.Event(type, { bubbles: true }),
+    { clientX: x, clientY: y, pointerId: id, isPrimary: id === 1, button: 0 }));
+  for (const interruption of ["pointercancel", "visibilitychange", "blur", "resize", "second touch", "vertical", "reverse"]) {
+    point("pointerdown", 5, 180);
+    if (interruption === "vertical") point("pointermove", 7, 230);
+    point("pointermove", 250, 190);
+    expect(drawer.open).toBe(interruption !== "vertical");
+    if (interruption === "second touch") point("pointerdown", 12, 34, 2);
+    else if (interruption === "reverse") point("pointermove", 9, 190);
+    else if (interruption === "visibilitychange") document.dispatchEvent(new window.Event(interruption));
+    else window.dispatchEvent(new window.Event(interruption));
+    point("pointerup", interruption === "reverse" ? 9 : 250, 190);
+    expect(drawer.open).toBe(false);
+    expect(main.querySelector(".thread")).toBe(first);
+    expect(document.getElementById("clear-view").hidden).toBe(true);
+    expect(calls).toHaveLength(count);
+  }
+  point("pointerdown", 5, 180);
+  point("pointermove", 260, 180);
+  point("pointerup", 260, 180);
+  expect(drawer.textContent).toContain("Secret project");
+  downgrade(0);
+  expect(drawer.textContent).not.toContain("Secret project");
+});
+
+function searchFor(value) {
+  const query = document.getElementById("query");
+  query.value = value;
+  query.dispatchEvent(new window.Event("input"));
+}
+
+it("searches the displayed review, excluding sibling reviews and superseded titles", async () => {
+  const catalog = tuple("github.com", "org", "catalog", 7, "First title", "pending", "open");
+  const checkout = tuple("github.com", "org", "checkout", 8, "Second title", "passing", "open");
+  const { main, tick } = await phone({ width: 1, navigation: 4, reviews: [catalog, checkout],
+    page: (page, _, id, review) => {
+      if (review) {
+        page.get(6)[0].set(21, [new Map(catalog).set(5, "Verified title"), checkout]);
+        page.set(10, tuple(100));
+      }
+      return page;
+    } });
+  selectTab("Reviews");
+  const results = () => [...main.querySelectorAll(".review .row-title")].map(row => row.textContent);
+  document.getElementById("search").click();
+  searchFor("CATALOG");
+  expect(results()).toEqual(["First title"]);
+  main.querySelector(".review").click();
+  await tick();
+  document.getElementById("back").click();
+  document.getElementById("search").click();
+  searchFor("Verified");
+  expect(results()).toEqual(["Verified title"]);
+  searchFor("First title");
+  expect(results()).toEqual([]);
+  searchFor("8");
+  expect(results()).toEqual(["Second title"]);
+});
+
+it.each(["present", "removed"])("keeps a selected project through expiry until complete inventory (%s)", async outcome => {
+  const replacement = Promise.withResolvers();
+  let reload = false;
+  const { main, tick } = await phone({ page: async page => {
+    if (reload) await replacement.promise;
+    page.delete(7);
+    for (const row of page.get(6)) {
+      const selected = row.get(1) === "0" && (!reload || outcome === "present");
+      row.set(20, selected ? "Clock" : "Map");
+    }
+    return page;
+  } });
+  const visible = () => [...main.querySelectorAll(".thread .row-title")].map(row => row.textContent);
+  document.getElementById("projects").click();
+  document.querySelector('[data-project="Clock"]').click();
+  expect(visible()).toEqual(["Thread 0"]);
+  visibility(true);
+  await tick(90001);
+  reload = true;
+  visibility(false);
+  await tick();
+  expect(visible()).toEqual([]);
+  expect(document.getElementById("clear-view").hidden).toBe(false);
+  expect(document.getElementById("clear-view").textContent).not.toContain("Clock");
+  replacement.resolve();
+  await tick();
+  expect(visible()).toEqual(outcome === "present" ? ["Thread 0"] : ["Thread 0", "Thread 1", "Thread 2"]);
+  expect(document.getElementById("clear-view").hidden).toBe(outcome === "removed");
+});
+
+it("makes a rejected incoming pairing link visible over a live dashboard", async () => {
+  const { main } = await phone();
+  const status = document.getElementById("status");
+  expect(status.classList.contains("live")).toBe(true);
+  await window.pairPhone("pwragent-mobile://pair?expired");
+  expect(status.textContent).toContain("expired");
+  expect(status.classList.contains("live")).toBe(false);
+  expect(main.querySelector(".thread")).toBeTruthy();
+});
+
+function pointer(main, type, x, time) {
+  const event = new window.Event(type, { bubbles: true });
+  Object.defineProperty(event, "timeStamp", { value: time });
+  main.dispatchEvent(Object.assign(event, { clientX: x, clientY: 160, isPrimary: true, pointerId: 1, button: 0 }));
+}
+
+it("never advertises cancellation for a short pull that opens the drawer", async () => {
+  const { main } = await phone();
+  for (const [duration, opens] of [[400, false], [100, true]]) {
+    pointer(main, "pointerdown", 5, 0);
+    pointer(main, "pointermove", 65, duration);
+    const cancel = document.getElementById("project-title").textContent === "Release to cancel";
+    pointer(main, "pointerup", 65, duration + 1);
+    expect(document.getElementById("drawer").open).toBe(opens);
+    expect(cancel).toBe(!opens);
+  }
+});
+
+it.each(["Threads", "Reviews"])("resets expanded Search while retaining the %s query on return", async tab => {
+  const { main, tick } = await phone({ reviews: [tuple("github.com", "org", "repo", 5, "Thread 0")] });
+  selectTab(tab);
+  const search = document.getElementById("search");
+  search.click();
+  searchFor("Thread 0");
+  main.querySelector(".thread, .review").click();
+  await tick();
+  document.getElementById("back").click();
+  await tick();
+  expect(document.getElementById("searchbar").hidden).toBe(true);
+  expect(search.getAttribute("aria-pressed")).toBe("false");
+  expect(document.getElementById("query").value).toBe("Thread 0");
+});
+
+it.each(["Attention", "Reviews"])("returns from recreated Settings to %s", async lens => {
+  const { detailTitle, tick } = await phone();
+  selectTab(lens);
+  selectTab("Settings");
+  visibility(true);
+  visibility(false);
+  await tick();
+  if (lens === "Reviews") {
+    await window.pairPhone("pwragent-mobile://pair?" + new URLSearchParams({
+      id: officeId, key: "B".repeat(43), nonce: "N".repeat(32), access: "oauth",
+      team: "team.cloudflareaccess.com", host: "test.example.com", expires: String(Date.now() + 60000),
+    }));
+    expect(detailTitle.textContent).toBe("Pair computer");
+    document.getElementById("back").click();
+    await tick();
+    expect(document.getElementById("title").textContent).toBe(lens);
+    selectTab("Settings");
+    expect(detailTitle.textContent).toBe("Settings");
+    const detailPane = document.getElementById("detail");
+    pointer(detailPane, "pointerdown", 5, 0);
+    pointer(detailPane, "pointermove", 210, 80);
+    pointer(detailPane, "pointerup", 210, 90);
+  } else document.getElementById("back").click();
+  expect(document.getElementById("detail").hidden).toBe(true);
+  expect(document.getElementById("title").textContent).toBe(lens);
+});
+
+it("keeps status text on screen as a pill below 190pt, arms on 450ms hold, and shows exact drawer copy", async () => {
+  const { main, tick } = await phone({ page: page => {
+    page.delete(7);
+    for (const row of page.get(6)) row.set(20, row.get(1) === "0" ? "Mobile" : "Desktop");
+    return page;
+  } });
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 375 });
+  const heading = document.getElementById("project-title");
+  const list = document.getElementById("project-list");
+  vi.spyOn(list, "getBoundingClientRect").mockReturnValue({ top: 48, bottom: 600, left: 0, right: 293, width: 293, height: 552 });
+  document.elementFromPoint = (_x, y) => y >= 48 && y < 96 ? list.querySelector('[data-project="Desktop"]') : null;
+
+  // Below 190pt visible: floating pill with hidden-width padding.
+  pointer(main, "pointerdown", 5, 0);
+  pointer(main, "pointermove", 65, 400);
+  expect(heading.textContent).toBe("Release to cancel");
+  expect(heading.classList.contains("pill")).toBe(true);
+  expect(parseFloat(heading.style.getPropertyValue("--hidden-w"))).toBeGreaterThan(200);
+
+  // Past open line (0.4W = 117pt), still < 190pt visible: pill says "Release to keep projects open".
+  pointer(main, "pointermove", 140, 500);
+  expect(heading.textContent).toBe("Release to keep projects open");
+  expect(heading.classList.contains("pill")).toBe(true);
+
+  // Past 190pt visible (dx = 220 => visible = 244pt): inline padded heading, no pill.
+  pointer(main, "pointermove", 220, 600);
+  expect(heading.textContent).toBe("Release to keep projects open");
+  expect(heading.classList.contains("pill")).toBe(false);
+
+  // Pull to 0.9W (270pt) above any project row and hold 450ms to arm without sliding vertically.
+  const holdMove = new window.Event("pointermove", { bubbles: true });
+  Object.defineProperty(holdMove, "timeStamp", { value: 700 });
+  main.dispatchEvent(Object.assign(holdMove, { clientX: 275, clientY: 20, isPrimary: true, pointerId: 1, button: 0 }));
+  expect(heading.textContent).toBe("Release to keep projects open");
+  await tick(450);
+  expect(heading.textContent).toBe("Slide up or down to pick a project");
+
+  // Slide down onto "Desktop": includes project name.
+  const pickMove = new window.Event("pointermove", { bubbles: true });
+  Object.defineProperty(pickMove, "timeStamp", { value: 760 });
+  main.dispatchEvent(Object.assign(pickMove, { clientX: 275, clientY: 60, isPrimary: true, pointerId: 1, button: 0 }));
+  expect(heading.textContent).toBe("Release to browse Desktop");
+
+  // Drawer project counts are plain numbers without the word "loaded".
+  expect(list.textContent).not.toContain("loaded");
+  expect(list.querySelector('[data-project="Desktop"] small').textContent).toBe("2");
+  expect(list.querySelector('[data-project="Mobile"] small').textContent).toBe("1");
+
+  pointer(main, "pointerup", 275, 780);
+  expect(document.getElementById("clear-view").textContent).toContain("Desktop");
+});
+
+it("formats coverage button copy, summarizes multiple offline computers, opens a Done-only sheet, and dims offline rows", async () => {
+  const extra = [
+    { id: computerId(3), key: "C".repeat(43), label: "Build Box" },
+    { id: computerId(4), key: "D".repeat(43), label: "Lab" },
+    { id: computerId(5), key: "E".repeat(43), label: "Desk" },
+  ];
+  const down = new Set();
+  const { main, tick, disconnect } = await phone({ multiple: true, extra, width: 1 });
+  const impl = openViewer.getMockImplementation();
+  openViewer.mockImplementation(async (host, ...rest) => {
+    if (down.has(host.id)) throw new Error("offline");
+    return impl(host, ...rest);
+  });
+  const status = document.getElementById("status");
+  expect(status.tagName).toBe("BUTTON");
+  expect(status.classList.contains("live")).toBe(true);
+
+  down.add(computerId(3));
+  disconnect(computerId(3));
+  await tick(12 * 60_000);
+  expect(status.classList.contains("live")).toBe(false);
+  expect(status.textContent).toBe("4 of 5 computers · Build Box offline 12m ›");
+
+  // Re-open with Build Box offline briefly (< 90s) to check dimmed row + warning host name.
+  down.delete(computerId(3));
+  await tick(30_000);
+  expect(status.classList.contains("live")).toBe(true);
+  down.add(computerId(3));
+  disconnect(computerId(3));
+  const offlineRow = [...main.querySelectorAll(".thread")].find(r => r.textContent.includes("Build Box"));
+  expect(offlineRow.classList.contains("offline")).toBe(true);
+  expect(offlineRow.querySelector(".row-host.warn")?.textContent).toBe("Build Box");
+
+  // Second computer offline summarizes instead of running off the line.
+  down.add(computerId(4));
+  disconnect(computerId(4));
+  expect(status.textContent).toBe("3 of 5 computers · 2 offline ›");
+
+  // Clicking the coverage button opens the Computers sheet with only a Done button.
+  status.click();
+  const sheet = document.getElementById("computers-sheet");
+  expect(sheet.open).toBe(true);
+  expect([...sheet.querySelectorAll("button")].map(b => b.textContent)).toEqual(["Done"]);
+  expect(sheet.textContent).toContain("Build Box");
+  expect(sheet.textContent).toContain("Lab");
+  document.getElementById("close-computers").click();
+  expect(sheet.open).toBe(false);
+});
+
+it("includes the active query in the Search button accessible label", async () => {
+  await phone();
+  const search = document.getElementById("search");
+  expect(search.getAttribute("aria-label")).toBeNull();
+  search.click();
+  searchFor("gateway");
+  expect(search.getAttribute("aria-label")).toBe("Search, gateway");
+  document.getElementById("clear-view").click();
+  expect(search.getAttribute("aria-label")).toBeNull();
 });

@@ -119,10 +119,13 @@ export function useThreadPullRequestAttachments(thread: PullRequestAttachmentThr
         && (matchesOwner || (allowLocalStatus && event.federationTarget?.scope !== "remote"))) {
         // Main already suppresses peer observations when it monitors this PR.
         // Its local observation still applies to a pinned peer's attachment.
-        const { prKey, pr } = notification.params;
-        if (baselinePending) pendingStatuses.set(prKey, pr);
+        // Older peers can label the event with a pre-normalized provider key;
+        // match by the PR observation's canonical status key.
+        const { pr } = notification.params;
+        const canonicalKey = buildPullRequestStatusKey(pr);
+        if (baselinePending) pendingStatuses.set(canonicalKey, pr);
         if (!currentPrs) return;
-        const index = currentPrs.findIndex((attachment) => buildPullRequestStatusKey(attachment) === prKey);
+        const index = currentPrs.findIndex((attachment) => buildPullRequestStatusKey(attachment) === canonicalKey);
         if (index < 0) return;
         const { explicitlyAttached, autoFixOff } = currentPrs[index]!;
         const updated = { ...pr, explicitlyAttached, autoFixOff };

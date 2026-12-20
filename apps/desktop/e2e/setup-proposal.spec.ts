@@ -1,0 +1,252 @@
+import Database from "better-sqlite3";
+import { randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createSetupProposalService } from "@pwragent/owner-core/setup-proposal-service";
+import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
+import { StateDb } from "@pwragent/sqlite-storage/state-db";
+import { launchElectronApp } from "./fixtures/electron-app";
+import { expect, test } from "./fixtures/electron-test";
+import { applyDesktopSettingsPatch, readDesktopSettingsConfig } from "../src/main/settings/desktop-config";
+import { configTomlPathForHomeRoot, stateDbPathForHomeRoot } from "./fixtures/readme-state-seeding";
+
+const fixturePath = fileURLToPath(new URL("./fixtures/smoke/replay.fixture.json", import.meta.url));
+const capture = process.env.PWRAGENT_FACTORY_OWNER_CAPTURE_DIR;
+
+const previews = ["applying", "applied", "partial", "expired", "stale", "failed"] as const;
+
+const uncertain = {
+  "applied-uncertain": { status: "applied", deliveryUncertain: true },
+  "failed-bootstrap": { status: "failed", bootstrapUncertain: true },
+  "failed-combined": { status: "failed", bootstrapUncertain: true, deliveryUncertain: true, deliveryFailed: true },
+  "denied-combined": { status: "denied", deliveryFailed: true, deliveryUncertain: true },
+} as const;
+
+function launchProposal(
+  status?: typeof previews[number] | "denied",
+  flags?: typeof uncertain[keyof typeof uncertain],
+  fullyBlocked = false,
+) {
+  return launchElectronApp({
+    windowSize: { width: 1440, height: capture ? 2250 : 940 },
+    appearance: { theme: status === "failed" ? "light" : "dark" },
+    fixturePath,
+    env: { PWRAGENT_GH_ENABLED: "false", PWRAGENT_GLAB_ENABLED: "false" },
+    async preLaunchHook(root) {
+      const instanceId = "pwr_" + randomUUID();
+      const machineId = "mach_" + randomUUID();
+      const db = StateDb.open(stateDbPathForHomeRoot(root));
+      try {
+        db.setMeta("federation_instance_id", instanceId);
+        await writeFile(path.join(root, ".pwragent", "machine-id"), machineId);
+        if (!status) applyDesktopSettingsPatch(configTomlPathForHomeRoot(root), {
+          factory: { projectTracking: { projectKey: "directory:/fixture", tracked: true } },
+        });
+        const forbidden = (): never => { throw new Error("No application in the denial fixture."); };
+        const store = new SetupProposalStore(db);
+        const service = createSetupProposalService({
+          store, now: Date.now, alive: () => true, owner: () => ({ instanceId, machineId }),
+          candidate: async () => null, origin: () => ({ title: "Replay smoke thread" }),
+          inspect: forbidden, create: forbidden, apply: forbidden, resume: forbidden,
+          plan: async projectKey => ({
+            instanceId, instanceLabel: "Fixture Mac", projectKey, head: "a".repeat(40), revision: "fixture", repositoryKey: "github.com/example/fixture",
+            requiredGrants: ["pr_late", "open_ready_pr", "route_jev"],
+            changes: [
+              { grant: "pr_late", setting: "workflowId", before: "pr-early", after: "pr-late" },
+              { grant: "open_ready_pr", setting: "openPrAuthority", before: "ask", after: "auto_ready" },
+              { grant: "route_jev", setting: "decisionModel", before: null, after: "jev-latest" },
+            ],
+            info: [
+              { setting: "Intake", value: "Linked local branches (idle, clean, ahead)" },
+              { setting: "Signed commits", value: "Already enforced by the pr-late launch" },
+              { setting: "Included in pr-late", value: "CI repair and conflict recovery" },
+              { setting: "Merge", value: "Unchanged: observe" },
+              { setting: "Spend cap", value: "Not set" },
+            ],
+            prerequisites: [
+              { grant: "route_jev", reason: "Jev account unavailable" },
+              ...(fullyBlocked ? [
+                { grant: "pr_late" as const, reason: "Workflow unavailable" },
+                { grant: "open_ready_pr" as const, reason: "Repository requires review" },
+              ] : []),
+            ],
+          }),
+        });
+        const caller = { backend: "codex", threadId: "thread-smoke", turnId: "setup" };
+        const proposal = await service.requester.request(caller, "directory:/fixture");
+        if (!status) {
+          service.requester.recordRefusal?.(caller, proposal.id);
+          return;
+        }
+        // Render one stored state per replay. No worker, grants or settings are created.
+        const record = store.get(proposal.id)!;
+        const approved = status === "applying" || status === "applied" || status === "partial";
+        proposal.plan.changes = proposal.plan.changes.filter(change => change.grant !== "route_jev");
+        proposal.plan.requiredGrants = ["pr_late", "open_ready_pr"];
+        proposal.plan.prerequisites = [];
+        expect(store.write({
+          ...record, sequence: record.sequence + 1, applyingPid: status === "applying" ? process.pid : undefined,
+          proposal: {
+            ...proposal, ...flags, status, expiresAt: status === "expired" ? Date.now() - 1 : proposal.expiresAt,
+            agent: approved || status === "expired" ? { backend: "codex", threadId: "fixture-agent", name: "Setup Agent" } : null,
+            approvedGrants: approved ? ["pr_late", "open_ready_pr"] : [],
+            reason: status === "failed" ? "Unable to verify setup." : status === "stale" ? "Settings changed." : undefined,
+            outcome: status === "applied" || status === "partial" ? {
+              status, remaining: status === "partial" ? [{ grant: "open_ready_pr", reason: "Repository requires review." }] : [],
+              readback: [
+                { setting: "workflowId", value: "pr-late" },
+                { setting: "openPrAuthority", value: status === "partial" ? "ask" : "auto_ready" },
+              ],
+            } : undefined,
+          },
+        })).toBe(true);
+      } finally {
+        db.close();
+      }
+    },
+  });
+}
+
+if (capture) {
+  for (const [name, flags] of Object.entries(uncertain)) test("inspect stored recovery " + name, async () => {
+    const app = await launchProposal(flags.status, flags);
+    try {
+      const card = app.window.getByRole("article", { name: "Setup proposal" });
+      await expect(card).toHaveAttribute("data-status", flags.status);
+      await expect(card.getByText(/A Setup Agent may have been created/)).toHaveCount("bootstrapUncertain" in flags ? 1 : 0);
+      await expect(card.getByText(/This result may not have reached/)).toHaveCount(name === "applied-uncertain" ? 1 : 0);
+      await expect(card.getByText(/Couldn’t post this result/)).toHaveCount("deliveryFailed" in flags ? 1 : 0);
+      await card.screenshot({ path: path.join(capture, name + ".png") });
+    } finally {
+      await app.close();
+    }
+  });
+  for (const status of previews) test("inspect stored setup proposal " + status, async () => {
+    const app = await launchProposal(status);
+    try {
+      const card = app.window.getByRole("article", { name: "Setup proposal" });
+      // A live PID from a different lease is not a live application.
+      await expect(card).toHaveAttribute("data-status", status === "applying" ? "failed" : status);
+      if (status === "applying") await expect(card).toContainText("Setup was interrupted");
+      if (status === "expired") await expect(card).toContainText("Who applies it · Setup Agent · Existing Agent");
+      await card.screenshot({ path: path.join(capture, (status === "applying" ? "interrupted" : status) + ".png") });
+      if (status === "stale" || status === "failed") {
+        await card.getByRole("button", { name: "Deny" }).click();
+        await expect(card).toHaveAttribute("data-status", "denied");
+      }
+    } finally {
+      await app.close();
+    }
+  });
+}
+
+test("offer refresh without approval when all setup changes are blocked", async () => {
+  const app = await launchProposal(undefined, undefined, true);
+  try {
+    const card = app.window.getByRole("article", { name: "Setup proposal" });
+    await expect(card.getByRole("status")).toHaveText("Missing prerequisite");
+    await expect(card.getByRole("button", { name: "Refresh proposal" })).toHaveClass(/button--primary/);
+    await expect(card.getByRole("button", { name: "Approve" })).toHaveCount(0);
+    await expect(card.getByRole("button", { name: "Deny" })).toBeEnabled();
+    if (capture) await card.screenshot({ path: path.join(capture, "fully-blocked.png") });
+  } finally {
+    await app.close();
+  }
+});
+
+// Inspect the running profile independently of the service used to seed it.
+function setupEffects(homeRoot: string) {
+  const db = new Database(stateDbPathForHomeRoot(homeRoot), { readonly: true });
+  try {
+    return {
+      agents: db.prepare(`SELECT thread_id FROM threads
+        WHERE json_valid(payload) AND json_type(payload, '$.agent') = 'object' ORDER BY thread_id`).all(),
+      restricted: db.prepare("SELECT backend, thread, tools FROM assigned_threads ORDER BY backend, thread").all(),
+      lineage: db.prepare("SELECT id FROM task_edges WHERE json_extract(metadata, '$.roleSlug') = 'setup-agent' ORDER BY id").all(),
+      reservations: db.prepare("SELECT * FROM setup_bootstrap ORDER BY project").all(),
+      factory: readDesktopSettingsConfig(configTomlPathForHomeRoot(homeRoot)).factory,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+test("review one grouped setup request and decline it in the origin without creating an Agent", async () => {
+  const app = await launchProposal();
+  try {
+    await expect(app.window.getByText("The replay harness is live.")).toBeVisible();
+    const card = app.window.getByRole("article", { name: "Setup proposal" });
+    await expect(card).toContainText("Blocked · Jev account unavailable");
+    await expect(card.getByRole("button", { name: "Refresh proposal" })).toHaveClass(/button--secondary/);
+    await expect(card).toContainText("Only you can approve this. The agent can’t approve its own request.");
+    await expect(card.getByRole("button", { name: "Deny" })).toBeVisible();
+    await expect(card).toContainText("Single ready PR");
+    await expect(card).toContainText("Not included");
+    const statusBesideTitle = () => card.locator("header").evaluate(header => {
+      const title = header.querySelector("strong")!.getBoundingClientRect();
+      const status = header.querySelector('[role="status"]')!.getBoundingClientRect();
+      return status.left >= title.right && status.top < title.bottom;
+    });
+    expect(await statusBesideTitle()).toBe(true);
+    if (capture) {
+      await card.screenshot({ path: path.join(capture, "pending.png") });
+      await app.window.getByRole("button", { name: "Hide sidebar" }).click();
+      await app.window.setViewportSize({ width: 560, height: 2250 });
+      await expect(app.window.getByRole("button", { name: "Show sidebar" })).toBeVisible();
+      expect(await app.window.evaluate(() => innerWidth)).toBe(560);
+      await card.screenshot({ path: path.join(capture, "viewport560.png"), animations: "disabled" });
+      expect(await card.evaluate(el => [
+        el, ...el.querySelectorAll<HTMLElement>(".persona-body, .persona-actions"),
+      ].map(node => [node.className, node.scrollWidth - node.clientWidth]).filter(([, excess]) => Number(excess) > 1))).toEqual([]);
+      const values = card.locator(".persona-diff > code[data-column]");
+      await expect(values.first()).toHaveCSS("white-space", "pre");
+      await expect.poll(() => values.evaluateAll(nodes => {
+        const [before, after] = nodes.map(node => node.getBoundingClientRect());
+        return before.bottom <= after.top;
+      })).toBe(true);
+      await expect.poll(() => card.locator(".persona-body").evaluate(body =>
+        getComputedStyle(body, "::after").position)).toBe("sticky");
+      // Keep the rail and size the viewport to give the proposal itself 560 CSS pixels.
+      const width = await card.evaluate(el => innerWidth - el.getBoundingClientRect().width + 560);
+      await app.window.setViewportSize({ width: Math.round(width), height: 2250 });
+      await card.screenshot({ path: path.join(capture, "compact.png") });
+      await app.window.setViewportSize({ width: 1440, height: 1150 });
+      await app.window.getByRole("button", { name: "Show sidebar" }).click();
+    }
+    await app.window.getByRole("button", { name: "New thread", exact: true }).first().click();
+    await expect(app.window.getByText("Setup proposal waiting")).toBeVisible();
+    if (capture) {
+      const toast = app.window.locator(".app-notice-toast").filter({ hasText: "Setup proposal waiting" });
+      await expect(toast).toHaveCSS("opacity", "1");
+      await toast.screenshot({ path: path.join(capture, "notice.png"), animations: "disabled" });
+      await app.window.getByRole("tab", { name: /^Attention/ }).hover();
+      await expect(app.window.getByText("Approval needed", { exact: true }).first()).toBeVisible();
+      await app.window.screenshot({ path: path.join(capture, "attention.png") });
+    }
+    await app.window.getByRole("button", { name: "Review", exact: true }).click();
+    if (capture) await app.window.setViewportSize({ width: 1440, height: 2250 });
+    await card.getByRole("button", { name: "Review each" }).click();
+    await expect(card.getByRole("checkbox", { name: "decisionModel" })).toBeDisabled();
+    await card.getByRole("checkbox", { name: "openPrAuthority" }).uncheck();
+    await expect(card).not.toContainText("Single ready PR");
+    await expect(card.getByRole("button", { name: "Approve", exact: true })).toBeEnabled();
+    if (capture) await card.screenshot({ path: path.join(capture, "proposal.png") });
+    const before = setupEffects(app.homeRoot);
+    expect(before.reservations).toEqual([]);
+    expect(before.factory).toBeDefined();
+    await card.getByLabel("Reason for denial").fill("Keep current settings");
+    await card.getByRole("button", { name: "Deny" }).click();
+    await expect(card).toHaveAttribute("data-status", "denied");
+    await expect(card.getByRole("status")).toHaveText("Denied");
+    await expect(card).toContainText("Keep current settings · No changes made.");
+    expect(await statusBesideTitle()).toBe(true);
+
+    await expect(card).not.toContainText("setup_status");
+    await expect(card.getByRole("button", { name: "Approve" })).toHaveCount(0);
+    expect(setupEffects(app.homeRoot)).toEqual(before);
+    if (capture) await card.screenshot({ path: path.join(capture, "denied.png") });
+  } finally {
+    await app.close();
+  }
+});

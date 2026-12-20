@@ -1,9 +1,9 @@
 ---
 name: federation-observability
-description: Use when troubleshooting Federation or PWF3 traffic, bandwidth spikes, protocol versions, compression, resets, or enabling live OTLP charts (Aspire Dashboard or Grafana LGTM). Not when simply listing machines or delegating remote work.
+description: Use when checking app health, SQLite, renderer metrics or refresh traces, troubleshooting Federation or PWF3 traffic, bandwidth spikes, protocol versions, compression or resets, or enabling live OTLP charts in Aspire Dashboard or Grafana LGTM. Not when simply listing machines or delegating remote work.
 ---
 
-# Troubleshooting Federation & PWF3 Traffic
+# App health, refreshes and Federation traffic
 
 PwrAgent exposes content-free Federation and PWF3 wire telemetry over MCP and
 can enable a local OTLP/HTTP JSON exporter on a running instance with zero
@@ -42,10 +42,12 @@ and requires no PwrAgent restart.
 
 ```bash
 docker run --rm -d --name pwragent-aspire \
-  -p 127.0.0.1:18888:18888 -p 127.0.0.1:18889:18889 \
+  -p 127.0.0.1:18888:18888 -p 127.0.0.1:18889:18890 \
   -e DOTNET_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS=true \
   mcr.microsoft.com/dotnet/aspire-dashboard:latest
 ```
+
+Aspire uses container port `18890` for OTLP/HTTP and `18889` for OTLP/gRPC.
 
 Then enable live export via MCP:
 
@@ -58,7 +60,11 @@ Then enable live export via MCP:
 }
 ```
 
-Open `http://127.0.0.1:18888` (Metrics -> `pwragent` and Structured Logs).
+Open `http://127.0.0.1:18888`. In Metrics, choose `pwragent.desktop` or
+`pwragent.headless`. Use Structured Logs for Federation events.
+
+If `failedBatches` grows, run `docker port pwragent-aspire` and check that
+`18890/tcp` maps to `127.0.0.1:18889`.
 
 ### Option B: Grafana LGTM (Prometheus + Loki + `mcp-grafana` queries)
 
@@ -83,30 +89,93 @@ Open `http://127.0.0.1:3000` (default login `admin` / `admin`, Explore ->
 Prometheus / Loki) or query Prometheus/Loki directly if `mcp-grafana` is
 configured.
 
+## App health and traces
+
+The same switch controls all three signals. For Aspire use the OTLP/HTTP base
+http://127.0.0.1:18889 and view http://127.0.0.1:18888. For Grafana LGTM use
+http://127.0.0.1:4318 and import docs/pwragent-grafana.json at http://127.0.0.1:3000.
+Select the Prometheus data source, then **Service** and **Process instance**.
+These map to Prometheus `job` and `instance`. Each process restart creates a
+new instance. Use a rate window covering at least four export intervals.
+For a slow page, inspect Tempo or Aspire traces for
+`renderer.navigation` and follow nested IPC, navigation, owner and database work.
+A remote call ends at the viewer's Federation span. The renderer start time comes
+from preload and ends when main finishes dispatch.
+
+- Compare `pwragent.operation.duration` count and latency by operation, trigger
+  and result. Use `pwragent.refresh.rows` and `pwragent.refresh.bytes` for volume.
+  A page can appear at several layers. Compare a single operation at a time.
+  Use wire bytes for network cost. Refresh bytes measure JSON result size.
+- Compare `sqlite.write.implicit` (whole statement including autocommit) with
+  `sqlite.write` (inside a transaction) and `sqlite.commit` (explicit commit).
+  A failed `sqlite.callback` followed by `sqlite.rollback` with result `ok`
+  means cleanup succeeded. A busy duration includes execution. The driver
+  does not expose isolated lock wait time.
+- Check `process.memory.usage`, `v8js.memory.heap.used` and
+  `pwragent.event_loop.lag`. Delays over two seconds emit stall spans.
+- Under `pwragent.renderer`, commits measure render start to layout effect.
+  Paints count dirty frames and estimate latency to the next frame callback.
+  Retained bytes estimate UTF-16 text and summary lengths from up to four
+  entries per changed session plus 64 bytes per object. Nested details and
+  attachments are excluded. Long tasks cover the whole window. Activity
+  batches wait two seconds and coalesce while a prior IPC is outstanding.
+- Read `resetsAndRefusals.refusalsByReason` for bounded router codes.
+  Compare capability_denied, method_not_found, instance_shutting_down,
+  target_unavailable and handler_failed. Use the local journal for peer and method.
+  Historical records without a reason cannot distinguish these outcomes.
+
+### Renderer queries
+
+The exporter sends cumulative event counts and duration sums in milliseconds.
+For example, `pwragent.renderer.commit.duration` divided by
+`pwragent.renderer.commits` gives a lifetime mean. To diagnose a recent
+slowdown, divide rates over the same window. These PromQL queries keep
+processes separate and leave gaps when there are no events.
+
+```promql
+rate(pwragent_renderer_commit_duration_milliseconds_total[1m])
+  / (rate(pwragent_renderer_commits_total[1m]) > 0)
+```
+
+```promql
+rate(pwragent_renderer_paint_duration_milliseconds_total[1m])
+  / (rate(pwragent_renderer_paints_total[1m]) > 0)
+```
+
+```promql
+rate(pwragent_renderer_long_task_duration_milliseconds_total[1m])
+  / (rate(pwragent_renderer_long_tasks_total[1m]) > 0)
+```
+
+Compare `pwragent_renderer_items` and `pwragent_renderer_transcripts` with
+`pwragent_renderer_retained_bytes`. These gauges sum live windows. Compare
+their trend with RSS before attributing memory growth to transcripts.
+
 ## 3. Exported OTLP metrics and useful queries
 
 PwrAgent exports these bounded, content-free metrics to `/v1/metrics` and
 session lifecycle / reset / refusal events to `/v1/logs`:
 
-- `pwragent.federation.wire.bytes` (attributes: `peer.id`, `protocol`, `direction`, `lane`, `frame.type`, `method`)
-- `pwragent.federation.uncompressed.bytes` (same attributes; compare to wire bytes for zstd compression savings)
-- `pwragent.federation.frames` (frame counts)
-- `pwragent.federation.rpc.duration` (histogram in ms by `peer.id`, `direction`, `method`)
-- `pwragent.federation.rpc.errors` (by `peer.id`, `direction`, `method`, `error.code`)
-- `pwragent.federation.sub_resets` (by `peer.id`, `direction`, `error.code`)
-- `pwragent.federation.refusals` (by `peer.id`, `surface`, `reason`)
+- `pwragent.federation.wire.bytes` (attributes: `protocol`, `direction`, `lane`, `frame.type`)
+- `pwragent.federation.uncompressed.bytes` (by `protocol`, `direction`, `lane`)
+- `pwragent.federation.frames` (wire byte attributes plus `compressed`)
+- `pwragent.federation.rpc.duration` (histogram in ms by `method`, `outcome`)
+- `pwragent.federation.rpc.errors` (by `method`, `error.code`)
+- `pwragent.federation.sub_resets` (by `direction`, `error.code`)
+- `pwragent.federation.refusals` (by `surface`, `reason`)
 - `pwragent.federation.connections.active` (gauge by `protocol`: `pwf3` or `legacy`)
 
 PromQL top talkers (bytes/sec over 1 minute):
 
 ```promql
-topk(10, sum by (peer_id, direction, lane, frame_type, method) (rate(pwragent_federation_wire_bytes_total[1m])))
+topk(10, sum by (job, instance, direction, lane, frame_type) (rate(pwragent_federation_wire_bytes_total[1m])))
 ```
 
 PromQL zstd wire savings ratio:
 
 ```promql
-1 - (sum(rate(pwragent_federation_wire_bytes_total[1m])) / clamp_min(sum(rate(pwragent_federation_uncompressed_bytes_total[1m])), 1))
+1 - sum by (job, instance) (rate(pwragent_federation_wire_bytes_total[1m]))
+  / (sum by (job, instance) (rate(pwragent_federation_uncompressed_bytes_total[1m])) > 0)
 ```
 
 ## 4. Inspecting current settings, startup env vars, and cleanup

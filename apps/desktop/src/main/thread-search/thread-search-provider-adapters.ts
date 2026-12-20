@@ -58,7 +58,7 @@ export function registryTranscriptReader(
 ): ThreadTranscriptReader {
   return async ({ backend, threadId, limit, searchOrigin }) =>
     await readThread({
-      backend, threadId, limit, preserveAutomaticArchive: true,
+      backend, threadId, limit, allowProviderWake: false, preserveAutomaticArchive: true,
       searchOrigin: searchOrigin ?? { caller: "thread-search" },
     });
 }

@@ -43,3 +43,37 @@ export function comparePullRequestStack(left: PrSummary, right: PrSummary): numb
   const rightTime = rightOpen ? right.createdAt ?? Infinity : right.mergedAt ?? right.closedAt ?? -Infinity;
   return (rightTime - leftTime) || 0;
 }
+
+/**
+ * Picks the primary PR for a thread. Open PRs always beat terminal (merged or
+ * closed) PRs. Among open PRs, an unheld PR beats one held by a lower stack
+ * layer; when every open PR is held, the newest held open PR still leads
+ * rather than falling back to a terminal PR.
+ */
+export function selectLeadPullRequest(
+  prs: readonly PrSummary[],
+  isHeld?: (pr: PrSummary) => boolean,
+): PrSummary | undefined {
+  if (prs.length === 0) return undefined;
+  const ordered = prs.toReversed().sort(comparePullRequestStack);
+  const open = ordered.filter((pr) => resolveLifecycleState(pr) === "open");
+  if (open.length > 0) {
+    return (isHeld ? open.find((pr) => !isHeld(pr)) : undefined) ?? open[0];
+  }
+  return ordered[0];
+}
+
+/**
+ * Filters a PR set to the PRs that supply its rollup status signal. When any
+ * PR is open, terminal PRs are excluded so a held open PR never collapses the
+ * rollup to a terminal ("all merged" / "all closed") signal. Returns an empty
+ * array when every open PR in the set is held by a lower stack layer.
+ */
+export function selectSignalPullRequests(
+  prs: readonly PrSummary[],
+  isHeld?: (pr: PrSummary) => boolean,
+): PrSummary[] {
+  const open = prs.filter((pr) => resolveLifecycleState(pr) === "open");
+  if (open.length === 0) return [...prs];
+  return isHeld ? open.filter((pr) => !isHeld(pr)) : open;
+}

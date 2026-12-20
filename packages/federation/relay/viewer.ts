@@ -156,7 +156,14 @@ export interface PhoneIdentity {
   sign(data: Uint8Array): Promise<Uint8Array>;
   pairingNonce?: string;
   onOffers?: () => void;
+  dashboard?: boolean;
 }
+
+export type DashboardListener = {
+  ready(): void;
+  batch(value: Fields): void;
+  reset(reason: ReadError): void;
+};
 
 async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) {
   const subtle = crypto.subtle;
@@ -166,11 +173,11 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const pub = await raw(ephemeral.publicKey);
   const nonce = crypto.getRandomValues(new Uint8Array(32));
   const offered = "sign" in identity ? 4 : 2;
-  const gateway = "sign" in identity && !!identity.onOffers;
-  const profiles = (navigation: number, routes: boolean) => Uint8Array.of(
-    0, routes ? 3 : 2, 0, 1, 0, navigation, 0, 2, 0, 1, ...routes ? [0, 13, 0, 1] : []);
+  const gateway = "sign" in identity && identity.onOffers ? identity.dashboard && !identity.pairingNonce ? 3 : 1 : 0;
+  const profiles = (navigation: number, routes: number) => Uint8Array.of(
+    0, routes ? 3 : 2, 0, 1, 0, navigation, 0, 2, 0, 1, ...routes ? [0, 13, 0, routes] : []);
   const request = tuple(offered, 1);
-  if (gateway) request.set(13, 1);
+  if (gateway) request.set(13, gateway);
   return {
     init: encodeBytes(tuple(3, pub, nonce, features, request, scopes)),
     async accept(bytes: Uint8Array) {
@@ -198,7 +205,8 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const selected = fields(auth.get(3));
       const navigation = selected.get(1);
       check(navigation === 2 || (offered === 4 && (navigation === 3 || navigation === 4)));
-      const routes = gateway && selected.get(13) === 1;
+      const routes = selected.get(13) ?? 0;
+      check(typeof routes === "number" && Number.isInteger(routes) && routes >= 0 && routes <= gateway);
       check(auth.size === 5 && auth.get(1) === host.id && base64url(key) === host.key && auth.get(4) === scopes
         && selected.size === (routes ? 3 : 2) && selected.get(2) === 1);
       const pin = await subtle.importKey("raw", key, "Ed25519", false, ["verify"]);
@@ -275,7 +283,7 @@ function browserSocket(hostname: string) {
 // The viewer subscribes to one invalidation feed and has at most eight
 // bounded reads in flight. Serialize WebCrypto so counters cannot race.
 export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdentity, signal: AbortSignal,
-  changed: () => void, disconnected: () => void, grantReduced?: (scopes: number, close: () => void) => void) {
+  changed: () => void, disconnected: (reason?: ReadError) => void, grantReduced?: (scopes: number, close: () => void) => void) {
   check(host.protocol === 3 && host.provisioned && hostId.test(host.id) && connectKey.test(host.key)
     && ("sign" in pair || host.hostname.startsWith("pwa-" + host.id + "."))
     && /^[a-z0-9.-]+$/.test(host.hostname));
@@ -285,6 +293,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   let subscription = 0;
   let feed: Fields | undefined;
   let acknowledged = false;
+  let dashboard: { listener: DashboardListener; epoch: bigint; applied: bigint; target?: bigint;
+    timeout?: ReturnType<typeof setTimeout> } | undefined;
   let established = false;
   let stopped = false;
   let keys: Awaited<ReturnType<typeof handshake.accept>> | undefined;
@@ -296,22 +306,25 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   const channels = new Map<number, { close(): void; receive: ReturnType<typeof assemble> }>();
   const pending = new Map<number, (reply?: Fields, error?: Error) => void>();
   const expired = new Set<number>();
-  let probe: { timestamp: number; timeout: ReturnType<typeof setTimeout> } | undefined;
+  let probe: { timestamp: number; deadline: number; timeout: ReturnType<typeof setTimeout> } | undefined;
   const ready = Promise.withResolvers<void>();
   const timer = setTimeout(close, 15000);
-  function close() {
+  function close() { stop(); }
+  function stop(refusal?: ReadError) {
     if (stopped) return;
     stopped = true;
     keys = undefined;
     signal.removeEventListener("abort", close);
     clearTimeout(timer);
     clearTimeout(probe?.timeout);
+    clearTimeout(dashboard?.timeout);
+    dashboard = undefined;
     ws.close();
     directory.resolve();
     for (const channel of channels.values()) channel.close();
     for (const finish of pending.values()) finish();
     if (!established) ready.reject(new Error("Could not authenticate computer"));
-    else if (!signal.aborted) disconnected();
+    else if (!signal.aborted) disconnected(refusal);
   }
 
   function encode(lane: number, type: number, id: number, body: Fields) {
@@ -347,6 +360,25 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       await write(keys.tx, bytes);
       outbound--;
     }).catch(close);
+  }
+
+  // Wakeups and timed-out reads share one encrypted challenge. A path
+  // hint is never evidence of authorization or a replacement for replay.
+  function checkLiveness(timeout = 3000) {
+    if (stopped) return;
+    const timestamp = Math.floor(performance.now());
+    const deadline = timestamp + timeout;
+    if (probe) {
+      if (deadline < probe.deadline) {
+        clearTimeout(probe.timeout);
+        probe.deadline = deadline;
+        probe.timeout = setTimeout(close, timeout);
+      }
+      return;
+    }
+    probe = { timestamp, deadline, timeout: setTimeout(close, timeout) };
+    try { send(1, Pwf3FrameType.Control.PING, 0, tuple(probe.timestamp)); }
+    catch { close(); }
   }
 
   async function receive(bytes: Uint8Array<ArrayBuffer>) {
@@ -438,17 +470,40 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         const method = feed.get(2) === "thread" ? "thread.subscribe" : "events.subscribe";
         if (type === 5) {
           const { reasonCode } = decodeValue(reset, body);
-          check(reasonCode === WireErrorCode.ERR_CURSOR_EXPIRED);
           feed = undefined;
-          changed();
+          if (dashboard) {
+            const previous = dashboard;
+            clearTimeout(previous.timeout);
+            dashboard = undefined;
+            previous.listener.reset(new ReadError(reasonCode));
+          } else {
+            if (reasonCode !== WireErrorCode.ERR_CURSOR_EXPIRED) return stop(new ReadError(reasonCode));
+            changed();
+          }
         } else if (type === 3) {
           check(!acknowledged);
           validatePwf3Response(method, feed, body);
           acknowledged = true;
+          if (dashboard) {
+            const current = fields(body.get(2));
+            dashboard.target = BigInt(current.get(2) as bigint);
+            check(dashboard.epoch === BigInt(current.get(1) as bigint) && dashboard.target >= dashboard.applied);
+          }
         } else {
           check(acknowledged && type === 1);
           validatePwf3StreamItem(method, feed, body, Pwf3CoreFeature.CORE_NATIVE, keys.navigation);
-          changed();
+          if (dashboard) {
+            const active = dashboard;
+            check(active.epoch === BigInt(body.get(6) as bigint) && active.applied === BigInt(body.get(2) as bigint));
+            active.listener.batch(body);
+            active.applied = BigInt(body.get(3) as bigint);
+          } else changed();
+        }
+        // ACK identifies the replay target. Only applied batches close the gap.
+        if (dashboard && dashboard.target !== undefined && dashboard.applied >= dashboard.target) {
+          clearTimeout(dashboard.timeout);
+          dashboard.target = undefined;
+          dashboard.listener.ready();
         }
       }
     } else {
@@ -460,8 +515,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         check(expired.delete(id));
         if (type === 3) {
           const code = body.get(1);
-          check(code !== WireErrorCode.ERR_SCOPE_DENIED && code !== WireErrorCode.ERR_AUTH_FAILED
-            && code !== WireErrorCode.ERR_PEER_REVOKED);
+          if (code === WireErrorCode.ERR_SCOPE_DENIED || code === WireErrorCode.ERR_AUTH_FAILED
+            || code === WireErrorCode.ERR_PEER_REVOKED) return stop(new ReadError(code));
         }
       } else if (type === 2) finish(fields(body.get(1)));
       else finish(undefined, new ReadError(Number(body.get(1))));
@@ -493,9 +548,28 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   await ready.promise;
   return {
     close,
+    checkLiveness: () => checkLiveness(),
     get navigation() { return keys?.navigation; },
     get offers() { return offers; },
-    get forwarding() { return keys?.routes; },
+    get forwarding() { return !!keys?.routes; },
+    get dashboard() { return keys?.routes === 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
+    closeDashboard() {
+      if (!dashboard) return;
+      clearTimeout(dashboard.timeout);
+      dashboard = undefined;
+      feed = undefined;
+      if (!stopped) send(3, 4, 0, tuple(subscription));
+    },
+    followDashboard(cursor: Fields, listener: DashboardListener) {
+      check(!stopped && keys?.routes === 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3 && !feed);
+      const request = tuple(++subscription, "dashboard", tuple("gateway", "summary"), cursor);
+      validatePwf3Request("events.subscribe", request);
+      feed = request;
+      acknowledged = false;
+      dashboard = { epoch: BigInt(cursor.get(1) as bigint), applied: BigInt(cursor.get(2) as bigint),
+        listener, timeout: setTimeout(close, 15000) };
+      send(3, 2, 0, feed);
+    },
     async openOwner(target: Machine): Promise<ViewerSocket> {
       check(keys?.routes && !stopped);
       const timer = setTimeout(close, 10000);
@@ -543,10 +617,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           expired.add(id);
           try {
             send(2, Pwf3FrameType.InteractiveRpc.RPC_CANCEL, id, tuple(WireErrorCode.ERR_CANCELLED));
-            if (!probe) {
-              probe = { timestamp: Math.floor(performance.now()), timeout: setTimeout(close, 20000) };
-              send(1, Pwf3FrameType.Control.PING, 0, tuple(probe.timestamp));
-            }
+            checkLiveness(20000);
           } catch { close(); }
         }, deadline + 5000) : setTimeout(close, deadline);
         pending.set(id, (reply, error) => {
@@ -557,6 +628,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
             validatePwf3Response(method, params, reply, Pwf3CoreFeature.CORE_NATIVE, keys?.navigation);
             const history = method === "thread.history";
             if ((history || (method === "collection.read" && fields(params.get(2)).get(1) === "lens")) && !params.has(3)) {
+              check(!dashboard);
               // Subscribe to exactly the snapshot we received. A missed
               // change between read and subscription forces an explicit reset.
               if (feed) send(3, 4, 0, tuple(subscription));

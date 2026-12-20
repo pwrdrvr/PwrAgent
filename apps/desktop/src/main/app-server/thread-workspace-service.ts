@@ -91,6 +91,7 @@ import {
   isThreadDependencyLocalThreadCondition,
   parseInitialThreadContinueAfter,
   resolveInitialThreadContinueAfter,
+  truncateThreadDependencyTitle,
   type InitialThreadContinueAfter,
   type ResolvedInitialThreadContinueAfter,
 } from "@pwragent/shared/contracts/thread-dependencies";
@@ -3905,7 +3906,7 @@ export class ThreadWorkspaceService {
           backend: condition.backend,
           threadId: condition.threadId,
         })?.title?.trim();
-        return cached ? { ...condition, title: cached.slice(0, 200) } : condition;
+        return cached ? { ...condition, title: truncateThreadDependencyTitle(cached) } : condition;
       }),
     };
   }

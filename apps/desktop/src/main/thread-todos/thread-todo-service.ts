@@ -1065,6 +1065,16 @@ export class ThreadTodoService {
     this.resolve({ id: todo.id, status: "done", allowOpenItems: params.allowOpenItems });
   }
 
+  validateMessagingReviewTodo(params: { backend: AppServerBackendKind; threadId: string; id: string }): void {
+    const todo = this.findForThread(params);
+    if (todo.status !== "open" || todo.action?.type !== "start_review") {
+      throw new Error("That review to-do is no longer available to start.");
+    }
+    if (threadTodoBlockingItems(todo).length > 0) {
+      throw new Error("Check the remaining required items on the review to-do before starting it.");
+    }
+  }
+
   /** Any card on this owner, by id. */
   get(id: string): ThreadTodo {
     return this.require(id);
@@ -1203,6 +1213,7 @@ export class ThreadTodoService {
    */
   setItemsChecked(params: {
     draftsOnly?: boolean;
+    prerequisiteAcknowledgement?: { text: string; updatedAt: number };
     id: string;
     check: readonly string[];
     uncheck: readonly string[];
@@ -1222,6 +1233,15 @@ export class ThreadTodoService {
     if (unchanged) return before;
     const todo = this.store.transaction(() => {
       const current = this.requireOpen(params.id);
+      if (params.prerequisiteAcknowledgement) {
+        const item = current.items?.find((entry) => entry.id === params.check[0]);
+        if (params.check.length !== 1 || params.uncheck.length !== 0
+          || current.action?.type !== "start_thread" || !item?.prerequisite || item.checked
+          || item.text !== params.prerequisiteAcknowledgement.text
+          || current.updatedAt !== params.prerequisiteAcknowledgement.updatedAt) {
+          throw new ThreadTodoError("conflict", "This prerequisite changed. Refresh and review it again.");
+        }
+      }
       return this.store.setItems({
         id: current.id,
         items: applyItemChecks(current.items ?? [], params.check, params.uncheck),

@@ -70,7 +70,10 @@ export function RunIdentity({ label, id }: { label: string; id: string }) {
   </Identity>;
 }
 
-export function RunLinks({ run, headSha }: { run: WorkflowRunInfo; headSha?: string }) {
+export function RunLinks({ run, headSha, onOpenFactory }: {
+  run: WorkflowRunInfo; headSha?: string; onOpenFactory?: (prKey: string) => void;
+}) {
+  const prKey = run.prKey;
   const nav = useContext(ReceiptNavigation);
   const links = originLinks(run);
   return <>
@@ -83,6 +86,10 @@ export function RunLinks({ run, headSha }: { run: WorkflowRunInfo; headSha?: str
     {nav && <Identity label="Run owner" value={nav.actor.backend + ":" + nav.actor.threadId} />}
     {run.prKey && <>
       <Identity label="Pull request" value={run.prKey}>
+        {links && nav && onOpenFactory && prKey?.startsWith("github.com/") && <ReceiptAction label="Open in Factory" resolve={async () => {
+          await nav.authorize();
+          return () => onOpenFactory(prKey);
+        }} />}
         {links && nav && <ReceiptAction label="Open PR" resolve={async () => {
           await nav.authorize();
           return () => openExternalUrl(links.pr);

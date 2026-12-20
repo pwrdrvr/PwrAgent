@@ -12,6 +12,13 @@ export interface Subscription<T> {
   reset(reason: number): void;
 }
 
+function legacyFeed(request: CollectionRead) {
+  if (request.collection_id === Id.PEER_DIRECTORY) return false;
+  if (request.collection_id !== Id.THREAD_LIST || !(request.scope_params instanceof Map)) return true;
+  const kind = request.scope_params.get(1);
+  return kind !== "gateway" && kind !== "connect-owner";
+}
+
 type Feed = { request: CollectionRead; current: bigint };
 
 export class EventStream {
@@ -30,7 +37,7 @@ export class EventStream {
   }
 
   open<T>(id: number, request: CollectionRead, slot: Subscription<T>) {
-    check(request.collection_id !== Id.PEER_DIRECTORY);
+    check(legacyFeed(request));
     check(!this.views.has(uint(id)) && !this.feeds.has(id) && !denied(this.session, request.collection_id, this.session.peerReceiveScopes));
     const view = {
       ack: false, reset: (reason: number) => slot.reset(reason),
@@ -80,7 +87,7 @@ export class EventStream {
     if (frame.frameType === 2) {
       check(!view && !this.feeds.has(id) && m.has(3));
       const request = { collection_id: collection(m.get(2)), scope_params: m.get(3)! };
-      if (request.collection_id === Id.PEER_DIRECTORY) return this.send(5, id, 0, E.ERR_INVALID_REQUEST);
+      if (!legacyFeed(request)) return this.send(5, id, 0, E.ERR_INVALID_REQUEST);
       const code = denied(this.session, request.collection_id, this.session.receiveScopes);
       if (code || this.feeds.size >= 4096) return this.send(5, id, 0, code ?? E.ERR_OVERLOADED_BUSY);
       let current: bigint;

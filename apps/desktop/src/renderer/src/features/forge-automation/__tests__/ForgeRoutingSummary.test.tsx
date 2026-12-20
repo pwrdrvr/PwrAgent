@@ -75,7 +75,7 @@ it("opens the winning Agent's pinned Setup through Automations even when a newer
   function Shell() {
     const [target, navigate] = useState<WorkflowDestination>();
     return <WorkflowNavigation.Provider value={(project, prKey, setup) => navigate({ project, prKey, setup })}>
-      {target ? <AutomationsScreen workflowTarget={target} desktopApi={desktopApi} threads={[]} onClose={vi.fn()} />
+      {target ? <AutomationsScreen workflowTarget={target} desktopApi={desktopApi} threads={[]} />
         : <ForgeRoutingSummary fixed desktopApi={desktopApi} project={project} />}
     </WorkflowNavigation.Provider>;
   }

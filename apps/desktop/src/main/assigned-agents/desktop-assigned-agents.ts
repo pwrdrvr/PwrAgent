@@ -56,9 +56,9 @@ export class DesktopAssignedAgents {
     private readonly memory = new AssignedMemory()) {
     this.lifecycle = new AssignedAgentService(store);
     if (host.turnRouting) host.turnRouting.workerDefaults = (slug, projectKey) => {
-      const model = (agent?: AgentDefinition) => agent && ({
+      const model = (agent?: AgentDefinition) => agent && !agent.paused ? ({
         backend: agent.defaultBackend, model: agent.defaultModel, reasoningEffort: agent.defaultReasoningEffort,
-      });
+      }) : undefined;
       const role = store.get(slug, undefined, true);
       const repository = projectKey ? store.get(slug, projectKey, true) : undefined;
       const agent = repository ?? role;
@@ -100,7 +100,7 @@ export class DesktopAssignedAgents {
   async previewWorker(actor: TaskThread, slug: string, allowed?: ReadonlySet<string>) {
     const projectKey = await this.project(actor);
     const agent = this.store.get(slug, projectKey);
-    if (!agent || (allowed && (!agent.toolAllowlist || agent.toolAllowlist.some(name => !allowed.has(name))))
+    if (!agent || agent.paused || (allowed && (!agent.toolAllowlist || agent.toolAllowlist.some(name => !allowed.has(name))))
       || (agent.activeSingletonThreadRef?.threadId === actor.threadId && agent.defaultBackend === actor.backend)) return;
     return {
       projectKey, backend: agent.defaultBackend, model: agent.defaultModel,
@@ -196,6 +196,7 @@ export class DesktopAssignedAgents {
     const projectKey = scope === "profile" ? undefined : project;
     const initial = this.store.get(slug, projectKey, scope !== undefined);
     if (!initial || (scope && initial.scope !== scope)) throw new Error("Unknown assigned agent");
+    if (initial.paused) throw new Error("Assigned agent is paused");
     if (initial.activeSingletonThreadRef?.threadId === actor.threadId && initial.defaultBackend === actor.backend) {
       throw new Error("A singleton cannot wait on itself");
     }
@@ -240,6 +241,9 @@ export class DesktopAssignedAgents {
       },
       busy: (ref) => !!this.host.getActiveTurnForThread(ref),
       prepare: async (agent) => {
+        if (agent.id !== initial.id || agent.updatedAt !== initial.updatedAt) {
+          throw new Error("Assigned agent changed during dispatch");
+        }
         await authorizeRole(agent);
         if (!this.host.turnRouting) throw new Error("Turn routing unavailable");
         const allowed = this.store.tools(actor);
@@ -261,11 +265,11 @@ export class DesktopAssignedAgents {
           }
         }
       },
-      create: async (agent) => {
+      create: async (agent, recheck) => {
         const cwd = workflow?.forgeProject ?? await this.host.resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
         await choose(agent, agent.mode === "singleton" ? agent.defaultBackend : undefined);
         const executionMode = await authorizeRole(agent);
-        signal.throwIfAborted();
+        recheck();
         const { backend, threadId } = await this.host.startThread({
           backend: selected?.backend ?? agent.defaultBackend, model: selected?.model ?? agent.defaultModel,
           reasoningEffort: selected ? selected.reasoningEffort : agent.defaultReasoningEffort,
@@ -280,7 +284,7 @@ export class DesktopAssignedAgents {
         if (agent.toolAllowlist) this.store.restrict(ref, agent.toolAllowlist);
         return ref;
       },
-      run: async (agent, ref) => {
+      run: async (agent, ref, recheck) => {
         const messageOrigin = await this.host.buildAgentMessageOrigin(actor);
         const executionMode = await this.host.resolveAgentCallerExecutionMode(ref);
         // A singleton can predate the binding or have been moved while queued.
@@ -290,17 +294,20 @@ export class DesktopAssignedAgents {
         }
         await choose(agent, ref.backend);
         await authorizeRole(agent);
-        signal.throwIfAborted();
+        recheck();
         await this.memory.bind(ref, agent);
-        signal.throwIfAborted();
+        recheck();
         const startedAt = Date.now();
         return this.observe(ref, signal, agent.mode === "isolated" ? actor : undefined, async () => {
-          const start = () => this.host.startAssignedTurn({
-            ...ref, executionMode, messageOrigin, input: [{ type: "text", text: prompt }],
-            model: selected?.model ?? agent.defaultModel, reasoningEffort: selected ? selected.reasoningEffort : agent.defaultReasoningEffort,
-            serviceTier: selected?.serviceTier, routing: selection ? routing : { callerKind, role: slug, stepKind: slug, projectKey: project,
-              ...(forgeProject !== undefined ? { provenance: "forge" } : {}) },
-          }, callerKind === "workflow" ? "automation" : "agent");
+          const start = () => {
+            recheck();
+            return this.host.startAssignedTurn({
+              ...ref, executionMode, messageOrigin, input: [{ type: "text", text: prompt }],
+              model: selected?.model ?? agent.defaultModel, reasoningEffort: selected ? selected.reasoningEffort : agent.defaultReasoningEffort,
+              serviceTier: selected?.serviceTier, routing: selection ? routing : { callerKind, role: slug, stepKind: slug, projectKey: project,
+                ...(forgeProject !== undefined ? { provenance: "forge" } : {}) },
+            }, callerKind === "workflow" ? "automation" : "agent");
+          };
           const turn = selection && this.host.turnRouting
             ? await this.host.turnRouting.startSelected(routing, ref.threadId, signal, async retry => {
               if (retry) {
@@ -308,9 +315,7 @@ export class DesktopAssignedAgents {
                 await routeOwner?.recheck?.();
                 workflow?.recheck?.();
                 await authorizeRole(agent);
-                const live = this.store.get(slug, projectKey, scope !== undefined);
-                if (!live || live.id !== agent.id || live.updatedAt !== agent.updatedAt
-                  || (forgeProject !== undefined && await this.host.resolveThreadWorkspaceCwd(ref.backend, ref.threadId) !== forgeProject)
+                if ((forgeProject !== undefined && await this.host.resolveThreadWorkspaceCwd(ref.backend, ref.threadId) !== forgeProject)
                   || executionMode !== await this.host.resolveAgentCallerExecutionMode(ref)) {
                   throw Error("Assigned worker changed during dispatch.");
                 }

@@ -48,7 +48,9 @@ import {
   threadDependencyConditionPhrase,
   threadDependencyDeliveryTarget,
   threadDependencyTodoKey,
+  truncateThreadDependencyTitle,
 } from "@pwragent/shared/contracts/thread-dependencies";
+import { graphemePrefix } from "@pwragent/shared/text-graphemes";
 import {
   buildResourceCheckoutVerification,
   THREAD_DEPENDENCY_PROMPT_ANY_MET,
@@ -549,7 +551,7 @@ export class ThreadDependencyCoordinator {
         await this.createLocked({
           action: "create", backend: target.backend, threadId: target.threadId,
           conditions: [{ backend: target.backend, threadId: target.threadId, when: "merge_build", prUrl: pr.url,
-            ...(pr.title ? { title: pr.title.slice(0, 200) } : {}) }],
+            ...(pr.title ? { title: truncateThreadDependencyTitle(pr.title) } : {}) }],
           wakeOn: "failure",
         }, undefined, "operator", { automatic: true });
       } catch (error) {
@@ -909,7 +911,9 @@ export class ThreadDependencyCoordinator {
     }
     this.ciRuns.set(ref.url, observation);
     this.options.ciRunChecked?.(ref.url);
-    const title = condition.title ?? `${observation.name ? `${observation.name} ` : ""}run ${ref.runId}`.replace(/^run/, "Run").slice(0, 200);
+    const title = condition.title ?? truncateThreadDependencyTitle(
+      `${observation.name ? `${observation.name} ` : ""}run ${ref.runId}`.replace(/^run/, "Run"),
+    );
     // One spelling per wait, so dedupe and supersession see a reordered list as the same wait.
     const { on, environments } = condition.ciRun!;
     const ciRun = {
@@ -2994,7 +2998,7 @@ export function buildCompactionRecoveryPrompt(item: ThreadDependency): string {
 }
 
 function clip(text: string, max: number): string {
-  return text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`;
+  return text.length <= max ? text : `${graphemePrefix(text, max - 1).trimEnd()}…`;
 }
 
 /** "#2999" for a PR prerequisite, else the saved title or the thread id. */

@@ -639,3 +639,44 @@ describe("ThreadInfoCard row marks", () => {
     expect(container.querySelector(".thread-info-card__eyebrow-text")).toHaveTextContent("command running");
   });
 });
+
+it.each(["directory", "mode", "focus"])("invalidates effective grants on %s and rejects late reads", async (change) => {
+  const pending = Promise.withResolvers<string[]>();
+  const readWorkerGrants = vi.fn().mockResolvedValueOnce(["first"])
+    .mockReturnValueOnce(pending.promise).mockResolvedValueOnce(["current"]);
+  const unsubscribe = vi.fn();
+  let invalidate = () => {};
+  Object.assign(api, {
+    readWorkerGrants,
+    onPersonaDirectoryChanged(listener: () => void) {
+      invalidate = listener;
+      return unsubscribe;
+    },
+  });
+  const link = { backend: "codex" as const, threadId: THREAD_ID, title: "" };
+  function card(executionMode: "full-access" | "default") {
+    const info = {
+      facts: threadInfoFacts(summary({ executionMode })), factsState: "ready" as const, cost: { state: "idle" as const },
+    };
+    return <ThreadInfoCard info={info} label="Chip" link={link} />;
+  }
+  const view = render(card("full-access"));
+  await screen.findByText("first");
+  if (change === "directory") act(() => invalidate());
+  if (change === "mode") view.rerender(card("default"));
+  if (change === "focus") fireEvent.focus(window);
+  expect(screen.getByText("first")).toBeVisible();
+  expect(readWorkerGrants).toHaveBeenCalledTimes(2);
+  act(() => invalidate());
+  await screen.findByText("current");
+  await act(async () => { pending.resolve(["obsolete"]); });
+  expect(screen.queryByText("obsolete")).toBeNull();
+  expect(screen.getByText("current")).toBeVisible();
+  readWorkerGrants.mockRejectedValueOnce(new Error("owner unavailable"));
+  act(() => invalidate());
+  await waitFor(() => expect(screen.queryByText("Effective grants")).toBeNull());
+  view.unmount();
+  expect(unsubscribe).toHaveBeenCalled();
+  fireEvent.focus(window);
+  expect(readWorkerGrants).toHaveBeenCalledTimes(4);
+});

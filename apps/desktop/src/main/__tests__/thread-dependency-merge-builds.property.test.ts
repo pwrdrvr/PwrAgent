@@ -533,6 +533,14 @@ describe("Continue After a merge build", () => {
     expect(buildDependencyPrompt(store.list("codex", "feature")[0]!)).toContain("Merge build passed on main");
   });
 
+  it("keeps whole characters in the PR title of an automatic merge watch", async () => {
+    const agent = coordinator();
+    merge();
+    const prefix = "界".repeat(199);
+    await agent.armMergeBuild({ backend: "codex", threadId: "feature" }, { url: PR_URL, title: prefix + "🐙" });
+    expect(store.active()[0]?.conditions[0]?.title).toBe(prefix);
+  });
+
   it("arms one automatic failure-only watch per merged PR, and never one the operator stopped", async () => {
     const agent = coordinator();
     merge();

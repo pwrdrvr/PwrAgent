@@ -1006,6 +1006,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           : Promise.resolve();
 
         await Promise.all([refreshCodex, refreshOpenCodeOnly, refreshStandaloneVault]);
+        if (shouldRefreshOpenCodeOnly) ports.observeProviderCatalogs();
         if (shouldRefreshCodex || shouldRefreshOpenCodeOnly || shouldRefreshStandalone) {
           ports.acpBackend.invalidateOpenCodeRuntimeConfig();
           await ports.emit({
@@ -1442,6 +1443,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       : options?.agentToolMcpServer ??
         new AgentToolMcpServer({
           verifyCodexThreadId: true,
+          onSetupRefusal: (context, id) => ports.setupProposals?.requester.recordRefusal?.(context, id),
           // Agents that cannot load skills natively are told where each SKILL.md is.
           ...(writesBundledSkills ? { resolveBundledSkillRoot: writeListedSkillRoot } : {}),
           resolveCallContext: (context) =>
@@ -1457,13 +1459,16 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
                 { id: "mcp_connections", router: new AgentToolRouter(buildMcpGatewayToolDefinitions(ports.mcpGatewayTools)) },
                 { id: "forge", router: new AgentToolRouter(ports.buildTaskMonitorForgeToolDefinitions(ports.resolveForgeToolPolicy())) },
               ]
-            : scope ? resolveParentMcpLookup(scope, ports.fileOutlineTool, scope === "orientation" ? ports.resolveForgeToolPolicy() : undefined)
+            : scope ? resolveParentMcpLookup(
+              scope, ports.fileOutlineTool, scope === "orientation" ? ports.resolveForgeToolPolicy() : undefined, ports.setupProposals,
+            )
             : resolveAgentToolCatalogs({
               appManagementAllowed: true, // Per-actor discovery is checked below for each MCP request.
               routingTools,
               appManagementHandler: ports.appManagementHandler,
               currentTurnInputSource: ports.currentTurnInputSource,
               automationInspectionHandler: ports.automationInspectionHandler,
+              setupProposals: ports.setupProposals,
               assignedAgentHandler: ports.assignedAgentHandler,
               workflowHandler: ports.workflowHandler,
               scriptHandler: ports.scriptHandler,
@@ -1739,13 +1744,21 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       : {}),
     resolveOpenCodeCatalogSummary: () => {
       const configuredProviders = ports.resolveCodexModelProvidersFn();
-      return buildOpenCodeCatalogSummary({
+      const summary = buildOpenCodeCatalogSummary({
         providers: configuredProviders,
         codexCatalogStates: ports.codexModelProviderCatalog.catalogStatesForProviders(configuredProviders),
         vaultRecords: settingsService?.readApiKeyRecords?.() ?? [],
         readStandaloneState: (baseUrl) =>
           ports.codexModelProviderCatalog.standaloneCatalogState(baseUrl),
       });
+      const managed = new Set(configuredProviders.filter((provider) => provider.managedByGateway).map((provider) => provider.id));
+      return {
+        ...summary,
+        unproxiedProviderIds: runtimePolicy
+          ? summary.openCodeModelProviders.filter((entry) => !managed.has(entry.id)).map((entry) => entry.id)
+          : undefined,
+        outpostModels: ports.codexModelProviderCatalog.openCodeOutpostModels(configuredProviders),
+      };
     },
     resolveOpenCodeRuntimeConfig: async (context) => await resolveOpenCodeRuntimeConfigWithNotice({
       resolveCodexModelProviders: ports.resolveCodexModelProvidersFn,

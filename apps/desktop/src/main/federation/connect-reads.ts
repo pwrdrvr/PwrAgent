@@ -1,22 +1,22 @@
 import { createHash } from "node:crypto";
-import { Pwf3CollectionId as Id, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, Pwf3FrameType, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import type { DurableTurnPayload, DurableTurnReceipt, SubmitDurableTurnRequest, GetDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
 import { connectOrigin, hostId } from "@pwragent/federation/connect";
-import { resolveCheckState, resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
-import { isNavigationThreadInAttention, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
-import { buildThreadIdentityKey, isNavigationThreadRunning, navigationThreadInAttentionScope, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
+import { boundedText, inventoryScope, project, threadRow } from "./connect-inventory";
 import type { AppServerReadThreadRequest, AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
 import { CborSizeError, encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import { encodeWireError } from "@pwragent/federation/pwf3/codec";
 import { CollectionRpc } from "@pwragent/federation/pwf3-navigation/rpc";
+import { ConnectDashboard, type DashboardGateway } from "./connect-dashboard";
+import { DashboardStreams } from "./connect-dashboard-streams";
 import { ConnectFeed } from "./connect-feed";
 import { body, record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { fields, type Options, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
 import { prSummariesEqual } from "../app-server/thread-pull-request-summaries";
-import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { createCollectionService, MAX_PWF3_PROJECTION_BYTES, projectCollection } from "../app-server/pwf3-collection-service";
 
 // The phone has no general-purpose owner projection. Bind only the snapshot
@@ -34,6 +34,7 @@ interface Owner {
   canonicalReview(pr: PrSummary, signal: AbortSignal): Promise<PrSummary | undefined>;
   verify?(thread: NavigationThreadSummary, pr: PrSummary, signal: AbortSignal): Promise<Observation | undefined>;
   ownerName?(): string;
+  gateway?: DashboardGateway;
   replies?: {
     ownerId(): string;
     submit(scope: string, submission: SubmitDurableTurnRequest, digest: string): Promise<DurableTurnReceipt>;
@@ -41,88 +42,6 @@ interface Owner {
   };
   index(signal: AbortSignal): Promise<Inventory>;
   read(request: AppServerReadThreadRequest & { preserveAutomaticArchive: true }): Promise<{ replay?: AppServerThreadReplay }>;
-}
-
-// Keep the same membership rules as the owner. Only emit presentation
-// fields, never pending request contents, checkout paths or forge URLs.
-function attention(thread: NavigationThreadSummary, index: Inventory, now: number) {
-  if (!thread.inbox) return "recent";
-  const key = buildThreadIdentityKey(thread.source, thread.id);
-  const approval = index.approvalRequestThreadKeys?.has(key);
-  const input = index.userInputRequestThreadKeys?.has(key);
-  const question = thread.hasOpenQuestion || index.openQuestionThreadKeys?.has(key);
-  const needsInput = approval || input || index.inputRequestThreadKeys?.has(key);
-  if (!isNavigationThreadInAttention(thread, { now, needsInput, hasOpenQuestion: question })) return "recent";
-  if (approval) return "approval";
-  if (input || needsInput) return "input";
-  if (question) return "question";
-  if (navigationThreadInAttentionScope(thread, "failed", { now })) return "failed";
-  if (navigationThreadInAttentionScope(thread, "held", { now })) return "held";
-  if (thread.dependencyBlocked || thread.dependencyReview) return "blocked";
-  return isNavigationThreadRunning(thread) ? "running" : "review";
-}
-
-// Budgets count UTF-16 units. Keep a complete scalar at the cut so one
-// presentation field cannot make the entire CBOR inventory unencodable.
-function boundedText(text: string, limit: number) {
-  const last = text.charCodeAt(limit - 1);
-  const end = text.length > limit && last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
-  return text.slice(0, end).replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
-}
-
-function wireTitle(value: string) {
-  const title = value.replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
-  if (Buffer.byteLength(title) <= 1024) return title;
-  const buffer = new Uint8Array(1024);
-  const { read } = new TextEncoder().encodeInto(title, buffer);
-  return title.slice(0, read);
-}
-
-const inventoryScope = tuple("lens", "summary", tuple("inventory"));
-
-function threadRow(thread: NavigationThreadSummary, index: Inventory, now: number, mode: "compact" | "exact" | "list") {
-  // Keep the PWF3 thread list field numbers. Field 17 disambiguates ACP backends.
-  const row = tuple(thread.id, undefined, undefined, wireTitle(thread.title), undefined,
-    thread.source === "codex" ? 1 : thread.source === "claude" ? 2 : 3, undefined, thread.updatedAt);
-  row.set(17, thread.source);
-  if (mode === "compact") return row;
-  const detail = mode === "exact";
-  const state = attention(thread, index, now);
-  row.set(18, state);
-  row.set(19, thread.inbox?.inInbox === true && !isThreadSnoozed(thread, now));
-  const projectLabel = thread.checkoutProject?.label ?? thread.linkedDirectories?.[0]?.label;
-  if (projectLabel) row.set(20, boundedText(projectLabel, 100));
-  if (thread.prs?.length) {
-    row.set(21, thread.prs.slice(0, 8).map(pr => tuple(
-      pr.provider, pr.org, pr.repo, pr.number, pr.title === undefined ? undefined : boundedText(pr.title, 160),
-      pr.checksAllSkipped ? "skipped" : resolveCheckState(pr),
-      resolveLifecycleState(pr), pr.reviewState ?? (pr.state === "draft" ? "draft" : undefined),
-      detail ? pr.baseRefName : undefined, detail ? pr.headRefName : undefined, pr.mergeState, detail ? pr.headSha : undefined,
-      parsePullRequestReferenceUrl(pr.url)?.kind, pr.checksStillRunning,
-      detail ? pr.mergeQueue?.kind : undefined, pr.mergeQueue?.state, detail ? pr.mergeQueue?.removedReason : undefined,
-      detail ? pr.changedFiles : undefined, detail ? pr.additions : undefined, detail ? pr.deletions : undefined,
-      detail ? pr.commitCount : undefined, detail ? pr.baseSha : undefined,
-      detail ? pr.allowedMergeMethods : undefined, detail ? pr.mergeQueue?.position : undefined,
-    )));
-    row.set(22, thread.prs.length);
-  }
-  if (thread.summary) row.set(23, boundedText(thread.summary, 160));
-  if (thread.pinnedRank !== undefined || thread.isPinned) row.set(25, true);
-  if (thread.createdAt !== undefined) row.set(27, thread.createdAt);
-  return row;
-}
-
-function project(index: Inventory, seq: bigint) {
-  const now = index.evaluatedAt ?? Date.now();
-  const attentionRows = [], otherRows = [];
-  for (const thread of index.threads) {
-    if (thread.federation) continue;
-    const row = threadRow(thread, index, now, "list");
-    if (row.get(18) === "recent") otherRows.push(row);
-    else attentionRows.push(row);
-  }
-  const metadata = tuple(index.coverage?.state ?? "complete");
-  return projectCollection(attentionRows.concat(otherRows), seq, undefined, { scope: inventoryScope, metadata });
 }
 
 function sameReview(left: PrSummary, right: PrSummary) {
@@ -148,7 +67,16 @@ export class ConnectReads {
   private sequence = 1n;
   private busy = 0;
 
-  constructor(private readonly owner: Owner) {}
+  private readonly aggregate?: DashboardStreams;
+
+  constructor(private readonly owner: Owner) {
+    if (owner.gateway) this.aggregate = new DashboardStreams(new ConnectDashboard(owner.gateway, async (session, cursor, signal, knownRev) => {
+      const index = await this.inventory(signal);
+      return this.collections.read("local:" + session.peer, {
+        collection_id: Id.THREAD_LIST, scope_params: inventoryScope, cursor, page_limit: 50, known_rev: knownRev,
+      }, { ...deniedSources, [Id.THREAD_LIST]: () => this.dashboard(index, session) });
+    }));
+  }
 
   private async inventory(signal: AbortSignal) {
     const index = await this.owner.index(signal);
@@ -197,12 +125,14 @@ export class ConnectReads {
   }
 
   invalidateOwnerName() {
+    this.aggregate?.invalidate();
     for (const [session, events] of this.feeds) {
       if (!events.thread && (session.profiles?.get(1) ?? 0) >= 3) events.log.rotate();
     }
   }
 
   invalidate(changed?: ReadonlySet<string>) {
+    this.aggregate?.invalidate();
     this.sequence++;
     for (const [session, events] of this.feeds) {
       const thread = events.thread;
@@ -212,7 +142,14 @@ export class ConnectReads {
     }
   }
 
-  closed = (session: Session) => { this.feeds.delete(session); };
+  invalidateRemote(owner: string) { this.aggregate?.invalidate(owner); }
+  refreshDashboard() { this.aggregate?.refresh(); }
+  dispose() { this.aggregate?.dispose(); }
+
+  closed = (session: Session) => {
+    this.feeds.delete(session);
+    this.aggregate?.closed(session);
+  };
 
   handle: Options["handle"] = async (frame, signal, session) => {
     const { streamId } = frame;
@@ -227,6 +164,10 @@ export class ConnectReads {
       this.feeds.set(session, feed);
     }
     if (frame.lane === 3) {
+      if (this.aggregate && !envelope.has(5) && frame.frameType === Pwf3FrameType.EventStream.SUB_OPEN
+        && envelope.get(2) === "dashboard") {
+        return this.aggregate.open(frame, signal, session, feed.server);
+      }
       if (envelope.has(5) || !await feed.server.handle(frame, signal, session)) session.close();
       return;
     }
@@ -241,6 +182,10 @@ export class ConnectReads {
       if (await this.rpc.handle(session, frame, signal, async (request, abort, page) => {
         const scope = request.scope_params;
         if (request.collection_id !== Id.THREAD_LIST || !(scope instanceof Map)) return failure(E.ERR_SCOPE_DENIED);
+        if (scope.get(1) === "gateway") {
+          if (!this.aggregate) return failure(E.ERR_SCOPE_DENIED);
+          return this.aggregate.read(session, request, abort, page);
+        }
         const exact = scope.get(1) === "exact" && (scope.get(2) === "summary" || scope.get(2) === "compact");
         if (!exact && !encodeCbor(scope).equals(encodeCbor(inventoryScope))) return failure(E.ERR_SCOPE_DENIED);
         // A one-shot selection must not invalidate the active list or transcript.

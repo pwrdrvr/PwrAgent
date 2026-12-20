@@ -1,0 +1,333 @@
+.persona-panel, .persona-inline {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+}
+
+.persona-panel {
+  height: 100%;
+  padding: 12px;
+  box-sizing: border-box;
+}
+
+.persona-inline {
+  z-index: 0;
+  max-height: 40vh;
+}
+
+.persona-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 12px;
+  margin: 6px;
+  background: var(--bg-panel-elevated);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.persona-card code {
+  white-space: pre-wrap;
+  font-family: var(--font-mono);
+}
+
+.persona-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.persona-directory {
+  display: grid;
+  grid-template-columns: minmax(172px, 36%) minmax(0, 1fr);
+  height: 100%;
+  gap: 12px;
+}
+
+.persona-list, .persona-detail {
+  min-width: 0;
+  overflow: auto;
+}
+
+.persona-worker, .persona-role {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  color: var(--text-primary);
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+}
+
+.persona-role[aria-pressed="true"], .persona-role:hover, .persona-form [aria-pressed="true"] {
+  background: var(--accent-soft);
+}
+
+.persona-form label {
+  display: grid;
+  gap: 4px;
+}
+
+.persona-card .settings-nav__group-label {
+  margin-inline: 0;
+}
+
+.persona-form input, .persona-form textarea {
+  min-width: 0;
+  padding: 8px;
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}
+
+.persona-warn {
+  border: 1px solid var(--status-warning);
+}
+
+.persona-detail .persona-back {
+  display: none;
+}
+
+@media (width < 640px) {
+  .persona-directory {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .persona-directory[data-detail="true"] .persona-list,
+  .persona-directory[data-detail="false"] .persona-detail {
+    display: none;
+  }
+
+  .persona-detail .persona-back {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    align-self: center;
+  }
+}
+
+.persona-card.transcript-request {
+  container-type: inline-size;
+  background: var(--bg-panel);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  max-height: calc(40vh - 12px);
+  box-sizing: border-box;
+  width: auto;
+  border-inline-start: 3px solid var(--proposal-tone, var(--accent));
+}
+
+.persona-body {
+  container-type: scroll-state;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  align-content: start;
+  overflow: auto;
+}
+
+.persona-actions {
+  order: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.persona-card.transcript-request .persona-row,
+.persona-actions input,
+.persona-actions .button {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.persona-diff label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.persona-diff input {
+  accent-color: var(--accent);
+}
+
+.persona-diff[data-blocked="true"] {
+  color: var(--text-muted);
+}
+
+.persona-diff label span {
+  flex-basis: 100%;
+  color: var(--text-secondary);
+}
+
+.persona-card:is([data-status="denied"], [data-status="expired"]) {
+  --proposal-tone: var(--text-muted);
+}
+
+.persona-card:is([data-status="partial"], [data-status="blocked"], [data-status="stale"]) {
+  --proposal-tone: var(--status-warning);
+}
+
+.persona-card[data-status="failed"] {
+  --proposal-tone: var(--danger-text);
+}
+
+.persona-card[data-status="applied"] {
+  --proposal-tone: var(--status-ok);
+}
+
+.persona-diff {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 4px 0;
+}
+
+@container (width < 640px) {
+  .persona-diff {
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  }
+
+  .persona-diff.persona-head span:first-child {
+    grid-column: 1 / -1;
+  }
+
+  .persona-diff label {
+    grid-column: 1 / -1;
+  }
+
+  .persona-diff.persona-head span:last-child,
+  .persona-diff code:last-child {
+    grid-column: 3;
+    grid-row: 2;
+  }
+
+  .persona-diff:not(.persona-head)::after {
+    content: "→";
+    grid-column: 2;
+    grid-row: 2;
+  }
+}
+
+.persona-worker:last-child {
+  border-bottom: none;
+}
+
+.persona-unavailable {
+  color: var(--text-muted);
+}
+
+@media (width < 640px) {
+  .automations-window .persona-panel .settings-nav__group-label {
+    display: block;
+  }
+}
+
+.persona-warning-row {
+  padding: 8px 10px;
+  border: none;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--status-warning) 12%, var(--bg-panel));
+}
+
+.persona-actions input {
+  background: var(--bg-panel-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font: inherit;
+}
+
+.persona-actions input::placeholder, .persona-repository {
+  color: var(--text-muted);
+}
+
+.persona-diff code > span {
+  display: block;
+  font-family: var(--font-sans);
+  color: var(--text-secondary);
+}
+
+.persona-card.transcript-request > header {
+  flex-wrap: nowrap;
+  align-items: start;
+}
+
+.persona-card.transcript-request > header [role="status"] {
+  flex: none;
+  color: var(--proposal-tone, var(--text-secondary));
+  font-size: 12px;
+  font-weight: 600;
+  max-width: 42%;
+  margin-inline-start: auto;
+}
+
+.persona-diff + .persona-fact {
+  margin-top: 8px;
+}
+
+.persona-card.transcript-request > header strong {
+  flex: 1;
+  min-width: 0;
+}
+
+.persona-actions button[aria-pressed="true"] {
+  background: var(--bg-row-active);
+  border-color: var(--accent-border);
+}
+
+/* The fade is ink overflow, like the composer band. It must not extend the scroll range. */
+@container scroll-state(scrollable: bottom) {
+  .persona-body::after {
+    content: "";
+    position: sticky;
+    bottom: 0;
+    height: 0;
+    margin-top: -6px;
+    pointer-events: none;
+    border-image: linear-gradient(to top, var(--bg-panel), transparent) 0 fill / 0 / 20px 0 0;
+  }
+}
+
+.persona-diff > code {
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.persona-diff > code > span {
+  white-space: normal;
+}
+
+@container (width < 320px) {
+  .persona-diff {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .persona-diff.persona-head,
+  .persona-diff:not(.persona-head)::after {
+    display: none;
+  }
+
+  .persona-diff code:last-child {
+    grid-column: 1;
+    grid-row: auto;
+  }
+
+  .persona-diff > code::before {
+    display: block;
+    content: attr(data-column);
+    color: var(--text-secondary);
+    font: 12px var(--font-sans);
+  }
+}

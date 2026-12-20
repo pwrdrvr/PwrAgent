@@ -1,3 +1,4 @@
+import { recorder } from "@pwragent/shared/app-observability";
 import { describeTurnError, terminalTurnError } from "@pwragent/shared/turn-error";
 import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { observeWorkflowCondition } from "../workflows/workflow-evidence";
@@ -52,7 +53,8 @@ import {
   dependencyTurnSnapshot, readFederationThreadDependenciesRequest, readRemoteDependencyTurn,
 } from "./thread-dependencies-federation";
 import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
-import { ForgeReadService, repositoryFromPr } from "../pr-status/forge-read-service";
+import { ForgeReadService, repositoryFromPr, resolveForgeRepositories } from "../pr-status/forge-read-service";
+import { TranscriptWorkflowReads } from "./transcript-workflow";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
 import { GithubPrToolClient } from "../pr-status/github-pr-tool-client";
 import { PullRequestArtifactsService } from "../pr-status/pull-request-artifacts-service";
@@ -68,7 +70,7 @@ import type { FactoryLaunchPublicationPorts } from "../factory-launch-publish";
 import type { ForgePrToolPreflightResult } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { GitlabPrToolClient } from "../pr-status/gitlab-pr-tool-client";
 import type { ForgePrToolArgs, ForgePrToolOperation } from "../pr-status/forge-pr-tool-contract";
-import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "../pr-status/forge-tool-contract";
+import { ForgeReadError, repositoryKey as forgeRepositoryKey, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import { createScopedSshResolver, readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import {
@@ -2023,6 +2025,13 @@ class DesktopAppServerService {
   async listThreads(
     request: AppServerListThreadsRequest = {}
   ): Promise<AppServerListThreadsResponse> {
+    return recorder ? recorder.refresh("threads.list", "demand", () => this.observeListThreads(request))
+      : this.observeListThreads(request);
+  }
+
+  private async observeListThreads(
+    request: AppServerListThreadsRequest = {}
+  ): Promise<AppServerListThreadsResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       return await getDesktopFederationRuntime()
         .remoteBackend(request.federationTarget)
@@ -2587,6 +2596,14 @@ class DesktopAppServerService {
     request: NavigationQueryRequest,
     consumerId?: string,
   ): Promise<NavigationQueryPage> {
+    return recorder ? recorder.refresh("navigation.page", request.readReason ?? "demand", () => this.observeGetNavigationQueryWirePage(request, consumerId))
+      : this.observeGetNavigationQueryWirePage(request, consumerId);
+  }
+
+  private async observeGetNavigationQueryWirePage(
+    request: NavigationQueryRequest,
+    consumerId?: string,
+  ): Promise<NavigationQueryPage> {
     if (consumerId) {
       return getDesktopNavigationQueryPool().read({
         consumerId,
@@ -2681,7 +2698,9 @@ class DesktopAppServerService {
       const target = request.federationTarget;
       const runtime = getDesktopFederationRuntime();
       const ownerPage = await this.remoteNavigationPageBaselines.read(request, async (ownerRequest) => {
-        const result = await runtime.remoteNavigationOwnerQueryPage(target, ownerRequest, rpcOptions);
+        const result = recorder
+          ? await recorder.refresh("federation.navigation", "remote", () => runtime.remoteNavigationOwnerQueryPage(target, ownerRequest, rpcOptions))
+          : await runtime.remoteNavigationOwnerQueryPage(target, ownerRequest, rpcOptions);
         rpcOptions?.signal.throwIfAborted();
         return result;
       }, request.consumer === "main-sidebar" && runtime.remoteTargetSupportsCapability(target, "navigation_page_deltas_v1"));
@@ -4220,6 +4239,13 @@ class DesktopAppServerService {
   async refreshThreadGitWorkingState(
     request: RefreshThreadGitWorkingStateRequest,
   ): Promise<RefreshThreadGitWorkingStateResponse> {
+    return recorder ? recorder.refresh("git.status", "demand", () => this.observeRefreshThreadGitWorkingState(request))
+      : this.observeRefreshThreadGitWorkingState(request);
+  }
+
+  private async observeRefreshThreadGitWorkingState(
+    request: RefreshThreadGitWorkingStateRequest,
+  ): Promise<RefreshThreadGitWorkingStateResponse> {
     if (
       request.federationTarget
       && isRemoteFederationTarget(request.federationTarget)
@@ -4764,6 +4790,8 @@ class DesktopAppServerService {
   }
 
   refreshThreadPullRequests(request: RefreshThreadPullRequestsRequest): Promise<RefreshThreadPullRequestsResponse> {
+    if (recorder) return recorder.refresh("pull_requests.refresh", request.trigger ?? "scheduled",
+      () => this.threadPullRequestLookup.refreshThreadPullRequests(request));
     return this.threadPullRequestLookup.refreshThreadPullRequests(request);
   }
 
@@ -4836,6 +4864,8 @@ class DesktopAppServerService {
   }
 
   private forgeCiClient?: ForgeCiClient;
+  private workflowReads?: TranscriptWorkflowReads;
+  private readonly workflowScopes = new Map<string, Promise<Set<string>>>();
   private githubPrToolClient?: GithubPrToolClient;
   private gitlabPrToolClient?: GitlabPrToolClient;
   private pullRequestArtifactsService?: PullRequestArtifactsService;
@@ -5037,17 +5067,33 @@ class DesktopAppServerService {
       localThreadRefs: rows.filter((row) => row.adoptionAllowed && !parseThreadUrl(row.threadRef)?.instanceId)
         .map((row) => row.threadRef),
       config: store.read("factory"), localOnly: !origin, repositoryKey,
+      jevModel: bindings?.jev?.model,
       decisionRevision: (model) => decision(model)?.accountRevision,
       modelPlan: (choices) => factoryModelPlan(choices, summaries?.backends ?? [], decision(choices.decision)),
+    };
+  }
+
+  async readFactoryReconciliationEnvironment(projectKey: string, origin?: FactorySetupOrigin): Promise<FactorySetupEnvironment> {
+    const env = await this.readFactorySetupEnvironment(projectKey, origin);
+    const rules = getProjectForgeAutomationIndex().get(projectKey);
+    return {
+      ...env,
+      githubEnabled: getDesktopSettingsService().isForgeEnabled("github"),
+      recoveryEnabled: this.isPrAutoDispatchAvailable() && projectAllowsAutoFixKind(rules, "ci-failure")
+        && projectAllowsAutoFixKind(rules, "merge-conflict")
+        && !findHandsOffMatch(rules, { org: origin?.owner ?? "", repo: origin?.repo ?? "", labels: [] }),
     };
   }
 
   async saveFactorySetupAssignment(
     projectKey: string, assignment: FactoryProjectSetupSnapshot["assignment"], revision: string, operatorTracking?: boolean,
     decisionRevision?: string,
+    operatorGrants?: readonly import("@pwragent/shared/setup-proposal").FactorySetupGrant[],
   ) {
     if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) throw new Error("Factory owner changed.");
-    return getDesktopSettingsService().saveFactoryProjectSetup({ projectKey, assignment }, revision, operatorTracking, decisionRevision);
+    return getDesktopSettingsService().saveFactoryProjectSetup(
+      { projectKey, assignment }, revision, operatorTracking, decisionRevision, operatorGrants,
+    );
   }
 
   async factoryProjectSetup(request: FactoryProjectSetupRequest): Promise<FactoryProjectSetupSnapshot> {
@@ -7382,6 +7428,7 @@ class DesktopAppServerService {
             limit,
             viewOnly: true,
             countsAsActivity: false,
+            allowProviderWake: false,
           }).catch(() => undefined);
           return response ? summarizePostReviewTurns(response.replay.messages, since, limit) : [];
         }));
@@ -7605,6 +7652,11 @@ class DesktopAppServerService {
   }
 
   async listLocalFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
+    return recorder ? recorder.refresh("projects.list", "owner", () => this.observeListLocalFactoryProjects(includePinned))
+      : this.observeListLocalFactoryProjects(includePinned);
+  }
+
+  private async observeListLocalFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
     const store = this.getOverlayStore();
     const launchpads = await store.listDirectoryLaunchpads();
     const config = getExistingDesktopConfigStore();
@@ -8939,6 +8991,27 @@ class DesktopAppServerService {
     const { backend: kind, thread, overlay, directories } = await this.resolveForgeThreadCheckoutScope(backend, threadId);
     const remotes = (await Promise.all(directories.map((cwd) => readForgeRepositoryRemotes(cwd)))).flat();
     return { backend: kind, thread, overlay, directories, remotes, attached: overlay?.prs ?? [], branch: thread.observedGitBranch ?? thread.gitBranch };
+  }
+
+  /** Share only outstanding inventory and remote reads. Every link must
+   * still select a repository belonging to its own backend and thread. */
+  async readTranscriptWorkflow(backend: string, threadId: string, url: string) {
+    const ref = parseCiRunUrl(url);
+    if (!ref || ref.repository.provider !== "github") throw new ForgeReadError("invalid_arguments", "Use a GitHub Actions run link.");
+    const key = JSON.stringify([backend, threadId]);
+    let scope = this.workflowScopes.get(key);
+    if (!scope) {
+      if (this.workflowScopes.size >= 8) throw new ForgeReadError("rate_limited", "Too many workflow lookups. Try again shortly.");
+      scope = this.resolveForgeThreadScope(backend, threadId)
+        .then((resolved) => new Set(resolveForgeRepositories({}, resolved).map(forgeRepositoryKey)))
+        .finally(() => this.workflowScopes.delete(key));
+      this.workflowScopes.set(key, scope);
+    }
+    if (!(await scope).has(forgeRepositoryKey(ref.repository))) {
+      throw new ForgeReadError("forbidden", "Repository is outside the target thread's linked remotes and attached PR/MR repositories.");
+    }
+    this.workflowReads ??= new TranscriptWorkflowReads(this.getForgeCiClient());
+    return this.workflowReads.read(url);
   }
 
   /** The calling thread's repositories, PRs, branch and directories. */
@@ -17119,7 +17192,7 @@ class DesktopAppServerService {
     const registry = getDesktopBackendRegistry();
     if (registry.getActiveTurnForThread(target) || await registry.isThreadLocked(target)) return false;
     const response = await registry.readThread({
-      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, preserveAutomaticArchive: true,
+      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, allowProviderWake: false, preserveAutomaticArchive: true,
     });
     return !response.replay.entries.some((entry) => entry.turn?.status === "in_progress");
   }
@@ -17132,7 +17205,7 @@ class DesktopAppServerService {
     Promise<(ThreadDependencyPrerequisiteActivity & { latestStatus?: AppServerThreadTurnMetadata["status"] }) | undefined> {
     const registry = getDesktopBackendRegistry();
     const response = await registry.readThread({
-      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, preserveAutomaticArchive: true,
+      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, allowProviderWake: false, preserveAutomaticArchive: true,
     });
     // Entries arrive oldest first; a turn's latest metadata wins.
     const turns = new Map<string, AppServerThreadTurnMetadata>();

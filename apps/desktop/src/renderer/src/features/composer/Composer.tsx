@@ -477,7 +477,7 @@ import {
   ComposerDropdown,
   useDismissableMenu,
 } from "./ComposerDropdown";
-import { providerPickerDropdownOptions } from "./provider-picker-options";
+import { providerPickerDropdownOptions, recentProviderState } from "./provider-picker-options";
 import { ReferencePicker, type ReferencePickerFile } from "./ReferencePicker";
 import { isSkillOriginShortcut, SkillOriginChip, useSkillOriginCard } from "./SkillOriginChip";
 import { isDirectoryMissing } from "./DirectoryReferenceCard";
@@ -577,6 +577,7 @@ export type { ComposerReviewSetup } from "./useReviewCardStart";
 export type ComposerProps = {
   readTranscriptEntries?: () => readonly AppServerThreadEntry[];
   codexSkillProfiles?: readonly CodexSkillProfile[];
+  onOpenProviderSettings?: (focus?: string) => void;
   onOpenCodexSkillProfiles?: () => void;
   activeTurnConfirmed?: boolean;
   activeTurnId?: string;
@@ -16119,6 +16120,7 @@ function useComposerController(props: ComposerProps) {
                   effort: recent.reasoningEffort,
                   effortStops: splitEffortChoices(efforts).stops,
                 } : {}),
+                ...recentProviderState(reviewerProviderChoices.options, recent.backend, recent.model),
                 selected: index === activeReviewerRecentIndex,
                 onPick: () => {
                   patchReviewer(() => recent);
@@ -16476,6 +16478,7 @@ function useComposerController(props: ComposerProps) {
           }, { keepFocus: true }),
         },
       } : {}),
+      onOpenProviderSettings: filesystemFederationTarget?.scope !== "remote" ? props.onOpenProviderSettings : undefined,
       ...(modelMenuFootnote ? { footnote: modelMenuFootnote } : {}),
       ...(providerChoices && props.launchpad ? {
         search: {
@@ -16502,6 +16505,9 @@ function useComposerController(props: ComposerProps) {
                   effortStops: splitEffortChoices(efforts).stops,
                 } : {}),
                 speed: row.speed,
+                ...(providerChoices
+                  ? recentProviderState(providerChoices.options, row.recent.backend, row.recent.model)
+                  : {}),
                 selected: recentSelected(row),
                 onPick: (picker: ModelSettingsPickContext) => pickRecent(row, picker),
               };

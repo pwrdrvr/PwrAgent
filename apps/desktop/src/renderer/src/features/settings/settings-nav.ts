@@ -2,7 +2,7 @@ import { FORGE_KINDS, FORGE_PRODUCTS } from "@pwragent/shared/forge-product";
 import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import { formatMessagingPlatformName } from "../../lib/messaging-platform-branding";
-import { modelServiceEntries, providerKindLabel } from "./provider-kinds";
+import { modelServiceEntries, providerKindLabel, THIRD_PARTY_MODELS } from "./provider-kinds";
 import { displayOrderedAcpEntries } from "./useAcpAgentCatalog";
 
 /**
@@ -266,6 +266,12 @@ export function settingsNavPages(
         }))
       : [];
     return [
+      {
+        key: THIRD_PARTY_MODELS.focus,
+        label: THIRD_PARTY_MODELS.name,
+        sub: THIRD_PARTY_MODELS.focus,
+        group: THIRD_PARTY_MODELS.label,
+      },
       { key: "codex", label: "Codex", sub: "codex", group: harnesses },
       { key: "claude", label: "Claude", sub: "claude", group: harnesses },
       ...displayOrderedAcpEntries(context.acpEntries).map((entry): SettingsNavPage => ({

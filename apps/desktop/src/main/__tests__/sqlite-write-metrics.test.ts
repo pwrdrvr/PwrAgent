@@ -1629,6 +1629,87 @@ describe("sqlite write metrics", () => {
     }
   });
 
+  it("bounds owner writes when messaging admits a busy thread's review to-do", async () => {
+    const thread = { backend: "codex" as const, threadId: "thread-1" };
+    const todos = new ThreadTodoService({ store: new ThreadTodoStore(stateDb) });
+    const { todo } = todos.add({ ...thread, input: { title: "Review", action: { type: "start_review" } } });
+    let startImmediately = false;
+    const registry = {
+      publishLocalEvent: vi.fn(async () => undefined),
+      submitReview: vi.fn(async ({ idempotencyKey }: { idempotencyKey: string }) => startImmediately ? {
+        status: "started", response: { turnId: `turn-${idempotencyKey}` },
+      } : ({
+        status: "scheduled", pendingReviewId: `review-${idempotencyKey}`, invokingTurnId: "busy-turn",
+      })),
+    } as unknown as DesktopBackendRegistry;
+    const store = new ScheduledThreadActionStore(stateDb);
+    const otherDb = StateDb.open(stateDb.raw.name);
+    const createScheduler = (db: StateDb) => new ScheduledThreadActionService({
+      registry,
+      store: new ScheduledThreadActionStore(db),
+      now: () => 2_000,
+      validateMessagingReviewTodo: (source) => new ThreadTodoService({ store: new ThreadTodoStore(db) }).validateMessagingReviewTodo(source),
+      resolveStartedReviewTodo: (source) => new ThreadTodoService({ store: new ThreadTodoStore(db) }).resolveStartedReview(source),
+    });
+    const scheduler = createScheduler(stateDb);
+    const otherScheduler = createScheduler(otherDb);
+    const request = {
+      ...thread,
+      kind: "review" as const,
+      origin: "messaging" as const,
+      scheduledFor: 2_000,
+      displayText: todo.title,
+      review: { target: { type: "uncommittedChanges" as const }, todo: { id: todo.id } },
+    };
+    try {
+      const { result, writes } = await measureSqliteWrites(async () => {
+        const [first, second] = await Promise.allSettled([scheduler.create(request), otherScheduler.create(request)]);
+        expect(first.status).toBe("fulfilled");
+        expect(second).toMatchObject({ status: "rejected", reason: expect.objectContaining({ message: expect.stringContaining("already") }) });
+        if (first.status !== "fulfilled") throw first.reason;
+        return first.value;
+      });
+      expect(result.action.status).toBe("queued");
+      expect(todos.get(todo.id).status).toBe("open");
+      expectSqliteWriteBudget({
+        scenario: "messaging-review-todo-admission",
+        note: "One operator dispatch creates, claims and queues the scheduled review. The source to-do resolves only when the review starts.",
+        writes,
+      });
+      store.markFailed(result.action.id, "Review could not start", 2_001);
+      const retry = await otherScheduler.create(request);
+      expect(retry.action.id).not.toBe(result.action.id);
+      expect(retry.action.status).toBe("queued");
+      store.markCancelled(retry.action.id, 2_002);
+      const afterCancel = await scheduler.create(request);
+      expect(afterCancel.action.status).toBe("queued");
+      store.markFailed(afterCancel.action.id, "Review could not start", 2_003);
+      todos.resolve({ id: todo.id, status: "dismissed" });
+      await expect(scheduler.create(request)).rejects.toThrow("no longer available to start");
+
+      startImmediately = true;
+      todos.resolve({ id: todo.id, status: "open" });
+      const { result: started, writes: startWrites } = await measureSqliteWrites(() => scheduler.create(request));
+      expect(started.action.status).toBe("started");
+      expect(todos.get(todo.id).status).toBe("done");
+      expectSqliteWriteBudget({
+        scenario: "messaging-review-todo-immediate-start",
+        note: "Admit and claim one review, then release the reservation and complete the to-do in one transaction.",
+        writes: startWrites,
+      });
+      await expect(otherScheduler.create(request)).rejects.toThrow("no longer available to start");
+      todos.resolve({ id: todo.id, status: "open" });
+      const reopened = await otherScheduler.create(request);
+      expect(reopened.action.status).toBe("started");
+      expect(reopened.action.id).not.toBe(started.action.id);
+      expect(todos.get(todo.id).status).toBe("done");
+    } finally {
+      scheduler.dispose();
+      otherScheduler.dispose();
+      otherDb.close();
+    }
+  });
+
   it("holds one queued scheduled action to its write budget", async () => {
     const actionStore = new ScheduledThreadActionStore(stateDb);
     actionStore.create({

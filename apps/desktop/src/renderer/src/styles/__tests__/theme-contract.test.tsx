@@ -794,7 +794,11 @@ describe("Tangerine Terminal theme contract", () => {
   });
 
   it("does not leave unresolved theme token references in app.css", () => {
+    // The checking indicator and resolved controls share the row's local height.
+    const mergeRow = extractTokensForSelector(css, ".pr-status-card__merge-row");
+    expect(mergeRow["merge-slot-h"]).toBeTruthy();
     const localTokens = new Set([
+      "merge-slot-h",
       "thinking-scanner-beam-width",
       "thinking-scanner-travel",
       // Scanner tint indirection — defined on `.thinking-scanner`, not

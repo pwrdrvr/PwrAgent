@@ -109,6 +109,30 @@ it("returns one process's records in the caller's module order however the modul
   }
 }, 60_000);
 
+it("keeps the production module wrapper classification when VM frames appear in its listing", () => {
+  const code = `${" ".repeat(464)}initialize();\nexport function SourceTextModule() { work(); }\n(() => { work(); })();`;
+  const module = {
+    file: "fixture.js", variant: "production", code,
+    map: { version: 3, sources: ["fixture.ts"], names: [], mappings: [[], [[0, 0, 0, 0]], []] },
+  };
+  const wrapper = { name: "(anonymous)", bytes: 44_849, positions: [0, 0, 0, 464], initialSuspendAtStart: true };
+  const mapped = { name: "SourceTextModule", bytes: 25_601, positions: [code.indexOf("work")] };
+  const unmapped = { name: "(anonymous)", bytes: 25_601, positions: [code.lastIndexOf("work")] };
+  const vmConstructor = { name: "SourceTextModule", bytes: 437, positions: mapped.positions };
+  const vmCallback = { name: "(anonymous)", bytes: 51, positions: [14] };
+
+  const classify = (records) => annotateBytecode(process.cwd(), module, records).map(({ classification }) => classification);
+  expect(classify([wrapper, mapped, unmapped])).toEqual([
+    "synthetic-module-wrapper", "first-party", "unmapped",
+  ]);
+  const [preEntry, ...chunk] = annotateBytecode(process.cwd(), module, [vmConstructor, wrapper, mapped, unmapped, vmCallback]);
+  expect(preEntry).toEqual({ name: "SourceTextModule", bytes: 437, classification: "synthetic-compiler-runtime" });
+  expect(chunk.map(({ classification }) => classification)).toEqual([
+    "synthetic-module-wrapper", "first-party", "unmapped", "unmapped",
+  ]);
+  expect(classify([unmapped, mapped])).toEqual(["unmapped", "first-party"]);
+});
+
 // Compiler integrations launch isolated Vite/Node/Electron processes. Their
 // harness timeout allows compilation work; no assertion measures elapsed time.
 it("rejects an extracted anonymous helper in real SSR and Oxc output, then accepts separated frames", async () => {
@@ -164,7 +188,8 @@ it("keeps an oversized function budgeted when its source map has no original loc
     const report = join(directory, "report.json");
     writeFileSync(entry, "export function owner() { return 1; }");
     const body = Array.from({ length: 4000 }, (_, i) => `value.x += ${i};`).join("\n");
-    writeFileSync(output, `export function unmapped(value) { ${body} return value; }`);
+    // This anonymous async arrow starts at offset zero and also suspends.
+    writeFileSync(output, `async (value) => { await 0; ${body} return value; };\nexport function unmapped(value) { ${body} return value; }`);
     writeFileSync(output + ".map", JSON.stringify({ version: 3, sources: [], names: [], mappings: "" }));
     writeFileSync(scope, JSON.stringify({ roots: [relative(root, entry)], productionFiles: [relative(root, output)] }));
     const result = spawnSync(process.execPath, [join(root, "scripts/check-main-bytecode.mjs"), "--scope", scope, "--report", report], { cwd: root, encoding: "utf8", maxBuffer: 128 * 1024 });
@@ -173,7 +198,10 @@ it("keeps an oversized function budgeted when its source map has no original loc
     expect(result.stderr).toContain("budget 25600");
     const records = JSON.parse(readFileSync(report, "utf8")).records;
     for (const runtime of ["Node", "Electron"]) {
-      expect(records.some((record) => record.runtime === runtime && record.classification === "unmapped" && record.name === "unmapped" && record.bytes > bytecodeBudget)).toBe(true);
+      const production = records.filter((record) => record.runtime === runtime && record.variant === "production");
+      expect(production.filter((record) => record.classification === "synthetic-module-wrapper")).toHaveLength(1);
+      expect(production.some((record) => record.classification === "unmapped" && record.name === "unmapped" && record.bytes > bytecodeBudget)).toBe(true);
+      expect(production.some((record) => record.classification === "unmapped" && record.name === "(anonymous)" && record.generatedStart === 0 && record.bytes > bytecodeBudget)).toBe(true);
     }
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 30_000);
@@ -198,3 +226,50 @@ it("never lets a bundler wrapper or mixed dependency provenance hide a first-par
   const similarName = annotateBytecode(process.cwd(), { file: "chunks/rolldown-runtime-helper.js", variant: "production", code: mixed, map: mixedMap }, compiled.records);
   expect(similarName.find((record) => record.name === "mixed")?.classification).toBe("first-party");
 }, 30_000);
+
+it("matches isolated compilation when GC pressure separates Vitest scripts and production ESM chunks", async () => {
+  const pad = `const pad = ${JSON.stringify("x".repeat(250_000))};\n`;
+  const fillers = Array.from({ length: 40 }, (_, index) => `function filler${index}(value) { return value + ${index}; }`).join("\n");
+  const topLevel = Array.from({ length: 4000 }, (_, index) => `const c${index} = ${index};`).join("\n");
+  const esmTarget = {
+    file: "target-chunk.mjs",
+    variant: "production",
+    esm: true,
+    code: `${topLevel}\nexport function helper(value) { return value + c0; }\n`,
+  };
+  const scriptTarget = {
+    file: "target-vitest.js",
+    variant: "Vitest",
+    code: wrapVitestModule("function helper(value) { return value + 1; }\n"),
+  };
+  const nodeOptions = [process.env.NODE_OPTIONS, "--max-old-space-size=64"].filter(Boolean).join(" ");
+  const gcEnv = { NODE_OPTIONS: nodeOptions };
+
+  const [esmOracle, scriptOracle] = await Promise.all([
+    compileBytecode([esmTarget], { processes: 1 }),
+    compileBytecode([scriptTarget], { processes: 1 }),
+  ]);
+
+  const vitestBatch = Array.from({ length: 120 }, (_, index) => ({
+    file: `vitest-${index}.js`,
+    variant: "Vitest",
+    code: wrapVitestModule(`${pad}${fillers}\n// ${index}`),
+  }));
+  const mixedEsm = await compileBytecode([...vitestBatch, esmTarget], { processes: 1, env: gcEnv });
+  const esmRecords = mixedEsm.records.filter((record) => record.file === esmTarget.file);
+  expect(esmRecords).toEqual(esmOracle.records);
+  const esmMap = { version: 3, sources: ["packages/shared/src/contracts/agent-tools.ts"], names: [], mappings: esmTarget.code.split("\n").map(() => [[0, 0, 0, 0]]) };
+  const annotated = annotateBytecode(process.cwd(), { ...esmTarget, map: esmMap }, esmRecords);
+  expect(annotated[0]?.classification).toBe("synthetic-module-wrapper");
+  expect(annotated[0]?.bytes).toBeGreaterThan(bytecodeBudget);
+  expect(annotated.filter((record) => record.classification === "unmapped")).toEqual([]);
+
+  const esmBatch = Array.from({ length: 120 }, (_, index) => ({
+    file: `chunk-${index}.mjs`,
+    variant: "production",
+    esm: true,
+    code: `${pad}${fillers}\nexport const id = ${index};\n`,
+  }));
+  const mixedScript = await compileBytecode([...esmBatch, scriptTarget], { processes: 1, env: gcEnv });
+  expect(mixedScript.records.filter((record) => record.file === scriptTarget.file)).toEqual(scriptOracle.records);
+}, 60_000);

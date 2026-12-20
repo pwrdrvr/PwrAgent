@@ -13,6 +13,7 @@ import {
 } from "react";
 import {
   buildPullRequestStatusKey,
+  isAcpBackendId,
   type MessagingThreadBindingSummary,
   type NavigationThreadSummary,
   type PrSummary,
@@ -37,15 +38,14 @@ import { useThreadLinkHoverTarget } from "../../lib/thread-links";
 import { isNativeDragInteractionActive } from "../../lib/native-drag-interaction";
 import type { ThreadQueuedMessageState } from "../../lib/useThreadQueuedMessageIndicators";
 import { resolveThreadPrBranchDrifts } from "../pr-status/thread-pr-branch-drift";
-import { repositoryIdentityKey, threadPrimaryRepository } from "../pr-status/thread-pr-repository";
-import { resolvePrOverflow } from "../pr-status/pr-rollup";
+import { resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
+import { createRepoPrefixMatcher, needsRepoPrefix } from "../pr-status/thread-pr-repository";
+import { collectHeldStackPrKeys, resolveThreadLeadPr, stackPrIdentity } from "../stacks/stack-pr-data";
 import { ThreadRowPrChip, ThreadRowPrRollupChip } from "./ThreadRowPrChips";
 import { ThreadRowDensityContext } from "./thread-row-density";
 import { LIST_LEAVING_LABELS, useListLeaving } from "./list-leaving-context";
 import { ReactionPicker } from "./ReactionPicker";
 import { ThreadMetaChips } from "./ThreadMetaChips";
-import { stackHoldForPr } from "../stacks/stack-presentation";
-import { readCompactStackMemberships } from "@pwragent/shared/stacks/stack-status";
 import {
   getThreadRowStatus,
   isAgentCommandRunning,
@@ -295,17 +295,16 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
   // Compact rows serve the chips immediately. The disclosure reads the
   // owner's full collection when the row only carries a preview.
   const attachedPrs = props.thread.prs ?? [];
-  // Prefer a PR the operator can act on, and keep a lead when all are held.
-  const heldPrUrls = readCompactStackMemberships(props.thread).some(({ heldBy }) => heldBy)
-    ? attachedPrs.filter((pr) => stackHoldForPr(props.thread, pr)).map((pr) => pr.url) : [];
-  const prs = heldPrUrls.length ? attachedPrs.filter((pr) => !heldPrUrls.includes(pr.url)) : attachedPrs;
+  const heldPrKeys = collectHeldStackPrKeys(props.thread);
+  const heldPrUrls = heldPrKeys
+    ? attachedPrs
+      .filter((pr) => resolveLifecycleState(pr) === "open" && heldPrKeys.has(stackPrIdentity(pr)))
+      .map((pr) => pr.url)
+    : [];
   const heldPrUrlList = heldPrUrls.length ? heldPrUrls.join("\n") : undefined;
   const attachmentThread = props.thread.prsTruncated ? props.thread : undefined;
   // The chips line's one PR chip; the rest sit behind a `+N PRs` chip.
-  const leadCandidates = prs.length ? prs : attachedPrs;
-  const ownerLead = props.thread.stackLeadPrKey;
-  const leadPr = (ownerLead ? attachedPrs.find((pr) => buildPullRequestStatusKey(pr) === ownerLead) : undefined)
-    ?? (leadCandidates.length > 1 ? resolvePrOverflow(leadCandidates)!.lead : leadCandidates[0]);
+  const leadPr = resolveThreadLeadPr(props.thread, heldPrKeys);
   // PR watches reach the chips through ThreadRowPrChips, which read their
   // context themselves: a watch change must not re-render every row body.
   const density = useContext(ThreadRowDensityContext);
@@ -341,9 +340,10 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
   // A string, not a callback or a Set: the memoized rollup chip compares it
   // by value, and it is read during that chip's render. Minimal mounts the
   // chip for any PR; the other densities, for the `+N PRs` chip.
+  const matchesRepoPrefix = createRepoPrefixMatcher(props.thread, attachedPrs);
   const repoPrefixedPrUrls = density === "minimal" || attachedPrs.length > 1
     ? attachedPrs
-      .filter((pr) => needsRepoPrefix(props.thread, pr, attachedPrs))
+      .filter(matchesRepoPrefix)
       .map((pr) => pr.url)
       .join("\n")
     : "";
@@ -413,13 +413,17 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
     hoverTimerRef.current = window.setTimeout(() => {
       hoverTimerRef.current = undefined;
       if (isNativeDragInteractionActive()) return;
-      if (prs.length > 0) {
+      if (attachedPrs.length > 0) {
         props.onPrefetchPullRequests?.(props.thread);
       }
       props.onPrefetchGitWorkingState?.(props.thread);
     }, HOVER_PREFETCH_DELAY_MS);
   };
-  const onPrefetchTranscript = props.onPrefetchTranscript;
+  // Cold ACP reads wake a live agent process via session/load, so never arm
+  // hover or pointerdown read-ahead timers on ACP rows.
+  const onPrefetchTranscript = isAcpBackendId(props.thread.source)
+    ? undefined
+    : props.onPrefetchTranscript;
   const cancelTranscriptPrefetch = (): void => {
     if (transcriptPrefetchTimerRef.current !== undefined) {
       window.clearTimeout(transcriptPrefetchTimerRef.current);
@@ -859,12 +863,12 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
         <span
           className="thread-row__chips"
           onMouseEnter={
-            prs.length > 0 || props.onPrefetchGitWorkingState
+            attachedPrs.length > 0 || props.onPrefetchGitWorkingState
               ? armHoverPrefetch
               : undefined
           }
           onMouseLeave={
-            prs.length > 0 || props.onPrefetchGitWorkingState
+            attachedPrs.length > 0 || props.onPrefetchGitWorkingState
               ? cancelHoverPrefetch
               : undefined
           }
@@ -901,7 +905,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
                   key={leadPr.url}
                   thread={props.thread}
                   pr={leadPr}
-                  showRepoPrefix={needsRepoPrefix(props.thread, leadPr, attachedPrs)}
+                  showRepoPrefix={matchesRepoPrefix(leadPr)}
                   branchDrift={branchDrifts.get(buildPullRequestStatusKey(leadPr))}
                   onOpen={openPrStable}
                   onOpenContextMenu={
@@ -1168,30 +1172,7 @@ function BindingChip(props: {
   );
 }
 
-/** Whether a PR's chip names its repository (`org/repo#12`), not just `#12`. */
-export function needsRepoPrefix(
-  thread: NavigationThreadSummary,
-  pr: PrSummary,
-  prs: PrSummary[],
-): boolean {
-  // Deleted fork heads can leave retained PRs without repository metadata.
-  // Never opt those chips into a prefix: PrChip would otherwise render the
-  // malformed `/#123` instead of preserving the unqualified fallback.
-  if (!pr.org.trim() || !pr.repo.trim()) {
-    return false;
-  }
-
-  const primaryRepository = threadPrimaryRepository(thread);
-  if (primaryRepository) {
-    return repositoryIdentityKey(primaryRepository) !== repositoryIdentityKey(pr);
-  }
-
-  if (prs.length <= 1) {
-    return false;
-  }
-  const firstKey = `${prs[0]!.org}/${prs[0]!.repo}`;
-  return prs.some((pr) => `${pr.org}/${pr.repo}` !== firstKey);
-}
+export { needsRepoPrefix };
 
 export function defaultOpenPullRequest(url: string): void {
   if (typeof window === "undefined") {

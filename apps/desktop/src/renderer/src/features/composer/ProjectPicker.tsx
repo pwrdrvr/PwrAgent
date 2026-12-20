@@ -40,6 +40,8 @@ export type ProjectPickerProps = {
   directories: NavigationDirectorySummary[];
   /** Optional owner-side search for a bounded directory page. */
   onQueryChange?: (query: string) => void;
+  /** The owner filters before paging. Keep the last page visible during a search. */
+  ownerPage?: { pending: boolean; loadMore?: () => void };
   /** Disabled while a thread is being materialized, etc. */
   disabled?: boolean;
   /** Inline error string from the most-recent register attempt. */
@@ -160,7 +162,10 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
     };
   }, [open]);
 
-  const sorted = useMemo(() => projectPickerRows(props.directories, query), [props.directories, query]);
+  const paged = !!props.ownerPage;
+  const sorted = useMemo(() => paged
+    ? props.directories.filter(isPickable)
+    : projectPickerRows(props.directories, query), [paged, props.directories, query]);
 
   const buttonLabel = props.value ? formatLabel(props.value) : props.emptyLabel ?? SCRATCH_WORKSPACE_LABEL;
   const isEmpty = !props.value;
@@ -257,8 +262,13 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
             id={listboxId}
             role="listbox"
             aria-label="Tracked directories"
+            aria-busy={props.ownerPage?.pending}
+            onScroll={props.ownerPage?.loadMore ? event => {
+              const list = event.currentTarget;
+              if (list.scrollTop + list.clientHeight >= list.scrollHeight - 1) props.ownerPage?.loadMore?.();
+            } : undefined}
           >
-            {sorted.length === 0 ? (
+            {sorted.length === 0 && !props.ownerPage?.pending ? (
               <li className="project-picker__empty" role="presentation">
                 {query ? "No matches." : "No tracked directories yet."}
               </li>

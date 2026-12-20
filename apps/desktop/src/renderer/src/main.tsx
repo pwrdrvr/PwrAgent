@@ -191,6 +191,9 @@ const AutomationRunWindow = lazy(async () => ({
 const ResourcesWindow = lazy(async () => ({
   default: (await import("./features/resources/ResourcesWindow")).ResourcesWindow,
 }));
+const AutomationsWindow = lazy(async () => ({
+  default: (await import("./features/automations/AutomationsWindow")).AutomationsWindow,
+}));
 const FactoryWindow = lazy(async () => ({
   default: (await import("./features/factory/FactoryWindow")).FactoryWindow,
 }));
@@ -276,6 +279,10 @@ const routes: Array<{
   {
     match: (hash) => hash === "resources" || hash.startsWith("resources/"),
     render: () => <ResourcesWindow />,
+  },
+  {
+    match: (hash) => hash.startsWith("automations?"),
+    render: () => <AutomationsWindow />,
   },
   {
     match: (hash) => hash === "factory",

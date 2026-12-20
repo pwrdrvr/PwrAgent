@@ -15,5 +15,5 @@ export function describePwf3Thread(request: Uint8Array): Promise<Pwf3IpcResult<U
 // The main process selects the authenticated protocol. Keep requests as
 // ordinary structured data and retain the consumer across all three reads.
 export function desktopNavigationReads() {
-  return navigationBridgeReads((request, consumerId) => ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, request, consumerId));
+  return navigationBridgeReads((request, consumerId) => ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, request, consumerId, Date.now()));
 }
