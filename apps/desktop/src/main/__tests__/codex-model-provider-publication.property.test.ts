@@ -833,9 +833,10 @@ describe("Codex model provider publication", () => {
 
   // A synced provider is discoverable without starting either harness. Only
   // the current grant may publish, even if a superseded GET finishes last.
-  it.each(["recover", "remove", "replace", "cancel"] as const)("retries a synced OpenCode-only catalog: %s", async (action) => {
+  it.each(["recover", "both", "remove", "replace", "cancel"] as const)("retries a synced OpenCode catalog: %s", async (action) => {
+    const recovered = action === "recover" || action === "both";
     const declaration = {
-      id: "proxy", name: "Shared", port: 8787, placeholder: "ph_example_123456", harnesses: ["opencode"],
+      id: "proxy", name: "Shared", port: 8787, placeholder: "ph_example_123456", harnesses: action === "both" ? ["codex", "opencode"] : ["opencode"],
     };
     let providers = mergeOutpostProviders("gateway", [declaration], []).providers;
     const pending = new Map<() => Promise<void>, number>();
@@ -867,7 +868,7 @@ describe("Codex model provider publication", () => {
     const peer = federationListBackends(registry);
     const picker = async () => {
       const entries = buildProviderPickerEntries(await peer());
-      expect(entries.some((entry) => entry.codexModelProviderId === "proxy")).toBe(false);
+      expect(entries.some((entry) => entry.codexModelProviderId === "proxy")).toBe(action === "both");
       const entry = entries.find((item) => item.openCodeProviderId === "proxy");
       return entry && { status: entry.catalog?.status, models: entry.models.map((model) => model.id) };
     };
@@ -885,18 +886,21 @@ describe("Codex model provider publication", () => {
       }
       const [fire] = pending.keys();
       pending.delete(fire);
+      const invalidate = vi.spyOn(registry["acpBackend"], "invalidateOpenCodeRuntimeConfig");
       const retry = fire();
       await Promise.race([started.promise, retry.then(() => { throw new Error("Retry skipped the endpoint"); })]);
-      if (action !== "recover") {
+      if (!recovered) {
         providers = mergeOutpostProviders("gateway", action === "remove" ? [] : [{ ...declaration, port: 8788 }], providers).providers;
         await registry.applyCodexModelProviderConfigChange();
       }
       notices.length = 0;
+      invalidate.mockClear();
       held.resolve(models("recovered"));
       await retry;
-      expect(notices).toEqual(action === "recover" ? ["acp:opencode"] : []);
+      expect(invalidate).toHaveBeenCalledTimes(recovered ? 1 : 0);
+      expect(notices).toEqual(action === "both" ? ["codex", "acp:opencode"] : recovered ? ["acp:opencode"] : []);
       expect(await picker()).toEqual(action === "remove" ? undefined : {
-        status: "ready", models: [action === "recover" ? "proxy/recovered" : "proxy/replacement"],
+        status: "ready", models: [recovered ? "proxy/recovered" : "proxy/replacement"],
       });
       expect(pending.size).toBe(0);
     } finally {

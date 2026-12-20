@@ -9,6 +9,7 @@ import {
   isValidCodexModelProviderId,
   parseCodexProviderModelId,
   providerRunsOnHarness,
+  isLoopbackCodexBaseUrl,
   resolveModelProviderHarnesses,
   suggestCodexModelProviderId,
   suggestedHarnessesFromTestVerdict,
@@ -985,7 +986,7 @@ function ProviderEditor(props: {
     ? `Codex ${draft.imported.apiKeyEnv ? `read it from $${draft.imported.apiKeyEnv}` : "sent a key"}. Keys are not copied from files, so choose or add one here.`
     : "From the vault. Change the base URL and the key is cleared, so it never goes to a new host.";
   const pickerSnapshot = props.snapshot ?? FALLBACK_KEY_SNAPSHOT;
-  const runsOnCodex = draft.harnesses.includes("codex");
+  const runsOnCodex = resolveModelProviderHarnesses(draft).includes("codex");
   const portableDiscoveryActive = runsOnCodex && draft.toolDiscovery === "portable";
   const runsOnConflict = runsOnTestConflict(draft.harnesses, props.test?.result, draft.name.trim() || draft.id.trim() || undefined);
   const legacyCodexIds = pickerSnapshot.apiKeys?.legacySlots.codexModelProviderIds ?? [];
@@ -1056,7 +1057,10 @@ function ProviderEditor(props: {
             placeholder="https://api.example.com/v1"
             spellCheck={false}
             value={draft.baseUrl}
-            onChange={(event) => props.onChange({ baseUrl: event.currentTarget.value })}
+            onChange={(event) => {
+              const baseUrl = event.currentTarget.value;
+              props.onChange(step >= 0 ? { baseUrl, local: isLoopbackCodexBaseUrl(baseUrl) } : { baseUrl });
+            }}
           />
         }
       />
@@ -1242,7 +1246,7 @@ function ProviderEditor(props: {
                 <button key={label} type="button"
                   aria-pressed={selectedPreset === baseUrl}
                   className={selectedPreset === baseUrl ? "button button--primary" : "button button--secondary"}
-                  onClick={() => props.onChange({ name: baseUrl ? label : "", baseUrl, local: baseUrl.startsWith("http://localhost") })}>
+                  onClick={() => props.onChange({ name: baseUrl ? label : "", baseUrl, local: isLoopbackCodexBaseUrl(baseUrl) })}>
                   {label}
                 </button>
               ))}

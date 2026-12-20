@@ -1016,12 +1016,13 @@ describe("CodexModelProvidersSettings", () => {
   it("requires a deliberate harness choice for generic registration", async () => {
     const onSave = vi.fn(async () => true);
     render(<ModelProvidersSettings harness="all" providers={[]} saving={false}
-      onRefresh={vi.fn()} onSave={onSave} />);
+      desktopApi={{ testCodexModelProvider: vi.fn() } as unknown as DesktopApi} onRefresh={vi.fn()} onSave={onSave} />);
     fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
     expect(screen.getByRole("dialog")).toContainElement(document.querySelector(".guided-setup--stable"));
     fireEvent.click(screen.getByRole("button", { name: "OpenRouter" }));
     expect(screen.getByRole("button", { name: "OpenRouter" })).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByText(/The test reads/)).toHaveTextContent(/up to ten short.*read-only fixture through Codex/);
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     expect(screen.getByRole("button", { name: "Next" })).toBeDisabled();
     for (const option of within(screen.getByRole("radiogroup", { name: "Runs on" })).getAllByRole("radio")) {
@@ -1035,6 +1036,20 @@ describe("CodexModelProvidersSettings", () => {
     await waitFor(() => expect(onSave).toHaveBeenCalledWith([
       expect.objectContaining({ baseUrl: "https://openrouter.ai/api/v1", harnesses: ["opencode"] }),
     ]));
+  });
+
+  it.each(["Ollama", "LM Studio"])("drops free local pricing after replacing %s with a remote URL", async (preset) => {
+    const onSave = vi.fn(async (_providers: CodexModelProviderSettings[]) => true);
+    render(<ModelProvidersSettings harness="opencode" providers={[]} saving={false}
+      onRefresh={vi.fn()} onSave={onSave} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.click(screen.getByRole("button", { name: preset }));
+    const baseUrl = "https://remote.example/v1";
+    fireEvent.change(screen.getByLabelText("Base URL"), { target: { value: baseUrl } });
+    for (let i = 0; i < 4; i++) fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add and reconnect" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith([expect.objectContaining({ baseUrl })]));
+    expect(onSave.mock.calls[0][0][0].local).not.toBe(true);
   });
 
   it("renders OpenCode harness mode with OC rows, vault rows, vault promotion and direct Outpost sharing", async () => {

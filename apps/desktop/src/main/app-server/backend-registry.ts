@@ -22958,20 +22958,24 @@ export class DesktopBackendRegistry {
     if (failed.length) {
       for (const provider of failed) catalog.invalidateProvider(provider.id);
       await catalog.discoverProviders(failed);
-      if (this.closed || revision !== this.codexModelProviderRevision) return [];
-      if (catalog.catalogStatesForProviders(failed).some((state) => state.status === "ready")) {
-        // An Outpost may have staged OpenCode before this proxy had any
-        // models. Re-probe with a fresh configuration and whitelist.
-        this.acpBackend.invalidateOpenCodeRuntimeConfig();
-        await this.emitOpenCodeProviderStatusUpdated();
-      }
     }
     if (this.closed || revision !== this.codexModelProviderRevision) return [];
     const states = catalog.catalogStates();
-    const codex = states.some((state) => state.status === "unavailable")
-      ? await this.retryCodexHarnessCatalogs()
-      : states;
-    return [...codex, ...catalog.catalogStatesForProviders(this.openCodeOnlyProviders())];
+    const unavailable = new Set(states.filter((state) => state.status === "unavailable").map((state) => state.id));
+    const codex = unavailable.size ? await this.retryCodexHarnessCatalogs() : states;
+    if (this.closed || revision !== this.codexModelProviderRevision) return [];
+    const openCode = catalog.catalogStatesForProviders(providers);
+    for (const provider of failed) unavailable.add(provider.id);
+    const results = [...codex, ...openCode];
+    const recovered = new Set(results.filter((state) =>
+      state.status === "ready" && unavailable.has(state.id)).map((state) => state.id));
+    // Either discovery path can restore a provider omitted from OpenCode's launch whitelist.
+    if (recovered.size && this.resolveCodexModelProvidersFn().some((provider) =>
+      recovered.has(provider.id) && providerRunsOnHarness(provider, "opencode"))) {
+      this.acpBackend.invalidateOpenCodeRuntimeConfig();
+      await this.emitOpenCodeProviderStatusUpdated();
+    }
+    return results;
   }
 
   /**
