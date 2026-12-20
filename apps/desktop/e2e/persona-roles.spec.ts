@@ -1,8 +1,11 @@
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { launchElectronApp } from "./fixtures/electron-app";
 import { expect, test } from "./fixtures/electron-test";
 
 const fixturePath = fileURLToPath(new URL("./fixtures/smoke/replay.fixture.json", import.meta.url));
+
+const capture = process.env.PWRAGENT_FACTORY_OWNER_CAPTURE_DIR;
 
 test("manage a role without granting tools or dispatching a worker", async () => {
   const app = await launchElectronApp({
@@ -26,6 +29,7 @@ test("manage a role without granting tools or dispatching a worker", async () =>
     await form.getByLabel("Description").fill("Fixture only");
     await button("Create role").click();
     await expect(panel.getByText(/None. Workers can’t call/)).toBeVisible();
+    if (capture) await page.screenshot({ path: path.join(capture, "roles.png") });
     await app.electronApp.evaluate(({ BrowserWindow }) => {
       BrowserWindow.getAllWindows().find(item => item.webContents.getURL().includes("#automations?"))!.setSize(560, 600);
     });
@@ -33,6 +37,7 @@ test("manage a role without granting tools or dispatching a worker", async () =>
     await panel.getByRole("button", { name: /Fixture reviewer/ }).click();
     await expect(button("‹ Agents")).toBeVisible();
     expect(await panel.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+    if (capture) await page.screenshot({ path: path.join(capture, "narrow.png") });
     await button("Pause").click();
     await button("Resume").click();
     await button("Duplicate").click();

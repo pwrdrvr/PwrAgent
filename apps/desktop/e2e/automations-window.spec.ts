@@ -4,6 +4,8 @@ import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { expect, test } from "./fixtures/electron-test";
 import { launchElectronApp } from "./fixtures/electron-app";
 
+const capture = process.env.PWRAGENT_FACTORY_OWNER_CAPTURE_DIR;
+
 test("Automations keeps one independent window, selection and normal bounds", async () => {
   const app = await launchElectronApp({
     fixturePath: path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures/smoke/replay.fixture.json"),
@@ -24,6 +26,7 @@ test("Automations keeps one independent window, selection and normal bounds", as
     await nav.getByRole("button", { name: "Workflows" }).click();
     const workflows = page.getByRole("region", { name: "Workflow browser" });
     await expect(workflows).toBeVisible();
+    if (capture) await page.screenshot({ path: path.join(capture, "workflows.png") });
     await page.keyboard.press("Escape");
     await expect(workflows).toBeVisible();
     await page.evaluate(() => (window as Window & { pwragent?: DesktopApi }).pwragent!.openThreadInMainWindow!({
