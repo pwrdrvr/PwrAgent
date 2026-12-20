@@ -10,8 +10,9 @@ type Local = {
   owner: Options;
   forward(peer: string): boolean;
 };
-type SummaryReader = (phone: Session, limit: number, cursor: Uint8Array | undefined,
-  signal: AbortSignal, knownRev?: Uint8Array) => Promise<Pwf3IpcResult<CollectionResponse>>;
+type SummaryReader = ((phone: Session, limit: number, cursor: Uint8Array | undefined,
+  signal: AbortSignal, knownRev?: Uint8Array) => Promise<Pwf3IpcResult<CollectionResponse>>)
+  & { readonly supportsKnownRev?: boolean };
 
 type Link = {
   summaries?: SummaryReader;
@@ -82,7 +83,12 @@ export class ConnectBridge {
   };
 
   peer(session: Session, policy: () => number, summaries?: SummaryReader) {
-    this.bind(session, this.peers, () => policy() & Number(session.receiveScopes & session.peerReceiveScopes & 7n), summaries);
+    // Bind once per link. The same callback can serve peers with different
+    // profiles, and discovery must preserve reader identity across refreshes.
+    const reader = summaries && Object.assign((...args: Parameters<SummaryReader>) => summaries(...args), {
+      supportsKnownRev: (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) >= 3,
+    });
+    this.bind(session, this.peers, () => policy() & Number(session.receiveScopes & session.peerReceiveScopes & 7n), reader);
   }
 
   // Federation summaries use the authenticated peer link. Private offers

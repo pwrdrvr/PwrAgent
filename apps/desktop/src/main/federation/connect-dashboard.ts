@@ -32,7 +32,7 @@ type Checkpoint = {
   rev: Buffer;
   positions: Map<string, Position>;
 };
-type Candidate = { owner: string; row: DetCbor; time: bigint; backend: string; id: string };
+type Candidate = { owner: string; time: bigint; backend: string; id: string };
 
 function compare(a: Candidate, b: Candidate) {
   const order = compareHeads(a, b);
@@ -43,7 +43,7 @@ function compare(a: Candidate, b: Candidate) {
 
 function candidate(owner: string, row: DetCbor): Candidate {
   const fields = record(row);
-  return { owner, row, time: seq(fields.get(8) ?? 0), backend: string(fields.get(17)), id: string(fields.get(1)) };
+  return { owner, time: seq(fields.get(8) ?? 0), backend: string(fields.get(17)), id: string(fields.get(1)) };
 }
 
 function sameLinks(a: Readers, b: Readers | undefined) {
@@ -253,19 +253,26 @@ export class ConnectDashboard {
       else if (page.next_cursor) return failure(E.ERR_INVALID_REQUEST);
     }
     heads.sort(compareHeads);
-    while (heads.length && rows.length < limit) {
-      const { owner, source, index } = heads[0]!;
-      const item = "times" in source ? history!.restore(source, index) : source.items[index]!;
-      rows.push(candidate(owner, item));
-      // A byte-truncated owner's next unseen row could precede all other heads.
-      if (index + 1 === source.items.length && source.next_cursor) break;
-      advance(heads);
+    const items: DetCbor[] = [];
+    // Let the encoder stop the merge at either limit. Only the admitted
+    // prefix advances positions, excluding the first row that did not fit.
+    function* rankedItems() {
+      while (heads.length) {
+        const { owner, source, index } = heads[0]!;
+        const item = "times" in source ? history!.restore(source, index) : source.items[index]!;
+        rows.push(candidate(owner, item));
+        const entry = tuple(owner, item);
+        items.push(entry);
+        yield entry;
+        // A byte-truncated owner's next unseen row could precede all other heads.
+        if (index + 1 === source.items.length && source.next_cursor) break;
+        advance(heads);
+      }
     }
-    const items = rows.map(item => tuple(item.owner, item.row));
     let page!: Page;
     const token = randomBytes(32);
     const metadata = tuple(coverage, 90);
-    const encoded = encodeCollectionPage(items, count => {
+    const encoded = encodeCollectionPage(rankedItems(), count => {
       items.length = count;
       for (const { owner } of rows.slice(0, count)) positions.get(owner)!.offset++;
       let more = false;
@@ -291,7 +298,9 @@ export class ConnectDashboard {
     const key = history ?? phone;
     if (history && !prior) {
       if (!history.install(page, encoded.value.bytes.length)) return failure(E.ERR_CURSOR_EXPIRED);
-      history.retain(pages);
+      // A v2 link contributes rows but always returns a full page. Leave
+      // the bounded cache for the local index and conditional owner links.
+      history.retain(new Map([...pages].filter(([id]) => id === local || owners.get(id)?.supportsKnownRev !== false)));
     }
     this.close(key);
     if (page.next_cursor) {

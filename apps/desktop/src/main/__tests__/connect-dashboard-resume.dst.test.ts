@@ -5,6 +5,7 @@ import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { decodeCollectionResponse } from "@pwragent/federation/pwf3/budget-encoder";
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
+import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { eventFields, eventFrame, openParams } from "@pwragent/federation/pwf3-transport/subscriptions";
@@ -380,6 +381,70 @@ it("merges tied owner heads and decodes only the retained rows that make the cut
     expect(owners.slice(0, 3)).toEqual(["a", "gateway", "z"]);
     expect(owners.slice(12, 15)).toEqual(["a", "gateway", "z"]);
     expect(restore).toHaveBeenCalledTimes(4);
+  } finally {
+    restore.mockRestore();
+    m.reads.dispose();
+  }
+});
+
+it("retains only conditional contributors on mixed links while still displaying v2 rows", async () => {
+  const bridge = new ConnectBridge();
+  const m = model(phone => bridge.summaryOwners(phone));
+  const phone = m.connect();
+  bridge.phone(Object.assign(phone.phone, { bindConnect() {} }));
+  for (const [peer, version] of [["a", 2], ["z", 3]] as const) {
+    const session = {
+      peer, role: PeerRole.dual, peerRole: PeerRole.dual, features: CORE_NATIVE,
+      signal: new AbortController().signal, profiles: new Map([[1, 3], [13, version]]),
+      receiveScopes: 3n, peerReceiveScopes: 3n, bindConnect() {}, send() {},
+    } as unknown as Session;
+    const page = remotePage(1);
+    page.value.items[0]!.set(8, 200);
+    bridge.peer(session, () => 3, async () => page);
+  }
+  const retain = vi.spyOn(DashboardHistory.prototype, "retain");
+  try {
+    const { page } = await phone.read();
+    expect(page.items.slice(0, 2).map(item => item instanceof Map && item.get(1))).toEqual(["a", "z"]);
+    const history = retain.mock.contexts[0];
+    if (!(history instanceof DashboardHistory)) throw new Error("Missing dashboard history");
+    expect(history.knownRevision("z")).toEqual(Buffer.alloc(32));
+    expect(history.knownRevision("a")).toBeUndefined();
+  } finally {
+    retain.mockRestore();
+    m.reads.dispose();
+  }
+});
+
+it("stops restoring interleaved rows at the byte limit and continues with the omitted row", async () => {
+  const readers: NonNullable<ReturnType<DashboardGateway["owners"]>> = new Map();
+  const reviews = Array.from({ length: 8 }, (_, i) =>
+    tuple("github", "o".repeat(300), "r".repeat(300), i + 1, "t".repeat(160), "passing", "open"));
+  for (const id of ["a", "b"]) {
+    const page = remotePage(25);
+    page.value.items.forEach((row, index) => row.set(8, 200 - index).set(21, reviews).set(22, reviews.length));
+    readers.set(id, async (_phone, _n, _cursor, _signal, known) => known ? { ok: true, value: {
+      kind: "Unchanged", collection_rev: known, resume_seq: 0n, metadata: tuple("complete"),
+    } } : page);
+  }
+  const m = model(() => readers);
+  const phone = m.connect();
+  await phone.open(await phone.read());
+  const restore = vi.spyOn(DashboardHistory.prototype, "restore");
+  try {
+    m.change();
+    await vi.advanceTimersByTimeAsync(150);
+    const batch = decodeValue(eventBatch(dashboardChange), eventFields(phone.replies[1]!));
+    const { order, nextCursor } = batch.events[0]!;
+    expect(order.length).toBeLessThan(49);
+    expect(nextCursor).toBeDefined();
+    const tail = await phone.read(nextCursor);
+    const first = tail.page.items[0]!;
+    expect(first instanceof Map && first.get(1)).toBe(order.length % 2 ? "b" : "a");
+    const summary = first instanceof Map && first.get(2);
+    expect(summary instanceof Map && summary.get(1)).toBe(String(Math.floor(order.length / 2)));
+    // The encoder has to inspect the first row that does not fit.
+    expect(restore).toHaveBeenCalledTimes(order.length + 1);
   } finally {
     restore.mockRestore();
     m.reads.dispose();
