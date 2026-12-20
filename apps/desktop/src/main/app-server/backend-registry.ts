@@ -8181,18 +8181,21 @@ export class DesktopBackendRegistry {
       throw new Error(`ACP session not found: ${request.threadId}`);
     }
 
-    const allowProviderWake = request.allowProviderWake !== false && request.includeTurns !== false;
+    const includeTurns = request.includeTurns !== false;
+    const allowProviderWake = request.allowProviderWake !== false && includeTurns;
     const providerReplay = await this.acpBackend.readReplay(
       backend,
       request.threadId,
-      { allowProviderWake },
+      { allowProviderWake, includeTurns },
     );
     const replay = pageNormalizedReplay(providerReplay, { ...request, backend });
-    const lastError = latestReplayError(request.includeTurns === false ? providerReplay : replay);
     const overlay = await this.overlayStore.getThreadOverlayState({
       backend,
       threadId: request.threadId,
     });
+    const recordedFailure = latestRecordedFailure(overlay?.turnFailureLog);
+    const lastError = latestReplayError(request.includeTurns === false ? providerReplay : replay)
+      ?? (recordedFailure && !request.before ? recordedTurnError(recordedFailure) : undefined);
     // A managed review runs in a hidden child session, so its transcript
     // entries and its usage line live in this thread's overlay rather than in
     // the provider's rollout. Splice them back in on the same terms as the

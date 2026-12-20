@@ -2558,7 +2558,10 @@ wireOwnerRendererEvents();
           try {
             await registry.readThread({
               ...ref,
+              includeTurns: false,
+              limit: 0,
               countsAsActivity: false,
+              allowProviderWake: false,
               preserveAutomaticArchive: true,
             });
             return true;
@@ -2629,7 +2632,10 @@ wireOwnerRendererEvents();
             const read = await remote.readThread({
               backend: remoteBackendKind,
               threadId: rawThreadId,
+              includeTurns: false,
+              limit: 0,
               countsAsActivity: false,
+              allowProviderWake: false,
             });
             const status = read.threadStatus ?? read.replay.threadStatus ?? "unknown";
             if (status === "active" || read.pendingRequest) {

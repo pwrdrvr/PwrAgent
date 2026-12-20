@@ -83,7 +83,9 @@ export function wireFactoryWorktreePool({ registry, deliveryLoopStore, readRepoP
       if (overlay?.archiveRetentionStartedAt !== undefined || overlay?.archiveTombstonedAt !== undefined) return true;
       if (registry.threadArchiveBusy(ref)) return false;
       try {
-        const thread = await registry.readThread({ ...ref, countsAsActivity: false, preserveAutomaticArchive: true });
+        const thread = await registry.readThread({
+          ...ref, includeTurns: false, limit: 0, countsAsActivity: false, allowProviderWake: false, preserveAutomaticArchive: true,
+        });
         const status = thread.threadStatus ?? thread.replay.threadStatus;
         // Keep a known item's bound thread even if its first submit failed
         // before the delivery loop could save the owner.

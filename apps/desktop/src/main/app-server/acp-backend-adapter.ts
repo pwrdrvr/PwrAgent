@@ -549,6 +549,7 @@ type AcpClientEntry = {
   client: AcpRuntimeClient;
   launchIdentity: string;
   promise: Promise<AcpRuntimeClient>;
+  initialized?: boolean;
   supportsSessionLoad: boolean;
   workspaceCwd?: string;
   // An undefined key holds the front while a session is joining it.
@@ -2992,6 +2993,7 @@ export class AcpBackendAdapter {
           }
         }
         if (this.closed) throw new Error("ACP backend adapter is closed");
+        entry.initialized = true;
         return client;
       })();
       await entry.promise;
@@ -3258,12 +3260,13 @@ export class AcpBackendAdapter {
   async readReplay(
     backend: AcpBackendId,
     sessionId: string,
-    options?: { allowProviderWake?: boolean },
+    options?: { allowProviderWake?: boolean; includeTurns?: boolean },
   ): Promise<AppServerThreadReplay> {
-    const allowProviderWake = options?.allowProviderWake !== false;
+    const includeTurns = options?.includeTurns !== false;
+    const allowProviderWake = options?.allowProviderWake !== false && includeTurns;
     const timing: AcpReplayReadTiming = { startedAt: performance.now() };
     try {
-      return await this.readReplayTimed(backend, sessionId, timing, allowProviderWake);
+      return await this.readReplayTimed(backend, sessionId, timing, allowProviderWake, includeTurns);
     } finally {
       // The adjacent acp_session_replay_source line names where the replay
       // came from; a provider load also logs acp_session_load_timing.
@@ -3286,15 +3289,22 @@ export class AcpBackendAdapter {
     sessionId: string,
     timing: AcpReplayReadTiming,
     allowProviderWake = true,
+    includeTurns = true,
   ): Promise<AppServerThreadReplay> {
+    if (!allowProviderWake) {
+      if (includeTurns) {
+        this.replayKit ??= await loadAcpReplayKit();
+      }
+      return await this.readReplayFromClient(backend, sessionId, undefined, false, timing, false, includeTurns);
+    }
     this.replayKit ??= await loadAcpReplayKit();
     if (usesMultiSlotAccess(backend, this.options.runtimePolicy)) {
       const lockRequestedAt = performance.now();
       return await this.environmentClientLocks.run(JSON.stringify([backend, sessionId]), async () => {
         timing.lockWaitMs = Math.round(performance.now() - lockRequestedAt);
         const session = this.getSession(backend, sessionId);
-        if (!session || session.archivedAt || !allowProviderWake) {
-          return await this.readReplayFromClient(backend, sessionId, undefined, false, timing, allowProviderWake);
+        if (!session || session.archivedAt) {
+          return await this.readReplayFromClient(backend, sessionId, undefined, false, timing, true, includeTurns);
         }
         try {
           const owner = this.findSessionOwner(backend, sessionId);
@@ -3302,13 +3312,13 @@ export class AcpBackendAdapter {
           using lease = await this.acquireMultiSlotClientForSessionLocked(session);
           const { client } = lease;
           timing.clientMs = Math.round(performance.now() - clientStartedAt);
-          return await this.readReplayFromClient(backend, sessionId, client, owner?.client !== client, timing, allowProviderWake);
+          return await this.readReplayFromClient(backend, sessionId, client, owner?.client !== client, timing, true, includeTurns);
         } catch (error) {
           return this.loadFailureReplayOrRolloutFallback({ backend, error, session });
         }
       });
     }
-    return await this.readReplayFromClient(backend, sessionId, undefined, false, timing, allowProviderWake);
+    return await this.readReplayFromClient(backend, sessionId, undefined, false, timing, true, includeTurns);
   }
 
   private async readReplayFromClient(
@@ -3318,8 +3328,29 @@ export class AcpBackendAdapter {
     cold = false,
     timing?: AcpReplayReadTiming,
     allowProviderWake = true,
+    includeTurns = true,
   ): Promise<AppServerThreadReplay> {
     const session = this.getSession(backend, sessionId);
+    if (!includeTurns) {
+      const ownerEntry = this.findSessionOwner(backend, sessionId) ?? this.acpClients.get(backend);
+      const warmClient = selectedClient ?? (
+        ownerEntry?.initialized && !ownerEntry.disposalStarted
+          ? ownerEntry.client
+          : undefined
+      );
+      if (warmClient) {
+        const replay = warmClient.readReplay(sessionId);
+        if (replay.entries.length > 0 || warmClient.ownsSession?.(sessionId) === true) {
+          return replay;
+        }
+      }
+      return {
+        entries: [],
+        messages: [],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+        threadStatus: session ? acpSessionThreadStatus(session.status) : "idle",
+      };
+    }
     if (session?.backendId === "acp:antigravity" && session.archivedAt) {
       const snapshot = await this.acpRolloutStore?.readArchiveReplay?.({ ...session, archivedAt: session.archivedAt });
       if (snapshot) {
@@ -3329,10 +3360,16 @@ export class AcpBackendAdapter {
       }
     }
     const clientStartedAt = performance.now();
-    const cachedClient = selectedClient ?? await (
-      this.findSessionOwner(backend, sessionId) ?? this.acpClients.get(backend)
-    )
-      ?.promise.catch(() => undefined);
+    const ownerEntry = this.findSessionOwner(backend, sessionId) ?? this.acpClients.get(backend);
+    // Passive reads inspect only an already-initialized client so they never
+    // stall behind another session's in-flight process launch or initialize().
+    const cachedClient = selectedClient ?? (
+      allowProviderWake
+        ? await ownerEntry?.promise.catch(() => undefined)
+        : ownerEntry?.initialized && !ownerEntry.disposalStarted
+          ? ownerEntry.client
+          : undefined
+    );
     if (timing && !selectedClient) {
       timing.clientMs = Math.round(performance.now() - clientStartedAt);
     }
@@ -3887,6 +3924,7 @@ export class AcpBackendAdapter {
           await client.ensureSession(metadata);
         }
         if (this.closed) throw new Error("ACP backend adapter is closed");
+        entry.initialized = true;
         return client;
       })();
       await entry.promise;
@@ -3930,6 +3968,7 @@ export class AcpBackendAdapter {
         if (client.supportsSessionLoad?.() === false) {
           throw new Error("This ACP provider cannot reload an existing session with a new environment.");
         }
+        created.initialized = true;
         return client;
       })();
       this.ownedAcpClients.set(created, backend);
@@ -4389,6 +4428,7 @@ export class AcpBackendAdapter {
         await this.disposeAcpClient(entry);
         throw new Error("ACP backend adapter is closed");
       }
+      entry.initialized = true;
       return client;
     })();
     this.ownedAcpClients.set(entry, backend);
