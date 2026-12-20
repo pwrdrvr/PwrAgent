@@ -83,6 +83,19 @@ it("offers setup in a fresh ordinary thread with no Agent and reserves decisions
     expect(requester.status.mock.calls).toEqual([[caller, proposalId]]);
     expect(await registry.getThreadAgentMetadata(identity)).toBeUndefined();
 
+    let sequence = 0;
+    const dynamic = (tool: string, args: Record<string, string>, id = String(++sequence)) => codexClient.emitRequest({
+      method: "item/tool/call",
+      params: { threadId, turnId, callId: id, requestId: id, namespace: "pwragent", tool, arguments: args },
+    });
+    for (const query of ["Configure PwrAgnt on this machine once.", "Configure PwrAgent for me"]) {
+      const result = await dynamic("tool_search", { query });
+      expect(result).toMatchObject({ success: true, contentItems: [{ text: expect.stringContaining("setup_discover") }] });
+    }
+    expect(await dynamic("setup_discover", {})).toMatchObject({ success: true });
+    expect(requester.discover.mock.calls).toEqual([[caller, projectKey], [caller, projectKey]]);
+    expect(await dynamic("setup_request", { projectKey, action: "approve" })).toMatchObject({ success: false });
+
     registry.setSetupProposals(null);
     expect((await client.listTools()).tools.some(tool => tool.name.startsWith("setup_"))).toBe(false);
     expect((await call("setup_request", { projectKey })).isError).toBe(true);

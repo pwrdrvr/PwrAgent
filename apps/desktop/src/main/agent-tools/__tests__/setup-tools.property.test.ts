@@ -49,6 +49,7 @@ it("uses only unique linked checkout identities and exact selections at dispatch
   const limit = "/" + "a".repeat(501);
   for (const [paths, selection, expected] of [
     [[], undefined, undefined],
+    [["/trailing-space "], undefined, undefined],
     [["/repo"], undefined, projectKey],
     [["/repo", "/repo"], undefined, projectKey],
     [["/repo", "/other"], undefined, undefined],

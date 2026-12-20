@@ -3566,7 +3566,6 @@ export class DesktopBackendRegistry {
     }
   };
 
-  // Automations need the registry before they can supply their inspection binding.
   setSetupProposals(requester: SetupProposalRequester | null): void {
     this.setupProposals = requester ? {
       requester,
@@ -3574,6 +3573,7 @@ export class DesktopBackendRegistry {
     } : undefined;
   }
 
+  // Automations need the registry before they can supply their inspection binding.
   setAutomationInspectionHandler(
     handler: AutomationInspectionHandler | null | undefined,
   ): void {

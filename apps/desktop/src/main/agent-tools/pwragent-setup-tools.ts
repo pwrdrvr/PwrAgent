@@ -63,16 +63,16 @@ export function setupTools(bridge?: SetupProposalBridge): AgentToolDefinition[] 
             if (path) keys.add("directory:" + path);
           }
           const key = value ?? (keys.size === 1 ? keys.values().next().value : undefined);
-          if (typeof key !== "string" || key.length > projectKey.maxLength || !keys.has(key)) {
+          if (typeof key !== "string" || key !== key.trim() || key.length > projectKey.maxLength || !keys.has(key)) {
             return agentToolFailure({
               code: "invalid_arguments",
               message: keys.size ? "Select an exact linked projectKey." : "Link a project to this thread first.",
               data: { projectKeys: [...keys] },
             });
           }
-          return agentToolSuccess(name === "setup_discover"
-            ? await bridge.requester.discover(caller, key)
-            : await bridge.requester.request(caller, key));
+          return agentToolSuccess(name === "setup_request"
+            ? await bridge.requester.request(caller, key)
+            : await bridge.requester.discover(caller, key));
         } catch (error) {
           return agentToolFailure({ code: "setup_failed", message: error instanceof Error
             ? redactSecretStringValue(error.message).slice(0, 512) : "Setup request failed." });
