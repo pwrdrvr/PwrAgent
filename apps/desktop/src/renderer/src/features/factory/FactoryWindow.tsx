@@ -507,6 +507,11 @@ export function FactoryWindow() {
             <span className="activity-titlebar__eyebrow">Factory</span>
           </div>
           <div className="factory-titlebar-actions">
+            {api?.openAutomationsWindow && (
+              <button type="button" className="factory-mode-pill" onClick={() => void api.openAutomationsWindow?.({ section: "workflows" })}>
+                Automations
+              </button>
+            )}
             {registeredProjects.length > 0 ? (
               <div className="factory-titlebar-status">
                 {anyAutopilotActive && titlebarSnapshot ? (

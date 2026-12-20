@@ -797,6 +797,7 @@ export function acpAgentEnabledFor(
 
 export type FactorySetupWriteGuard = {
   expectedFactoryRevision: string;
+  operatorGrants?: readonly import("@pwragent/shared/setup-proposal").FactorySetupGrant[];
   operatorTracking?: boolean;
   expectedDecisionRevision?: string;
 };
@@ -2846,7 +2847,9 @@ function factorySettingsEdits(
         throw new Error("The decision account changed. Preview Factory setup again.");
       }
     }
-    edits.push(...factoryProjectWorkflowEdits(currentTables.factory, projectKey, assignment, setup?.operatorTracking));
+    edits.push(...factoryProjectWorkflowEdits(
+      currentTables.factory, projectKey, assignment, setup?.operatorTracking, setup?.operatorGrants,
+    ));
   }
   if (projectPolicy || projectTracking) {
     const policyEdit = projectPolicy && factoryProjectSettingsEdit(updatedProjects, projectPolicy.projectKey, projectPolicy.patch);

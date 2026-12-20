@@ -11,7 +11,6 @@ import type { ThreadQueuedMessageState } from "../../lib/useThreadQueuedMessageI
 import type { ThreadDependencyIndicator } from "../thread-dependencies/useThreadDependencyIndicators";
 import { isThreadWoken } from "@pwragent/shared/contracts/thread-snooze";
 import {
-  buildPullRequestStatusKey,
   type MessagingThreadBindingSummary,
   type NavigationThreadSummary,
   type PrSummary,
@@ -22,7 +21,7 @@ import {
   type BindingCardFact,
 } from "../../lib/messaging-binding-display";
 import { getThreadNamedBranch, getThreadPrimaryDirectory } from "../../lib/subthread-launchpads";
-import { resolvePrOverflow } from "../pr-status/pr-rollup";
+import { resolveThreadLeadPr } from "../stacks/stack-pr-data";
 export { readThreadInfoRow } from "../../lib/thread-link-rows";
 
 /** What a thread's hover card shows, from a loaded row or an owner's row. */
@@ -331,9 +330,7 @@ export function threadInfoRowFacts(
   const unpushed = git?.unpushedCommits ?? 0;
   const detached = (thread.observedGitBranch?.trim() || thread.gitBranch?.trim()) === "HEAD";
   const prs = thread.prs ?? [];
-  const lead = (thread.stackLeadPrKey
-    ? prs.find((pr) => buildPullRequestStatusKey(pr) === thread.stackLeadPrKey)
-    : undefined) ?? resolvePrOverflow(prs)?.lead ?? prs[0];
+  const lead = resolveThreadLeadPr(thread);
   const model = thread.model
     ? [thread.model, thread.reasoningEffort, thread.fastMode ? "Fast" : undefined].filter(Boolean).join(" · ")
     : undefined;

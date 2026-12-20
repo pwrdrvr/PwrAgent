@@ -58,6 +58,7 @@ export const WINDOW_KIND_AUTOMATION_RUN = "automation-run" as const;
 export const WINDOW_KIND_USAGE_ACTIVITY = "usage-activity" as const;
 export const WINDOW_KIND_RESEARCH = "research" as const;
 export const WINDOW_KIND_RESOURCES = "resources" as const;
+export const WINDOW_KIND_AUTOMATIONS = "automations" as const;
 export const WINDOW_KIND_FACTORY = "factory" as const;
 export type WindowKind =
   | typeof WINDOW_KIND_FEDERATION_ACTIVITY
@@ -72,6 +73,7 @@ export type WindowKind =
   | typeof WINDOW_KIND_USAGE_ACTIVITY
   | typeof WINDOW_KIND_RESEARCH
   | typeof WINDOW_KIND_RESOURCES
+  | typeof WINDOW_KIND_AUTOMATIONS
   | typeof WINDOW_KIND_FACTORY
   | typeof WINDOW_KIND_SUB_AGENT_TRANSCRIPT
   | typeof WINDOW_KIND_TOOL_OUTPUT_INCIDENT_EXPLORER;
@@ -212,6 +214,13 @@ export function isLocalResourceCheckoutWebContents(webContents: WebContents): bo
   return entry?.federationTarget === undefined
     && !isFederationWindowWebContents(webContents)
     && (entry?.kind === WINDOW_KIND_MAIN || entry?.kind === WINDOW_KIND_RESOURCES);
+}
+
+export function isLocalAutomationsWindowWebContents(webContents: WebContents): boolean {
+  const entry = entries.get(webContents);
+  return entry?.kind === WINDOW_KIND_AUTOMATIONS
+    && entry.federationTarget === undefined
+    && !isFederationWindowWebContents(webContents);
 }
 
 export function isFactoryWindowWebContents(webContents: WebContents): boolean {

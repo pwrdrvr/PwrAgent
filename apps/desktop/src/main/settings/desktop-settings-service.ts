@@ -3238,9 +3238,10 @@ export class DesktopSettingsService {
     expectedFactoryRevision: string,
     operatorTracking?: boolean,
     expectedDecisionRevision?: string,
+    operatorGrants?: readonly import("@pwragent/shared/setup-proposal").FactorySetupGrant[],
   ) {
     const saved = await this.writeConfigPatchUnheld({ factory: { projectWorkflow } }, undefined, {
-      expectedFactoryRevision, operatorTracking, expectedDecisionRevision,
+      expectedFactoryRevision, operatorTracking, expectedDecisionRevision, operatorGrants,
     });
     return saved.values.factory.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
   }

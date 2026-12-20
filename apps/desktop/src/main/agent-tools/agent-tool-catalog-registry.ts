@@ -1,5 +1,6 @@
 import { scriptSdkTool, type ScriptSdkHandler } from "./pwragent-script-sdk-tool";
 import type { AgentToolDefinition } from "./agent-tool-definition";
+import { setupTools, type SetupProposalBridge } from "./pwragent-setup-tools";
 import { assignedAgentTools, type AssignedAgentHandler } from "./pwragent-assigned-agent-tools";
 import { workflowTools, type WorkflowHandler } from "./pwragent-workflow-graph-agent-tools";
 import { scriptTools, type ScriptHandler } from "./pwragent-script-agent-tools";
@@ -86,7 +87,7 @@ export type ResolvedAgentToolCatalog = {
 
 type McpLookupCatalog = Pick<ResolvedAgentToolCatalog, "id" | "router">;
 let forgeDeclarations: ReturnType<typeof buildForgeToolDefinitions> | undefined;
-let parentDeclarations: McpLookupCatalog[] | undefined;
+let orchestrationDeclarations: McpLookupCatalog | undefined;
 
 // Ordinary parent threads only. The wiring selects managed review and
 // monitor catalogs first. Keep outline dispatch in its owning RBAC catalog.
@@ -94,6 +95,7 @@ export function resolveParentMcpLookup(
   scope: "orientation" | "file_outline",
   fileOutlineTool: import("./agent-tool-definition").AgentToolDefinition | undefined,
   forgePolicy?: ForgeAgentToolPolicy,
+  setupProposals?: SetupProposalBridge,
 ): McpLookupCatalog[] {
   const catalogs: McpLookupCatalog[] = [];
   if (fileOutlineTool) {
@@ -105,14 +107,14 @@ export function resolveParentMcpLookup(
     forgeDeclarations ??= buildForgeToolDefinitions({}).filter(({ name }) => forgeEntryPoints.includes(name));
     const visible = forgePolicy ? forgeDeclarations.filter(({ name }) => allowsForgeHint(name, forgePolicy)) : forgeDeclarations;
     if (visible.length) catalogs.push({ id: "forge", router: new AgentToolRouter(visible) });
-    parentDeclarations ??= [
-      { id: "app_management", router: new AgentToolRouter([buildPwrAgentToolGuideDefinition()]) },
-      { id: "thread_orchestration", router: new AgentToolRouter([
-        ...buildPwrAgentThreadOrchestrationToolDefinitions(undefined),
-        ...buildPwrAgentTaskMonitorToolDefinitions(undefined, "parent"),
-      ]) },
-    ];
-    catalogs.push(...parentDeclarations);
+    catalogs.push({ id: "app_management", router: new AgentToolRouter([
+      buildPwrAgentToolGuideDefinition(), ...setupTools(setupProposals),
+    ]) });
+    orchestrationDeclarations ??= { id: "thread_orchestration", router: new AgentToolRouter([
+      ...buildPwrAgentThreadOrchestrationToolDefinitions(undefined),
+      ...buildPwrAgentTaskMonitorToolDefinitions(undefined, "parent"),
+    ]) };
+    catalogs.push(orchestrationDeclarations);
   }
   return catalogs;
 }
@@ -123,6 +125,7 @@ export function resolveAgentToolCatalogs(params: {
   currentTurnInputSource?: CurrentTurnInputSourceHandler;
   appManagementAllowed?: boolean;
   automationInspectionHandler?: AutomationInspectionHandler;
+  setupProposals?: SetupProposalBridge;
   assignedAgentHandler?: AssignedAgentHandler;
   workflowHandler?: WorkflowHandler;
   scriptHandler?: ScriptHandler;
@@ -175,6 +178,7 @@ export function resolveAgentToolCatalogs(params: {
   ], { unsupportedMessage: "Unsupported PwrAgent automation tool." });
   const automationDynamicTools = automationRouter.buildDynamicToolSpecs();
   const appRouter = new AgentToolRouter([
+    ...setupTools(params.setupProposals),
     ...bound(params.appManagementHandler, buildPwrAgentAppToolDefinitions(params.appManagementHandler, { advertise: params.appManagementAllowed === true })),
     ...(params.routingTools ? buildTurnRoutingTools(params.routingTools) : []),
     buildPwrAgentToolGuideDefinition(),

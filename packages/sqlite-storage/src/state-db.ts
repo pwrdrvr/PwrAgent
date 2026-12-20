@@ -1,3 +1,5 @@
+import { SETUP_PROPOSAL_SCHEMA } from "./setup-proposal-store";
+import { SETUP_BOOTSTRAP_SCHEMA } from "./setup-bootstrap-store";
 import { ASSIGNED_AGENT_SCHEMA, TASK_HANDOFF_SCHEMA } from "./assigned-agent-store";
 import { AUTOMATION_SAVINGS_SCHEMA, expireSavingsSql } from "./automation-savings-store";
 import { savingsWindowStart } from "@pwragent/owner-core/automation-savings-ledger";
@@ -3400,6 +3402,8 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     }
     db.exec("CREATE INDEX IF NOT EXISTS workflow_event_cooldown ON workflow_event_claims(scope, slug, rule_key, at)");
     db.exec(ASSIGNED_AGENT_SCHEMA);
+    db.exec(SETUP_PROPOSAL_SCHEMA);
+    db.exec(SETUP_BOOTSTRAP_SCHEMA);
     if (tableExists(db, "threads") && !tableColumnExists(db, "task_handoffs", "parent_turn")) {
       db.exec(TASK_HANDOFF_SCHEMA);
     }

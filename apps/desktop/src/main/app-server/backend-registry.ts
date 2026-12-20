@@ -84,7 +84,7 @@ import { beginUpdateBlockingWork, holdUpdateBlockingWork } from "../app-update-a
 import { buildPwrAgentMessagingPdfToolRouter } from "../agent-tools/pwragent-messaging-agent-tools";
 import { requestShowThread, ownerNotifications as getDesktopNotificationService, getOptionalOwnerHostServices, getOwnerHostServices } from "../owner-host";
 import { buildGuardianOverrideApprovedNotification } from "@pwragent/owner-core/codex-app-server/auto-review";
-import { ThreadCreationLifecycle, type PreparedThreadCreation, type ThreadCreationPreparation } from "@pwragent/owner-core/thread-creation-lifecycle";
+import { ThreadCreationLifecycle, type PreparedThreadCreation, type ThreadCreationPreparation, type ThreadCreationPorts } from "@pwragent/owner-core/thread-creation-lifecycle";
 import { buildTurnStartEvent, buildTurnStartFailureEvent, ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import { ThreadInterruptionLifecycle } from "@pwragent/owner-core/thread-interruption-lifecycle";
 import { ThreadSteeringLifecycle, type ThreadSteeringSubmission } from "@pwragent/owner-core/thread-steering-lifecycle";
@@ -143,6 +143,8 @@ import {
   changeThreadStartupStage,
   settleThreadStartupStages,
 } from "@pwragent/shared/thread-startup-stages";
+import type { SetupProposalRequester } from "@pwragent/shared/setup-proposal";
+import type { SetupProposalBridge } from "../agent-tools/pwragent-setup-tools";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { TASK_MONITOR_TOOL_NAMESPACE, type TaskMonitorRequest, type TaskMonitorResponse } from "@pwragent/shared/contracts/task-monitor-tools";
 import { type DesktopCheckoutHibernationPolicy } from "@pwragent/shared/checkout-hibernation-policy";
@@ -700,7 +702,7 @@ import {
 } from "../agent-tools/agent-tool-router";
 import { buildTokenMiserToolDefinitions } from "../agent-tools/token-miser-agent-tools";
 import { buildFileOutlineTool } from "../agent-tools/file-outline-tool";
-import { allowsForgeHint, buildPwrAgentCapabilityOrientation, CAPABILITY_PROMPT_TOOLS, CREATE_JOB_MONITOR, FILE_OUTLINE } from "../agent-tools/pwragent-capability-orientation";
+import { allowsForgeHint, buildPwrAgentCapabilityOrientation, CAPABILITY_PROMPT_TOOLS, CREATE_JOB_MONITOR, FILE_OUTLINE, SETUP_DISCOVER } from "../agent-tools/pwragent-capability-orientation";
 import { codexSkillIndex } from "../agent-tools/pwragent-workflow-skills";
 import { VOICE_MANAGER_AGENT_NAME } from "../../shared/native-voice";
 import {
@@ -1721,6 +1723,7 @@ export class DesktopBackendRegistry {
     (entries: readonly ProviderConcurrencyWaitEntry[]) => void
   >;
   private readonly queuedMessageTitler: QueuedMessageTitler;
+  private setupProposals?: SetupProposalBridge;
   private automationInspectionHandler?: AutomationInspectionHandler;
   private readonly routingTools?: RegistryDependencies["routingTools"];
   get turnRouting() { return this.routingTools?.service; }
@@ -1730,6 +1733,55 @@ export class DesktopBackendRegistry {
   private threadTodoHandler?: PwrAgentThreadTodoHandler;
   private terminalOutputHandler?: TerminalOutputToolHandler;
   assignedAgents?: DesktopAssignedAgents;
+  setupReports?: ReturnType<typeof import("../factory/setup-report-delivery").setupReportDelivery>;
+  private setupOperator?: import("@pwragent/shared/setup-proposal").SetupProposalOperator;
+  private stopSetupObservation?: () => void;
+  private setupApprovalKeys = new Set<string>();
+
+  get setupProposalOperator() {
+    return this.setupOperator;
+  }
+
+  set setupProposalOperator(service: import("@pwragent/shared/setup-proposal").SetupProposalOperator | undefined) {
+    this.stopSetupObservation?.();
+    this.setupOperator = service;
+    this.setupApprovalKeys.clear();
+    if (!service) return;
+    // Keep navigation projections synchronous. Rebuild on proposal transitions,
+    // never once per thread, turn or incoming text fragment.
+    let generation = 0;
+    let expiration: ReturnType<typeof setTimeout> | undefined;
+    const refresh = () => {
+      const revision = ++generation;
+      void service.list().then(rows => {
+        if (revision !== generation) return;
+        const pending = rows.filter(p => p.status === "pending" || p.status === "blocked");
+        const next = new Set(pending.map(p => buildThreadIdentityKey(p.origin.backend, p.origin.threadId)));
+        clearTimeout(expiration);
+        if (pending.length) {
+          const first = pending.reduce((time, item) => Math.min(time, item.expiresAt), Infinity);
+          expiration = setTimeout(refresh, Math.max(1, first - Date.now()));
+          expiration.unref();
+        }
+        const previous = this.setupApprovalKeys;
+        this.setupApprovalKeys = next;
+        for (const key of new Set([...previous, ...next])) {
+          if (previous.has(key) === next.has(key)) continue;
+          const thread = parseThreadIdentityKey(key);
+          if (!thread) continue;
+          void this.publishLocalEvent({
+            backend: thread.backend, federationLocalOnly: true,
+            notification: { method: "navigation/invalidated", params: {
+              sourceMethod: "setup/approval", threadId: thread.threadId,
+            } },
+          }).catch(error => backendRegistryLog.warn("Setup approval invalidation failed", { error: String(error) }));
+        }
+      }).catch(error => backendRegistryLog.warn("Setup approval projection failed", { error: String(error) }));
+    };
+    const unsubscribe = service.subscribe(refresh);
+    this.stopSetupObservation = () => { generation++; clearTimeout(expiration); unsubscribe(); };
+    refresh();
+  }
   workflowHandler?: WorkflowHandler;
   scriptHandler?: ScriptHandler;
   private readEmbeddingAgentTool?: () => import("../agent-tools/agent-tool-definition").AgentToolDefinition | undefined;
@@ -3049,6 +3101,7 @@ export class DesktopBackendRegistry {
       get threadTodoHandler() { return current().threadTodoHandler; },
       get fileOutlineTool() { return current().fileOutlineTool; },
       get terminalOutputHandler() { return current().terminalOutputHandler; },
+      get setupProposals() { return current().setupProposals; },
       get assignedAgentHandler() { return current().assignedAgents?.handle; },
       get workflowHandler() { return current().workflowHandler; },
       get scriptHandler() { return current().scriptHandler; },
@@ -3520,6 +3573,13 @@ export class DesktopBackendRegistry {
       return agentToolFailure({ code: "settings_unavailable", message: "The local profile's Working Updates default could not be saved or read." });
     }
   };
+
+  setSetupProposals(requester: SetupProposalRequester | null): void {
+    this.setupProposals = requester ? {
+      requester,
+      readThread: caller => this.getCachedNavigationThread(caller),
+    } : undefined;
+  }
 
   // Automations need the registry before they can supply their inspection binding.
   setAutomationInspectionHandler(
@@ -4035,6 +4095,15 @@ export class DesktopBackendRegistry {
     batchId: string;
     text: string;
   }): Promise<void> {
+    return this.deliverOwnerWakeup(params, "decision-batch:" + params.batchId, "Decision batch finished", params.batchId);
+  }
+
+  async deliverOwnerWakeup(
+    params: { backend: string; threadId: string; text: string },
+    queueEntryId: string,
+    title: string,
+    reference: string,
+  ): Promise<void> {
     const wake = {
       backend: params.backend as AppServerBackendKind,
       threadId: params.threadId,
@@ -4042,29 +4111,31 @@ export class DesktopBackendRegistry {
       origin: "automation" as const,
       messageOrigin: { kind: "pwragent" as const },
     };
-    const queueEntryId = `decision-batch:${params.batchId}`;
     const lock = await this.readThreadLock(wake.backend, wake.threadId);
     if (lock) {
       await this.submitHeldTurn({
         ...wake,
         queueEntryId,
         holdReason: threadLockRefusalMessage(lock),
-        title: "Decision batch finished",
+        title,
       });
       return;
     }
     const project = this.resolvePausedThreadProject(wake);
     if (project) {
+      if (queueEntryId.startsWith("setup:") && project.automation.wakeupPolicy === "discard") {
+        throw new ThreadTurnQueueDispatchRefused("This project discards wake-ups while paused.");
+      }
       await this.deliverProjectPausedWakeup({
         ...wake,
         project,
         queueEntryId,
         source: "other",
-        summary: summarizeProjectHeldWakeup(`Decision batch finished: ${params.batchId}`),
+        summary: summarizeProjectHeldWakeup(`${title}: ${reference}`),
       });
       return;
     }
-    await this.submitTurn({ ...wake, queueEntryId });
+    await this.submitTurn({ ...wake, queueEntryId, ...(queueEntryId.startsWith("setup:") ? { delivery: "new_turn" as const } : {}) });
   }
 
   /**
@@ -4816,6 +4887,10 @@ export class DesktopBackendRegistry {
   private async emitTurnQueueLifecycle(
     event: ThreadTurnQueueLifecycleEvent,
   ): Promise<void> {
+    if ((event.type === "cancelled" || event.type === "failed") && event.entry.id.startsWith("setup:")) {
+      const item = event.entry.input.at(-1);
+      this.setupReports?.cancel(event.entry, item?.type === "text" ? item.text : undefined);
+    }
     if (event.type === "started") {
       this.managedReviewService.rebindDeferredReviewStartsForStartedTurn({
         backend: event.entry.backend,
@@ -8528,9 +8603,41 @@ export class DesktopBackendRegistry {
     return executionMode;
   }
 
+  // Only a persisted, unspent report for this exact local thread may cross
+  // the provider boundary. Replayed queue entries pass the same check.
+  private submitReportOrTurn<T>(
+    entry: Parameters<DesktopBackendRegistry["startTurnNow"]>[0] | undefined,
+    start: () => Promise<T>,
+  ): Promise<T> {
+    if (!entry?.id?.startsWith("setup:")) return start();
+    const item = entry.input.at(-1);
+    const settle = entry.messageOrigin?.kind === "pwragent" && entry.origin === "automation"
+      && this.setupReports?.claim({ backend: entry.backend, threadId: entry.threadId, id: entry.id },
+        item?.type === "text" ? item.text : undefined);
+    if (!settle) throw new ThreadTurnQueueDispatchRefused("Setup result has no matching pending delivery.");
+    return this.submitClaimedReport(start, settle);
+  }
+
+  private async submitClaimedReport<T>(start: () => Promise<T>, settle: (result: "accepted" | "uncertain") => void) {
+    let result: T;
+    try {
+      result = await start();
+    } catch (error) {
+      settle("uncertain");
+      throw error;
+    }
+    try {
+      settle("accepted");
+    } catch (error) {
+      // The durable claim still fences replay after losing an acknowledgement.
+      backendRegistryLog.warn("Could not acknowledge setup report", { error: String(error) });
+    }
+    return result;
+  }
+
   private async startAcpTurn(
     params: Parameters<RegistryHostPorts["startAcpTurn"]>[0],
-    reservedStart?: { executionMode?: ThreadExecutionMode },
+    reservedStart?: { executionMode?: ThreadExecutionMode; report?: Parameters<DesktopBackendRegistry["startTurnNow"]>[0] },
   ): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
     const key = executionModeQueueKey(params.backend, params.threadId);
     return await this.acpSessionPromptLocks.run(
@@ -8562,7 +8669,7 @@ export class DesktopBackendRegistry {
             throw new Error(`${label} cannot apply a lower access mode for one turn. Switch the thread's access mode first.`);
           }
         }
-        return await this.startAcpTurnLocked(params);
+        return await this.startAcpTurnLocked(params, reservedStart?.report);
       },
     );
   }
@@ -8583,6 +8690,7 @@ export class DesktopBackendRegistry {
 
   private async startAcpTurnLocked(
     params: Parameters<RegistryHostPorts["startAcpTurn"]>[0],
+    report?: Parameters<DesktopBackendRegistry["startTurnNow"]>[0],
   ): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
     this.acpBackend.assertQuotaAvailable(params.backend, params.threadId, params.model);
     const promptPayload = await inputToAcpPrompt(params.input, {
@@ -8776,7 +8884,7 @@ export class DesktopBackendRegistry {
     const promptSentAt = Date.now();
     try {
       if (params.factoryPin) await assertFactoryTurnPin(params.factoryPin, params, sessionForTurn.cwd);
-      result = await client.startPrompt({
+      result = await this.submitReportOrTurn(report, async () => client.startPrompt({
         sessionId: params.threadId,
         ...(publishAtDispatch ? { publishStarted } : {}),
         prompt: promptPayload.prompt,
@@ -8788,7 +8896,7 @@ export class DesktopBackendRegistry {
         agentInstructions: providerDeliveredAgentInstructions(overlay?.agent) ?? "",
         ...(overlay?.agent ? { readAgentMemory: () => this.readAgentMemoryContext(params) } : {}),
         ...(params.isCompactCommand ? { isCompactCommand: true } : {}),
-      });
+      }));
     } catch (error) {
       if (error instanceof ThreadTurnQueueDispatchBusy) {
         if (params.managedReviewLedger) {
@@ -11646,6 +11754,8 @@ export class DesktopBackendRegistry {
 
   async startThread(params: {
     backend: AppServerBackendKind;
+    /** Owner-only. Establish a worker ceiling before publishing its Agent metadata. */
+    restrictWorker?: (thread: { backend: AppServerBackendKind; threadId: string }) => void;
     executionMode?: ThreadExecutionMode;
     rejectExecutionModePromotion?: true;
     cwd?: string;
@@ -11697,9 +11807,25 @@ export class DesktopBackendRegistry {
      */
     pendingStart?: PendingThreadStartDescriptor;
   }, preparedStart?: PendingThreadStartReporter): Promise<StartThreadResponse> {
+    return this.startThreadWithAdmission(params, preparedStart);
+  }
+
+  /** Trusted host hook only. Never accept a provider admission callback from a thread start request. */
+  startSetupWorker(
+    params: Parameters<DesktopBackendRegistry["startThread"]>[0],
+    admit: NonNullable<ThreadCreationPorts["withWorkspaceWrite"]>,
+  ) {
+    return this.startThreadWithAdmission(params, undefined, admit);
+  }
+
+  private async startThreadWithAdmission(
+    params: Parameters<DesktopBackendRegistry["startThread"]>[0],
+    preparedStart?: PendingThreadStartReporter,
+    admit?: ThreadCreationPorts["withWorkspaceWrite"],
+  ) {
     assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
     return await this.withPendingThreadStart(params, preparedStart ? undefined : params.pendingStart, async (pending) =>
-      await listingDiagnostics.trace("workflow", { query: "thread-start" }, () => this.startThreadPrepared(params, preparedStart ?? pending)));
+      await listingDiagnostics.trace("workflow", { query: "thread-start" }, () => this.startThreadPrepared(params, preparedStart ?? pending, admit)));
   }
 
   startThreadWithoutLaunchpad(request: StartThreadRequest): Promise<StartThreadResponse> {
@@ -11859,8 +11985,8 @@ export class DesktopBackendRegistry {
     };
   }
 
-  private async startThreadPrepared(params: Parameters<DesktopBackendRegistry["startThread"]>[0], pending?: PendingThreadStartReporter): Promise<StartThreadResponse> {
-    const created = await new ThreadCreationLifecycle().prepare(async (resources) => await this.prepareThreadCreation(params, resources, pending), (stage, error) => {
+  private async startThreadPrepared(params: Parameters<DesktopBackendRegistry["startThread"]>[0], pending?: PendingThreadStartReporter, admit?: ThreadCreationPorts["withWorkspaceWrite"]): Promise<StartThreadResponse> {
+    const created = await new ThreadCreationLifecycle().prepare(async (resources) => await this.prepareThreadCreation(params, resources, pending, admit), (stage, error) => {
       backendRegistryLog.warn("thread creation preparation cleanup failed", {
         backend: params.backend, stage, error: error instanceof Error ? error.message : String(error),
       });
@@ -11876,13 +12002,14 @@ export class DesktopBackendRegistry {
     return created;
   }
 
-  private async prepareThreadCreation(params: Parameters<DesktopBackendRegistry["startThread"]>[0], resources: ThreadCreationPreparation, pending?: PendingThreadStartReporter): Promise<PreparedThreadCreation<Omit<StartThreadResponse, "backend" | "threadId" | "pinnedRank" | "autoPinFailure">>> {
+  private async prepareThreadCreation(params: Parameters<DesktopBackendRegistry["startThread"]>[0], resources: ThreadCreationPreparation, pending?: PendingThreadStartReporter, admit?: ThreadCreationPorts["withWorkspaceWrite"]): Promise<PreparedThreadCreation<Omit<StartThreadResponse, "backend" | "threadId" | "pinnedRank" | "autoPinFailure">>> {
     this.assertThreadOwnership();
     this.assertNotBootstrap("startThread");
     const {
       backend,
       executionMode: requestedExecutionMode = "default",
       rejectExecutionModePromotion,
+      restrictWorker,
       directoryKey,
       linkedDirectories,
       workMode,
@@ -11904,6 +12031,7 @@ export class DesktopBackendRegistry {
       pendingStart: _pendingStart,
       ...request
     } = params;
+    let workerRestricted = !restrictWorker;
     const useAgentToolsMcp = backend === "codex" && this.resolveCodexAgentToolsMcpFn();
     const skillProfile = backend === "codex" && codexSkillProfileId
       ? getDesktopSettingsService().readModelsConfig().codex?.skillProfiles?.find(({ id }) => id === codexSkillProfileId)
@@ -12048,6 +12176,7 @@ export class DesktopBackendRegistry {
       appManagementHandler: this.appManagementHandler,
       currentTurnInputSource: this.currentTurnInputSource,
       automationInspectionHandler: this.automationInspectionHandler,
+      setupProposals: this.setupProposals,
       assignedAgentHandler: this.assignedAgents?.handle,
       workflowHandler: this.workflowHandler,
       scriptHandler: this.scriptHandler,
@@ -12280,10 +12409,17 @@ export class DesktopBackendRegistry {
       },
       withWorkspaceWrite: async (submit) => await this.withArchiveWorkspaceWrite(
         [cwd ?? "", ...(resolvedLinkedDirectories ?? []).map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)],
-        () => stackWorktree ? stackWorktree.admit(submit) : submit(),
+        () => {
+          const create = () => admit ? admit(submit) : submit();
+          return stackWorktree ? stackWorktree.admit(create) : create();
+        },
       ),
       rejection: (error) => userActionableMcpConnectionConfigError(error, mcpConnectionRegistrations),
-      recordAcceptance: (identity) => this.overlayStore.recordNavigationStartupCreation?.(identity),
+      recordAcceptance: (identity) => {
+        restrictWorker?.(identity);
+        workerRestricted = true;
+        this.overlayStore.recordNavigationStartupCreation?.(identity);
+      },
       bindPdf: ({ threadId }) => { pdfMcpRegistration?.bindThread(threadId); },
       rememberPending: async ({ threadId }) => {
         const pendingThreadKey = buildThreadIdentityKey(backend, threadId);
@@ -12368,6 +12504,7 @@ export class DesktopBackendRegistry {
         ...identity, connectionIds: mcpConnectionIds ?? [], providerServersEnabled: mcpProviderServersEnabled,
       }),
       persistAgent: async (identity) => {
+        if (!workerRestricted) throw new Error("Worker restriction was not persisted.");
         await this.overlayStore.setThreadAgent({ ...identity, agent: request.agent! });
         this.invalidateThreadListCache(backend);
       },
@@ -15876,7 +16013,7 @@ export class DesktopBackendRegistry {
           try {
             if (factoryPin) await assertFactoryTurnPin(factoryPin, prepared,
               await this.resolveThreadWorkspaceCwd(params.backend, params.threadId));
-            const started = await this.claudeBackend.startTurn({ ...prepared, onSessionClosed: handleSessionClosed });
+            const started = await this.submitReportOrTurn(params, () => this.claudeBackend.startTurn({ ...prepared, onSessionClosed: handleSessionClosed }));
             startedTurnId = started.turnId;
             if (endedTurnIds) {
               if (!endedTurnIds.has(started.turnId)) {
@@ -16029,7 +16166,7 @@ export class DesktopBackendRegistry {
           model: modelSettings.model,
           reasoningEffort: modelSettings.reasoningEffort,
           ...(acpCompactTurn ? { isCompactCommand: true } : {}),
-        }, { executionMode: params.executionMode }),
+        }, { executionMode: params.executionMode, report: params }),
         bindOrigin: (origin, result) => this.bindStartingTurnOrigin(origin, result),
         consumeReviewContexts: () => this.overlayStore.consumeManagedReviewContexts({
           ...identity, entryIds: legacyReviewContextEntryIds,
@@ -16256,7 +16393,9 @@ export class DesktopBackendRegistry {
       retire: (pendingTurnId) => this.retireCodexTurnStart(params, pendingTurnId, startReservation, codexStartObservation),
     });
     const retryableCodexTurnStart: CodexRetryableTurnStart | undefined =
-      params.backend === "codex" && !params.invalidIdRecoveryAttempted && !factoryBuilder && !factoryPin
+      // Generic recovery rebuilds the turn without its queue id. A setup report
+      // may only be submitted through its durable claim.
+      params.backend === "codex" && !params.invalidIdRecoveryAttempted && !factoryBuilder && !factoryPin && !params.id?.startsWith("setup:")
         ? {
             kind: "turn",
             turnId: syntheticStartedTurnId,
@@ -16428,7 +16567,7 @@ export class DesktopBackendRegistry {
                 () => this.threadTurnQueue.getQueuedEntries(params).length > 0,
               ));
             }
-            return await start();
+            return await this.submitReportOrTurn(params, start);
           });
           activeTurnMode = effectiveMode;
           return started;
@@ -21306,7 +21445,7 @@ export class DesktopBackendRegistry {
 
   /** Compact navigation signal only; never expose pending prompts or response options. */
   getNavigationInputRequestThreadKeys(): ReadonlySet<string> {
-    const keys = new Set<string>();
+    const keys = new Set(this.setupApprovalKeys);
     for (const pending of this.pendingServerRequests.values()) {
       keys.add(buildThreadIdentityKey(pending.backend, pending.notification.params.threadId));
     }
@@ -21318,7 +21457,7 @@ export class DesktopBackendRegistry {
     approvalRequestThreadKeys: ReadonlySet<string>;
     userInputRequestThreadKeys: ReadonlySet<string>;
   } {
-    const approvalRequestThreadKeys = new Set<string>();
+    const approvalRequestThreadKeys = new Set(this.setupApprovalKeys);
     const userInputRequestThreadKeys = new Set<string>();
     for (const pending of this.pendingServerRequests.values()) {
       const key = buildThreadIdentityKey(pending.backend, pending.notification.params.threadId);
@@ -22361,6 +22500,7 @@ export class DesktopBackendRegistry {
       (name) => isAgentToolAdvertisedLocally(name)
         && allowsForgeHint(name, forgePolicy)
         && (mcp || catalog?.includes(name) === true)
+        && (name !== SETUP_DISCOVER || !!this.setupProposals)
         && (name !== FILE_OUTLINE || this.fileOutlineEnabled)
         && (name !== CREATE_JOB_MONITOR || monitor === true),
       search ? "codex" : "codexDirect",
@@ -22391,6 +22531,7 @@ export class DesktopBackendRegistry {
         appManagementAllowed: caller ? await this.canManagePwrAgent(caller, true) : false,
         appManagementHandler: this.appManagementHandler,
         automationInspectionHandler: this.automationInspectionHandler,
+        setupProposals: this.setupProposals,
         assignedAgentHandler: this.assignedAgents?.handle,
         workflowHandler: this.workflowHandler,
         scriptHandler: this.scriptHandler,
@@ -26476,7 +26617,7 @@ export class DesktopBackendRegistry {
   ): Promise<unknown> {
     if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
     if (request.method === "item/tool/call") {
-      const allowed = this.assignedAgents?.store.tools({ backend, threadId: request.params.threadId });
+      const allowed = this.assignedAgents?.store.tools({ backend, threadId: request.params.threadId }, { liveAssignment: true });
       if (allowed && (typeof request.params.tool !== "string" || !allowed.includes(request.params.tool)
         || (request.params.namespace != null && request.params.namespace !== "pwragent"))) {
         return toDynamicToolResponse({ ok: false, code: "forbidden", message: "Tool outside assigned role" });
@@ -26677,6 +26818,7 @@ export class DesktopBackendRegistry {
         appManagementHandler: this.appManagementHandler,
         currentTurnInputSource: this.currentTurnInputSource,
         automationInspectionHandler: this.automationInspectionHandler,
+        setupProposals: this.setupProposals,
         assignedAgentHandler: this.assignedAgents?.handle,
         workflowHandler: this.workflowHandler,
         scriptHandler: this.scriptHandler,
@@ -27461,7 +27603,7 @@ export class DesktopBackendRegistry {
     if (this.isFactoryBuilderCall(actor.backend, actor) || !this.isLiveDynamicToolCall(actor.backend, actor)) {
       throw new ScriptToolError("CAPABILITY_DENIED");
     }
-    const grants = this.assignedAgents?.store.tools(actor);
+    const grants = this.assignedAgents?.store.tools(actor, { liveAssignment: true });
     const role = grants && new Set(grants);
     const service = this.messagingAgentToolService;
     const origin = await this.readCausalMessagingContext(actor);
@@ -27525,7 +27667,7 @@ export class DesktopBackendRegistry {
     arguments?: unknown;
   }): Promise<string | null> {
     if (this.isFactoryBuilderCall(params.backend, params)) return "Factory builders cannot call owner tools";
-    const allowed = this.assignedAgents?.store.tools(params);
+    const allowed = this.assignedAgents?.store.tools(params, { liveAssignment: true });
     if (allowed && !allowed.includes(params.tool)) return "Tool outside assigned role";
     const refusal = localAgentToolRefusal(params.tool);
     if (refusal) return refusal;

@@ -1,0 +1,338 @@
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import type { SetupProposal } from "@pwragent/shared/setup-proposal";
+import type { DesktopApi } from "../../../lib/desktop-api";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+import { SetupProposalCard } from "../SetupProposalCard";
+import { useApprovalNotices } from "../../../features/operator-requests/approval-notices";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { setupStore, useSetupApprovalKeys } from "../../../lib/useSetupProposals";
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+const proposal: SetupProposal = {
+  id: "setup", version: 3, status: "pending", origin: { backend: "codex", threadId: "origin" },
+  createdAt: 100, expiresAt: Date.now() + 600_000, agent: null, approvedGrants: [],
+  plan: {
+    projectKey: "local", repositoryKey: "org/repo", instanceId: "mac", revision: "1", head: "abc",
+    requiredGrants: ["track_project", "open_ready_pr", "route_jev"],
+    prerequisites: [{ grant: "route_jev", reason: "Jev account unavailable" }],
+    info: [{ setting: "Merge", value: "Observe only" }],
+    changes: [
+      { grant: "track_project", setting: "tracking", before: false, after: true },
+      { grant: "open_ready_pr", setting: "openPrAuthority", before: "ask", after: "auto_ready" },
+      { grant: "open_ready_pr", setting: "publish", before: false, after: true },
+      { grant: "route_jev", setting: "decisionModel", before: null, after: "jev-latest" },
+    ],
+  },
+};
+
+it("submits precisely the checked independent grants with the displayed version", () => {
+  const decide = vi.fn();
+  render(<SetupProposalCard proposal={proposal} busy={false} decide={decide} />);
+  fireEvent.click(screen.getByText("Review each"));
+  const article = screen.getByRole("article");
+  expect(Array.from(article.querySelectorAll("button, input")).slice(0, 3).map((el) => el.textContent))
+    .toEqual(["Approve", "Review each", "Deny"]);
+  expect(screen.getByLabelText("decisionModel")).toBeDisabled();
+  expect(screen.getByLabelText("decisionModel")).not.toBeChecked();
+  expect(screen.getByText("Blocked · Jev account unavailable")).toBeInTheDocument();
+  expect(screen.getAllByText(/Merge/)).toHaveLength(1);
+  expect(article).not.toHaveTextContent("route_jev");
+  expect(screen.getByText("You’re raising")).toBeInTheDocument();
+  fireEvent.click(screen.getByLabelText("openPrAuthority"));
+  expect(screen.getByLabelText("publish")).not.toBeChecked();
+  expect(screen.queryByText("You’re raising")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+  expect(decide).toHaveBeenCalledWith({ action: "approve", id: "setup", version: 3, grants: ["track_project"] });
+});
+
+it("only accepts approvals while pending or independently actionable", () => {
+  const statuses: SetupProposal["status"][] = [
+    "pending", "applying", "applied", "partial", "denied", "stale", "expired", "failed", "blocked",
+  ];
+  for (const status of statuses) {
+    const decide = vi.fn();
+    const view = render(<SetupProposalCard proposal={{ ...proposal, status }} busy={false} decide={decide} />);
+    const approve = screen.queryByRole("button", { name: "Approve" });
+    if (approve) fireEvent.click(approve);
+    expect(decide, status).toHaveBeenCalledTimes(["pending", "blocked"].includes(status) ? 1 : 0);
+    view.unmount();
+  }
+});
+
+it("ignores stale snapshots and serializes duplicate mirror clicks", async () => {
+  let publish = () => {};
+  const first = Promise.withResolvers<SetupProposal[]>();
+  const decide = vi.fn(async () => proposal);
+  const store = setupStore({
+    onSetupProposalsChanged(callback: () => void) { publish = callback; return () => {}; },
+    listSetupProposals: vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue([proposal]),
+    decideSetupProposal: decide,
+  } as unknown as DesktopApi);
+  const unsubscribe = store.subscribe(() => {});
+  await publish();
+  first.resolve([{ ...proposal, version: 1 }]);
+  await first.promise;
+  expect(store.snapshot().proposals).toEqual([proposal]);
+  const input = { id: "setup", version: 3, action: "deny" } as const;
+  await Promise.all([store.decide(input), store.decide(input)]);
+  expect(decide).toHaveBeenCalledTimes(1);
+  unsubscribe();
+});
+
+it("expires both the approval and its notice without waiting for another IPC event", async () => {
+  vi.useFakeTimers();
+  const store = setupStore({
+    listSetupProposals: async () => [{ ...proposal, expiresAt: Date.now() + 100 }],
+  } as unknown as DesktopApi);
+  const unsubscribe = store.subscribe(() => {});
+  try {
+    await vi.advanceTimersByTimeAsync(99);
+    expect(store.snapshot().proposals?.[0].status).toBe("pending");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.snapshot().proposals?.[0].status).toBe("expired");
+  } finally {
+    unsubscribe();
+    vi.useRealTimers();
+  }
+});
+
+it("renders owner readback instead of repeating proposed settings", () => {
+  render(<SetupProposalCard proposal={{
+    ...proposal, status: "applied",
+    outcome: { status: "applied", remaining: [], readback: [{ setting: "tracking", value: "effective" }] },
+  }} busy={false} decide={vi.fn()} />);
+  expect(screen.getByLabelText("Actual settings")).toHaveTextContent('false"effective"');
+  expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+});
+
+it("mirrors one actionable origin into Attention and Review, then removes both together", async () => {
+  let changed: () => void = () => {};
+  let proposals: SetupProposal[] = [{ ...proposal, selfApprovalRefused: true }];
+  const openThreadInMainWindow = vi.fn();
+  const listSetupProposals = vi.fn(async () => proposals);
+  vi.stubGlobal("pwragent", {
+    onSetupProposalsChanged(callback: () => void) { changed = callback; return () => {}; },
+    listSetupProposals, openThreadInMainWindow, decideSetupProposal: vi.fn(),
+  });
+  const { result } = renderHook(() => ({
+    keys: useSetupApprovalKeys({ original: true }),
+    notices: useApprovalNotices({ waits: [], onReview: vi.fn(), threadTitleForKey: () => "Origin" }),
+  }));
+  const key = buildThreadIdentityKey("codex", "origin");
+  await waitFor(() => expect(result.current.keys).toEqual({ original: true, [key]: true }));
+  expect(listSetupProposals).toHaveBeenCalledTimes(1);
+  expect(result.current.notices).toHaveLength(1);
+  expect(result.current.notices[0].message).toContain("Only you can approve this. The agent can’t approve its own request.");
+  const actions = result.current.notices[0].actions;
+  expect(actions?.map((action) => action.label)).toEqual(["Review"]);
+  actions?.[0].onClick();
+  expect(openThreadInMainWindow).toHaveBeenCalledWith(proposal.origin);
+  proposals = [{ ...proposal, status: "denied" }];
+  await act(async () => { await changed(); });
+  expect(result.current.keys).toEqual({ original: true });
+  expect(result.current.notices).toHaveLength(0);
+});
+
+it("keeps refusal and delivery notices separate from the operator decision", () => {
+  const decide = vi.fn();
+  const view = render(<SetupProposalCard proposal={{ ...proposal, selfApprovalRefused: true }} busy={false} decide={decide} />);
+  const warning = "Only you can approve this. The agent can’t approve its own request.";
+  expect(screen.getByText(warning)).toBeInTheDocument();
+  expect(screen.getByText("Approve")).toBeEnabled();
+  fireEvent.change(screen.getByLabelText("Reason for denial"), { target: { value: "Leave it" } });
+  fireEvent.click(screen.getByText("Deny"));
+  expect(decide).toHaveBeenCalledWith({ id: "setup", version: 3, action: "deny", reason: "Leave it" });
+  view.rerender(<SetupProposalCard proposal={{ ...proposal, version: 4 }} busy={false} decide={decide} />);
+  expect(screen.queryByText(warning)).toBeNull();
+  view.rerender(<SetupProposalCard proposal={{ ...proposal, version: 4, status: "denied",
+    reason: "Leave it", deliveryFailed: true }} busy={false} decide={decide} />);
+  expect(screen.getByRole("status")).toHaveTextContent(/^Denied$/);
+  expect(screen.getByText("Leave it · No changes made.")).toBeInTheDocument();
+  expect(screen.getByText("Couldn’t post this result to the origin thread.")).toBeInTheDocument();
+});
+
+it("paints the opaque setup panel above the positioned thread watermark", () => {
+  const styles = readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../personas.css"), "utf8");
+  // The watermark precedes this flex item at z-index 0. Both must participate in stacking.
+  expect(styles).toMatch(/\.persona-inline\s*\{[^}]*z-index: 0;/);
+  expect(styles).toMatch(/\.persona-card\.transcript-request\s*\{[^}]*background: var\(--bg-panel\)/);
+});
+
+it("retains each prerequisite when a single grant has multiple blocking reasons", () => {
+  const plan = {
+    ...proposal.plan,
+    prerequisites: [...proposal.plan.prerequisites, { grant: "route_jev" as const, reason: "Owner unavailable" }],
+  };
+  render(<SetupProposalCard proposal={{ ...proposal, plan }} busy={false} />);
+  expect(screen.getByRole("article")).toHaveTextContent("Jev account unavailable");
+  expect(screen.getByRole("article")).toHaveTextContent("Owner unavailable");
+});
+
+it("offers only refresh and dismissal when stale and keeps the readback on dismissal", () => {
+  const decide = vi.fn();
+  const stale: SetupProposal = {
+    ...proposal, status: "stale", selfApprovalRefused: true,
+    outcome: { status: "stale", readback: [{ setting: "tracking", value: "external" }], remaining: [] },
+  };
+  const view = render(<SetupProposalCard proposal={stale} busy={false} decide={decide} />);
+  expect(screen.getByText("Settings changed since this was proposed.")).toBeVisible();
+  expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["Refresh proposal", "Deny"]);
+  expect(screen.getByText("Refresh proposal")).toHaveClass("button--primary");
+  fireEvent.click(screen.getByText("Deny"));
+  expect(decide).toHaveBeenCalledWith({ id: "setup", version: 3, action: "deny" });
+  view.rerender(<SetupProposalCard proposal={{ ...stale, status: "denied" }} busy={false} decide={decide} />);
+  expect(screen.getByLabelText("Actual settings")).toHaveTextContent("external");
+  expect(screen.queryByText("No changes made.")).toBeNull();
+  expect(screen.getByText(/New Setup Agent \(not created\)/)).toBeVisible();
+  expect(screen.queryByText(/Only you can approve/)).toBeNull();
+});
+
+it("maps remaining grants to failed settings and keeps unapproved gaps out of the readback", () => {
+  const partial: SetupProposal = {
+    ...proposal, status: "partial", approvedGrants: ["track_project", "open_ready_pr"],
+    outcome: {
+      status: "partial", readback: [{ setting: "tracking", value: true }, { setting: "publish", value: false }],
+      remaining: [{ grant: "open_ready_pr", reason: "Denied by policy" }, { grant: "route_jev", reason: "No route" }],
+    },
+  };
+  const view = render(<SetupProposalCard proposal={partial} busy={false} decide={vi.fn()} />);
+  const actual = screen.getByLabelText("Actual settings");
+  expect(actual).toHaveTextContent("WasEffective now");
+  expect(actual).toHaveTextContent("Not applied · Denied by policy");
+  expect(actual).not.toHaveTextContent("No route");
+  expect(screen.getByText("decisionModel · No route")).toBeVisible();
+  expect(screen.getByText("decisionModel · Jev account unavailable")).toBeVisible();
+  expect(screen.getByText("Propose remaining changes")).toBeEnabled();
+  expect(screen.queryByText("Proposed")).toBeNull();
+  view.rerender(<SetupProposalCard proposal={{ ...partial, approvedGrants: ["track_project"] }} busy={false} decide={vi.fn()} />);
+  expect(screen.getByRole("status")).toHaveTextContent(/^Applied$/);
+  expect(actual).not.toHaveTextContent("Not applied");
+  expect(screen.getByText("openPrAuthority, publish · Denied by policy")).toBeVisible();
+});
+
+it("keeps refresh secondary for partly blocked cards and primary after expiry", () => {
+  const item: SetupProposal = { ...proposal, selfApprovalRefused: true, status: "blocked",
+    plan: { ...proposal.plan, projectKey: "directory:/work/Editor", instanceLabel: "Office" } };
+  const view = render(<SetupProposalCard proposal={item} busy={false} decide={vi.fn()} />);
+  expect(screen.getByText("Editor").getAttribute("data-tooltip")).toContain("/work/Editor");
+  expect(screen.getByText("Editor").getAttribute("data-tooltip")).toContain("setup");
+  expect(screen.getByText("Editor").getAttribute("data-tooltip")).toContain("Office");
+  expect(screen.getByRole("status")).toHaveTextContent("Missing prerequisite");
+  expect(screen.getByText("Not included")).toBeVisible();
+  expect(screen.getByText("You’re raising")).toBeVisible();
+  expect(screen.getByLabelText("Reason for denial")).toHaveAttribute("placeholder", "Reason (optional)");
+  expect(screen.getAllByRole("button").map((button) => button.textContent))
+    .toEqual(["Approve", "Refresh proposal", "Review each", "Deny"]);
+  expect(screen.getByText("Approve")).toHaveClass("button--primary");
+  expect(screen.getByText("Refresh proposal")).toHaveClass("button--secondary");
+  view.rerender(<SetupProposalCard proposal={{ ...item, status: "expired" }} busy={false} decide={vi.fn()} />);
+  expect(screen.queryByText(/Only you can approve/)).toBeNull();
+  expect(screen.getByText("Refresh proposal")).toHaveClass("button--primary");
+  expect(screen.getByText(/New Setup Agent \(not created\)/)).toBeVisible();
+});
+
+it("shows the basename for a Windows directory while retaining the full scope tooltip", () => {
+  const path = String.raw`C:\Projects\Editor`;
+  render(<SetupProposalCard proposal={{ ...proposal, plan: { ...proposal.plan, projectKey: "directory:" + path } }} busy={false} />);
+  expect(screen.getByText("Editor").getAttribute("data-tooltip")).toContain(path);
+});
+
+it("allows a failed result to be dismissed without asserting that nothing changed", () => {
+  const decide = vi.fn();
+  const failed = { ...proposal, status: "failed" as const, reason: "Unable to verify setup." };
+  const view = render(<SetupProposalCard proposal={failed} busy={false} decide={decide} />);
+  expect(screen.getAllByRole("button").map(el => el.textContent)).toEqual(["Retry", "Deny"]);
+  expect(screen.getByText("Retry")).toHaveClass("button--primary");
+  expect(screen.getByText("Couldn’t apply: Unable to verify setup.")).toBeVisible();
+  fireEvent.click(screen.getByText("Deny"));
+  expect(decide).toHaveBeenCalledWith({ id: failed.id, version: failed.version, action: "deny" });
+  view.rerender(<SetupProposalCard proposal={{ ...failed, status: "denied", dismissedFrom: "failed" }}
+    busy={false} decide={decide} />);
+  expect(screen.queryByText("No changes made.")).toBeNull();
+});
+
+const deliveryFailure = "Couldn’t post this result to the origin thread.";
+const uncertainDelivery = "This result may not have reached the origin thread. It wasn’t sent again, to avoid a duplicate.";
+const uncertainAgent = "A Setup Agent may have been created but wasn’t confirmed. No second one was started.";
+const checkBeforeRetry = uncertainAgent + " Check your threads before you retry.";
+
+it.each([
+  { status: "applied", flags: { deliveryUncertain: true }, rows: [uncertainDelivery] },
+  { status: "failed", flags: { bootstrapUncertain: true }, rows: [checkBeforeRetry] },
+  { status: "failed", flags: { deliveryFailed: true, deliveryUncertain: true, bootstrapUncertain: true },
+    rows: [deliveryFailure, checkBeforeRetry] },
+  { status: "denied", flags: { deliveryFailed: true, deliveryUncertain: true }, rows: [deliveryFailure] },
+  { status: "denied", flags: { bootstrapUncertain: true }, rows: [uncertainAgent] },
+  { status: "applying", flags: { deliveryUncertain: true, bootstrapUncertain: true },
+    rows: [uncertainDelivery, uncertainAgent] },
+] as const)("preserves $status and readback while showing $flags in order", ({ status, flags, rows }) => {
+  const item: SetupProposal = {
+    ...proposal, status,
+    outcome: { status: status === "applied" ? "applied" : "failed",
+      readback: [{ setting: "tracking", value: "observed" }], remaining: [] },
+  };
+  const decide = vi.fn();
+  const view = render(<SetupProposalCard proposal={item} busy={false} decide={decide} />);
+  const article = screen.getByRole("article");
+  const header = article.querySelector("header")!.outerHTML;
+  const footer = article.querySelector("footer")!.outerHTML;
+  const readback = screen.getByLabelText("Actual settings").textContent;
+  view.rerender(<SetupProposalCard proposal={{ ...item, ...flags }} busy={false} decide={decide} />);
+  expect(article).toHaveAttribute("data-status", status);
+  expect(article.querySelector("header")!.outerHTML).toBe(header);
+  expect(article.querySelector("footer")!.outerHTML).toBe(footer);
+  expect(screen.getByLabelText("Actual settings").textContent).toBe(readback);
+  const warnings = article.querySelectorAll(".persona-body > .persona-warning-row");
+  expect(Array.from(warnings, (row) => row.textContent)).toEqual(rows);
+  expect(warnings[rows.length - 1].nextElementSibling).toBe(screen.getByText(/^Who applies it/));
+  if ("bootstrapUncertain" in flags) {
+    expect(screen.getByText("Who applies it · New Setup Agent (not confirmed)")).toBeVisible();
+  }
+});
+
+it("keeps a confirmed Agent identity ahead of an uncertain bootstrap flag", () => {
+  const agent = { ...proposal.origin, name: "Known agent" };
+  render(<SetupProposalCard proposal={{ ...proposal, agent, bootstrapUncertain: true }} busy={false} />);
+  expect(screen.getByText("Who applies it · Known agent · Existing Agent")).toBeVisible();
+  expect(screen.queryByText(/A Setup Agent may have been created/)).toBeNull();
+});
+
+it("can request a fresh version even when no grant is currently eligible", () => {
+  const decide = vi.fn();
+  const blocked: SetupProposal = {
+    ...proposal, status: "blocked",
+    plan: { ...proposal.plan, requiredGrants: ["route_jev"],
+      changes: proposal.plan.changes.filter((item) => item.grant === "route_jev") },
+  };
+  const view = render(<SetupProposalCard proposal={blocked} busy={false} decide={decide} />);
+  expect(screen.getAllByRole("button").map((button) => button.textContent))
+    .toEqual(["Refresh proposal", "Review each", "Deny"]);
+  expect(screen.getByText("Refresh proposal")).toHaveClass("button--primary");
+  fireEvent.click(screen.getByRole("button", { name: "Refresh proposal" }));
+  expect(decide).toHaveBeenCalledExactlyOnceWith({ id: blocked.id, version: blocked.version, action: "refresh" });
+  view.rerender(<SetupProposalCard proposal={blocked} busy decide={decide} />);
+  expect(screen.getByText("Refresh proposal")).toBeDisabled();
+  view.rerender(<SetupProposalCard proposal={{ ...blocked, version: 4 }} busy={false} decide={decide} />);
+  expect(screen.getByText("v4")).toBeVisible();
+  expect(screen.getByRole("status")).toHaveTextContent("Missing prerequisite");
+  expect(screen.getByText("Refresh proposal")).toBeEnabled();
+});
+
+it("keeps the accepted worker identity distinct from grants when approval expires", () => {
+  const item: SetupProposal = {
+    ...proposal, status: "expired", approvedGrants: [], agent: { ...proposal.origin, name: "Late worker" },
+  };
+  render(<SetupProposalCard proposal={item} busy={false} decide={vi.fn()} />);
+  expect(screen.getByRole("status")).toHaveTextContent("Expired");
+  expect(screen.getByText("Who applies it · Late worker · Existing Agent")).toBeVisible();
+  expect(screen.queryByText(/not created/)).toBeNull();
+  expect(screen.queryByText("Approve")).toBeNull();
+});

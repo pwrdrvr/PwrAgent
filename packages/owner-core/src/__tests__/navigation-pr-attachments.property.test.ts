@@ -99,4 +99,19 @@ describe("navigation PR attachment previews", () => {
       expect(compact).toHaveLength(16);
     }));
   });
+
+  it("retains a failing overflow PR behind an older conflicting stackLeadPrKey", () => {
+    const prs: PrSummary[] = Array.from({ length: 20 }, (_, index) => ({
+      ...pullRequest(index, "passing"),
+      createdAt: index + 1,
+    }));
+    // Older unheld lead (index 0) has a merge conflict (highest priority), and
+    // another older PR (index 1) behind it is failing while newer PRs are passing.
+    prs[0] = { ...prs[0]!, mergeState: "conflicting" };
+    prs[1] = { ...prs[1]!, state: "failing", checkState: "failing" };
+    const leadKey = buildPullRequestStatusKey(prs[0]!);
+    const compact = preview(prs, leadKey)?.prs;
+    expect(compact).toHaveLength(16);
+    expect(compact).toEqual(expect.arrayContaining([prs[0], prs[1]]));
+  });
 });

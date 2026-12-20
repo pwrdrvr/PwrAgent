@@ -3,6 +3,7 @@ import { FORGE_AGENT_WRITE_TOOL_GROUPS, isForgeWriteToolName, type ForgeAgentToo
 export const FILE_OUTLINE = "file_outline";
 export const HANDOFF_TASK = "handoff_task";
 export const CREATE_JOB_MONITOR = "create_monitor_delegation";
+export const SETUP_DISCOVER = "setup_discover";
 export const READ_TOOL_GUIDE = "read_tool_guide";
 
 export const ORIENTED_PWRAGENT_TOOLS: ReadonlySet<string> = new Set([
@@ -10,6 +11,9 @@ export const ORIENTED_PWRAGENT_TOOLS: ReadonlySet<string> = new Set([
   HANDOFF_TASK,
   CREATE_JOB_MONITOR,
   READ_TOOL_GUIDE,
+  SETUP_DISCOVER,
+  "setup_request",
+  "setup_status",
 ]);
 
 export const forgeEntryPoints = ["get_pull_request", "create_pull_request", "get_forge_status"];
@@ -64,13 +68,15 @@ export function buildPwrAgentCapabilityOrientation(
   const monitor = has(CREATE_JOB_MONITOR);
   const outline = has(FILE_OUTLINE);
   const forge = forgeInstruction(has);
-  if (!handoff && !monitor && !outline && !forge) return undefined;
+  const setup = has(SETUP_DISCOVER);
+  if (!handoff && !monitor && !outline && !forge && !setup) return undefined;
   return [
     "PwrAgent capabilities.",
     ...(handoff ? ["Delegate scoped work to another PwrAgent thread with handoff_task."] : []),
     ...(monitor ? [monitorInstruction] : []),
     ...(outline ? ["Use file_outline to locate symbols in a source file before reading selected lines."] : []),
     ...(forge ? [forge] : []),
+    ...(setup ? ["To configure PwrAgent on this machine, start with setup_discover even without an Agent. Only the operator approves."] : []),
     ...(route === "codex" || route === "codexDirect"
       ? ["For wait or write_stdin on running commands or cells, avoid tiny yields (5000ms or less) or repeated empty polls; pass large yield_time_ms (60000-300000ms) or use a durable wait/monitor."]
       : []),

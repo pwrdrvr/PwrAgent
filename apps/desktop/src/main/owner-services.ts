@@ -74,6 +74,7 @@ import {
   resolveTier1DecisionPort,
   runTwoTierReviewTriage,
 } from "./factory/factory-review-triage-runtime";
+import { wireSetupProposals } from "./factory/setup-proposal-owner";
 import { wireOwnerFactoryTools } from "./factory/factory-owner-tools-wiring";
 import { createFactoryLaunchOwner } from "./factory-launch-owner";
 import { factoryLaunchAuthority } from "./factory/factory-launch-authority";
@@ -1840,6 +1841,9 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       }
     },
   });
+  if (bootMode === "active-profile") {
+    ownerSubscriptions.add(wireSetupProposals(registry, service, () => localFactoryOwner(federationRuntime, factoryLeaseHeld), factoryProfileOwner));
+  }
   factoryConditionalMergeRef = wireOwnerFactoryTools({
     factoryLeaseHeld,
     readPublicationAuthority: launchAuthority.readPublicationAuthority,

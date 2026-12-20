@@ -22,7 +22,7 @@ import {
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { copyText } from "../../../lib/copy-text";
 import type { NavigationDirectoryView } from "../../../lib/navigation-loaded-rows";
-import { needsRepoPrefix } from "../../navigation/ThreadRow";
+import { createRepoPrefixMatcher } from "../../pr-status/thread-pr-repository";
 import { ThreadRowPrChip } from "../../navigation/ThreadRowPrChips";
 import { BranchPicker, buildLocalBranchPickerOptions } from "../../composer/BranchPicker";
 import { REMOTE_NATIVE_PICKER_TOOLTIP } from "../../composer/native-picker-boundary";
@@ -425,6 +425,7 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
   const targetPrs = gitTarget === primaryDirectory
     ? primaryFolderPullRequests(props.thread)
     : (props.thread.prs ?? []).filter((pr) => pullRequestMatchesRepositoryKey(pr, gitTarget?.repositoryKey));
+  const matchesRepoPrefix = createRepoPrefixMatcher(props.thread, props.thread.prs ?? []);
   const workingState = gitTarget === primaryDirectory ? props.thread.gitWorkingState : undefined;
   const onPrimary = Boolean(gitTarget) && gitTarget === primaryDirectory;
   // Branch names come from the owner's repository: a worktree shares its
@@ -601,7 +602,7 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
               <ThreadRowPrChip
                 thread={props.thread}
                 pr={pr}
-                showRepoPrefix={needsRepoPrefix(props.thread, pr, props.thread.prs ?? [])}
+                showRepoPrefix={matchesRepoPrefix(pr)}
                 cardPlacement="inline"
                 // The card sits partly outside an unpinned rail.
                 onCardOpenChange={props.onPrCardOpenChange}
