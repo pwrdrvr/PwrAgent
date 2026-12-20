@@ -11038,6 +11038,7 @@ describe("SettingsScreen", () => {
     ).map((label) => label.textContent);
     // Providers only: the Helper model row lives on the AI Providers page.
     expect(subLabels).toEqual([
+      "Model providers",
       "Codex",
       "Claude",
       "Grok",
@@ -11140,6 +11141,7 @@ describe("SettingsScreen", () => {
       .toBe(pageGroups.flatMap((group) => group.rows).length);
     expect(navGroups).toEqual(pageGroups);
     expect(navGroups.map((group) => group.kind)).toEqual([
+      "Third-party models",
       "Harnesses",
       "On this computer",
       "Direct API",

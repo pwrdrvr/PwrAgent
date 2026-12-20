@@ -177,6 +177,7 @@ import {
   EMBEDDINGS_FOCUS,
   modelServicesByKind,
   PROVIDER_KINDS,
+  THIRD_PARTY_MODELS,
   type ModelServiceEntry,
   type ProviderKindEntry,
 } from "./provider-kinds";
@@ -1473,6 +1474,13 @@ export function ModelsSettings(props: {
           }
         />
         <div className="settings-index" aria-label="Provider index">
+          <ProviderKindGroup kind={THIRD_PARTY_MODELS}>
+            <SettingsIndexRow
+              name={THIRD_PARTY_MODELS.name}
+              chip={String(providerProps.providers.length)}
+              onOpen={() => props.onFocusChange?.(THIRD_PARTY_MODELS.focus)}
+            />
+          </ProviderKindGroup>
           <ProviderKindGroup kind={PROVIDER_KINDS[0]}>
             {(() => {
               const codexProviders = [...codexModelProviderLabels(backends).values()];
@@ -1637,7 +1645,7 @@ export function ModelsSettings(props: {
  *  share, which also names them as a group for a screen reader. The nav's
  *  AI Providers sublist uses the same headings in the same order. */
 function ProviderKindGroup(props: {
-  kind: ProviderKindEntry;
+  kind: Pick<ProviderKindEntry, "label" | "description">;
   children: ReactNode;
 }) {
   const headingId = useId();
