@@ -1,5 +1,6 @@
 import {
   BUILTIN_PR_EARLY_WORKFLOW_ID,
+  BUILTIN_PR_LATE_WORKFLOW_ID,
   FACTORY_WORKFLOW_GATES,
   FACTORY_OPEN_PR_AUTHORITIES,
   FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE,
@@ -11,6 +12,7 @@ import {
   allFactoryWorkflows,
   normalizeWorkflowSteps,
   raisesFactoryOpenPrAuthority,
+  resolveFactoryProjectAutomation,
   resolvePromptSnippet,
   type FactoryProjectWorkflowAssignment,
   type FactoryPromptSnippet,
@@ -21,6 +23,7 @@ import {
   type FactoryWorkflowStep,
   type FactoryWorkflowStepKind,
 } from "@pwragent/shared/factory-workflow";
+import type { FactorySetupGrant } from "@pwragent/shared/setup-proposal";
 import {
   automationFields, projectAutomationFields, raisesProjectAutomation, readProjectAutomation,
 } from "./factory-project-automation";
@@ -201,14 +204,53 @@ export function readFactoryWorkflowLibrary(factoryTable: Record<string, TomlValu
 }
 
 /** Edit one project's assignment against the file being saved, leaving other owners' rows intact. */
+// Operator proposals can approve a subset. Patch only its columns, in the same
+// guarded write as tracking and policy. Never reserialize overrides or snippets.
+function approvedProjectEdit(
+  projectKey: string, before: FactoryProjectWorkflowAssignment | undefined,
+  grants: readonly FactorySetupGrant[], decision?: string,
+): TomlEdit {
+  const row: TomlRow = { project_key: projectKey };
+  const remove: string[] = [];
+  if (!before?.automation && grants.some((grant) => grant === "route_jev" || grant === "repair_push" || grant === "semi_auto")) {
+    Object.assign(row, projectAutomationFields({
+      workflowId: before?.workflowId ?? BUILTIN_PR_EARLY_WORKFLOW_ID, automation: resolveFactoryProjectAutomation(),
+    }));
+  }
+  if (grants.includes("track_project")) row.tracked = true;
+  if (grants.includes("pr_late")) row.workflow = BUILTIN_PR_LATE_WORKFLOW_ID;
+  if (grants.includes("open_ready_pr")) row.open_pr_authority = "auto_ready";
+  if (grants.includes("repair_push")) row.repair_authority = "auto_push";
+  if (grants.includes("observe_merge")) {
+    if (before?.automation) row.merge_authority = "observe";
+    row.standing_merge_authority = false;
+  }
+  if (grants.includes("route_jev")) {
+    if (!decision?.startsWith("jev-")) throw new Error("Select a bound Jev model.");
+    row.decision_model = decision;
+    remove.push("attested_plan_digest", "turn_max_usd", "jev_max_usd");
+  }
+  if (grants.includes("semi_auto")) {
+    row.autopilot_mode = "semi_auto";
+    row.automation_mode = "live";
+  }
+  return {
+    op: "setTableArray", path: ["factory", "projects"], identityKey: "project_key",
+    replaceRowsWhere: { field: "project_key", equals: projectKey, ownedFields: remove },
+    value: [row],
+  };
+}
+
 export function factoryProjectWorkflowEdits(
   factoryTable: Record<string, TomlValue> | undefined,
   projectKey: string,
   assignment: FactoryProjectWorkflowAssignment,
   operatorTracking?: boolean,
+  operatorGrants?: readonly FactorySetupGrant[],
 ): TomlEdit[] {
   const library = readFactoryWorkflowLibrary(factoryTable);
   const before = library.assignments[projectKey];
+  if (operatorGrants) return [approvedProjectEdit(projectKey, before, operatorGrants, assignment.automation?.models.decision)];
   if (operatorTracking === undefined && raisesProjectAutomation(before, assignment)) {
     throw new Error("Only the local operator can raise Factory automation authority.");
   }

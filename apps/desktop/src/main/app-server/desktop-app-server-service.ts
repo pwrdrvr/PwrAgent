@@ -5037,6 +5037,8 @@ class DesktopAppServerService {
       localThreadRefs: rows.filter((row) => row.adoptionAllowed && !parseThreadUrl(row.threadRef)?.instanceId)
         .map((row) => row.threadRef),
       config: store.read("factory"), localOnly: !origin, repositoryKey,
+      jevModel: bindings?.jev?.model,
+      githubEnabled: getDesktopSettingsService().isForgeEnabled("github"),
       decisionRevision: (model) => decision(model)?.accountRevision,
       modelPlan: (choices) => factoryModelPlan(choices, summaries?.backends ?? [], decision(choices.decision)),
     };
@@ -5045,9 +5047,12 @@ class DesktopAppServerService {
   async saveFactorySetupAssignment(
     projectKey: string, assignment: FactoryProjectSetupSnapshot["assignment"], revision: string, operatorTracking?: boolean,
     decisionRevision?: string,
+    operatorGrants?: readonly import("@pwragent/shared/setup-proposal").FactorySetupGrant[],
   ) {
     if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) throw new Error("Factory owner changed.");
-    return getDesktopSettingsService().saveFactoryProjectSetup({ projectKey, assignment }, revision, operatorTracking, decisionRevision);
+    return getDesktopSettingsService().saveFactoryProjectSetup(
+      { projectKey, assignment }, revision, operatorTracking, decisionRevision, operatorGrants,
+    );
   }
 
   async factoryProjectSetup(request: FactoryProjectSetupRequest): Promise<FactoryProjectSetupSnapshot> {
