@@ -407,13 +407,16 @@ export class ForgeCiClient {
     let credential: { host: string; login?: string; token: Promise<string | null> } | undefined;
     return review(async (repository, request) => {
       if (repository.provider !== "github") throw new ForgeReadError("unsupported_provider", "CI deployment review requires GitHub.");
-      if (repository.host === "github.com") return await this.requestGithub(repository, request);
       return await this.admit(repository, undefined, (refund) => this.github(
         repository, { ...request, enterpriseCi: true }, undefined, async () => {
           const host = repository.host;
-          const login = getDesktopSettingsService().resolveGithubEnterpriseAccount(host);
+          const login = host === "github.com" ? undefined : getDesktopSettingsService().resolveGithubEnterpriseAccount(host);
+          // The public CLI account has no pinned login. Resolve it at each
+          // admission as before, but never mix sign-ins within a review.
+          const previous = credential;
           credential ??= { host, login, token: this.readToken(host, true) };
-          if (credential.host !== host || credential.login !== login) {
+          if (credential.host !== host || credential.login !== login
+            || (previous && host === "github.com" && await this.readToken(host, true) !== await previous.token)) {
             throw new ForgeReadError("unauthenticated", "The GitHub account changed during approval. Review the deployment again.");
           }
           return await credential.token;

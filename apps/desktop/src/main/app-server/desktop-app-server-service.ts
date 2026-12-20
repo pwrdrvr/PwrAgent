@@ -52,7 +52,8 @@ import {
   dependencyTurnSnapshot, readFederationThreadDependenciesRequest, readRemoteDependencyTurn,
 } from "./thread-dependencies-federation";
 import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
-import { ForgeReadService, repositoryFromPr } from "../pr-status/forge-read-service";
+import { ForgeReadService, repositoryFromPr, resolveForgeRepositories } from "../pr-status/forge-read-service";
+import { TranscriptWorkflowReads } from "./transcript-workflow";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
 import { GithubPrToolClient } from "../pr-status/github-pr-tool-client";
 import { PullRequestArtifactsService } from "../pr-status/pull-request-artifacts-service";
@@ -4836,6 +4837,7 @@ class DesktopAppServerService {
   }
 
   private forgeCiClient?: ForgeCiClient;
+  private workflowReads?: TranscriptWorkflowReads;
   private githubPrToolClient?: GithubPrToolClient;
   private gitlabPrToolClient?: GitlabPrToolClient;
   private pullRequestArtifactsService?: PullRequestArtifactsService;
@@ -8939,6 +8941,15 @@ class DesktopAppServerService {
     const { backend: kind, thread, overlay, directories } = await this.resolveForgeThreadCheckoutScope(backend, threadId);
     const remotes = (await Promise.all(directories.map((cwd) => readForgeRepositoryRemotes(cwd)))).flat();
     return { backend: kind, thread, overlay, directories, remotes, attached: overlay?.prs ?? [], branch: thread.observedGitBranch ?? thread.gitBranch };
+  }
+
+  /** Resolve scope for every caller before sharing a provider lookup. */
+  async readTranscriptWorkflow(backend: string, threadId: string, url: string) {
+    const ref = parseCiRunUrl(url);
+    if (!ref || ref.repository.provider !== "github") throw new ForgeReadError("invalid_arguments", "Use a GitHub Actions run link.");
+    resolveForgeRepositories({ repository: ref.repository }, await this.resolveForgeThreadScope(backend, threadId));
+    this.workflowReads ??= new TranscriptWorkflowReads(this.getForgeCiClient());
+    return this.workflowReads.read(url);
   }
 
   /** The calling thread's repositories, PRs, branch and directories. */
