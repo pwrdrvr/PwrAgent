@@ -159,6 +159,11 @@ export class Pwf3NavigationBridge {
     return async (request, abort, page) => {
       if (!peer) throw new Error("Unauthenticated navigation");
       try {
+        if (request.collection_id === Id.THREAD_QUEUE) {
+          const { result, encodedPage } = await (owner ?? this.owner).readQueue(this.pool, request, abort, peer);
+          if (encodedPage) page(encodedPage);
+          return result;
+        }
         const { result, encodedPage } = await this.pool.readPwf3(peer, request, abort, async ({ signal: admitted }) => {
           const sources = owner ? await owner.forRead(request, admitted) : await this.sources(request, admitted);
           admitted.throwIfAborted();

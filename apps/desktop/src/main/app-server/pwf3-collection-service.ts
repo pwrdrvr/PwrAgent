@@ -5,7 +5,7 @@ import { encodeCollectionPage } from "@pwragent/federation/pwf3/budget-encoder";
 import { CborSizeError, encodeCbor, encodePageRow, revision } from "@pwragent/federation/pwf3/cbor";
 import { NavigationBaselineLruCache, baselineByteLimit } from "@pwragent/owner-core/navigation-baseline-lru-cache";
 import { Pwf3CollectionService, type CollectionSnapshot, type CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
-import { Pwf3CollectionId as Id, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, WireErrorCode, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 
 export const MAX_PWF3_PROJECTION_BYTES = 8 * 1024 * 1024;
 export const MAX_RETAINED_PWF3_PROJECTION_BYTES = 16 * 1024 * 1024;
@@ -95,14 +95,11 @@ function projectRow(item: DetCbor, cache: boolean) {
 }
 
 // Build once per owner projection change. Read requests only visit the admitted window.
-export function projectCollection(items: readonly DetCbor[], seq: bigint, anchors?: ReadonlyMap<string, number>,
-  projection?: { scope: DetCbor; metadata: DetCbor }, cacheRows = false): Pwf3CollectionProjection {
-  const rows = items.map(item => projectRow(item, cacheRows));
+export function projectCollection(items: Iterable<DetCbor>, seq: bigint, anchors?: ReadonlyMap<string, number>,
+  projection?: { scope: DetCbor; metadata: DetCbor }, cacheRows: boolean | "queue" = false): Pwf3CollectionProjection {
+  const rows: ReturnType<typeof projectRow>[] = [];
   const digest = createHash("sha256");
   let backingBytes = 64;
-  if (cacheRows && anchors) {
-    for (const id of anchors.keys()) backingBytes += Buffer.byteLength(id) + 4;
-  }
   if (projection) {
     // Identical bytes in distinct scopes cannot confirm the viewer's baseline.
     const encoded = encodeCbor(projection.metadata);
@@ -110,9 +107,33 @@ export function projectCollection(items: readonly DetCbor[], seq: bigint, anchor
     digest.update(revision(encoded));
     backingBytes += encoded.length;
   }
-  for (const row of rows) {
+  // Stream queue projection into the same encoder that produces page rows.
+  // Drop the optional wire cache before refusing a large, otherwise valid FIFO.
+  let keepBytes = !!cacheRows;
+  function checkBudget() {
+    if (cacheRows !== "queue" || backingBytes <= MAX_PWF3_PROJECTION_BYTES) return;
+    if (keepBytes) {
+      keepBytes = false;
+      for (const row of rows) {
+        if (!row.encoded) continue;
+        backingBytes -= row.encoded.length;
+        row.encoded = undefined;
+      }
+    }
+    if (backingBytes > MAX_PWF3_PROJECTION_BYTES) {
+      throw Object.assign(new Error("Queue exceeds projection budget"), { code: WireErrorCode.ERR_OVERLOADED_BUSY });
+    }
+  }
+  for (const item of items) {
+    const row = projectRow(item, keepBytes);
+    rows.push(row);
     digest.update(row.revision);
     backingBytes += row.backingBytes;
+    checkBudget();
+  }
+  if (cacheRows && anchors) {
+    for (const id of anchors.keys()) backingBytes += Buffer.byteLength(id) + 4;
+    checkBudget();
   }
   return {
     revision: digest.digest(), metadata: projection?.metadata,

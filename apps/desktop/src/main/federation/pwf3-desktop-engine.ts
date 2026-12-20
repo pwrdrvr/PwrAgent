@@ -49,7 +49,6 @@ import {
   createDesktopResourceAdapter, desktopFilePush, desktopHistoryMedia, desktopMessagingAttachment, desktopThreadFileInput,
   desktopTransfers, desktopTurnInput,
 } from "./pwf3-desktop-resource-adapter";
-import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
 import { gatewayOffer, nativeScopes } from "./pwf3-production-policy";
 import type { ReviewedTodoWorkflow } from "./pwf3-todo-start";
 
@@ -1934,12 +1933,6 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       ...admission(client), tag: "model.record", target: { owner: client.peer }, typedInput: { backend, model, ...(effort !== undefined && { effort }) },
     });
     if (result.outcome !== "completed") throw new Error("Model selection was not recorded.");
-  }
-
-  override async getNavigationQueueProjection(...args: Parameters<Backend["getNavigationQueueProjection"]>) {
-    const client = this.native();
-    if (!client) return super.getNavigationQueueProjection(...args);
-    return new Pwf3DesktopNavigation(client.navigation, client.peer, args[1]).queue(args[0]);
   }
 
   override async setThreadJobMonitorCreation(request: Input<"setThreadJobMonitorCreation">) {

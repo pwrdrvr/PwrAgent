@@ -3195,12 +3195,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     request: NavigationQueueProjectionRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationQueueProjection> {
-    return await this.rpc.request<NavigationQueueProjection>({
-      method: FEDERATION_BACKEND_METHODS.getNavigationQueueProjection,
-      params: request,
-      singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.getNavigationQueueProjection, request),
-      ...rpcOptions,
-    });
+    return this.protocolEngine().queue(request, rpcOptions);
   }
 
   async getProjectPage(

@@ -106,7 +106,7 @@ export function registerNavigationBackendHandlers(params: {
       return read(request);
     });
   }
-  if (params.backend.getNavigationSelectedDetail) {
+  if (params.backend.getNavigationSelectedDetail || params.backend.getNavigationQueueProjection) {
     const read = async (envelope: FederationRequestEnvelope, peer?: string) => {
       const access = options(envelope);
       let workspace = false;
@@ -133,6 +133,12 @@ export function registerNavigationBackendHandlers(params: {
         if (!grants.detail) throw new Error("Detail permission denied");
         workspace = grants.git;
       }
+      if (envelope.method === FEDERATION_BACKEND_METHODS.getNavigationQueueProjection) {
+        const result = await params.backend.getNavigationQueueProjection!(
+          envelope.params as NavigationQueueProjectionRequest, access);
+        if (access.detailContext && !access.detailContext.current().detail) throw new Error("Queue permission withdrawn");
+        return result;
+      }
       const request = envelope.params as NavigationSelectedDetailRequest;
       const result = await params.backend.getNavigationSelectedDetail!(
         envelope.method === FEDERATION_BACKEND_METHODS.getNavigationThreadLinkDetail
@@ -141,12 +147,13 @@ export function registerNavigationBackendHandlers(params: {
       if (grants && (!grants.detail || workspace && !grants.git)) throw new Error("Detail permission withdrawn");
       return result;
     };
-    params.router.registerHandler(FEDERATION_BACKEND_METHODS.getNavigationSelectedDetail, read);
-    params.router.registerHandler(FEDERATION_BACKEND_METHODS.getNavigationThreadLinkDetail, read);
-  }
-  if (params.backend.getNavigationQueueProjection) {
-    params.router.registerHandler(FEDERATION_BACKEND_METHODS.getNavigationQueueProjection, (envelope) =>
-      params.backend.getNavigationQueueProjection!(envelope.params as NavigationQueueProjectionRequest, options(envelope)));
+    if (params.backend.getNavigationSelectedDetail) {
+      params.router.registerHandler(FEDERATION_BACKEND_METHODS.getNavigationSelectedDetail, read);
+      params.router.registerHandler(FEDERATION_BACKEND_METHODS.getNavigationThreadLinkDetail, read);
+    }
+    if (params.backend.getNavigationQueueProjection) {
+      params.router.registerHandler(FEDERATION_BACKEND_METHODS.getNavigationQueueProjection, read);
+    }
   }
   if (params.backend.getNavigationLaunchpadConfig) {
     params.router.registerHandler(FEDERATION_BACKEND_METHODS.getNavigationLaunchpadConfig, (envelope) =>

@@ -1,4 +1,4 @@
-import type { NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
+import type { NavigationQueueProjection, NavigationQueueProjectionRequest, NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import type { DescribeResult } from "../../shared/pwf3-navigation";
 
 // Only the encoder and the validating decoder can establish provenance.
@@ -21,5 +21,18 @@ export function detailReadKey(request: NavigationSelectedDetailRequest, connecti
     detailResource: collection?.name === "stackLayers" ? "stackLayers" as const : undefined,
     // An unnamed collection must reach validation, never share a configuration read.
     operation: JSON.stringify([git, operation, collection ? [collection.name, collection.cursor] : null, inline]),
+  };
+}
+
+export const admittedQueues = new WeakMap<NavigationQueueProjection, number>();
+
+export function queueReadKey(request: NavigationQueueProjectionRequest, connectionId?: number, git?: boolean) {
+  const { ref, federationTarget: _owner, deadlineAt: _deadline, ...fields } = request;
+  const operation = {
+    protocol: fields.protocol, knownRevision: fields.knownRevision, cursor: fields.cursor,
+  } satisfies Record<keyof typeof fields, unknown>;
+  return {
+    ref, identity: JSON.stringify([ref.backend, ref.threadId, connectionId, git]),
+    operation: JSON.stringify(operation),
   };
 }

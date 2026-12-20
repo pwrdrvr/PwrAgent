@@ -52,7 +52,7 @@ describe("native and remote owner navigation dispatch", () => {
       const options = read.mock.calls.at(-1)?.[1];
       expect(options).toStrictEqual({
         deadlineAt: undefined, requesterInstanceId: "peer",
-        ...(method === "backend.getNavigationSelectedDetail" && { detailContext: {
+        ...((method === "backend.getNavigationSelectedDetail" || method === "backend.getNavigationQueueProjection") && { detailContext: {
           owner: "owner", principal: "peer", route: ["peer"], deadlineAt: undefined,
           connectionId: expect.any(Number), current: expect.any(Function),
         } }),

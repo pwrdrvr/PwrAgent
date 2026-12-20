@@ -19203,6 +19203,19 @@ export class DesktopBackendRegistry {
     return [...this.iterateQueuedTurnSummaries(ref)];
   }
 
+  // A bounded continuation fence. Eviction can only expire a cursor. Index
+  // refreshes and reads of unrelated threads do not advance a queue revision.
+  private readonly queueGenerations = new Map<string, symbol>();
+
+  queueGeneration(ref: { backend: AppServerBackendKind; threadId: string }): symbol {
+    const key = buildThreadIdentityKey(ref.backend, ref.threadId);
+    const token = this.queueGenerations.get(key) ?? Symbol();
+    this.queueGenerations.delete(key);
+    this.queueGenerations.set(key, token);
+    if (this.queueGenerations.size > 256) this.queueGenerations.delete(this.queueGenerations.keys().next().value!);
+    return token;
+  }
+
   *iterateQueuedTurnSummaries(ref: { backend: AppServerBackendKind; threadId: string }): IterableIterator<ThreadQueuedTurnSummary> {
     let position = 0;
     for (const entry of this.threadTurnQueue.iterateQueuedEntries(ref)) {
@@ -29793,6 +29806,12 @@ export class DesktopBackendRegistry {
 
   private async emit(event: AgentEvent, codexStatusSequence?: number, codexStartDelivery?: CodexStartDeliveryReceipt): Promise<void> {
     const notification = event.notification;
+    if (event.federationTarget?.scope !== "remote" && (
+      notification.method === "thread/turnQueue/updated" || notification.method === "thread/turnQueue/reordered"
+      || notification.method === "thread/executionMode/queued" || notification.method === "thread/executionMode/queueCleared"
+    )) {
+      this.queueGenerations.delete(buildThreadIdentityKey(event.backend, notification.params.threadId));
+    }
     if (notification.method === "turn/failed" && event.federationTarget?.scope !== "remote") {
       this.rememberTurnError(event.backend, notification.params.threadId, notification);
     }

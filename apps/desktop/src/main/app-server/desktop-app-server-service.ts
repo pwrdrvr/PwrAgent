@@ -1,4 +1,4 @@
-import { detailReadKey } from "./detail-admission";
+import { detailReadKey, queueReadKey } from "./detail-admission";
 import { localEngine, ownerCapabilities } from "./owner-capabilities";
 import { FederationCoordinator } from "../federation/federation-coordinator";
 import { describeTurnError, terminalTurnError } from "@pwragent/shared/turn-error";
@@ -2874,15 +2874,13 @@ class DesktopAppServerService {
     const pool = getDesktopNavigationQueryPool();
     try {
       return await pool.readExact({ kind: "queue", consumerId: token,
-        owner: request.federationTarget, ref: request.ref,
-        identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
-        operation: JSON.stringify([request.knownRevision ?? null, request.cursor ?? null]),
+        owner: request.federationTarget, ...queueReadKey(request),
         deadlineAt: request.deadlineAt,
         load: async (options) => {
           if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
             return getDesktopFederationRuntime().remoteNavigationQueueProjection(request.federationTarget, request, options);
           }
-          return getDesktopNavigationDetailService().readQueueProjection(request);
+          return localEngine("local", ownerCapabilities(getDesktopBackendRegistry())).queue(request, options);
         },
       });
     } finally { if (!consumerId) pool.release(token); }

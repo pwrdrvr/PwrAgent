@@ -17,7 +17,7 @@ import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-po
 import { CollectionRevisions, LiveCollections } from "../app-server/pwf3-live-collections";
 import { localAttentionOrder } from "../app-server/pwf3-attention-order";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
-import { readPwf3Selection, readPwf3DetailPage, readPwf3Queue, readPwf3QueueMode, readPwf3Scheduled, type AuthorizedInventory } from "../app-server/pwf3-owner-projections";
+import { readPwf3Selection, readPwf3DetailPage, readPwf3Queue, readPwf3QueueGeneration, readPwf3QueueMode, readPwf3Scheduled, type AuthorizedInventory } from "../app-server/pwf3-owner-projections";
 import { Pwf3CollectionId, Pwf3CoreFeature, WireErrorCode, type CollectionRead, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import type { FederationGatewayConnection } from "./federation-transport";
 import type { FederationServices } from "./federation-services";
@@ -114,9 +114,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     }
     const requiresDetail = operation === "thread.describe" || operation === Pwf3CollectionId.THREAD_QUEUE;
     const authorize = () => host.full(from) && host.full(source)
-      && (operation !== Pwf3CollectionId.THREAD_LIST && operation !== "thread.describe"
+      && (operation !== Pwf3CollectionId.THREAD_LIST && !requiresDetail
         || host.capabilities(from, upstream)?.includes("thread_navigation"))
-      && (operation !== "thread.describe" || host.capabilities(from, upstream)?.includes("thread_detail"))
+      && (!requiresDetail || host.capabilities(from, upstream)?.includes("thread_detail"))
       && routing.source(source, from);
     const authorized = authorize();
     if (!authorized || !authorized.includes("thread_navigation") || requiresDetail && !authorized.includes("thread_detail")) {
@@ -332,7 +332,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           },
         },
       },
-      attentionOrder: localAttentionOrder, gitAllowed, queueMode: readPwf3QueueMode,
+      attentionOrder: localAttentionOrder, gitAllowed, queueMode: readPwf3QueueMode, queueGeneration: readPwf3QueueGeneration,
       scopeKey: `federation:${peer}`, selected: readPwf3Selection,
       index: async (signal, backend) => {
         signal.throwIfAborted();

@@ -295,6 +295,12 @@ function invalidateNavigationEvent(event: AgentEvent): void {
   store.observeAttentionEvent(event);
   store.observePrEligibilityEvent(event);
   if (event.notification.method === "federation/eventStream/changed" && event.notification.params.navigationContinuous) return;
+  if (event.notification.method === "thread/turnQueue/reordered") {
+    navigationQueryPool.invalidateExactOwner(event.federationTarget, {
+      backend: event.backend, threadId: event.notification.params.threadId,
+    }, "queue");
+    return;
+  }
   // A PR watch notice can leave collections current and still fence exact detail.
   if (!navigationQueryEventRequiresRefresh(event.notification.method)) return;
   const params = event.notification.params as { threadId?: string; parentThreadId?: string; thread?: { id?: string } } | undefined;

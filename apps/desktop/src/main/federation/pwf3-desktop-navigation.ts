@@ -1,4 +1,4 @@
-import { admittedDescriptions, admittedDetails } from "../app-server/detail-admission";
+import { admittedDescriptions, admittedDetails, admittedQueues } from "../app-server/detail-admission";
 import { admittedCollectionPage } from "@pwragent/federation/pwf3-navigation/rpc";
 import { recordSidebarAdmission } from "./sidebar-admission";
 import { navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
@@ -136,13 +136,17 @@ export class Pwf3DesktopNavigation {
   }
 
   async queue(request: NavigationQueueProjectionRequest): Promise<NavigationQueueProjection> {
+    if (request.protocol !== 2) return reject();
+    this.signal.throwIfAborted();
     const thread = { backend: request.ref.backend, threadId: request.ref.threadId };
     const result = await this.read({
       collection_id: Id.THREAD_QUEUE, page_limit: 100, ...paging(request.cursor, request.knownRevision),
       scope_params: encodeValue(collections[Id.THREAD_QUEUE].scope, { kind: "summary", thread }),
     });
     const page = result.kind === "Page" ? result : undefined;
-    return {
+    this.signal.throwIfAborted();
+    this.remaining();
+    const projection: NavigationQueueProjection = {
       ...(page && decodeValue(queueMetadata, result.metadata)),
       protocol: 2, ref: thread, revision: token(result.collection_rev), readiness: "ready",
       complete: !page?.next_cursor, nextCursor: page?.next_cursor && token(page.next_cursor),
@@ -159,5 +163,8 @@ export class Pwf3DesktopNavigation {
           ...options, ...((paused || explicitPause) && { paused }) };
       }),
     };
+    const bytes = admittedCollectionPage(result);
+    if (bytes) admittedQueues.set(projection, bytes.byteLength);
+    return projection;
   }
 }

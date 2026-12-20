@@ -53,6 +53,7 @@ export interface AuthorizedInventory {
   authorizeDetail?(): void;
   authorizeSelection?(): void;
   gitAllowed?(): boolean;
+  queueGeneration?(ref: { backend: NavigationThreadSummary["source"]; threadId: string }): symbol | undefined;
   queueMode?(thread: NavigationThreadSummary): ReturnType<ReturnType<typeof getDesktopBackendRegistry>["getQueuedExecutionModeForThread"]>;
   queue?(thread: NavigationThreadSummary): Iterable<ThreadQueuedTurnSummary>;
   scheduled?(thread: NavigationThreadSummary, signal: AbortSignal): AsyncIterable<ScheduledThreadAction>;
@@ -65,6 +66,9 @@ export const readPwf3Selection: NonNullable<AuthorizedInventory["selected"]> = (
 export const readPwf3DetailPage: NonNullable<AuthorizedInventory["detailPage"]> = async (thread, name, cursor, signal) =>
   (await getDesktopNavigationDetailService().readSelectedDetail({ protocol: 2,
     ref: { backend: thread.source, threadId: thread.id }, collection: { name, cursor } }, { signal })).collectionPage;
+
+export const readPwf3QueueGeneration: NonNullable<AuthorizedInventory["queueGeneration"]> = ref =>
+  getDesktopBackendRegistry().queueGeneration?.(ref);
 
 export const readPwf3QueueMode: NonNullable<AuthorizedInventory["queueMode"]> = thread =>
   getDesktopBackendRegistry().getQueuedExecutionModeForThread({ backend: thread.source, threadId: thread.id });
@@ -104,7 +108,7 @@ type Observation = {
   pendingRanks?: { controller: AbortController; result: Promise<Float64Array>; readers: number };
   lookups: IndexLookups;
   scoped: WeakMap<NavigationThreadSummary, Map<Id, Projection>>;
-  externalKeys: WeakMap<NavigationThreadSummary, Map<Id | "summary", symbol>>;
+  externalKeys: WeakMap<NavigationThreadSummary, Map<Id, symbol>>;
 };
 // Only raw lookup tables are intrinsic to the immutable index. A caller
 // must still acquire that exact index through its authorized inventory.
@@ -391,12 +395,8 @@ export async function describeThread(owner: AuthorizedInventory, request: Descri
     }
   }
   if (owner.queue) {
-    const queue = queueProjection(owner, thread, request.thread, snapshot.seq, signal);
+    const queue = queueProjection(owner, thread, request.thread.threadId, true, snapshot.seq, signal, "manifest");
     header.manifest.set(Id.THREAD_QUEUE, { count: queue.length, rev: queue.revision });
-    // A newer manifest invalidates a pending continuation even when the
-    // navigation index didn't change. Do not retain a queue for header-only readers.
-    const pending = observationFor(owner, index).externalKeys.get(thread)?.get("summary");
-    if (pending && readRetainedProjection(pending)) retainProjection(pending, queue);
   }
   const result = { thread: request.thread, header, snapshot };
   owner.authorizeDetail?.();
@@ -416,21 +416,64 @@ export function queueRow(entry: ThreadQueuedTurnSummary) {
   return { ...fields, options: options.value, revision: digest.subarray(0, 16) };
 }
 
-function queueProjection(owner: AuthorizedInventory, thread: NavigationThreadSummary, key: ThreadKey,
-  seq: bigint, signal: AbortSignal) {
-  const rows = new BoundedRows();
-  const anchors = new Map<string, number>();
-  for (const entry of owner.queue?.(thread) ?? thread.queuedTurns ?? []) {
-    signal.throwIfAborted();
-    const { queueEntryId } = entry;
-    anchors.set(queueEntryId, rows.values.length);
-    rows.add(encodeValue(collections[Id.THREAD_QUEUE].item, queueRow(entry)));
+// The live index establishes current membership, not FIFO lifetime. Only
+// handles live here. The process-wide projection LRU owns the row backing.
+const queueHandles = new WeakMap<AuthorizedInventory, Map<string, { slot: symbol; generation?: symbol }>>();
+
+function queueProjection(owner: AuthorizedInventory, thread: NavigationThreadSummary, threadId: string, summary: boolean,
+  seq: bigint, signal: AbortSignal, read: "manifest" | "initial" | "cursor") {
+  const service = owner.sidebar?.service ?? ownerNavigation;
+  const context = owner.sidebar?.context ?? localSidebarContext("local");
+  const ref = { backend: thread.source, threadId };
+  const access = {
+    ...context, signal,
+    current: () => {
+      owner.authorizeNavigation?.();
+      owner.authorizeDetail?.();
+      owner.authorizeSelection?.();
+      return { detail: context.current().navigation, git: owner.gitAllowed?.() ?? true };
+    },
+  };
+  const { git } = service.authorizeDetail(access);
+  let handles = queueHandles.get(owner);
+  if (!handles) queueHandles.set(owner, handles = new Map());
+  const key = JSON.stringify([ref.backend, ref.threadId, summary, git]);
+  const previous = handles.get(key);
+  const generation = owner.queueGeneration?.(ref);
+  if (read === "cursor") {
+    const retained = previous && previous.generation === generation && readRetainedProjection(previous.slot);
+    if (!retained) throw Object.assign(new Error("Queue snapshot expired"), { code: WireErrorCode.ERR_CURSOR_EXPIRED });
+    return { ...retained, seq };
   }
-  const mode = owner.queueMode?.(thread);
-  const metadata = queueMetadata.parse(defined({ queuedExecutionMode: mode?.mode, queuedNativeMode: mode?.nativeMode }), "encode", []);
-  return projectCollection(rows.values, seq, anchors, {
-    scope: tuple(Id.THREAD_QUEUE, tuple(tuple(key.threadId, key.backend), "summary")), metadata: metadata.wire,
+  const result = service.queue(access, ref, {
+    entries: () => owner.queue?.(thread) ?? thread.queuedTurns ?? [],
+    mode: () => summary ? owner.queueMode?.(thread) : undefined,
+  }, (entries, mode) => {
+    const anchors = summary ? new Map<string, number>() : undefined;
+    function* rows() {
+      for (const entry of entries) {
+        signal.throwIfAborted();
+        if (anchors) {
+          const row = queueRow(entry);
+          anchors.set(row.queueEntryId, anchors.size);
+          yield encodeValue(collections[Id.THREAD_QUEUE].item, row);
+        } else {
+          yield tuple(entry.queueEntryId, entry.origin, entry.displayText, entry.createdAt);
+        }
+      }
+    }
+    return projectCollection(rows(), seq, anchors, summary ? {
+      scope: tuple(Id.THREAD_QUEUE, tuple(tuple(ref.threadId, ref.backend), "summary")),
+      metadata: queueMetadata.parse(defined(mode), "encode", []).wire,
+    } : undefined, "queue");
   });
+  if (read !== "manifest" || previous && readRetainedProjection(previous.slot)) {
+    const slot = previous?.slot ?? Symbol();
+    retainProjection(slot, result);
+    handles.set(key, { slot, generation });
+    if (handles.size > 256) handles.delete(handles.keys().next().value!);
+  }
+  return { ...result };
 }
 
 function defined(values: object): Record<string, unknown> {
@@ -617,8 +660,10 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   // fresh observation on every initial read. Continuations use its snapshot;
   // the service authenticates the cursor against its revision before paging.
   const retained = detailCollections[id as keyof typeof detailCollections];
-  if (id === Id.THREAD_QUEUE) owner.authorizeDetail?.();
-  const external = id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.THREAD_QUEUE || id === Id.SCHEDULED_ACTIONS
+  if (id === Id.THREAD_QUEUE) {
+    return queueProjection(owner, thread, key, !!summary, seq, signal, request.cursor ? "cursor" : "initial");
+  }
+  const external = id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.SCHEDULED_ACTIONS
     || retained !== undefined && owner.detailPage !== undefined;
   if (external) {
     let keys = observation.externalKeys.get(thread);
@@ -626,15 +671,14 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
       keys = new Map();
       observation.externalKeys.set(thread, keys);
     }
-    const variant = summary ? "summary" : id;
-    const cacheKey = keys.get(variant) ?? Symbol();
-    keys.set(variant, cacheKey);
+    const cacheKey = keys.get(id) ?? Symbol();
+    keys.set(id, cacheKey);
     if (request.cursor) {
       const snapshot = readRetainedProjection(cacheKey);
       if (!snapshot) throw Object.assign(new Error("Collection snapshot expired"), { code: WireErrorCode.ERR_CURSOR_EXPIRED });
       return { ...snapshot, seq };
     }
-    const snapshot = summary ? queueProjection(owner, thread, summary, seq, signal) : retained && owner.detailPage
+    const snapshot = retained && owner.detailPage
       ? await projectRetainedDetail(owner.detailPage, thread, retained, seq, signal)
       : await projectScoped(owner, thread, id, seq, observation, index, signal);
     signal.throwIfAborted();
@@ -706,11 +750,6 @@ async function projectScoped(owner: AuthorizedInventory, thread: NavigationThrea
         return projectWorkspaceGitSummary(git, { dirId: directory?.key ?? link.id, path: link.path,
           gitFlags: 0, gitRev: revision(Buffer.from(JSON.stringify(git))).subarray(0, 16) });
       }), seq);
-    }
-    case Id.THREAD_QUEUE: {
-      const rows = new BoundedRows();
-      for (const q of owner.queue?.(thread) ?? thread.queuedTurns ?? []) rows.add(tuple(q.queueEntryId, q.origin, q.displayText, q.createdAt));
-      return projectCollection(rows.values, seq);
     }
     case Id.THREAD_PRS:
       return projectCollection((thread.prs ?? []).map(p => tuple(p.org, p.repo, p.number, p.title)), seq);

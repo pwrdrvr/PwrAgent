@@ -1,5 +1,5 @@
-import type { DetailOptions } from "@pwragent/owner-core/owner-capabilities";
-import { admittedDetails } from "./detail-admission";
+import type { DetailContext, DetailOptions, OwnerNavigationService } from "@pwragent/owner-core/owner-capabilities";
+import { admittedDetails, admittedQueues } from "./detail-admission";
 import { readCodexEnvironmentActionRuns } from "@pwragent/shared/codex-environment-action-runs";
 import { findPrimaryThreadLinkedDirectory } from "@pwragent/shared/navigation-state";
 import { createHash } from "node:crypto";
@@ -15,6 +15,7 @@ import type {
   NavigationSelectedDetailRequest,
   NavigationSelectedDetailResponse,
   NavigationWorkspaceDirectory,
+  ThreadQueuedTurnSummary,
   ThreadActiveSubAgent,
   ThreadSubAgentSummary,
 } from "@pwragent/shared/contracts/navigation";
@@ -259,6 +260,36 @@ function boundActiveSubAgents(cards: readonly ThreadSubAgentSummary[], maxBytes:
   return { rows, addedBytes, incomplete, moreInPanel };
 }
 
+type QueueMode = Pick<NavigationQueueProjection, "queuedExecutionMode" | "queuedNativeMode">;
+type QueueSnapshot = {
+  generation?: symbol;
+  revision: string;
+  rows: { entry: ThreadQueuedTurnSummary; bytes: number }[];
+  mode: QueueMode;
+  bytes: number;
+};
+
+const queueBudget = 8 * 1024 * 1024;
+
+function queueSnapshot(ref: NavigationIdentity, entries: Iterable<ThreadQueuedTurnSummary>, mode: QueueMode,
+  generation?: symbol, signal?: AbortSignal): QueueSnapshot {
+  const hash = createHash("sha256").update(JSON.stringify([ref.backend, ref.threadId]));
+  const rows: QueueSnapshot["rows"] = [];
+  let bytes = 0;
+  for (const entry of entries) {
+    signal?.throwIfAborted();
+    const encoded = JSON.stringify(entry);
+    const size = Buffer.byteLength(encoded);
+    bytes += size;
+    if (bytes > queueBudget) {
+      throw new NavigationQueryError("navigation_busy", "Queue projection exceeds its 8 MiB admission budget.");
+    }
+    hash.update(encoded).update("\n");
+    rows.push({ entry, bytes: size });
+  }
+  return { generation, rows, mode, bytes, revision: hash.update(JSON.stringify(mode)).digest("base64url") };
+}
+
 type QueueCursor = {
   offset: number;
   revision: string;
@@ -310,7 +341,7 @@ export type NavigationDetailRegistry = Pick<
   | "readNavigationThreadLink"
   | "readSelectedWorkspaceGitStatus"
   | "resolveThread"
-> & Partial<Pick<DesktopBackendRegistry, "resolveNativeSubAgentsForThread">>;
+> & Partial<Pick<DesktopBackendRegistry, "resolveNativeSubAgentsForThread" | "queueGeneration">>;
 
 type ActionHistorySnapshot = {
   version: string;
@@ -956,8 +987,24 @@ export class NavigationDetailService {
     };
   }
 
+  private readonly queuePages = new Map<string, QueueSnapshot>();
+  private retainedQueueBytes = 0;
+
+  private retainQueue(key: string, snapshot: QueueSnapshot) {
+    this.retainedQueueBytes -= this.queuePages.get(key)?.bytes ?? 0;
+    this.queuePages.delete(key);
+    while (this.queuePages.size >= 64 || this.retainedQueueBytes + snapshot.bytes > queueBudget) {
+      const [first, evicted] = this.queuePages.entries().next().value!;
+      this.queuePages.delete(first);
+      this.retainedQueueBytes -= evicted.bytes;
+    }
+    this.queuePages.set(key, snapshot);
+    this.retainedQueueBytes += snapshot.bytes;
+  }
+
   readQueueProjection(
     request: NavigationQueueProjectionRequest,
+    access?: { service: OwnerNavigationService; context: DetailContext; connectionId?: number },
   ): NavigationQueueProjection {
     if (request.protocol !== NAVIGATION_QUERY_PROTOCOL_VERSION) {
       throw new NavigationQueryError(
@@ -967,42 +1014,47 @@ export class NavigationDetailService {
     }
     const cursor = request.cursor ? decodeQueueCursor(request.cursor) : undefined;
     const requestedOffset = cursor?.offset ?? 0;
-    // Hash one compact summary at a time and capture only the requested page
-    // slice with its already-measured UTF-8 byte lengths (single O(N) pass,
-    // avoiding both a second iteration and O(k²) per-entry re-serialization).
-    const hash = createHash("sha256");
-    let entryCount = 0;
-    let projectionBytes = 0;
-    const pageSlice: Array<{ entry: ReturnType<NavigationDetailRegistry["iterateQueuedTurnSummaries"]> extends Iterable<infer E> ? E : never; bytes: number }> = [];
-    for (const entry of this.registry.iterateQueuedTurnSummaries(request.ref)) {
-      const encoded = JSON.stringify(entry);
-      const entryBytes = Buffer.byteLength(encoded, "utf8");
-      projectionBytes += entryBytes;
-      if (projectionBytes > 8 * 1024 * 1024) {
-        throw new NavigationQueryError("navigation_busy", "Queue projection exceeds its 8 MiB admission budget.");
-      }
-      hash.update(encoded).update("\n");
-      if (entryCount >= requestedOffset && pageSlice.length < 100) {
-        pageSlice.push({ entry, bytes: entryBytes });
-      }
-      entryCount += 1;
+    const ref = { backend: request.ref.backend, threadId: request.ref.threadId };
+    const grants = access?.service.authorizeDetail(access.context);
+    const key = JSON.stringify([ref.backend, ref.threadId, access?.context.principal, access?.connectionId, grants?.git]);
+    const generation = this.registry.queueGeneration?.(ref);
+    const retained = cursor && generation !== undefined ? this.queuePages.get(key) : undefined;
+    if (cursor && generation !== undefined && (!retained || retained.generation !== generation)) {
+      throw new NavigationQueryError("navigation_cursor_expired", "Queue changed while paging or snapshot expired.");
     }
-    const queuedAccess = this.registry.getQueuedExecutionModeForThread(request.ref);
-    const queuedExecutionMode = queuedAccess?.mode;
-    const queuedNativeMode = queuedAccess?.nativeMode;
-    const queueRevision = hash.update(JSON.stringify({ queuedExecutionMode, queuedNativeMode })).digest("base64url");
+    const source = this.registry;
+    const capture = (entries: Iterable<ThreadQueuedTurnSummary>, mode: QueueMode) =>
+      queueSnapshot(ref, entries, mode, generation, access?.context.signal);
+    const load = () => {
+      if (access) return access.service.queue(access.context, ref, {
+        entries: query => source.iterateQueuedTurnSummaries(query),
+        mode: query => source.getQueuedExecutionModeForThread(query),
+      }, capture);
+      const mode = source.getQueuedExecutionModeForThread(ref);
+      return capture(source.iterateQueuedTurnSummaries(ref), { queuedExecutionMode: mode?.mode, queuedNativeMode: mode?.nativeMode });
+    };
+    const snapshot = retained ?? load();
+    const { rows, revision: queueRevision, mode } = snapshot;
+    const entryCount = rows.length;
     if (!request.cursor && request.knownRevision === queueRevision) {
-      return {
+      const unchanged: NavigationQueueProjection = {
         protocol: NAVIGATION_QUERY_PROTOCOL_VERSION,
-        ref: request.ref,
+        ref,
         revision: queueRevision,
         readiness: "ready",
         complete: true,
         entries: [],
         unchanged: true,
       };
+      const size = responseBytes(unchanged);
+      if (size > NAVIGATION_QUERY_MAX_RESULT_BYTES) throw new NavigationQueryError("navigation_item_too_large", "Queue exceeds its result budget.");
+      admittedQueues.set(unchanged, size);
+      return unchanged;
     }
-    if (cursor && cursor.revision !== queueRevision) {
+    // Preserve the content revision across sessions, but never continue
+    // another authorized reader's observation.
+    const cursorRevision = createHash("sha256").update(key).update(queueRevision).digest("base64url");
+    if (cursor && cursor.revision !== cursorRevision) {
       throw new NavigationQueryError(
         "navigation_cursor_expired",
         "Queue changed while paging; restart from its current revision.",
@@ -1017,22 +1069,22 @@ export class NavigationDetailService {
     }
     const response: NavigationQueueProjection = {
       protocol: NAVIGATION_QUERY_PROTOCOL_VERSION,
-      ref: request.ref,
+      ref,
       revision: queueRevision,
       readiness: "ready",
       complete: false,
       entries: [],
-      ...(queuedExecutionMode ? { queuedExecutionMode } : {}),
-      ...(queuedNativeMode !== undefined ? { queuedNativeMode } : {}),
+      ...mode,
     };
     const envelopeBytes = responseBytes(response);
     let entriesBytes = 0;
     let nextOffset = offset;
-    for (let taken = 1; taken <= pageSlice.length; taken += 1) {
-      const item = pageSlice[taken - 1]!;
+    let admitted = envelopeBytes - 1;
+    for (let taken = 1; taken <= Math.min(100, entryCount - offset); taken += 1) {
+      const item = rows[offset + taken - 1]!;
       const next = offset + taken;
       const complete = next >= entryCount;
-      const nextCursor = complete ? undefined : encodeQueueCursor({ offset: next, revision: queueRevision });
+      const nextCursor = complete ? undefined : encodeQueueCursor({ offset: next, revision: cursorRevision });
       entriesBytes += item.bytes + (taken > 1 ? 1 : 0);
       // Empty response starts with `"complete":false`; `true` is 1 byte shorter.
       const candidateBytes = envelopeBytes + entriesBytes - (complete ? 1 : 0)
@@ -1046,6 +1098,7 @@ export class NavigationDetailService {
         }
         break;
       }
+      admitted = candidateBytes;
       response.entries.push(item.entry);
       nextOffset = next;
     }
@@ -1053,9 +1106,12 @@ export class NavigationDetailService {
     if (!response.complete) {
       response.nextCursor = encodeQueueCursor({
         offset: nextOffset,
-        revision: queueRevision,
+        revision: cursorRevision,
       });
+      if (!retained && generation !== undefined) this.retainQueue(key, snapshot);
     }
+    if (admitted > NAVIGATION_QUERY_MAX_RESULT_BYTES) throw new NavigationQueryError("navigation_item_too_large", "Queue exceeds its result budget.");
+    admittedQueues.set(response, admitted);
     return response;
   }
 }

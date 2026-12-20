@@ -41,7 +41,7 @@ export class Pwf3CollectionService {
   constructor(private readonly codec: CollectionCodec, private readonly cache: NavigationBaselineLruCache) {}
 
   read(peer: string, request: CollectionRead, sources: CollectionSources, encodedPage?: (bytes: Uint8Array) => void,
-    rpcEnvelope = false): Pwf3IpcResult<CollectionResponse> {
+    rpcEnvelope = false, projection?: number): Pwf3IpcResult<CollectionResponse> {
     const { collection_id, scope_params, cursor, anchor_id, known_rev, known_baseline, page_limit = 50 } = request;
     if (!Object.values(Pwf3CollectionId).includes(collection_id)
       || !Number.isInteger(page_limit) || page_limit < 1 || page_limit > 200
@@ -51,7 +51,10 @@ export class Pwf3CollectionService {
     }
     let scope: Uint8Array;
     try {
-      scope = this.codec.encode([peer, collection_id, scope_params]);
+      // A replacement session may have the same principal and content.
+      // Bind its continuation to the authenticated projection as well.
+      scope = this.codec.encode(projection === undefined ? [peer, collection_id, scope_params]
+        : [peer, collection_id, scope_params, projection]);
     } catch {
       return failure(WireErrorCode.ERR_INVALID_REQUEST);
     }

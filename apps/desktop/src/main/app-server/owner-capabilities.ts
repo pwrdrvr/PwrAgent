@@ -43,6 +43,9 @@ export function localEngine(owner: string, host: OwnerCapabilitiesHost, source?:
       if (!source) throw new Error("Missing local sidebar source");
       return host.navigation.sidebar(localSidebarContext(owner, options?.signal, options?.deadlineAt), request, source);
     },
+    queue: async (request, options) => getDesktopNavigationDetailService().readQueueProjection(request, {
+      service: host.navigation, context: localDetailContext(owner, options?.signal, options?.deadlineAt),
+    }),
     selectedDetail: (request, options) => host.navigation.selectedDetail(
       localDetailContext(owner, options?.signal, options?.deadlineAt), request,
       { read: (query, demand) => getDesktopNavigationDetailService().readSelectedDetail(query, demand) },

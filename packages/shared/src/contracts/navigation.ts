@@ -3681,6 +3681,8 @@ export type NavigationQueueProjectionRequest = {
 };
 
 export type NavigationQueueProjection = {
+  /** Owner bytes admitted by main, attached only at the window IPC boundary. */
+  codecBytes?: number;
   protocol: typeof NAVIGATION_QUERY_PROTOCOL_VERSION;
   ref: NavigationIdentity;
   revision: string;

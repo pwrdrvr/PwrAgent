@@ -1,7 +1,7 @@
 import { FederationCoordinator } from "./federation-coordinator";
 import { LegacyV2Engine } from "./legacy-thread-engine";
 import { Pwf3Engine } from "./pwf3-thread-engine";
-import { admittedDetails, detailReadKey } from "../app-server/detail-admission";
+import { admittedDetails, admittedQueues, detailReadKey, queueReadKey } from "../app-server/detail-admission";
 import { NAVIGATION_REMOTE_OWNER_MAX_BYTES } from "@pwragent/shared/navigation-remote-owner";
 import { localDetailContext, localEngine, localSidebarContext, ownerCapabilities } from "../app-server/owner-capabilities";
 import { dispatchReviewedTodoStart } from "./pwf3-todo-start";
@@ -9,7 +9,6 @@ import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import type { RunThreadTodoActionRequest } from "@pwragent/shared/contracts/thread-todos";
 import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
 import type { DescribeRequest } from "../../shared/pwf3-navigation";
-import { Pwf3DesktopNavigation } from "./pwf3-desktop-navigation";
 import { dial as dialPwf3, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
 import { PWF3_VERSION, Pwf3CoreFeature, Pwf3GrantScope, WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
@@ -453,7 +452,6 @@ import {
   type NavigationLaunchpadConfigResponse,
   type NavigationSelectedDetailRequest,
   type NavigationSelectedDetailResponse,
-  NAVIGATION_QUERY_MAX_RESULT_BYTES,
   type NavigationSnapshot,
   type NavigationSnapshotTransportResponse,
   type NavigationThreadSummary,
@@ -5105,11 +5103,6 @@ export class DesktopFederationRuntime {
     return this.application?.navigation(target.instanceId) ?? this.application?.reader(target.instanceId);
   }
 
-  private desktopNavigation(target: FederationRemoteTarget, options?: FederationRpcRequestOptions) {
-    const reader = this.nativeReader(target);
-    return reader && new Pwf3DesktopNavigation(reader, target.instanceId, options);
-  }
-
   private missingNativeReader(target: FederationRemoteTarget) {
     const code = this.listVisiblePeers().some(peer => peer.instanceId === target.instanceId && peer.status === "connected")
       ? WireErrorCode.ERR_UPGRADE_REQUIRED : WireErrorCode.ERR_PEER_OFFLINE;
@@ -5306,12 +5299,8 @@ export class DesktopFederationRuntime {
     }
   }
 
-  async remoteNavigationSelectedDetail(
-    target: FederationRemoteTarget,
-    request: NavigationSelectedDetailRequest,
-    rpcOptions?: FederationRpcRequestOptions,
-  ): Promise<NavigationSelectedDetailResponse> {
-    const engine = FederationCoordinator.remote({
+  private navigationEngine(target: FederationRemoteTarget) {
+    return FederationCoordinator.remote({
       native: () => {
         const navigation = this.nativeReader(target);
         return navigation && new Pwf3Engine({ navigation, peer: target.instanceId });
@@ -5321,6 +5310,14 @@ export class DesktopFederationRuntime {
         return new LegacyV2Engine(this.rpcFor(target));
       },
     });
+  }
+
+  async remoteNavigationSelectedDetail(
+    target: FederationRemoteTarget,
+    request: NavigationSelectedDetailRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<NavigationSelectedDetailResponse> {
+    const engine = this.navigationEngine(target);
     let response: NavigationSelectedDetailResponse;
     try {
       response = await engine.selectedDetail(request, rpcOptions);
@@ -5361,28 +5358,18 @@ export class DesktopFederationRuntime {
     request: NavigationQueueProjectionRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationQueueProjection> {
-    const native = this.desktopNavigation(target, rpcOptions);
-    if (!native) {
-      this.assertRemoteNavigationQueryProtocol(target);
-    }
-    const backend = native ? undefined : this.remoteBackend(target);
-    if (!native && !backend?.getNavigationQueueProjection) throw this.navigationUpgradeRequired(target.instanceId);
-    const { federationTarget: _federationTarget, ...ownerRequest } = request;
-    const ownerRef = {
-      backend: ownerRequest.ref.backend,
-      threadId: ownerRequest.ref.threadId,
-    };
+    const engine = this.navigationEngine(target);
     try {
-      const response = native
-        ? await native.queue({ ...ownerRequest, ref: ownerRef })
-        : await backend!.getNavigationQueueProjection!({ ...ownerRequest, ref: ownerRef }, rpcOptions);
-      if (Buffer.byteLength(JSON.stringify(response), "utf8") > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
-        throw new NavigationQueryError("navigation_item_too_large", "Navigation page exceeds its result budget.");
+      const page = await engine.queue(request, rpcOptions);
+      rpcOptions?.signal?.throwIfAborted();
+      const ownerInstanceId = target.instanceId;
+      if (Buffer.byteLength(JSON.stringify({ ownerInstanceId })) > NAVIGATION_REMOTE_OWNER_MAX_BYTES) {
+        throw new NavigationQueryError("navigation_item_too_large", "Navigation stamp exceeds its result budget.");
       }
-      return {
-        ...response,
-        ref: { ...response.ref, ownerInstanceId: target.instanceId },
-      };
+      const stamped = { ...page, ref: { ...page.ref, ownerInstanceId } };
+      const bytes = admittedQueues.get(page);
+      if (bytes !== undefined) admittedQueues.set(stamped, bytes);
+      return stamped;
     } catch (error) {
       if (hasFederationErrorCode(error, "method_not_found")) {
         throw this.navigationUpgradeRequired(target.instanceId);
@@ -11341,13 +11328,20 @@ function localBackendOperations(
       return result;
     },
     async getNavigationQueueProjection(request, rpcOptions) {
-      return withFederationNavigationConsumer(rpcOptions, (consumerId, scopeKey) =>
-        getDesktopNavigationQueryPool().readExact({ kind: "queue", consumerId, scopeKey, ref: request.ref,
-          identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
-          operation: JSON.stringify([request.knownRevision ?? null, request.cursor ?? null]),
+      const access = rpcOptions?.detailContext;
+      const service = ownerCapabilities(getDesktopBackendRegistry()).navigation;
+      const context = access ?? localDetailContext("local", rpcOptions?.signal, rpcOptions?.deadlineAt);
+      const { git } = service.authorizeDetail(context);
+      const result = await withFederationNavigationConsumer(rpcOptions, (consumerId, scopeKey) =>
+        getDesktopNavigationQueryPool().readExact({ kind: "queue", consumerId, scopeKey,
+          ...queueReadKey(request, access?.connectionId, git),
           deadlineAt: rpcOptions?.deadlineAt ?? request.deadlineAt,
-          load: async () => getDesktopNavigationDetailService().readQueueProjection(request),
+          load: async ({ signal, deadlineAt }) => getDesktopNavigationDetailService().readQueueProjection(
+            request, { service, context: { ...context, signal, deadlineAt }, connectionId: access?.connectionId },
+          ),
         }));
+      service.authorizeDetail(context);
+      return result;
     },
     async getProjectPage(request, rpcOptions) {
       const threads = await getDesktopBackendRegistry().listThreadSearchCandidates({

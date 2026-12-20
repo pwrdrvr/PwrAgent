@@ -1,4 +1,4 @@
-import type { NavigationQueryPage, NavigationQueryRequest, NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
+import type { NavigationQueueProjection, ThreadQueuedTurnSummary, NavigationQueryPage, NavigationQueryRequest, NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import { projectNavigationQuery, type NavigationQueryIndex, type NavigationQueryMaterialization } from "./navigation-query-projection";
 import type { RenameThreadRequest, RenameThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadAuthority } from "./thread-origin";
@@ -42,6 +42,11 @@ export interface SidebarContext extends OwnerContext {
 
 export interface DetailContext extends OwnerContext {
   readonly current: () => { detail: boolean; git: boolean };
+}
+
+export interface QueueSource {
+  entries(ref: Thread): Iterable<ThreadQueuedTurnSummary>;
+  mode(ref: Thread): { mode?: NavigationQueueProjection["queuedExecutionMode"]; nativeMode?: string } | undefined;
 }
 
 export type DetailOptions = {
@@ -113,6 +118,22 @@ export class OwnerNavigationService {
       throw new OwnerOperationError("denied", "Selected detail is not permitted");
     }
     return grants;
+  }
+
+  // Capture one synchronous FIFO and its dispatch mode. The projection owns
+  // paging and byte admission, never a second observation of the registry.
+  queue<T>(context: DetailContext, thread: Thread, source: QueueSource,
+    project: (entries: Iterable<ThreadQueuedTurnSummary>,
+      mode: Pick<NavigationQueueProjection, "queuedExecutionMode" | "queuedNativeMode">) => T): T {
+    this.authorizeDetail(context);
+    const ref = { backend: thread.backend, threadId: thread.threadId };
+    const mode = source.mode(ref);
+    const result = project(source.entries(ref), {
+      ...(mode?.mode && { queuedExecutionMode: mode.mode }),
+      ...(mode?.nativeMode !== undefined && { queuedNativeMode: mode.nativeMode }),
+    });
+    this.authorizeDetail(context);
+    return result;
   }
 
   async selectedDetail(context: DetailContext, request: NavigationSelectedDetailRequest,

@@ -164,6 +164,7 @@ export function navigationSelectedDetailBudgetBytes(detail: NavigationSelectedDe
  * owner's reply.
  */
 export function navigationQueueProjectionBudgetBytes(queue: NavigationQueueProjection): number {
+  if (queue.codecBytes !== undefined) return queue.codecBytes;
   if (!queue.ref.ownerInstanceId) return jsonBytes(queue);
   const { ownerInstanceId: _ownerInstanceId, ...ownerRef } = queue.ref;
   return jsonBytes({ ...queue, ref: ownerRef });

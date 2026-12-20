@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { RenameThread } from "@pwragent/owner-core/owner-capabilities";
 import type { Dispatch, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
-import type { FederationNavigationPageRequest, NavigationSelectedDetailRequest } from "@pwragent/shared/contracts/navigation";
+import type { NavigationQueueProjectionRequest, FederationNavigationPageRequest, NavigationSelectedDetailRequest } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { Pwf3DesktopNavigation, type Reader } from "./pwf3-desktop-navigation";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
@@ -17,6 +17,17 @@ export class Pwf3Engine implements FederationProtocolEngine {
     const { peer, navigation } = this.client;
     if (!navigation || !peer) throw Object.assign(new Error("Sidebar unavailable"), { code: WireErrorCode.ERR_UPGRADE_REQUIRED });
     return new Pwf3DesktopNavigation(navigation, peer, options).page({ ...request, pageSize: request.pageSize ?? this.defaultPageSize });
+  }
+
+  async queue(request: NavigationQueueProjectionRequest, options?: FederationRpcRequestOptions) {
+    const { peer, navigation } = this.client;
+    if (!navigation || !peer) throw Object.assign(new Error("Queue unavailable"), { code: WireErrorCode.ERR_UPGRADE_REQUIRED });
+    const deadlineAt = request.deadlineAt === undefined ? options?.deadlineAt
+      : Math.min(request.deadlineAt, options?.deadlineAt ?? Infinity);
+    if (deadlineAt !== undefined && (!Number.isFinite(deadlineAt) || deadlineAt <= Date.now())) {
+      throw Object.assign(new Error("Queue deadline expired"), { code: WireErrorCode.ERR_DEADLINE_EXCEEDED });
+    }
+    return new Pwf3DesktopNavigation(navigation, peer, { ...options, deadlineAt }).queue(request);
   }
 
   async selectedDetail(request: NavigationSelectedDetailRequest, options?: FederationRpcRequestOptions) {

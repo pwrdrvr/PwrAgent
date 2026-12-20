@@ -215,10 +215,17 @@ it.each([false, true])("reads the owner through native IPC (gateway %s)", async 
   const selected = await client.selected(request);
   expect(selected.thread).toMatchObject({ title: "codex", model: "codex-model" });
   expect(await client.selected({ ...request, knownRevision: selected.revision })).toMatchObject({ unchanged: true });
+  const publish = vi.spyOn(LiveCollections.prototype, "publish");
+  const invalidate = vi.spyOn(getDesktopNavigationQueryPool(), "invalidateExactOwner");
+  const frames = vi.spyOn(Session.prototype, "send");
   const projected = await client.queue(request);
+  expect(await client.queue(request)).toEqual(projected);
   expect(projected.entries).toEqual(queue.mock.results.at(-1)?.value);
   expect(projected.revision).toBe(Buffer.from(actual.header.manifest.get(Id.THREAD_QUEUE)!.rev).toString("base64url"));
   expect(await client.queue({ ...request, knownRevision: projected.revision })).toMatchObject({ unchanged: true });
+  expect(frames.mock.calls.some(([frame]) => frame.lane === 3)).toBe(false);
+  expect(publish).not.toHaveBeenCalled();
+  expect(invalidate).not.toHaveBeenCalled();
   expect(snapshotPwf3Telemetry().emissions["federation.envelope"] ?? 0).toBe(0);
 });
 
@@ -1037,4 +1044,143 @@ it("reads stack layers once with the admitted owner signal", async () => {
   });
   expect(stackLayers).toHaveBeenCalledExactlyOnceWith(ref, expect.any(AbortSignal));
   expect(result.collectionPage?.values.stackLayers).toEqual([layer]);
+});
+
+function queueRows(count: number, displayText = "later") {
+  return Array.from({ length: count }, (_, position) => ({
+    queueEntryId: String(position), createdAt: 42, origin: "manual" as const, position, displayText,
+  }));
+}
+
+it("delivers an admitted queue page through routed IPC and the complete FIFO viewer", async () => {
+  const { desktop, target } = await desktopWindow(true);
+  const { readCompleteNavigationQueue } = await import("../../renderer/src/lib/navigation-queue-projection");
+  const entries = queueRows(100, '"'.repeat(2000) + "界".repeat(40)).map(row => ({ ...row, holdReason: "x".repeat(370) }));
+  queue.mockClear().mockReturnValue(entries);
+  const frames = vi.spyOn(Session.prototype, "send");
+  const stringify = vi.spyOn(JSON, "stringify");
+  const result = await readCompleteNavigationQueue({
+    owner: { ...selectedRequest.ref, target }, isCancelled: () => false,
+    read: async request => structuredClone(await desktop.getNavigationQueueProjection(request, "fifo")),
+  });
+  const passes = stringify.mock.calls.filter(([value]) => value?.entries?.[0]?.queueEntryId === "0");
+  stringify.mockRestore();
+  expect(passes).toHaveLength(0);
+  const replies = frames.mock.calls.map(([frame]) => frame).filter(frame => frame.lane === 2 && frame.frameType === 2);
+  expect(replies).toHaveLength(2);
+  const bytes = replies[0].payload.subarray(2);
+  expect(bytes.length).toBeGreaterThan(240 * 1024);
+  expect(Buffer.from(replies[1].payload.subarray(2)).equals(bytes)).toBe(true);
+  expect(Buffer.byteLength(JSON.stringify(result))).toBeGreaterThan(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+  expect(result).toMatchObject({ codecBytes: bytes.length, entries });
+  expect(queue).toHaveBeenCalledOnce();
+});
+
+it("requires queue detail at the receiving hop before accessing owner rows", async () => {
+  const { read, owner } = await topology(true);
+  queue.mockClear();
+  owner.hop.grants = ["thread_navigation"];
+  await expect(read(summary)).resolves.toMatchObject({ ok: false, error: { code: E.ERR_SCOPE_DENIED } });
+  expect(queue).not.toHaveBeenCalled();
+});
+
+it("shares matching native queue reads across independent requests without pooling revisions", async () => {
+  const { read } = await topology(false);
+  queue.mockClear().mockReturnValue(queueRows(201));
+  const publish = vi.spyOn(LiveCollections.prototype, "publish");
+  const query = { ...summary, page_limit: 100 };
+  const pages = await Promise.all([read(query), read(query), read({ ...query, known_rev: Buffer.alloc(32) })]);
+  expect(pages.every(p => p.ok && p.value.kind === "Page")).toBe(true);
+  expect(queue).toHaveBeenCalledTimes(2);
+  expect(publish).not.toHaveBeenCalled();
+});
+
+it("visits each row once for eight independent routed queue sweeps", async () => {
+  const { reader } = await topology(true);
+  const clients = Array.from({ length: 8 }, () => new Pwf3DesktopNavigation(reader, "owner"));
+  const entries = queueRows(205);
+  let visits = 0;
+  queue.mockClear().mockImplementation(function* () {
+    for (const entry of entries) {
+      visits++;
+      yield entry;
+    }
+  });
+  index.mockClear();
+  const codec = await import("@pwragent/federation/pwf3/cbor");
+  const encode = vi.spyOn(codec, "encodePageRow");
+  const publish = vi.spyOn(LiveCollections.prototype, "publish");
+  await Promise.all(clients.map(async client => {
+    const first = await client.queue(selectedRequest);
+    const next = await client.queue({ ...selectedRequest, cursor: first.nextCursor });
+    const last = await client.queue({ ...selectedRequest, cursor: next.nextCursor });
+    expect([...first.entries, ...next.entries, ...last.entries]).toEqual(entries);
+  }));
+  expect(queue).toHaveBeenCalledOnce();
+  expect(encode).toHaveBeenCalledTimes(entries.length);
+  expect(visits).toBe(entries.length);
+  expect(index).toHaveBeenCalledTimes(3);
+  expect(publish).not.toHaveBeenCalled();
+});
+
+it("pages a queue exceeding the frame limit without losing an entry or restarting", async () => {
+  const { desktop, target } = await desktopWindow(false);
+  const { readCompleteNavigationQueue } = await import("../../renderer/src/lib/navigation-queue-projection");
+  const entries = queueRows(100, "界".repeat(1024));
+  queue.mockClear().mockReturnValue(entries);
+  const frames = vi.spyOn(Session.prototype, "send");
+  const sizes: number[] = [];
+  const result = await readCompleteNavigationQueue({
+    owner: { ...selectedRequest.ref, target }, isCancelled: () => false,
+    read: async request => {
+      const page = structuredClone(await desktop.getNavigationQueueProjection(request, "paged"));
+      sizes.push(page.codecBytes!);
+      return page;
+    },
+  });
+  const replies = frames.mock.calls.map(([frame]) => frame).filter(frame => frame.lane === 2 && frame.frameType === 2);
+  expect(sizes).toHaveLength(2);
+  expect(sizes).toEqual(replies.map(frame => frame.payload.length - 2));
+  expect(sizes[0]).toBeGreaterThan(248 * 1024);
+  expect(sizes[0]).toBeLessThan(256 * 1024);
+  expect(result.entries).toEqual(entries);
+  expect(queue).toHaveBeenCalledOnce();
+});
+
+it("fences native FIFO reads on grant withdrawal during the inventory await", async () => {
+  const { reader, owner } = await topology(true);
+  const current = await index();
+  const started = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<typeof current>();
+  index.mockImplementationOnce(() => { started.resolve(); return pending.promise; });
+  queue.mockClear();
+  const read = new Pwf3DesktopNavigation(reader, "owner").queue(selectedRequest);
+  await started.promise;
+  owner.hop.grants = ["thread_navigation"];
+  pending.resolve(current);
+  await expect(read).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(queue).not.toHaveBeenCalled();
+});
+
+it("pools local queue byte IPC and expires an earlier session's cursor on the same FIFO", async () => {
+  const snapshot = { directories: [], threads: [
+    { id: "same", source: "codex", title: "same", titleSource: "explicit", linkedDirectories: [], inbox: { inInbox: true } },
+  ] } as NavigationQueryIndex;
+  const load = vi.fn(() => queueRows(3));
+  const session = () => new LiveCollections({
+    index: async () => snapshot, peers: () => [], todos: async () => [], dependencies: async () => [], queue: load,
+  });
+  const read = async (owner: LiveCollections, cursor?: Uint8Array) => {
+    const bytes = encodeCbor(requestMap({ ...summary, page_limit: 1, cursor }));
+    const result = await readCollectionIpc(owner, getDesktopNavigationQueryPool(), bytes);
+    return result.ok ? decodeCollectionResponse(result.value) : result;
+  };
+  const first = session();
+  const next = session();
+  const [page, same] = await Promise.all([read(first), read(first), read(next)]);
+  expect(page).toEqual(same);
+  if (!page.ok || page.value.kind !== "Page" || !page.value.next_cursor) throw new Error("Missing cursor");
+  expect(await read(first, page.value.next_cursor)).toMatchObject({ ok: true });
+  expect(await read(next, page.value.next_cursor)).toMatchObject({ ok: false, error: { code: E.ERR_CURSOR_EXPIRED } });
+  expect(load).toHaveBeenCalledTimes(2);
 });
