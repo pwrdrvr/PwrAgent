@@ -265,7 +265,7 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
           <WorkflowBrowser desktopApi={props.desktopApi} request={props.desktopApi.workflow} threads={props.threads}
             setupTarget={workflowTarget?.setup} headSha={workflowTarget?.headSha} onOpenTurn={props.onOpenWorkflowTurn}
             directories={props.directories} prKey={workflowTarget?.prKey} project={workflowTarget?.project} onOpenPrompts={props.onOpenPrompts}
-            onOpenAgent={props.onOpenWorkflowAgent} />
+            onOpenFactory={props.onOpenFactory} onOpenAgent={props.onOpenWorkflowAgent} />
         </div>}
         <div className="automations-content" hidden={workflows} ref={contentRef}>
           <div className="automations-toolbar">
@@ -972,6 +972,7 @@ function AutomationTableHistory(props: {
         <ol className="automation-run-history">
           {runs.runs.map((run) => (
             <AutomationRunHistoryItem
+              openThread={props.desktopApi?.openThreadInMainWindow}
               key={run.id}
               desktopApi={props.desktopApi}
               expanded={runExpansion.isExpanded(run.id)}

@@ -64,10 +64,11 @@ function StepCost({ charge, request }: { charge: StepAccounting; request?: TaskR
   </div>;
 }
 
-export function WorkflowBrowser({ desktopApi, request, threads, directories, project, onOpenPrompts, onOpenAgent, onOpenTurn, prKey, headSha, setupTarget }: WorkflowProjects & {
+export function WorkflowBrowser({ desktopApi, request, threads, directories, project, onOpenPrompts, onOpenAgent, onOpenTurn, onOpenFactory, prKey, headSha, setupTarget }: WorkflowProjects & {
   setupTarget?: WorkflowSetupTarget;
   headSha?: string;
   onOpenTurn?: OpenTurn;
+  onOpenFactory?: (prKey: string) => void;
   prKey?: string;
   onOpenAgent?: (actor: NonNullable<WorkflowDesktopRequest["actor"]>) => void;
   request: Request; threads: NavigationThreadSummary[]; onOpenPrompts?: (section: "saved-prompts-stock" | "model-selectors") => void;
@@ -228,7 +229,7 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
     {catalog && !creating && !entry && <WorkflowCatalog key={agent?.value} catalog={catalog} canCopy={allowed}
       actor={agent?.actor} request={request} project={project} open={open} />}
     {catalog && !creating && entry && target && <WorkflowView catalog={catalog} allowed={allowed} key={entry.slug + ":" + entry.version + ":" + agent?.value + ":" + navigation}
-      prKey={prKey} headSha={headSha} onOpenTurn={onOpenTurn}
+      prKey={prKey} headSha={headSha} onOpenTurn={onOpenTurn} onOpenFactory={onOpenFactory}
       changeRun={id => open(active => active === target ? { ...target, runId: id } : active)}
       entry={entry} setDraftEntry={markDraft} actor={agent?.actor} agentName={agent?.label} target={target}
       projects={{ desktopApi, directories, project }} onOpenPrompts={onOpenPrompts}
@@ -238,9 +239,10 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
 }
 
 function WorkflowView({
-  catalog, entry, setDraftEntry, allowed, actor, agentName, request, generation, target, projects, published, onOpenPrompts, onOpenAgent, onOpenTurn, prKey, headSha, changeRun,
+  catalog, entry, setDraftEntry, allowed, actor, agentName, request, generation, target, projects, published, onOpenPrompts, onOpenAgent, onOpenTurn, onOpenFactory, prKey, headSha, changeRun,
 }: {
   onOpenTurn?: OpenTurn;
+  onOpenFactory?: (prKey: string) => void;
   prKey?: string;
   headSha?: string;
   allowed: boolean;
@@ -554,7 +556,7 @@ function WorkflowView({
         prompt: projects.desktopApi.factoryPrompt,
         authorize,
       }}>
-      <RunLinks run={run} headSha={run.prKey === prKey ? headSha : undefined} />
+      <RunLinks run={run} onOpenFactory={run.prKey === prKey ? undefined : onOpenFactory} headSha={run.prKey === prKey ? headSha : undefined} />
       {receipt?.retries?.map(child => <RunIdentity key={child.id} label={"Retry · " + child.status} id={child.id} />)}
       {run && <p>{run.source ?? "Unknown source"} · v{run.version} · Setup {run.setupRevision ?? "unavailable"} · {run.status}
         {" · "}{run.node} · {workflowCount(run.count, "step")}

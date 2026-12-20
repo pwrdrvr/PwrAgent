@@ -356,6 +356,7 @@ export function AutomationRunHistoryItem(props: {
   desktopApi?: DesktopApi;
   expanded: boolean;
   run: ReturnType<typeof useAutomationRuns>["runs"][number];
+  openThread?: DesktopApi["openThreadInMainWindow"];
   onToggle: () => void;
 }) {
   const artifact = useAutomationRunArtifact(
@@ -416,10 +417,10 @@ export function AutomationRunHistoryItem(props: {
           <span className="automation-run-history__time">{usageLine}</span>
         ) : null}
         <span className="automation-run-history__actions">
-          {props.run.backend && props.run.backendThreadId && props.desktopApi?.openThreadInMainWindow && (
+          {props.run.backend && props.run.backendThreadId && props.openThread && (
             <button className="context-list__action" type="button" onClick={() => {
               const { backend, backendThreadId, backendTurnId } = props.run;
-              if (backend && backendThreadId) void props.desktopApi?.openThreadInMainWindow?.({
+              if (backend && backendThreadId) void props.openThread?.({
                 backend, threadId: backendThreadId, turnId: backendTurnId,
               });
             }}>Open thread</button>
