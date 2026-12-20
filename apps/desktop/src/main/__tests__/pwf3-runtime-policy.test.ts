@@ -9,6 +9,7 @@ import { authorizeNative } from "@pwragent/federation/pwf3-transport/native-rpc"
 import { decodeWireError } from "@pwragent/federation/pwf3/codec";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
+import { bindApplication } from "../federation/pwf3-application";
 import { gatewayPin, nativeScopes, ProductionPolicy, trustedPeerPin } from "../federation/pwf3-production-policy";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 
@@ -22,27 +23,38 @@ function pair() {
 
 it.each([
   ["safeStorage", "current"], ["file-key", "current"],
+  ["file-key", "current uncompressed"], ["file-key", "current bare carrier"],
   ["file-key", "v1.6.32 client"], ["file-key", "v1.6.32 server"],
   ["file-key", "v1.6.33 client"], ["file-key", "v1.6.33 server"],
 ] as const)("negotiates %s with %s and tears down a revoked session", async (backend, scenario) => {
   const directory = mkdtempSync(join(tmpdir(), "pwf3-policy-"));
   const policy = new ProductionPolicy();
   const keys = pair();
+  const current = scenario.startsWith("current");
+  const uncompressed = scenario === "current uncompressed";
+  const bare = scenario === "current bare carrier";
+  let app: ReturnType<typeof bindApplication> | undefined;
   let available = false;
   const build = () => policy.build({
     readSecretStorageState: () => ({ available, encrypted: true, backend }),
     getOrCreateFederationIdentityKeyPair: async () => keys,
-  }, "host", directory, [], pin => pin);
+  }, "host", directory, [], pin => pin, undefined, uncompressed ? { compressionEnabled: false } : undefined);
   try {
     expect(build()).toBeUndefined();
     available = true;
     const config = build()!;
     const viewer = Pwf3IdentityKeyStore.fromPem("viewer", pair().privateKeyPem);
-    const scopes = scenario === "current" ? 65n : 67n;
+    const scopes = current ? 65n : 67n;
     await config.pairing.enroll({ ...viewer, name: "viewer", scopes });
     expect(build()!.pins()[0]).toMatchObject({ id: "viewer", scopes });
     await expect(config.pairing.enroll({ ...viewer, name: "viewer", scopes: 1n })).rejects.toThrow();
     const identity = await config.keys.loadOrCreate();
+    if (!bare) {
+      app = bindApplication(policy, config, {
+        originRoot: join(directory, "origins"), capabilities: () => undefined, callbacks: () => ({}), directory: () => [],
+      } as unknown as Parameters<typeof bindApplication>[2]);
+      expect(config.features).toBe(uncompressed ? 0x1e8n : 0x1e9n);
+    }
     const close = vi.fn();
     const queue: (() => void)[] = [];
     function port(remote: () => Session) {
@@ -56,7 +68,7 @@ it.each([
       profiles: new Map(Array.from({ length: 13 }, (_, i) => [
         i + 1, i === 1 ? 2 : i === 12 && scenario.startsWith("v1.6.33") ? 3 : 1,
       ] as const)),
-      features: 0x1a8n, // compression disabled
+      features: 0x1e8n, // bound desktop, compression disabled
     };
     const server: Session = new Session(port(() => client), {
       ...config, identity, ...(scenario.endsWith("server") && published),
@@ -76,12 +88,11 @@ it.each([
         while (queue.length) queue.shift()!();
         await Promise.resolve();
       } while (queue.length);
-      const current = scenario === "current";
       const common = new Map(Array.from({ length: 13 }, (_, i) => [
         i + 1, i === 1 ? (current ? 4 : 2) : i === 0 && current ? 2 : 1,
       ] as const));
       for (const session of [client, server]) {
-        expect(session.features).toBe(current ? 0x1a9n : 0x1a8n);
+        expect(session.features).toBe(bare ? 0x1a9n : current && !uncompressed ? 0x1e9n : 0x1e8n);
         expect(session.profiles).toEqual(common);
       }
       expect(client.peerRole).toBe(4);
@@ -95,12 +106,14 @@ it.each([
           .toBe(current ? WireErrorCode.ERR_SCOPE_DENIED : WireErrorCode.ERR_PROFILE_UNSUPPORTED);
       }
       expect(server.peer).toBe("viewer");
-      client.request(1, "thread.describe", 1000, tuple(tuple("t", "codex"), true), client.signal);
-      do {
-        while (queue.length) queue.shift()!();
-        await new Promise(resolve => setImmediate(resolve));
-      } while (queue.length);
-      expect(replies).toEqual([WireErrorCode.ERR_PROFILE_UNSUPPORTED]);
+      if (bare) {
+        client.request(1, "thread.describe", 1000, tuple(tuple("t", "codex"), true), client.signal);
+        do {
+          while (queue.length) queue.shift()!();
+          await new Promise(resolve => setImmediate(resolve));
+        } while (queue.length);
+        expect(replies).toEqual([WireErrorCode.ERR_PROFILE_UNSUPPORTED]);
+      }
       expect(close).not.toHaveBeenCalled();
       policy.changeGrant("viewer", 1n);
       do {
@@ -118,6 +131,7 @@ it.each([
       client.close();
     }
   } finally {
+    app?.dispose();
     rmSync(directory, { recursive: true, force: true });
   }
 });

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
   authorizePwf3Operation, PeerRole, validatePwf3Response, validatePwf3StreamItem,
 } from "@pwragent/shared/contracts/pwf3-registry";
@@ -20,6 +20,14 @@ it("rejects unknown fields even in the final directory upsert and on the snapsho
   expect(() => readPeer(extra)).toThrow();
   expect(() => readDelta(encodeCbor(tuple(7, 9, 10, [peer, extra], [])))).toThrow();
   expect(() => readDelta(encodeCbor(new Map(delta(peer)).set(6, 0)))).toThrow();
+});
+
+it.each([undefined, 1, 2, 3, 4])("requires both directory deltas and NAVIGATION v2 for page metadata at %s", version => {
+  const features = 0x1a8n & ~Pwf3CoreFeature.CORE_PEER_DIR_DELTA;
+  const page = (row: DetCbor) => validatePwf3Response("collection.read", tuple(13, directory),
+    tuple(3, zero, cursor, zero, new Uint8Array(16), [row]), features, version);
+  expect(page(peer)).toBeDefined();
+  expect(() => page(rich)).toThrow();
 });
 
 it.each([undefined, 1, 2, 3, 4])("closes directory pages and deltas at NAVIGATION %s", version => {

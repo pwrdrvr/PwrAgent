@@ -1,3 +1,4 @@
+import { canonicalDurableTurnRequest } from "../durable-turn-request";
 import { Pwf3CollectionId as Id, WireErrorCode as E } from "./pwf3";
 import {
   clientInit, collectionResponse, compactRow, CORE_NATIVE, describe, detail, dispatchHashInput,
@@ -16,7 +17,7 @@ function request(method: string, variant?: string | number) {
     : getPwf3Operation(method, variant)!.requestSchema;
 }
 
-const thread = { threadId: "t", backend: "codex" };
+const thread = { threadId: "t", backend: "codex" } as const;
 const zero = new Uint8Array(32);
 const token = new Uint8Array(16);
 const init = {
@@ -76,7 +77,7 @@ export interface Vector {
 
 // Synthetic, non-secret values. The caller supplies the same SHA-256 and
 // deterministic codec used by its transport. No Node imports in shared.
-export function vectors(codec: CanonicalCodec, sha256: (data: Uint8Array) => Uint8Array): Vector[] {
+export function vectors(codec: CanonicalCodec, sha256: (data: Uint8Array) => Uint8Array, fileTransferId = "f"): Vector[] {
   const file = { ...metadata, digest: Uint8Array.from(sha256(new Uint8Array())) };
   const ref: ResourceRef = { ...file, transferId: "f", owner, lifetime: 900n };
   const out: Vector[] = [];
@@ -154,12 +155,23 @@ export function vectors(codec: CanonicalCodec, sha256: (data: Uint8Array) => Uin
   const commands: Dispatch[] = [
     { ...identity, tag: "thread.rename", target: thread, typedInput: { title: "Résumé", expectedName: "Old" } },
     { ...identity, tag: "turn.start", target, typedInput: {
-      input: "Go", resources: [{ ...ref, purpose: "turnInput" }], queuePolicy: "queue",
+      input: "Go", resources: [{ ...ref, transferId: fileTransferId, purpose: "turnInput" }], queuePolicy: "queue",
       durableFiles: { textIndex: 0, kinds: ["file"] },
     } },
   ];
   for (const command of commands) {
-    const payloadHash = Uint8Array.from(sha256(codec.encodeCbor(dispatchHashInput(command))));
+    // The marked file variant identifies the V1 submission after redemption.
+    // Staging handles and lifetimes are not part of the inbox identity.
+    const bytes = command.tag === "turn.start" && command.target.durableFiles
+      ? new TextEncoder().encode(canonicalDurableTurnRequest(command.owner, {
+        clientRequest: { version: 1, createdAt: Number(command.createdAtMs) },
+        request: { ...thread, input: [
+          { type: "text", text: command.typedInput.input },
+          { type: "file", name: ref.name, mimeType: ref.mediaType, data: "" },
+        ] },
+      }))
+      : codec.encodeCbor(dispatchHashInput(command));
+    const payloadHash = Uint8Array.from(sha256(bytes));
     add(command.tag === "turn.start" ? "command.dispatch.files" : "command.dispatch.thread.rename",
       request("command.dispatch", command.tag), { ...command, payloadHash });
   }
@@ -199,7 +211,7 @@ export function goldenJson(codec: CanonicalCodec, sha256: (data: Uint8Array) => 
   const negative = [
     { name: "missingNative", schema: "ClientInit",
       hex: find("ClientInit").replace("04190100", "0418a8"), error: E.ERR_UNSUPPORTED_VERSION },
-    { name: "unknownKey", schema: "SESSION_ROLE.client", hex: "a3010102000300", error: E.ERR_INVALID_REQUEST },
+    { name: "unknownKey", schema: "SESSION_ROLE.client", hex: "a3010102000300", error: E.ERR_PROTOCOL_VIOLATION },
     { name: "duplicateKey", schema: "SESSION_ROLE.client", hex: "a3010101010200", error: E.ERR_PROTOCOL_VIOLATION },
     { name: "unsupportedScope", schema: "collection.read.codex",
       hex: find("collection.read.codex").replace("656578616374", "65626f677573"), error: E.ERR_INVALID_REQUEST },
@@ -214,7 +226,7 @@ export function goldenJson(codec: CanonicalCodec, sha256: (data: Uint8Array) => 
       hex: find("operator.batch").replace("a201616f02647365656e", "a102647365656e"), error: E.ERR_INVALID_REQUEST },
     { name: "unknownFileKind", schema: "command.dispatch.files",
       hex: find("command.dispatch.files").replace("816466696c65", "816466616b65"), error: E.ERR_INVALID_REQUEST },
-    { name: "clientReceive", schema: "SESSION_ROLE.client", hex: "a201010201", error: E.ERR_SCOPE_DENIED },
+    { name: "clientReceive", schema: "SESSION_ROLE.client", hex: "a201010201", error: E.ERR_PROTOCOL_VIOLATION },
     ...[["forbiddenDirection", PeerRole.gateway, 1], ["missingGrant", PeerRole.client, 0]].map(
       ([name, role, grants]) => ({
         name, method: "thread.describe", role, grants, profiles: [[2, 1]], features: 256,

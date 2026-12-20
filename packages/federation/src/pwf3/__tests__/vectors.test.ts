@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { expect, it } from "vitest";
+import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import {
   Pwf3FrameType, Pwf3Lane, WireErrorCode, wireRetryable,
 } from "@pwragent/shared/contracts/pwf3";
@@ -89,6 +90,24 @@ it("retains the pre-epoch scalar frame for the compatibility codec", () => {
     ok: true,
     value: { kind: "Unchanged", collection_rev: revision(Buffer.from("pwf3-page-0")), resume_seq: 0n },
   });
+});
+
+it("keeps the V1 inbox digest when the file vector is staged under another transfer ID", () => {
+  const canonical = canonicalDurableTurnRequest("o", {
+    clientRequest: { version: 1, createdAt: 1 },
+    request: { backend: "codex", threadId: "t", input: [
+      { type: "text", text: "Go" },
+      { type: "file", name: "notes.txt", mimeType: "text/plain", data: "" },
+    ] },
+  });
+  const expected = revision(Buffer.from(canonical));
+  for (const id of ["f", "restaged"]) {
+    const file = applicationVectors({ encodeCbor, decodeCbor }, revision, id)
+      .find(v => v.name === "command.dispatch.files")!;
+    expect(file.expected).toMatchObject({
+      payloadHash: Uint8Array.from(expected), typedInput: { resources: [{ transferId: id }] },
+    });
+  }
 });
 
 it("matches every application fixture through the production deterministic codec", () => {

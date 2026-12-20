@@ -33,7 +33,22 @@ def row(*values):
 
 
 def dispatch(tag, target, body, scope=None):
-    digest = sha256(encode({1: tag, 2: "o", 6: target, 7: body})).digest()
+    if tag == "turn.start" and target.get(4) is True:
+        # Reconstruct this example's empty file and leading text after redemption.
+        thread = {"threadId": target[1], "backend": target[2]}
+        ref = body[2][0]
+        submission = {
+            "version": 1, "createdAt": 1, "operation": "startTurn",
+            "destination": {"instanceId": "o", **thread},
+            "request": {**thread, "input": [
+                {"type": "text", "text": body[1]},
+                {"type": "file", "name": ref[4], "mimeType": ref[5], "data": ""},
+            ]},
+        }
+        payload = json.dumps(submission, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    else:
+        payload = encode({1: tag, 2: "o", 6: target, 7: body})
+    digest = sha256(payload).digest()
     return row(tag, "o", "r", 1, digest, target, body, scope)
 
 
@@ -102,12 +117,12 @@ def cases():
         positive["collection.read." + backend] = {1: 1, 2: row("exact", "compact", key), 5: key}
     negative = {
         "missingNative": (0x102, {**init, 4: 168}),
-        "unknownKey": (0x404, row(1, 0, 0)),
+        "unknownKey": (0x101, row(1, 0, 0)),
         "duplicateKey": (0x101, bytes.fromhex("a3010101010200")),
         "unsupportedScope": (0x404, {1: 1, 2: row("bogus", "compact", thread), 5: thread}),
         "scalarCursor": (0x404, row(1, 10)),
         "overflow": (0x404, {**delta, 8: 1 << 32}),
-        "clientReceive": (0x202, row(1, 1)),
+        "clientReceive": (0x101, row(1, 1)),
         "unknownDeltaOp": (0x404, {**delta, 6: [[3, 0]]}),
         "unknownLastEvent": (0x404, {**batch, 4: [events[0], row("o", "nope")]}),
         "malformedLastEvent": (0x404, {**batch, 4: [events[0], {2: "seen"}]}),

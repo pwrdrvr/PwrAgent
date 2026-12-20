@@ -135,8 +135,8 @@ func check(_ v: Value, _ schema: String, _ context: [String: Any]) throws {
   case "ClientInit":
     guard case let .uint(bits) = v[4], bits & 256 != 0 else { throw Failure.unsupported }
   case "SESSION_ROLE.client":
-    guard case let .record(fields) = v, fields.count == 2, v[1] == .uint(1) else { throw Failure.invalid }
-    guard v[2] == .uint(0) else { throw Failure.denied }
+    guard case let .record(fields) = v, fields.count == 2, v[1] == .uint(1), v[2] == .uint(0)
+      else { throw Failure.protocolViolation }
   case "collection.read.codex":
     guard v[2]?[1] == .text("exact") else { throw Failure.invalid }
   case "collection.Delta", "collection.Delta.zero":

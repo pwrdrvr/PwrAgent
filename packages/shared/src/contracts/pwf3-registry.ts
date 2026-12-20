@@ -1463,7 +1463,10 @@ export function validatePwf3Response(
 ): Receipt;
 export function validatePwf3Response(method: string, request: DetCbor, response: DetCbor, features?: bigint, navigationVersion?: number): unknown;
 export function validatePwf3Response(method: string, request: DetCbor, response: DetCbor, features = CORE_NATIVE, navigationVersion?: number) {
-  const op = resolveOperation(method, request, navigationVersion);
+  const operation = operationFor(method, request);
+  const portableDirectory = method === "collection.read" && operation.variant === Id.PEER_DIRECTORY
+    && !(features & Feature.CORE_PEER_DIR_DELTA);
+  const op = operation.resolve(request, portableDirectory ? undefined : navigationVersion);
   const result = decodeValue(op.responseSchema, response);
   if (request instanceof Map && response instanceof Map) {
     if (method === "command.dispatch" || method === "command.receipt") {
