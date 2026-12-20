@@ -26,7 +26,7 @@ import {
 import type { FederationCapability, FederationReceiverPermissions } from "@pwragent/shared/contracts/federation";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { Pwf3CollectionId as Id, Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { collections, type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type SubscriptionChange, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { collections, type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type ResourceRef, type SubscriptionChange, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { AppServerThreadEntry, AppServerThreadMessage } from "@pwragent/shared/contracts/normalized-app-server";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
@@ -45,7 +45,7 @@ import { createPwf3CommandReceiptStore } from "../storage/desktop-federation-sto
 import { bindApplication } from "./pwf3-application";
 import { createDesktopDomainDispatcher, local, omitUndefinedFields, page as desktopPage, type DesktopServices } from "./pwf3-desktop-domain-adapter";
 import { createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
-import { decodeEntry, installImages } from "./pwf3-history-entry";
+import { decodeEntry, installImages, validateImageSlots } from "./pwf3-history-entry";
 import { fillHistoryTurn } from "./pwf3-history-search-rpc";
 import { createDesktopHistoryAdapter } from "./pwf3-desktop-history-adapter";
 import { setTimeout as waitForReceipt } from "node:timers/promises";
@@ -1985,6 +1985,7 @@ const historyPrefix = "pwf3:turn:";
 async function transcript(client: Client, thread: ThreadKey, turnId: string, items: HistorySegment[], signal: AbortSignal, desktop = false) {
   const entries: AppServerThreadEntry[] = [];
   const messages: AppServerThreadMessage[] = [];
+  const downloaded = new Map<string, string>();
   for (let i = 0; i < items.length;) {
     const { itemId, role } = items[i]!;
     const start = i;
@@ -1992,12 +1993,14 @@ async function transcript(client: Client, thread: ThreadKey, turnId: string, ite
     const entry = i > start ? decodeEntry(turnId, items.slice(start, i)) : undefined;
     const text: string[] = [];
     const images = new Map<number, string>();
+    const resources = new Map<number, ResourceRef>();
+    const slots = entry ? validateImageSlots(entry) : 0;
     let offset = 0;
     while (items[i]?.itemId === itemId) {
       const part = items[i++]!;
       if (part.entry) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
       if (typeof part.content === "string") {
-        if (part.offset !== offset || (entry && (entry.type !== "message" || entry.role !== part.role))) {
+        if (resources.size || part.offset !== offset || (entry && (entry.type !== "message" || entry.role !== part.role))) {
           throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
         }
         text.push(part.content);
@@ -2005,10 +2008,21 @@ async function transcript(client: Client, thread: ThreadKey, turnId: string, ite
       } else {
         const ref = part.content;
         if (!MCP_RESOURCE_IMAGE_MIME_TYPES.has(ref.mediaType)) unsupported();
-        const { bytes } = await client.transfers.transcriptMedia(thread, turnId, ref, signal);
-        const slot = desktop ? part.offset - offset - 1 : images.size;
-        images.set(slot, "data:" + ref.mediaType + ";base64," + Buffer.from(bytes).toString("base64"));
+        const slot = desktop ? part.offset - offset - 1 : resources.size;
+        if (desktop && (!Number.isSafeInteger(slot) || slot < 0 || slot >= slots || resources.has(slot))) {
+          throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+        }
+        resources.set(slot, ref);
       }
+    }
+    for (const [slot, ref] of resources) {
+      let url = downloaded.get(ref.transferId);
+      if (!url) {
+        const { bytes } = await client.transfers.transcriptMedia(thread, turnId, ref, signal);
+        url = "data:" + ref.mediaType + ";base64," + Buffer.from(bytes).toString("base64");
+        downloaded.set(ref.transferId, url);
+      }
+      images.set(slot, url);
     }
     const content = text.join("");
     if (entry) {
@@ -2324,8 +2338,21 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         seen.add(turn.turnId);
         const items = unwrap(await fillHistoryTurn(page, turn, gapCursor =>
           client.history.read({ thread, limit: 1, desktop: true, gapCursor }, 30000, signal)));
+        const transfers = new Map<string, ResourceRef>();
         for (const item of items) {
-          bytes += 128 + (item.entry?.length ?? 0) + (typeof item.content === "string" ? 2 * item.content.length : Number(item.content.length));
+          bytes += 128 + (item.entry?.length ?? 0);
+          const ref = item.content;
+          if (typeof ref === "string") bytes += 2 * ref.length;
+          else {
+            const prior = transfers.get(ref.transferId);
+            if (!prior) {
+              transfers.set(ref.transferId, ref);
+              bytes += Number(ref.length);
+            } else if (prior.owner !== ref.owner || prior.purpose !== ref.purpose || prior.length !== ref.length
+              || prior.mediaType !== ref.mediaType || prior.lifetime !== ref.lifetime || !Buffer.from(prior.digest).equals(ref.digest)) {
+              throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+            }
+          }
           if (bytes > 32 * 1024 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
         }
         turns.push(await transcript(client, thread, turn.turnId, items, signal, true));
@@ -2336,7 +2363,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     turns.reverse();
     const entries = turns.flatMap(turn => turn.entries);
     const messages = turns.flatMap(turn => turn.messages);
-    return {
+    return this.transformReadThreadResponse({
       ...thread, fetchedAt: Date.now(),
       replay: {
         entries, messages,
@@ -2344,7 +2371,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         lastAssistantMessage: messages.findLast(m => m.role === "assistant")?.text,
         pagination: { supportsPagination: true, hasPreviousPage: !!before, previousCursor: before && historyPrefix + before },
       },
-    };
+    });
   }
 
   override async readTurnAssistantReply(request: Input<"readTurnAssistantReply">) {
@@ -2356,7 +2383,6 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       thread, turnId: request.turnId, text: request.text, itemId: request.itemId,
     }, 30000, signal));
     if (!items) return { message: null };
-    if (items[0]?.origin !== "message") return { message: null };
     const result = await transcript(client, thread, request.turnId, items, signal);
     return { message: result.messages[0] ?? null };
   }

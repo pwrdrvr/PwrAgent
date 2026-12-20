@@ -1,3 +1,6 @@
+import { TranscriptWindow } from "../federation/pwf3-transcript-window";
+import { entrySegments } from "../federation/pwf3-history-entry";
+import { historySegments } from "../app-server/pwf3-history-projection";
 import { expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
@@ -431,4 +434,26 @@ it("pages before a committed live turn while its provider page still lags", asyn
   expect(earlier.replay.pagination.hasPreviousPage).toBe(false);
   owner.entries.push({ id: "other", type: "message", role: "user", text: "?", turn: { id: "unknown" } });
   await expect(backend.readThread({ ...thread, before, limit: 1 })).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+});
+
+it.each(["λ", ""])("keeps image slots relative to committed bytes for '%s'", committed => {
+  const window = new TranscriptWindow();
+  window.clear(true);
+  if (committed) window.append("i", committed);
+  const provider = committed ? committed + "β" : "";
+  const items = historySegments([
+    ...entrySegments({ ...message(provider), type: "message", role: "assistant", parts: [{ type: "image", url: "file:///image.png" }] }),
+    { itemId: "i", origin: "message", role: "assistant", offset: 0, content: provider },
+    { itemId: "i", origin: "message", role: "assistant", offset: Buffer.byteLength(provider) + 1, content: {
+      transferId: "image", purpose: "transcriptMedia", mediaType: "image/png", owner: "owner",
+      length: 1n, lifetime: 100n, digest: new Uint8Array(32), name: "image",
+    } },
+  ]);
+  const snapshot = { epoch: 1n, seq: 1n };
+  const cut = window.capture({
+    snapshot, snapshotId: "test", length: 1, indexOf: () => 0, at: () => ({ turnId: "active", items }),
+  }, snapshot, "active", committed ? { itemId: "i" } : undefined);
+  expect(cut.at(0).items).toMatchObject([
+    { origin: "desktop" }, { content: committed }, { offset: Buffer.byteLength(committed) + 1 },
+  ]);
 });

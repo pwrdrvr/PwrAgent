@@ -381,3 +381,18 @@ it.each([false, true])("bounds cold and prior work on turnless pages (alternatin
     expect(!!beforeTurnId).toBe(end > 20);
   }
 });
+
+it("keeps a small latest window readable across an oversized boundary", async () => {
+  const { capture, readThread } = setup();
+  const page = response("latest");
+  page.replay.entries.unshift({ type: "activity", id: "a", turn: { id: "prior" }, summary: "tool",
+    details: [{ id: "d", kind: "command", label: "tool", markdown: "x".repeat(17 * 1024 * 1024) }] });
+  readThread.mockResolvedValue(page);
+  const projection = new HistoryProjection(capture);
+  const request = { thread, limit: 1, desktop: true as const };
+  expect(await projection.read(request, signal)).toMatchObject({
+    ok: true, value: { turns: [{ turnId: "latest" }], earlierTurnId: "latest" },
+  });
+  expect(await projection.read({ ...request, beforeTurnId: "latest" }, signal))
+    .toMatchObject({ ok: false, error: { code: E.ERR_ITEM_TOO_LARGE } });
+});

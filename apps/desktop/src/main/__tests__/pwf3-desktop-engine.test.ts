@@ -1,3 +1,5 @@
+import { entrySegments, installImages } from "../federation/pwf3-history-entry";
+import type { AppServerReadThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 import { localEngine, ownerCapabilities } from "../app-server/owner-capabilities";
 import { readThreadForPeer } from "../federation/federation-owner-thread-reads";
 import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
@@ -1609,7 +1611,7 @@ it("chooses compatibility before asking a portable-only owner for rich history",
 
 it.each([false, true])("matches owner, compatibility and native history through viewer conversion (embedded %s)", async embedded => {
   const graph = await network(false);
-  const { owner, backend } = graph;
+  const { owner } = graph;
   const { registry } = owner.desktop;
   const entries = [
     { type: "message" as const, role: "user" as const, id: "q", text: "prompt", turn: { id: "old" } },
@@ -1617,21 +1619,33 @@ it.each([false, true])("matches owner, compatibility and native history through 
       { id: "q", kind: "command" as const, label: "tool", command: { displayCommand: "test", output: "done" } },
     ] },
     { type: "message" as const, id: "m", role: "assistant" as const, text: "done", turn: { id: "old" },
-      origin: { kind: "agent" as const }, parts: [{ type: "text" as const, text: "done" }] },
+      origin: { kind: "agent" as const, sourceThread: { ...thread, threadId: "source" } }, parts: [{ type: "text" as const, text: "done" }] },
   ];
   const read = vi.spyOn(registry, "readThread").mockResolvedValue({
     ...thread, fetchedAt: 0,
     replay: { entries, messages: entries.filter(entry => entry.type === "message"), pagination: { supportsPagination: true, hasPreviousPage: false } },
   });
   Object.assign(owner.desktop.backend, { readThread: (request: typeof thread) => readThreadForPeer(registry, request) });
-  const { engine, capabilities } = legacyClient(graph, embedded);
+  const hydrateOrigins = (response: AppServerReadThreadResponse) => {
+    const result = structuredClone(response);
+    for (const entry of result.replay.entries) {
+      if (entry.type === "message" && entry.origin?.sourceThread) entry.origin.sourceThread.instanceId = "owner";
+    }
+    return result;
+  };
+  const hydrate = vi.fn(hydrateOrigins);
+  const { engine, capabilities, rpc } = legacyClient(graph, embedded, hydrate);
+  const backend = new DesktopRemoteBackend(() => graph.client, () => [], rpc, hydrate);
   capabilities.push("thread_detail");
   const request = { ...thread, limit: 20 };
   const local = await localEngine("owner", ownerCapabilities(registry)).history(request);
   const compatibility = await engine.readThread(request);
   const native = await backend.readThread(request);
-  expect(compatibility.replay.entries).toEqual(local.replay.entries);
-  expect(native.replay.entries).toEqual(local.replay.entries);
+  expect(local.replay.entries.at(-1)).toMatchObject({ origin: { sourceThread: { threadId: "source" } } });
+  expect(compatibility.replay.entries.at(-1)).toMatchObject({ origin: { sourceThread: { instanceId: "owner" } } });
+  expect(compatibility.replay.entries).toEqual(hydrateOrigins(local).replay.entries);
+  expect(native.replay.entries).toEqual(compatibility.replay.entries);
+  expect(hydrate).toHaveBeenCalledTimes(2);
   expect(read.mock.calls.map(([input]) => input.limit)).toEqual([20, 20, 21]);
   expect(graph.methods).not.toContain("thread.subscribe");
 });
@@ -1657,4 +1671,93 @@ it.each([false, true])("fills the requested window past an oversized earlier tur
   expect(second.replay.entries).toEqual(entries.slice(2, 5));
   expect(read.mock.calls.map(([input]) => input.before)).toEqual([undefined, "4"]);
   expect(legacy).not.toHaveBeenCalled();
+});
+
+it("matches an attributed assistant message ahead of identical reasoning", async () => {
+  const { backend, owner, legacy, methods } = await network(true);
+  const turn = { id: "old" };
+  owner.entries.push(
+    { type: "message", turn, id: "actual", role: "assistant", text: "answer", origin: { kind: "agent" } },
+    { type: "reasoning", id: "thought", turn, summary: ["answer"], content: [] },
+  );
+  expect(await backend.readTurnAssistantReply({ ...thread, turnId: "old", text: "answer" }))
+    .toMatchObject({ message: { id: "actual", text: "answer" } });
+  // One request across two hops.
+  expect(methods.filter(method => method === "thread.history")).toHaveLength(2);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each(["sequence", "capture", "header"])("rejects native %s failures without a compatibility read", async mode => {
+  const { client, legacy, owner } = await network(true);
+  const backend = new DesktopRemoteBackend(() => client, () => [], new FederationRpcEndpoint({
+    localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: legacy,
+  }));
+  const compat = vi.spyOn(FederationRemoteBackendClient.prototype, "readThread").mockRejectedValue(new Error("unexpected retry"));
+  onTestFinished(() => compat.mockRestore());
+  const read = client.history.read.bind(client.history);
+  const continuation = vi.fn();
+  vi.spyOn(client.history, "read").mockImplementation(async (...args) => {
+    const result = await read(...args);
+    if (result.ok && args[0].beforeTurnId && !args[0].gapCursor) {
+      continuation();
+      result.value.snapshot.seq++;
+    }
+    return result;
+  });
+  // Each turn fits alone, so a gap-fill check cannot mask a missing
+  // snapshot check between two ordinary pages.
+  if (mode === "sequence") owner.entries[0] = {
+    type: "message", id: "newest", turn: { id: "old" }, role: "assistant", text: "y".repeat(140000),
+  };
+  owner.entries.unshift(mode === "header" ? {
+    type: "activity", id: "tool", turn: { id: "prior" }, summary: "tool",
+    details: Array.from({ length: 300 }, (_, i) => ({ id: String(i), kind: "command", label: "x".repeat(1000) })),
+  } : {
+    type: "message", id: "large", turn: { id: "prior" }, role: "assistant",
+    text: "x".repeat(mode === "capture" ? 17 * 1024 * 1024 : 140000),
+  });
+  await expect(backend.readThread({ ...thread, limit: 2 })).rejects.toMatchObject({
+    code: mode === "sequence" ? E.ERR_CURSOR_EXPIRED : E.ERR_ITEM_TOO_LARGE,
+  });
+  expect(continuation).toHaveBeenCalledTimes(mode === "sequence" ? 1 : 0);
+  expect(compat).not.toHaveBeenCalled();
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([[0], [3], [1, 1], [1], [1, 2]].map(offsets => ({ offsets })))(
+  "validates screenshot occurrences before fetching shared media at $offsets", async ({ offsets }) => {
+    const { client, legacy } = await network(false);
+    const backend = new DesktopRemoteBackend(() => client, () => [], new FederationRpcEndpoint({
+      localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: legacy,
+    }));
+    const url = "file:///shot.png";
+    const pieces = entrySegments({
+      type: "activity", id: "a", summary: "work", turn: { id: "old" },
+      details: [{ kind: "command", id: "d", label: "tool", images: [{ type: "image", url }] }],
+      browserUse: { title: "browser", surfaceLabel: "web", screenshotUrl: url, stepCount: 1 },
+    });
+    const ref = { owner: "owner", purpose: "transcriptMedia" as const, transferId: "shared", length: 17n * 1024n * 1024n,
+      mediaType: "image/png", digest: new Uint8Array(32), lifetime: 100n, name: "shot" };
+    const download = vi.spyOn(client.transfers, "transcriptMedia").mockResolvedValue({ ref, bytes: Buffer.from("x") });
+    vi.spyOn(client.history, "read").mockResolvedValue({ ok: true, value: {
+      snapshot: { epoch: 1n, seq: 1n }, turns: [{ turnId: "old", items: [...pieces, ...offsets.map(offset =>
+        ({ itemId: "a", role: "tool" as const, origin: "activity", offset, content: ref }))] }],
+    } });
+    const result = backend.readThread(thread);
+    if (offsets[0] === 1 && offsets[1] !== 1) {
+      const expected = "data:image/png;base64,eA==";
+      expect((await result).replay.entries).toMatchObject([{ browserUse: { screenshotUrl: offsets.length === 2 ? expected : undefined },
+        details: [{ images: [{ url: expected }] }] }]);
+      expect(download).toHaveBeenCalledOnce();
+    } else {
+      await expect(result).rejects.toMatchObject({ code: E.ERR_PROTOCOL_VIOLATION });
+      expect(download).not.toHaveBeenCalled();
+    }
+  },
+);
+
+it("rejects noncanonical slot names even when they coerce to an existing index", () => {
+  expect(() => installImages({ id: "m", type: "message", text: "", role: "assistant",
+    parts: [{ type: "image", url: "00" }] }, new Map([[0, "data:image/png;base64,eA=="]])))
+    .toThrow(expect.objectContaining({ code: E.ERR_PROTOCOL_VIOLATION }));
 });

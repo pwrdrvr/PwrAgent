@@ -1,4 +1,4 @@
-import { decodeCbor, encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import { CborSizeError, decodeCbor, encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
@@ -37,25 +37,42 @@ export function replayImages(entry: AppServerThreadEntry) {
   return [...entry.details.flatMap(detail => detail.images ?? []), ...screenshots];
 }
 
-export function installImages(entry: AppServerThreadEntry, images: Map<number, string>) {
+// Traverse the same occurrences as replayImages, independent of object
+// property order. Two occurrences can share a transfer but never a slot.
+function mapImageSlots(entry: AppServerThreadEntry, map: (url: string, slot: number) => string | undefined) {
   const slots = entry.type === "message" ? entry.parts?.filter(part => part.type === "image")
     : entry.type === "activity" ? entry.details.flatMap(detail => detail.images ?? []) : [];
+  let next = 0;
   for (const image of slots ?? []) {
-    image.url = images.get(Number(image.url)) ?? "";
+    image.url = map(image.url, next++) ?? "";
     if (!image.url) image.unavailableReason ??= "Image unavailable";
   }
   if (entry.type === "activity") {
     for (const use of [entry.browserUse, ...entry.details.map(detail => detail.browserUse)]) {
-      if (use?.screenshotUrl) use.screenshotUrl = images.get(Number(use.screenshotUrl));
+      if (use?.screenshotUrl) use.screenshotUrl = map(use.screenshotUrl, next++);
     }
   }
+  return next;
+}
+
+export function validateImageSlots(entry: AppServerThreadEntry) {
+  return mapImageSlots(entry, (name, slot) => {
+    if (name !== String(slot)) invalid();
+    return name;
+  });
+}
+
+export function installImages(entry: AppServerThreadEntry, images: Map<number, string>) {
+  mapImageSlots(entry, (name, slot) => {
+    if (name !== String(slot)) invalid();
+    return images.get(slot);
+  });
 }
 
 // A length-prefixed canonical record followed by its long UTF-8 fields in
 // field order. Four-byte byte strings in the record are lengths, never
 // offsets or references into another entry. No frame limit is relaxed.
 export function entrySegments(entry: AppServerThreadEntry): HistorySegment[] {
-  const images = new Map(replayImages(entry).map(({ url }, i) => [url, String(i)]));
   function clean(value: unknown, depth = 0): unknown {
     if (depth > 64) invalid();
     if (Array.isArray(value)) return value.map(child => clean(child, depth + 1));
@@ -65,15 +82,17 @@ export function entrySegments(entry: AppServerThreadEntry): HistorySegment[] {
     for (const [key, child] of Object.entries(value)) {
       if (key === "__proto__") invalid();
       if (child === undefined || (image && key === "sourceUrl")) continue;
-      if ((image && key === "url") || key === "screenshotUrl") result[key] = images.get(String(child)) ?? "";
+      if ((image && key === "url") || key === "screenshotUrl") result[key] = child ? "slot" : "";
       else result[key] = clean(child, depth + 1);
     }
     return result;
   }
   const fields: Buffer[] = [];
   let length = 4;
-  const metadata = desktopEntry.parse(clean(entry.type === "message" ? { ...entry, text: "" } : entry), "encode", []).wire;
-  const header = encodeCbor(mapLeaves(metadata, value => {
+  const copy = clean(entry.type === "message" ? { ...entry, text: "" } : entry) as AppServerThreadEntry;
+  mapImageSlots(copy, (_, slot) => String(slot));
+  const metadata = desktopEntry.parse(copy, "encode", []).wire;
+  const record = mapLeaves(metadata, value => {
     if (typeof value !== "string" || value.length <= 1024) return value;
     const bytes = Buffer.from(value);
     length += bytes.length;
@@ -82,7 +101,14 @@ export function entrySegments(entry: AppServerThreadEntry): HistorySegment[] {
     const count = Buffer.alloc(4);
     count.writeUInt32BE(bytes.length);
     return count;
-  }));
+  });
+  let header: Uint8Array;
+  try {
+    header = encodeCbor(record);
+  } catch (error) {
+    if (error instanceof CborSizeError) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+    throw error;
+  }
   if (length + header.length > maxEntry) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
   const size = Buffer.alloc(4);
   size.writeUInt32BE(header.length);

@@ -76,9 +76,11 @@ export class TranscriptWindow {
     const index = position < 0 ? view.length : position;
     const original = position < 0 ? [] : view.at(index).items;
     const provider = new Map<string, string[]>();
+    const lengths = new Map<string, number>();
     for (const item of original) {
       if (item.role !== "assistant" || item.origin !== "message" || typeof item.content !== "string") continue;
       const parts = provider.get(item.itemId) ?? [];
+      lengths.set(item.itemId, item.offset + Buffer.byteLength(item.content));
       parts.push(item.content);
       provider.set(item.itemId, parts);
     }
@@ -93,11 +95,12 @@ export class TranscriptWindow {
     const seen = new Set<string>();
     const result: HistorySegment[] = [];
     const metadata = new Map<string, HistorySegment[]>();
+    const hidden = (id: string) => !this.items.get(id)?.offset && pending?.itemId === id;
     const add = (itemId: string) => {
       if (seen.has(itemId)) return;
       seen.add(itemId);
       const item = this.items.get(itemId)!;
-      if (!item.offset) return;
+      if (hidden(itemId)) return;
       let content = item.chunks?.join("");
       if (content === undefined) {
         // Beyond the live window require a provider baseline through the
@@ -125,7 +128,11 @@ export class TranscriptWindow {
         pieces.push(item);
         metadata.set(item.itemId, pieces);
       } else if (this.items.has(item.itemId) && item.role === "assistant" && typeof item.content === "string") add(item.itemId);
-      else if (provider.has(item.itemId) && !this.items.get(item.itemId)?.offset) continue;
+      else if (provider.has(item.itemId) && typeof item.content !== "string") {
+        // Media offsets follow the UTF-8 text, even for image-only messages.
+        if (!hidden(item.itemId)) result.push({ ...item,
+          offset: item.offset - lengths.get(item.itemId)! + this.items.get(item.itemId)!.offset });
+      }
       else result.push(item);
     }
     for (const id of this.items.keys()) add(id);

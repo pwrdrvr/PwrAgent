@@ -94,7 +94,9 @@ async function* projectMembers(projectKey: string, signal: AbortSignal) {
   }
 }
 
+type Row = { entry: AppServerThreadEntry; id: string };
 interface Cached {
+  edge: Row[];
   scope: string;
   view: HistorySnapshot;
   adjacent?: string;
@@ -161,7 +163,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
           if (!anchor && id !== key) continue;
           const index = anchor ? cached.view.indexOf(anchor) : cached.view.length;
           if (index < 0) continue;
-          if (!cached.view.previousCursor || (limit && index > limit)) {
+          if ((!cached.view.previousCursor && !cached.view.hasEarlier) || (limit && index >= limit)) {
             cache.delete(id);
             cache.set(id, cached);
             return cached.view;
@@ -206,29 +208,55 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
       const anchor = selection?.beforeTurnId;
       let expires = Math.min(Date.now() + 300000, suffix?.expires ?? Infinity);
       const seen = new Set<string>();
-      const rows: { entry: AppServerThreadEntry; id: string }[] = [];
+      const rows: Row[] = [];
+      // A provider page can overshoot a turn boundary. Carry a small raw
+      // remainder for sequential paging, never encode it or resolve its
+      // images. A larger edge is re-read by anchor only if requested.
+      const edge: Row[] = [];
+      const edgeLimit = 256 * 1024;
+      let spare = edgeLimit;
+      let discarded = false;
+      function carry(entry: AppServerThreadEntry) {
+        if (discarded) return;
+        try {
+          spare = charge(entry, spare);
+        } catch (error) {
+          if (!(error instanceof Error && "code" in error && error.code === E.ERR_ITEM_TOO_LARGE)) throw error;
+          discarded = true;
+          edge.length = 0;
+        }
+      }
       // A turnless overlay between two items of one turn belongs at that
       // position, without manufacturing a parent on the normalized entry.
       let adjacent = suffix?.adjacent;
       let pendingNotes = suffix?.pendingNotes.slice() ?? [];
-      if (limit) for (const note of pendingNotes) reserve(note);
+      let chargedNotes = 0;
       const ids = new Set<string>();
-      function keep(entry: AppServerThreadEntry, id: string) {
+      function keep(entry: AppServerThreadEntry, id: string, charged = false) {
         if (id === anchor) return;
+        if (limit && (edge.length || discarded || (ids.size + end >= limit && !ids.has(id)))) {
+          carry(entry);
+          if (!discarded) edge.push({ entry, id });
+          return;
+        }
+        if (limit && !charged) reserve(entry);
         rows.push({ entry, id });
         if (!suffix || suffix.view.indexOf(id) < 0) ids.add(id);
       }
       function notes(older?: string) {
-        for (const note of pendingNotes) keep(note, older && adjacent === older ? older : note.id);
+        let i = 0;
+        for (const note of pendingNotes) keep(note, older && adjacent === older ? older : note.id, i++ < chargedNotes);
+        chargedNotes = 0;
         pendingNotes = [];
       }
       let before = suffix?.view.previousCursor;
       let found = !anchor || !!suffix;
-      let pageLimit = limit && Math.min(200, limit + 1 - end);
+      if (suffix) for (const row of suffix.edge) keep(row.entry, row.id);
+      let pageLimit = limit && Math.min(200, limit + 1 - end - ids.size);
       // A provider cursor is opaque. On a cold anchor miss discard newer
       // entries as we seek. For sequential reads resume at the cached edge
       // and carry only the part older than the requested anchor.
-      do {
+      while (!edge.length && !discarded && (!suffix || before)) {
         const page: AppServerReadThreadResponse = await pending(provider.snapshot({
           backend, threadId, before, ...(pageLimit && { limit: pageLimit }),
         }), signal);
@@ -242,7 +270,6 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
           const id = row.turn?.id ?? row.id;
           if (id === anchor) found = true;
           if (!found) continue;
-          if (limit && id !== anchor) reserve(row);
           if (!row.turn && adjacent) {
             pendingNotes.push(row);
           } else {
@@ -256,16 +283,18 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
         if (!before || seen.has(before)) conflict();
         seen.add(before);
         if (limit && pageLimit) {
-          if (ids.size + end > limit) break;
+          if (edge.length || discarded) break;
+          while (chargedNotes < pendingNotes.length) reserve(pendingNotes[chargedNotes++]!);
           if (seen.size >= limit + 512) conflict();
           pageLimit = Math.min(200, pageLimit * 2);
         }
-      } while (before);
+      }
 
       // Once there is a lookbehind turn, notes on its older side cannot
       // affect the requested window. Resolve them on continuation, when
       // their other neighbor is known. Charge them even while unindexed.
       if (!before) notes();
+      else for (const note of pendingNotes) carry(note);
       const resolve = media?.capture(viewer, thread);
       const images = new Map<string, Map<string, ResourceRef | undefined>>();
       const grouped = new Map<string, HistorySegment[]>();
@@ -356,22 +385,23 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
         positions.set(anchor, turns.length);
         turns.push(indexTurn(anchor, []));
       }
-      bytes = budget - pendingNotes.reduce((remaining, note) => charge(note, remaining), budget);
+      bytes = 0;
       for (const turn of turns) {
         bytes += turn.size;
         digest.update(turn.revision);
       }
       if (limit && bytes > budget) tooLarge();
+      bytes += edgeLimit - spare;
       const snapshotId = digest.digest("hex");
       const view: HistorySnapshot = {
-        snapshot, snapshotId, length: turns.length, previousCursor: before,
+        snapshot, snapshotId, length: turns.length, previousCursor: before, hasEarlier: discarded || edge.length > 0,
         indexOf: (turnId: string) => positions.get(turnId) ?? -1,
         at: (index: number) => turns[index]!,
       };
-      if (key && bytes <= budget) {
+      if (key && !discarded && bytes <= budget) {
         remove(key);
         while (retained + bytes > budget || cache.size >= 16) remove(cache.keys().next().value!);
-        cache.set(key, { scope, view, adjacent, pendingNotes, bytes, expires });
+        cache.set(key, { scope, view, adjacent, pendingNotes, edge, bytes, expires });
         retained += bytes;
       }
       return view;

@@ -225,7 +225,8 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
 
 type Graph = Awaited<ReturnType<typeof network>>;
 
-export function legacyClient({ owner, last, gateway }: Graph, embedded: boolean) {
+export function legacyClient({ owner, last, gateway }: Graph, embedded: boolean,
+  transform?: ConstructorParameters<typeof FederationRemoteBackendClient>[1]) {
   const sourcePeerId = gateway ? "gateway" : "viewer";
   const router = new FederationRouter({
     localInstanceId: "owner", trustedRelayPeerId: "gateway",
@@ -255,5 +256,5 @@ export function legacyClient({ owner, last, gateway }: Graph, embedded: boolean)
     ownerHost: () => ownerCapabilities(owner.desktop.registry), envelopeAuthority: owner.engine.envelopeAuthority,
     durableTurnRequests: owner.desktop.durableTurns,
   });
-  return { engine: new FederationRemoteBackendClient(rpc), capabilities, router, rpc };
+  return { engine: new FederationRemoteBackendClient(rpc, transform), capabilities, router, rpc };
 }

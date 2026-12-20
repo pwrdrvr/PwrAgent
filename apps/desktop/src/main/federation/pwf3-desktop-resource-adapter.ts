@@ -63,7 +63,9 @@ export function desktopHistoryMedia(owner: string, options: Pick<Access, "regist
       // long tool transcripts with multiple screenshots per activity.
       let roots: Promise<string[]> | undefined;
       return async (turnId: string, itemId: string, index: number, url: string): Promise<ResourceRef | undefined> => {
-        if (!canRead(viewer, thread) || !isAppServerBackendKind(thread.backend)) return;
+        // A selector is redeemable only via readThreadTurnReplay, which
+        // currently supports Codex. Other providers keep the image slot.
+        if (thread.backend !== "codex" || !canRead(viewer, thread)) return;
         roots ??= options.registry.getThreadTranscriptImageRoots({ backend: thread.backend, threadId: thread.threadId });
         const allowed = await roots;
         if (!canRead(viewer, thread)) return;

@@ -27,6 +27,7 @@ export interface HistorySnapshot {
   readonly snapshot: ReplayCursor;
   readonly length: number;
   readonly previousCursor?: string;
+  readonly hasEarlier?: boolean;
   indexOf(turnId: string): number;
   at(index: number): { turnId: string; items: IndexedSegments; revision?: string; size?: number };
 }
@@ -213,7 +214,7 @@ export class HistoryProjection {
       if (gap) break;
     }
     window.turns.reverse();
-    if (!gap && (index > 0 || view.previousCursor)) {
+    if (!gap && (index > 0 || view.previousCursor || view.hasEarlier)) {
       const anchor = window.turns[0]!.turnId;
       window.earlierTurnId = anchor;
       this.anchors.delete(anchor);
@@ -240,7 +241,9 @@ export class HistoryProjection {
 export function assistantReply(items: readonly HistorySegment[], request: ReplyRequest) {
   const replies = new Map<string, HistorySegment[]>();
   for (const item of items) {
-    if (item.role !== "assistant") continue;
+    // Plans, reviews and reasoning also use the assistant role. Attributed
+    // messages carry their causal origin instead of the literal "message".
+    if (item.role !== "assistant" || item.origin === "plan" || item.origin === "reasoning" || item.origin === "review") continue;
     const parts = replies.get(item.itemId) ?? [];
     parts.push(item);
     replies.set(item.itemId, parts);

@@ -3047,7 +3047,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   private readonly pendingThreadReads = new Map<string, Promise<AppServerReadThreadResponse>>();
   constructor(
     private readonly rpc: FederationRpcEndpoint,
-    private readonly transformReadThreadResponse: (
+    protected readonly transformReadThreadResponse: (
       response: AppServerReadThreadResponse,
     ) =>
       | AppServerReadThreadResponse
