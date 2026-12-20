@@ -315,7 +315,6 @@ export function GitFilterIndicator(props: { kind: NavigationGitFilterKind; count
  * Cycles neutral -> include -> exclude -> neutral without closing the card.
  */
 function TriStateFilterRow(props: {
-  facetLabel: string;
   label: string;
   note?: string;
   count: number;
@@ -326,7 +325,7 @@ function TriStateFilterRow(props: {
   interactive?: boolean;
   onCycle?: () => void;
 }) {
-  const { state, count, unknown, label, facetLabel } = props;
+  const { state, count, unknown, label } = props;
   const zero = (unknown || count === 0) && state === "neutral";
   const countText = unknown ? "Unavailable" : `${count}${props.countSuffix ?? ""}`;
   const nextHint = state === "neutral" ? "+" : state === "include" ? "−" : "×";
@@ -350,9 +349,6 @@ function TriStateFilterRow(props: {
   );
   if (props.onCycle && !zero) {
     const inert = !props.interactive;
-    const threads = unknown
-      ? "count unavailable"
-      : `${count}${props.countSuffix ? " or more" : ""} ${count === 1 && !props.countSuffix ? "thread" : "threads"}`;
     const stateDesc = state === "include"
       ? "showing only these"
       : state === "exclude"
@@ -363,7 +359,6 @@ function TriStateFilterRow(props: {
       : state === "exclude"
         ? "stop filtering on this"
         : "show only these";
-    const ariaLabel = `${facetLabel} ${label}: ${threads}, ${stateDesc}. Click to ${nextDesc}.`;
     return (
       <button
         type="button"
@@ -371,12 +366,13 @@ function TriStateFilterRow(props: {
         className={`attention-card__row attention-card__row--pick tri-filter-row tri-filter-row--${state}${state === "include" ? " is-selected" : ""}`}
         data-tri-state={state}
         // Tri-state, so `aria-pressed` cannot describe it ("mixed" reads as
-        // half pressed, not hidden). The name carries the state and next click.
-        aria-label={ariaLabel}
+        // half pressed, not hidden). Append screen-reader-only state text so
+        // the visible text remains a verbatim prefix of the accessible name.
         onMouseDown={inert ? keepFocusOnTrigger : undefined}
         onClick={props.onCycle}
       >
         {content}
+        <span className="tri-filter-row__sr-only">{`, ${stateDesc}. Click to ${nextDesc}.`}</span>
       </button>
     );
   }
@@ -703,7 +699,6 @@ export function DirectoriesTriStateCard(props: DirectoriesTriStateCardProps) {
           ) : null}
         </div>
         <TriStateFilterRow
-          facetLabel="State"
           label={ATTENTION_SCOPE_LABELS.active}
           count={counts.activeLocal}
           countSuffix={suffix}
@@ -714,7 +709,6 @@ export function DirectoriesTriStateCard(props: DirectoriesTriStateCardProps) {
           onCycle={props.onCycleState ? () => props.onCycleState?.("active") : undefined}
         />
         <TriStateFilterRow
-          facetLabel="State"
           label={ATTENTION_SCOPE_LABELS.review}
           count={counts.review}
           countSuffix={suffix}
@@ -730,7 +724,6 @@ export function DirectoriesTriStateCard(props: DirectoriesTriStateCardProps) {
         {conditionalRows.map(({ scope, count, state }) => (
           <TriStateFilterRow
             key={scope}
-            facetLabel="State"
             label={ATTENTION_SCOPE_LABELS[scope]}
             note={ATTENTION_SCOPE_NOTES[scope]}
             count={count}
@@ -770,7 +763,6 @@ export function DirectoriesTriStateCard(props: DirectoriesTriStateCardProps) {
           return (
             <TriStateFilterRow
               key={kind}
-              facetLabel="Working tree"
               label={GIT_FILTER_LABELS[kind]}
               count={count}
               countSuffix={suffix}

@@ -80059,7 +80059,19 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   font-weight: var(--font-weight-medium);
   letter-spacing: normal;
   text-transform: none;
-  color: var(--text-subtle);
+  color: var(--text-secondary);
+}
+
+.tri-filter-row__sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .tri-filter-section__divider {
@@ -80321,12 +80333,17 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-subtle);
 }
 
-/* Federation popover machine chips & dual CTA row */
+/* Federation popover machine chips & All Machines CTA below sky */
+.federation-sky-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .federation-sky__footer {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 8px 10px 10px;
 }
 
 .federation-sky__chips {
@@ -80352,21 +80369,17 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   opacity: 0.5;
 }
 
-.federation-sky__ctas {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
 .federation-sky__cta--primary {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
+  width: 100%;
+  min-height: 28px;
   border-color: var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent-bright);
-  font-weight: 600;
+  font-weight: var(--font-weight-semibold);
 }
 
 .federation-sky__cta--primary:hover:not(:disabled) {

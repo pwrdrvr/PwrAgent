@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -55,7 +56,7 @@ describe("Directories tri-state filter UX", () => {
     });
     expect(dialog.isConnected).toBe(true);
     expect(inProgress.getAttribute("aria-pressed")).toBeNull();
-    expect(inProgress.getAttribute("aria-label")).toMatch(/showing only these\. Click to hide these instead\./);
+    expect(inProgress).toHaveAccessibleName(/showing only these\. Click to hide these instead\./);
     expect(screen.getByTestId("directory-filter-strip")).toBeTruthy();
 
     // Click 2 (different row): additive include To review — dialog stays open
@@ -63,26 +64,26 @@ describe("Directories tri-state filter UX", () => {
       fireEvent.click(toReview);
     });
     expect(dialog.isConnected).toBe(true);
-    expect(toReview.getAttribute("aria-label")).toMatch(/showing only these/);
+    expect(toReview).toHaveAccessibleName(/showing only these/);
 
     // Click 3 (In progress again): cycles to exclude
     act(() => {
       fireEvent.click(inProgress);
     });
     expect(dialog.isConnected).toBe(true);
-    expect(inProgress.getAttribute("aria-label")).toMatch(/hidden\. Click to stop filtering on this\./);
+    expect(inProgress).toHaveAccessibleName(/hidden\. Click to stop filtering on this\./);
 
     // Click 4 (In progress third click): cycles back to neutral
     act(() => {
       fireEvent.click(inProgress);
     });
-    expect(inProgress.getAttribute("aria-label")).toMatch(/not filtered\. Click to show only these\./);
+    expect(inProgress).toHaveAccessibleName(/not filtered\. Click to show only these\./);
 
     // Click 5 (Working tree): include Unpushed commits -> strip joins facets with AND
     act(() => {
       fireEvent.click(unpushed);
     });
-    expect(unpushed.getAttribute("aria-label")).toMatch(/showing only these/);
+    expect(unpushed).toHaveAccessibleName(/showing only these/);
     const strip = screen.getByTestId("directory-filter-strip");
     expect(strip.textContent).toContain("AND");
 

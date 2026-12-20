@@ -140,10 +140,10 @@ describe("Directories filter", () => {
     const card = screen.getByRole("tooltip");
     expect(card).toHaveTextContent("Threads grouped by linked Git directory");
     // Held counts the read and the pinned held threads, not the settled one.
-    const held = within(card).getByRole("button", { name: /^State Held:/ });
+    const held = within(card).getByRole("button", { name: /^Held/ });
     expect(held).toHaveTextContent("2");
-    expect(within(card).getByRole("button", { name: /^State Waiting:/ })).toHaveTextContent("1");
-    expect(within(card).queryByRole("button", { name: /^State Question:/ })).toBeNull();
+    expect(within(card).getByRole("button", { name: /^Waiting/ })).toHaveTextContent("1");
+    expect(within(card).queryByRole("button", { name: /^Question/ })).toBeNull();
     fireEvent.click(held);
     expect(onDirectoryFilterChange).toHaveBeenLastCalledWith({ states: { include: ["held"] } });
   });

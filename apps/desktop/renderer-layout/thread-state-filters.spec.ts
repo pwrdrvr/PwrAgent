@@ -17,7 +17,9 @@ for (const theme of ["dark", "light"] as const) {
     await page.setViewportSize({ width: 900, height: 900 });
     await page.goto(`/thread-state-filters.html?theme=${theme}&lens=directories&state=held`);
     const sidebar = page.locator("aside.sidebar");
-    await expect(sidebar.locator(".attention-scope")).toContainText("Held · 2 projects");
+    const strip = sidebar.getByRole("region", { name: "Active Directories filter" });
+    await expect(strip).toContainText("3 threads · 2 projects");
+    await expect(strip.getByRole("button", { name: /^State Held: showing only these/ })).toBeVisible();
     await settle(page);
     // Held matches only: the read held thread behind a dependency, the pinned one and another.
     await expect(sidebar.locator(".thread-row-shell .thread-row__title")).toHaveText([
@@ -29,11 +31,11 @@ for (const theme of ["dark", "light"] as const) {
       const tab = box('[role="tab"][data-directory-filter="true"]');
       const dot = box(".lens-switch__filter-dot");
       const lane = box(".sidebar__scroll-region");
-      const strip = box(".attention-scope");
+      const stripBox = box('[data-testid="directory-filter-strip"]');
       return {
         dotInside: dot.left >= tab.left && dot.right <= tab.right && dot.top >= tab.top && dot.bottom <= tab.bottom,
         dotSize: dot.width,
-        stripInside: strip.left >= lane.left && strip.right <= lane.right,
+        stripInside: stripBox.left >= lane.left && stripBox.right <= lane.right,
         laneOverflow: document.querySelector(".sidebar__scroll-region")!.scrollWidth
           - document.querySelector(".sidebar__scroll-region")!.clientWidth,
       };
@@ -43,9 +45,9 @@ for (const theme of ["dark", "light"] as const) {
     const audit = await runAxeAudit(page, "aside.sidebar");
     expect(audit.violations).toEqual([]);
 
-    await page.getByRole("tab", { name: "Directories, showing held only" }).focus();
+    await page.getByRole("tab", { name: "Directories, showing held" }).focus();
     const card = page.getByRole("tooltip");
-    await expect(card.getByRole("button", { name: /^Held/ })).toHaveAttribute("aria-current", "true");
+    await expect(card.getByRole("button", { name: /^Held/ })).toHaveAttribute("data-tri-state", "include");
     await expect(card.getByRole("button", { name: /^Waiting/ })).toContainText("2");
     await expect(card.getByRole("button", { name: /^Failed/ })).toContainText("1");
     await settle(page);

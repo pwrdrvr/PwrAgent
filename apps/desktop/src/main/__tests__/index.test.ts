@@ -232,10 +232,15 @@ const closeMcpConnectionGatewayServiceMock = vi.fn<() => Promise<void>>();
 const registerMessagingRbacIpcHandlersMock = vi.fn();
 const setApplicationMenuMock = vi.fn();
 const activeProfileMenuItem = { checked: true };
+const allMachinesMenuItem = { checked: false };
 const buildFromTemplateMock = vi.fn((template: unknown) => ({
   kind: "menu",
   template,
-  getMenuItemById: () => activeProfileMenuItem,
+  getMenuItemById: (id: string) => {
+    if (id === "active-profile") return activeProfileMenuItem;
+    if (id === "all-machines") return allMachinesMenuItem;
+    return undefined;
+  },
 }));
 const shellOpenExternalMock = vi.fn(async () => undefined);
 const shellOpenPathMock = vi.fn(async () => "");

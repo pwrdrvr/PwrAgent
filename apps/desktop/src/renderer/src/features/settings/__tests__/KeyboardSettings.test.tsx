@@ -217,10 +217,10 @@ describe("KeyboardSettings", () => {
     // AZERTY: the key printed M sits where QWERTY has ;.
     press(
       screen.getByRole("textbox", { name: "Record a shortcut for Pin / Unpin" }),
-      { key: "M", code: "Semicolon", metaKey: true, shiftKey: true },
+      { key: "M", code: "Semicolon", ctrlKey: true, shiftKey: true },
     );
     await waitFor(() => expect(writes).toEqual([
-      { kind: "set", actionId: "threads.toggle_pin", chords: ["CmdOrCtrl+Shift+M"] },
+      { kind: "set", actionId: "threads.toggle_pin", chords: ["Ctrl+Shift+M"] },
     ]));
   });
 

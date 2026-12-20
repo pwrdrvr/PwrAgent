@@ -1360,6 +1360,523 @@ function useProjectIndexActions(
   };
 }
 
+type SidebarPageStateResult = {
+  visibleKeys: string[];
+  order: ReturnType<typeof readNavigationPresentationOrder>;
+  attentionReactionFacets: readonly NavigationReactionFacet[];
+  lensReactionFacets: readonly NavigationReactionFacet[];
+};
+
+type SidebarPageStateCache = {
+  pagesById: Map<string, unknown>;
+  allMachines: boolean;
+  allMachinesThreads: NavigationThreadSummary[] | undefined;
+  browseMode: SidebarProps["browseMode"];
+  pinnedGroupShown: boolean;
+  rowsByKey: Map<string, NavigationThreadSummary>;
+  attentionScope: SidebarProps["attentionScope"];
+  reactionFilter: SidebarProps["reactionFilter"];
+  snoozeClockNow: SidebarProps["snoozeClockNow"];
+  approvalRequestThreadKeys: SidebarProps["approvalRequestThreadKeys"];
+  inputRequestThreadKeys: SidebarProps["inputRequestThreadKeys"];
+  draftThreadKeys: SidebarProps["draftThreadKeys"];
+  result: SidebarPageStateResult;
+};
+
+function computeSidebarPageState(params: {
+  prev: SidebarPageStateCache | undefined;
+  resources: SidebarProps["pagedNavigation"] extends { resources: infer R } | undefined ? R | undefined : undefined;
+  isAllMachines: boolean;
+  threads: NavigationThreadSummary[];
+  browseMode: SidebarProps["browseMode"];
+  pinnedGroupShown: boolean;
+  rowsByKey: Map<string, NavigationThreadSummary>;
+  attentionScope: SidebarProps["attentionScope"];
+  reactionFilter: SidebarProps["reactionFilter"];
+  snoozeClockNow: SidebarProps["snoozeClockNow"];
+  approvalRequestThreadKeys: SidebarProps["approvalRequestThreadKeys"];
+  inputRequestThreadKeys: SidebarProps["inputRequestThreadKeys"];
+  draftThreadKeys: SidebarProps["draftThreadKeys"];
+}): SidebarPageStateCache {
+  const {
+    prev,
+    resources,
+    isAllMachines,
+    threads,
+    browseMode,
+    pinnedGroupShown,
+    rowsByKey,
+    attentionScope,
+    reactionFilter,
+    snoozeClockNow,
+    approvalRequestThreadKeys,
+    inputRequestThreadKeys,
+    draftThreadKeys,
+  } = params;
+  let pagesSame = Boolean(
+    prev
+    && prev.allMachines === isAllMachines
+    && (!isAllMachines || prev.allMachinesThreads === threads)
+    && prev.browseMode === browseMode
+    && prev.pinnedGroupShown === pinnedGroupShown
+    && prev.rowsByKey === rowsByKey
+    && prev.attentionScope === attentionScope
+    && prev.reactionFilter === reactionFilter
+    && prev.snoozeClockNow === snoozeClockNow
+    && prev.approvalRequestThreadKeys === approvalRequestThreadKeys
+    && prev.inputRequestThreadKeys === inputRequestThreadKeys
+    && prev.draftThreadKeys === draftThreadKeys
+    && prev.pagesById.size === (resources?.size ?? 0),
+  );
+  if (pagesSame && prev && resources) {
+    for (const [id, resource] of resources) {
+      if (!prev.pagesById.has(id) || prev.pagesById.get(id) !== resource.state.page) {
+        pagesSame = false;
+        break;
+      }
+    }
+  }
+  if (pagesSame && prev) {
+    return prev;
+  }
+  const pagesById = new Map<string, unknown>();
+  if (resources) {
+    for (const [id, resource] of resources) {
+      pagesById.set(id, resource.state.page);
+    }
+  }
+  const scopedResources = [...resources?.values() ?? []]
+    .filter((resource) => browseMode === "drafts" ? resource.id.startsWith("drafts:")
+      : resource.id === "lens" || (pinnedGroupShown && resource.id === PINNED_GROUP_RESOURCE_ID));
+  const keys = new Set<string>();
+  const entryNeedsInputByKey = new Map<string, boolean>();
+  const entryHasOpenQuestionByKey = new Map<string, boolean>();
+  const truncatedReactionKeys = new Set<string>();
+  if (isAllMachines && !resources) {
+    for (const thread of threads) {
+      const key = threadSummaryIdentityKey(thread);
+      keys.add(key);
+      if ((thread as { needsInput?: boolean }).needsInput === true) entryNeedsInputByKey.set(key, true);
+      if (thread.hasOpenQuestion === true) entryHasOpenQuestionByKey.set(key, true);
+    }
+  } else {
+    for (const resource of scopedResources) {
+      for (const entry of resource.state.page?.entries ?? []) {
+        const key = navigationThreadSelectionKey(entry.row.ref);
+        keys.add(key);
+        if (entry.row.needsInput === true) entryNeedsInputByKey.set(key, true);
+        if (entry.row.hasOpenQuestion === true) entryHasOpenQuestionByKey.set(key, true);
+        if (entry.row.reactionsTruncated === true && browseMode !== "drafts") truncatedReactionKeys.add(key);
+      }
+    }
+  }
+  const inScope = (key: string) => {
+    const row = rowsByKey.get(key);
+    if (!row || isSettledThread(row)) return false;
+    if (!attentionScope) return true;
+    if (attentionScope === "approval" || attentionScope === "input") return true;
+    const needsInput = entryNeedsInputByKey.get(key) === true
+      || approvalRequestThreadKeys?.[key] === true
+      || inputRequestThreadKeys?.[key] === true;
+    const hasOpenQuestion = entryHasOpenQuestionByKey.get(key) === true || row.hasOpenQuestion === true;
+    return navigationThreadInAttentionScope(row, attentionScope, {
+      ...(snoozeClockNow !== undefined ? { now: snoozeClockNow } : {}),
+      needsInput,
+      hasOpenQuestion,
+    });
+  };
+  const scopedKeys = [...keys].filter(inScope);
+  const indexPage = resources?.get("directory-index")?.state.page;
+  const ownerFacets = indexPage?.attentionReactionFacets;
+  const ownerLensFacets = indexPage?.lensReactionFacets;
+  const visibleKeys = reactionFilter
+    ? scopedKeys.filter((key) => (browseMode !== "drafts" || draftThreadKeys?.[key] === true)
+      && (truncatedReactionKeys.has(key)
+        || passesNavigationReactionFilter(rowsByKey.get(key)?.reactions, reactionFilter)))
+    : scopedKeys;
+  const order = readNavigationPresentationOrder(resources ?? new Map());
+  const kept = visibleKeys === scopedKeys ? undefined : new Set(visibleKeys);
+  const result: SidebarPageStateResult = {
+    visibleKeys,
+    order: kept ? promoteChildrenOfFilteredParents(order, new Set(scopedKeys.filter((key) => !kept.has(key))),
+      scopedResources.map((resource) => resource.id)) : order,
+    attentionReactionFacets: ownerFacets ?? (browseMode === "attention"
+      ? countNavigationReactionFacets(scopedKeys.map((key) => rowsByKey.get(key)?.reactions)) : NO_REACTION_FACETS),
+    lensReactionFacets: ownerLensFacets ?? (browseMode === "inbox" || browseMode === "recents"
+      ? countNavigationReactionFacets(scopedKeys.map((key) => rowsByKey.get(key)?.reactions)) : NO_REACTION_FACETS),
+  };
+  return {
+    pagesById,
+    allMachines: isAllMachines,
+    allMachinesThreads: isAllMachines ? threads : undefined,
+    browseMode,
+    pinnedGroupShown,
+    rowsByKey,
+    attentionScope,
+    reactionFilter,
+    snoozeClockNow,
+    approvalRequestThreadKeys,
+    inputRequestThreadKeys,
+    draftThreadKeys,
+    result,
+  };
+}
+
+function buildSidebarProjectIndexEntries(params: {
+  projectIndexEnabled: boolean;
+  directoryFilter: NavigationThreadFilter | undefined;
+  effectiveFilterMatches: SidebarProps["allMachinesFilterMatches"];
+  indexSelectedItemKey: string | undefined;
+  directories: readonly NavigationDirectorySummary[];
+  renderedDirectories: readonly NavigationDirectorySummary[];
+  selectedThreadDirectoryKeys: readonly string[] | undefined;
+}): {
+  projectIndexEntries: ProjectIndexEntry[];
+  unmatchedProjectIndexEntries: ProjectIndexEntry[];
+} {
+  if (!params.projectIndexEnabled) {
+    return { projectIndexEntries: [], unmatchedProjectIndexEntries: [] };
+  }
+  const selectedKeys = new Set(params.selectedThreadDirectoryKeys);
+  const allProjects = params.directories.filter(
+    (directory) => !isSubthreadLaunchpadKey(directory.key),
+  );
+  const sourceProjects = params.directoryFilter && params.effectiveFilterMatches
+    ? allProjects
+    : params.renderedDirectories.filter((directory) => !isSubthreadLaunchpadKey(directory.key));
+  const pinned = sourceProjects.filter(isPinnedDirectory).sort(comparePinnedDirectories);
+  const unpinned = sourceProjects.filter((directory) => !isPinnedDirectory(directory));
+  const federationViewer = isFederationViewerWindow();
+  const toEntry = (directory: NavigationDirectorySummary, matchCount?: number): ProjectIndexEntry => ({
+    key: directory.key,
+    label: formatDirectoryDisplayLabel(directory) ?? directory.label,
+    containsSelection:
+      params.indexSelectedItemKey === buildLaunchpadSelectionKey(directory.key)
+      || selectedKeys.has(directory.key),
+    ...projectTurnMarks(directory.counts, federationViewer),
+    review: (directory.counts?.review ?? 0) > 0,
+    ...(matchCount !== undefined ? { matchCount } : {}),
+    ...(isProjectForgeActivityPaused(directory) ? { forgeActivityPaused: true } : {}),
+    ...(isPinnedDirectory(directory) ? { pinned: true } : {}),
+    ...(isPinnableDirectoryKind(directory) ? { movable: true } : {}),
+    ...(directory.localAvailability === "unconfigured"
+      ? { launch: "remote" as const }
+      : {
+          launch: "local" as const,
+          ...(hasPendingLaunchpadState(directory) ? { launchpadDraft: true } : {}),
+        }),
+  });
+  const ordered = [...pinned, ...unpinned];
+  if (params.directoryFilter && params.effectiveFilterMatches) {
+    const matched: ProjectIndexEntry[] = [];
+    const unmatched: ProjectIndexEntry[] = [];
+    for (const directory of ordered) {
+      if (params.effectiveFilterMatches.keys.has(directory.key)) {
+        matched.push(toEntry(directory, params.effectiveFilterMatches.countByKey.get(directory.key)));
+      } else {
+        unmatched.push(toEntry(directory));
+      }
+    }
+    return { projectIndexEntries: matched, unmatchedProjectIndexEntries: unmatched };
+  }
+  return {
+    projectIndexEntries: ordered.map((directory) => toEntry(directory)),
+    unmatchedProjectIndexEntries: [],
+  };
+}
+
+function SidebarDirectoriesFilterControls(props: {
+  sidebarProps: SidebarProps;
+  directoryFilter: NavigationThreadFilter | undefined;
+  directoriesTabRef: RefObject<HTMLButtonElement | null>;
+  openFilterDialogRef: RefObject<((trigger: HTMLElement | null) => void) | null>;
+  effectiveFilterMatches: SidebarProps["allMachinesFilterMatches"];
+  ownerCounts: NavigationCounts | undefined;
+  effectiveLensReactionFacets: readonly NavigationReactionFacet[];
+  keybindings: ReturnType<typeof useKeybindings>;
+}) {
+  const sp = props.sidebarProps;
+  const [filterDialogOpen, setFilterDialogOpen] = useState(false);
+  const filterDialogReturnFocusRef = useRef<HTMLElement | null>(null);
+  props.openFilterDialogRef.current = (trigger) => {
+    filterDialogReturnFocusRef.current = trigger;
+    setFilterDialogOpen(true);
+  };
+  const lastFilterDialogRequestRef = useRef(sp.directoryFilterDialogRequest ?? 0);
+  useEffect(() => {
+    const req = sp.directoryFilterDialogRequest ?? 0;
+    if (req > lastFilterDialogRequestRef.current) {
+      lastFilterDialogRequestRef.current = req;
+      filterDialogReturnFocusRef.current = document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : props.directoriesTabRef.current;
+      setFilterDialogOpen(true);
+    }
+  }, [sp.directoryFilterDialogRequest, props.directoriesTabRef]);
+  const showStrip = Boolean(
+    (props.directoryFilter && sp.onDirectoryFilterChange)
+    || (sp.allMachines && sp.machineFilter?.include?.length),
+  );
+  return (
+    <>
+      {showStrip ? (
+        <DirectoriesFilterStrip
+          filter={props.directoryFilter}
+          machineFilter={sp.machineFilter}
+          machines={sp.allMachinesList}
+          matches={props.effectiveFilterMatches}
+          stateCounts={props.ownerCounts?.threadStates}
+          gitCounts={props.ownerCounts?.threadGitStates}
+          facets={props.effectiveLensReactionFacets}
+          onChange={(next) => sp.onDirectoryFilterChange?.(next)}
+          onMachineFilterChange={sp.onMachineFilterChange}
+          onOpenFilterDialog={sp.onDirectoryFilterChange ? (trigger) => {
+            filterDialogReturnFocusRef.current = trigger;
+            setFilterDialogOpen(true);
+          } : undefined}
+          onFocusDirectoriesTab={() => props.directoriesTabRef.current?.focus()}
+        />
+      ) : null}
+      {sp.onDirectoryFilterChange ? (
+        <DirectoriesFilterDialog
+          open={filterDialogOpen}
+          onClose={() => setFilterDialogOpen(false)}
+          returnFocusTo={filterDialogReturnFocusRef.current}
+          counts={{
+            activeLocal: props.ownerCounts?.threadStates?.active ?? 0,
+            review: props.ownerCounts?.threadStates?.review ?? 0,
+            approval: props.ownerCounts?.threadStates?.approval,
+            input: props.ownerCounts?.threadStates?.input,
+            question: props.ownerCounts?.threadStates?.question,
+            failed: props.ownerCounts?.threadStates?.failed,
+            held: props.ownerCounts?.threadStates?.held,
+            delivery: props.ownerCounts?.threadStates?.delivery,
+            blocked: props.ownerCounts?.threadStates?.blocked,
+            waiting: props.ownerCounts?.threadStates?.waiting,
+            unknownLocal: !props.ownerCounts?.threadStates,
+            unknownReview: !props.ownerCounts?.threadStates,
+          }}
+          gitCounts={props.ownerCounts?.threadGitStates}
+          partialCounts={sp.allMachinesPartialCounts}
+          note={sp.allMachinesFilterCardNote}
+          title={browseModeLabels.directories}
+          caption={
+            sp.allMachines
+              ? "Projects on every machine, grouped by repository"
+              : browseModeCaptions.directories
+          }
+          footer={withChordHint(
+            `Show All ${browseModeLabels.directories}`,
+            chordLabelFor(props.keybindings, LENS_KEYBINDING_ACTIONS.directories),
+          )}
+          filter={props.directoryFilter}
+          reactions={{
+            facets: props.effectiveLensReactionFacets,
+            filter: props.directoryFilter?.reactions,
+            onChange: (reactions) =>
+              sp.onDirectoryFilterChange?.(
+                normalizeNavigationThreadFilter({ ...props.directoryFilter, reactions }),
+              ),
+          }}
+          onChange={(next) => {
+            if (sp.browseMode !== "directories") sp.onBrowseModeChange("directories");
+            sp.onDirectoryFilterChange?.(next);
+          }}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function SidebarMasthead(props: {
+  sidebarProps: SidebarProps;
+  federationLabel?: string;
+  keybindings: ReturnType<typeof useKeybindings>;
+}) {
+  const sp = props.sidebarProps;
+  return (
+    <header className="sidebar__masthead">
+      <div className="sidebar__brand-group">
+        <BrandLockup variant="sidebar" />
+        {sp.allMachines ? <AllMachinesTag /> : null}
+      </div>
+
+      <div className="sidebar__masthead-actions">
+        {props.federationLabel ? null : sp.mastheadVoiceControl}
+        <MastheadActionButton
+          ariaLabel="Search threads"
+          tooltipText={[
+            withChordHint("Quick Thread List Search", chordLabelFor(props.keybindings, "navigation.jump_to_thread")),
+            withChordHint("Open Search All", chordLabelFor(props.keybindings, "navigation.search_threads")),
+            `${withChordHint("Context Search", chordLabelFor(props.keybindings, "navigation.find"))} — Thread List in sidebar, Thread Chat elsewhere`,
+          ].join("\n")}
+          ariaPressed={sp.threadSearchActive}
+          className={`sidebar__icon-button${sp.threadSearchActive ? " is-active" : ""}`}
+          onClick={sp.onOpenThreadSearch}
+        >
+          <SearchIcon size={16} aria-hidden />
+        </MastheadActionButton>
+        {props.federationLabel ? null : sp.mastheadNotificationsControl}
+        {props.federationLabel ? null : (
+          <AutomationsButton
+            active={sp.automationsActive}
+            className="sidebar__masthead-automations"
+            schedulingStatus={sp.automationsSchedulingStatus}
+            onClick={sp.onOpenAutomations}
+          />
+        )}
+        {props.federationLabel ? null : (
+          <MastheadActionButton
+            ariaLabel="Open settings"
+            ariaPressed={sp.settingsActive}
+            className={`sidebar__icon-button sidebar__masthead-settings${sp.settingsActive ? " is-active" : ""}`}
+            onClick={sp.onOpenSettings}
+          >
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+          </MastheadActionButton>
+        )}
+        <NewThreadButton
+          addingProjectDirectory={sp.addingProjectDirectory}
+          creatingThread={Boolean(sp.creatingThread)}
+          directoryLabel={sp.newThreadDirectoryLabel}
+          onAddProjectDirectory={sp.onAddProjectDirectory}
+          onCreateThread={() => sp.onCreateThread()}
+          onCreateThreadWithoutDirectory={sp.onCreateThreadWithoutDirectory}
+          onCreateThreadOnTarget={sp.onCreateThreadOnFederationTarget}
+          remoteTargets={sp.newThreadFederationTargets}
+          remoteProjectActions={sp.remoteProjectActions}
+        />
+      </div>
+    </header>
+  );
+}
+
+function useSidebarProjectIndexState(params: {
+  props: SidebarProps;
+  directoryFilter: NavigationThreadFilter | undefined;
+  effectiveFilterMatches: SidebarProps["allMachinesFilterMatches"];
+  renderedDirectories: readonly NavigationDirectorySummary[];
+  threadBrowserRef: RefObject<HTMLElement | null>;
+  releaseHoverStableForJump: () => void;
+  setProjectReveal: (reveal: ProjectRevealRequest | undefined) => void;
+}) {
+  const { props, directoryFilter, effectiveFilterMatches, renderedDirectories } = params;
+  const projectIndexEnabled = Boolean(
+    props.onProjectIndexHiddenChange && props.onProjectIndexWidthChange,
+  );
+  const selectedThreadDirectoryKeys = props.selectedThreadDirectoryKeys;
+  const indexSelectedItemKey = props.selectedItemKey;
+  const { projectIndexEntries, unmatchedProjectIndexEntries } = useMemo(
+    () => buildSidebarProjectIndexEntries({
+      projectIndexEnabled,
+      directoryFilter,
+      effectiveFilterMatches,
+      indexSelectedItemKey,
+      directories: props.directories,
+      renderedDirectories,
+      selectedThreadDirectoryKeys,
+    }),
+    [
+      directoryFilter,
+      effectiveFilterMatches,
+      indexSelectedItemKey,
+      projectIndexEnabled,
+      props.directories,
+      renderedDirectories,
+      selectedThreadDirectoryKeys,
+    ],
+  );
+  const projectIndexShown = projectIndexEnabled
+    && !props.projectIndexHidden
+    && (projectIndexEntries.length + unmatchedProjectIndexEntries.length) >= 2;
+  const projectIndexEntryCount = projectIndexEntries.length;
+  const projectIndexUnavailableReason = useCallback((): string | undefined => {
+    if (projectIndexEntryCount < 2) return "Shown with two or more projects";
+    const pane = params.threadBrowserRef.current?.querySelector(".project-index-pane");
+    if (pane && getComputedStyle(pane).display === "none") {
+      return "Widen the sidebar to show it";
+    }
+    return undefined;
+  }, [params.threadBrowserRef, projectIndexEntryCount]);
+  const onBrowseModeChange = props.onBrowseModeChange;
+  const { releaseHoverStableForJump, setProjectReveal } = params;
+  const jumpToProject = useCallback((key: string) => {
+    releaseHoverStableForJump();
+    if (props.browseMode !== "directories") onBrowseModeChange("directories");
+    setProjectReveal({ key, jump: true });
+  }, [onBrowseModeChange, props.browseMode, releaseHoverStableForJump, setProjectReveal]);
+  return {
+    projectIndexEnabled,
+    projectIndexEntries,
+    unmatchedProjectIndexEntries,
+    projectIndexShown,
+    projectIndexUnavailableReason,
+    jumpToProject,
+  };
+}
+
+function useSidebarDockedThread(params: {
+  props: SidebarProps;
+  selectedItemKey: string | undefined;
+  presentedByKey: Map<string, NavigationThreadSummary>;
+  navigationThreadByKey: Map<string, NavigationThreadSummary>;
+  renderedThreads: readonly NavigationThreadSummary[];
+}) {
+  const { props, selectedItemKey, presentedByKey, navigationThreadByKey, renderedThreads } = params;
+  const browseMode = props.browseMode;
+  const [jumpedThread, setJumpedThread] = useState<NavigationThreadSummary>();
+  const jumpedThreadKey = jumpedThread ? threadSummaryIdentityKey(jumpedThread) : undefined;
+  const jumpSelectionRef = useRef(selectedItemKey);
+  useEffect(() => {
+    if (jumpSelectionRef.current === selectedItemKey) return;
+    jumpSelectionRef.current = selectedItemKey;
+    if (jumpedThreadKey && selectedItemKey !== jumpedThreadKey) setJumpedThread(undefined);
+  }, [jumpedThreadKey, selectedItemKey]);
+  const visitingCandidate = browseMode !== "directories" && jumpedThreadKey && jumpedThreadKey === selectedItemKey
+    ? navigationThreadByKey.get(jumpedThreadKey) ?? jumpedThread
+    : undefined;
+  const visitingThread = visitingCandidate && !isSettledThread(visitingCandidate) ? visitingCandidate : undefined;
+  const dockedThread = selectedItemKey
+    ? presentedByKey.get(selectedItemKey) ?? navigationThreadByKey.get(selectedItemKey)
+    : undefined;
+  const dockedThreadProjectLabel = useEventCallback((directoryKey: string | undefined): string | undefined => {
+    const key = directoryKey ?? props.selectedThreadDirectoryKeys?.[0];
+    return (key ? props.directories.find((directory) => directory.key === key)?.label : undefined)
+      ?? dockedThread?.linkedDirectories[0]?.label;
+  });
+  const dockedThreadAncestorKeys = useMemo(() => {
+    const keys: string[] = [];
+    for (let current = dockedThread; current?.parentThreadId;) {
+      const parentKey = resolveThreadParentKey(current, navigationThreadByKey);
+      if (!parentKey || keys.includes(parentKey)) {
+        break;
+      }
+      keys.push(parentKey);
+      current = navigationThreadByKey.get(parentKey);
+    }
+    return keys;
+  }, [dockedThread, navigationThreadByKey]);
+  const revealSelectedThread = props.onRevealSelectedThread;
+  const onBrowseModeChange = props.onBrowseModeChange;
+  const revealDockedThread = useEventCallback((): void => {
+    const listedHere = browseMode === "directories"
+      || [selectedItemKey, ...dockedThreadAncestorKeys].some((key) =>
+        renderedThreads.some((thread) => threadSummaryIdentityKey(thread) === key));
+    if (!listedHere) {
+      onBrowseModeChange("directories");
+    }
+    revealSelectedThread?.();
+  });
+  return {
+    setJumpedThread,
+    visitingThread,
+    dockedThread,
+    dockedThreadProjectLabel,
+    dockedThreadAncestorKeys,
+    revealDockedThread,
+  };
+}
+
 function SidebarContent(props: SidebarProps) {
   useNativeDragInteractionGuard();
   const pinnedThreadsOnTop = props.pinnedThreadsOnTop ?? true;
@@ -1593,146 +2110,13 @@ function SidebarContent(props: SidebarProps) {
   const rowsByKey = useMemo(() => new Map(props.threads.map((thread) => [threadSummaryIdentityKey(thread), thread])), [props.threads]);
   // Reuse the previous page-derived presentation snapshot when a navigation
   // update only flips resource loading/stale flags without changing any page.
-  const resourcePagesRef = useRef<{
-    pagesById: Map<string, unknown>;
-    allMachines: boolean;
-    allMachinesThreads: NavigationThreadSummary[] | undefined;
-    browseMode: SidebarProps["browseMode"];
-    pinnedGroupShown: boolean;
-    rowsByKey: Map<string, NavigationThreadSummary>;
-    attentionScope: SidebarProps["attentionScope"];
-    reactionFilter: SidebarProps["reactionFilter"];
-    snoozeClockNow: SidebarProps["snoozeClockNow"];
-    approvalRequestThreadKeys: SidebarProps["approvalRequestThreadKeys"];
-    inputRequestThreadKeys: SidebarProps["inputRequestThreadKeys"];
-    draftThreadKeys: SidebarProps["draftThreadKeys"];
-    result: {
-      visibleKeys: string[];
-      order: ReturnType<typeof readNavigationPresentationOrder>;
-      attentionReactionFacets: readonly NavigationReactionFacet[];
-      lensReactionFacets: readonly NavigationReactionFacet[];
-    };
-  } | undefined>(undefined);
+  const resourcePagesRef = useRef<SidebarPageStateCache | undefined>(undefined);
   const sidebarPageState = useMemo(() => {
-    const resources = props.pagedNavigation?.resources;
-    const isAllMachines = props.allMachines === true;
-    const prev = resourcePagesRef.current;
-    let pagesSame = Boolean(
-      prev
-      && prev.allMachines === isAllMachines
-      && (!isAllMachines || prev.allMachinesThreads === props.threads)
-      && prev.browseMode === props.browseMode
-      && prev.pinnedGroupShown === pinnedGroupShown
-      && prev.rowsByKey === rowsByKey
-      && prev.attentionScope === attentionScope
-      && prev.reactionFilter === reactionFilter
-      && prev.snoozeClockNow === props.snoozeClockNow
-      && prev.approvalRequestThreadKeys === props.approvalRequestThreadKeys
-      && prev.inputRequestThreadKeys === props.inputRequestThreadKeys
-      && prev.draftThreadKeys === props.draftThreadKeys
-      && prev.pagesById.size === (resources?.size ?? 0),
-    );
-    if (pagesSame && prev && resources) {
-      for (const [id, resource] of resources) {
-        if (!prev.pagesById.has(id) || prev.pagesById.get(id) !== resource.state.page) {
-          pagesSame = false;
-          break;
-        }
-      }
-    }
-    if (pagesSame && prev) {
-      return prev.result;
-    }
-    const pagesById = new Map<string, unknown>();
-    if (resources) {
-      for (const [id, resource] of resources) {
-        pagesById.set(id, resource.state.page);
-      }
-    }
-    const scopedResources = [...resources?.values() ?? []]
-      .filter((resource) => props.browseMode === "drafts" ? resource.id.startsWith("drafts:")
-        : resource.id === "lens" || (pinnedGroupShown && resource.id === PINNED_GROUP_RESOURCE_ID));
-    const keys = new Set<string>();
-    const entryNeedsInputByKey = new Map<string, boolean>();
-    const entryHasOpenQuestionByKey = new Map<string, boolean>();
-    // A row lists at most a bounded number of reactions. Only the owner saw
-    // the rest, so its answer stands for a row whose list was cut short.
-    const truncatedReactionKeys = new Set<string>();
-    if (isAllMachines && !resources) {
-      // All Machines merges lens pages across multiple owners without single-owner
-      // pagedNavigation resources; derive visibleKeys directly from props.threads.
-      for (const thread of props.threads) {
-        const key = threadSummaryIdentityKey(thread);
-        keys.add(key);
-        if ((thread as { needsInput?: boolean }).needsInput === true) entryNeedsInputByKey.set(key, true);
-        if (thread.hasOpenQuestion === true) entryHasOpenQuestionByKey.set(key, true);
-      }
-    } else {
-      for (const resource of scopedResources) {
-        for (const entry of resource.state.page?.entries ?? []) {
-          const key = navigationThreadSelectionKey(entry.row.ref);
-          keys.add(key);
-          if (entry.row.needsInput === true) entryNeedsInputByKey.set(key, true);
-          if (entry.row.hasOpenQuestion === true) entryHasOpenQuestionByKey.set(key, true);
-          // Drafts reads exact rows, which no owner filtered by emoji.
-          if (entry.row.reactionsTruncated === true && props.browseMode !== "drafts") truncatedReactionKeys.add(key);
-        }
-      }
-    }
-    // An owner that predates the scope answers with the whole queue. Its
-    // page goes through the owner's own predicate here, so a narrowed lens
-    // never lists what its strip says it hides; a page that honoured the
-    // scope passes through unchanged.
-    const inScope = (key: string) => {
-      const row = rowsByKey.get(key);
-      if (!row || isSettledThread(row)) return false;
-      if (!attentionScope) return true;
-      // Approval and structured-input scopes are only offered when the owner
-      // itself counted them, so its page already filtered them.
-      if (attentionScope === "approval" || attentionScope === "input") return true;
-      const needsInput = entryNeedsInputByKey.get(key) === true
-        || props.approvalRequestThreadKeys?.[key] === true
-        || props.inputRequestThreadKeys?.[key] === true;
-      const hasOpenQuestion = entryHasOpenQuestionByKey.get(key) === true || row.hasOpenQuestion === true;
-      return navigationThreadInAttentionScope(row, attentionScope, {
-        ...(props.snoozeClockNow !== undefined ? { now: props.snoozeClockNow } : {}),
-        needsInput,
-        hasOpenQuestion,
-      });
-    };
-    const scopedKeys = [...keys].filter(inScope);
-    // The card's counts cover all of Attention, off-page rows included, from
-    // the index page every lens reads. An owner that predates them sends
-    // none; on Attention itself, count what is loaded instead.
-    const indexPage = resources?.get("directory-index")?.state.page;
-    const ownerFacets = indexPage?.attentionReactionFacets;
-    const ownerLensFacets = indexPage?.lensReactionFacets;
-    // An owner that predates the emoji filter answers with the whole lens.
-    // Drafts' rows are exact reads, which the viewer filters itself; a row
-    // there that is only a draft's ancestor, drawn for context, carries no
-    // draft and so never matches: a kept draft is drawn as its own row.
-    const visibleKeys = reactionFilter
-      ? scopedKeys.filter((key) => (props.browseMode !== "drafts" || props.draftThreadKeys?.[key] === true)
-        && (truncatedReactionKeys.has(key)
-          || passesNavigationReactionFilter(rowsByKey.get(key)?.reactions, reactionFilter)))
-      : scopedKeys;
-    const order = readNavigationPresentationOrder(resources ?? new Map());
-    const kept = visibleKeys === scopedKeys ? undefined : new Set(visibleKeys);
-    const result = {
-      visibleKeys,
-      order: kept ? promoteChildrenOfFilteredParents(order, new Set(scopedKeys.filter((key) => !kept.has(key))),
-        scopedResources.map((resource) => resource.id)) : order,
-      attentionReactionFacets: ownerFacets ?? (props.browseMode === "attention"
-        ? countNavigationReactionFacets(scopedKeys.map((key) => rowsByKey.get(key)?.reactions)) : NO_REACTION_FACETS),
-      // Updated and Created list the same threads. An owner that predates
-      // their counts sends none; on either lens, count what is loaded.
-      lensReactionFacets: ownerLensFacets ?? (props.browseMode === "inbox" || props.browseMode === "recents"
-        ? countNavigationReactionFacets(scopedKeys.map((key) => rowsByKey.get(key)?.reactions)) : NO_REACTION_FACETS),
-    };
-    resourcePagesRef.current = {
-      pagesById,
-      allMachines: isAllMachines,
-      allMachinesThreads: isAllMachines ? props.threads : undefined,
+    const next = computeSidebarPageState({
+      prev: resourcePagesRef.current,
+      resources: props.pagedNavigation?.resources,
+      isAllMachines: props.allMachines === true,
+      threads: props.threads,
       browseMode: props.browseMode,
       pinnedGroupShown,
       rowsByKey,
@@ -1742,9 +2126,9 @@ function SidebarContent(props: SidebarProps) {
       approvalRequestThreadKeys: props.approvalRequestThreadKeys,
       inputRequestThreadKeys: props.inputRequestThreadKeys,
       draftThreadKeys: props.draftThreadKeys,
-      result,
-    };
-    return result;
+    });
+    resourcePagesRef.current = next;
+    return next.result;
   }, [
     props.allMachines,
     props.threads,
@@ -2085,114 +2469,27 @@ function SidebarContent(props: SidebarProps) {
   // pinned first. It stays in every lens, so the list keeps one width when
   // the lens changes; only Directories is in project order to follow.
   const scrollRegionId = useId();
-  const projectIndexEnabled = Boolean(
-    props.onProjectIndexHiddenChange && props.onProjectIndexWidthChange,
-  );
-  const selectedThreadDirectoryKeys = props.selectedThreadDirectoryKeys;
-  const indexSelectedItemKey = props.selectedItemKey;
-  const [filterDialogOpen, setFilterDialogOpen] = useState(false);
-  const filterDialogReturnFocusRef = useRef<HTMLElement | null>(null);
   const directoriesTabRef = useRef<HTMLButtonElement | null>(null);
-  const lastFilterDialogRequestRef = useRef(props.directoryFilterDialogRequest ?? 0);
-  useEffect(() => {
-    const req = props.directoryFilterDialogRequest ?? 0;
-    if (req > lastFilterDialogRequestRef.current) {
-      lastFilterDialogRequestRef.current = req;
-      filterDialogReturnFocusRef.current = document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : directoriesTabRef.current;
-      setFilterDialogOpen(true);
-    }
-  }, [props.directoryFilterDialogRequest]);
-
+  const openFilterDialogRef = useRef<((trigger: HTMLElement | null) => void) | null>(null);
+  const threadBrowserRef = useRef<HTMLElement | null>(null);
   const effectiveFilterMatches = props.allMachinesFilterMatches ?? directoryFilterView.matches;
-  const { projectIndexEntries, unmatchedProjectIndexEntries } = useMemo(() => {
-    if (!projectIndexEnabled) {
-      return { projectIndexEntries: [] as ProjectIndexEntry[], unmatchedProjectIndexEntries: [] as ProjectIndexEntry[] };
-    }
-    const selectedKeys = new Set(selectedThreadDirectoryKeys);
-    const allProjects = props.directories.filter(
-      (directory) => !isSubthreadLaunchpadKey(directory.key),
-    );
-    const sourceProjects = directoryFilter && effectiveFilterMatches
-      ? allProjects
-      : renderedDirectories.filter((directory) => !isSubthreadLaunchpadKey(directory.key));
-    const pinned = sourceProjects.filter(isPinnedDirectory).sort(comparePinnedDirectories);
-    const unpinned = sourceProjects.filter((directory) => !isPinnedDirectory(directory));
-    const federationViewer = isFederationViewerWindow();
-    const toEntry = (directory: NavigationDirectorySummary, matchCount?: number): ProjectIndexEntry => ({
-      key: directory.key,
-      label: formatDirectoryDisplayLabel(directory) ?? directory.label,
-      containsSelection:
-        indexSelectedItemKey === buildLaunchpadSelectionKey(directory.key)
-        || selectedKeys.has(directory.key),
-      ...projectTurnMarks(directory.counts, federationViewer),
-      review: (directory.counts?.review ?? 0) > 0,
-      ...(matchCount !== undefined ? { matchCount } : {}),
-      ...(isProjectForgeActivityPaused(directory) ? { forgeActivityPaused: true } : {}),
-      ...(isPinnedDirectory(directory) ? { pinned: true } : {}),
-      ...(isPinnableDirectoryKind(directory) ? { movable: true } : {}),
-      ...(directory.localAvailability === "unconfigured"
-        ? { launch: "remote" as const }
-        : {
-            launch: "local" as const,
-            ...(hasPendingLaunchpadState(directory) ? { launchpadDraft: true } : {}),
-          }),
-    });
-    const ordered = [...pinned, ...unpinned];
-    if (directoryFilter && effectiveFilterMatches) {
-      const matched: ProjectIndexEntry[] = [];
-      const unmatched: ProjectIndexEntry[] = [];
-      for (const directory of ordered) {
-        if (effectiveFilterMatches.keys.has(directory.key)) {
-          matched.push(toEntry(directory, effectiveFilterMatches.countByKey.get(directory.key)));
-        } else {
-          unmatched.push(toEntry(directory));
-        }
-      }
-      return { projectIndexEntries: matched, unmatchedProjectIndexEntries: unmatched };
-    }
-    return {
-      projectIndexEntries: ordered.map((directory) => toEntry(directory)),
-      unmatchedProjectIndexEntries: [] as ProjectIndexEntry[],
-    };
-  }, [
+  const {
+    projectIndexEnabled,
+    projectIndexEntries,
+    unmatchedProjectIndexEntries,
+    projectIndexShown,
+    projectIndexUnavailableReason,
+    jumpToProject,
+  } = useSidebarProjectIndexState({
+    props,
     directoryFilter,
     effectiveFilterMatches,
-    indexSelectedItemKey,
-    projectIndexEnabled,
-    props.directories,
     renderedDirectories,
-    selectedThreadDirectoryKeys,
-  ]);
-  // One project needs no map (unless a filter folded the other projects under +N no match).
-  const projectIndexShown = projectIndexEnabled
-    && !props.projectIndexHidden
-    && (projectIndexEntries.length + unmatchedProjectIndexEntries.length) >= 2;
+    threadBrowserRef,
+    releaseHoverStableForJump: hoverStableSnapshot.release,
+    setProjectReveal,
+  });
   const onProjectIndexWidthChange = props.onProjectIndexWidthChange;
-  // Asked when the toggle's tooltip opens. The narrow-sidebar case is the
-  // container query's call (app.css, `sidebar-lanes`), so it is read off the
-  // column's computed display rather than re-derived from a width in JS.
-  const threadBrowserRef = useRef<HTMLElement | null>(null);
-  const projectIndexEntryCount = projectIndexEntries.length;
-  const projectIndexUnavailableReason = useCallback((): string | undefined => {
-    if (projectIndexEntryCount < 2) return "Shown with two or more projects";
-    const pane = threadBrowserRef.current?.querySelector(".project-index-pane");
-    if (pane && getComputedStyle(pane).display === "none") {
-      return "Widen the sidebar to show it";
-    }
-    return undefined;
-  }, [projectIndexEntryCount]);
-  const onBrowseModeChange = props.onBrowseModeChange;
-  // An index click moves the list; it does not change the selection. From a
-  // flat lens it opens Directories at that project, as ⌘K does without
-  // opening the project's launchpad.
-  const releaseHoverStableForJump = hoverStableSnapshot.release;
-  const jumpToProject = useCallback((key: string) => {
-    releaseHoverStableForJump();
-    if (props.browseMode !== "directories") onBrowseModeChange("directories");
-    setProjectReveal({ key, jump: true });
-  }, [onBrowseModeChange, props.browseMode, releaseHoverStableForJump]);
   /**
    * Hover stability protects a target from background list churn. A command
    * the operator chose must instead reveal its resulting snapshot immediately.
@@ -2242,67 +2539,19 @@ function SidebarContent(props: SidebarProps) {
   const setPinnedGroupCollapsed = props.onSetPinnedGroupCollapsed;
   const browseMode = props.browseMode;
 
-  // The thread a ⌘K pick landed on, for as long as it stays selected. A jump
-  // never changes the lens: when the thread is not among the lens's rows,
-  // RecentsList gives it a visiting row instead (Directories needs none — its
-  // reveal opens the folder that holds the thread). Only jumps do this. A
-  // thread that leaves Attention while it is open (a reply) still leaves.
-  const [jumpedThread, setJumpedThread] = useState<NavigationThreadSummary>();
-  const jumpedThreadKey = jumpedThread ? threadSummaryIdentityKey(jumpedThread) : undefined;
-  // The jump ends when the selection moves anywhere but the jumped thread. A
-  // remote pick selects only after its pin round-trips, so the selection
-  // standing still meanwhile does not end it; one that never lands ends at
-  // the next selection, as a repeat jump to the same thread does.
-  const jumpSelectionRef = useRef(selectedItemKey);
-  useEffect(() => {
-    if (jumpSelectionRef.current === selectedItemKey) return;
-    jumpSelectionRef.current = selectedItemKey;
-    if (jumpedThreadKey && selectedItemKey !== jumpedThreadKey) setJumpedThread(undefined);
-  }, [jumpedThreadKey, selectedItemKey]);
-  const visitingCandidate = browseMode !== "directories" && jumpedThreadKey && jumpedThreadKey === selectedItemKey
-    ? navigationThreadByKey.get(jumpedThreadKey) ?? jumpedThread
-    : undefined;
-  const visitingThread = visitingCandidate && !isSettledThread(visitingCandidate) ? visitingCandidate : undefined;
-
-  // The open thread, for the dock that stands in for its row once the row
-  // has scrolled out of the list or has no place in it. The row's project
-  // header scrolls away with it, so the dock names the project: the one
-  // that row sits under in Directories, the thread's first project in the
-  // flat lenses.
-  const dockedThread = selectedItemKey
-    ? presentedByKey.get(selectedItemKey) ?? navigationThreadByKey.get(selectedItemKey)
-    : undefined;
-  const dockedThreadProjectLabel = useEventCallback((directoryKey: string | undefined): string | undefined => {
-    const key = directoryKey ?? props.selectedThreadDirectoryKeys?.[0];
-    return (key ? props.directories.find((directory) => directory.key === key)?.label : undefined)
-      ?? dockedThread?.linkedDirectories[0]?.label;
-  });
-  // Its parents, nearest first: a collapsed one hides the row, and the dock
-  // then stands in for the parent's.
-  const dockedThreadAncestorKeys = useMemo(() => {
-    const keys: string[] = [];
-    for (let current = dockedThread; current?.parentThreadId;) {
-      const parentKey = resolveThreadParentKey(current, navigationThreadByKey);
-      if (!parentKey || keys.includes(parentKey)) {
-        break;
-      }
-      keys.push(parentKey);
-      current = navigationThreadByKey.get(parentKey);
-    }
-    return keys;
-  }, [dockedThread, navigationThreadByKey]);
-  const revealSelectedThread = props.onRevealSelectedThread;
-  const revealDockedThread = useEventCallback((): void => {
-    // A flat lens can open only what it lists. Directories lists every
-    // thread under its project, so a thread this lens does not hold is
-    // shown there, as a project picked from the index is.
-    const listedHere = browseMode === "directories"
-      || [selectedItemKey, ...dockedThreadAncestorKeys].some((key) =>
-        renderedThreads.some((thread) => threadSummaryIdentityKey(thread) === key));
-    if (!listedHere) {
-      onBrowseModeChange("directories");
-    }
-    revealSelectedThread?.();
+  const {
+    setJumpedThread,
+    visitingThread,
+    dockedThread,
+    dockedThreadProjectLabel,
+    dockedThreadAncestorKeys,
+    revealDockedThread,
+  } = useSidebarDockedThread({
+    props,
+    selectedItemKey,
+    presentedByKey,
+    navigationThreadByKey,
+    renderedThreads,
   });
 
   // A new destination starts a fresh batch. The render above scopes batch
@@ -4829,71 +5078,11 @@ function SidebarContent(props: SidebarProps) {
         {/* The resize seam is NOT here — see SidebarResizeHandle, rendered by
             the shell as this aside's sibling so it can straddle the border
             that `overflow: hidden` keeps every child from reaching. */}
-        <header className="sidebar__masthead">
-          <div className="sidebar__brand-group">
-            <BrandLockup variant="sidebar" />
-            {props.allMachines ? <AllMachinesTag /> : null}
-          </div>
-
-          <div className="sidebar__masthead-actions">
-            {federationLabel ? null : props.mastheadVoiceControl}
-            <MastheadActionButton
-              ariaLabel="Search threads"
-              // ⌘K leads: it's the one an operator reaches for by reflex, and
-              // the palette it opens is the surface this button most resembles.
-              tooltipText={[
-                withChordHint("Quick Thread List Search", chordLabelFor(keybindings, "navigation.jump_to_thread")),
-                withChordHint("Open Search All", chordLabelFor(keybindings, "navigation.search_threads")),
-                `${withChordHint("Context Search", chordLabelFor(keybindings, "navigation.find"))} — Thread List in sidebar, Thread Chat elsewhere`,
-              ].join("\n")}
-              ariaPressed={props.threadSearchActive}
-              className={`sidebar__icon-button${props.threadSearchActive ? " is-active" : ""}`}
-              onClick={props.onOpenThreadSearch}
-            >
-              <SearchIcon size={16} aria-hidden />
-            </MastheadActionButton>
-            {federationLabel ? null : props.mastheadNotificationsControl}
-            {/* Automations and Settings are LOCAL surfaces. In a remote
-                federation window, showing them would open this machine's
-                screens inside a window branded as another instance — hide
-                both rather than mislead. */}
-            {federationLabel ? null : (
-            <AutomationsButton
-              active={props.automationsActive}
-              // `sidebar__masthead-automations` drops out after the gear on a
-              // narrow rail; View → Automations is its other home.
-              className="sidebar__masthead-automations"
-              schedulingStatus={props.automationsSchedulingStatus}
-              onClick={props.onOpenAutomations}
-            />
-            )}
-            {federationLabel ? null : (
-            <MastheadActionButton
-              ariaLabel="Open settings"
-              ariaPressed={props.settingsActive}
-              // `sidebar__masthead-settings` lets the gear drop out first when the
-              // rail is too narrow for the wordmark + all five controls — Settings
-              // is still reachable from the app menu (⌘,), so it's the safe one to
-              // shed before the (less reachable) brand wordmark.
-              className={`sidebar__icon-button sidebar__masthead-settings${props.settingsActive ? " is-active" : ""}`}
-              onClick={props.onOpenSettings}
-            >
-              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
-            </MastheadActionButton>
-            )}
-            <NewThreadButton
-              addingProjectDirectory={props.addingProjectDirectory}
-              creatingThread={Boolean(props.creatingThread)}
-              directoryLabel={props.newThreadDirectoryLabel}
-              onAddProjectDirectory={props.onAddProjectDirectory}
-              onCreateThread={() => props.onCreateThread()}
-              onCreateThreadWithoutDirectory={props.onCreateThreadWithoutDirectory}
-              onCreateThreadOnTarget={props.onCreateThreadOnFederationTarget}
-              remoteTargets={props.newThreadFederationTargets}
-              remoteProjectActions={props.remoteProjectActions}
-            />
-          </div>
-        </header>
+        <SidebarMasthead
+          sidebarProps={props}
+          federationLabel={federationLabel}
+          keybindings={keybindings}
+        />
 
         {federationLabel || federationTarget ? (
           // The remote machine's identity gets the same pill treatment as
@@ -5016,8 +5205,7 @@ function SidebarContent(props: SidebarProps) {
                     filter={directoryFilter}
                     onFilterChange={props.onDirectoryFilterChange}
                     onOpenFilterDialog={() => {
-                      filterDialogReturnFocusRef.current = directoriesTabRef.current;
-                      setFilterDialogOpen(true);
+                      openFilterDialogRef.current?.(directoriesTabRef.current);
                     }}
                     // Updated and Created count every thread outside Settled,
                     // which is Directories' population too.
@@ -5114,72 +5302,16 @@ function SidebarContent(props: SidebarProps) {
                 onChange={(filter) => onReactionFilterChange(reactionLens, filter)}
               />
             ) : null}
-            {((directoryFilter && props.onDirectoryFilterChange)
-              || (props.allMachines && props.machineFilter?.include?.length)) ? (
-              <DirectoriesFilterStrip
-                filter={directoryFilter}
-                machineFilter={props.machineFilter}
-                machines={props.allMachinesList}
-                matches={effectiveFilterMatches}
-                stateCounts={ownerCounts?.threadStates}
-                gitCounts={ownerCounts?.threadGitStates}
-                facets={effectiveLensReactionFacets}
-                onChange={(next) => props.onDirectoryFilterChange?.(next)}
-                onMachineFilterChange={props.onMachineFilterChange}
-                onOpenFilterDialog={props.onDirectoryFilterChange ? (trigger) => {
-                  filterDialogReturnFocusRef.current = trigger;
-                  setFilterDialogOpen(true);
-                } : undefined}
-                onFocusDirectoriesTab={() => directoriesTabRef.current?.focus()}
-              />
-            ) : null}
-            {props.onDirectoryFilterChange ? (
-              <DirectoriesFilterDialog
-                open={filterDialogOpen}
-                onClose={() => setFilterDialogOpen(false)}
-                returnFocusTo={filterDialogReturnFocusRef.current}
-                counts={{
-                  activeLocal: ownerCounts?.threadStates?.active ?? 0,
-                  review: ownerCounts?.threadStates?.review ?? 0,
-                  approval: ownerCounts?.threadStates?.approval,
-                  input: ownerCounts?.threadStates?.input,
-                  question: ownerCounts?.threadStates?.question,
-                  failed: ownerCounts?.threadStates?.failed,
-                  held: ownerCounts?.threadStates?.held,
-                  delivery: ownerCounts?.threadStates?.delivery,
-                  blocked: ownerCounts?.threadStates?.blocked,
-                  waiting: ownerCounts?.threadStates?.waiting,
-                  unknownLocal: !ownerCounts?.threadStates,
-                  unknownReview: !ownerCounts?.threadStates,
-                }}
-                gitCounts={ownerCounts?.threadGitStates}
-                partialCounts={props.allMachinesPartialCounts}
-                note={props.allMachinesFilterCardNote}
-                title={browseModeLabels.directories}
-                caption={
-                  props.allMachines
-                    ? "Projects on every machine, grouped by repository"
-                    : browseModeCaptions.directories
-                }
-                footer={withChordHint(
-                  `Show All ${browseModeLabels.directories}`,
-                  chordLabelFor(keybindings, LENS_KEYBINDING_ACTIONS.directories),
-                )}
-                filter={directoryFilter}
-                reactions={{
-                  facets: effectiveLensReactionFacets,
-                  filter: directoryFilter?.reactions,
-                  onChange: (reactions) =>
-                    props.onDirectoryFilterChange?.(
-                      normalizeNavigationThreadFilter({ ...directoryFilter, reactions }),
-                    ),
-                }}
-                onChange={(next) => {
-                  if (props.browseMode !== "directories") props.onBrowseModeChange("directories");
-                  props.onDirectoryFilterChange?.(next);
-                }}
-              />
-            ) : null}
+            <SidebarDirectoriesFilterControls
+              sidebarProps={props}
+              directoryFilter={directoryFilter}
+              directoriesTabRef={directoriesTabRef}
+              openFilterDialogRef={openFilterDialogRef}
+              effectiveFilterMatches={effectiveFilterMatches}
+              ownerCounts={ownerCounts}
+              effectiveLensReactionFacets={effectiveLensReactionFacets}
+              keybindings={keybindings}
+            />
             {props.browseMode === "drafts" && renderedThreads.length > 0 && Boolean(props.unassignedThreadDraftCount) ? (
               <p className="sidebar-empty">Older drafts are also available. Use Recover Draft in a composer to choose one.</p>
             ) : null}

@@ -528,7 +528,7 @@ describe("Activity report controls", () => {
     // An offline instance is no body on the sky, as the Profiles menu leaves it
     // out; the caption counts it and the machine chips name it as offline.
     expect(within(sky).queryByRole("button", { name: /Build VM/ })).not.toBeInTheDocument();
-    const machineChips = within(sky).getByRole("group", { name: "Machines" });
+    const machineChips = screen.getByRole("group", { name: "Machines" });
     expect(within(machineChips).getByText("Build VM").closest(".federation-sky__chip")).toHaveClass("is-offline");
     expect(sky.querySelector(".federation-sky__label")).toHaveTextContent(/^4 machines · 3 online · 1 offline$/);
     expect(screen.queryByRole("list", { name: "Federation instances" })).not.toBeInTheDocument();
