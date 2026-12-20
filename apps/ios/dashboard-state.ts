@@ -60,17 +60,17 @@ export class DashboardState {
     }
   }
 
-  remember(tab: Tab, scope: string, filter: string, position: Position) {
+  remember(tab: Tab, scope: string, filter: string, position: Position, project = "", query = "") {
     this.choices.set(tab, { scope, filter });
-    this.positions.set(JSON.stringify([tab, scope, filter]), position);
+    this.positions.set(JSON.stringify([tab, scope, filter, project, query]), position);
   }
 
   choice(tab: Tab) {
     return this.choices.get(tab) ?? { scope: "All", filter: "" };
   }
 
-  position(tab: Tab, scope: string, filter: string) {
-    return this.positions.get(JSON.stringify([tab, scope, filter]));
+  position(tab: Tab, scope: string, filter: string, project = "", query = "") {
+    return this.positions.get(JSON.stringify([tab, scope, filter, project, query]));
   }
 
   forget(host: Computer) {
