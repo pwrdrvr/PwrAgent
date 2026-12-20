@@ -92,15 +92,22 @@ export function showAutomationsWindow(source: WindowPlacementSource, destination
   window.webContents.on("did-start-navigation", (_event, _url, inPlace, mainFrame) => {
     if (mainFrame && !inPlace && automationsWindow === window) ready = false;
   });
-  window.on("close", () => {
+  // A destroyed WebContents can close its native window without "close".
+  // Capture geometry while the window is alive and write it once on teardown.
+  let lastBounds: Rectangle | undefined;
+  const rememberBounds = () => {
+    if (!window.isDestroyed()) lastBounds = window.getNormalBounds();
+  };
+  window.on("resize", rememberBounds);
+  window.on("move", rememberBounds);
+  window.on("close", rememberBounds);
+  window.once("closed", () => {
+    if (automationsWindow !== window) return;
     try {
-      writeFileSync(boundsPath(), JSON.stringify(window.getNormalBounds()));
+      if (lastBounds) writeFileSync(boundsPath(), JSON.stringify(lastBounds));
     } catch (error) {
       console.warn("Could not save Automations window bounds", error);
     }
-  });
-  window.once("closed", () => {
-    if (automationsWindow !== window) return;
     automationsWindow = undefined;
     pending = undefined;
     ready = false;

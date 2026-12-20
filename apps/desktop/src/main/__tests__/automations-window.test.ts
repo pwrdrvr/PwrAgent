@@ -70,3 +70,14 @@ it.each([4, 8, 16])("coalesces %i cold destinations, preserves hot state and iso
   expect(next.webContents.send).toHaveBeenCalledExactlyOnceWith("automations:open", { section: "agents" });
   next.emit("closed");
 });
+
+it("restores the last resize when renderer teardown skips the native close event", () => {
+  showAutomationsWindow({});
+  const current = windows.at(-1)!;
+  current.getNormalBounds = () => ({ x: 40, y: 50, width: 420, height: 480 });
+  current.emit("resize");
+  current.emit("closed");
+  showAutomationsWindow({});
+  expect(windows.at(-1)?.options).toMatchObject({ x: 40, y: 50, width: 420, height: 480 });
+  windows.at(-1)!.emit("closed");
+});

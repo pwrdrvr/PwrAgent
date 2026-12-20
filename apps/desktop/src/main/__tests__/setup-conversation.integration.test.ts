@@ -2,55 +2,64 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { expect, it, vi } from "vitest";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
-import { createSetupProposalService, type SetupPorts } from "@pwragent/owner-core/setup-proposal-service";
+import { readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
+import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
+import { desktopSetupProposals } from "../factory/setup-proposal-owner";
+import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
+import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
+import { DurableConfigSnapshotStore } from "../storage/durable-config-snapshot-store";
 import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
-import type { SetupProposal } from "@pwragent/shared/setup-proposal";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { createFactorySetupReconciler } from "../factory/factory-setup-reconciliation";
-import { factoryProjectWorkflowEdits, readFactoryWorkflowLibrary } from "../settings/factory-workflow-config";
-import { applyTomlEdits, parseTomlTables } from "../settings/toml-editor";
 import { StateDb } from "../state/state-db";
-import { createOverlayStoreMock, MockBackendClient, nonRepositoryCwd } from "./helpers/backend-registry-fixture";
-import { setupOwner } from "./helpers/factory-setup";
+import { MockBackendClient, nonRepositoryCwd } from "./helpers/backend-registry-fixture";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 it("takes an ordinary MCP request through a durable one-use approval and reports the actual TOML after restart", async () => {
   const { dbPath, tempDir } = createTempStateDb("setup-conversation-");
-  let db = StateDb.open(dbPath);
+  const db = StateDb.open(dbPath);
+  const overlay = new SqliteOverlayStore(db);
+  const roles = new AssignedAgentStore(db, () => true);
+  const codexClient = new MockBackendClient({ threads: [] });
   const registry = createDesktopBackendRegistry({
-    codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
-    threadTitleGenerationService: null,
+    codexClient, overlayStore: overlay, threadTitleGenerationService: null,
   });
+  registry.assignedAgents = new DesktopAssignedAgents(registry, roles);
+  const start = vi.spyOn(codexClient, "startThread").mockResolvedValueOnce({ threadId: "origin" })
+    .mockResolvedValue({ threadId: "restricted" });
+  const wake = vi.spyOn(registry, "deliverOwnerWakeup").mockResolvedValue(undefined);
   const client = new Client({ name: "ordinary-thread", version: "1" });
   const projectKey = "directory:" + nonRepositoryCwd;
-  let config = '# Keep my settings\n[factory]\nrequire_exact_head_review = false\n\n[[factory.projects]]\n'
+  const initial = '# Keep my settings\n[factory]\nrequire_exact_head_review = false\n\n[[factory.projects]]\n'
     + "project_key = " + JSON.stringify(projectKey) + '\ntracked = true\nworkflow = "pr-early"\n';
-  const table = () => parseTomlTables(config, "config.toml").factory;
-  const env = setupOwner(() => readFactoryWorkflowLibrary(table()));
-  const save = vi.fn(async ({ assignment, grants }) => {
-    config = applyTomlEdits(config, factoryProjectWorkflowEdits(table(), projectKey, assignment, undefined, grants));
-  });
+  const configPath = path.join(tempDir, "config.toml");
+  await writeFile(configPath, initial);
+  const settings = new DesktopConfigStore({ configPath, storage: new DurableConfigSnapshotStore(db) });
+  const save = vi.spyOn(settings, "write");
   const engine = createFactorySetupReconciler({
     readRegisteredPolicy: async () => ({
       directory: nonRepositoryCwd, origin: { host: "github.com", owner: "example", repo: "fixture" },
       ...parseFactoryPolicy(undefined, { ref: "origin/main", commitOid: "a".repeat(40), found: false }),
     }),
-    environment: async () => ({ ...await env.environment(projectKey), repositoryKey: "github.com/example/fixture" }),
-    head: async () => "b".repeat(40), skills: async () => [], save,
+    environment: async () => ({
+      owner: { instanceId: "fixture", label: "Fixture" }, ownership: { complete: true, warnings: [] },
+      localOnly: false, localThreadRefs: [], repositoryKey: "github.com/example/fixture",
+      config: settings.read("factory"), modelPlan: () => ({ digest: "test", summaries: [], holds: [] }),
+    }),
+    head: async () => "b".repeat(40), skills: async () => [],
+    async save({ assignment, revision, grants, decisionRevision, preserveTracking }) {
+      await settings.write({ factory: { projectWorkflow: { projectKey, assignment } } }, ["factory"], {
+        expectedFactoryRevision: revision, operatorGrants: grants, expectedDecisionRevision: decisionRevision,
+        operatorTracking: preserveTracking,
+      });
+    },
   });
-  const agent = { backend: "codex", threadId: "restricted", name: "Setup Agent", stamp: "empty-tools" } as const;
-  const create = vi.fn(async () => agent);
-  const resume = vi.fn(async (_proposal: SetupProposal) => {});
+  let receipts = StateDb.open(dbPath);
   function connectOwner() {
-    const ports: SetupPorts = {
-      store: new SetupProposalStore(db), now: Date.now, alive: () => true,
-      owner: () => ({ instanceId: "fixture", machineId: "local" }),
-      origin: (ref, project) => project === projectKey ? registry.getCachedNavigationThread(ref) : undefined,
-      candidate: async () => create.mock.calls.length ? agent : null,
-      create, inspect: async ref => ref.threadId === agent.threadId ? agent : null, resume,
-      plan: key => engine.plan(key), apply: (...args) => engine.apply(...args),
-    };
-    const service = createSetupProposalService(ports);
+    const service = desktopSetupProposals(registry, new SetupProposalStore(receipts), overlay, engine,
+      () => ({ instanceId: "fixture", machineId: "local" }));
     registry.setupProposalOperator = service.operator;
     registry.setSetupProposals(service.requester);
     return service.operator;
@@ -79,29 +88,37 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     expect(pending!.plan.requiredGrants).toContain("pr_late");
     expect(registry.getNavigationPendingRequestThreadKeysByKind().approvalRequestThreadKeys.has("codex:" + threadId)).toBe(true);
     expect((await call("setup_request", { projectKey, action: "approve" })).isError).toBe(true);
-    expect(create).not.toHaveBeenCalled();
+    expect(start).toHaveBeenCalledTimes(1);
     expect(save).not.toHaveBeenCalled();
     const decision = { id: pending!.id, version: pending!.version, action: "approve", grants: ["pr_late"] } as const;
     const result = await operator.decide({ ...decision, grants: [...decision.grants] });
     expect(result.status).toBe("partial");
-    expect(readFactoryWorkflowLibrary(table()).assignments[projectKey]?.workflowId).toBe("pr-late");
+    expect(settings.read("factory").workflowLibrary?.assignments[projectKey]?.workflowId).toBe("pr-late");
+    const config = await readFile(configPath, "utf8");
+    expect(config).toContain('workflow = "pr-late"');
     expect(config).toContain("# Keep my settings");
     expect(config).toContain("require_exact_head_review = false");
     expect(result.outcome?.readback).toContainEqual({ setting: "workflowId", value: "pr-late" });
     expect(registry.getNavigationPendingRequestThreadKeysByKind().approvalRequestThreadKeys.has("codex:" + threadId)).toBe(false);
-    db.close();
-    db = StateDb.open(dbPath);
+    expect(result.agent?.threadId).toBe("restricted");
+    expect(roles.tools(result.agent!)).toEqual([]);
+    receipts.close();
+    receipts = StateDb.open(dbPath);
     const restarted = connectOwner();
     expect(await restarted.decide({ ...decision, grants: [...decision.grants] })).toEqual(result);
     expect((await call("setup_status", { proposalId: result.id })).structuredContent).toEqual(result);
-    expect(create).toHaveBeenCalledOnce();
+    expect((await call("setup_discover")).structuredContent).toMatchObject({ agent: result.agent });
+    expect(start).toHaveBeenCalledTimes(2);
     expect(save).toHaveBeenCalledOnce();
-    expect(resume).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ origin: identity, id: result.id }));
+    expect(wake).toHaveBeenCalledOnce();
+    expect(wake.mock.calls[0]![0]).toMatchObject({ ...identity, text: expect.stringContaining(result.id) });
     expect(await registry.getThreadAgentMetadata(identity)).toBeUndefined();
   } finally {
     registry.setupProposalOperator = undefined;
     await client.close();
     await registry.close();
+    settings.dispose();
+    receipts.close();
     db.close();
     removeTempStateDbDir(tempDir);
   }
