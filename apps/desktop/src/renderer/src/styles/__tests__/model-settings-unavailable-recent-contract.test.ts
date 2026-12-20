@@ -11,12 +11,15 @@ import { cssRuleBody } from "./css-rule-body";
  * resolves no `var()` colors, so the declarations are pinned here.
  */
 describe("dimmed Recent rows", () => {
-  it("mutes the row's text, provider, effort name and speed bolts", () => {
+  it("mutes the row's text, provider, effort name and speed bolts, and Current's alike", () => {
     const body = cssRuleBody(`
       .model-settings__quick-row.is-unavailable,
       .model-settings__quick-row.is-unavailable .model-settings__pill-provider,
       .model-settings__quick-row.is-unavailable .model-settings__pill-effort,
-      .model-settings__quick-row.is-unavailable .model-settings__pill-bolt
+      .model-settings__quick-row.is-unavailable .model-settings__pill-bolt,
+      .model-settings__current-row.is-unavailable,
+      .model-settings__current-row.is-unavailable .model-settings__pill-provider,
+      .model-settings__current-row.is-unavailable .model-settings__pill-bolt
     `);
     expect(body).toMatch(/(^|[;\s])color:\s*var\(--text-muted\);/);
   });

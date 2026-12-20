@@ -38,7 +38,7 @@ import {
   placeModelSettingsPanel,
   type ModelSettingsPanelPlacement,
 } from "./model-settings-picker-model";
-import { providerRailTooltip } from "./provider-picker-options";
+import { providerChoiceState, providerRailTooltip } from "./provider-picker-options";
 import { SteppedLevelBar } from "./SteppedLevelBar";
 import { cyberLabel, DaybreakIcon } from "../DaybreakIndicator";
 import { CyberAccess, cyberStatus, hasCyberChoices, type CyberPickerSettings } from "./CyberAccess";
@@ -741,11 +741,23 @@ function RecentView({ recents, pickContext, ...sectionProps }: SectionProps & {
   pickContext: ModelSettingsPickContext;
 }) {
   const { provider, model, speed } = sectionProps.props;
+  // Current is dimmed when its provider cannot run, as that provider's rail
+  // row and Recent rows are. The row takes no focus, so its tooltip is for
+  // the pointer; the section's description carries the reason to a screen
+  // reader, and the focusable rail row has the same tooltip for the keyboard.
+  const current = provider?.choices ? providerChoiceState(provider.choices.options, provider.choices.value) : {};
   return (
     <div className="model-settings__recent">
-      <section aria-label="Current" className="model-settings__section model-settings__current">
+      <section
+        aria-description={current.unavailableReason}
+        aria-label="Current"
+        className="model-settings__section model-settings__current"
+      >
         <div aria-hidden="true" className="model-settings__label">Current</div>
-        <div className="model-settings__current-row">
+        <div
+          className={`model-settings__current-row${current.unavailable ? " is-unavailable" : ""}${current.unavailableReason ? " tooltip-target" : ""}`}
+          data-tooltip={current.unavailableReason}
+        >
           <span aria-hidden="true" className="model-settings__check"><CheckIcon size={12} /></span>
           <QuickSummary
             model={model.label}

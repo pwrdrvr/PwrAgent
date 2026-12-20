@@ -62,18 +62,25 @@ export function providerPickerDropdownOptions(
 }
 
 /**
- * How a Recent setting on `backend` and `model` shows its provider: dimmed,
+ * How a setting on the rail's provider `value` shows that provider: dimmed,
  * with the rail row's tooltip as the reason, exactly when that provider's
  * rail row is dimmed. Reads the rail's own rows so the two cannot disagree.
  */
+export function providerChoiceState(
+  options: readonly ModelSettingsChoice[],
+  value: string,
+): { unavailable?: true; unavailableReason?: string } {
+  const option = options.find((candidate) => candidate.value === value);
+  if (!option?.unavailable) return {};
+  const reason = providerRailTooltip(option);
+  return reason ? { unavailable: true, unavailableReason: reason } : { unavailable: true };
+}
+
+/** `providerChoiceState` for a Recent setting on `backend` and `model`. */
 export function recentProviderState(
   options: readonly ModelSettingsChoice[],
   backend: AppServerBackendKind,
   model: string | undefined,
 ): { unavailable?: true; unavailableReason?: string } {
-  const value = providerPickerValue(backend, model);
-  const option = options.find((candidate) => candidate.value === value);
-  if (!option?.unavailable) return {};
-  const reason = providerRailTooltip(option);
-  return reason ? { unavailable: true, unavailableReason: reason } : { unavailable: true };
+  return providerChoiceState(options, providerPickerValue(backend, model));
 }

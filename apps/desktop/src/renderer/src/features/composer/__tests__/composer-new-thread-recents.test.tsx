@@ -524,6 +524,11 @@ describe("new-thread Recent settings", () => {
     expect(reason).toBe(
       "Runs on Codex · 1 model · offline. Flint did not answer (fetch failed). Its models listed in Settings are still offered.");
 
+    // Current is on a provider that runs, so it is not dimmed.
+    const currentBefore = within(panel).getByRole("region", { name: "Current" });
+    expect(currentBefore.querySelector(".model-settings__current-row")).not.toHaveClass("is-unavailable");
+    expect(currentBefore).not.toHaveAttribute("aria-description");
+
     const recent = within(panel).getByRole("listbox", { name: "Recent settings" });
     const flint = within(recent).getByRole("option", { name: /^Flint, qwen3-coder/ });
     const mathos = within(recent).getByRole("option", { name: /^MathOS, gpt-oss-120b/ });
@@ -545,6 +550,16 @@ describe("new-thread Recent settings", () => {
       .getByRole("option", { name: /^Flint, qwen3-coder/ }));
     await waitFor(() => expect(state()).toMatchObject({ backend: "codex", model: "@flint/qwen3-coder" }));
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    // Picked, it becomes Current and stays dimmed with the same reason,
+    // rather than showing at full contrast beside the dimmed rail row.
+    const reopened = openModelSettings();
+    const current = within(reopened).getByRole("region", { name: "Current" });
+    const currentRow = current.querySelector(".model-settings__current-row");
+    expect(currentRow).toHaveTextContent("Flint");
+    expect(currentRow).toHaveClass("is-unavailable", "tooltip-target");
+    expect(currentRow).toHaveAttribute("data-tooltip", reason);
+    expect(current).toHaveAttribute("aria-description", reason);
   });
 
   it("opens on the editor, with no Recent tab, before any thread has started", async () => {

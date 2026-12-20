@@ -67126,13 +67126,17 @@ button.stepped-bar__tick:focus-visible {
 
 /* A Recent setting whose provider cannot run now is dimmed like the
    provider's rail row; its tooltip says why, and it can still be picked.
-   The meter's lit ticks and the speed bolts are dimmed too: in the open
-   composer panel they are otherwise the accent, so the row read as half
-   available. */
+   Current is dimmed the same way once such a setting is picked; its check
+   keeps the accent. The meter's lit ticks and the speed bolts are dimmed
+   too: in the open composer panel they are otherwise the accent, so the row
+   read as half available. */
 .model-settings__quick-row.is-unavailable,
 .model-settings__quick-row.is-unavailable .model-settings__pill-provider,
 .model-settings__quick-row.is-unavailable .model-settings__pill-effort,
-.model-settings__quick-row.is-unavailable .model-settings__pill-bolt {
+.model-settings__quick-row.is-unavailable .model-settings__pill-bolt,
+.model-settings__current-row.is-unavailable,
+.model-settings__current-row.is-unavailable .model-settings__pill-provider,
+.model-settings__current-row.is-unavailable .model-settings__pill-bolt {
   color: var(--text-muted);
 }
 
