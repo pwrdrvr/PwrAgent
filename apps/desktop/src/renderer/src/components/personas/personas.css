@@ -48,3 +48,71 @@
 .persona-grants label {
   min-height: 24px;
 }
+
+.persona-directory {
+  display: grid;
+  grid-template-columns: minmax(172px, 36%) minmax(0, 1fr);
+  height: 100%;
+  gap: 12px;
+}
+
+.persona-list, .persona-detail {
+  min-width: 0;
+  overflow: auto;
+}
+
+.persona-worker, .persona-role {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  color: var(--text-primary);
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+}
+
+.persona-role[aria-pressed="true"], .persona-role:hover, .persona-form [aria-pressed="true"] {
+  background: var(--accent-soft);
+}
+
+.persona-form label {
+  display: grid;
+  gap: 4px;
+}
+
+.persona-form input, .persona-form textarea {
+  min-width: 0;
+  padding: 8px;
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}
+
+.persona-warn {
+  border: 1px solid var(--status-warning);
+}
+
+.persona-detail .persona-back {
+  display: none;
+}
+
+@media (width < 720px) {
+  .persona-directory {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .persona-directory[data-detail="true"] .persona-list,
+  .persona-directory[data-detail="false"] .persona-detail {
+    display: none;
+  }
+
+  .persona-detail .persona-back {
+    display: inline-flex;
+  }
+}
