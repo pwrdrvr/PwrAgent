@@ -1,3 +1,4 @@
+import { collectTranscriptMetrics } from "./transcript-metrics";
 import { codexAudioFilePart } from "@pwragent/shared/codex-audio";
 import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
 import { recordTranscriptPrefix } from "./transcript-append";
@@ -8234,6 +8235,7 @@ export function useThreadSessionState(params: {
     delete reconciledLaunchpadMessageIdsRef.current[key];
   }, [cancelPendingDeltaFlush]);
   const [sessionCache] = useState(() => new ThreadSessionCache<ThreadSessionEntry>(discardSessionData));
+  useEffect(() => collectTranscriptMetrics(sessionCache), [sessionCache]);
   const selectedSession = useSyncExternalStore(sessionCache.subscribe, () => sessionCache.get(threadKey));
   const {
     thinkingThreadKeys, approvalRequestThreadKeys, inputRequestThreadKeys, staleThinkingRechecks,

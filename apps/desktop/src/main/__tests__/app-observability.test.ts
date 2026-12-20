@@ -78,3 +78,22 @@ it("links nested work across awaits while keeping refresh results and reasons pr
   expect(bodies["/v1/metrics"]).toContain("pwragent.refresh.bytes");
   expect(JSON.stringify(bodies)).not.toContain("private");
 });
+
+it("sums live window gauges and retains cumulative counts after a window closes", () => {
+  const exporter = new Pwf3OtlpExporter({ endpoint: "http://127.0.0.1:4318" });
+  exporter.start();
+  try {
+    const batch = { transcripts: 2, items: 5, retained_bytes: 100, commits: 3, commit_ms: 2,
+      paints: 1, paint_ms: 5, long_tasks: 0, long_task_ms: 0 };
+    exporter.renderer(101, batch);
+    exporter.renderer(202, batch);
+    exporter.renderer(101);
+    const metrics = exporter.buildMetricsPayload().resourceMetrics[0].scopeMetrics[0].metrics;
+    expect(metrics.find(metric => metric.name === "pwragent.renderer.items"))
+      .toMatchObject({ gauge: { dataPoints: [{ asInt: "5" }] } });
+    expect(metrics.find(metric => metric.name === "pwragent.renderer.commits"))
+      .toMatchObject({ sum: { dataPoints: [{ asInt: "6" }] } });
+  } finally {
+    exporter.stop();
+  }
+});

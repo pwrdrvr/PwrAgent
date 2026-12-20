@@ -158,7 +158,13 @@ test("keyboard focus reveals a clipped merge hold without leaving the chip", asy
   const chip = page.getByRole("button", { name: /Open ExampleOrg/ });
   await expect(chip).toBeFocused();
   await expect(page.getByText("Checking merge…")).toBeVisible();
-  await page.evaluate(() => window.prChipDraftBar.finishLookup());
+  // The card loads additional fonts. Let its anchor settle before revealing
+  // the hold, since moving an open tooltip's anchor dismisses it.
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    window.prChipDraftBar.finishLookup();
+  });
   const reason = page.locator(".pr-status-card__merge-reason");
   await expect(reason).toBeVisible();
   expect(await reason.evaluate((node) => node.scrollWidth > node.clientWidth)).toBe(true);
