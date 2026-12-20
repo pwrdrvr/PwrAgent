@@ -311,14 +311,27 @@ export function attachSqliteWriteMetrics(params: {
       }
     };
 
-    if (!active) return statement;
+    if (!active && !statement.reader) return statement;
+    const observeResult = (start: number, outcome: Outcome) => {
+      if (recorder && dml) {
+        const implicitCommit = outcome === "ok" && !db.inTransaction;
+        recorder.recordOperation(implicitCommit ? "sqlite.commit" : "sqlite.write", performance.now() - start, outcome);
+      }
+      sampleStatement();
+    };
     const afterStatement = <Result>(execute: (...args: unknown[]) => Result) =>
       (...args: unknown[]): Result => {
+        if (!active && !recorder) return execute(...args);
         countAttempt();
+        const start = recorder ? performance.now() : 0;
+        let outcome: Outcome = "ok";
         try {
           return execute(...args);
+        } catch (error) {
+          outcome = failed(error);
+          throw error;
         } finally {
-          sampleStatement();
+          observeResult(start, outcome);
         }
       };
     statement.get = afterStatement(statement.get.bind(statement));
@@ -326,27 +339,44 @@ export function attachSqliteWriteMetrics(params: {
 
     const originalIterate = statement.iterate.bind(statement);
     statement.iterate = (...args: unknown[]) => {
+      if (!active && !recorder) return originalIterate(...args);
       countAttempt();
-      const iterator = originalIterate(...args);
-      // better-sqlite3 resets the statement on exhaustion or early return.
+      const start = recorder ? performance.now() : 0;
+      let iterator: ReturnType<typeof originalIterate>;
+      try {
+        iterator = originalIterate(...args);
+      } catch (error) {
+        observeResult(start, failed(error));
+        throw error;
+      }
+      // SQLite finishes RETURNING on exhaustion, early close or failure.
+      let finished = false;
+      const complete = (outcome: Outcome) => {
+        if (finished) return;
+        finished = true;
+        observeResult(start, outcome);
+      };
       const next = iterator.next.bind(iterator);
       iterator.next = () => {
-        let finished = true;
         try {
           const result = next();
-          finished = Boolean(result.done);
+          if (result.done) complete("ok");
           return result;
-        } finally {
-          if (finished) sampleStatement();
+        } catch (error) {
+          complete(failed(error));
+          throw error;
         }
       };
       const finish = iterator.return?.bind(iterator);
       if (finish) {
         iterator.return = () => {
           try {
-            return finish();
-          } finally {
-            sampleStatement();
+            const result = finish();
+            complete("ok");
+            return result;
+          } catch (error) {
+            complete(failed(error));
+            throw error;
           }
         };
       }
@@ -393,14 +423,16 @@ export function attachSqliteWriteMetrics(params: {
   db.transaction = ((fn: (...args: unknown[]) => unknown) => {
     let entry: number | undefined;
     let exit = 0;
-    let entered = false;
+    let phase: "sqlite.begin" | "sqlite.rollback" | "sqlite.commit" = "sqlite.begin";
     const wrapped = originalTransaction(function (this: unknown, ...args: unknown[]) {
       if (entry === undefined) return Reflect.apply(fn, this, args);
-      entered = true;
+      phase = "sqlite.rollback";
       recorder?.recordOperation("sqlite.begin", performance.now() - entry, "ok");
       entry = undefined;
       try {
-        return Reflect.apply(fn, this, args);
+        const value = Reflect.apply(fn, this, args);
+        phase = "sqlite.commit";
+        return value;
       } finally {
         exit = performance.now();
       }
@@ -414,7 +446,7 @@ export function attachSqliteWriteMetrics(params: {
         const sink = !nested && recorder;
         if (sink) {
           entry = performance.now();
-          entered = false;
+          phase = "sqlite.begin";
         }
         try {
           const result = Reflect.apply(transactionFn, this, args);
@@ -425,8 +457,7 @@ export function attachSqliteWriteMetrics(params: {
           }
           return result;
         } catch (error) {
-          if (sink) sink.recordOperation(entered ? "sqlite.rollback" : "sqlite.begin",
-            performance.now() - (entered ? exit : entry ?? performance.now()), failed(error));
+          if (sink) sink.recordOperation(phase, performance.now() - (entry ?? exit), failed(error));
           throw error;
         } finally {
           if (!nested) sampleWal?.();

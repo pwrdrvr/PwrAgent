@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { installRecorder, type Operation, type Outcome } from "@pwragent/shared/app-observability";
 import { getMainLogger } from "../log";
 
@@ -13,6 +13,7 @@ const DEFAULT_TIMEOUT_MS = 2_000;
 const MAX_BACKOFF_MS = 120_000;
 const MAX_METRIC_SERIES = 512;
 const MAX_PENDING_LOGS = 64;
+let processInstanceId: string | undefined;
 const MAX_ATTRIBUTE_LENGTH = 128;
 
 const RPC_DURATION_BOUNDS_MS = [
@@ -324,13 +325,14 @@ export class Pwf3OtlpExporter {
     this.addHistogram(this.operations, name + result, elapsedMs, attributes, () => [], "other");
     this.revision++;
     if (this.spans.length >= 512 || (elapsedMs < 10 && result === "ok" && Math.random() >= 1 / 256)) return;
-    const end = this.now();
+    const end = BigInt(toNanoString(this.now()));
+    const duration = BigInt(Math.round(elapsedMs * 1_000_000));
     this.spans.push({
       traceId: randomBytes(16).toString("hex"),
       spanId: randomBytes(8).toString("hex"),
       name, kind: 1,
-      startTimeUnixNano: toNanoString(end - elapsedMs),
-      endTimeUnixNano: toNanoString(end),
+      startTimeUnixNano: (end > duration ? end - duration : 0n).toString(),
+      endTimeUnixNano: end.toString(),
       attributes: name.startsWith("sqlite.")
         ? [...attributes(), kvString("db.system.name", "sqlite"), kvString("db.connection", "writer")]
         : attributes(),
@@ -708,7 +710,7 @@ export class Pwf3OtlpExporter {
     }
     this.beforeFlush?.();
     const isDirty = this.revision !== this.exportedRevision;
-    if (!isDirty && this.pendingLogs.length === 0) {
+    if (!isDirty && this.pendingLogs.length === 0 && this.spans.length === 0) {
       return true;
     }
     this.flushing = true;
@@ -736,7 +738,9 @@ export class Pwf3OtlpExporter {
         }
       }
       if (this.spans.length) {
-        const spans = this.spans.splice(0);
+        // Keep the in-flight prefix in the bounded queue until acknowledged.
+        // A concurrent recording can only append after this snapshot.
+        const spans = this.spans.slice();
         await this.postJson(`${this.endpoint}/v1/traces`, {
           resourceSpans: [{
             resource: { attributes: this.resourceAttributes() },
@@ -744,6 +748,7 @@ export class Pwf3OtlpExporter {
           }],
         }, stopSignal);
         if (stopSignal.aborted) return false;
+        this.spans.splice(0, spans.length);
       }
       if (this.consecutiveFailures > 0) {
         log.info("federation OTLP collector recovered", {
@@ -805,6 +810,7 @@ export class Pwf3OtlpExporter {
 
   private resourceAttributes(): OtlpKeyValue[] {
     const attrs: OtlpKeyValue[] = [
+      kvString("service.instance.id", processInstanceId ??= randomUUID()),
       kvString("service.name", process.versions.electron ? "pwragent.desktop" : "pwragent.headless"),
     ];
     if (this.appVersion) attrs.push(kvString("service.version", this.appVersion));
