@@ -26,8 +26,10 @@ export function wrapVitestModule(code) {
 // Eager compilation only. Neither modules nor their imports are evaluated.
 async function compilerChild() {
   writeSync(1, `@@RUNTIME ${JSON.stringify(process.versions)}\n`);
-  new vm.Script("0");
-  new vm.SourceTextModule("export {};");
+  new vm.Script("0", { filename: "warmup" });
+  new vm.SourceTextModule("export {};", { identifier: "warmup" });
+  new vm.SourceTextModule("export {};", { identifier: "warmup" });
+  setFlagsFromString("--no-print-bytecode");
   const ended = once(process.stdin, "end");
   readJsonRpcLines(process.stdin, (line) => {
     const { file, variant, code, esm } = JSON.parse(line);
@@ -94,8 +96,11 @@ async function compileInto(listing, modules, options) {
   const sink = listing ? openSync(listing, "w") : "pipe";
   let child;
   try {
+    // Disable bytecode flushing so GC pressure across a mixed shard cannot
+    // evict warmed-up node:vm wrapper bytecode and recompile it into a later
+    // module's --print-bytecode listing.
     child = spawn(options.executable ?? process.execPath, [
-      "--no-lazy", "--experimental-vm-modules", fileURLToPath(import.meta.url), "--compile",
+      "--no-lazy", "--no-flush-bytecode", "--experimental-vm-modules", fileURLToPath(import.meta.url), "--compile",
     ], {
       env: { ...process.env, ...options.env },
       stdio: ["pipe", sink, "pipe"],

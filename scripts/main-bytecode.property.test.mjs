@@ -226,3 +226,50 @@ it("never lets a bundler wrapper or mixed dependency provenance hide a first-par
   const similarName = annotateBytecode(process.cwd(), { file: "chunks/rolldown-runtime-helper.js", variant: "production", code: mixed, map: mixedMap }, compiled.records);
   expect(similarName.find((record) => record.name === "mixed")?.classification).toBe("first-party");
 }, 30_000);
+
+it("matches isolated compilation when GC pressure separates Vitest scripts and production ESM chunks", async () => {
+  const pad = `const pad = ${JSON.stringify("x".repeat(250_000))};\n`;
+  const fillers = Array.from({ length: 40 }, (_, index) => `function filler${index}(value) { return value + ${index}; }`).join("\n");
+  const topLevel = Array.from({ length: 4000 }, (_, index) => `const c${index} = ${index};`).join("\n");
+  const esmTarget = {
+    file: "target-chunk.mjs",
+    variant: "production",
+    esm: true,
+    code: `${topLevel}\nexport function helper(value) { return value + c0; }\n`,
+  };
+  const scriptTarget = {
+    file: "target-vitest.js",
+    variant: "Vitest",
+    code: wrapVitestModule("function helper(value) { return value + 1; }\n"),
+  };
+  const nodeOptions = [process.env.NODE_OPTIONS, "--max-old-space-size=64"].filter(Boolean).join(" ");
+  const gcEnv = { NODE_OPTIONS: nodeOptions };
+
+  const [esmOracle, scriptOracle] = await Promise.all([
+    compileBytecode([esmTarget], { processes: 1 }),
+    compileBytecode([scriptTarget], { processes: 1 }),
+  ]);
+
+  const vitestBatch = Array.from({ length: 120 }, (_, index) => ({
+    file: `vitest-${index}.js`,
+    variant: "Vitest",
+    code: wrapVitestModule(`${pad}${fillers}\n// ${index}`),
+  }));
+  const mixedEsm = await compileBytecode([...vitestBatch, esmTarget], { processes: 1, env: gcEnv });
+  const esmRecords = mixedEsm.records.filter((record) => record.file === esmTarget.file);
+  expect(esmRecords).toEqual(esmOracle.records);
+  const esmMap = { version: 3, sources: ["packages/shared/src/contracts/agent-tools.ts"], names: [], mappings: esmTarget.code.split("\n").map(() => [[0, 0, 0, 0]]) };
+  const annotated = annotateBytecode(process.cwd(), { ...esmTarget, map: esmMap }, esmRecords);
+  expect(annotated[0]?.classification).toBe("synthetic-module-wrapper");
+  expect(annotated[0]?.bytes).toBeGreaterThan(bytecodeBudget);
+  expect(annotated.filter((record) => record.classification === "unmapped")).toEqual([]);
+
+  const esmBatch = Array.from({ length: 120 }, (_, index) => ({
+    file: `chunk-${index}.mjs`,
+    variant: "production",
+    esm: true,
+    code: `${pad}${fillers}\nexport const id = ${index};\n`,
+  }));
+  const mixedScript = await compileBytecode([...esmBatch, scriptTarget], { processes: 1, env: gcEnv });
+  expect(mixedScript.records.filter((record) => record.file === scriptTarget.file)).toEqual(scriptOracle.records);
+}, 60_000);
