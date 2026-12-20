@@ -16,6 +16,7 @@ import { ConnectReads } from "../apps/desktop/src/main/federation/connect-reads"
 import { PhonePairing } from "../apps/desktop/src/main/federation/connect-pairing";
 import { Pwf3IdentityKeyStore } from "../apps/desktop/src/main/federation/pwf3-identity-key-store";
 import { ConnectBridge } from "../packages/federation/src/pwf3-transport/connect-bridge";
+import { tuple } from "../packages/federation/src/pwf3-navigation/wire";
 import { Session } from "../packages/federation/src/pwf3-transport/session";
 import { createConnectRoute, federationSocketPath, phoneOptions } from "../packages/federation/src/pwf3-transport/connect-host";
 import { generateFederationIdentityKeyPair } from "../packages/federation/src/federation-identity";
@@ -39,7 +40,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   const capture = (name: string) => {
     // simctl is synchronous. A layout comparison only needs the list and
     // failure evidence; keep the complete diagnostic set for normal runs.
-    if (process.env.PHONE_CAPTURE === "layout" && name !== "threads" && name !== "failure") return;
+    if (process.env.PHONE_CAPTURE === "layout" && name !== "trusted" && name !== "threads" && name !== "failure") return;
     sim("io", device, "screenshot", resolve(".local/iphone-" + name + ".png"));
   };
   sim("bootstatus", device, "-b");
@@ -96,7 +97,16 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   let listed = false;
   const rotationStarted = Promise.withResolvers<void>();
   const resumeRotation = Promise.withResolvers<void>();
+  // Same backend and thread ID as the gateway. Only the local row may open
+  // through the phone's existing command and draft route.
+  const revision = Buffer.alloc(32, 7);
+  const owners = new Map([["Build Box", async () => ({ ok: true as const, value: {
+    kind: "Page" as const, collection_rev: revision, resume_seq: 0n, metadata: tuple("complete"),
+    items: [tuple("a", undefined, undefined, "Prepare the release", undefined, 1, undefined, Date.now() - 60000)
+      .set(17, "codex").set(18, "recent").set(19, false)],
+  } })]]);
   const service = new ConnectReads({
+    gateway: { local: () => "studio", owners: () => owners },
     canonicalReview: async pr => pr,
     ownerName: () => "Studio",
     index: async () => {
@@ -188,7 +198,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   }, remotePin);
   t.after(() => { incoming.close(); outgoing.close(); });
   const route = createConnectRoute({
-    connected: bridge.phone,
+    connected: bridge.phone, dashboard: true,
     identity, signal: lifetime.signal, origin: "null", handle: service.handle, closed: service.closed,
     local: {
       pins: () => approved ? [{ id: "device-" + approved, key: Buffer.from(approved, "base64url"), scopes: 7n }] : [],
@@ -318,6 +328,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     if (request.url?.startsWith("/test/")) {
       const event = request.url.slice(6);
       // Closing this socket advances the page. Capture the measured view first.
+      if (event === "trusted") capture(event);
       if (event.startsWith("visible/")) {
         console.log("Threads top (pt) and fully visible rows", event);
         capture("threads");
@@ -561,6 +572,17 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         }
         if (q(".thread")) {
           if (!paired) {
+            if (document.querySelectorAll(".thread").length !== 2 || document.querySelectorAll("button.thread").length !== 1
+              || !q("div.thread")?.textContent.includes("Build Box") || !q("button.thread").textContent.includes("iPhone preview")
+              || q("#status").textContent !== "2 computers live") return notify("error/dashboard");
+            if (!window.trusted) {
+              capturing = true;
+              requestAnimationFrame(() => requestAnimationFrame(() => {
+                const proof = new RealSocket("${endpoint}/test/trusted");
+                proof.onclose = () => { window.trusted = true; capturing = false; };
+              }));
+              return;
+            }
             paired = true;
             const gate = new RealSocket("${endpoint}/test/switch-owner");
             gate.onclose = () => window.pairPhone("pwragent-mobile://pair?${secondParams}");

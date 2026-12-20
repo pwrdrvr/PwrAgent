@@ -109,11 +109,13 @@ export class ConnectDashboard {
     if (!allowed(phone)) return;
     const owners = this.gateway.owners(phone);
     const local = this.gateway.local();
-    if (owners && local && !owners.has(local)) return { owners, local, grants: phone.receiveScopes };
+    if (owners && local && !owners.has(local)) return { owners, local, grants: phone.receiveScopes,
+      profile: phone.profiles?.get(Profile.CONNECT) };
   }
 
-  matches(phone: Session, binding: { owners: Readers; local: string; grants: bigint }) {
+  matches(phone: Session, binding: { owners: Readers; local: string; grants: bigint; profile: number | undefined }) {
     return allowed(phone) && phone.receiveScopes === binding.grants
+      && binding.profile === phone.profiles?.get(Profile.CONNECT)
       && this.gateway.local() === binding.local && sameLinks(binding.owners, this.gateway.owners(phone));
   }
 
@@ -127,6 +129,7 @@ export class ConnectDashboard {
     if (!allowed(phone)) return failure(E.ERR_SCOPE_DENIED);
     if (this.busy) return failure(E.ERR_OVERLOADED_BUSY);
     const grants = phone.receiveScopes;
+    const profile = phone.profiles?.get(Profile.CONNECT);
     const local = this.gateway.local();
     const owners = this.gateway.owners(phone);
     if (!owners || !local || owners.has(local)) return failure(E.ERR_SCOPE_DENIED);
@@ -173,7 +176,7 @@ export class ConnectDashboard {
         }
       }
       signal.throwIfAborted();
-      if (history?.signal.aborted || !this.matches(phone, { grants, local, owners })) {
+      if (history?.signal.aborted || !this.matches(phone, { grants, local, owners, profile })) {
         this.close(key);
         return failure(E.ERR_SCOPE_DENIED);
       }
@@ -271,7 +274,9 @@ export class ConnectDashboard {
     }
     let page!: Page;
     const token = randomBytes(32);
-    const metadata = tuple(coverage, 90);
+    const metadata = (phone.profiles?.get(Profile.CONNECT) ?? 0) >= 3
+      ? tuple(coverage, 90, local, record(contributions.get(local)!.metadata).get(2))
+      : tuple(coverage, 90);
     const encoded = encodeCollectionPage(rankedItems(), count => {
       items.length = count;
       for (const { owner } of rows.slice(0, count)) positions.get(owner)!.offset++;

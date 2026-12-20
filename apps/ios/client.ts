@@ -5,6 +5,7 @@ import type { OpenReview, ReviewLink } from "./forge-links";
 import { messageArticle } from "./transcript";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { DashboardState, type Tab } from "./dashboard-state";
+import { gatewaySession, type GatewayWindow } from "./gateway";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
 
 import type { Offer } from "../../packages/federation/src/pwf3-transport/connect-channel";
@@ -263,6 +264,7 @@ function accessDenied(error: unknown) {
 }
 
 type Owner = {
+  window?: GatewayWindow;
   observations: Map<string, Observation>;
   host: Computer;
   state: "Connecting" | "Catching up" | "Live" | "Offline" | "Sign in" | "Identity changed" | "Storage unavailable" | "Access removed";
@@ -313,6 +315,10 @@ function openDashboard(returnTo?: ReviewReturn) {
   let selection = "";
   let picker: HTMLSelectElement | undefined;
   if (filter && !computers.some(host => host.id === filter)) filter = "";
+  // A private inventory cannot take over a gateway's qualified rows.
+  if (computers.length > 1) {
+    for (const host of computers) if (dashboard.range(host).window) dashboard.purge(host);
+  }
   const owners: Owner[] = computers.map(host => ({
     host, state: "Connecting", ...dashboard.range(host), observations: new Map(),
   }));
@@ -583,7 +589,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     }
     const live = owners.filter(owner => owner.state === "Live");
     const problems = owners.filter(owner => owner.state !== "Live");
-    const overview = live.length + (live.length === 1 ? " computer live" : " computers live");
+    const count = live.reduce((total, owner) => total + (owner.window?.included ?? 1), 0);
+    const overview = count + (count === 1 ? " computer live" : " computers live");
     const message = [overview, ...problems.map(owner => {
       const name = displayName(owner.host);
       if (owner.state === "Access removed") return name + " removed access";
@@ -644,7 +651,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     }
     for (const owner of included) {
       if (owner.coverage) {
-        const warning = owner.coverage === "checking" ? "Providers are still updating." : "Some providers are unavailable.";
+        const warning = owner.window ? "Some results are still catching up."
+          : owner.coverage === "checking" ? "Providers are still updating." : "Some providers are unavailable.";
         nodes.push(element("p", displayName(owner.host) + " · " + warning));
       }
     }
@@ -656,8 +664,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     const start = nodes.length;
     const append = (item: Work) => {
       const key = route(item.host, item);
-      const label = duplicates.has(item.id) || filter
-        ? displayName(item.host) : "";
+      const label = item.remote ?? (duplicates.has(item.id) || filter
+        ? displayName(item.host) : "");
       let version = threadVersions.get(item);
       if (!version) {
         version = JSON.stringify([item.title, item.state, item.project, item.updated, item.summary, item.unread]);
@@ -699,6 +707,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       choices(["All", "Needs action"]);
       const seen = new Set<string>();
       for (const item of visible) {
+        if (item.remote) continue;
         const owner = byHost.get(item.host)!;
         for (const link of item.reviews) {
           const observation = owner.observations.get(reviewKey(link));
@@ -853,7 +862,9 @@ function preservePosition(list: HTMLElement) {
 }
 
 function workButton(item: Work, label: string) {
-  const node = button("", () => connect(item.host, { id: item.id, title: item.title, backend: item.backend }), "thread");
+  // A summary does not authorize a thread, review or command at the gateway.
+  const node = item.remote ? element("div", "", "thread")
+    : button("", () => connect(item.host, { id: item.id, title: item.title, backend: item.backend }), "thread");
   const icon = item.state === "Turn failed" ? "×" : item.group === "Running" ? "Ⅲ"
     : item.group === "Needs you" ? "◆" : item.group === "To review" ? "✓" : "–";
   const mark = element("b", icon, item.state === "Turn failed" ? "failed" : "");
@@ -961,6 +972,7 @@ function armExpiry(owner: Owner, deadline: number | undefined, render: () => voi
   if (deadline === undefined) return;
   owner.expiry = setTimeout(() => {
     dashboard.purge(owner.host);
+    owner.window = undefined;
     owner.items.clear();
     owner.updated = owner.coverage = undefined;
     owner.depth = 0;
@@ -997,6 +1009,8 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
       else {
         clearTimeout(owner.expiry);
         dashboard.purge(host);
+        owner.window = undefined;
+        owner.items.clear();
         owner.updated = owner.coverage = undefined;
         owner.depth = 0;
       }
@@ -1152,6 +1166,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
       }
       check(socket);
       const viewer = await openViewer(via ? { ...host, hostname: gateway!.host.hostname } : host, {
+        dashboard: !!direct && computers.length === 1,
         socket, key: from64(key), onOffers: direct ? changedRoutes : undefined, sign: async data => from64(await vault("sign", host.id, to64(data))),
       }, signal, changed, reason => offline(accessDenied(reason) ? "Access removed" : "Offline"), scopes => {
         if ((scopes & 3) !== 3) offline("Access removed");
@@ -1172,7 +1187,45 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
       owner.deny = () => offline("Access removed");
       owner.state = owner.depth ? "Catching up" : "Live";
       if (owner.depth) render();
-      await load();
+      if (viewer.dashboard) {
+        owner.state = "Catching up";
+        const session = gatewaySession(host, viewer, {
+          active: () => !stopped && !signal.aborted && owner.viewer === viewer,
+          retained: () => dashboard.range(host).window,
+          fail: error => offline(accessDenied(error) ? "Access removed" : "Offline"),
+          publish(view) {
+            const name = safeName(view.name);
+            if (name && ownerNames.get(host) !== name) {
+              ownerNames.set(host, name);
+              refreshNames();
+              void saveLocal(host).catch(storageFailure);
+            }
+            if (owner.window?.revision !== view.revision) owner.observations.clear();
+            owner.window = view;
+            owner.items = view.items;
+            owner.depth = view.depth;
+            owner.coverage = view.partial ? "degraded" : undefined;
+            owner.next = view.next;
+            owner.state = "Live";
+            owner.updated = Date.now();
+            clearTimeout(owner.expiry);
+            dashboard.commit(host, owner);
+            failures = 0;
+            render();
+          },
+        });
+        owner.load = session.load;
+        await session.start();
+      } else {
+        if (owner.window) {
+          dashboard.purge(host);
+          owner.window = undefined;
+          owner.depth = 0;
+          owner.items.clear();
+          render();
+        }
+        await load();
+      }
     } catch { offline(); }
   }
   await dial();

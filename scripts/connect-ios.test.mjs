@@ -39,7 +39,7 @@ const computerId = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0")
 const ownerId = computerId(1), officeId = computerId(2);
 const phoneKey = "A".repeat(43);
 
-async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
+async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
@@ -85,7 +85,8 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       grantReduced(scopes, offline);
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
-    return active = { navigation, offers, openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
+    return active = { navigation, offers, dashboard: !!followDashboard, followDashboard, closeDashboard() {},
+      openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
       const exact = method === "collection.read" && args.get(2).get(1) === "exact";
       const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
       calls.push([_host.id, method, target.get(1), target.get(2)]);
@@ -915,6 +916,137 @@ it("reconciles one disconnected owner without refreshing its live sibling", asyn
   expect(calls.map(([id]) => id)).toEqual([ownerId, officeId, officeId]);
   await tick(60000);
   expect(calls).toHaveLength(3);
+});
+
+it("isolates remote summaries and resumes only the applied dashboard membership", async () => {
+  const meta = tuple([tuple("local", "included"), tuple("remote", "catching-up")], 90, "local", "Studio");
+  const row = (owner, title, time) => tuple(owner, tuple("same", undefined, undefined, title, undefined, 1, undefined, time)
+    .set(17, "codex").set(18, "recent").set(19, false));
+  const rows = [row("remote", "Remote task", 2), row("local", "Local task", 1)];
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const page = vi.fn(() => tuple(3, new Uint8Array(32), tuple(9, 0), undefined, undefined, rows).set(10, meta));
+  const { main, calls, opened, tick, disconnect, downgrade } = await phone({ page, followDashboard: follow });
+  expect(follow).toHaveBeenCalledOnce();
+  expect(calls[0][3]).toEqual(tuple("gateway", "summary"));
+  const [remote, local] = main.querySelectorAll(".thread");
+  expect(remote.textContent).toContain("Remote task");
+  expect(local.textContent).toContain("Local task");
+  remote.click();
+  await tick();
+  expect(calls).toHaveLength(1);
+  const order = ["local", "remote"].map(owner => tuple(owner, "codex", "same"));
+  const change = tuple(new Uint8Array(32).fill(1), order, [row("local", "Renamed", 3)], meta);
+  follow.mock.calls[0][1].batch(tuple(1, 0, 1, [change], undefined, 9));
+  expect(main.querySelector(".thread").textContent).toContain("Renamed");
+  expect(main.querySelectorAll(".thread")[1]).toBe(remote);
+  disconnect(ownerId);
+  await tick(3100);
+  expect(opened).toEqual([ownerId, ownerId]);
+  expect(follow.mock.calls[1][0]).toEqual(tuple(9n, 1n));
+  expect(page).toHaveBeenCalledOnce();
+  downgrade(1);
+  expect(main.querySelectorAll(".thread")).toHaveLength(0);
+});
+
+it("rechecks a window whose grace ended while waiting for the resume ACK", async () => {
+  const metadata = tuple([tuple("local", "included")], 90, "local");
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const page = vi.fn(() => {
+    const summary = tuple("a", undefined, undefined, "Load " + page.mock.calls.length, undefined, 1, undefined, 1)
+      .set(17, "codex").set(18, "recent").set(19, false);
+    return tuple(3, new Uint8Array(32), tuple(3, 0), undefined, undefined, [tuple("local", summary)]).set(10, metadata);
+  });
+  const { main, tick } = await phone({ page, followDashboard: follow });
+  expect(main.textContent).toContain("Load 1");
+  follow.mockImplementationOnce(() => {});
+  visibility(true);
+  await tick(89000);
+  visibility(false);
+  await tick(1100);
+  expect(main.querySelector(".thread")).toBeNull();
+  follow.mock.calls[1][1].ready();
+  await tick();
+  expect(page).toHaveBeenCalledTimes(2);
+  expect(main.textContent).toContain("Load 2");
+});
+
+it("stages a replay until its target and drops a late page superseded by an update", async () => {
+  const meta = tuple([tuple("local", "included")], 90, "local");
+  const row = (id, time) => tuple("local", tuple(id, undefined, undefined, id, undefined, 1, undefined, time)
+    .set(17, "codex").set(18, "recent").set(19, false));
+  const batch = (seq, name) => tuple(1, seq - 1, seq, [tuple(new Uint8Array(32).fill(seq),
+    [tuple("local", "codex", name)], [row(name, seq)], meta, Uint8Array.of(1))], undefined, 9);
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const late = Promise.withResolvers();
+  const page = vi.fn((_, cursor) => cursor ? late.promise : tuple(3, new Uint8Array(32), tuple(9, 0),
+    undefined, undefined, [row("Original", 1)], Uint8Array.of(1)).set(10, meta));
+  const { main, tick, disconnect } = await phone({ page, followDashboard: follow });
+  follow.mockImplementationOnce(() => {});
+  disconnect(ownerId);
+  await tick(3100);
+  const feed = follow.mock.calls[1][1];
+  feed.batch(batch(1, "Intermediate"));
+  expect(main.textContent).toContain("Original");
+  feed.batch(batch(2, "Latest"));
+  feed.ready();
+  expect(main.textContent).toContain("Latest");
+  Array.from(main.querySelectorAll("button")).find(b => b.textContent.includes("More threads")).click();
+  await tick();
+  expect(page).toHaveBeenCalledTimes(2);
+  feed.batch(batch(3, "Newest"));
+  late.resolve(tuple(3, new Uint8Array(32).fill(2), tuple(9, 2), undefined, undefined, [row("Stale", 1)]).set(10, meta));
+  await tick();
+  expect(main.textContent).toContain("Newest");
+  expect(main.textContent).not.toContain("Stale");
+});
+
+it("bounds repair when a continuation keeps expiring after the replacement head", async () => {
+  const meta = tuple([tuple("local", "included")], 90, "local");
+  const head = tuple("local", tuple("first", undefined, undefined, "First", undefined, 1, undefined, 2)
+    .set(17, "codex").set(18, "recent").set(19, false));
+  const tail = tuple("local", tuple("next", undefined, undefined, "Next", undefined, 1, undefined, 1)
+    .set(17, "codex").set(18, "recent").set(19, false));
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  let expired = 0, initial = true;
+  const page = vi.fn((_, cursor) => {
+    if (cursor && !initial) {
+      // Cap the counterexample itself even if recovery recurses.
+      if (++expired > 2) throw new Error("Unbounded repair");
+      throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+    }
+    return tuple(3, new Uint8Array(32), tuple(3, 0), undefined, undefined, cursor ? [tail] : [head],
+      cursor ? undefined : Uint8Array.of(1)).set(10, meta);
+  });
+  const { main, tick } = await phone({ page, followDashboard: follow });
+  Array.from(main.querySelectorAll("button")).find(b => b.textContent.includes("More threads")).click();
+  await tick();
+  expect(main.textContent).toContain("Next");
+  initial = false;
+  follow.mock.calls[0][1].reset(new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED));
+  await tick();
+  expect(expired).toBe(1);
+  expect(page).toHaveBeenCalledTimes(4);
+});
+
+it("ignores a detached dashboard callback and purges late refusals on the current feed", async () => {
+  const metadata = tuple([tuple("local", "included")], 90, "local");
+  const summary = tuple("a", undefined, undefined, "First", undefined, 1, undefined, 1)
+    .set(17, "codex").set(18, "recent").set(19, false);
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const page = vi.fn(() => tuple(3, new Uint8Array(32), tuple(3, 0), undefined, undefined,
+    [tuple("local", summary)]).set(10, metadata));
+  const { main, tick } = await phone({ page, followDashboard: follow });
+  expect(follow).toHaveBeenCalledOnce();
+  visibility(true);
+  visibility(false);
+  await tick();
+  expect(follow).toHaveBeenCalledTimes(2);
+  expect(page).toHaveBeenCalledOnce();
+  const reset = new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+  follow.mock.calls[0][1].reset(reset);
+  expect(main.textContent).toContain("First");
+  follow.mock.calls[1][1].reset(reset);
+  expect(main.querySelectorAll(".thread")).toHaveLength(0);
 });
 
 it("clears the owner's dashboard rows immediately on loss of read access", async () => {
