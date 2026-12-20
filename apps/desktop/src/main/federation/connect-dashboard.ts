@@ -59,9 +59,10 @@ function allowed(phone: Session) {
 // must revalidate the owners before any summary can be delivered again.
 export class ConnectDashboard {
   private readonly checkpoints = new Map<Session | DashboardHistory, Checkpoint>();
-  private reading = false;
+  private reading?: Promise<void>;
 
-  get busy() { return this.reading; }
+  get busy() { return !!this.reading; }
+  get pendingRead() { return this.reading; }
 
   constructor(private readonly gateway: DashboardGateway,
     private readonly local: (phone: Session, cursor: Uint8Array | undefined, signal: AbortSignal) => Promise<Result>) {}
@@ -114,7 +115,8 @@ export class ConnectDashboard {
         }
       }
     };
-    this.reading = true;
+    const idle = Promise.withResolvers<void>();
+    this.reading = idle.promise;
     try {
       await Promise.all(Array.from({ length: Math.min(4, ids.length) }, worker));
       signal.throwIfAborted();
@@ -146,7 +148,8 @@ export class ConnectDashboard {
       return this.merge(phone, owners, local, pages, partial, request.page_limit ?? 50, prior, capture, history);
     } finally {
       clearTimeout(timer);
-      this.reading = false;
+      this.reading = undefined;
+      idle.resolve();
     }
   }
 
@@ -161,6 +164,19 @@ export class ConnectDashboard {
       const state = (partial && id === local) || record(page.metadata).get(1) !== "complete" ? "catching-up" : "included";
       coverage.push(tuple(id, state));
       digest.update(encodeCbor([id, state, page.collection_rev]));
+    }
+    const rev = digest.digest();
+    if (prior && !prior.rev.equals(rev)) return failure(E.ERR_CURSOR_EXPIRED);
+    const cursor = history?.log.current;
+    // Only a background head refresh can have an installed revision and
+    // no continuation. Every owner has reauthorized its revision above.
+    // Leave the live cursor and any later-page checkpoint untouched.
+    if (!prior && cursor && history?.revision?.equals(rev)) {
+      return { ok: true, value: {
+        kind: "Unchanged", collection_rev: rev, resume_epoch: cursor.epoch, resume_seq: cursor.seq,
+      } };
+    }
+    for (const [id, page] of pages) {
       const position = { ...prior?.positions.get(id), offset: prior?.positions.get(id)?.offset ?? 0 };
       positions.set(id, position);
       if (position.offset > page.items.length) return failure(E.ERR_CURSOR_EXPIRED);
@@ -178,15 +194,12 @@ export class ConnectDashboard {
         if (!boundary || compare(last, boundary) < 0) boundary = last;
       }
     }
-    const rev = digest.digest();
-    if (prior && !prior.rev.equals(rev)) return failure(E.ERR_CURSOR_EXPIRED);
     rows.sort(compare);
     const safe = boundary ? rows.indexOf(boundary) + 1 : rows.length;
     const items = rows.slice(0, Math.min(safe, limit)).map(item => tuple(item.owner, item.row));
     let page!: Page;
     const token = randomBytes(32);
     const metadata = tuple(coverage, 90);
-    const cursor = history?.log.current;
     const encoded = encodeCollectionPage(items, count => {
       items.length = count;
       for (const { owner } of rows.slice(0, count)) positions.get(owner)!.offset++;
@@ -212,9 +225,6 @@ export class ConnectDashboard {
     if (!encoded.ok) return encoded;
     const key = history ?? phone;
     if (history && !prior) {
-      // An unchanged background read must not replace the continuation
-      // already held by the phone, including a later page's checkpoint.
-      if (history.revision?.equals(rev)) return { ok: true, value: page };
       if (!history.install(page, encoded.value.bytes.length)) return failure(E.ERR_CURSOR_EXPIRED);
     }
     this.close(key);

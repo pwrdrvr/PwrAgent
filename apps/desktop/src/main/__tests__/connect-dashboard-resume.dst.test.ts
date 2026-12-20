@@ -17,7 +17,7 @@ afterEach(() => vi.useRealTimers());
 function model(owners: DashboardGateway["owners"] = () => new Map()) {
   vi.useFakeTimers();
   let version = 0;
-  const index = vi.fn(async () => ({ directories: [], threads: Array.from({ length: 51 }, (_, n) => ({
+  const index = vi.fn(async (_signal?: AbortSignal) => ({ directories: [], threads: Array.from({ length: 51 }, (_, n) => ({
     id: String(n), source: "codex" as const, title: "x".repeat(120) + (n ? n : "new-" + version),
     titleSource: "explicit" as const, inbox: { inInbox: false as const }, updatedAt: 100 - n, linkedDirectories: [],
   })) }));
@@ -45,10 +45,10 @@ function model(owners: DashboardGateway["owners"] = () => new Map()) {
         const page = response.value;
         return { page, epoch: page.resume_epoch!, seq: page.resume_seq };
       },
-      async open({ epoch, seq }: { epoch: bigint; seq: bigint }) {
-        const frame = eventFrame(SUB_OPEN, openParams({ subId: 1, topic: "dashboard",
+      async open({ epoch, seq }: { epoch: bigint; seq: bigint }, signal = life.signal, subId = 1) {
+        const frame = eventFrame(SUB_OPEN, openParams({ subId, topic: "dashboard",
           scope: { kind: "gateway", projection: "summary" }, resume: { epoch, seq } }));
-        await reads.handle(frame, life.signal, phone);
+        await reads.handle(frame, signal, phone);
         await vi.advanceTimersByTimeAsync(0);
         return replies.map(reply => reply.frameType);
       },
@@ -56,6 +56,119 @@ function model(owners: DashboardGateway["owners"] = () => new Map()) {
   }
   return { connect, reads, index, change: () => { version++; reads.invalidate(); } };
 }
+
+function remotePage(size = 0, visit = () => {}) {
+  const items = Array.from({ length: size }, (_, n) => {
+    const row = tuple(String(n), undefined, undefined, "Thread", undefined, 1, undefined, size - n)
+      .set(17, "codex").set(18, "recent").set(19, false);
+    const get = row.get.bind(row);
+    row.get = field => {
+      if (field === 8) visit();
+      return get(field);
+    };
+    return row;
+  });
+  return { ok: true as const, value: {
+    kind: "Page" as const, collection_rev: Buffer.alloc(32), range_rev: Buffer.alloc(32), resume_seq: 0n,
+    baseline_token: Buffer.alloc(16), items, metadata: tuple("complete"),
+  } };
+}
+
+it("waits for a busy reader without polling each dirty phone's grant", async () => {
+  const m = model();
+  const first = m.connect();
+  const head = await first.read();
+  await first.open(head);
+  const refresh = vi.spyOn(first.phone, "refresh");
+  const slow = Promise.withResolvers<Awaited<ReturnType<typeof m.index>>>();
+  m.index.mockImplementationOnce(() => slow.promise);
+  const other = m.connect("device-b").read();
+  m.change();
+  refresh.mockClear();
+  await vi.advanceTimersByTimeAsync(2000);
+  const attempts = refresh.mock.calls.length;
+  slow.resolve(await m.index());
+  await other;
+  await vi.advanceTimersByTimeAsync(200);
+  expect(first.replies.map(frame => frame.frameType)).toEqual([SUB_ACK, EVENT_BATCH]);
+  expect(attempts).toBeLessThanOrEqual(1);
+  m.reads.dispose();
+});
+
+it("publishes changes to a single-page dashboard without a continuation", async () => {
+  const m = model();
+  const snapshot = m.index.getMockImplementation()!;
+  m.index.mockImplementation(async signal => {
+    const value = await snapshot(signal);
+    return { ...value, threads: value.threads.slice(0, 2) };
+  });
+  const phone = m.connect();
+  const initial = await phone.read();
+  expect(initial.page.next_cursor).toBeUndefined();
+  await phone.open(initial);
+  m.change();
+  await vi.advanceTimersByTimeAsync(200);
+  expect(phone.replies.map(frame => frame.frameType)).toEqual([SUB_ACK, EVENT_BATCH]);
+  const batch = decodeValue(eventBatch(dashboardChange), eventFields(phone.replies[1]!));
+  expect(batch.events[0]).not.toHaveProperty("nextCursor");
+  m.reads.dispose();
+});
+
+it("reauthorizes before replay after a subscription closes on a still-connected phone", async () => {
+  let allowed = true;
+  const remote = async () => allowed ? remotePage(1) : failure(E.ERR_SCOPE_DENIED);
+  const m = model(() => new Map([["owner", remote]]));
+  const phone = m.connect();
+  const initial = await phone.read();
+  const subscription = new AbortController();
+  expect(await phone.open(initial, subscription.signal)).toEqual([SUB_ACK]);
+  m.change();
+  await vi.advanceTimersByTimeAsync(200);
+  expect(phone.replies.at(-1)?.frameType).toBe(EVENT_BATCH);
+  subscription.abort();
+  phone.replies.length = 0;
+  allowed = false;
+  expect(await phone.open(initial, phone.phone.signal, 2)).toEqual([SUB_RESET]);
+  expect(eventFields(phone.replies[0]!).get(3)).toBe(E.ERR_SCOPE_DENIED);
+  m.reads.dispose();
+});
+
+it("stops the last subscription's outstanding refresh without closing the phone", async () => {
+  const m = model();
+  const phone = m.connect();
+  const initial = await phone.read();
+  const subscription = new AbortController();
+  await phone.open(initial, subscription.signal);
+  const slow = Promise.withResolvers<Awaited<ReturnType<typeof m.index>>>();
+  m.index.mockImplementationOnce(() => slow.promise);
+  m.change();
+  await vi.advanceTimersByTimeAsync(200);
+  const signal = m.index.mock.calls.at(-1)![0]!;
+  subscription.abort();
+  slow.resolve(await m.index());
+  expect(phone.replies.map(frame => frame.frameType)).toEqual([SUB_ACK]);
+  expect(signal.aborted).toBe(true);
+  expect(phone.phone.signal.aborted).toBe(false);
+  m.reads.dispose();
+});
+
+it("checks every owner revision but does no row ranking on unchanged invalidations", async () => {
+  let visits = 0;
+  const page = remotePage(8, () => visits++);
+  const owner = vi.fn(async () => page);
+  const m = model(() => new Map([["a", owner], ["b", owner]]));
+  const phone = m.connect();
+  const initial = await phone.read();
+  expect(visits).toBeGreaterThan(0);
+  visits = 0;
+  await phone.open(initial);
+  for (let n = 0; n < 10; n++) m.reads.invalidateRemote("a");
+  await vi.advanceTimersByTimeAsync(200);
+  expect(owner).toHaveBeenCalledTimes(4);
+  expect(phone.replies.map(frame => frame.frameType)).toEqual([SUB_ACK]);
+  expect(visits).toBe(0);
+  m.reads.dispose();
+});
 
 it("numbers coalesced membership changes once and resumes only after the applied cursor", async () => {
   const m = model();

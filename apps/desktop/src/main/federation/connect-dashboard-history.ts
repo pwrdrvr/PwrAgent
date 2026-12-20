@@ -57,7 +57,8 @@ export class DashboardHistory {
     this.snapshotBytes = snapshotBytes;
     if (initial) return true;
     const event: DashboardChange = {
-      order, upserts, collectionRev: page.collection_rev, metadata, nextCursor: page.next_cursor,
+      order, upserts, collectionRev: page.collection_rev, metadata,
+      ...page.next_cursor ? { nextCursor: page.next_cursor } : {},
     };
     const { epoch, seq } = this.log.current;
     const bytes = encodeCbor(encodeValue(batch, {

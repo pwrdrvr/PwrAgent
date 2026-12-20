@@ -18,7 +18,7 @@ type View = {
   updating?: boolean;
   expires?: number;
   expiry?: NodeJS.Timeout;
-  remove?: ReturnType<NativeSubscriptionServer["register"]>;
+  subscription?: { signal: AbortSignal; remove: ReturnType<NativeSubscriptionServer["register"]> };
   opening?: AbortSignal;
 };
 
@@ -37,7 +37,7 @@ export class DashboardStreams {
     clearTimeout(view.expiry);
     view.history.dispose();
     this.aggregate.close(view.history);
-    view.remove?.(denied ? E.ERR_SCOPE_DENIED : E.ERR_CURSOR_EXPIRED);
+    view.subscription?.remove(denied ? E.ERR_SCOPE_DENIED : E.ERR_CURSOR_EXPIRED);
   }
 
   dispose() {
@@ -53,8 +53,8 @@ export class DashboardStreams {
     view.phone = undefined;
     if (view.updating) view.dirty = true;
     view.opening = undefined;
-    view.remove?.();
-    view.remove = undefined;
+    view.subscription?.remove();
+    view.subscription = undefined;
     view.expires = performance.now() + 90000;
     const timer = view.expiry = setTimeout(() => {
       if (view.expiry === timer) this.drop(view);
@@ -104,7 +104,7 @@ export class DashboardStreams {
     if (!view || !view.history.revision || view.expires !== undefined && view.expires <= performance.now()) {
       return reset(E.ERR_CURSOR_EXPIRED);
     }
-    if (view.phone && view.phone !== phone || view.opening || view.remove) return reset(E.ERR_OVERLOADED_BUSY);
+    if (view.phone && view.phone !== phone || view.opening || view.subscription) return reset(E.ERR_OVERLOADED_BUSY);
     if (!this.aggregate.matches(phone, view.binding)) {
       this.drop(view, true);
       return reset(E.ERR_SCOPE_DENIED);
@@ -125,19 +125,29 @@ export class DashboardStreams {
       view.expiry = undefined;
       view.expires = undefined;
       view.phone = phone;
-      const remove = view.remove = server.register(view.device, { owner: phone.localId, topic, scope }, {
+      const remove = server.register(view.device, { owner: phone.localId, topic, scope }, {
         get current() { return history.log.current; },
         follow: history.log.follow.bind(history.log),
         authorized: () => view.phone === phone && this.aggregate.matches(phone, view.binding),
       });
-      signal.addEventListener("abort", () => {
-        if (view.remove === remove) view.remove = undefined;
+      view.subscription = { signal, remove };
+      const detach = () => {
+        if (view.subscription?.remove !== remove) return;
+        view.subscription = undefined;
+        // A phone may close only the subscription. No standing owner
+        // authorization survives that boundary, even on the same socket.
+        if (view.updating || view.binding.owners.size) view.dirty = true;
         remove();
-      }, { once: true });
-      await server.handle(frame, signal, phone);
+      };
+      // Let the native publisher stop first. Removing its source before
+      // its abort listener runs would echo a reset to a closed stream.
+      const handling = server.handle(frame, signal, phone);
+      if (signal.aborted) detach();
+      else signal.addEventListener("abort", detach, { once: true });
+      await handling;
     } finally {
       if (view.opening === signal) view.opening = undefined;
-      if (view.dirty && view.remove) this.schedule();
+      if (view.dirty && view.subscription) this.schedule();
     }
   }
 
@@ -145,7 +155,7 @@ export class DashboardStreams {
     for (const view of this.views.values()) {
       if (owner && !view.binding.owners.has(owner)) continue;
       view.dirty = true;
-      if (view.remove) this.schedule();
+      if (view.subscription) this.schedule();
     }
   }
 
@@ -160,13 +170,17 @@ export class DashboardStreams {
   private async drain() {
     this.draining = true;
     try {
-      for (const view of [...this.views.values()]) {
-        if (!view.dirty || !view.phone || !view.remove || view.opening || this.views.get(view.device) !== view) continue;
-        await this.update(view, view.phone, view.phone.signal);
+      // Wait once per competing read. Re-resolve the attachment after
+      // waiting, since it can close or be replaced while the gate is held.
+      for (const device of [...this.views.keys()]) {
+        while (this.aggregate.pendingRead) await this.aggregate.pendingRead;
+        const view = this.views.get(device);
+        if (!view?.dirty || !view.phone || !view.subscription || view.opening) continue;
+        await this.update(view, view.phone, view.subscription.signal);
       }
     } finally {
       this.draining = false;
-      if ([...this.views.values()].some(v => v.dirty && v.remove)) this.schedule();
+      if ([...this.views.values()].some(v => v.dirty && v.subscription)) this.schedule();
     }
   }
 
