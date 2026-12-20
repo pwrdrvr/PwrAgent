@@ -1,0 +1,73 @@
+import type { AppServerBackendKind } from "./contracts/normalized-app-server";
+
+export const factorySetupGrants = [
+  "track_project", "pr_late", "route_jev", "observe_merge", "open_ready_pr", "repair_push", "semi_auto",
+] as const;
+
+export type FactorySetupGrant = typeof factorySetupGrants[number];
+export type FactorySetupBlocker = { grant: FactorySetupGrant; reason: string };
+
+export interface FactorySetupPlan {
+  projectKey: string;
+  instanceId: string;
+  repositoryKey?: string;
+  revision: string;
+  head: string;
+  changes: { grant: FactorySetupGrant; setting: string; before: unknown; after: unknown }[];
+  requiredGrants: FactorySetupGrant[];
+  prerequisites: FactorySetupBlocker[];
+}
+
+export interface FactorySetupOutcome {
+  status: "applied" | "partial" | "failed" | "stale";
+  readback: { setting: string; value: unknown }[];
+  remaining: FactorySetupBlocker[];
+}
+
+export interface SetupCaller {
+  backend: string;
+  threadId: string;
+  turnId?: string;
+}
+
+export interface SetupThread {
+  backend: AppServerBackendKind;
+  threadId: string;
+}
+
+export interface SetupDiscovery {
+  plan: FactorySetupPlan;
+  /** A null candidate requires operator approval to create a new Agent. */
+  agent: (SetupThread & { name: string }) | null;
+}
+
+export interface SetupProposal extends SetupDiscovery {
+  id: string;
+  version: number;
+  origin: SetupThread;
+  createdAt: number;
+  expiresAt: number;
+  status: "pending" | "applying" | "applied" | "partial" | "denied" | "stale" | "expired" | "failed" | "blocked";
+  approvedGrants: FactorySetupGrant[];
+  outcome?: FactorySetupOutcome;
+  reason?: string;
+}
+
+export type SetupProposalDecision = { id: string; version: number } & (
+  | { action: "approve"; grants: FactorySetupGrant[] }
+  | { action: "deny"; reason?: string }
+  | { action: "refresh" | "retry" }
+);
+
+export interface SetupProposalRequester {
+  discover(caller: SetupCaller, projectKey: string): Promise<SetupDiscovery>;
+  request(caller: SetupCaller, projectKey: string): Promise<SetupProposal>;
+  status(caller: SetupCaller, proposalId: string): Promise<SetupProposal>;
+}
+
+/** Local operator only. Neither this port nor its inputs cross the MCP boundary. */
+export interface SetupProposalOperator {
+  subscribe(listener: () => void): () => void;
+  list(): Promise<SetupProposal[]>;
+  decide(input: SetupProposalDecision): Promise<SetupProposal>;
+}
