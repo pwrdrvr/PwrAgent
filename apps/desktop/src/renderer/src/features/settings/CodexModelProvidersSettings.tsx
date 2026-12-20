@@ -867,6 +867,7 @@ function ProviderOutposts(props: {
     <>
       <p className="codex-provider-editor__group">Outposts</p>
       <SettingsField layout="trailing" label="Share with Outposts"
+        searchKeywords={["Outpost model proxies", "host keeps the key"]}
         help={(
           <>
             {props.hasKey ? (
