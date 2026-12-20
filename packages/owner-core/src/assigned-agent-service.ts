@@ -17,8 +17,9 @@ export interface AgentLifecycle {
   active(ref: TaskThread): Promise<boolean>;
   busy(ref: TaskThread): boolean;
   prepare(agent: AssignedAgent): Promise<void>;
-  create(agent: AssignedAgent): Promise<TaskThread>;
-  run(agent: AssignedAgent, thread: TaskThread): Promise<"busy" | (TaskActor & { text: string })>;
+  /** Recheck after host-side awaits, immediately before each provider call. */
+  create(agent: AssignedAgent, recheck: () => void): Promise<TaskThread>;
+  run(agent: AssignedAgent, thread: TaskThread, recheck: () => void): Promise<"busy" | (TaskActor & { text: string })>;
 }
 
 /** Allocate before the first await. Keep the ticket through the terminal
@@ -35,6 +36,17 @@ export class AssignedAgentService {
     const initial = this.registry.get(slug, projectKey);
     if (!initial) throw new Error("Unknown assigned agent");
     if (initial.paused) throw new Error("Assigned agent is paused");
+    // Isolated workers have no ticket to prevent a concurrent edit or pause.
+    const { id, updatedAt } = initial;
+    const current = () => {
+      signal.throwIfAborted();
+      const live = this.registry.get(slug, projectKey);
+      if (live?.paused) throw new Error("Assigned agent is paused");
+      if (!live || live.id !== id || live.updatedAt !== updatedAt) {
+        throw new Error("Assigned agent changed during dispatch");
+      }
+      return live;
+    };
     const ticket = initial.mode === "singleton" ? this.registry.enqueue(initial.id, host.caller) : undefined;
     const previous = this.tails.get(initial.id);
     let wake!: () => void;
@@ -58,10 +70,7 @@ export class AssignedAgentService {
         signal.throwIfAborted();
         while (!this.registry.first(initial.id, ticket)) await host.wait(signal);
       }
-      const agent = this.registry.get(slug, projectKey);
-      if (!agent || agent.id !== initial.id || initial.updatedAt !== agent.updatedAt) {
-        throw new Error("Assigned agent changed while queued");
-      }
+      const agent = current();
       await host.prepare(agent);
       signal.throwIfAborted();
       let thread = agent.activeSingletonThreadRef;
@@ -70,13 +79,13 @@ export class AssignedAgentService {
           while (host.busy(thread)) await host.wait(signal);
           if (!await host.active(thread)) thread = undefined;
         }
-        signal.throwIfAborted();
         if (!thread) {
-          thread = await host.create(agent);
+          current();
+          thread = await host.create(agent, current);
           if (ticket !== undefined) this.registry.bind(agent, thread);
         }
-        signal.throwIfAborted();
-        const result = await host.run(agent, thread);
+        current();
+        const result = await host.run(agent, thread, current);
         if (result !== "busy") return result;
         // A competing turn can now leave context on the refused thread.
         // Only a singleton may reuse it after that work finishes.

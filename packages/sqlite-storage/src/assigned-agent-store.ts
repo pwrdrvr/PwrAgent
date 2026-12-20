@@ -102,7 +102,7 @@ export class AssignedAgentStore {
         throw new Error("Role changed. Refresh the directory.");
       }
       if (remove && current) this.delete(current);
-      else this.upsert(input);
+      else this.writeDefinition(input, current, input.paused ?? current?.paused);
     }).immediate();
   }
 
@@ -130,20 +130,25 @@ export class AssignedAgentStore {
   upsert(input: AgentDefinition) {
     return this.state.raw.transaction(() => {
       const previous = this.get(input.slug, input.projectKey, true);
-      if (previous) this.writable(previous);
-      const now = Math.max(Date.now(), (previous?.updatedAt ?? 0) + 1);
-      const keep = previous?.mode === "singleton" && input.mode === "singleton"
-        && previous.defaultBackend === input.defaultBackend
-        && JSON.stringify(previous.toolAllowlist) === JSON.stringify(input.toolAllowlist);
-      const agent: AssignedAgent = {
-        ...input, id: previous?.id ?? randomUUID(), createdAt: previous?.createdAt ?? now, updatedAt: now,
-        activeSingletonThreadRef: keep ? previous.activeSingletonThreadRef : undefined,
-      };
-      this.state.raw.prepare(`INSERT INTO assigned_agents VALUES (?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET definition = excluded.definition`)
-        .run(agent.id, input.projectKey ?? "", input.slug, JSON.stringify(agent));
-      return agent;
+      // Only the operator's compare-and-change path can pause or resume a role.
+      return this.writeDefinition(input, previous, previous?.paused);
     }).immediate();
+  }
+
+  private writeDefinition(input: AgentDefinition, previous: AssignedAgent | undefined, paused: boolean | undefined) {
+    if (previous) this.writable(previous);
+    const now = Math.max(Date.now(), (previous?.updatedAt ?? 0) + 1);
+    const keep = previous?.mode === "singleton" && input.mode === "singleton"
+      && previous.defaultBackend === input.defaultBackend
+      && JSON.stringify(previous.toolAllowlist) === JSON.stringify(input.toolAllowlist);
+    const agent: AssignedAgent = {
+      ...input, paused, id: previous?.id ?? randomUUID(), createdAt: previous?.createdAt ?? now, updatedAt: now,
+      activeSingletonThreadRef: keep ? previous.activeSingletonThreadRef : undefined,
+    };
+    this.state.raw.prepare(`INSERT INTO assigned_agents VALUES (?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET definition = excluded.definition`)
+      .run(agent.id, input.projectKey ?? "", input.slug, JSON.stringify(agent));
+    return agent;
   }
 
   delete(agent: AssignedAgent) {
