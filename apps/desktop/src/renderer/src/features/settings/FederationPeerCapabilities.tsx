@@ -16,6 +16,8 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   navigation_snapshot_deltas: "exchange compact navigation updates",
   navigation_page_deltas_v1: "", // Wire encoding for an existing navigation grant.
   navigation_group_invalidations: "receive thread group membership changes",
+  navigation_thread_filter_v2: "",
+  thread_search_filter_v1: "",
   thread_grouping: "reorder and collapse sub-threads",
   // Owner-validated grouping negotiation; thread_grouping grants the action.
   thread_parent_mutation_v1: "",

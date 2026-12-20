@@ -48,7 +48,9 @@ export const workspacePageVectors = [
   } },
   { kind: "directory-index", key: 9, fields: { rangeUnchanged: { start: 10, count: 20 }, nextCursor: "next" } },
   { kind: "directory-index", key: 5, fields: {
-    metadata: { counts: { total: 4, active: 0, unread: 1, review: 0, threadStates: { waiting: 3, "active-local": 0 } },
+    metadata: { counts: { total: 4, active: 0, unread: 1, review: 0,
+      threadStates: { waiting: 3, "active-local": 0 },
+      threadGitStates: { uncommitted: 2, unpushed: 1, unknown: 1 } },
       coverage: { state: "complete" } },
   } },
 ] as const;

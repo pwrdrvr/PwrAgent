@@ -93,6 +93,7 @@ import {
   FEDERATION_GENERATE_INVITE_CHANNEL,
   FEDERATION_IMPORT_INVITE_CHANNEL,
   FEDERATION_OPEN_WINDOW_CHANNEL,
+  FEDERATION_OPEN_ALL_MACHINES_WINDOW_CHANNEL,
   FEDERATION_PIN_IMPACT_CHANNEL,
   FEDERATION_RESET_ENROLLMENT_CHANNEL,
   FEDERATION_SET_PEER_ROLE_CHANNEL,
@@ -121,7 +122,7 @@ import {
   getFederationTailscaleService,
 } from "../../federation/federation-tailscale";
 import { getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
-import { createFederationWindow } from "../federation/federation-window";
+import { createAllMachinesWindow, createFederationWindow } from "../federation/federation-window";
 
 const rendererSubscriptionCleanupIds = new Set<number>();
 
@@ -208,6 +209,7 @@ export function registerFederationIpcHandlers(): void {
     return change;
   });
   ipcMain.removeHandler(FEDERATION_OPEN_WINDOW_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_OPEN_ALL_MACHINES_WINDOW_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_HEALTH_CHANNEL);
   ipcMain.removeHandler(FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL);
   ipcMain.removeHandler(FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL);
@@ -421,6 +423,16 @@ export function registerFederationIpcHandlers(): void {
         opened: true,
         windowId: window.id,
         target: request.target,
+      };
+    },
+  );
+  ipcMain.handle(
+    FEDERATION_OPEN_ALL_MACHINES_WINDOW_CHANNEL,
+    async (): Promise<{ opened: boolean; windowId: number }> => {
+      const window = createAllMachinesWindow();
+      return {
+        opened: true,
+        windowId: window.id,
       };
     },
   );
@@ -689,6 +701,7 @@ export function disposeFederationIpcHandlers(): void {
   ipcMain.removeHandler(FEDERATION_OPEN_ACTIVITY_CHANNEL);
   ipcMain.removeHandler(FEDERATION_ACTIVITY_TOPMOST_CHANNEL);
   ipcMain.removeHandler(FEDERATION_OPEN_WINDOW_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_OPEN_ALL_MACHINES_WINDOW_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_HEALTH_CHANNEL);
   ipcMain.removeHandler(FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL);
   ipcMain.removeHandler(FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL);

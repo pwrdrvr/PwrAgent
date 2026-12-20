@@ -209,9 +209,17 @@ import { useDesktopApi, type DesktopApi } from "./lib/desktop-api";
 import { remoteApplicationInstanceIdFor, useDesktopApplications } from "./lib/useDesktopApplications";
 import { useEventCallback } from "./lib/useEventCallback";
 import {
+  isAllMachinesViewerWindow,
   readRendererFederationLabel,
   readRendererFederationTarget,
 } from "./lib/federation-window";
+import {
+  AllMachinesOfflineFooter,
+  AllMachinesSelector,
+  AllMachinesViewContext,
+  type AllMachinesViewContextValue,
+} from "./features/federation/AllMachinesControls";
+import { useAllMachinesNavigation } from "./features/federation/useAllMachinesNavigation";
 import { useFederationPeerConnectivity } from "./lib/useFederationPeerConnectivity";
 import { resolveRemotePeerOfflineState } from "./lib/federation-peer-offline";
 import { useFederationHealth } from "./lib/useFederationHealth";
@@ -1801,6 +1809,8 @@ function DesktopAppShell(props: {
     ? settings.snapshot.models.providerDefaults ?? {}
     : undefined, [settings.snapshot]);
   const archiveGroupConfirmation = useArchiveGroupConfirmation();
+  const isAllMachinesWindow = useMemo(() => isAllMachinesViewerWindow(), []);
+  const [directoryFilterDialogRequest, setDirectoryFilterDialogRequest] = useState(0);
   const navigation = useThreadNavigation(desktopApi, {
     confirmArchiveGroup: archiveGroupConfirmation.confirm,
     enabled: normalAppEnabled,
@@ -1812,6 +1822,14 @@ function DesktopAppShell(props: {
     progressiveInitialRefresh: true,
     threadViewVisible: mainView === "thread",
     localFederationInstanceId: liveFederationHealth?.instanceId,
+  });
+  const allMachinesNav = useAllMachinesNavigation({
+    enabled: normalAppEnabled && isAllMachinesWindow,
+    desktopApi,
+    browseMode: navigation.browseMode,
+    directoryFilter: navigation.directoryFilter,
+    attentionScope: navigation.attentionScope,
+    reactionFilter: navigation.reactionFilter,
   });
   const sidebarThreadActions = useSidebarThreadActions(desktopApi, showAppNotice, navigation.refresh);
   const unbindMessagingBinding = useEventCallback(
@@ -2353,6 +2371,15 @@ function DesktopAppShell(props: {
     browseMode: navigation.browseMode,
     onBrowseModeChange: navigation.setBrowseMode,
     threadLensesEmpty: navigation.threadLensesEmpty,
+    onOpenDirectoryFilter: () => {
+      if (navigation.browseMode !== "directories") {
+        navigation.setBrowseMode("directories");
+      }
+      setDirectoryFilterDialogRequest((count) => count + 1);
+    },
+    onOpenAllMachines: () => {
+      void desktopApi?.openAllMachinesWindow?.();
+    },
   });
   // ⌘⇧F / ⌃⇧F opens the global thread search screen; ⌘F is the focus-sensitive
   // context find; ⌘K always lands on the thread-list quick search.
@@ -3748,6 +3775,26 @@ function DesktopAppShell(props: {
     windowBackendSummaries,
     desktopApi,
   );
+  const allMachinesViewContext = useMemo<AllMachinesViewContextValue | undefined>(
+    () => (isAllMachinesWindow
+      ? {
+          machinesById: allMachinesNav.machinesById,
+          localMachine: {
+            instanceId: localMachine.instanceId,
+            icon: localMachine.celestialIcon,
+            label: localMachine.shortLabel ?? localMachine.label,
+          },
+        }
+      : undefined),
+    [
+      isAllMachinesWindow,
+      allMachinesNav.machinesById,
+      localMachine.instanceId,
+      localMachine.celestialIcon,
+      localMachine.shortLabel,
+      localMachine.label,
+    ],
+  );
   const selectedLaunchpadForMachine = navigation.selectedLaunchpad;
   const launchpadMachine = ((): LaunchpadMachineControl | undefined => {
     const windowTarget = readRendererFederationTarget();
@@ -4278,6 +4325,43 @@ function DesktopAppShell(props: {
         selectedLaunchpad: navigation.selectedLaunchpad,
         launchpadMachine,
         threadMachine,
+        openInOwnerWindow: (() => {
+          if (!isAllMachinesWindow || !navigation.selectedThread) return undefined;
+          const target = navigation.selectedThread.federation?.ref.target;
+          if (!target || !isRemoteFederationTarget(target)) return undefined;
+          const machine = allMachinesNav.machinesById.get(target.instanceId);
+          const label = machine?.shortLabel
+            ?? machine?.label
+            ?? navigation.selectedThread.federation?.instanceLabel
+            ?? target.instanceId;
+          return {
+            label,
+            onOpen: () => {
+              void desktopApi?.openFederationWindow?.({
+                target,
+                initialThread: {
+                  target,
+                  backend: navigation.selectedThread!.source,
+                  threadId: navigation.selectedThread!.id,
+                },
+              });
+            },
+          };
+        })(),
+        staleOwnerNotice: (() => {
+          if (!isAllMachinesWindow || !navigation.selectedThread) return undefined;
+          const target = navigation.selectedThread.federation?.ref.target;
+          if (!target || !isRemoteFederationTarget(target)) return undefined;
+          if (!allMachinesNav.staleMachineIds.has(target.instanceId)) return undefined;
+          const machine = allMachinesNav.machinesById.get(target.instanceId);
+          return {
+            machineLabel: machine?.shortLabel
+              ?? machine?.label
+              ?? navigation.selectedThread.federation?.instanceLabel
+              ?? target.instanceId,
+            staleSinceMs: machine?.staleSinceMs,
+          };
+        })(),
         selectedThread: navigation.selectedThread,
         threads: navigation.threads,
         suppressBranchDriftDialog: mainView === "settings",
@@ -4620,6 +4704,7 @@ function DesktopAppShell(props: {
           starMap={starMapControls}
           actions={mastheadActions}
         />
+        <AllMachinesViewContext.Provider value={allMachinesViewContext}>
         <ContextMoonPreferencesProvider
           style={
             settings.snapshot?.general.appearance.contextMoon?.value
@@ -4682,19 +4767,40 @@ function DesktopAppShell(props: {
             onReactionFilterChange={navigation.setReactionFilter}
             directoryFilter={navigation.directoryFilter}
             onDirectoryFilterChange={navigation.setDirectoryFilter}
+            directoryFilterDialogRequest={directoryFilterDialogRequest}
+            allMachines={isAllMachinesWindow}
+            allMachinesHeader={isAllMachinesWindow ? (
+              <AllMachinesSelector
+                machines={allMachinesNav.machines}
+                filter={allMachinesNav.machineFilter}
+                onChange={allMachinesNav.setMachineFilter}
+              />
+            ) : undefined}
+            allMachinesOfflineFooter={isAllMachinesWindow && allMachinesNav.offlineMachines.length > 0 ? (
+              <AllMachinesOfflineFooter offlineMachines={allMachinesNav.offlineMachines} />
+            ) : undefined}
+            allMachinesOwnerCounts={isAllMachinesWindow ? allMachinesNav.ownerCounts : undefined}
+            allMachinesAttentionReactionFacets={isAllMachinesWindow ? allMachinesNav.attentionReactionFacets : undefined}
+            allMachinesLensReactionFacets={isAllMachinesWindow ? allMachinesNav.lensReactionFacets : undefined}
+            allMachinesFilterMatches={isAllMachinesWindow ? allMachinesNav.filterMatches : undefined}
+            allMachinesPartialCounts={isAllMachinesWindow ? allMachinesNav.hasPartialCounts : undefined}
+            allMachinesFilterCardNote={isAllMachinesWindow ? allMachinesNav.filterCardNote : undefined}
+            machineFilter={isAllMachinesWindow ? allMachinesNav.machineFilter : undefined}
+            onMachineFilterChange={isAllMachinesWindow ? allMachinesNav.setMachineFilter : undefined}
+            allMachinesList={isAllMachinesWindow ? allMachinesNav.machines : undefined}
             pinnedThreadsOnTop={navigation.pinnedThreadsOnTop}
             pinnedGroupCollapsed={navigation.pinnedGroupCollapsed}
             onSetPinnedGroupCollapsed={navigation.setPinnedGroupCollapsed}
-            threadLensesEmpty={navigation.threadLensesEmpty}
+            threadLensesEmpty={isAllMachinesWindow ? allMachinesNav.threads.length === 0 && allMachinesNav.directories.length === 0 : navigation.threadLensesEmpty}
             creatingThread={navigation.creatingThread}
-            pagedNavigation={navigation.pagedNavigation}
-            pagesAwaitingRows={navigation.pagesAwaitingRows}
-            directoryIndexReady={navigation.directoryIndexReady}
+            pagedNavigation={isAllMachinesWindow ? undefined : navigation.pagedNavigation}
+            pagesAwaitingRows={isAllMachinesWindow ? undefined : navigation.pagesAwaitingRows}
+            directoryIndexReady={isAllMachinesWindow ? allMachinesNav.ownerCounts !== undefined : navigation.directoryIndexReady}
             selectedThreadDirectoryKeys={navigation.pagedNavigation.selectedDirectoryKeys}
-            directories={navigation.directories}
+            directories={isAllMachinesWindow ? allMachinesNav.directories : navigation.directories}
             error={navigation.error}
-            inboxThreads={navigation.inboxThreads}
-            recentThreads={navigation.recentThreads}
+            inboxThreads={isAllMachinesWindow ? allMachinesNav.threads : navigation.inboxThreads}
+            recentThreads={isAllMachinesWindow ? allMachinesNav.threads : navigation.recentThreads}
             attentionPromoteOnTurnEnd={
               settings.snapshot?.general.attentionPromoteOnTurnEnd?.value ?? true
             }
@@ -4726,7 +4832,7 @@ function DesktopAppShell(props: {
             selectedItemKey={navigation.selectedItemKey}
             thinkingThreadKeys={session.thinkingThreadKeys}
             agentCommandThreadKeys={session.agentCommandThreadKeys}
-            threads={navigation.threads}
+            threads={isAllMachinesWindow ? allMachinesNav.threads : navigation.threads}
             automationsActive={mainView === "automations"}
             automationsSchedulingStatus={automationsSchedulingStatus}
             threadSearchActive={mainView === "search"}
@@ -4983,7 +5089,28 @@ function DesktopAppShell(props: {
                 history={historyNav}
                 remotePeerOffline={remotePeerOffline}
                 state={threadSearchState}
-                threads={navigation.threads}
+                threads={isAllMachinesWindow ? allMachinesNav.threads : navigation.threads}
+                allMachines={isAllMachinesWindow}
+                machineOptions={isAllMachinesWindow
+                  ? allMachinesNav.machines.filter((m) => m.status !== "offline")
+                  : liveFederationHealth?.peers?.length
+                    ? [
+                        {
+                          instanceId: liveFederationHealth.instanceId ?? "local",
+                          label: liveFederationHealth.localLabel || "This Mac",
+                          shortLabel: liveFederationHealth.localShortLabel ?? liveFederationHealth.localLabel ?? "This Mac",
+                        },
+                        ...liveFederationHealth.peers
+                          .filter((peer) => peer.status === "connected")
+                          .map((peer) => ({
+                            instanceId: peer.id,
+                            label: peer.label,
+                            shortLabel: peer.shortLabel ?? peer.label,
+                          })),
+                      ]
+                    : undefined}
+                stateCounts={isAllMachinesWindow ? allMachinesNav.ownerCounts?.threadStates : undefined}
+                gitCounts={isAllMachinesWindow ? allMachinesNav.ownerCounts?.threadGitStates : undefined}
                 onClose={() => {
                   // Esc pops the search screen off the history stack (same as the
                   // title-bar Back button); if there's nowhere to go back to,
@@ -5182,7 +5309,7 @@ function DesktopAppShell(props: {
                 }}
                 desktopApi={desktopApi}
                 directories={navigation.directories}
-                threads={navigation.threads}
+                threads={isAllMachinesWindow ? allMachinesNav.threads : navigation.threads}
                 onClose={() => setMainView("thread")}
                 onOpenMessagingActivity={openMessagingActivityWindow}
                 onOpenMessagingSettings={openMessagingSettings}
@@ -5358,6 +5485,7 @@ function DesktopAppShell(props: {
           ) : null}
         </div>
         </ContextMoonPreferencesProvider>
+        </AllMachinesViewContext.Provider>
 
         {todoFullAccessRiskDialog}
       </TranscriptLinkProvider>

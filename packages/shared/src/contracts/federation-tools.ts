@@ -327,6 +327,7 @@ export type SearchFederationThreadsToolArgs = {
   projectKeys?: string[];
   updatedAfter?: number;
   updatedBefore?: number;
+  threadFilter?: import("./navigation").NavigationThreadFilter;
   /**
    * Which instances to search: `all` (default) is local plus every
    * connected peer, `local` is this instance only, `remote` is every

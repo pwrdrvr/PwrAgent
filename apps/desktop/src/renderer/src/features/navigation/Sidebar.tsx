@@ -124,8 +124,24 @@ import {
 } from "@pwragent/shared/thread-pins";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import { isSubthreadLaunchpadKey, navigationThreadInAttentionScope } from "@pwragent/shared/contracts/navigation";
-import { normalizeNavigationThreadFilter } from "@pwragent/shared/navigation-thread-filter";
+import {
+  clearNavigationThreadFilterFacet,
+  cycleNavigationThreadFilterGit,
+  cycleNavigationThreadFilterState,
+  normalizeNavigationThreadFilter,
+} from "@pwragent/shared/navigation-thread-filter";
+import type {
+  NavigationGitStateCounts,
+  NavigationMachineFilter,
+} from "@pwragent/shared/contracts/navigation";
 import { useDirectoryThreadFilter } from "./useDirectoryThreadFilter";
+import {
+  describeDirectoriesFilterLabel,
+  DirectoriesFilterDialog,
+  DirectoriesFilterStrip,
+  type StripMachineOption,
+} from "./DirectoriesFilterStrip";
+import { AllMachinesTag } from "../federation/AllMachinesControls";
 import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
 import {
   isFederationViewerWindow,
@@ -288,6 +304,7 @@ import { completedStartInAttention } from "./pending-thread-starts";
 import {
   ATTENTION_SCOPE_LABELS,
   AttentionIndicator,
+  DirectoriesTriStateCard,
   AttentionReviewReadout,
   AttentionTurnReadouts,
   attentionScopeIndicator,
@@ -601,11 +618,26 @@ type SidebarProps = {
   /** The Directories lens's thread filter, from its card. */
   directoryFilter?: NavigationThreadFilter;
   /**
-   * Opens Directories filtered by state and emoji, from its card's rows and
-   * chips or the line over its list. Absent, the Directories card stays a
-   * description.
+   * Opens Directories filtered by state, working tree, and emoji, from its
+   * card's rows and chips or the strip over its list. Absent, the Directories
+   * card stays a description.
    */
   onDirectoryFilterChange?: (filter: NavigationThreadFilter | undefined) => void;
+  /** Incremented by `⌥⌘F` to open the keyboard Directories filter dialog. */
+  directoryFilterDialogRequest?: number;
+  /** Consolidated All Machines window mode & data slots. */
+  allMachines?: boolean;
+  allMachinesHeader?: ReactNode;
+  allMachinesOfflineFooter?: ReactNode;
+  allMachinesOwnerCounts?: NavigationCounts;
+  allMachinesAttentionReactionFacets?: readonly NavigationReactionFacet[];
+  allMachinesLensReactionFacets?: readonly NavigationReactionFacet[];
+  allMachinesFilterMatches?: { keys: ReadonlySet<string>; total: number; countByKey: ReadonlyMap<string, number> };
+  allMachinesPartialCounts?: boolean;
+  allMachinesFilterCardNote?: string;
+  machineFilter?: NavigationMachineFilter;
+  onMachineFilterChange?: (filter: NavigationMachineFilter | undefined) => void;
+  allMachinesList?: readonly StripMachineOption[];
   onCreateThread: () => Promise<void>;
   onCreateThreadWithoutDirectory?: () => Promise<void>;
   /**
@@ -2023,16 +2055,37 @@ function SidebarContent(props: SidebarProps) {
   );
   const selectedThreadDirectoryKeys = props.selectedThreadDirectoryKeys;
   const indexSelectedItemKey = props.selectedItemKey;
-  const projectIndexEntries = useMemo((): ProjectIndexEntry[] => {
-    if (!projectIndexEnabled) return [];
+  const [filterDialogOpen, setFilterDialogOpen] = useState(false);
+  const filterDialogReturnFocusRef = useRef<HTMLElement | null>(null);
+  const directoriesTabRef = useRef<HTMLButtonElement | null>(null);
+  const lastFilterDialogRequestRef = useRef(props.directoryFilterDialogRequest ?? 0);
+  useEffect(() => {
+    const req = props.directoryFilterDialogRequest ?? 0;
+    if (req > lastFilterDialogRequestRef.current) {
+      lastFilterDialogRequestRef.current = req;
+      filterDialogReturnFocusRef.current = document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : directoriesTabRef.current;
+      setFilterDialogOpen(true);
+    }
+  }, [props.directoryFilterDialogRequest]);
+
+  const effectiveFilterMatches = props.allMachinesFilterMatches ?? directoryFilterView.matches;
+  const { projectIndexEntries, unmatchedProjectIndexEntries } = useMemo(() => {
+    if (!projectIndexEnabled) {
+      return { projectIndexEntries: [] as ProjectIndexEntry[], unmatchedProjectIndexEntries: [] as ProjectIndexEntry[] };
+    }
     const selectedKeys = new Set(selectedThreadDirectoryKeys);
-    const projects = renderedDirectories.filter(
+    const allProjects = props.directories.filter(
       (directory) => !isSubthreadLaunchpadKey(directory.key),
     );
-    const pinned = projects.filter(isPinnedDirectory).sort(comparePinnedDirectories);
-    const unpinned = projects.filter((directory) => !isPinnedDirectory(directory));
+    const sourceProjects = directoryFilter && effectiveFilterMatches
+      ? allProjects
+      : renderedDirectories.filter((directory) => !isSubthreadLaunchpadKey(directory.key));
+    const pinned = sourceProjects.filter(isPinnedDirectory).sort(comparePinnedDirectories);
+    const unpinned = sourceProjects.filter((directory) => !isPinnedDirectory(directory));
     const federationViewer = isFederationViewerWindow();
-    return [...pinned, ...unpinned].map((directory) => ({
+    const toEntry = (directory: NavigationDirectorySummary, matchCount?: number): ProjectIndexEntry => ({
       key: directory.key,
       label: formatDirectoryDisplayLabel(directory) ?? directory.label,
       containsSelection:
@@ -2040,23 +2093,47 @@ function SidebarContent(props: SidebarProps) {
         || selectedKeys.has(directory.key),
       ...projectTurnMarks(directory.counts, federationViewer),
       review: (directory.counts?.review ?? 0) > 0,
+      ...(matchCount !== undefined ? { matchCount } : {}),
       ...(isProjectForgeActivityPaused(directory) ? { forgeActivityPaused: true } : {}),
       ...(isPinnedDirectory(directory) ? { pinned: true } : {}),
       ...(isPinnableDirectoryKind(directory) ? { movable: true } : {}),
-      // The header's "+": a project set up only on a peer starts its
-      // thread there, through the machine menu.
       ...(directory.localAvailability === "unconfigured"
         ? { launch: "remote" as const }
         : {
             launch: "local" as const,
             ...(hasPendingLaunchpadState(directory) ? { launchpadDraft: true } : {}),
           }),
-    }));
-  }, [indexSelectedItemKey, projectIndexEnabled, renderedDirectories, selectedThreadDirectoryKeys]);
-  // One project needs no map.
+    });
+    const ordered = [...pinned, ...unpinned];
+    if (directoryFilter && effectiveFilterMatches) {
+      const matched: ProjectIndexEntry[] = [];
+      const unmatched: ProjectIndexEntry[] = [];
+      for (const directory of ordered) {
+        if (effectiveFilterMatches.keys.has(directory.key)) {
+          matched.push(toEntry(directory, effectiveFilterMatches.countByKey.get(directory.key)));
+        } else {
+          unmatched.push(toEntry(directory));
+        }
+      }
+      return { projectIndexEntries: matched, unmatchedProjectIndexEntries: unmatched };
+    }
+    return {
+      projectIndexEntries: ordered.map((directory) => toEntry(directory)),
+      unmatchedProjectIndexEntries: [] as ProjectIndexEntry[],
+    };
+  }, [
+    directoryFilter,
+    effectiveFilterMatches,
+    indexSelectedItemKey,
+    projectIndexEnabled,
+    props.directories,
+    renderedDirectories,
+    selectedThreadDirectoryKeys,
+  ]);
+  // One project needs no map (unless a filter folded the other projects under +N no match).
   const projectIndexShown = projectIndexEnabled
     && !props.projectIndexHidden
-    && projectIndexEntries.length >= 2;
+    && (projectIndexEntries.length + unmatchedProjectIndexEntries.length) >= 2;
   const onProjectIndexWidthChange = props.onProjectIndexWidthChange;
   // Asked when the toggle's tooltip opens. The narrow-sidebar case is the
   // container query's call (app.css, `sidebar-lanes`), so it is read off the
@@ -2106,11 +2183,14 @@ function SidebarContent(props: SidebarProps) {
   const ownerCountPage = directoryIndexResource?.state.page;
   // Coverage reports discovery progress separately. Suppressing the owner's
   // known counts while checking would make accepted running turns look idle.
-  const ownerCounts = ownerCountPage?.counts;
+  const ownerCounts = props.allMachinesOwnerCounts ?? ownerCountPage?.counts;
+  const effectiveAttentionReactionFacets = props.allMachinesAttentionReactionFacets ?? sidebarPageState.attentionReactionFacets;
+  const effectiveLensReactionFacets = props.allMachinesLensReactionFacets ?? sidebarPageState.lensReactionFacets;
   const attentionCounts = readAttentionCounts(ownerCounts, Boolean(federationTarget));
-  const remoteSignalVisible = useLingeringRemoteActiveSignal(
+  const lingeringRemoteSignalVisible = useLingeringRemoteActiveSignal(
     attentionCounts.activeRemote,
   );
+  const remoteSignalVisible = Boolean(props.allMachines) || lingeringRemoteSignalVisible;
   const revealSelectedThreadRequest = props.revealSelectedThreadRequest;
   const navigationThreads = props.threads;
   const navigationThreadByKey = useMemo(
@@ -4715,7 +4795,10 @@ function SidebarContent(props: SidebarProps) {
             the shell as this aside's sibling so it can straddle the border
             that `overflow: hidden` keeps every child from reaching. */}
         <header className="sidebar__masthead">
-          <BrandLockup variant="sidebar" />
+          <div className="sidebar__brand-group">
+            <BrandLockup variant="sidebar" />
+            {props.allMachines ? <AllMachinesTag /> : null}
+          </div>
 
           <div className="sidebar__masthead-actions">
             {federationLabel ? null : props.mastheadVoiceControl}
@@ -4814,7 +4897,13 @@ function SidebarContent(props: SidebarProps) {
           </div>
         ) : null}
 
-        {!federationLabel && (props.activeProfile || props.onOpenFactory) ? (
+        {props.allMachines && props.allMachinesHeader ? (
+          <div className="sidebar__all-machines-bar">
+            {props.allMachinesHeader}
+          </div>
+        ) : null}
+
+        {!props.allMachines && !federationLabel && (props.activeProfile || props.onOpenFactory) ? (
           <SidebarProfileIdentityStrip
             activeProfile={props.activeProfile}
             profiles={props.profiles}
@@ -4873,7 +4962,7 @@ function SidebarContent(props: SidebarProps) {
                     onSelect={() => props.onBrowseModeChange(mode)}
                     scope={attentionScope}
                     onSelectScope={props.onAttentionScopeChange}
-                    reactionFacets={sidebarPageState.attentionReactionFacets}
+                    reactionFacets={effectiveAttentionReactionFacets}
                     reactionFilter={props.browseMode === mode ? reactionFilter : undefined}
                     onReactionFilterChange={onReactionFilterChange
                       ? (filter) => onReactionFilterChange(mode, filter) : undefined}
@@ -4881,14 +4970,23 @@ function SidebarContent(props: SidebarProps) {
                 ) : mode === "directories" ? (
                   <DirectoriesLensTab
                     key={mode}
+                    tabRef={directoriesTabRef}
                     active={props.browseMode === mode}
                     counts={ownerCounts?.threadStates ?? (ownerCounts ? {} : undefined)}
+                    gitCounts={ownerCounts?.threadGitStates}
+                    allMachines={props.allMachines}
+                    partialCounts={props.allMachinesPartialCounts}
+                    note={props.allMachinesFilterCardNote}
                     onSelect={() => props.onBrowseModeChange(mode)}
                     filter={directoryFilter}
                     onFilterChange={props.onDirectoryFilterChange}
+                    onOpenFilterDialog={() => {
+                      filterDialogReturnFocusRef.current = directoriesTabRef.current;
+                      setFilterDialogOpen(true);
+                    }}
                     // Updated and Created count every thread outside Settled,
                     // which is Directories' population too.
-                    reactionFacets={sidebarPageState.lensReactionFacets}
+                    reactionFacets={effectiveLensReactionFacets}
                   />
                 ) : (
                   <LensTab
@@ -4939,6 +5037,7 @@ function SidebarContent(props: SidebarProps) {
           {projectIndexShown && onProjectIndexWidthChange ? (
             <ProjectIndex
               projects={projectIndexEntries}
+              unmatchedProjects={unmatchedProjectIndexEntries}
               scrollRegionRef={scrollRegionRef}
               scrollRegionId={scrollRegionId}
               spy={props.browseMode === "directories" && !listStatus}
@@ -4946,8 +5045,8 @@ function SidebarContent(props: SidebarProps) {
               onWidthChange={onProjectIndexWidthChange}
               onJump={jumpToProject}
               onOpenContextMenu={openProjectIndexContextMenu}
-              onDropProject={projectIndexReorders ? dropProjectFromIndex : undefined}
-              onMoveProject={projectIndexReorders ? moveProjectFromIndex : undefined}
+              onDropProject={projectIndexReorders && !props.allMachines ? dropProjectFromIndex : undefined}
+              onMoveProject={projectIndexReorders && !props.allMachines ? moveProjectFromIndex : undefined}
               projectCard={indexLaunch.projectCard}
               onNewThread={indexLaunch.onNewThread}
               onOpenMachineMenu={indexLaunch.onOpenMachineMenu}
@@ -4980,13 +5079,70 @@ function SidebarContent(props: SidebarProps) {
                 onChange={(filter) => onReactionFilterChange(reactionLens, filter)}
               />
             ) : null}
-            {directoryFilter && props.onDirectoryFilterChange ? (
-              <DirectoryFilterStrip
+            {((directoryFilter && props.onDirectoryFilterChange)
+              || (props.allMachines && props.machineFilter?.include?.length)) ? (
+              <DirectoriesFilterStrip
                 filter={directoryFilter}
-                matches={directoryFilterView.matches}
+                machineFilter={props.machineFilter}
+                machines={props.allMachinesList}
+                matches={effectiveFilterMatches}
                 stateCounts={ownerCounts?.threadStates}
-                facets={sidebarPageState.lensReactionFacets}
-                onChange={props.onDirectoryFilterChange}
+                gitCounts={ownerCounts?.threadGitStates}
+                facets={effectiveLensReactionFacets}
+                onChange={(next) => props.onDirectoryFilterChange?.(next)}
+                onMachineFilterChange={props.onMachineFilterChange}
+                onOpenFilterDialog={props.onDirectoryFilterChange ? (trigger) => {
+                  filterDialogReturnFocusRef.current = trigger;
+                  setFilterDialogOpen(true);
+                } : undefined}
+                onFocusDirectoriesTab={() => directoriesTabRef.current?.focus()}
+              />
+            ) : null}
+            {props.onDirectoryFilterChange ? (
+              <DirectoriesFilterDialog
+                open={filterDialogOpen}
+                onClose={() => setFilterDialogOpen(false)}
+                returnFocusTo={filterDialogReturnFocusRef.current}
+                counts={{
+                  activeLocal: ownerCounts?.threadStates?.active ?? 0,
+                  review: ownerCounts?.threadStates?.review ?? 0,
+                  approval: ownerCounts?.threadStates?.approval,
+                  input: ownerCounts?.threadStates?.input,
+                  question: ownerCounts?.threadStates?.question,
+                  failed: ownerCounts?.threadStates?.failed,
+                  held: ownerCounts?.threadStates?.held,
+                  delivery: ownerCounts?.threadStates?.delivery,
+                  blocked: ownerCounts?.threadStates?.blocked,
+                  waiting: ownerCounts?.threadStates?.waiting,
+                  unknownLocal: !ownerCounts?.threadStates,
+                  unknownReview: !ownerCounts?.threadStates,
+                }}
+                gitCounts={ownerCounts?.threadGitStates}
+                partialCounts={props.allMachinesPartialCounts}
+                note={props.allMachinesFilterCardNote}
+                title={browseModeLabels.directories}
+                caption={
+                  props.allMachines
+                    ? "Projects on every machine, grouped by repository"
+                    : browseModeCaptions.directories
+                }
+                footer={withChordHint(
+                  `Show All ${browseModeLabels.directories}`,
+                  chordLabelFor(keybindings, LENS_KEYBINDING_ACTIONS.directories),
+                )}
+                filter={directoryFilter}
+                reactions={{
+                  facets: effectiveLensReactionFacets,
+                  filter: directoryFilter?.reactions,
+                  onChange: (reactions) =>
+                    props.onDirectoryFilterChange?.(
+                      normalizeNavigationThreadFilter({ ...directoryFilter, reactions }),
+                    ),
+                }}
+                onChange={(next) => {
+                  if (props.browseMode !== "directories") props.onBrowseModeChange("directories");
+                  props.onDirectoryFilterChange?.(next);
+                }}
               />
             ) : null}
             {props.browseMode === "drafts" && renderedThreads.length > 0 && Boolean(props.unassignedThreadDraftCount) ? (
@@ -4997,7 +5153,7 @@ function SidebarContent(props: SidebarProps) {
                 {listStatus}
                 {lensPager}
               </>
-            ) : directoryFilter && directoryFilterView.matches?.keys.size === 0
+            ) : directoryFilter && effectiveFilterMatches?.keys.size === 0
               && !heldDirectoryFilter?.membership.size ? (
               <DirectoryFilterEmpty filter={directoryFilter} onChange={props.onDirectoryFilterChange} />
             ) : props.browseMode === "directories" ? (
@@ -5049,8 +5205,9 @@ function SidebarContent(props: SidebarProps) {
                   forwardedRevealSelectedThreadComplete
                 }
                 onDetachPullRequests={detachPullRequests}
-                // Pins reorder against the whole project, which a filter hides.
-                onReorderThreadPins={directoryFilter ? undefined
+                // Pins reorder against the whole project, which a filter hides;
+                // All Machines spans multiple owners, so cross-owner pin ranks stay read-only.
+                onReorderThreadPins={directoryFilter || props.allMachines ? undefined
                   : hoverReleasedListHandlers.reorderThreadPins}
                 onUpdateSubthreadOrder={
                   hoverReleasedListHandlers.updateSubthreadOrder
@@ -5176,6 +5333,7 @@ function SidebarContent(props: SidebarProps) {
                 onRevealHiddenThread={revealDockedThread}
               />
             )}
+            {props.allMachinesOfflineFooter}
           </div>
         </section>
         {federationLabel ? null : props.footerStatus}
@@ -7023,56 +7181,6 @@ function AttentionLensTab(props: {
   );
 }
 
-/** "Held", "To review": the strip's and the tab's name for a filter's state. */
-function directoryFilterStateLabel(state: NavigationAttentionScope): string {
-  return ATTENTION_SCOPE_LABELS[state];
-}
-
-/**
- * The line over a filtered Directories list: the state it shows, how many
- * threads in how many projects, the emoji selection, and Show All. Like the
- * Attention scope strip it exists only while a filter does, and it is the
- * keyboard's way back, since the card's controls stay out of the Tab order.
- */
-function DirectoryFilterStrip(props: {
-  filter: NavigationThreadFilter;
-  /** The owner's matching projects and match total, once its filtered index lands. */
-  matches?: { keys: ReadonlySet<string>; total: number };
-  /** The card's per-state counts, the strip's number until the matches land. */
-  stateCounts?: Partial<Record<NavigationAttentionScope, number>>;
-  facets: readonly NavigationReactionFacet[];
-  onChange: (filter: NavigationThreadFilter | undefined) => void;
-}) {
-  const { filter, onChange } = props;
-  const count = props.matches?.total ?? (filter.state ? props.stateCounts?.[filter.state] : undefined);
-  const projectCount = props.matches?.keys.size;
-  const projects = projectCount === undefined ? undefined
-    : `${projectCount} project${projectCount === 1 ? "" : "s"}`;
-  return (
-    <>
-      {filter.state ? (
-        <div className="attention-scope" data-directory-filter-state={filter.state}>
-          <AttentionIndicator kind={attentionScopeIndicator(filter.state)} count={count ?? 0} />
-          <span className="attention-scope__label">
-            {directoryFilterStateLabel(filter.state)}{projects ? ` · ${projects}` : ""}
-          </span>
-          {count !== undefined ? <span className="attention-scope__count">{count}</span> : null}
-          <button type="button" className="attention-scope__show-all" onClick={() => onChange(undefined)}>
-            Show All
-          </button>
-        </div>
-      ) : null}
-      {filter.reactions ? (
-        <EmojiFilterActiveStrip
-          facets={props.facets}
-          filter={filter.reactions}
-          onChange={(reactions) => onChange(normalizeNavigationThreadFilter({ ...filter, reactions }))}
-        />
-      ) : null}
-    </>
-  );
-}
-
 /** No project has a match: what the filter shows, and the way back. */
 function DirectoryFilterEmpty(props: {
   filter: NavigationThreadFilter;
@@ -7080,9 +7188,7 @@ function DirectoryFilterEmpty(props: {
 }) {
   return (
     <p className="sidebar-empty">
-      {props.filter.state
-        ? `No ${directoryFilterStateLabel(props.filter.state).toLowerCase()} threads in any project.`
-        : "No threads in any project match these emoji."}{" "}
+      No threads in any project match this filter.{" "}
       <button type="button" className="sidebar-empty__action" onClick={() => props.onChange?.(undefined)}>
         Show All
       </button>
@@ -7091,20 +7197,28 @@ function DirectoryFilterEmpty(props: {
 }
 
 /**
- * The Directories tab. Its card is the Attention card's layout over every
- * thread outside Settled: each state row filters the projects to their
- * threads of that kind, and the emoji chips narrow them further, while the
- * list keeps its projects. A filtered tab wears a dot and says so in its name.
+ * The Directories tab. Its card offers tri-state additive State, Working tree,
+ * and Emoji filters over every thread outside Settled. Clicking a row or chip
+ * cycles include -> exclude -> neutral without closing the card. Pressing Down
+ * while focused opens the keyboard filter dialog.
  */
 function DirectoriesLensTab(props: {
+  tabRef?: RefObject<HTMLButtonElement | null>;
   active: boolean;
   /** Per-state counts over every thread outside Settled (`threadStates`). */
   counts?: Partial<Record<NavigationAttentionScope, number>>;
+  /** Per-working-tree counts over every thread outside Settled (`threadGitStates`). */
+  gitCounts?: NavigationGitStateCounts;
+  allMachines?: boolean;
+  partialCounts?: boolean;
+  note?: string;
   onSelect: () => void;
   /** The filter, while Directories is the active lens. */
   filter?: NavigationThreadFilter;
   /** Absent, the card stays a description. */
   onFilterChange?: (filter: NavigationThreadFilter | undefined) => void;
+  /** Opens the keyboard-accessible filter dialog (Down arrow on focused tab). */
+  onOpenFilterDialog?: () => void;
   /** The emoji every thread outside Settled carries. */
   reactionFacets: readonly NavigationReactionFacet[];
 }) {
@@ -7113,60 +7227,83 @@ function DirectoriesLensTab(props: {
   const Icon = browseModeIcons.directories;
   const title = browseModeLabels.directories;
   const filter = props.active ? props.filter : undefined;
-  // Two picks can land before the next render (the footer clears emoji, then
-  // state), so each change builds on the last one sent, not the last render.
   const filterRef = useRef(filter);
   filterRef.current = filter;
   const onFilterChangeRef = useRef(props.onFilterChange);
   onFilterChangeRef.current = props.onFilterChange;
-  const apply = (next: NavigationThreadFilter | undefined) => {
+  const apply = useCallback((next: NavigationThreadFilter | undefined) => {
     const normalized = normalizeNavigationThreadFilter(next);
     filterRef.current = normalized;
     onFilterChangeRef.current?.(normalized);
-  };
+  }, []);
   const hideRef = useRef<() => void>(() => undefined);
   const counts = props.counts;
+  const gitCounts = props.gitCounts;
   const pickable = Boolean(props.onFilterChange);
-  const card = useAttentionCardElement({
-    activeLocal: counts?.active ?? 0,
-    review: counts?.review ?? 0,
-    approval: counts?.approval,
-    input: counts?.input,
-    question: counts?.question,
-    failed: counts?.failed,
-    held: counts?.held,
-    delivery: counts?.delivery,
-    blocked: counts?.blocked,
-    waiting: counts?.waiting,
-    unknownLocal: pickable && !counts,
-    unknownReview: pickable && !counts,
-    title,
-    caption: browseModeCaptions.directories,
-    reviewLabel: ATTENTION_SCOPE_LABELS.review,
-    footer: withChordHint(pickable ? `Show All ${title}` : `Show ${title}`, chordLabelFor(keybindings, actionId)),
-    scopes: pickable ? {
-      selected: filter?.state,
-      onSelect: (state) => {
-        hideRef.current();
-        apply(state === undefined ? undefined : { ...filterRef.current, state });
-      },
-    } : undefined,
-    reactions: pickable ? {
-      facets: props.reactionFacets,
-      filter: filter?.reactions,
-      onChange: (reactions) => apply({ ...filterRef.current, reactions }),
-    } : undefined,
-  });
+  const caption = props.allMachines
+    ? "Projects on every machine, grouped by repository"
+    : browseModeCaptions.directories;
+  const footer = withChordHint(pickable ? `Show All ${title}` : `Show ${title}`, chordLabelFor(keybindings, actionId));
+  const card = useMemo(
+    () => (
+      <DirectoriesTriStateCard
+        counts={{
+          activeLocal: counts?.active ?? 0,
+          review: counts?.review ?? 0,
+          approval: counts?.approval,
+          input: counts?.input,
+          question: counts?.question,
+          failed: counts?.failed,
+          held: counts?.held,
+          delivery: counts?.delivery,
+          blocked: counts?.blocked,
+          waiting: counts?.waiting,
+          unknownLocal: pickable && !counts,
+          unknownReview: pickable && !counts,
+        }}
+        gitCounts={gitCounts}
+        partialCounts={props.partialCounts}
+        note={props.note}
+        title={title}
+        caption={caption}
+        footer={footer}
+        filter={filter}
+        onCycleState={pickable ? (kind) => apply(cycleNavigationThreadFilterState(filterRef.current, kind)) : undefined}
+        onCycleGit={pickable ? (kind) => apply(cycleNavigationThreadFilterGit(filterRef.current, kind)) : undefined}
+        onClearStates={pickable ? () => apply(clearNavigationThreadFilterFacet(filterRef.current, "states")) : undefined}
+        onClearGit={pickable ? () => apply(clearNavigationThreadFilterFacet(filterRef.current, "git")) : undefined}
+        onClearAll={pickable ? () => {
+          hideRef.current();
+          apply(undefined);
+        } : undefined}
+        reactions={pickable ? {
+          facets: props.reactionFacets,
+          filter: filter?.reactions,
+          onChange: (reactions) => apply({ ...filterRef.current, reactions }),
+        } : undefined}
+      />
+    ),
+    [
+      apply,
+      caption,
+      counts,
+      filter,
+      footer,
+      gitCounts,
+      pickable,
+      props.note,
+      props.partialCounts,
+      props.reactionFacets,
+      title,
+    ],
+  );
   const { tooltip, handlers } = useLensTabCard(card);
   hideRef.current = tooltip.hide;
-  const label = [
-    title,
-    filter?.state ? `showing ${directoryFilterStateLabel(filter.state).toLowerCase()} only` : undefined,
-    filter?.reactions ? "filtered by emoji" : undefined,
-  ].filter(Boolean).join(", ");
+  const label = describeDirectoriesFilterLabel(title, filter);
   return (
     <>
       <button
+        ref={props.tabRef}
         role="tab"
         aria-label={label}
         aria-describedby={tooltip.visible ? tooltip.tooltipId : undefined}
@@ -7176,6 +7313,13 @@ function DirectoriesLensTab(props: {
         data-directory-filter={filter ? "true" : undefined}
         type="button"
         {...handlers}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowDown" && pickable && props.onOpenFilterDialog) {
+            event.preventDefault();
+            tooltip.hide();
+            props.onOpenFilterDialog();
+          }
+        }}
         onClick={() => {
           tooltip.hide();
           props.onSelect();

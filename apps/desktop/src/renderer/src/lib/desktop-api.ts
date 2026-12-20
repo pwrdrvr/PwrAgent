@@ -1308,6 +1308,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openFederationWindow?: (
     request: OpenFederationWindowRequest,
   ) => Promise<OpenFederationWindowResponse>;
+  openAllMachinesWindow?: () => Promise<{ opened: boolean; windowId: number }>;
   readFederationActivity?: (request?: ReadFederationActivityRequest) => Promise<ReadFederationActivityResponse>;
   setFederationTrafficCapture?: (enabled: boolean) => Promise<ReadFederationActivityResponse>;
   resetFederationActivity?: () => Promise<ReadFederationActivityResponse>;

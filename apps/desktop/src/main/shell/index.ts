@@ -116,7 +116,9 @@ import {
 } from "./ipc/star-map";
 import { getDesktopFederationRuntime } from "../federation/federation-runtime";
 import {
+  createAllMachinesWindow,
   createFederationWindow,
+  isAllMachinesWindowWebContents,
   refreshFederationWindowTitles,
 } from "./federation/federation-window";
 
@@ -1021,6 +1023,11 @@ function installApplicationMenu(options?: {
     && !focusedWindow.isDestroyed()
     && isFederationWindowWebContents(focusedWindow.webContents),
   );
+  const focusedAllMachinesWindow = Boolean(
+    focusedWindow
+    && !focusedWindow.isDestroyed()
+    && isAllMachinesWindowWebContents(focusedWindow.webContents),
+  );
   const windows = BrowserWindow.getAllWindows()
     .filter((window) => !window.isDestroyed() && !isRenderingDiagnosticsWindow(window))
     .map((window) => ({
@@ -1051,6 +1058,7 @@ function installApplicationMenu(options?: {
     isMac,
     federationPeers,
     focusedRemoteWindow,
+    focusedAllMachinesWindow,
     keybindings: getKeybindingsSnapshot().overrides,
     profiles,
     windows,
@@ -1095,6 +1103,9 @@ function installApplicationMenu(options?: {
       },
       openDocumentation: async () => {
         await openExternal(PWRAGENT_DOCUMENTATION_URL);
+      },
+      openAllMachinesWindow: () => {
+        createAllMachinesWindow();
       },
       openFederationWindow: (peer) => {
         const connectedPeer = getDesktopFederationRuntime()

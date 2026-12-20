@@ -1,24 +1,81 @@
 import { randomUUID } from "node:crypto";
 import { buildFederatedThreadRef, federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
+import type { NavigationThreadFilter } from "@pwragent/shared/contracts/navigation";
 import {
   normalizeThreadSearchLimit,
   type ThreadSearchRequest,
   type ThreadSearchResponse,
   type ThreadSearchRemoteInstance,
+  type ThreadSearchResult,
 } from "@pwragent/shared/contracts/thread-search";
+import {
+  normalizeNavigationThreadFilter,
+  passesNavigationThreadFilter,
+} from "@pwragent/shared/navigation-thread-filter";
+import {
+  parseThreadSearchFilterQuery,
+  serializeThreadSearchFilterQuery,
+} from "@pwragent/shared/thread-search-query";
 import type { FederationBackendOperations } from "./federation-backend-bridge";
 import { hasFederationErrorCode } from "./federation-rpc";
 
 export type ContentSearchPeer = {
   instanceId: string;
   label: string;
+  supportsThreadFilter?: boolean;
   backend: Pick<Required<FederationBackendOperations>, "searchThreadContent" | "cancelThreadContentSearch">;
 };
+
+function mergeThreadFilters(
+  a: NavigationThreadFilter | undefined,
+  b: NavigationThreadFilter | undefined,
+): NavigationThreadFilter | undefined {
+  const normA = normalizeNavigationThreadFilter(a);
+  const normB = normalizeNavigationThreadFilter(b);
+  if (!normA) return normB;
+  if (!normB) return normA;
+  return normalizeNavigationThreadFilter({
+    states: {
+      include: [...(normA.states?.include ?? []), ...(normB.states?.include ?? [])],
+      exclude: [...(normA.states?.exclude ?? []), ...(normB.states?.exclude ?? [])],
+    },
+    git: {
+      include: [...(normA.git?.include ?? []), ...(normB.git?.include ?? [])],
+      exclude: [...(normA.git?.exclude ?? []), ...(normB.git?.exclude ?? [])],
+    },
+    reactions: {
+      include: [...(normA.reactions?.include ?? []), ...(normB.reactions?.include ?? [])],
+      exclude: [...(normA.reactions?.exclude ?? []), ...(normB.reactions?.exclude ?? [])],
+    },
+  });
+}
+
+function resultMatchesThreadFilter(
+  result: ThreadSearchResult,
+  filter: NavigationThreadFilter,
+): boolean {
+  // Under an include on states or git, an older peer's result that lacks the
+  // required fields cannot be verified and must be dropped.
+  const hasStateInclude = Boolean(filter.states?.include?.length);
+  if (hasStateInclude && result.threadStatus === undefined && result.inbox === undefined) {
+    return false;
+  }
+  return passesNavigationThreadFilter(
+    {
+      threadStatus: result.threadStatus,
+      inbox: result.inbox ?? { inInbox: false },
+      gitWorkingState: result.gitWorkingState,
+      reactions: result.reactions,
+    },
+    filter,
+  );
+}
 
 /** Run the same search on each owner, publishing each answer independently. */
 export async function searchFederatedContent(options: {
   request: ThreadSearchRequest;
   local: (request: ThreadSearchRequest, signal?: AbortSignal) => Promise<ThreadSearchResponse>;
+  includeLocal?: boolean;
   peers: ContentSearchPeer[];
   signal?: AbortSignal;
   onProgress?: (response: ThreadSearchResponse) => void;
@@ -26,6 +83,12 @@ export async function searchFederatedContent(options: {
   const { request, signal } = options;
   const searchId = randomUUID();
   const limit = normalizeThreadSearchLimit(request.limit);
+  const parsedQuery = parseThreadSearchFilterQuery(request.query ?? "");
+  const effectiveThreadFilter = mergeThreadFilters(request.filters?.threadFilter, parsedQuery.threadFilter);
+  const strippedQuery = serializeThreadSearchFilterQuery({
+    query: parsedQuery.query,
+    projects: parsedQuery.projects,
+  });
   let localResponse: ThreadSearchResponse | undefined;
   let rankedResults: ThreadSearchResponse["results"] = [];
   let resultCount = 0;
@@ -70,8 +133,9 @@ export async function searchFederatedContent(options: {
     if (!signal?.aborted) options.onProgress?.(snapshot());
   };
   signal?.throwIfAborted();
-  await Promise.all([
-    (async () => {
+  const tasks: Array<Promise<void>> = [];
+  if (options.includeLocal !== false) {
+    tasks.push((async () => {
       try {
         localResponse = await options.local(request, signal);
         addResponse(localResponse);
@@ -80,29 +144,53 @@ export async function searchFederatedContent(options: {
           message: `This instance: ${error instanceof Error ? error.message : String(error)}` });
       }
       publish();
-    })(),
-    ...options.peers.map(async (peer) => {
+    })());
+  }
+  for (const peer of options.peers) {
+    tasks.push((async () => {
       const cancel = (): void => {
         void peer.backend.cancelThreadContentSearch({ searchId }).catch(() => undefined);
       };
       signal?.addEventListener("abort", cancel, { once: true });
+      const needsLocalFilter = Boolean(effectiveThreadFilter) && peer.supportsThreadFilter !== true;
+      const peerRequest: ThreadSearchRequest = needsLocalFilter
+        ? {
+            ...request,
+            query: strippedQuery,
+            filters: request.filters
+              ? { ...request.filters, threadFilter: undefined, machines: undefined }
+              : undefined,
+          }
+        : {
+            ...request,
+            filters: request.filters
+              ? { ...request.filters, machines: undefined }
+              : undefined,
+          };
       try {
         signal?.throwIfAborted();
-        const response = await peer.backend.searchThreadContent({ searchId, request }, {
+        const response = await peer.backend.searchThreadContent({ searchId, request: peerRequest }, {
           signal, deadlineAt: Date.now() + 120_000,
         });
         signal?.throwIfAborted();
+        const filteredResults = needsLocalFilter && effectiveThreadFilter
+          ? response.results.filter((result) => resultMatchesThreadFilter(result, effectiveThreadFilter))
+          : response.results;
         addResponse({
           ...response,
           unavailableScopes: response.unavailableScopes.map((scope) => ({ ...scope, message: `${peer.label}: ${scope.message}` })),
-          results: response.results.map((result) => {
+          results: filteredResults.map((result) => {
             const ref = buildFederatedThreadRef({ backend: result.backend, threadId: result.threadId, instanceId: peer.instanceId });
             return { ...result, identityKey: federatedThreadIdentityKey(ref),
               federation: { ref, instanceLabel: peer.label } };
           }),
         });
-        instances.set(peer.instanceId, { instanceId: peer.instanceId, instanceLabel: peer.label,
-          resultCount: response.results.length });
+        instances.set(peer.instanceId, {
+          instanceId: peer.instanceId,
+          instanceLabel: peer.label,
+          resultCount: filteredResults.length,
+          ...(needsLocalFilter ? { filteredLocally: true } : {}),
+        });
       } catch (error) {
         if (signal?.aborted) return;
         const message = hasFederationErrorCode(error, "method_not_found")
@@ -115,8 +203,9 @@ export async function searchFederatedContent(options: {
         signal?.removeEventListener("abort", cancel);
       }
       publish();
-    }),
-  ]);
+    })());
+  }
+  await Promise.all(tasks);
   signal?.throwIfAborted();
   return snapshot();
 }

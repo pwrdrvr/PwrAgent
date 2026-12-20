@@ -11,7 +11,10 @@ import {
   NAVIGATION_REACTION_FILTER_MAX_EMOJI,
   NAVIGATION_REACTION_MAX_LENGTH,
 } from "@pwragent/shared/contracts/navigation";
-import { isNavigationDirectoryStateKind } from "@pwragent/shared/navigation-thread-filter";
+import {
+  isNavigationDirectoryStateKind,
+  isNavigationGitFilterKind,
+} from "@pwragent/shared/navigation-thread-filter";
 import { sharedNavigationThreadKeyBytes } from "@pwragent/shared/navigation-metadata-dependencies";
 import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
 import {
@@ -365,13 +368,23 @@ function validateRequest(request: NavigationQueryRequest): void {
     && request.query.threadFilter !== undefined) {
     const { threadFilter } = request.query;
     const reactions = threadFilter?.reactions;
-    const lists = [reactions?.include, reactions?.exclude];
+    const states = threadFilter?.states;
+    const git = threadFilter?.git;
+    const reactionLists = [reactions?.include, reactions?.exclude];
+    const stateLists = [states?.include, states?.exclude];
+    const gitLists = [git?.include, git?.exclude];
     if (typeof threadFilter !== "object" || threadFilter === null || Array.isArray(threadFilter)
       || (threadFilter.state !== undefined && !isNavigationDirectoryStateKind(threadFilter.state))
+      || (states !== undefined && (typeof states !== "object" || states === null || Array.isArray(states)))
+      || stateLists.some((list) => list !== undefined && (!Array.isArray(list) || list.length > 32
+        || list.some((kind) => !isNavigationDirectoryStateKind(kind))))
+      || (git !== undefined && (typeof git !== "object" || git === null || Array.isArray(git)))
+      || gitLists.some((list) => list !== undefined && (!Array.isArray(list) || list.length > 32
+        || list.some((kind) => !isNavigationGitFilterKind(kind))))
       || (reactions !== undefined && (typeof reactions !== "object" || reactions === null || Array.isArray(reactions)))
-      || lists.some((list) => list !== undefined && !Array.isArray(list))
-      || lists.reduce((total, list) => total + (list?.length ?? 0), 0) > NAVIGATION_REACTION_FILTER_MAX_EMOJI
-      || lists.some((list) => list?.some((emoji) => typeof emoji !== "string" || !emoji
+      || reactionLists.some((list) => list !== undefined && !Array.isArray(list))
+      || reactionLists.reduce((total, list) => total + (list?.length ?? 0), 0) > NAVIGATION_REACTION_FILTER_MAX_EMOJI
+      || reactionLists.some((list) => list?.some((emoji) => typeof emoji !== "string" || !emoji
         || emoji.length > NAVIGATION_REACTION_MAX_LENGTH))) {
       throw new NavigationQueryError("navigation_invalid_request", "Invalid Directories thread filter.");
     }

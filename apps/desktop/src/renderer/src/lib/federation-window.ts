@@ -68,3 +68,18 @@ export function readRendererFederationLabel(): string | undefined {
     ? label.trim()
     : undefined;
 }
+
+/**
+ * Whether this renderer is the consolidated All Machines viewer window.
+ * Owned by the local profile; it queries local plus every included connected
+ * peer rather than a single remote owner.
+ */
+export function readRendererAllMachinesWindow(): boolean {
+  return (window as typeof window & {
+    __pwragentAllMachinesWindow?: unknown;
+  }).__pwragentAllMachinesWindow === true;
+}
+
+export function isAllMachinesViewerWindow(): boolean {
+  return readRendererAllMachinesWindow() && !isFederationViewerWindow();
+}

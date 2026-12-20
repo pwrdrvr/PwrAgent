@@ -260,6 +260,17 @@ export const FEDERATION_CAPABILITIES = [
    * (`backend.syncFactoryRefineryAssignment`).
    */
   "factory_federation_v2",
+  /**
+   * The owner accepts v2 tri-state `NavigationThreadFilter` (`states` and
+   * `git`) on `directory-index` and `directory` queries and reports
+   * `threadGitStates` counts on the directory index.
+   */
+  "navigation_thread_filter_v2",
+  /**
+   * The owner accepts `filters.threadFilter` on federated metadata search
+   * (`search.metadata`) and applies it before ranking and limiting.
+   */
+  "thread_search_filter_v1",
 ] as const;
 
 export const FEDERATION_SHUTDOWN_METHOD = "federation/shutdown";
@@ -400,6 +411,25 @@ export type FederationRemoteTarget = {
   instanceId: FederationInstanceId;
   scope: "remote";
 };
+
+/**
+ * Window-level target for the consolidated All Machines viewer. Never sent as
+ * a single-peer RPC `FederationTarget` — the viewer fans out to the local
+ * owner and each included connected peer using their own `FederationTarget`.
+ */
+export type FederationAllInstancesTarget = {
+  scope: "all";
+};
+
+export type FederationWindowTarget =
+  | FederationRemoteTarget
+  | FederationAllInstancesTarget;
+
+export function isFederationAllInstancesTarget(
+  target: FederationTarget | FederationWindowTarget | undefined,
+): target is FederationAllInstancesTarget {
+  return target?.scope === "all";
+}
 
 export type FederationTarget =
   | FederationLocalTarget
@@ -1492,6 +1522,7 @@ export type FederatedSearchRequest = {
   projectKeys?: string[];
   updatedAfter?: number;
   updatedBefore?: number;
+  threadFilter?: import("./navigation").NavigationThreadFilter;
 };
 
 /** Owner-executed generic thread search used by Federation fan-out. */
@@ -1527,6 +1558,7 @@ export type FederatedSearchInstanceSummary = {
   instanceLabel: string;
   resultCount: number;
   truncated?: boolean;
+  filteredLocally?: boolean;
 };
 
 export type FederatedSearchResponse = {

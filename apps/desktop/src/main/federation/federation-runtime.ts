@@ -1001,6 +1001,8 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "questionnaire_answer_images_v1",
   "factory_federation_v1",
   "factory_federation_v2",
+  "navigation_thread_filter_v2",
+  "thread_search_filter_v1",
 ];
 
 const REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID =
@@ -6013,10 +6015,27 @@ export class DesktopFederationRuntime {
     signal?: AbortSignal,
   ): Promise<ThreadSearchResponse> {
     const visible = this.visiblePeers();
-    return await searchFederatedContent({ request, local, signal, onProgress,
-      peers: visible.filter((peer) => peer.status === "connected" && peer.capabilities.includes("thread_detail"))
-        .map((peer) => ({ instanceId: peer.id, label: formatFederationPeerDisplayLabel(peer),
-          backend: this.remoteBackend({ scope: "remote", instanceId: peer.id }) })),
+    const localInstanceId = this.localInstanceId ?? "local";
+    const allowedMachines = request.filters?.machines;
+    const includeLocal = !allowedMachines?.length || allowedMachines.includes(localInstanceId);
+    return await searchFederatedContent({
+      request,
+      local,
+      includeLocal,
+      signal,
+      onProgress,
+      peers: visible
+        .filter((peer) =>
+          peer.status === "connected"
+          && peer.capabilities.includes("thread_detail")
+          && (!allowedMachines?.length || allowedMachines.includes(peer.id)),
+        )
+        .map((peer) => ({
+          instanceId: peer.id,
+          label: formatFederationPeerDisplayLabel(peer),
+          supportsThreadFilter: peer.capabilities.includes("thread_search_filter_v1"),
+          backend: this.remoteBackend({ scope: "remote", instanceId: peer.id }),
+        })),
     });
   }
 
@@ -6038,6 +6057,7 @@ export class DesktopFederationRuntime {
             instanceId: peer.id,
             label: formatFederationPeerDisplayLabel(peer),
             status: peer.status,
+            supportsThreadFilter: peer.capabilities.includes("thread_search_filter_v1"),
             backend: this.remoteBackend({
               scope: "remote",
               instanceId: peer.id,

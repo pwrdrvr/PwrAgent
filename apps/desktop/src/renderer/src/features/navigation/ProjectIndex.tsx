@@ -67,6 +67,8 @@ export type ProjectIndexEntry = {
   launch?: "local" | "remote";
   /** Its launchpad holds an unsent draft, which tints the "+". */
   launchpadDraft?: boolean;
+  /** Match count shown beside the live mark when a Directories filter is active. */
+  matchCount?: number;
 };
 
 /** How long typed letters keep building one typeahead query. */
@@ -309,6 +311,8 @@ export const ProjectIndex = memo(function ProjectIndex(props: {
    * answers whether that project has one; when it does, the card shows the
    * whole name, so the cut-name tooltip stands down.
    */
+  /** Filtered-out projects folded under `+N no match` at the bottom of the rail. */
+  unmatchedProjects?: readonly ProjectIndexEntry[];
   projectCard?: {
     enter: (key: string, target: HTMLElement) => boolean;
     leave: (target: HTMLElement) => void;
@@ -598,6 +602,11 @@ export const ProjectIndex = memo(function ProjectIndex(props: {
   const dragDisposeRef = useRef<(() => void) | null>(null);
   useEffect(() => () => dragDisposeRef.current?.(), []);
   const [pinSlotOpen, setPinSlotOpen] = useState(false);
+  const [showUnmatched, setShowUnmatched] = useState(false);
+  const unmatchedCount = props.unmatchedProjects?.length ?? 0;
+  useEffect(() => {
+    if (unmatchedCount === 0 && showUnmatched) setShowUnmatched(false);
+  }, [unmatchedCount, showUnmatched]);
   const [flashKey, setFlashKey] = useState<string | null>(null);
   useEffect(() => {
     if (flashKey === null) return undefined;
@@ -863,6 +872,11 @@ export const ProjectIndex = memo(function ProjectIndex(props: {
                   onBlur={tooltip.hide}
                 >
                   <span className="project-index__label">{project.label}</span>
+                  {project.matchCount !== undefined ? (
+                    <span className="project-index__match-count" aria-hidden="true">
+                      {project.matchCount}
+                    </span>
+                  ) : null}
                   {project.active || project.activeRemote ? (
                     // Local above remote, as the Attention tab stacks them.
                     <span className="project-index__mark" aria-hidden="true">
@@ -897,6 +911,35 @@ export const ProjectIndex = memo(function ProjectIndex(props: {
               ? [row, <li key="project-index:seam" className="project-index__seam" aria-hidden="true" />]
               : row;
           })}
+          {unmatchedCount > 0 ? (
+            <li className="project-index__unmatched-fold">
+              <button
+                type="button"
+                className="project-index__unmatched-toggle"
+                aria-expanded={showUnmatched}
+                onClick={() => setShowUnmatched((open) => !open)}
+              >
+                {showUnmatched ? "Hide unmatched" : `+${unmatchedCount} no match`}
+              </button>
+            </li>
+          ) : null}
+          {showUnmatched && props.unmatchedProjects?.map((project) => (
+            <li key={`unmatched:${project.key}`} data-project-row={project.key} data-project-unmatched="true">
+              <button
+                type="button"
+                className="project-index__item project-index__item--unmatched"
+                data-project-key={project.key}
+                aria-label={`Jump to ${project.label}, no matches`}
+                onClick={() => {
+                  tooltip.hide();
+                  props.projectCard?.hide();
+                  props.onJump(project.key);
+                }}
+              >
+                <span className="project-index__label">{project.label}</span>
+              </button>
+            </li>
+          ))}
         </ul>
       </nav>
       <div

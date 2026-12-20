@@ -11,9 +11,15 @@ import type {
   FederationThreadSearchResponse,
 } from "@pwragent/shared/contracts/federation";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
+import type { NavigationThreadFilter, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import {
-  parseThreadSearchQuery,
+  normalizeNavigationThreadFilter,
+  passesNavigationThreadFilter,
+} from "@pwragent/shared/navigation-thread-filter";
+import {
+  parseThreadSearchFilterQuery,
+  serializeThreadSearchFilterQuery,
   threadSearchAlternatives,
   threadSearchTextTerms,
   matchesThreadSearchProjects,
@@ -28,6 +34,7 @@ export type FederatedSearchPeer = {
   instanceId: FederationInstanceId;
   label: string;
   status?: FederationPeerSummary["status"];
+  supportsThreadFilter?: boolean;
   backend: Pick<
     Required<FederationBackendOperations>,
     "listThreads" | "searchFederatedThreads"
@@ -47,6 +54,7 @@ type FederatedSearchResultPage = {
   results: FederatedSearchResponse["results"];
   totalCount: number;
   truncated: boolean;
+  filteredLocally?: boolean;
 };
 
 /**
@@ -118,6 +126,7 @@ export class FederatedSearchService {
             instanceLabel: peer.label,
             resultCount: peerResults.totalCount,
             ...(peerResults.truncated ? { truncated: true } : {}),
+            ...(peerResults.filteredLocally ? { filteredLocally: true } : {}),
           });
           return peerResults;
         } catch (error) {
@@ -178,11 +187,13 @@ export class FederatedSearchService {
           buildOwnerSearchRequest(query, request),
           rpcOptions,
         );
-    // Older peers may treat mentions as text. Never admit an out-of-scope hit.
-    const parsed = parseThreadSearchQuery(query);
+    // Older peers may treat mentions or filter tokens as text. Never admit an out-of-scope hit.
+    const parsed = parseThreadSearchFilterQuery(query);
+    const effectiveFilter = mergeFederatedThreadFilters(request.threadFilter, parsed.threadFilter);
     const phrases = searchPhrases(parsed.query);
     const scopedThreads = ownerResponse.threads.filter((thread) =>
-      matchesThreadSearchProjects(thread, parsed.projects),
+      matchesThreadSearchProjects(thread, parsed.projects)
+      && (!effectiveFilter || summaryMatchesThreadFilter(thread, effectiveFilter)),
     );
     return {
       results: scopedThreads.map((thread) => ({
@@ -207,10 +218,20 @@ export class FederatedSearchService {
     request: FederatedSearchRequest,
     rpcOptions: FederationRpcRequestOptions,
   ): Promise<FederatedSearchResultPage> {
+    const parsed = parseThreadSearchFilterQuery(query);
+    const effectiveFilter = mergeFederatedThreadFilters(request.threadFilter, parsed.threadFilter);
+    const needsLocalFilter = Boolean(effectiveFilter) && peer.supportsThreadFilter !== true;
+    const wireQuery = needsLocalFilter
+      ? serializeThreadSearchFilterQuery({ query: parsed.query, projects: parsed.projects })
+      : query;
+    const ownerRequest = buildOwnerSearchRequest(wireQuery, {
+      ...request,
+      threadFilter: needsLocalFilter ? undefined : effectiveFilter,
+    });
     let ownerResponse: FederationThreadSearchResponse;
     try {
       ownerResponse = await peer.backend.searchFederatedThreads(
-        buildOwnerSearchRequest(query, request),
+        ownerRequest,
         rpcOptions,
       );
     } catch (error) {
@@ -219,11 +240,11 @@ export class FederatedSearchService {
       }
       throw new Error("Upgrade this PwrAgent peer and its gateways: bounded federated search is required.");
     }
-    // Older peers may treat mentions as text. Never admit an out-of-scope hit.
-    const parsed = parseThreadSearchQuery(query);
+    // Older peers may treat mentions or filter tokens as text. Never admit an out-of-scope hit.
     const phrases = searchPhrases(parsed.query);
     const scopedThreads = ownerResponse.threads.filter((thread) =>
-      matchesThreadSearchProjects(thread, parsed.projects),
+      matchesThreadSearchProjects(thread, parsed.projects)
+      && (!effectiveFilter || summaryMatchesThreadFilter(thread, effectiveFilter)),
     );
     return {
       results: scopedThreads.map((thread) => ({
@@ -241,6 +262,7 @@ export class FederatedSearchService {
         ? ownerResponse.totalCount
         : scopedThreads.length,
       truncated: ownerResponse.truncated,
+      ...(needsLocalFilter ? { filteredLocally: true } : {}),
     };
   }
 }
@@ -271,7 +293,52 @@ function buildOwnerSearchRequest(
     ...(request.updatedBefore !== undefined
       ? { updatedBefore: request.updatedBefore }
       : {}),
+    ...(request.threadFilter !== undefined
+      ? { threadFilter: request.threadFilter }
+      : {}),
   };
+}
+
+function mergeFederatedThreadFilters(
+  explicit: NavigationThreadFilter | undefined,
+  fromQuery: NavigationThreadFilter | undefined,
+): NavigationThreadFilter | undefined {
+  const a = normalizeNavigationThreadFilter(explicit);
+  const b = normalizeNavigationThreadFilter(fromQuery);
+  if (!a) return b;
+  if (!b) return a;
+  return normalizeNavigationThreadFilter({
+    states: {
+      include: [...(a.states?.include ?? []), ...(b.states?.include ?? [])],
+      exclude: [...(a.states?.exclude ?? []), ...(b.states?.exclude ?? [])],
+    },
+    git: {
+      include: [...(a.git?.include ?? []), ...(b.git?.include ?? [])],
+      exclude: [...(a.git?.exclude ?? []), ...(b.git?.exclude ?? [])],
+    },
+    reactions: {
+      include: [...(a.reactions?.include ?? []), ...(b.reactions?.include ?? [])],
+      exclude: [...(a.reactions?.exclude ?? []), ...(b.reactions?.exclude ?? [])],
+    },
+  });
+}
+
+function summaryMatchesThreadFilter(
+  thread: AppServerThreadSummary,
+  filter: NavigationThreadFilter,
+): boolean {
+  const summary = thread as Partial<NavigationThreadSummary> & AppServerThreadSummary;
+  const hasStateInclude = Boolean(filter.states?.include?.length);
+  if (hasStateInclude && summary.threadStatus === undefined && summary.inbox === undefined) {
+    return false;
+  }
+  return passesNavigationThreadFilter(
+    {
+      ...summary,
+      inbox: summary.inbox ?? { inInbox: false },
+    },
+    filter,
+  );
 }
 
 export async function searchFederatedThreadsOnOwner(
@@ -280,7 +347,9 @@ export async function searchFederatedThreadsOnOwner(
   rpcOptions?: FederationRpcRequestOptions,
 ): Promise<FederationThreadSearchResponse> {
   const limit = searchLimit(request.limit);
-  const { query, projects } = parseThreadSearchQuery(request.query);
+  const parsed = parseThreadSearchFilterQuery(request.query);
+  const { query, projects } = parsed;
+  const effectiveFilter = mergeFederatedThreadFilters(request.threadFilter, parsed.threadFilter);
   const threads = await listFederatedSearchThreads(
     backendOperations,
     request,
@@ -291,6 +360,7 @@ export async function searchFederatedThreadsOnOwner(
   const matches = [];
   for (const thread of threads) {
     if (!matchesThreadSearchProjects(thread, projects)) continue;
+    if (effectiveFilter && !summaryMatchesThreadFilter(thread, effectiveFilter)) continue;
     if (exact && thread.id.toLowerCase() !== phrases[0]) continue;
     const score = scoreThread(thread, phrases);
     if (exact || !phrases.length || score > 0 || phrases.some((phrase) => thread.id.toLowerCase().includes(phrase))) {

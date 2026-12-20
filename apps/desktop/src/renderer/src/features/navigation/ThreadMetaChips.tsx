@@ -40,6 +40,7 @@ import {
   useThreadDependencyIndicatorsContext,
 } from "../thread-dependencies/useThreadDependencyIndicators";
 import { InstanceChip } from "../federation/InstanceGlyph";
+import { useAllMachinesViewContext } from "../federation/AllMachinesControls";
 import { reservePlainTooltipRequest, useViewportTooltip } from "../../lib/useViewportTooltip";
 import type { ThreadQueuedMessageState } from "../../lib/useThreadQueuedMessageIndicators";
 import { AgentThreadChip } from "./AgentThreadChip";
@@ -226,6 +227,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
 }: ThreadMetaChipsProps & ThreadMetaChipItems) {
   const providerChipNeeded = useProviderChipNeeded(thread.source, thread.model);
   const providerLabel = useThreadProviderLabel(thread);
+  const allMachinesCtx = useAllMachinesViewContext();
   const showProvider = (chipVisibility?.provider ?? true) && providerChipNeeded;
   const showBranch = chipVisibility?.branch ?? true;
   const maxLinkedDirectories = chipVisibility?.maxLinkedDirectories;
@@ -431,22 +433,33 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
         )
     : null;
 
-  // The instance chip only appears in the main window: a federation window
-  // is already branded with its peer's identity, so per-row chips there
-  // would be pure noise.
+  // The instance chip appears in the main window for remote threads and in the
+  // All Machines viewer window for every thread (including local ones). A
+  // single-peer federation window is already branded with its peer's identity,
+  // so per-row chips there would be pure noise.
   const instanceChip =
-    thread.federation && !hideInstanceChip && !readRendererFederationTarget()
-      ? (
-          <InstanceChip
-            icon={thread.federation.celestialIcon}
-            instanceId={
-              thread.federation.ref.target.scope === "remote"
-                ? thread.federation.ref.target.instanceId
-                : ""
-            }
-            label={thread.federation.instanceLabel}
-          />
-        )
+    !hideInstanceChip && !readRendererFederationTarget()
+      ? thread.federation
+        ? (
+            <InstanceChip
+              icon={thread.federation.celestialIcon}
+              instanceId={
+                thread.federation.ref.target.scope === "remote"
+                  ? thread.federation.ref.target.instanceId
+                  : ""
+              }
+              label={thread.federation.instanceLabel}
+            />
+          )
+        : allMachinesCtx?.localMachine
+          ? (
+              <InstanceChip
+                icon={allMachinesCtx.localMachine.icon}
+                instanceId={allMachinesCtx.localMachine.instanceId ?? ""}
+                label={allMachinesCtx.localMachine.label}
+              />
+            )
+          : null
       : null;
 
   // Returns a fragment (no wrapping container) so the chips flow as
