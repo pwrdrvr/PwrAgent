@@ -1438,6 +1438,7 @@ describe("federation transport", () => {
     ) as { kind: string };
     expect(accepted.kind).toBe("auth.accepted");
     await connected;
+    expect(server.activeConnectionCount()).toBe(1);
     expect(server.activeConnections()).toEqual([{
       peerId: "client_one",
       direction: "incoming",
@@ -1454,6 +1455,7 @@ describe("federation transport", () => {
 
     await socketClosed;
     await disconnected;
+    expect(server.activeConnectionCount()).toBe(0);
     expect(server.activeConnections()).toEqual([]);
     expect(server.closePeer("client_one")).toBe(false);
     expect(store.listAudit({ peerId: "client_one" })[0]).toMatchObject({

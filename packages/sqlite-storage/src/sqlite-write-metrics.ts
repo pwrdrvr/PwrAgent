@@ -1,3 +1,4 @@
+import { recorder, watchRecorder, type Outcome } from "@pwragent/shared/app-observability";
 import fs from "node:fs";
 import path from "node:path";
 import type BetterSqlite3 from "better-sqlite3";
@@ -146,7 +147,7 @@ class SqliteWriteMetricsCollector {
  * "which file did it land in".
  */
 let collector: SqliteWriteMetricsCollector | undefined;
-const attached = new WeakSet<BetterSqlite3.Database>();
+const attached = new WeakMap<BetterSqlite3.Database, (path: string) => void>();
 const sampledFiles = new Map<string, {
   sampler: SqliteWalSampler;
   connections: number;
@@ -214,46 +215,60 @@ function attachWalSampler(
   };
 }
 
-/**
- * Wrap a database so every write statement is counted. Called from
- * `StateDb.open` only when metrics are enabled; a normal run patches nothing.
- */
+function failed(error: unknown): Outcome {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^SQLITE_(BUSY|LOCKED)/.test(code) ? "busy" : "error";
+}
+
+// Runtime observation shares the budget wrappers but never enables the WAL sampler.
 export function attachSqliteWriteMetrics(params: {
   db: BetterSqlite3.Database;
   dbPath: string;
+  budgets?: boolean;
 }): void {
   const { db, dbPath } = params;
-  if (attached.has(db)) return;
-  attached.add(db);
-  collector ??= new SqliteWriteMetricsCollector();
-  const active = collector;
-  registerProcessExitFlush();
-  const sampleWal = attachWalSampler(db, dbPath, active);
+  const enableBudgets = attached.get(db);
+  if (enableBudgets) {
+    if (params.budgets !== false) enableBudgets(dbPath);
+    return;
+  }
+  let active: SqliteWriteMetricsCollector | undefined;
+  let sampleWal: ReturnType<typeof attachWalSampler> | undefined;
+  let totalChanges: BetterSqlite3.Statement | undefined;
   const originalPrepare = db.prepare.bind(db);
   const originalTransaction = db.transaction.bind(db);
   const originalExec = db.exec.bind(db);
   const originalPragma = db.pragma.bind(db);
-  const totalChanges = originalPrepare("SELECT total_changes() AS changes");
   let writeStatements = 0;
 
-  db.exec = ((source: string) => {
+  const measuredExec = ((source: string) => {
     try {
       return originalExec(source);
     } finally {
       // Even an exec that throws can have committed earlier statements.
-      sampleWal("multiple");
+      sampleWal?.("multiple");
     }
   }) as typeof db.exec;
 
-  db.pragma = ((source, options) => {
+  const measuredPragma = ((source, options) => {
     try {
-      return originalPragma(source, options);
+      if (!recorder || !/^(?:main\.)?wal_checkpoint\b/i.test(source)) return originalPragma(source, options);
+      const start = performance.now();
+      try {
+        const result = originalPragma(source, options);
+        recorder.recordOperation("sqlite.checkpoint", performance.now() - start,
+          Array.isArray(result) && result[0]?.busy ? "busy" : "ok");
+        return result;
+      } catch (error) {
+        recorder.recordOperation("sqlite.checkpoint", performance.now() - start, failed(error));
+        throw error;
+      }
     } finally {
-      sampleWal("multiple");
+      sampleWal?.("multiple");
     }
   }) as typeof db.pragma;
 
-  db.prepare = ((source: string) => {
+  const measuredPrepare = ((source: string) => {
     const statement = originalPrepare(source);
     const sql = source.replace(SQL_PREFIX, "");
     const pragma = PRAGMA_STATEMENT.test(sql);
@@ -265,37 +280,58 @@ export function attachSqliteWriteMetrics(params: {
 
     // A few PRAGMAs act at prepare time. Transaction control statements can
     // commit even though sqlite3_stmt_readonly() describes them as read-only.
-    if (pragma) sampleWal("multiple");
+    if (pragma) sampleWal?.("multiple");
     if (readOnly && !pragma && !dml && !TRANSACTION_END.test(sql)) return statement;
 
-    const table = legacyDml ? TABLE_NAME.exec(source)?.[1] ?? "unknown" : "";
-    const sampleStatement = () => sampleWal(pragma ? "multiple" : "single");
+    if (!active && !dml) return statement;
+    const table = active && legacyDml ? TABLE_NAME.exec(source)?.[1] ?? "unknown" : "";
+    const sampleStatement = () => sampleWal?.(pragma ? "multiple" : "single");
     const countAttempt = () => {
-      if (dml) active.recordDmlAttempt();
+      if (dml) active?.recordDmlAttempt();
     };
 
     const originalRun = statement.run.bind(statement);
-    statement.run = (...args: unknown[]) => {
+    statement.run = function (...args: unknown[]) {
+      if (!active && !recorder) return Reflect.apply(originalRun, statement, args);
+      const start = recorder ? performance.now() : 0;
       countAttempt();
       try {
-        const result = originalRun(...args);
-        if (legacyDml) {
+        const result = Reflect.apply(originalRun, statement, args);
+        if (recorder && dml && !db.inTransaction) recorder.recordOperation("sqlite.commit", performance.now() - start, "ok");
+        if (active && legacyDml) {
           writeStatements++;
           active.record(result.changes, !db.inTransaction, table);
         }
         return result;
+      } catch (error) {
+        recorder?.recordOperation("sqlite.write", performance.now() - start, failed(error));
+        throw error;
       } finally {
         sampleStatement();
       }
     };
 
+    if (!active && !statement.reader) return statement;
+    const observeResult = (start: number, outcome: Outcome) => {
+      if (recorder && dml) {
+        const implicitCommit = outcome === "ok" && !db.inTransaction;
+        recorder.recordOperation(implicitCommit ? "sqlite.commit" : "sqlite.write", performance.now() - start, outcome);
+      }
+      sampleStatement();
+    };
     const afterStatement = <Result>(execute: (...args: unknown[]) => Result) =>
       (...args: unknown[]): Result => {
+        if (!active && !recorder) return execute(...args);
         countAttempt();
+        const start = recorder ? performance.now() : 0;
+        let outcome: Outcome = "ok";
         try {
           return execute(...args);
+        } catch (error) {
+          outcome = failed(error);
+          throw error;
         } finally {
-          sampleStatement();
+          observeResult(start, outcome);
         }
       };
     statement.get = afterStatement(statement.get.bind(statement));
@@ -303,27 +339,44 @@ export function attachSqliteWriteMetrics(params: {
 
     const originalIterate = statement.iterate.bind(statement);
     statement.iterate = (...args: unknown[]) => {
+      if (!active && !recorder) return originalIterate(...args);
       countAttempt();
-      const iterator = originalIterate(...args);
-      // better-sqlite3 resets the statement on exhaustion or early return.
+      const start = recorder ? performance.now() : 0;
+      let iterator: ReturnType<typeof originalIterate>;
+      try {
+        iterator = originalIterate(...args);
+      } catch (error) {
+        observeResult(start, failed(error));
+        throw error;
+      }
+      // SQLite finishes RETURNING on exhaustion, early close or failure.
+      let finished = false;
+      const complete = (outcome: Outcome) => {
+        if (finished) return;
+        finished = true;
+        observeResult(start, outcome);
+      };
       const next = iterator.next.bind(iterator);
       iterator.next = () => {
-        let finished = true;
         try {
           const result = next();
-          finished = Boolean(result.done);
+          if (result.done) complete("ok");
           return result;
-        } finally {
-          if (finished) sampleStatement();
+        } catch (error) {
+          complete(failed(error));
+          throw error;
         }
       };
       const finish = iterator.return?.bind(iterator);
       if (finish) {
         iterator.return = () => {
           try {
-            return finish();
-          } finally {
-            sampleStatement();
+            const result = finish();
+            complete("ok");
+            return result;
+          } catch (error) {
+            complete(failed(error));
+            throw error;
           }
         };
       }
@@ -332,34 +385,84 @@ export function attachSqliteWriteMetrics(params: {
     return statement;
   }) as typeof db.prepare;
 
+  // Only the transaction factory must be installed before recording starts:
+  // callers cache its return value and can invoke it after the runtime switch.
+  // Keep native statement preparation and pragmas when neither sink needs them.
+  const syncMethods = () => {
+    if (!db.open) return;
+    if (active || recorder) {
+      db.prepare = measuredPrepare;
+      db.pragma = measuredPragma;
+    } else {
+      if (db.prepare === measuredPrepare) Reflect.deleteProperty(db, "prepare");
+      if (db.pragma === measuredPragma) Reflect.deleteProperty(db, "pragma");
+    }
+  };
+  const startBudgets = (path: string) => {
+    if (active) return;
+    active = collector ??= new SqliteWriteMetricsCollector();
+    registerProcessExitFlush();
+    totalChanges = originalPrepare("SELECT total_changes() AS changes");
+    sampleWal = attachWalSampler(db, path, active);
+    db.exec = measuredExec;
+    syncMethods();
+  };
+  attached.set(db, startBudgets);
+  if (params.budgets !== false) startBudgets(dbPath);
+  else {
+    watchRecorder(syncMethods);
+    syncMethods();
+  }
+
   // `transaction()` hands back a callable that also carries .default /
   // .deferred / .immediate / .exclusive variants. They are NOT enumerable, so
   // copying them with Object.assign silently loses them and every
   // `tx.immediate(...)` caller dies with "is not a function" — which is how
   // `pr-auto-dispatch.test.ts` caught the first version of this. Wrap each
   // variant explicitly instead.
-  const countTransaction = <T extends (...args: unknown[]) => unknown>(
-    transactionFn: T,
-  ): T =>
-    ((...args: unknown[]) => {
-      const nested = db.inTransaction;
-      const before = writeStatements;
-      const beforeChanges = (totalChanges.get() as { changes: number }).changes;
-      try {
-        const result = transactionFn(...args);
-        // Keep the legacy transaction heuristic for deterministic budgets.
-        if (!nested && (writeStatements !== before
-          || (totalChanges.get() as { changes: number }).changes !== beforeChanges)) {
-          active.recordExplicitCommit();
-        }
-        return result;
-      } finally {
-        if (!nested) sampleWal();
-      }
-    }) as T;
-
   db.transaction = ((fn: (...args: unknown[]) => unknown) => {
-    const wrapped = originalTransaction(fn) as unknown as Record<string, unknown>;
+    let entry: number | undefined;
+    let exit = 0;
+    let phase: "sqlite.begin" | "sqlite.rollback" | "sqlite.commit" = "sqlite.begin";
+    const wrapped = originalTransaction(function (this: unknown, ...args: unknown[]) {
+      if (entry === undefined) return Reflect.apply(fn, this, args);
+      phase = "sqlite.rollback";
+      recorder?.recordOperation("sqlite.begin", performance.now() - entry, "ok");
+      entry = undefined;
+      try {
+        const value = Reflect.apply(fn, this, args);
+        phase = "sqlite.commit";
+        return value;
+      } finally {
+        exit = performance.now();
+      }
+    }) as unknown as Record<string, unknown>;
+    const countTransaction = (transactionFn: (...args: unknown[]) => unknown) =>
+      function (this: unknown, ...args: unknown[]) {
+        if (!active && !recorder) return Reflect.apply(transactionFn, this, args);
+        const nested = db.inTransaction;
+        const before = writeStatements;
+        const beforeChanges = (totalChanges?.get() as { changes: number } | undefined)?.changes;
+        const sink = !nested && recorder;
+        if (sink) {
+          entry = performance.now();
+          phase = "sqlite.begin";
+        }
+        try {
+          const result = Reflect.apply(transactionFn, this, args);
+          if (sink) sink.recordOperation("sqlite.commit", performance.now() - exit, "ok");
+          if (active && totalChanges && !nested && (writeStatements !== before
+            || (totalChanges.get() as { changes: number }).changes !== beforeChanges)) {
+            active.recordExplicitCommit();
+          }
+          return result;
+        } catch (error) {
+          if (sink) sink.recordOperation(phase, performance.now() - (entry ?? exit), failed(error));
+          throw error;
+        } finally {
+          if (!nested) sampleWal?.();
+        }
+      };
     const counted = countTransaction(
       wrapped as unknown as (...args: unknown[]) => unknown,
     ) as unknown as Record<string, unknown>;
