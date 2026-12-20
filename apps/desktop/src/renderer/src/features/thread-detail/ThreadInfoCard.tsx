@@ -1,3 +1,4 @@
+import { ThreadGrants } from "../../components/personas/EffectiveGrants";
 import { formatTokenUsageMicrosAsUsd } from "@pwragent/shared/token-usage-pricing";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
@@ -250,6 +251,10 @@ export function ThreadInfoCard(props: {
       {missing ? null : (
         <div className="pr-status-card__section">
           <span className="pr-status-card__section-title">Agent</span>
+          {(!link.instanceId || threadLinkNamesThisMachine(link, localInstanceId)) && !readRendererFederationTarget() && (
+            <ThreadGrants key={JSON.stringify([link.backend, link.threadId])} backend={link.backend} threadId={link.threadId}
+              executionMode={facts?.executionMode} />
+          )}
           <div className="pr-status-card__row">
             <span className="pr-status-card__row-label">Provider</span>
             <span className="pr-status-card__row-value">{formatBackendLabel(link.backend)}</span>

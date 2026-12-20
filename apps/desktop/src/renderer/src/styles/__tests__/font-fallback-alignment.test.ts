@@ -37,11 +37,11 @@ describe("glyph-beside-label rows align on the baseline", () => {
   });
 
   it("keeps both Exit rows on that one rule", () => {
-    // Settings and Automations render the same class, so the fix covers both.
+    // Settings and Resources render the same class, so the fix covers both.
     // If one ever grows its own rule, this is the reminder to align it too.
     for (const file of [
       "features/settings/SettingsScreen.tsx",
-      "features/automations/AutomationsScreen.tsx",
+      "features/resources/ResourcesScreen.tsx",
     ]) {
       const source = readFileSync(path.join(renderer, file), "utf8");
       expect(source, `${file} should use the shared exit row`).toContain(

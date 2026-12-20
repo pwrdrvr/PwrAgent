@@ -1500,10 +1500,14 @@ function limitRecords<T>(items: readonly T[] | undefined): {
 
 function previewPullRequests(prs: PrSummary[] | undefined, stackLeadPrKey?: string): PrSummary[] | undefined {
   if (!prs || prs.length <= MAX_ROW_NESTED_RECORDS) return prs;
-  // The newest PR in stack order leads. Readiness ties use attachment order
-  // for Minimal and stack order for the overflow after removing the lead.
+  // The newest PR in stack order leads unless the owner named a stack lead.
+  // Readiness ties use attachment order for Minimal and stack order for the
+  // overflow after removing the effective lead.
   let lead = 0;
   let representative = 0;
+  const stackLead = stackLeadPrKey
+    ? prs.findIndex((pr) => buildPullRequestStatusKey(pr) === stackLeadPrKey)
+    : -1;
   for (let index = 1; index < prs.length; index += 1) {
     const pr = prs[index]!;
     if (comparePullRequestStack(pr, prs[lead]!) <= 0) lead = index;
@@ -1511,11 +1515,12 @@ function previewPullRequests(prs: PrSummary[] | undefined, stackLeadPrKey?: stri
       representative = index;
     }
   }
-  let overflowRepresentative = lead === prs.length - 1 ? prs.length - 2 : prs.length - 1;
+  const effectiveLead = stackLead >= 0 ? stackLead : lead;
+  let overflowRepresentative = effectiveLead === prs.length - 1 ? prs.length - 2 : prs.length - 1;
   const active: number[] = [];
   const finished: number[] = [];
   for (let index = prs.length - 1; index >= 0; index -= 1) {
-    if (index === lead) continue;
+    if (index === effectiveLead) continue;
     const pr = prs[index]!;
     const best = prs[overflowRepresentative]!;
     const priority = pullRequestRollupPriority(pr) - pullRequestRollupPriority(best);
@@ -1526,11 +1531,7 @@ function previewPullRequests(prs: PrSummary[] | undefined, stackLeadPrKey?: stri
     if (candidates.length < MAX_ROW_NESTED_RECORDS) candidates.push(index);
   }
   // Fill the remaining slots with recent active work, then completed history.
-  const retained = new Set([lead, representative, overflowRepresentative]);
-  if (stackLeadPrKey) {
-    const stackLead = prs.findIndex((pr) => buildPullRequestStatusKey(pr) === stackLeadPrKey);
-    if (stackLead >= 0) retained.add(stackLead);
-  }
+  const retained = new Set([lead, effectiveLead, representative, overflowRepresentative]);
   for (const index of [...active, ...finished]) {
     if (retained.size === MAX_ROW_NESTED_RECORDS) break;
     retained.add(index);

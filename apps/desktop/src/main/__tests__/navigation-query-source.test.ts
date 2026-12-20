@@ -631,6 +631,65 @@ it("keeps the lead PR's position even when the thread holds more layers than the
   }));
 });
 
+it("never picks a terminal PR as stackLeadPrKey when all open stacked PRs are held", () => {
+  const openPrs = Array.from({ length: 9 }, (_, index) => ({
+    number: 10 + index, provider: "github.com", org: "fixture", repo: "project",
+    url: `https://github.com/fixture/project/pull/${10 + index}`, lifecycleState: "open" as const,
+    state: "passing" as const, createdAt: index + 1,
+  }));
+  const mergedPr = {
+    number: 1, provider: "github.com", org: "fixture", repo: "project",
+    url: "https://github.com/fixture/project/pull/1", lifecycleState: "merged" as const,
+    state: "merged" as const, mergedAt: 999,
+  };
+  const thread: NavigationThreadSummary = {
+    id: "selected", source: "codex", title: "Selected", titleSource: "derived",
+    linkedDirectories: [], inbox: { inInbox: false }, prs: [mergedPr, ...openPrs],
+  };
+  const stack: StackSummary = {
+    key: "fixture", name: "stack-1", repository: "github.com:fixture/project", inferred: false, trunk: "main",
+    layers: openPrs.map((pr, index) => ({
+      branch: `stack-${index + 1}`, parent: index ? `stack-${index}` : "main",
+      pullRequest: { number: pr.number, lifecycleState: "open" },
+      thread: { key: "codex:selected", title: "Selected" }, health: "in_sync", role: "holder",
+      heldBy: { branch: "base", reason: "CI running" },
+    })),
+  };
+  const row = projectBoundNavigationStacks([thread], [stack])!.threads[0]!;
+  const newestOpen = openPrs.at(-1)!;
+  expect(row.stackLeadPrKey).toBe(buildPullRequestStatusKey(newestOpen));
+});
+
+it("prioritizes open stack memberships over historical merged layers in the compact preview", () => {
+  const mergedPrs = Array.from({ length: 8 }, (_, index) => ({
+    number: 1 + index, provider: "github.com", org: "fixture", repo: "project",
+    url: `https://github.com/fixture/project/pull/${1 + index}`, lifecycleState: "merged" as const,
+    state: "merged" as const, mergedAt: index + 1,
+  }));
+  const openPrs = [9, 10].map((number) => ({
+    number, provider: "github.com", org: "fixture", repo: "project",
+    url: `https://github.com/fixture/project/pull/${number}`, lifecycleState: "open" as const,
+    state: "failing" as const, createdAt: 100 + number,
+  }));
+  const thread: NavigationThreadSummary = {
+    id: "selected", source: "codex", title: "Selected", titleSource: "derived",
+    linkedDirectories: [], inbox: { inInbox: false }, prs: [...mergedPrs, ...openPrs],
+  };
+  const stack: StackSummary = {
+    key: "fixture", name: "stack-1", repository: "github.com:fixture/project", inferred: false, trunk: "main",
+    layers: [...mergedPrs, ...openPrs].map((pr, index) => ({
+      branch: `stack-${index + 1}`, parent: index ? `stack-${index}` : "main",
+      pullRequest: { number: pr.number, lifecycleState: pr.lifecycleState },
+      thread: { key: "codex:selected", title: "Selected" }, health: "in_sync", role: "holder",
+      ...(pr.lifecycleState === "open" ? { heldBy: { branch: "base", reason: "CI running" as const } } : {}),
+    })),
+  };
+  const row = projectBoundNavigationStacks([thread], [stack])!.threads[0]!;
+  const memberNumbers = (row.stackMemberships ?? []).map((member) => member.number);
+  expect(memberNumbers).toEqual(expect.arrayContaining([9, 10]));
+  expect(row.stackLeadPrKey).toBe(buildPullRequestStatusKey(openPrs[1]!));
+});
+
 it.each([false, true])("omits stale automatic attachment evidence when the stack branch is checked out: %s", async (checkedOut) => {
   const source = createSource();
   const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-navigation-stale-stack-")));

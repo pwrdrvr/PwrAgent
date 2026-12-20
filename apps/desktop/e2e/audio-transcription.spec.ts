@@ -206,7 +206,6 @@ test("dictates synthetic microphone audio into the draft without a Codex turn", 
 
     for (const [open, exit] of [
       ["Open settings", "Exit Settings"],
-      ["Open automations", "Exit Automations"],
     ]) {
       const before = await connection.jsonValue();
       await startComposerDictation(page);

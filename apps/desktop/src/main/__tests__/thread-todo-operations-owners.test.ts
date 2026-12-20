@@ -33,6 +33,8 @@ vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQue
 vi.mock("../thread-todos/thread-todo-runtime", () => ({
   getThreadTodoService: () => ({
     list: () => fixture.cards,
+    get: (id: string) => fixture.cards.find((todo) => todo.id === id),
+    setItemsChecked: ({ id }: { id: string }) => fixture.cards.find((todo) => todo.id === id),
     withDispatchDefaults: async (todos: ThreadTodo[]) => todos,
     mergeMethodPreferences: () => ({}),
   }),
@@ -229,4 +231,30 @@ describe("raising a started thread's plan for a peer", () => {
     await expect(localThreadTodoOperations.raisePlan({ ...valid, ...change } as never)).rejects.toThrow();
     expect(fixture.raisePlan).not.toHaveBeenCalled();
   });
+});
+
+it("accepts only acknowledgement of the exact open start prerequisite at the owner", () => {
+  for (const status of ["open", "done"] as const) {
+    for (const actionType of ["start_thread", "send_message"] as const) {
+      for (const checked of [false, true]) {
+        for (const prerequisite of [false, true]) {
+          for (const currentText of ["Clone repository", "Changed requirement"]) {
+            for (const currentTime of [1, 2]) {
+              const todo = card("owner", currentTime, { status,
+                action: actionType === "start_thread" ? { type: actionType, prompt: "Work" } : undefined,
+                items: [{ id: "requirement", text: currentText, checked, ...(prerequisite ? { prerequisite: true as const } : {}) }],
+              });
+              fixture.cards = [todo];
+              const run = () => localThreadTodoOperations.setItemChecked({ id: todo.id, itemId: "requirement", checked: true,
+                prerequisiteAcknowledgement: { text: "Clone repository", updatedAt: 1 } });
+              const eligible = status === "open" && actionType === "start_thread" && !checked
+                && prerequisite && currentText === "Clone repository" && currentTime === 1;
+              if (eligible) expect(run().todo).toBe(todo);
+              else expect(run).toThrow("This prerequisite changed");
+            }
+          }
+        }
+      }
+    }
+  }
 });

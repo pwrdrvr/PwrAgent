@@ -1,3 +1,4 @@
+import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
 import {
@@ -50,15 +51,16 @@ import { useAutomationRuns, useAutomations } from "./useAutomations";
 import { useExpandedIds } from "./useExpandedIds";
 import { openScriptWorkbench } from "../scripts/open-script-workbench";
 import { WorkflowBrowser } from "../workflows/WorkflowBrowser";
-import { BrandLockup } from "../chrome/BrandLockup";
 
 type AutomationsScreenProps = {
+  agents?: React.ReactNode;
+  destination?: import("../../../../shared/automations-window").AutomationsDestination;
   workflowTarget?: import("../workflows/workflow-navigation").WorkflowDestination;
   onOpenWorkflowTurn?: (turn: NonNullable<import("@pwragent/shared/workflow-setup").WorkflowTaskDetail["turn"]>) => void;
   onOpenPrompts?: (section: "saved-prompts-stock" | "model-selectors") => void;
   onOpenWorkflowAgent?: (actor: NonNullable<WorkflowDesktopRequest["actor"]>) => void;
   desktopApi?: DesktopApi;
-  onClose: () => void;
+  onOpenFactory?: (prKey: string) => void;
   onOpenMessagingActivity?: (platform?: MessagingChannelKind) => void;
   onOpenMessagingSettings?: () => void;
   onRefreshNavigation?: () => Promise<void>;
@@ -72,11 +74,54 @@ type EditorMode =
   | { kind: "create" };
 
 export function AutomationsScreen(props: AutomationsScreenProps) {
+  const { show, hide, tooltipNode } = useViewportTooltip({ className: "viewport-tooltip", placement: "beside" });
+  const showRailLabel = ({ currentTarget }: React.SyntheticEvent<HTMLButtonElement>) => {
+    const label = currentTarget.lastElementChild;
+    if (window.innerWidth >= 640 && window.innerWidth < 860 && label && label.scrollWidth > label.clientWidth) {
+      show(currentTarget, label.textContent);
+    } else {
+      hide();
+    }
+  };
+  const railTooltip = { onMouseEnter: showRailLabel, onMouseLeave: hide, onFocus: showRailLabel, onBlur: hide };
   const automations = useAutomations(props.desktopApi);
+  const [workflowTarget, setWorkflowTarget] = useState(props.workflowTarget);
+  const [workflowVisit, setWorkflowVisit] = useState(0);
+  const [workflowLocked, setWorkflowLocked] = useState(false);
+  const appliedDestination = useRef<AutomationsScreenProps["destination"]>(undefined);
   const [workflows, setWorkflows] = useState(!!props.workflowTarget);
+  const [visitedWorkflows, setVisitedWorkflows] = useState(!!props.workflowTarget);
+  const [agents, setAgents] = useState(false);
+  const [visitedAgents, setVisitedAgents] = useState(false);
+  const showAgents = () => {
+    setVisitedAgents(true);
+    setAgents(true);
+  };
   useEffect(() => {
-    if (props.workflowTarget) setWorkflows(true);
-  }, [props.workflowTarget]);
+    const target = props.destination;
+    // Each IPC delivery is a distinct visit, even for the same PR. Keep
+    // the old browser and heading together until its draft guard releases.
+    if (!target || appliedDestination.current === target) return;
+    if (target.section === "workflows" && workflowLocked) {
+      setAgents(false);
+      setWorkflows(true);
+      return;
+    }
+    appliedDestination.current = target;
+    if (target.section === "scripts") {
+      openScriptWorkbench();
+    } else if (target.section === "agents") {
+      showAgents();
+    } else {
+      setAgents(false);
+      setWorkflows(target.section === "workflows");
+      if (target.section === "workflows") {
+        setVisitedWorkflows(true);
+        setWorkflowTarget(target);
+        setWorkflowVisit(visit => visit + 1);
+      }
+    }
+  }, [props.destination, workflowLocked]);
   // The screen is a two-level stack: the list, and one editor pushed over it.
   // The editor used to open as a panel above the table on the same page, with
   // the breadcrumb and heading unchanged, so the only exit on screen was
@@ -92,6 +137,7 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
     if (!editorMode) {
       listScrollTopRef.current = contentRef.current?.scrollTop ?? 0;
     }
+    setAgents(false);
     setWorkflows(false);
     setEditorMode(mode);
   };
@@ -159,43 +205,39 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
   return (
     <section className="automations-screen" aria-label="Automations">
       <nav className="settings-nav" aria-label="Automation navigation">
-        <header className="settings-nav__masthead">
-          <BrandLockup variant="settings-nav" />
-        </header>
-        {/* Same arrow glyph as Settings' Exit row — a bare "<" read as a
-            stray character next to the real ← one screen over. */}
-        <button className="settings-nav__exit" type="button" onClick={props.onClose}>
-          <span aria-hidden="true">←</span> Exit Automations
+        <button className="settings-nav__new" {...railTooltip}
+          type="button" onClick={() => openEditor({ kind: "create" })}>
+          <span aria-hidden="true" className="settings-nav__new-plus">+</span>
+          <span>New Automation</span>
         </button>
-        <button
-          className="settings-nav__new"
-          type="button"
-          onClick={() => openEditor({ kind: "create" })}
-        >
-          <span aria-hidden="true" className="settings-nav__new-plus">+</span>{" "}
-          New Automation
-        </button>
+        {props.agents && <>
+          <p className="settings-nav__group-label">Agents</p>
+          <button aria-current={agents ? "page" : undefined} {...railTooltip}
+            className={"settings-nav__button" + (agents ? " is-active" : "")}
+            type="button" onClick={showAgents}><span>Agents</span></button>
+        </>}
         <p className="settings-nav__group-label">Schedules</p>
         <button
-          aria-current={!workflows ? "page" : undefined}
-          className={"settings-nav__button" + (!workflows ? " is-active" : "")}
+          {...railTooltip} aria-current={!agents && !workflows ? "page" : undefined}
+          className={"settings-nav__button" + (!agents && !workflows ? " is-active" : "")}
           type="button"
-          onClick={() => { setWorkflows(false); closeEditor(); }}
+          onClick={() => { setAgents(false); setWorkflows(false); closeEditor(); }}
         >
-          All Automations
+          <span>All Automations</span>
         </button>
         {props.desktopApi?.workflow && !readRendererFederationTarget() && <button
-          aria-current={workflows ? "page" : undefined}
-          className={"settings-nav__button" + (workflows ? " is-active" : "")}
+          {...railTooltip} aria-current={!agents && workflows ? "page" : undefined}
+          className={"settings-nav__button" + (!agents && workflows ? " is-active" : "")}
           type="button"
-          onClick={() => { closeEditor(); setWorkflows(true); }}
-        >Workflows</button>}
+          onClick={() => { setAgents(false); setVisitedWorkflows(true); setWorkflows(true); }}
+        ><span>Workflows</span></button>}
         {props.desktopApi?.scriptWorkbench && !readRendererFederationTarget() && <button
-          type="button" className="settings-nav__button" onClick={() => openScriptWorkbench()}
-        >Scripts</button>}
+          type="button" className="settings-nav__button" {...railTooltip} onClick={() => openScriptWorkbench()}
+        ><span>Scripts</span></button>}
       </nav>
-
-      <div className="automations-main">
+      {tooltipNode}
+      {visitedAgents && <div className="automation-agents" hidden={!agents}>{props.agents}</div>}
+      <div className="automations-main" hidden={agents}>
         <header className="settings-titlebar">
           <div className="settings-titlebar__breadcrumb">
             <span className="settings-titlebar__eyebrow">Automations</span>
@@ -204,7 +246,7 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
             </span>
             {/* The same crumb markup Settings uses for its sub-screens
                 (Settings › AI Providers › Codex). */}
-            {editorOpen ? (
+            {!workflows && editorOpen ? (
               <>
                 <button
                   className="settings-titlebar__crumb"
@@ -231,6 +273,11 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
             )}
           </div>
           <div className="settings-titlebar__spacer" />
+          {workflows && workflowTarget?.prKey?.startsWith("github.com/") && props.onOpenFactory && (
+            <button type="button" className="context-list__action" onClick={() => {
+              if (workflowTarget.prKey) props.onOpenFactory?.(workflowTarget.prKey);
+            }}>Open in Factory</button>
+          )}
           <MessagingStatusBar
             desktopApi={props.desktopApi}
             onOpenActivity={props.onOpenMessagingActivity}
@@ -238,12 +285,16 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
           />
         </header>
 
-        {workflows && props.desktopApi?.workflow
-          ? <WorkflowBrowser desktopApi={props.desktopApi} request={props.desktopApi.workflow} threads={props.threads}
-            setupTarget={props.workflowTarget?.setup} headSha={props.workflowTarget?.headSha} onOpenTurn={props.onOpenWorkflowTurn}
-            directories={props.directories} prKey={props.workflowTarget?.prKey} project={props.workflowTarget?.project} onOpenPrompts={props.onOpenPrompts}
-            onOpenAgent={props.onOpenWorkflowAgent} />
-          : <div className="automations-content" ref={contentRef}>
+        {visitedWorkflows && props.desktopApi?.workflow && <div className="automations-main" hidden={!workflows}>
+          <WorkflowBrowser key={workflowVisit} onLockedChange={setWorkflowLocked}
+            heldDestination={workflowLocked && props.destination?.section === "workflows" && props.destination !== workflowTarget
+              ? props.destination : undefined}
+            desktopApi={props.desktopApi} request={props.desktopApi.workflow} threads={props.threads}
+            setupTarget={workflowTarget?.setup} headSha={workflowTarget?.headSha} onOpenTurn={props.onOpenWorkflowTurn}
+            directories={props.directories} prKey={workflowTarget?.prKey} project={workflowTarget?.project} onOpenPrompts={props.onOpenPrompts}
+            onOpenFactory={props.onOpenFactory} onOpenAgent={props.onOpenWorkflowAgent} />
+        </div>}
+        <div className="automations-content" hidden={workflows} ref={contentRef}>
           <div className="automations-toolbar">
             <div>
               {editorMode ? (
@@ -353,14 +404,16 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
                     onSelectThread={
                       thread && props.onSelectThread
                         ? () => props.onSelectThread?.(thread)
-                        : undefined
+                        : props.desktopApi?.openThreadInMainWindow && automation.threadId
+                          ? () => void props.desktopApi?.openThreadInMainWindow?.({ backend: automation.backend, threadId: automation.threadId })
+                          : undefined
                     }
                   />
                 );
               })}
             </div>
           )}
-        </div>}
+        </div>
       </div>
     </section>
   );
@@ -946,6 +999,7 @@ function AutomationTableHistory(props: {
         <ol className="automation-run-history">
           {runs.runs.map((run) => (
             <AutomationRunHistoryItem
+              openThread={props.desktopApi?.openThreadInMainWindow}
               key={run.id}
               desktopApi={props.desktopApi}
               expanded={runExpansion.isExpanded(run.id)}

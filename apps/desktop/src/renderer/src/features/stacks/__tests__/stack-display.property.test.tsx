@@ -5,10 +5,12 @@ import { buildPullRequestStatusKey, type NavigationThreadSummary, type PrSummary
 import { compactStackMembership, type StackLayer, type StackSummary } from "@pwragent/shared/stacks/stack-status";
 import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
 import { ThreadRow } from "../../navigation/ThreadRow";
+import { ThreadRowDensityContext } from "../../navigation/thread-row-density";
 import { PrChip } from "../../pr-status/PrChip";
 import { PrRollupChip } from "../../pr-status/PrRollupChip";
 import { PullRequestsPanel } from "../../thread-detail/context-panels/PullRequestsPanel";
 import type { PrChipWatch } from "../../pr-watches/useThreadPrWatchIndicators";
+import { threadInfoRowFacts } from "../../thread-detail/thread-info";
 import { stackHoldForPr } from "../stack-pr-data";
 
 afterEach(() => {
@@ -407,4 +409,157 @@ it("draws a stacked draft PR's bar under the PR, not across the stack tag", () =
   const bars = pill.querySelectorAll(".pr-chip__draft-bar");
   expect(bars).toHaveLength(1);
   expect(bars[0]!.parentElement).toBe(pill.querySelector(".pr-chip__trigger > .pr-chip__lead"));
+});
+
+it("keeps a held open PR as the primary PR instead of falling back to a merged PR", () => {
+  const { prs, thread } = fixture(2, false);
+  const heldOpen = {
+    ...prs[1]!,
+    number: 5691,
+    url: "https://github.com/example/ledger/pull/5691",
+    mergeState: "conflicting" as const,
+  };
+  const mergedNewer: PrSummary = {
+    provider: "github.com", org: "example", repo: "ledger", number: 5688,
+    url: "https://github.com/example/ledger/pull/5688",
+    title: "Earlier merged change", state: "merged", lifecycleState: "merged",
+    mergedAt: Date.now() - 2 * 3_600_000,
+  };
+  const mergedOlder: PrSummary = {
+    provider: "github.com", org: "example", repo: "ledger", number: 5682,
+    url: "https://github.com/example/ledger/pull/5682",
+    title: "Older merged change", state: "merged", lifecycleState: "merged",
+    mergedAt: Date.now() - 13 * 3_600_000,
+  };
+  const member = {
+    ...thread.stackMemberships![1]!,
+    number: heldOpen.number,
+    heldBy: { branch: "ledger-1", number: 5689, reason: "CI running" as const },
+  };
+  const mixedThread: NavigationThreadSummary = {
+    ...thread,
+    prs: [mergedOlder, mergedNewer, heldOpen],
+    stacks: undefined,
+    stackMemberships: [member],
+  };
+
+  // Mission Control: primary chip is the held open PR (#5691), overflow chip
+  // summarizes the 2 merged PRs behind it, and the popover header says held.
+  const view = render(
+    <ThreadRow thread={mixedThread} onSelectThread={vi.fn()} onOpenContextMenu={vi.fn()} />,
+  );
+  const leadChip = view.container.querySelector("[data-pr-url]");
+  expect(leadChip?.getAttribute("data-pr-url")).toBe(heldOpen.url);
+  const tag = screen.getByRole("button", { name: "Stack position 2 of 2 for #5691" });
+  expect(tag.getAttribute("data-warning")).toBe("true");
+  const overflow = view.container.querySelector("[data-pr-rollup]")!;
+  expect(overflow.classList.contains("pr-chip--merged")).toBe(true);
+  fireEvent.click(overflow);
+  const popover = screen.getByRole("group", { name: /^Pull requests for/ });
+  expect(popover.querySelector(".pr-rollup-popover__summary")?.textContent).toBe("Held by lower stack layers");
+  expect(threadInfoRowFacts(mixedThread, { backendLabel: "OpenAI", machine: { label: "Local", local: true } }).pr)
+    .toEqual({ pr: heldOpen, more: 2 });
+  view.unmount();
+
+  // Minimal density: names the sole open PR without reporting "all merged".
+  const minimal = render(
+    <ThreadRowDensityContext.Provider value="minimal">
+      <ThreadRow thread={mixedThread} onSelectThread={vi.fn()} onOpenContextMenu={vi.fn()} />
+    </ThreadRowDensityContext.Provider>,
+  );
+  const rollup = minimal.container.querySelector(".thread-row__header .thread-row__pr-rollup [data-pr-rollup]")!;
+  expect(rollup.textContent).toContain("#5691");
+  expect(rollup.textContent).toContain("+2");
+  expect(rollup.classList.contains("pr-chip--merged")).toBe(false);
+  expect(rollup.getAttribute("aria-label")).not.toContain("all merged");
+  expect(rollup.getAttribute("aria-label")).toContain("Held by lower stack layers");
+  minimal.unmount();
+});
+
+it("does not report all merged on the overflow chip when another held open PR sits behind the lead", () => {
+  const { prs, thread } = fixture(3, false);
+  const merged: PrSummary = {
+    provider: "github.com", org: "example", repo: "ledger", number: 5,
+    url: "https://github.com/example/ledger/pull/5",
+    title: "Merged base", state: "merged", lifecycleState: "merged",
+    mergedAt: Date.now() - 3_600_000,
+  };
+  const heldTop = { ...prs[2]!, state: "failing" as const, checkState: "failing" as const };
+  const heldMid = { ...prs[1]!, state: "failing" as const, checkState: "failing" as const };
+  const heldMembers = thread.stackMemberships!.slice(1).map((member) => ({
+    ...member,
+    heldBy: { branch: "ledger-1", number: prs[0]!.number, reason: "CI running" as const },
+  }));
+  const mixedThread: NavigationThreadSummary = {
+    ...thread,
+    prs: [merged, heldMid, heldTop],
+    stacks: undefined,
+    stackMemberships: heldMembers,
+  };
+
+  const view = render(
+    <ThreadRow thread={mixedThread} onSelectThread={vi.fn()} onOpenContextMenu={vi.fn()} />,
+  );
+  expect(view.container.querySelector("[data-pr-url]")?.getAttribute("data-pr-url")).toBe(heldTop.url);
+  const overflow = view.container.querySelector("[data-pr-rollup]")!;
+  expect(overflow.classList.contains("pr-chip--merged")).toBe(false);
+  expect(overflow.classList.contains("pr-chip--failing")).toBe(false);
+  expect(overflow.getAttribute("aria-label")).not.toContain("all merged");
+  expect(overflow.getAttribute("aria-label")).toContain("Held by lower stack layers");
+  view.unmount();
+});
+
+it("preserves held state in the popover for layers loaded beyond compact stack previews", () => {
+  const { prs, thread } = fixture(10, false);
+  const failingPrs = prs.map((pr) => ({
+    ...pr,
+    state: "failing" as const,
+    checkState: "failing" as const,
+  }));
+  const merged: PrSummary = {
+    provider: "github.com", org: "example", repo: "ledger", number: 1,
+    url: "https://github.com/example/ledger/pull/1",
+    title: "Merged ancestor", state: "merged", lifecycleState: "merged",
+    mergedAt: Date.now() - 3_600_000,
+  };
+  const heldBy = { branch: "ledger-0", number: 9, reason: "CI running" as const };
+  const fullStack: StackSummary = {
+    ...thread.stacks![0]!.stack,
+    layers: thread.stacks![0]!.stack.layers.map((layer) => ({ ...layer, health: "held", heldBy })),
+  };
+  const fullMemberships = fullStack.layers.map((_, index) => compactStackMembership(fullStack, index + 1)!);
+  // Compact preview only carries the first 8 stack memberships; layers 9 and 10
+  // are only present once full stack details (`stacks`) are available.
+  const compactMemberships = fullMemberships.slice(0, 8);
+  const previewHeldUrls = failingPrs.slice(0, 8).map((pr) => pr.url).join("\n");
+  const fullThread: NavigationThreadSummary = {
+    ...thread,
+    prs: [merged, ...failingPrs],
+    stackMemberships: compactMemberships,
+    stacks: fullStack.layers.map((_, index) => ({ stack: fullStack, position: index + 1 })),
+  };
+
+  const view = render(
+    <PrRollupChip
+      variant="overflow"
+      leadPrUrl={failingPrs[9]!.url}
+      stackThread={fullThread}
+      prs={[merged, ...failingPrs]}
+      heldPrUrls={previewHeldUrls}
+      threadTitle={fullThread.title}
+      repoPrefixedUrls=""
+      onOpen={vi.fn()}
+    />,
+  );
+  fireEvent.click(view.container.querySelector("[data-pr-rollup]")!);
+  const popover = screen.getByRole("group", { name: /^Pull requests for/ });
+  // Popover summary must stay held rather than surfacing layer 9/10 failures.
+  expect(popover.querySelector(".pr-rollup-popover__summary")?.textContent).toBe("Held by lower stack layers");
+  // Layer 9 (position 9, outside the 8-entry compact preview) must render neutral held chip.
+  const layer9Chip = popover.querySelector('[data-position="9"] .pr-rollup-popover__chip')!;
+  expect(layer9Chip.classList.contains("pr-chip--failing")).toBe(false);
+  // Overflow chip must also treat layer 9 as held once full stacks are known.
+  const overflow = view.container.querySelector("[data-pr-rollup]")!;
+  expect(overflow.classList.contains("pr-chip--failing")).toBe(false);
+  view.unmount();
 });

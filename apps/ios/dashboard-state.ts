@@ -39,9 +39,9 @@ export class DashboardState {
 
   // A reconnect attempt is not evidence of continued access. Only an
   // authorized replacement page starts a new lifetime.
-  detach(host: Computer) {
+  detach(host: Computer, at = Date.now()) {
     const range = this.ranges.get(host);
-    if (range?.depth) range.expires ??= Date.now() + 90000;
+    if (range?.depth) range.expires = Math.min(range.expires ?? Infinity, at + 90000);
     return range?.expires;
   }
 
@@ -60,17 +60,17 @@ export class DashboardState {
     }
   }
 
-  remember(tab: Tab, scope: string, filter: string, position: Position) {
+  remember(tab: Tab, scope: string, filter: string, position: Position, project = "", query = "") {
     this.choices.set(tab, { scope, filter });
-    this.positions.set(JSON.stringify([tab, scope, filter]), position);
+    this.positions.set(JSON.stringify([tab, scope, filter, project, query]), position);
   }
 
   choice(tab: Tab) {
     return this.choices.get(tab) ?? { scope: "All", filter: "" };
   }
 
-  position(tab: Tab, scope: string, filter: string) {
-    return this.positions.get(JSON.stringify([tab, scope, filter]));
+  position(tab: Tab, scope: string, filter: string, project = "", query = "") {
+    return this.positions.get(JSON.stringify([tab, scope, filter, project, query]));
   }
 
   forget(host: Computer) {

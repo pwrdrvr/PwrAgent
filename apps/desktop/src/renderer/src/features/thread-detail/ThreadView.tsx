@@ -1,3 +1,4 @@
+import { ThreadSetup } from "../../components/personas/SetupProposalCard";
 import { transcriptDirectoryPaths } from "../../lib/transcript-directory-paths";
 import {
   assertNever,
@@ -4059,6 +4060,9 @@ export function ThreadView(props: ThreadViewProps) {
               /> : null}
               {selectedThread ? <ContinueAfterStatus thread={selectedThread} api={props.desktopApi} /> : null}
               {primaryContent}
+              {selectedThread && threadOwnerTarget?.scope !== "remote" ? (
+                <ThreadSetup origin={{ backend: selectedThread.source, threadId: selectedThread.id }} />
+              ) : null}
               {selectedThread && props.turnRecovery ? (
                 <TurnRecoveryBanner
                   canControl={Boolean(props.onControlTurnRecovery)}

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
+import setup from "./skills/setup/SKILL.md?raw";
 import factoryProjectSetup from "./skills/factory-project-setup/SKILL.md?raw";
 import waitingOnWork from "./skills/waiting-on-work/SKILL.md?raw";
 import toolGuide from "./skills/tool-guide/SKILL.md?raw";
@@ -136,6 +137,7 @@ export const PWRAGENT_WORKFLOW_SKILLS = [
   FACTORY_PROJECT_SETUP_SKILL,
   PROVIDER_TUNING_SKILL,
   FEDERATION_OBSERVABILITY_SKILL,
+  bundledSkill(setup),
 ];
 
 /**

@@ -24,6 +24,7 @@ import { PERMISSIVE_CAPABILITY_PROFILE } from "@pwragent/messaging-interface/tes
 import { MessagingController } from "../messaging/core/messaging-controller";
 import { messagingModules } from "./fixtures/messaging-controller-modules";
 import type { MessagingAdapter, MessagingBackendBridge } from "../messaging/core/messaging-adapter";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { MessagingStore } from "../messaging/core/messaging-store";
 import {
   buildTodoFullAccessConfirmIntent,
@@ -256,9 +257,26 @@ function makeBackends(): BackendSummary[] {
   ];
 }
 
+function scheduledBoundary<T extends object>(target: T, schedule?: <V>(value: Promise<V>, label: string) => Promise<V>, prefix = "store"): T {
+  if (!schedule) return target;
+  return new Proxy(target, {
+    get(object, key) {
+      const member = Reflect.get(object, key);
+      if (typeof member !== "function") return member;
+      return (...args: unknown[]) => {
+        const result: unknown = Reflect.apply(member, object, args);
+        return result instanceof Promise ? schedule(result, `${prefix}.${String(key)}`) : result;
+      };
+    },
+  });
+}
+
 async function createPlatformHarness(options: {
   platform: SupportedPlatform;
   initialTodos?: ThreadTodo[];
+  failPrerequisite?: boolean;
+  schedule?: <V>(value: Promise<V>, label: string) => Promise<V>;
+  now?: () => number;
   extraBindingsCount?: number;
   deliverDelayMs?: number;
   runActionDelayMs?: number;
@@ -267,7 +285,8 @@ async function createPlatformHarness(options: {
 }) {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `pwragent-todo-mbt-${options.platform}-`));
   tempDirs.push(tempDir);
-  const store = new MessagingStore(path.join(tempDir, "messaging-state.json"));
+  const rawStore = new MessagingStore(path.join(tempDir, "messaging-state.json"));
+  const store = scheduledBoundary(rawStore, options.schedule);
   const profile = ALL_PLATFORM_PROFILES[options.platform];
   const channel: MessagingChannelRef = {
     channel: options.platform,
@@ -398,6 +417,15 @@ async function createPlatformHarness(options: {
       found.updatedAt = ++clock;
       return { todo: { ...found } };
     }),
+    setThreadTodoItemChecked: vi.fn(async (req) => {
+      if (options.failPrerequisite) throw new Error("Prerequisite save failed");
+      const found = todos.find((todo) => todo.id === req.id);
+      const item = found?.items?.find((entry) => entry.id === req.itemId);
+      if (!found || !item) throw new Error("Not found");
+      item.checked = req.checked;
+      found.updatedAt = ++clock;
+      return { todo: { ...found } };
+    }),
     setThreadTodoAccess: vi.fn(async (req) => {
       const found = todos.find((todo) => todo.id === req.id);
       if (!found || found.action?.type !== "start_thread") throw new Error("Not found");
@@ -462,11 +490,11 @@ async function createPlatformHarness(options: {
   }
 
   const controller = new MessagingController({
-    adapter,
+    adapter: scheduledBoundary(adapter, options.schedule, "provider"),
     authorizedActorIds: ["actor-a", "actor-b"],
-    backend,
+    backend: scheduledBoundary(backend, options.schedule, "owner"),
     channel: options.platform,
-    now: () => ++clock,
+    now: options.now ?? (() => ++clock),
     store,
     fullAccessControls: {
       allowEscalation: true,
@@ -513,6 +541,7 @@ async function createPlatformHarness(options: {
     profile,
     runActionCalls,
     store,
+    rawStore,
     get listThreadTodosCount() {
       return listThreadTodosCount;
     },
@@ -1045,5 +1074,142 @@ describe("messaging todo navigator MBT, 6-platform contract & scaling probes", (
       ),
       { numRuns: Number(process.env.MBT_RUNS ?? 12) },
     );
+  });
+});
+
+it("requires explicit current prerequisite acknowledgement before exposing Start Thread", async () => {
+  const todo = makeTodo({ id: "blocked-start", action: { type: "start_thread", prompt: "Work" },
+    items: [{ id: "clone", text: "Clone the repository", checked: false, prerequisite: true }] });
+  const h = await createPlatformHarness({ platform: "telegram", initialTodos: [todo] });
+  await h.controller.handleInboundEvent(h.makeCommand("todos"));
+  await h.controller.handleInboundEvent(h.makeCallback("todo:blockers", { todoId: todo.id }));
+  const inspect = h.delivered.at(-1);
+  expect(inspect?.kind).toBe("status");
+  if (inspect?.kind !== "status") throw new Error("Expected prerequisite inspection");
+  expect(inspect.text).toContain("Clone the repository");
+  const ack = inspect.actions?.find((a) => a.id === "todo:item:complete");
+  expect(ack?.label).toBe("I completed this prerequisite");
+  expect(todo.items?.[0]?.checked).toBe(false);
+  await h.controller.handleInboundEvent(h.makeCallback("todo:dispatch:start_thread", { todoId: todo.id }));
+  expect(h.runActionCalls).toHaveLength(0);
+  await h.controller.handleInboundEvent(h.makeCallback("todo:item:complete", ack?.value as Record<string, unknown>));
+  expect(todo.items?.[0]?.checked).toBe(true);
+  const ready = h.delivered.at(-1);
+  expect(ready?.kind === "status" && ready.actions?.[0]?.id).toBe("todo:dispatch:start_thread");
+  // Once legitimately satisfied, duplicate Starts still use the existing guard.
+  await Promise.all([1, 2].map(() => h.controller.handleInboundEvent(
+    h.makeCallback("todo:dispatch:start_thread", { todoId: todo.id }),
+  )));
+  await messagingModules(h.controller).todos.waitForInFlightDispatches();
+  expect(h.runActionCalls).toHaveLength(1);
+  todo.status = "open";
+  // A stale acknowledgement cannot check a replacement requirement.
+  todo.items = [{ id: "replacement", text: "Obtain approval", checked: false, prerequisite: true }];
+  await h.controller.handleInboundEvent(h.makeCallback("todo:item:complete", ack?.value as Record<string, unknown>));
+  expect(todo.items[0]?.checked).toBe(false);
+  expect(h.runActionCalls).toHaveLength(1);
+});
+
+it("preserves blockers on failed acknowledgement and traverses every blocker on all providers", async () => {
+  for (const platform of Object.keys(ALL_PLATFORM_PROFILES) as SupportedPlatform[]) {
+    const todo = makeTodo({ id: "multi", action: { type: "start_thread", prompt: "Work" }, items: [
+      { id: "first", text: "First requirement", checked: false, prerequisite: true },
+      { id: "second", text: "Second requirement", checked: false, prerequisite: true },
+    ] });
+    const h = await createPlatformHarness({ platform, initialTodos: [todo], failPrerequisite: true });
+    await h.controller.handleInboundEvent(h.makeCommand("todos"));
+    await h.controller.handleInboundEvent(h.makeCallback("todo:blockers", { todoId: todo.id }));
+    const first = h.delivered.at(-1);
+    if (first?.kind !== "status") throw new Error("Expected blocker");
+    assertIntentMeetsPlatformContract(platform, h.profile, first);
+    const next = first.actions?.find((a) => a.id === "todo:blockers");
+    await h.controller.handleInboundEvent(h.makeCallback("todo:blockers", next?.value as Record<string, unknown>));
+    const second = h.delivered.at(-1);
+    if (second?.kind !== "status") throw new Error("Expected second blocker");
+    assertIntentMeetsPlatformContract(platform, h.profile, second);
+    expect(h.discardedLineUpdates).toEqual([]);
+    if (h.profile.text.supportsMessageEdit === false) {
+      expect(first.delivery?.mode).toBe("present");
+      expect(first.targetSurface).toBeUndefined();
+      expect(second.delivery?.mode).toBe("present");
+      expect(second.targetSurface).toBeUndefined();
+    }
+    expect(second.text).toContain("Second requirement");
+    const ack = second.actions?.find((a) => a.id === "todo:item:complete");
+    await h.controller.handleInboundEvent(h.makeCallback("todo:item:complete", ack?.value as Record<string, unknown>));
+    expect(todo.items?.every((item) => !item.checked)).toBe(true);
+    expect(h.runActionCalls).toHaveLength(0);
+    expect(h.delivered.some((i) => i.kind === "error")).toBe(true);
+  }
+});
+
+it("returns from blocker acknowledgement and resumes automatic refresh after every outcome", async () => {
+  for (const outcome of ["success", "failed", "stale", "removed"] as const) {
+    const todo = makeTodo({ id: "return-from-blocker", action: { type: "start_thread", prompt: "Work" },
+      items: [{ id: "clone", text: "Clone repository", checked: false, prerequisite: true }] });
+    const h = await createPlatformHarness({ platform: "telegram", initialTodos: [todo], failPrerequisite: outcome === "failed" });
+    await h.controller.handleInboundEvent(h.makeCommand("todos"));
+    await h.controller.handleInboundEvent(h.makeCallback("todo:blockers", { todoId: todo.id }));
+    const inspect = h.delivered.at(-1);
+    if (inspect?.kind !== "status") throw new Error("Expected blocker view");
+    const ack = inspect.actions?.find((a) => a.id === "todo:item:complete");
+    const pending = await h.store.findActivePendingIntentForChannel({ actorId: "actor-a", channel: h.channel, now: 0 });
+    expect(pending).toBeDefined();
+    if (outcome === "stale") todo.updatedAt += 1;
+    if (outcome === "removed") h.setTodos([]);
+    await h.controller.handleInboundEvent(h.makeCallback("todo:item:complete", ack?.value as Record<string, unknown>));
+    expect(await h.store.getPendingIntent(pending!.id, { now: 0 })).toBeUndefined();
+    if (outcome === "removed") continue;
+    todo.title = `Updated after ${outcome}`;
+    todo.updatedAt += 1;
+    const deliveredBefore = h.delivered.length;
+    await h.controller.handleThreadTodosChanged({ backend: "codex", threadId: "thread-1", at: 30_000 });
+    expect(h.delivered.length).toBeGreaterThan(deliveredBefore);
+    const refreshed = h.delivered.at(-1);
+    expect(refreshed?.kind === "status" && refreshed.text).toContain(todo.title);
+    expect(h.runActionCalls).toHaveLength(0);
+  }
+});
+
+async function replayRevokedAcknowledgement(scheduler: fc.Scheduler, clockJump: number): Promise<void> {
+  const clock = createSimulatedClock(10_000);
+  let scheduling = false;
+  const todo = makeTodo({ id: "revoked-ack", action: { type: "start_thread", prompt: "Work" },
+    items: [{ id: "clone", text: "Clone repository", checked: false, prerequisite: true }] });
+  try {
+    const h = await createPlatformHarness({ platform: "telegram", initialTodos: [todo], now: clock.now,
+      schedule: (value, label) => scheduling ? scheduler.schedule(value, label) : value });
+    await h.controller.handleInboundEvent(h.makeCommand("todos"));
+    await h.controller.handleInboundEvent(h.makeCallback("todo:blockers", { todoId: todo.id }));
+    const view = h.delivered.at(-1);
+    if (view?.kind !== "status") throw new Error("Expected blocker view");
+    const ack = view.actions?.find((action) => action.id === "todo:item:complete");
+    expect(ack).toBeDefined();
+    const reads = h.listThreadTodosCount;
+    scheduling = true;
+    let done = false;
+    const pending = h.controller.handleInboundEvent(h.makeCallback("todo:item:complete", ack!.value as Record<string, unknown>))
+      .finally(() => { done = true; });
+    // Revocation commits while the owner's read response is still in flight.
+    await drainSchedulerUntil(scheduler, () => h.listThreadTodosCount > reads);
+    clock.jump(clockJump);
+    await h.rawStore.revokeBinding({ bindingId: h.binding.id, revokedAt: clock.now() });
+    await drainSchedulerUntil(scheduler, () => done);
+    await pending;
+    expect(todo.items?.[0]?.checked).toBe(false);
+    expect(h.runActionCalls).toHaveLength(0);
+    h.controller.dispose();
+  } finally {
+    clock.restore();
+  }
+}
+
+it("pinned DST: revoking a binding while its acknowledgement read is in flight prevents checkbox mutation", async () => {
+  await replayRevokedAcknowledgement(fc.schedulerFor(Array.from({ length: 100 }, (_, index) => index + 1)), -100);
+});
+
+it("DST: fences delayed acknowledgements after binding revocation across clock jumps", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.integer({ min: -500, max: 500 }), replayRevokedAcknowledgement), {
+    numRuns: dstRunCount(5),
   });
 });

@@ -681,6 +681,9 @@ export const MESSAGING_LIST_TELEGRAM_CONNECTION_CONVERSATIONS_CHANNEL =
   "messaging:list-telegram-connection-conversations";
 export const MESSAGING_PAIRING_CHANGED_EVENT_CHANNEL =
   "messaging:pairing-changed";
+export const AUTOMATIONS_OPEN_CHANNEL = "automations:open";
+export const AUTOMATIONS_READY_CHANNEL = "automations:ready";
+export const AUTOMATIONS_LINK_CHANNEL = "automations:link";
 export const AUTOMATIONS_LIST_CHANNEL = "automations:list";
 export const AUTOMATIONS_CREATE_CHANNEL = "automations:create";
 export const AUTOMATIONS_UPDATE_CHANNEL = "automations:update";

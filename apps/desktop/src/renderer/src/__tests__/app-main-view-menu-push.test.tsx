@@ -60,6 +60,7 @@ function installDesktopApi(): {
           },
         } as DesktopSettingsSnapshot,
       }),
+      openAutomationsWindow: vi.fn(),
       onAgentEvent: () => () => undefined,
       onOpenMainViewRequested: (
         next: (view: WindowOpenMainViewRequest) => void,
@@ -89,7 +90,8 @@ describe("menu pushes into the main view", () => {
 
     await api.push("automations");
 
-    expect(await screen.findByTestId("automations-screen")).toBeInTheDocument();
+    expect((window as Window & { pwragent?: DesktopApi }).pwragent?.openAutomationsWindow).toHaveBeenCalledOnce();
+    expect(screen.queryByTestId("automations-screen")).toBeNull();
   });
 
   it("opens Search for View → Search Threads, and keeps it open on a second pick", async () => {

@@ -80381,7 +80381,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   border-color: var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent-bright);
-  font-weight: var(--font-weight-semibold);
+  font-weight: 600;
 }
 
 .federation-sky__cta--primary:hover:not(:disabled) {
