@@ -15,10 +15,11 @@ import type { FederationPeerSummary } from "@pwragent/shared/contracts/federatio
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { ConnectReads } from "../federation/connect-reads";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
+import { eventFrame, openParams } from "@pwragent/federation/pwf3-transport/subscriptions";
 import { body, requestMap, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { decodeCollectionResponse } from "@pwragent/federation/pwf3/budget-encoder";
-import { Pwf3PeerRole, Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3PeerRole, Pwf3FrameType, Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import { describe, detail, validatePwf3Request, validatePwf3Response } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { NavigationDetailService } from "../app-server/navigation-detail-service";
@@ -752,8 +753,8 @@ it.each([3, 4, 5])("drops late TCP bytes and close but rejects a fresh open (fra
   expect(client.closeCode).toBe(frameType === 3 ? E.ERR_SCOPE_DENIED : undefined);
 });
 
-async function phoneIngress(gateway: Endpoint, verifiedConnectIngress: boolean) {
-  const device = await endpoint("phone");
+async function phoneIngress(gateway: Endpoint, verifiedConnectIngress: boolean, existing?: Endpoint) {
+  const device = existing ?? await endpoint("phone");
   const identity = { ...device.identity, id: "device-" + Buffer.from(device.identity.key).toString("base64url") };
   const pin = { ...gateway.identity, scopes: 3n };
   const ready = Promise.withResolvers<Session>();
@@ -807,21 +808,45 @@ it("keeps the phone principal on direct encrypted owner reads and refuses deskto
   expect(index).not.toHaveBeenCalled();
 });
 
+it("keeps full owner pages on v2 links even when the gateway has a revision", async () => {
+  const gateway = await endpoint("gateway");
+  const owner = await endpoint("owner");
+  gateway.grants.push("gateway_relay");
+  owner.grants.push("gateway_relay");
+  owner.carrier.profiles = new Map(owner.carrier.profiles).set(13, 2);
+  const { client } = await connect(gateway, owner);
+  expect(client.profiles?.get(13)).toBe(2);
+  const phone = await phoneIngress(gateway, true);
+  index.mockResolvedValue({ directories: [], threads: [] });
+  const reader = gateway.app.navigation("owner")!;
+  const page = await reader.readConnect(phone, 50, undefined, client.signal);
+  if (!page.ok) throw new Error("Missing owner snapshot");
+  const result = await reader.readConnect(phone, 50, undefined, client.signal, page.value.collection_rev);
+  expect(result).toMatchObject({ ok: true, value: { kind: "Page" } });
+});
+
 it.each([1, 5, 20])("merges summaries for one verified phone across %i encrypted participants", async count => {
   const gateway = await endpoint("gateway");
   gateway.grants.push("gateway_relay");
   const pinReads = vi.spyOn(gateway.carrier, "pins");
+  const remoteReplies: Uint8Array[] = [];
   const ids = ["gateway"];
   for (let i = 1; i < count; i++) {
     const id = "owner-" + i;
     const owner = await endpoint(id);
     owner.grants.push("gateway_relay");
-    await connect(gateway, owner);
+    const { server } = await connect(gateway, owner);
+    const send = server.send.bind(server);
+    vi.spyOn(server, "send").mockImplementation(frame => {
+      if (frame.lane === 2 && frame.frameType === 2) remoteReplies.push(frame.payload);
+      return send(frame);
+    });
     ids.push(id);
   }
   const denied = await endpoint("denied");
   await connect(gateway, denied);
-  const phone = await phoneIngress(gateway, true);
+  const device = await endpoint("phone");
+  const phone = await phoneIngress(gateway, true, device);
   gateway.connectBridge.phone(phone);
   const sends = vi.spyOn(phone, "send");
   const snapshot = { directories: [], threads: Array.from({ length: 51 }, (_, i) => ({
@@ -848,6 +873,7 @@ it.each([1, 5, 20])("merges summaries for one verified phone across %i encrypted
   }
   pinReads.mockClear();
   const head = await request();
+  const headBytes = remoteReplies.reduce((total, reply) => total + reply.length, 0);
   expect(index).toHaveBeenCalledTimes(count - 1);
   expect(local).toHaveBeenCalledOnce();
   expect(head.metadata).toEqual(tuple(ids.sort().map(id => tuple(id, "included")), 90));
@@ -866,7 +892,45 @@ it.each([1, 5, 20])("merges summaries for one verified phone across %i encrypted
   expect(bytes).toHaveLength(2);
   expect(Math.max(...bytes)).toBeLessThan(8192);
   if (process.env.MBT_RUNS) console.info("Connect page evidence", { count, bytes, reads: index.mock.calls.length + local.mock.calls.length });
+  phone.close();
   reads.closed(phone);
+  const resumed = await phoneIngress(gateway, true, device);
+  gateway.connectBridge.phone(resumed);
+  // Even the one-contributor fixture has an enrolled remote candidate.
+  // It refuses at the owner before loading its index, so this is not the
+  // local-only fast path covered by the dashboard resume state tests.
+  expect(gateway.connectBridge.summaryOwners(resumed)?.has("denied")).toBe(true);
+  // Measure the phone payload at the handler boundary. Owner RPCs use
+  // the real encrypted sessions. Phone framing and transport are excluded.
+  const writes = vi.spyOn(resumed, "sendStream").mockResolvedValue(undefined);
+  const { SUB_OPEN, SUB_ACK } = Pwf3FrameType.EventStream;
+  const open = eventFrame(SUB_OPEN, openParams({
+    subId: 1, topic: "dashboard", scope: { kind: "gateway", projection: "summary" },
+    resume: { epoch: head.resume_epoch!, seq: head.resume_seq },
+  }));
+  index.mockClear();
+  local.mockClear();
+  remoteReplies.length = 0;
+  await reads.handle(open, resumed.signal, resumed);
+  expect(writes.mock.calls.map(([frame]) => frame.frameType)).toEqual([SUB_ACK]);
+  expect(index).toHaveBeenCalledTimes(count - 1);
+  expect(local).toHaveBeenCalledOnce();
+  const ack = writes.mock.calls[0]![0].payload.byteLength;
+  const resumeBytes = remoteReplies.reduce((total, reply) => total + reply.length, 0);
+  if (process.env.MBT_RUNS) console.info("Connect owner evidence", { count, headBytes, resumeBytes });
+  expect(remoteReplies).toHaveLength(count - 1);
+  for (const reply of remoteReplies) {
+    expect(decodeCollectionResponse(reply.subarray(2))).toMatchObject({ ok: true, value: { kind: "Unchanged" } });
+    expect(reply.byteLength).toBeLessThanOrEqual(128);
+  }
+  // One id and one pair of u64s. Neither owner count nor page size
+  // should affect the acknowledgement budget.
+  expect(ack).toBeLessThanOrEqual(32);
+  if (process.env.MBT_RUNS) console.info("Connect resume evidence", { count, open: open.payload.byteLength, ack,
+    reads: index.mock.calls.length + local.mock.calls.length });
+  resumed.close();
+  reads.closed(resumed);
+  reads.dispose();
 });
 
 it("reports partial coverage when an encrypted owner read outlives the gateway deadline", async () => {

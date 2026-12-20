@@ -12,5 +12,5 @@ export function appendFederationRefusalAudit(directory: string, event: Federatio
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   appendFileSync(file, `${JSON.stringify({ peerId: event.peerId, method: event.method.slice(0, 256),
-    role: event.role, createdAt: event.createdAt })}\n`, { mode: 0o600 });
+    role: event.role, reason: event.reason, createdAt: event.createdAt })}\n`, { mode: 0o600 });
 }

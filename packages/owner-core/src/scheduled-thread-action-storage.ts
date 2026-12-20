@@ -98,6 +98,8 @@ export type CancelledArchivedThreadAction = {
 /** Scheduled-action persistence without host database or payload-file handles. */
 export interface ScheduledThreadActionStorage {
   create(input: CreateScheduledThreadActionRecord): ScheduledThreadAction;
+  /** Validate the source card and reserve one live review attempt in the same owner transaction. */
+  createMessagingReviewTodo(input: CreateScheduledThreadActionRecord, todoId: string, validateTodo: () => void): ScheduledThreadAction;
   /**
    * Stores an agent follow-up unless the thread already holds `maxActive`
    * agent follow-ups that have not started or ended. The count and the insert
@@ -192,6 +194,7 @@ export interface ScheduledThreadActionStorage {
     turnId: string | undefined,
     now: number,
     ownerId?: string,
+    completeSource?: () => void,
   ): ScheduledThreadAction | undefined;
   markHeld(
     id: string,

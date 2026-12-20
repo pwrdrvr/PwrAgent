@@ -1227,15 +1227,17 @@ function buildRegistry() {
       if (key === Id.THREAD_LIST) {
         const selected = listScope.parse(value.scope, "encode", []).value;
         if (selected.kind === "connect-owner") {
-          if ((value.pageLimit ?? 50) > 50 || value.anchor || value.knownRev || value.knownBaseline || value.resume) {
+          if ((value.pageLimit ?? 50) > 50 || value.anchor || (value.knownRev && value.cursor) || value.knownBaseline || value.resume) {
             throw new SchemaError("constraint", ["collection.read"], "bounded Connect owner page");
           }
           return {
-            requiredGrantScopes: 3n, additionalProfiles: [[ProfileId.CONNECT, 2]] as const,
+            requiredGrantScopes: 3n, additionalProfiles: [[ProfileId.CONNECT, value.knownRev ? 3 : 2]] as const,
             allowedCallerRoles: gateways, requiresConnectOwner: true,
             responseSchema: refine(collectionResponse(inventoryLinkRow, inventoryMetadata), "owner summaries", response =>
-              response.kind === 3 && response.items.length <= (value.pageLimit ?? 50)
-              && response.stringTable === undefined && !!response.metadata),
+              !!response.metadata && (response.kind === 1
+                ? !!value.knownRev && sameValue(value.knownRev, response.collectionRev)
+                : response.kind === 3 && response.items.length <= (value.pageLimit ?? 50)
+                  && response.stringTable === undefined)),
           };
         }
         if (selected.kind === "gateway") {

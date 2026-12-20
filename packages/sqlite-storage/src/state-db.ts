@@ -2508,17 +2508,8 @@ export class StateDb {
       applySchema();
     }
 
-    // Dev-only write accounting, attached only after schema setup so the
-    // report ranks steady-state writes. Creating a database still commits
-    // once, and an upgrade once per version, which on a suite that opens a
-    // temp db per test would otherwise skew the signal toward whichever file
-    // opened the most databases. Off unless
-    // PWRAGENT_DEV_SQLITE_WRITE_METRICS is set, and
-    // `rejectDevOnlyEnvVarsInProduction` clears that variable on packaged
-    // builds before anything reads it, so a shipped app never patches its db.
-    if (isSqliteWriteMetricsEnabled()) {
-      attachSqliteWriteMetrics({ db, dbPath });
-    }
+    // Runtime telemetry can be enabled after open. WAL sampling stays dev-only.
+    attachSqliteWriteMetrics({ db, dbPath, budgets: isSqliteWriteMetricsEnabled() });
     return new StateDb(db);
   }
 

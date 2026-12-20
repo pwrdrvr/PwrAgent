@@ -2406,7 +2406,7 @@ export class DesktopFederationRuntime {
       }
     },
     countLegacyConnections: () =>
-      (this.server?.activeConnections().length ?? 0)
+      (this.server?.activeConnectionCount() ?? 0)
       + (this.client && !this.pwf3Session ? 1 : 0),
     isStopping: () => this.stopping,
   });
@@ -6064,6 +6064,9 @@ export class DesktopFederationRuntime {
         this.localHostInfo = undefined;
       }
       const mode = config.mode;
+      // Host telemetry belongs to this process even when another instance
+      // holds the Federation lease or Federation networking is disabled.
+      this.pwf3Observability.start({ appVersion: this.localHostInfo?.appVersion });
       // The profile-scoped lease decides which app instance may run federation
       // for this profile: instances sharing a profile present the same
       // federation instance identity, so without the lease two of them evict
@@ -6125,10 +6128,6 @@ export class DesktopFederationRuntime {
       this.stopping || this.walkEpoch !== startupEpoch;
 
     const localInstanceId = this.ensureLocalInstanceId();
-    this.pwf3Observability.start({
-      instanceId: localInstanceId,
-      appVersion: this.localHostInfo?.appVersion,
-    });
     const router = new FederationRouter({
       localInstanceId,
       isDraining: () => this.shutdown.draining,
@@ -6136,7 +6135,7 @@ export class DesktopFederationRuntime {
       auditRefusal: (event) => {
         this.pwf3Observability.recordRefusal({
           peerId: event.peerId,
-          reason: event.method ?? event.role,
+          reason: event.reason,
           surface: "router",
         });
         appendFederationRefusalAudit(path.join(resolveActiveProfileDir(), "state"), event);
@@ -6760,12 +6759,10 @@ export class DesktopFederationRuntime {
         onConnection: (connection) => {
           this.legacyLinks.set(connection.peerId, connection);
           this.registerGatewayConnection(connection);
-          this.pwf3Observability.syncConnectionGauges();
         },
         onDisconnect: (connection) => {
           if (this.legacyLinks.get(connection.peerId) === connection) this.legacyLinks.delete(connection.peerId);
           this.unregisterGatewayConnection(connection);
-          this.pwf3Observability.syncConnectionGauges();
         },
         onPeerReplaced: (info) => {
           if (info.duplicateInstanceIdSuspected) {
@@ -7154,7 +7151,6 @@ export class DesktopFederationRuntime {
           return;
         }
         this.client = undefined;
-        this.pwf3Observability.syncConnectionGauges();
         // 4001 is the gateway's "another connection authenticated with
         // your instance id" eviction — the signature of a cloned profile
         // state.db. Say so instead of the generic transport message, or
@@ -7358,7 +7354,6 @@ export class DesktopFederationRuntime {
     this.installEgressPolicy(client);
     const replacingGateway = this.router?.getConnection(gatewayInstanceId) !== undefined;
     this.client = client;
-    this.pwf3Observability.syncConnectionGauges();
     this.checkoutRoster = undefined;
     this.flushSubscriptionsForRoute(gatewayInstanceId);
     this.router?.registerConnection({
@@ -7676,7 +7671,6 @@ export class DesktopFederationRuntime {
   private handleClientConnectionFailure(error: unknown): void {
     if (this.stopping) return;
     this.client = undefined;
-    this.pwf3Observability.syncConnectionGauges();
     const rawMessage = error instanceof Error ? error.message : String(error);
     this.lastConnectionFailureKind = classifyFederationClientFailure(rawMessage);
     this.lastConnectionError = redactFederationDiagnostic(rawMessage)
@@ -7752,7 +7746,7 @@ export class DesktopFederationRuntime {
       (event) => {
         this.pwf3Observability.recordRefusal({
           peerId: event.peerId,
-          reason: event.method ?? event.role,
+          reason: event.reason,
           surface: "egress",
         });
         appendFederationRefusalAudit(path.join(resolveActiveProfileDir(), "state"), event);
@@ -8079,7 +8073,7 @@ export class DesktopFederationRuntime {
         && this.peerRole(envelope.sourceInstanceId) === "contained";
       this.pwf3Observability.recordRefusal({
         peerId: relayedContained ? envelope.sourceInstanceId : sourcePeerId,
-        reason: "method" in envelope ? envelope.method : envelope.kind,
+        reason: "capability_denied",
         surface: "ingress",
       });
       appendFederationRefusalAudit(
@@ -8088,6 +8082,7 @@ export class DesktopFederationRuntime {
           peerId: relayedContained ? envelope.sourceInstanceId : sourcePeerId,
           method: "method" in envelope ? envelope.method : envelope.kind,
           role: relayedContained ? "contained" : sourceRole,
+          reason: "capability_denied",
           createdAt: Date.now(),
         },
       );

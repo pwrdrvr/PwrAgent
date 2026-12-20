@@ -933,6 +933,65 @@ describe("federation backend bridge", () => {
     ]);
   });
 
+  it("fails closed on an older owner which accepts generic scheduler requests", async () => {
+    const request = vi.fn(async ({ method }: { method: string }) => {
+      if (method === FEDERATION_BACKEND_METHODS.listBackends) return { backends: [{ kind: "claude", capabilities: { reviewRunMode: true } }] };
+      if (method === FEDERATION_BACKEND_METHODS.createScheduledThreadAction
+        || method === FEDERATION_BACKEND_METHODS.createScheduledExtendedReview) return { action: { status: "started" } };
+      throw Object.assign(new Error("No handler"), { code: "method_not_found" });
+    });
+    const client = new FederationRemoteBackendClient({ request } as unknown as FederationRpcEndpoint);
+    await expect(client.createScheduledThreadAction({
+      backend: "claude", threadId: "parent", kind: "review", origin: "messaging", scheduledFor: 0, displayText: "Review",
+      review: { target: { type: "uncommittedChanges" }, todo: { id: "todo" },
+        runMode: "claude-code-review", messagingSource: { ownerId: "contact-owner", requestId: "request" } },
+    })).rejects.toThrow("Update PwrAgent on the owning instance");
+    expect(request.mock.calls.map(([call]) => call.method)).toEqual([
+      FEDERATION_BACKEND_METHODS.listBackends, "backend.createMessagingReviewTodo",
+    ]);
+  });
+
+  it("authenticates queued Claude review to-dos and requires all three Federation grants", async () => {
+    const request = {
+      backend: "claude", threadId: "parent", kind: "review", origin: "messaging", scheduledFor: 0, displayText: "Review",
+      review: { target: { type: "uncommittedChanges" }, todo: { id: "todo" },
+        runMode: "claude-code-review", messagingSource: { ownerId: "contact-owner", requestId: "request" } },
+    };
+    const create = vi.fn(async () => ({ action: { status: "queued" } }));
+    const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
+      additionalRequiredCapabilities: additionalFederationBackendCapabilities });
+    const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
+      sendEnvelope: envelope => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
+    registerFederationBackendHandlers({ router, backend: { createScheduledThreadAction: create } as unknown as FederationBackendOperations });
+    const grants = ["scheduled_actions", "turn_control", "messaging_route"] as const;
+    const send = (params: unknown = request, method: string = FEDERATION_BACKEND_METHODS.createMessagingReviewTodo) => rpc.request({ method, params });
+    for (let mask = 0; mask < 1 << grants.length; mask++) {
+      router.registerConnection({ peerId: "viewer", capabilities: grants.filter((_, index) => mask & (1 << index)),
+        sendEnvelope: envelope => { rpc.receiveEnvelope(envelope); } });
+      if (mask !== (1 << grants.length) - 1) await expect(send()).rejects.toThrow();
+    }
+    await expect(send(request, FEDERATION_BACKEND_METHODS.createScheduledThreadAction)).rejects.toThrow("messaging review to-do route");
+    for (const invalid of [
+      { ...request, backend: "codex" },
+      { ...request, review: { ...request.review, runMode: "pwragent-sub-agent" } },
+      { ...request, review: { ...request.review, messagingSource: undefined } },
+      { ...request, review: { ...request.review, messagingSource: { ownerId: "", requestId: "request" } } },
+      { ...request, review: { ...request.review, messagingSource: { ownerId: "contact-owner", requestId: "" } } },
+      { ...request, review: { ...request.review, messagingSource: { ownerId: "contact-owner", requestId: 42 } } },
+    ]) {
+      await expect(send(invalid)).rejects.toThrow("permissions could not be preserved");
+    }
+    await expect(send({ ...request, review: { ...request.review, messagingSource: { ...request.review.messagingSource, instanceId: "third-party" } } }))
+      .rejects.toThrow("permissions could not be preserved");
+    expect(create).not.toHaveBeenCalled();
+    const authenticated = {
+      ...request, review: { ...request.review, messagingSource: { ...request.review.messagingSource, instanceId: "viewer" } },
+    };
+    await send();
+    await send(authenticated);
+    expect(create.mock.calls).toEqual([[authenticated], [authenticated]]);
+  });
+
   it.each(["codex", "acp:legacy", undefined])("checks the scheduled review target backend %s rather than unrelated backend capabilities", async (backend) => {
     const request = vi.fn(async ({ method, params }: { method: string; params?: { cursor?: string } }) => {
       if (method === FEDERATION_BACKEND_METHODS.listBackends) return { backends: [

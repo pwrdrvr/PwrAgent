@@ -44,6 +44,8 @@ export type ParsedMcpHeaderEntry = {
 export type ParsedMcpRemoteDraft = {
   kind: "remote";
   suggestedName: string;
+  /** True when the paste named this server (a config key or name field), so the name outranks the server's own serverInfo name. */
+  nameFromConfig?: boolean;
   serverUrl: string;
   transport?: "http" | "sse" | "ipc";
   headers: ParsedMcpHeaderEntry[];
@@ -58,6 +60,8 @@ export type ParsedMcpRemoteDraft = {
 export type ParsedMcpStdioDraft = {
   kind: "stdio";
   suggestedName: string;
+  /** True when the paste named this server (a config key or name field), so the name outranks the server's own serverInfo name. */
+  nameFromConfig?: boolean;
   command: string;
   args: string[];
   cwd?: string;
@@ -801,6 +805,7 @@ function buildRemoteDraft(input: {
   return {
     kind: "remote",
     suggestedName: clampSuggestedName(input.name?.trim() || suggestMcpConnectionNameFromUrl(cleanUrl)),
+    ...(input.name?.trim() ? { nameFromConfig: true } : {}),
     serverUrl: cleanUrl,
     transport,
     headers: input.headers,
@@ -928,6 +933,7 @@ function buildStdioDraft(input: {
     suggestedName: clampSuggestedName(
       input.name?.trim() || suggestMcpConnectionNameFromCommand(input.command, args),
     ),
+    ...(input.name?.trim() ? { nameFromConfig: true } : {}),
     command: input.command.trim(),
     args,
     ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),

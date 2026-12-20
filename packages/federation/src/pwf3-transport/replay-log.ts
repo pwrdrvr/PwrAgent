@@ -33,6 +33,17 @@ export class ReplayLog<T, S = readonly T[]> {
 
   get current() { return { ...this.head.cursor }; }
 
+  // Age and byte limits may evict a prefix before the count limit.
+  // Invalidate slow followers without rotating the cursor of a current one.
+  pruneThrough(seq: bigint) {
+    const before = this.history.size;
+    for (const key of this.history.keys()) {
+      if (key > seq) break;
+      this.history.delete(key);
+    }
+    if (before !== this.history.size) this.notify();
+  }
+
   append(value: T) {
     const event = structuredClone(value);
     const { state, cursor } = this.head;

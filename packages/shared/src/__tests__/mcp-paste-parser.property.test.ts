@@ -322,4 +322,36 @@ describe("mcp-paste-parser properties", () => {
       ),
     );
   });
+
+  it("keeps a config's server name as the name, flagged, and never flags a bare command or URL", () => {
+    fc.assert(
+      fc.property(
+        fc.stringMatching(/^[a-z0-9][a-z0-9_-]{0,20}$/),
+        fc.stringMatching(/^[a-z][a-z0-9-]{1,14}$/),
+        fc.constantFrom("json_stdio", "json_remote", "toml_stdio", "bare_command", "bare_url"),
+        (key, command, shape) => {
+          const input =
+            shape === "json_stdio"
+              ? JSON.stringify({ mcpServers: { [key]: { command } } })
+              : shape === "json_remote"
+                ? JSON.stringify({ mcpServers: { [key]: { url: `https://${command}.example.com/mcp` } } })
+                : shape === "toml_stdio"
+                  ? `[mcp_servers.${key}]\ncommand = "${command}"`
+                  : shape === "bare_command"
+                    ? `${command} --stdio`
+                    : `https://${command}.example.com/mcp`;
+          const result = parseMcpPaste(input);
+          expect(result.ok).toBe(true);
+          if (!result.ok) return;
+          const draft = result.drafts[0]!;
+          if (shape === "bare_command" || shape === "bare_url") {
+            expect(draft.nameFromConfig).toBeUndefined();
+          } else {
+            expect(draft.nameFromConfig).toBe(true);
+            expect(draft.suggestedName).toBe(key);
+          }
+        },
+      ),
+    );
+  });
 });

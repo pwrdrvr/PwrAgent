@@ -40,7 +40,7 @@ export function openResourceCheckoutStore(
         db.prepare("UPDATE checkout_identity SET identity = ? WHERE singleton = 1").run(identity);
       }
     }).immediate();
-    if (isSqliteWriteMetricsEnabled()) attachSqliteWriteMetrics({ db, dbPath: path });
+    attachSqliteWriteMetrics({ db, dbPath: path, budgets: isSqliteWriteMetricsEnabled() });
     const read = db.prepare("SELECT record FROM checkout_domains WHERE id = ?").pluck();
     const list = db.prepare("SELECT record FROM checkout_domains ORDER BY id").pluck();
     const save = db.prepare(`

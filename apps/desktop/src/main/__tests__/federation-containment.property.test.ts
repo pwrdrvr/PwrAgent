@@ -37,7 +37,7 @@ describe("receiver containment", () => {
           sourceInstanceId: "outpost", targetInstanceId: target, method, params, createdAt: 1 };
         expect(await router.routeEnvelope({ envelope, sourcePeerId: "outpost" })).toMatchObject({ status: "rejected", code: "capability_denied" });
         expect(delivered).toEqual([]);
-        expect(audit).toEqual([{ peerId: "outpost", method, role: "contained", createdAt: 42 }]);
+        expect(audit).toEqual([{ peerId: "outpost", method, role: "contained", reason: "capability_denied", createdAt: 42 }]);
       }));
     });
   }
@@ -152,3 +152,30 @@ describe("refusal audit ordering", () => {
     expect(sent).toEqual(["error"]);
   });
 });
+
+it.each(["instance_shutting_down", "handler_failed", "method_not_found"])(
+  "audits a full member's checkout refusal as %s before replying", async reason => {
+    const order: string[] = [];
+    const router = new FederationRouter({
+      localInstanceId: "desktop",
+      isDraining: () => reason === "instance_shutting_down",
+      auditRefusal: event => order.push(event.reason),
+    });
+    router.registerConnection({
+      peerId: "member", capabilities: [...FEDERATION_CAPABILITIES],
+      sendEnvelope: () => { order.push("reply"); },
+    });
+    if (reason === "handler_failed") {
+      router.registerHandler(CHECKOUT_FEDERATION_METHOD, () => { throw new Error("private detail"); });
+    }
+    const result = await router.routeEnvelope({
+      sourcePeerId: "member",
+      envelope: {
+        id: "request", kind: "request", protocolVersion: 1, sourceInstanceId: "member",
+        targetInstanceId: "desktop", method: CHECKOUT_FEDERATION_METHOD, params: {}, createdAt: Date.now(),
+      },
+    });
+    expect(result).toMatchObject({ status: "rejected", code: reason });
+    expect(order).toEqual([reason, "reply"]);
+  },
+);

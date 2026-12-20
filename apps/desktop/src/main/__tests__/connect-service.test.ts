@@ -40,6 +40,7 @@ vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime
   connectGateway: () => (state.offline ? undefined : gateway),
   localFederationDisplayName: () => state.name,
   onPeerLabelsChanged: state.labels,
+  onRemoteBackendEvent: () => () => {},
 }) }));
 vi.mock("../federation/cloudflare-security-validation", () => ({ validateCloudflareBoundary: state.boundary }));
 vi.mock("../federation/cloudflare-access-sign-in", () => ({ getCloudflareAccessSignIn: () => ({ probe: state.probe }) }));

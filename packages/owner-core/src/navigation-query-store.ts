@@ -1,3 +1,4 @@
+import { recorder } from "@pwragent/shared/app-observability";
 import { retainedPageBudgetDetail } from "@pwragent/shared/contracts/pwf3-domain";
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -535,7 +536,10 @@ function pageForReader(page: NavigationQueryPage, generation: NavigationQueryGen
   if (share && proof) mutable.metadataDependencies = { ...proof, threadKeys: [] };
   const detached = structuredClone(mutable);
   if (share && detached.metadataDependencies) detached.metadataDependencies.threadKeys = keys;
-  return directoryGitProof ? { ...detached, directoryGitProof } : detached;
+  const result = directoryGitProof ? { ...detached, directoryGitProof } : detached;
+  const bytes = recorder?.navigationBytes.get(page);
+  if (bytes !== undefined) recorder?.navigationBytes.set(result, bytes);
+  return result;
 }
 
 function pageBase(params: {
@@ -586,6 +590,18 @@ export class NavigationQueryStore {
   ) {}
 
   async readPage(params: {
+    loadIndex: () => Promise<NavigationQueryIndex>;
+    pullRequests?: NavigationPullRequestProjection;
+    /** Reuse projected entries and their ordered content digest across sidebar generations. */
+    incremental?: boolean;
+    request: NavigationQueryRequest;
+    scopeKey: string;
+  }): Promise<NavigationQueryPage> {
+    return recorder ? recorder.refresh("owner.navigation", params.request.readReason ?? "demand", () => this.observeReadPage(params))
+      : this.observeReadPage(params);
+  }
+
+  private async observeReadPage(params: {
     loadIndex: () => Promise<NavigationQueryIndex>;
     pullRequests?: NavigationPullRequestProjection;
     /** Reuse projected entries and their ordered content digest across sidebar generations. */
@@ -1230,6 +1246,8 @@ export class NavigationQueryStore {
     if (!page.unchanged && !page.rangeUnchanged && directoryGitProof && fits(serializedBytes({ directoryGitProof }) - 1)) {
       page.directoryGitProof = directoryGitProof;
     }
+    // Preserve the existing wire budget calculation without putting telemetry on the page.
+    recorder?.navigationBytes.set(page, bytes);
   }
 
   private retainGeneration(

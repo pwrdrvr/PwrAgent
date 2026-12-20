@@ -1,3 +1,4 @@
+import { recorder } from "@pwragent/shared/app-observability";
 import { describeTurnError, terminalTurnError } from "@pwragent/shared/turn-error";
 import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { observeWorkflowCondition } from "../workflows/workflow-evidence";
@@ -2023,6 +2024,13 @@ class DesktopAppServerService {
   async listThreads(
     request: AppServerListThreadsRequest = {}
   ): Promise<AppServerListThreadsResponse> {
+    return recorder ? recorder.refresh("threads.list", "demand", () => this.observeListThreads(request))
+      : this.observeListThreads(request);
+  }
+
+  private async observeListThreads(
+    request: AppServerListThreadsRequest = {}
+  ): Promise<AppServerListThreadsResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       return await getDesktopFederationRuntime()
         .remoteBackend(request.federationTarget)
@@ -2587,6 +2595,14 @@ class DesktopAppServerService {
     request: NavigationQueryRequest,
     consumerId?: string,
   ): Promise<NavigationQueryPage> {
+    return recorder ? recorder.refresh("navigation.page", request.readReason ?? "demand", () => this.observeGetNavigationQueryWirePage(request, consumerId))
+      : this.observeGetNavigationQueryWirePage(request, consumerId);
+  }
+
+  private async observeGetNavigationQueryWirePage(
+    request: NavigationQueryRequest,
+    consumerId?: string,
+  ): Promise<NavigationQueryPage> {
     if (consumerId) {
       return getDesktopNavigationQueryPool().read({
         consumerId,
@@ -2681,7 +2697,9 @@ class DesktopAppServerService {
       const target = request.federationTarget;
       const runtime = getDesktopFederationRuntime();
       const ownerPage = await this.remoteNavigationPageBaselines.read(request, async (ownerRequest) => {
-        const result = await runtime.remoteNavigationOwnerQueryPage(target, ownerRequest, rpcOptions);
+        const result = recorder
+          ? await recorder.refresh("federation.navigation", "remote", () => runtime.remoteNavigationOwnerQueryPage(target, ownerRequest, rpcOptions))
+          : await runtime.remoteNavigationOwnerQueryPage(target, ownerRequest, rpcOptions);
         rpcOptions?.signal.throwIfAborted();
         return result;
       }, request.consumer === "main-sidebar" && runtime.remoteTargetSupportsCapability(target, "navigation_page_deltas_v1"));
@@ -4220,6 +4238,13 @@ class DesktopAppServerService {
   async refreshThreadGitWorkingState(
     request: RefreshThreadGitWorkingStateRequest,
   ): Promise<RefreshThreadGitWorkingStateResponse> {
+    return recorder ? recorder.refresh("git.status", "demand", () => this.observeRefreshThreadGitWorkingState(request))
+      : this.observeRefreshThreadGitWorkingState(request);
+  }
+
+  private async observeRefreshThreadGitWorkingState(
+    request: RefreshThreadGitWorkingStateRequest,
+  ): Promise<RefreshThreadGitWorkingStateResponse> {
     if (
       request.federationTarget
       && isRemoteFederationTarget(request.federationTarget)
@@ -4764,6 +4789,8 @@ class DesktopAppServerService {
   }
 
   refreshThreadPullRequests(request: RefreshThreadPullRequestsRequest): Promise<RefreshThreadPullRequestsResponse> {
+    if (recorder) return recorder.refresh("pull_requests.refresh", request.trigger ?? "scheduled",
+      () => this.threadPullRequestLookup.refreshThreadPullRequests(request));
     return this.threadPullRequestLookup.refreshThreadPullRequests(request);
   }
 
@@ -7621,6 +7648,11 @@ class DesktopAppServerService {
   }
 
   async listLocalFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
+    return recorder ? recorder.refresh("projects.list", "owner", () => this.observeListLocalFactoryProjects(includePinned))
+      : this.observeListLocalFactoryProjects(includePinned);
+  }
+
+  private async observeListLocalFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
     const store = this.getOverlayStore();
     const launchpads = await store.listDirectoryLaunchpads();
     const config = getExistingDesktopConfigStore();
