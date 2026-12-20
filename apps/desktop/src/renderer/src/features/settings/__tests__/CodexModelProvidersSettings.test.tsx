@@ -930,14 +930,15 @@ describe("CodexModelProvidersSettings", () => {
   });
 
   it("shares a provider from an OpenCode vault key without enabling Codex", async () => {
-    const onSave = vi.fn(async () => true);
+    const save = Promise.withResolvers<boolean>();
+    const onSave = vi.fn(() => save.promise);
     const onRefresh = vi.fn(async () => undefined);
     const onManageApiKeys = vi.fn();
     const onReplaceVaultKey = vi.fn();
     const testCodexModelProvider = vi.fn(async () => ({
       models: { ok: true, count: 14 },
-      responses: { ok: false, model: "refuseless-r2", error: "HTTP 404" },
-      chatCompletions: { ok: true, model: "refuseless-r2", latencyMs: 640, reasoningContent: true },
+      responses: { ok: true, model: "fixture-reasoner", latencyMs: 120 },
+      chatCompletions: { ok: true, model: "fixture-reasoner", latencyMs: 640, reasoningContent: true },
       latencyMs: 212,
     }));
     const openCodeBackend: BackendSummary = {
@@ -1063,25 +1064,36 @@ describe("CodexModelProvidersSettings", () => {
     expect(screen.getByRole("textbox", { name: "Base URL" })).toHaveValue("https://os.openmathmodel.org/v1");
     const sharing = screen.getByRole("radiogroup", { name: "Share with Outposts" });
     const runsOn = screen.getByRole("radiogroup", { name: "Runs on" });
-    expect(within(runsOn).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
+    const openCode = within(runsOn).getByRole("radio", { name: "OpenCode" });
+    expect(openCode).toHaveAttribute("aria-checked", "true");
     fireEvent.click(within(sharing).getByRole("radio", { name: "Selected" }));
-    fireEvent.click(await screen.findByRole("switch", { name: /Build runner/u }));
+    const outpost = await screen.findByRole("switch", { name: /Build runner/u });
+    fireEvent.click(outpost);
     expect(screen.queryByRole("switch", { name: /Relayed runner/u })).not.toBeInTheDocument();
     expect(onSave).not.toHaveBeenCalled();
 
-    // Connection test displays /chat/completions and verdict line.
+    // A successful probe for both harnesses preserves the vault provider's selection.
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
-    await waitFor(() => expect(screen.getByText(/reasoning_content streamed/u)).toBeInTheDocument());
+    expect(await screen.findByText("Works on Codex and OpenCode.")).toBeInTheDocument();
+    expect(screen.getByText(/reasoning_content streamed/u)).toBeInTheDocument();
     expect(screen.getByText("/chat/completions")).toBeInTheDocument();
-    expect(screen.getByText(/Works on OpenCode as OC MathOS/u)).toBeInTheDocument();
+    expect(openCode).toHaveAttribute("aria-checked", "true");
 
     fireEvent.click(screen.getByRole("button", { name: "Add and reconnect" }));
-    await waitFor(() => expect(onSave).toHaveBeenCalledExactlyOnceWith(
-      [expect.objectContaining({ id: refuseless.id }), expect.objectContaining({
-        id: "mathos", apiKeyId: "ak_mathos01", harnesses: ["opencode"],
-      })],
-      [expect.objectContaining({ codexProviderId: "mathos", authorizedPeerId: "outpost" })],
-    ));
+    try {
+      expect(onSave).toHaveBeenCalledExactlyOnceWith(
+        [expect.objectContaining({ id: refuseless.id }), expect.objectContaining({
+          id: "mathos", apiKeyId: "ak_mathos01", harnesses: ["opencode"],
+        })],
+        [expect.objectContaining({ codexProviderId: "mathos", authorizedPeerId: "outpost" })],
+      );
+      // Once a save captures the grant, edits must wait until the write settles.
+      for (const radio of within(sharing).getAllByRole("radio")) expect(radio).toBeDisabled();
+      expect(outpost).toBeDisabled();
+    } finally {
+      await act(async () => save.resolve(true));
+    }
+    expect(sharing).not.toBeInTheDocument();
   });
 
   it("Setup's Add provider opens a new draft and focuses its Name field", () => {
