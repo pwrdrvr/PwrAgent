@@ -440,7 +440,6 @@ export class Pwf3ObservabilityHub {
           ? "federation.pwf3.session.migrated"
           : "federation.pwf3.session.connected",
       attributes: {
-        "peer.id": peerId,
         protocol: "pwf3",
         direction,
         zstd: zstdEnabled,
@@ -488,7 +487,6 @@ export class Pwf3ObservabilityHub {
         severity: "INFO",
         body: "federation.pwf3.session.disconnected",
         attributes: {
-          "peer.id": peerId,
           protocol: "pwf3",
           direction,
           "uptime.ms": uptimeMs,
@@ -521,7 +519,6 @@ export class Pwf3ObservabilityHub {
       severity: "INFO",
       body: "federation.pwf3.migration.negotiated",
       attributes: {
-        "peer.id": peerId,
         protocol: "pwf3",
       },
     });
@@ -774,7 +771,6 @@ export class Pwf3ObservabilityHub {
         severity: "WARN",
         body: "federation.pwf3.sub_reset",
         attributes: {
-          "peer.id": peerId,
           direction,
           "error.code": reason,
         },

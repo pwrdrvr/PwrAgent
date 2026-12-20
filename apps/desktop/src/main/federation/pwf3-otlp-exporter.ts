@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+import { installRecorder, type Operation, type Outcome } from "@pwragent/shared/app-observability";
 import { getMainLogger } from "../log";
 
 export const PWF3_OTLP_ENDPOINT_ENV = "PWRAGENT_FEDERATION_OTLP_ENDPOINT";
@@ -259,7 +261,6 @@ export class Pwf3OtlpExporter {
   private readonly fetchImpl: OtlpFetch;
   private readonly startTimeMs: number;
   private beforeFlush?: () => void;
-  private instanceId?: string;
   private appVersion?: string;
 
   private readonly wireBytes = new Map<string, CounterEntry>();
@@ -295,7 +296,6 @@ export class Pwf3OtlpExporter {
       Math.min(options.intervalMs ?? DEFAULT_INTERVAL_MS, MAX_INTERVAL_MS),
     );
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.instanceId = options.instanceId;
     this.appVersion = options.appVersion;
     this.now = options.now ?? (() => Date.now());
     this.monotonicNow = options.monotonicNow ?? (() => performance.now());
@@ -309,8 +309,33 @@ export class Pwf3OtlpExporter {
   }
 
   setResourceIdentity(identity: { instanceId?: string; appVersion?: string }): void {
-    if (identity.instanceId) this.instanceId = identity.instanceId;
     if (identity.appVersion) this.appVersion = identity.appVersion;
+  }
+
+  private readonly operations = new Map<string, HistogramEntry>();
+  private readonly spans: object[] = [];
+  private detach?: () => void;
+  private heartbeat?: ReturnType<typeof setInterval>;
+  private stalls = 0;
+  private lag = 0;
+
+  recordOperation(name: Operation, elapsedMs: number, result: Outcome): void {
+    const attributes = () => [kvString("operation", name), kvString("result", result)];
+    this.addHistogram(this.operations, name + result, elapsedMs, attributes, () => [], "other");
+    this.revision++;
+    if (this.spans.length >= 512 || (elapsedMs < 10 && result === "ok" && Math.random() >= 1 / 256)) return;
+    const end = this.now();
+    this.spans.push({
+      traceId: randomBytes(16).toString("hex"),
+      spanId: randomBytes(8).toString("hex"),
+      name, kind: 1,
+      startTimeUnixNano: toNanoString(end - elapsedMs),
+      endTimeUnixNano: toNanoString(end),
+      attributes: name.startsWith("sqlite.")
+        ? [...attributes(), kvString("db.system.name", "sqlite"), kvString("db.connection", "writer")]
+        : attributes(),
+      status: { code: result === "ok" ? 0 : 2 },
+    });
   }
 
   start(): void {
@@ -319,6 +344,20 @@ export class Pwf3OtlpExporter {
       this.stopController = new AbortController();
     }
     if (this.timer) return;
+    this.detach = installRecorder(this);
+    let previous = this.monotonicNow();
+    this.heartbeat = setInterval(() => {
+      const now = this.monotonicNow();
+      const lag = Math.max(0, now - previous - 1000);
+      previous = now;
+      this.lag = Math.max(this.lag, lag);
+      if (lag > 2000) {
+        this.stalls++;
+        this.recordOperation("event_loop.stall", lag, "ok");
+      }
+      this.revision++;
+    }, 1000);
+    this.heartbeat.unref?.();
     this.timer = setInterval(() => {
       void this.flush();
     }, this.intervalMs);
@@ -326,6 +365,10 @@ export class Pwf3OtlpExporter {
   }
 
   stop(): void {
+    this.detach?.();
+    this.detach = undefined;
+    clearInterval(this.heartbeat);
+    this.spans.length = 0;
     this.stopped = true;
     this.stopController.abort();
     if (this.timer) {
@@ -367,7 +410,6 @@ export class Pwf3OtlpExporter {
     error?: string;
     latencyMs?: number;
   }): void {
-    const peer = sanitizeAttrValue(params.peerId);
     const lane = sanitizeAttrValue(params.lane, 32);
     const frameType = sanitizeAttrValue(params.frameType, 48);
     const wire = safeNonNegInt(params.wireBytes);
@@ -377,17 +419,15 @@ export class Pwf3OtlpExporter {
 
     this.addCounter(
       this.wireBytes,
-      `${peer}\0${params.protocol}\0${params.direction}\0${lane}\0${frameType}`,
+      `${params.protocol}\0${params.direction}\0${lane}\0${frameType}`,
       wire,
       () => [
-        kvString("peer.id", peer),
         kvString("protocol", params.protocol),
         kvString("direction", params.direction),
         kvString("lane", lane),
         kvString("frame.type", frameType),
       ],
       () => [
-        kvString("peer.id", "other"),
         kvString("protocol", params.protocol),
         kvString("direction", params.direction),
         kvString("lane", "other"),
@@ -398,16 +438,14 @@ export class Pwf3OtlpExporter {
 
     this.addCounter(
       this.uncompressedBytes,
-      `${peer}\0${params.protocol}\0${params.direction}\0${lane}`,
+      `${params.protocol}\0${params.direction}\0${lane}`,
       uncompressed,
       () => [
-        kvString("peer.id", peer),
         kvString("protocol", params.protocol),
         kvString("direction", params.direction),
         kvString("lane", lane),
       ],
       () => [
-        kvString("peer.id", "other"),
         kvString("protocol", params.protocol),
         kvString("direction", params.direction),
         kvString("lane", "other"),
@@ -418,10 +456,9 @@ export class Pwf3OtlpExporter {
     const compressedFlag = params.compressed === true;
     this.addCounter(
       this.frames,
-      `${peer}\0${params.protocol}\0${params.direction}\0${lane}\0${frameType}\0${compressedFlag ? "1" : "0"}`,
+      `${params.protocol}\0${params.direction}\0${lane}\0${frameType}\0${compressedFlag ? "1" : "0"}`,
       1,
       () => [
-        kvString("peer.id", peer),
         kvString("protocol", params.protocol),
         kvString("direction", params.direction),
         kvString("lane", lane),
@@ -429,7 +466,6 @@ export class Pwf3OtlpExporter {
         kvBool("compressed", compressedFlag),
       ],
       () => [
-        kvString("peer.id", "other"),
         kvString("protocol", params.protocol),
         kvString("direction", params.direction),
         kvString("lane", "other"),
@@ -444,15 +480,13 @@ export class Pwf3OtlpExporter {
       const outcome = params.error ? "error" : "ok";
       this.addHistogram(
         this.rpcDuration,
-        `${peer}\0${method}\0${outcome}`,
+        `${method}\0${outcome}`,
         params.latencyMs,
         () => [
-          kvString("peer.id", peer),
           kvString("method", method),
           kvString("outcome", outcome),
         ],
         () => [
-          kvString("peer.id", "other"),
           kvString("method", "other"),
           kvString("outcome", outcome),
         ],
@@ -465,15 +499,13 @@ export class Pwf3OtlpExporter {
       const code = sanitizeAttrValue(params.error, 48);
       this.addCounter(
         this.rpcErrors,
-        `${peer}\0${method}\0${code}`,
+        `${method}\0${code}`,
         1,
         () => [
-          kvString("peer.id", peer),
           kvString("method", method),
           kvString("error.code", code),
         ],
         () => [
-          kvString("peer.id", "other"),
           kvString("method", "other"),
           kvString("error.code", "other"),
         ],
@@ -485,15 +517,13 @@ export class Pwf3OtlpExporter {
       const code = sanitizeAttrValue(params.error ?? "unknown", 48);
       this.addCounter(
         this.subResets,
-        `${peer}\0${params.direction}\0${code}`,
+        `${params.direction}\0${code}`,
         1,
         () => [
-          kvString("peer.id", peer),
           kvString("direction", params.direction),
           kvString("error.code", code),
         ],
         () => [
-          kvString("peer.id", "other"),
           kvString("direction", params.direction),
           kvString("error.code", "other"),
         ],
@@ -505,20 +535,17 @@ export class Pwf3OtlpExporter {
   }
 
   recordRefusal(params: { peerId?: string; reason: string; surface?: string }): void {
-    const peer = sanitizeAttrValue(params.peerId ?? "unknown");
     const reason = sanitizeAttrValue(params.reason, 64);
     const surface = sanitizeAttrValue(params.surface ?? "federation", 48);
     this.addCounter(
       this.refusals,
-      `${peer}\0${reason}\0${surface}`,
+      `${reason}\0${surface}`,
       1,
       () => [
-        kvString("peer.id", peer),
         kvString("reason", reason),
         kvString("surface", surface),
       ],
       () => [
-        kvString("peer.id", "other"),
         kvString("reason", "other"),
         kvString("surface", "other"),
       ],
@@ -528,7 +555,6 @@ export class Pwf3OtlpExporter {
       severity: "WARN",
       body: "federation.refusal",
       attributes: {
-        "peer.id": peer,
         reason,
         surface,
       },
@@ -593,13 +619,32 @@ export class Pwf3OtlpExporter {
     pushSum("pwragent.federation.sub_resets", "{reset}", this.subResets);
     pushSum("pwragent.federation.refusals", "{refusal}", this.refusals);
 
-    if (this.rpcDuration.size > 0) {
+    if (this.detach) {
+      const memory = process.memoryUsage();
+      const gauge = (name: string, unit: string, value: number) => metrics.push({
+        name, unit, gauge: { dataPoints: [{ attributes: [], timeUnixNano: nowNano, asInt: String(Math.round(value)) }] },
+      });
+      gauge("process.memory.usage", "By", memory.rss);
+      gauge("v8js.memory.heap.used", "By", memory.heapUsed);
+      gauge("pwragent.event_loop.lag", "ms", this.lag);
       metrics.push({
-        name: "pwragent.federation.rpc.duration",
+        name: "pwragent.event_loop.stalls", unit: "{stall}",
+        sum: { aggregationTemporality: 2, isMonotonic: true,
+          dataPoints: [{ attributes: [], startTimeUnixNano: startNano, timeUnixNano: nowNano, asInt: String(this.stalls) }] },
+      });
+    }
+
+    for (const [name, values] of [
+      ["pwragent.federation.rpc.duration", this.rpcDuration],
+      ["pwragent.operation.duration", this.operations],
+    ] as const) {
+      if (!values.size) continue;
+      metrics.push({
+        name,
         unit: "ms",
         histogram: {
           aggregationTemporality: 2,
-          dataPoints: [...this.rpcDuration.values()].map((entry) => ({
+          dataPoints: [...values.values()].map((entry) => ({
             attributes: entry.attributes,
             startTimeUnixNano: startNano,
             timeUnixNano: nowNano,
@@ -675,6 +720,7 @@ export class Pwf3OtlpExporter {
     try {
       if (isDirty) {
         const metricsPayload = this.buildMetricsPayload(now);
+        this.lag = 0;
         await this.postJson(`${this.endpoint}/v1/metrics`, metricsPayload, stopSignal);
         if (this.stopped || stopSignal.aborted) {
           return false;
@@ -688,6 +734,16 @@ export class Pwf3OtlpExporter {
         if (this.stopped || stopSignal.aborted) {
           return false;
         }
+      }
+      if (this.spans.length) {
+        const spans = this.spans.splice(0);
+        await this.postJson(`${this.endpoint}/v1/traces`, {
+          resourceSpans: [{
+            resource: { attributes: this.resourceAttributes() },
+            scopeSpans: [{ scope: { name: "pwragent" }, spans }],
+          }],
+        }, stopSignal);
+        if (stopSignal.aborted) return false;
       }
       if (this.consecutiveFailures > 0) {
         log.info("federation OTLP collector recovered", {
@@ -749,11 +805,9 @@ export class Pwf3OtlpExporter {
 
   private resourceAttributes(): OtlpKeyValue[] {
     const attrs: OtlpKeyValue[] = [
-      kvString("service.name", "pwragent"),
-      kvString("pwragent.component", "federation"),
+      kvString("service.name", process.versions.electron ? "pwragent.desktop" : "pwragent.headless"),
     ];
     if (this.appVersion) attrs.push(kvString("service.version", this.appVersion));
-    if (this.instanceId) attrs.push(kvString("pwragent.instance.id", this.instanceId));
     return attrs;
   }
 

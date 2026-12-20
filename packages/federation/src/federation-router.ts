@@ -206,7 +206,7 @@ export class FederationRouter {
     // The audit line is written before the refusal reply leaves, so a peer
     // that observes a refusal can never read an audit that lacks it.
     let audited = false;
-    const audit = () => {
+    const audit = (code: string) => {
       if (audited || !params.sourcePeerId) return;
       audited = true;
       const sourceRole = this.options.peerRole?.(params.sourcePeerId) ?? "full";
@@ -216,13 +216,14 @@ export class FederationRouter {
       this.options.auditRefusal?.({
         peerId: relayedContained ? params.envelope.sourceInstanceId : params.sourcePeerId,
         method: "method" in params.envelope ? params.envelope.method : params.envelope.kind,
+        reason: refusalCodes.has(code) ? code : "other",
         role: relayedContained ? "contained" : sourceRole,
         createdAt: this.now(),
       });
     };
     const roleFailure = this.checkPeerRole(params.envelope, params.sourcePeerId, audit);
     const result = roleFailure ?? await this.routeAuthorizedEnvelope({ ...params, beforeRefusalReply: audit });
-    if (result.status === "rejected") audit();
+    if (result.status === "rejected") audit(result.code);
     return result;
   }
 
@@ -245,7 +246,7 @@ export class FederationRouter {
   checkPeerRole(
     envelope: FederationProtocolEnvelope,
     sourcePeerId?: FederationInstanceId,
-    beforeRefusalReply?: () => void,
+    beforeRefusalReply?: (code: string) => void,
   ): FederationRouteResult | undefined {
     if (!sourcePeerId) return;
     const sourceContained = this.options.peerRole?.(sourcePeerId) === "contained";
@@ -671,7 +672,7 @@ export class FederationRouter {
     }
     // A failed audit write must not withhold the refusal; it still throws after.
     try {
-      route.beforeRefusalReply?.();
+      route.beforeRefusalReply?.(envelope.error.code);
     } finally {
       connection?.sendEnvelope(envelope);
     }
@@ -708,10 +709,18 @@ type FederationRouteParams = {
   sourcePeerId?: FederationInstanceId;
   forwardBlob?: (hop: FederationInstanceId, envelope: FederationBlobChunkEnvelope) => Promise<void>;
   /** Runs before an error reply is sent, so the refusal is audited first. */
-  beforeRefusalReply?: () => void;
+  beforeRefusalReply?: (code: string) => void;
 };
 
+const refusalCodes = new Set([
+  "capability_denied", "relay_origin_mismatch", "deadline_expired", "instance_shutting_down",
+  "blob_handler_unavailable", "blob_transfer_failed", "handler_failed", "method_not_found",
+  "missing_target", "relay_hop_limit", "relay_not_authorized", "target_unavailable",
+  "protocol_mismatch", PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+]);
+
 export type FederationRefusalAudit = {
+  reason: string;
   peerId: FederationInstanceId;
   method: string;
   role: FederationPeerRole;

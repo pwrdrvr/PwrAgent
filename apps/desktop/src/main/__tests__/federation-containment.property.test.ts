@@ -37,7 +37,7 @@ describe("receiver containment", () => {
           sourceInstanceId: "outpost", targetInstanceId: target, method, params, createdAt: 1 };
         expect(await router.routeEnvelope({ envelope, sourcePeerId: "outpost" })).toMatchObject({ status: "rejected", code: "capability_denied" });
         expect(delivered).toEqual([]);
-        expect(audit).toEqual([{ peerId: "outpost", method, role: "contained", createdAt: 42 }]);
+        expect(audit).toEqual([{ peerId: "outpost", method, role: "contained", reason: "capability_denied", createdAt: 42 }]);
       }));
     });
   }

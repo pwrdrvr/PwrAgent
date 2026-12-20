@@ -6136,7 +6136,7 @@ export class DesktopFederationRuntime {
       auditRefusal: (event) => {
         this.pwf3Observability.recordRefusal({
           peerId: event.peerId,
-          reason: event.method ?? event.role,
+          reason: event.reason,
           surface: "router",
         });
         appendFederationRefusalAudit(path.join(resolveActiveProfileDir(), "state"), event);
@@ -7752,7 +7752,7 @@ export class DesktopFederationRuntime {
       (event) => {
         this.pwf3Observability.recordRefusal({
           peerId: event.peerId,
-          reason: event.method ?? event.role,
+          reason: event.reason,
           surface: "egress",
         });
         appendFederationRefusalAudit(path.join(resolveActiveProfileDir(), "state"), event);
@@ -8079,7 +8079,7 @@ export class DesktopFederationRuntime {
         && this.peerRole(envelope.sourceInstanceId) === "contained";
       this.pwf3Observability.recordRefusal({
         peerId: relayedContained ? envelope.sourceInstanceId : sourcePeerId,
-        reason: "method" in envelope ? envelope.method : envelope.kind,
+        reason: "capability_denied",
         surface: "ingress",
       });
       appendFederationRefusalAudit(
@@ -8088,6 +8088,7 @@ export class DesktopFederationRuntime {
           peerId: relayedContained ? envelope.sourceInstanceId : sourcePeerId,
           method: "method" in envelope ? envelope.method : envelope.kind,
           role: relayedContained ? "contained" : sourceRole,
+          reason: "capability_denied",
           createdAt: Date.now(),
         },
       );
