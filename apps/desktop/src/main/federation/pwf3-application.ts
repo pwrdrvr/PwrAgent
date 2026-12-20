@@ -451,8 +451,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       host.connected(connection);
       link.client.startReceiving();
     }
-    host.connectBridge?.peer(session, connectGrant, (phone, limit, cursor, signal) =>
-      navigation.readConnect(phone, limit, cursor, signal));
+    host.connectBridge?.peer(session, connectGrant, (phone, limit, cursor, signal, knownRev) =>
+      navigation.readConnect(phone, limit, cursor, signal, knownRev));
     for (const row of inventory()) directory.change(row);
     return client;
   }

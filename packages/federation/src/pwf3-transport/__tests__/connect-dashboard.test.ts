@@ -41,13 +41,15 @@ it("counts only native summary readers against the dashboard peer limit", () => 
   bridge.peer(session("no-native", { features: 0n }), () => 3, reader);
   bridge.peer(session("client", { peerRole: Pwf3PeerRole.client }), () => 3, reader);
   expect(bridge.summaryOwners(phone)).toEqual(new Map());
-  const eligible = new Map<string, typeof reader>();
+  const ids: string[] = [];
   for (let i = 0; i < 31; i++) {
     const id = "current-" + i;
     bridge.peer(session(id), () => 3, reader);
-    eligible.set(id, reader);
+    ids.push(id);
   }
-  expect(bridge.summaryOwners(phone)).toEqual(eligible);
+  const eligible = bridge.summaryOwners(phone)!;
+  expect([...eligible.keys()]).toEqual(ids);
+  expect(eligible.get("current-1")?.supportsKnownRev).toBe(false);
   bridge.refresh();
   expect(bridge.retainsSummaryOwners(eligible)).toBe(true);
   const replacement = new Map(eligible);
