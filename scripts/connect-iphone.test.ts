@@ -319,7 +319,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         console.log("Threads top (pt) and fully visible rows", event);
         capture("threads");
       }
-      if (event === "review" || event === "locked" || event === "storage") capture(event);
+      if (event === "review-thread" || event === "review" || event === "locked" || event === "storage") capture(event);
       if (event === "routes" || event === "add" || event === "federation") capture(event);
       if (event === "activity") second.invalidate();
       if (event === "paged") capture("paged");
@@ -539,10 +539,17 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
             || !q("#main").textContent.includes("passing")) return notify("error/review");
           capturing = true;
           const gate = new RealSocket("${endpoint}/test/review");
-          gate.onclose = () => { reviewed = true; capturing = false; };
+          gate.onclose = () => {
+            reviewed = true;
+            capturing = false;
+            q("#main .notice").click();
+          };
           return;
         }
         if (q("#title").textContent === "Review") {
+          if (q("#status").textContent.includes("Checking with")) return;
+          if (!readOnly || document.activeElement !== q("#main .notice")
+            || !q("#main").textContent.includes("merged")) return notify("error/review-return");
           q("#back").click();
           if (!q(".review")?.textContent.includes("merged")) return notify("error/review-list");
           q("#tabs button").click();
@@ -630,8 +637,14 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         }
         if (!readOnly && q("article")?.textContent.includes("Read-only office")) {
           if (!q("footer").hidden) return notify("error/office-grants");
-          readOnly = true;
-          q("#back").click();
+          if (q("#back").textContent !== "‹ Review !16") return notify("error/review-back");
+          capturing = true;
+          const gate = new RealSocket("${endpoint}/test/review-thread");
+          gate.onclose = () => {
+            readOnly = true;
+            capturing = false;
+            q("#back").click();
+          };
           return;
         }
         const editor = q("footer .row textarea");

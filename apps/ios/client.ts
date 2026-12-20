@@ -288,7 +288,19 @@ const tabs = byId("tabs");
 const filters = byId("filters");
 const latest = byId("latest");
 
+type ReviewReturn = {
+  host: Computer;
+  threadKey: string;
+  reviewKey: string;
+  label: string;
+  scroll: number;
+};
+
 function home() {
+  openDashboard();
+}
+
+function openDashboard(returnTo?: ReviewReturn) {
   if (!computers.length) {
     begin("PwrAgent Mobile");
     content.append(element("h1", "Pair a computer"), element("p", "See your work across computers. Your agents and repositories stay on each computer."));
@@ -361,6 +373,7 @@ function home() {
     content.removeEventListener("scroll", nearEnd);
   }, { once: true });
   function show(next: Tab, choice = dashboard.choice(next)) {
+    returnTo = undefined;
     rememberView();
     if (detail) leaveReview();
     tab = next;
@@ -433,7 +446,8 @@ function home() {
     back.onclick = null;
   }
 
-  async function checkReview(owner: Owner, item: Work, pr: Review) {
+  async function checkReview(owner: Owner, item: Work, pr: Review, scroll?: number) {
+    returnTo = undefined;
     const viewer = owner.viewer;
     if (!viewer) return;
     const key = reviewKey(pr);
@@ -446,8 +460,12 @@ function home() {
     const current = () => request === selectionId && !signal.aborted && viewer === owner.viewer;
     const previous = owner.observations.get(key);
     const show = (selected: Work, review: Review, state: Verification, observed?: number) => {
-      reviewDetail(selected, review, state, observed, () => { leaveReview(); render(); },
+      const threadButton = reviewDetail(selected, review, state, observed, () => { leaveReview(); render(); },
         viewer.navigation === 4 && state !== "checking" ? () => void checkReview(owner, selected, review) : undefined);
+      if (scroll !== undefined && state !== "checking" && state !== "reading") {
+        content.scrollTop = scroll;
+        threadButton.focus({ preventScroll: true });
+      }
     };
     const verifying = viewer.navigation === 4;
     show(item, previous?.review ?? pr, verifying ? "checking" : "reading", previous?.observed);
@@ -767,6 +785,20 @@ function home() {
     restore?.();
     if (!atEnd()) inEndZone = false;
     restored();
+    // Cached inventory can paint the list, but only this session's first
+    // authorized snapshot can reopen a review. Consume the intent once.
+    if (returnTo) {
+      const target = returnTo;
+      const owner = byHost.get(target.host);
+      if (!owner || owner.issue || !["Connecting", "Catching up", "Live"].includes(owner.state)) {
+        returnTo = undefined;
+      } else if (owner.state === "Live" && !owner.busy && owner.viewer) {
+        returnTo = undefined;
+        const item = owner.items.get(target.threadKey);
+        const link = item?.reviews.find(review => reviewKey(review) === target.reviewKey);
+        if (item && link) void checkReview(owner, item, link, target.scroll);
+      }
+    }
     const keys = new Set(items.map(item => route(item.host, item)));
     for (const key of mounted.keys()) if (!keys.has(key)) mounted.delete(key);
   }
@@ -905,9 +937,13 @@ function reviewDetail(item: Work, pr: Review, state: Verification, observed: num
   content.append(element("h2", kind), element("h1", pr.title || item.title),
     element("p", repository(pr)), element("p", checkedAt(observed)));
   if (retry) content.append(button(state === "failed" ? "Try again" : "Check now", retry));
-  content.append(summary, element("h2", "Thread"),
-    button(item.title + " ›", () => connect(item.host,
-      { id: item.id, title: item.title, backend: item.backend }), "notice"));
+  const thread = button(item.title + " ›", () => connect(item.host,
+    { id: item.id, title: item.title, backend: item.backend }, undefined, {
+      host: item.host, threadKey: route(item.host, item), reviewKey: reviewKey(pr),
+      label: "Review " + (pr.kind === "gitlab" ? "!" : "#") + pr.number, scroll: content.scrollTop,
+    }), "notice");
+  content.append(summary, element("h2", "Thread"), thread);
+  return thread;
 }
 
 function armExpiry(owner: Owner, deadline: number | undefined, render: () => void) {
@@ -1435,9 +1471,10 @@ function reviewLink(link: string, initial = false) {
   }
 }
 
-function connect(host: Computer, selected?: Thread, invite?: { expires: number; nonce: string; code: string }) {
-  const signal = begin(selected?.title ?? displayName(host), home);
-  if (selected) back.textContent = "‹ " + tab;
+function connect(host: Computer, selected?: Thread, invite?: { expires: number; nonce: string; code: string },
+  returnTo?: ReviewReturn) {
+  const signal = begin(selected?.title ?? displayName(host), returnTo ? () => openDashboard(returnTo) : home);
+  if (selected) back.textContent = "‹ " + (returnTo?.label ?? tab);
   else back.textContent = "Back";
   let viewer: Viewer | undefined;
   let revision = 0, attempts = 0, loading = false, dirty = false, submitting = false;
@@ -1479,7 +1516,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   if (invite) content.append(element("h1", host.via && !host.hostname ? "Compare on " + displayName(host) : "Compare on your computer"), element("code", invite.code),
     element("p", "Approve this iPhone only if the codes match."));
   signal.addEventListener("abort", () => { clearTimeout(retry); clearTimeout(update); });
-  rejoin = () => connect(host, selected, pairing);
+  rejoin = () => connect(host, selected, pairing, returnTo);
   const online = () => { status.textContent = "Encrypted · " + displayName(host); };
 
   function showPending(outcome?: "failed" | "cancelled") {
