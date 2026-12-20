@@ -1,0 +1,50 @@
+.persona-panel, .persona-inline {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+}
+
+.persona-panel {
+  height: 100%;
+  padding: 12px;
+  box-sizing: border-box;
+}
+
+.persona-inline {
+  max-height: 40vh;
+}
+
+.persona-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 12px;
+  margin: 6px;
+  background: var(--bg-panel-elevated);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.persona-card code {
+  white-space: pre-wrap;
+  font-family: var(--font-mono);
+}
+
+.persona-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.persona-grants {
+  width: 100%;
+  display: grid;
+  gap: 4px;
+}
+
+.persona-grants label {
+  min-height: 24px;
+}
