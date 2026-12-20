@@ -223,6 +223,12 @@ export class DashboardStreams {
 
   private async update(view: View, phone: Session, signal: AbortSignal) {
     if (view.updating) return E.ERR_OVERLOADED_BUSY;
+    // The grant or owner link can change while a refresh waits in the
+    // coalescer. Never send a prior view's revision to a replacement.
+    if (!this.aggregate.matches(phone, view.binding)) {
+      this.drop(view, true);
+      return E.ERR_SCOPE_DENIED;
+    }
     view.updating = true;
     view.dirty = false;
     try {

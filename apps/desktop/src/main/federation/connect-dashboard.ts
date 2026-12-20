@@ -20,6 +20,7 @@ export interface DashboardGateway {
 
 type Result = Pwf3IpcResult<CollectionResponse>;
 type Page = Extract<CollectionResponse, { kind: "Page" }>;
+type Contribution = Extract<CollectionResponse, { kind: "Page" | "Unchanged" }>;
 type Readers = NonNullable<ReturnType<DashboardGateway["owners"]>>;
 type Position = { cursor?: Uint8Array; offset: number };
 type Checkpoint = {
@@ -68,7 +69,8 @@ export class ConnectDashboard {
   get pendingRead() { return this.reading; }
 
   constructor(readonly gateway: DashboardGateway,
-    private readonly local: (phone: Session, cursor: Uint8Array | undefined, signal: AbortSignal) => Promise<Result>) {}
+    private readonly local: (phone: Session, cursor: Uint8Array | undefined, signal: AbortSignal,
+      knownRev?: Uint8Array) => Promise<Result>) {}
 
   binding(phone: Session) {
     if (!allowed(phone)) return;
@@ -110,9 +112,12 @@ export class ConnectDashboard {
         const i = next++;
         const id = ids[i]!;
         const cursor = prior?.positions.get(id)?.cursor;
+        // A continuation can still be partway through the first owner
+        // page. Never apply a head hint to any leg of a continuation.
+        const known = prior ? undefined : history?.knownRevision(id);
         try {
-          results.set(id, id === local ? await this.local(phone, cursor, upstream)
-            : await owners.get(id)!(phone, 50, cursor, upstream));
+          results.set(id, id === local ? await this.local(phone, cursor, upstream, known)
+            : await owners.get(id)!(phone, 50, cursor, upstream, known));
         } catch {
           results.set(id, failure(deadline.signal.aborted ? E.ERR_DEADLINE_EXCEEDED : E.ERR_INTERNAL));
         }
@@ -142,7 +147,7 @@ export class ConnectDashboard {
       if (prior && (prior.expires <= performance.now() || this.checkpoints.get(key) !== prior)) {
         return failure(E.ERR_CURSOR_EXPIRED);
       }
-      const pages = new Map<string, Page>();
+      const pages = new Map<string, Contribution>();
       let partial = false;
       for (const id of ids.sort()) {
         const result = results.get(id) ?? failure(E.ERR_DEADLINE_EXCEEDED);
@@ -157,7 +162,11 @@ export class ConnectDashboard {
           }
           continue;
         }
-        if (result.value.kind !== "Page") return failure(E.ERR_INVALID_REQUEST);
+        if (result.value.kind === "Unchanged") {
+          if (prior || !history?.knownRevision(id)?.equals(result.value.collection_rev)) {
+            return failure(E.ERR_INVALID_REQUEST);
+          }
+        } else if (result.value.kind !== "Page") return failure(E.ERR_INVALID_REQUEST);
         pages.set(id, result.value);
       }
       return this.merge(phone, owners, local, pages, partial, request.page_limit ?? 50, prior, capture, history);
@@ -168,14 +177,14 @@ export class ConnectDashboard {
     }
   }
 
-  private merge(phone: Session, owners: Readers, local: string, pages: Map<string, Page>, partial: boolean,
+  private merge(phone: Session, owners: Readers, local: string, contributions: Map<string, Contribution>, partial: boolean,
     limit: number, prior: Checkpoint | undefined, capture: (bytes: Uint8Array) => void, history?: DashboardHistory): Result {
     const coverage: DetCbor[] = [];
     const digest = createHash("sha256");
     const positions = new Map<string, Position>();
     const rows: Candidate[] = [];
     let boundary: Candidate | undefined;
-    for (const [id, page] of pages) {
+    for (const [id, page] of contributions) {
       const state = (partial && id === local) || record(page.metadata).get(1) !== "complete" ? "catching-up" : "included";
       coverage.push(tuple(id, state));
       digest.update(encodeCbor([id, state, page.collection_rev]));
@@ -191,7 +200,11 @@ export class ConnectDashboard {
         kind: "Unchanged", collection_rev: rev, resume_epoch: cursor.epoch, resume_seq: cursor.seq,
       } };
     }
-    for (const [id, page] of pages) {
+    const pages = new Map<string, Page>();
+    for (const [id, reply] of contributions) {
+      const page = reply.kind === "Page" ? reply : history?.restore(id, reply.collection_rev);
+      if (!page) return failure(E.ERR_CURSOR_EXPIRED);
+      pages.set(id, page);
       const position = { ...prior?.positions.get(id), offset: prior?.positions.get(id)?.offset ?? 0 };
       positions.set(id, position);
       if (position.offset > page.items.length) return failure(E.ERR_CURSOR_EXPIRED);
@@ -241,6 +254,7 @@ export class ConnectDashboard {
     const key = history ?? phone;
     if (history && !prior) {
       if (!history.install(page, encoded.value.bytes.length)) return failure(E.ERR_CURSOR_EXPIRED);
+      history.retain(pages);
     }
     this.close(key);
     if (page.next_cursor) {

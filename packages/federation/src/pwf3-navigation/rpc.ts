@@ -176,6 +176,9 @@ export class CollectionRpc {
       else if (!native && (registeredProjection(request) || envelope.has(5))
         || [...params.keys()].some(k => k < 1 || k > 8)) result = failure(E.ERR_INVALID_REQUEST);
       else if (delegated && (envelope.has(5) || !this.allowsGateway(session, target))) result = failure(E.ERR_SCOPE_DENIED);
+      else if (delegated && request.known_rev && (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 3) {
+        result = failure(E.ERR_PROFILE_UNSUPPORTED);
+      } else if (delegated && request.known_rev && request.cursor) result = failure(E.ERR_INVALID_REQUEST);
       else if (!scopedList && unsupportedInventoryScope(request)) result = failure(E.ERR_SCOPE_DENIED);
       else {
         if (scopedList) decodeValue(collections[Id.THREAD_LIST].scope, request.scope_params);

@@ -808,16 +808,39 @@ it("keeps the phone principal on direct encrypted owner reads and refuses deskto
   expect(index).not.toHaveBeenCalled();
 });
 
+it("keeps full owner pages on v2 links even when the gateway has a revision", async () => {
+  const gateway = await endpoint("gateway");
+  const owner = await endpoint("owner");
+  gateway.grants.push("gateway_relay");
+  owner.grants.push("gateway_relay");
+  owner.carrier.profiles = new Map(owner.carrier.profiles).set(13, 2);
+  const { client } = await connect(gateway, owner);
+  expect(client.profiles?.get(13)).toBe(2);
+  const phone = await phoneIngress(gateway, true);
+  index.mockResolvedValue({ directories: [], threads: [] });
+  const reader = gateway.app.navigation("owner")!;
+  const page = await reader.readConnect(phone, 50, undefined, client.signal);
+  if (!page.ok) throw new Error("Missing owner snapshot");
+  const result = await reader.readConnect(phone, 50, undefined, client.signal, page.value.collection_rev);
+  expect(result).toMatchObject({ ok: true, value: { kind: "Page" } });
+});
+
 it.each([1, 5, 20])("merges summaries for one verified phone across %i encrypted participants", async count => {
   const gateway = await endpoint("gateway");
   gateway.grants.push("gateway_relay");
   const pinReads = vi.spyOn(gateway.carrier, "pins");
+  const remoteReplies: Uint8Array[] = [];
   const ids = ["gateway"];
   for (let i = 1; i < count; i++) {
     const id = "owner-" + i;
     const owner = await endpoint(id);
     owner.grants.push("gateway_relay");
-    await connect(gateway, owner);
+    const { server } = await connect(gateway, owner);
+    const send = server.send.bind(server);
+    vi.spyOn(server, "send").mockImplementation(frame => {
+      if (frame.lane === 2 && frame.frameType === 2) remoteReplies.push(frame.payload);
+      return send(frame);
+    });
     ids.push(id);
   }
   const denied = await endpoint("denied");
@@ -850,6 +873,7 @@ it.each([1, 5, 20])("merges summaries for one verified phone across %i encrypted
   }
   pinReads.mockClear();
   const head = await request();
+  const headBytes = remoteReplies.reduce((total, reply) => total + reply.length, 0);
   expect(index).toHaveBeenCalledTimes(count - 1);
   expect(local).toHaveBeenCalledOnce();
   expect(head.metadata).toEqual(tuple(ids.sort().map(id => tuple(id, "included")), 90));
@@ -886,11 +910,19 @@ it.each([1, 5, 20])("merges summaries for one verified phone across %i encrypted
   }));
   index.mockClear();
   local.mockClear();
+  remoteReplies.length = 0;
   await reads.handle(open, resumed.signal, resumed);
   expect(writes.mock.calls.map(([frame]) => frame.frameType)).toEqual([SUB_ACK]);
   expect(index).toHaveBeenCalledTimes(count - 1);
   expect(local).toHaveBeenCalledOnce();
   const ack = writes.mock.calls[0]![0].payload.byteLength;
+  const resumeBytes = remoteReplies.reduce((total, reply) => total + reply.length, 0);
+  if (process.env.MBT_RUNS) console.info("Connect owner evidence", { count, headBytes, resumeBytes });
+  expect(remoteReplies).toHaveLength(count - 1);
+  for (const reply of remoteReplies) {
+    expect(decodeCollectionResponse(reply.subarray(2))).toMatchObject({ ok: true, value: { kind: "Unchanged" } });
+    expect(reply.byteLength).toBeLessThanOrEqual(128);
+  }
   // One id and one pair of u64s. Neither owner count nor page size
   // should affect the acknowledgement budget.
   expect(ack).toBeLessThanOrEqual(32);

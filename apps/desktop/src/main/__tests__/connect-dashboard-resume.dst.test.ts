@@ -9,6 +9,7 @@ import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { eventFields, eventFrame, openParams } from "@pwragent/federation/pwf3-transport/subscriptions";
 import { ConnectReads } from "../federation/connect-reads";
+import { DashboardHistory } from "../federation/connect-dashboard-history";
 import type { DashboardGateway } from "../federation/connect-dashboard";
 
 const { SUB_OPEN, SUB_ACK, EVENT_BATCH, SUB_RESET } = Pwf3FrameType.EventStream;
@@ -234,6 +235,48 @@ it("does no detached reads and rejects cross-device, future and changed-grant cu
   expect(await m.connect("device-a", 7n).open(initial)).toEqual([SUB_RESET]);
 });
 
+it("revalidates every contributor but reloads only the changed owner after a disconnect", async () => {
+  const readers: NonNullable<ReturnType<DashboardGateway["owners"]>> = new Map();
+  const versions = [0, 0, 0, 0, 0];
+  const loads: number[] = [];
+  const checks: number[] = [];
+  for (const i of versions.keys()) {
+    readers.set("owner-" + i, async (_phone, _limit, _cursor, _signal, known) => {
+      checks.push(i);
+      const revision = Buffer.alloc(32, versions[i]!);
+      if (known && revision.equals(known)) return { ok: true, value: {
+        kind: "Unchanged", collection_rev: revision, resume_seq: 0n, metadata: tuple("complete"),
+      } };
+      loads.push(i);
+      const page = remotePage(1);
+      page.value.collection_rev = revision;
+      page.value.items[0]!.set(8, 150 + versions[i]!).set(4, "Version " + versions[i]);
+      return page;
+    });
+  }
+  const m = model(() => readers);
+  const first = m.connect();
+  const initial = await first.read();
+  first.close();
+  expect(loads).toHaveLength(5);
+  loads.length = checks.length = 0;
+  versions[3] = 1;
+  const next = m.connect();
+  expect(await next.open(initial)).toEqual([SUB_ACK, EVENT_BATCH]);
+  expect(checks.sort()).toEqual([0, 1, 2, 3, 4]);
+  expect(loads).toEqual([3]);
+  const batch = decodeValue(eventBatch(dashboardChange), eventFields(next.replies[1]!));
+  expect(batch.events[0]!.upserts).toMatchObject([{ owner: "owner-3", summary: { title: "Version 1" } }]);
+  expect(batch.events[0]!.order.slice(0, 5).map(k => k.owner)).toEqual(["owner-3", "owner-0", "owner-1", "owner-2", "owner-4"]);
+  next.close();
+  loads.length = checks.length = 0;
+  const current = m.connect();
+  expect(await current.open({ epoch: initial.epoch, seq: 1n })).toEqual([SUB_ACK]);
+  expect(checks).toHaveLength(5);
+  expect(loads).toEqual([]);
+  m.reads.dispose();
+});
+
 it("holds independent navigation demand for contributing owners until the last subscriber leaves", async () => {
   const demand = new Map<string, readonly string[]>();
   const page = remotePage(1);
@@ -272,6 +315,39 @@ it("holds independent navigation demand for contributing owners until the last s
   other.close();
   expect(demand.size).toBe(0);
   m.reads.dispose();
+});
+
+it("does not send a retained revision to a replacement link during a queued refresh", async () => {
+  const original = async () => remotePage(1);
+  const replacement = vi.fn(original);
+  let reader = original;
+  const m = model(() => new Map([["owner", reader]]));
+  const phone = m.connect();
+  const initial = await phone.read();
+  await phone.open(initial);
+  m.reads.invalidateRemote("owner");
+  reader = replacement;
+  await vi.advanceTimersByTimeAsync(200);
+  expect(replacement).not.toHaveBeenCalled();
+  expect(phone.replies.map(frame => frame.frameType)).toEqual([SUB_ACK, SUB_RESET]);
+  m.reads.dispose();
+});
+
+it("bounds retained owner pages and clears revision hints with the view", () => {
+  const history = new DashboardHistory();
+  const page = remotePage(1).value;
+  const padding = "x".repeat(1024);
+  const rows = Array.from({ length: 50 }, (_, i) => new Map(page.items[0]).set(1, String(i))
+    .set(4, padding).set(21, [1, 2, 3, 4, 5, 6].map(n => tuple("github", "org", "repo", n, padding.slice(0, 160)))));
+  const pages = new Map(Array.from({ length: 32 }, (_, n) => [String(n), { ...page, items: rows }]));
+  history.retain(pages);
+  const retained = [...pages.keys()].filter(owner => history.knownRevision(owner));
+  expect(retained.length).toBeGreaterThan(0);
+  expect(retained.length * 50 * (1024 + 6 * 160)).toBeLessThanOrEqual(1536 * 1024);
+  expect(history.restore("0", Buffer.alloc(32, 1))).toBeUndefined();
+  expect(history.restore("0", page.collection_rev)?.items).toHaveLength(50);
+  history.dispose();
+  expect(history.knownRevision("0")).toBeUndefined();
 });
 
 it.each([false, true])("purges history on a later owner's refusal despite a stale cursor (checkpoint expired=%s)", async expire => {

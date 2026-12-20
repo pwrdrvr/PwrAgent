@@ -64,7 +64,7 @@ it.each(["safeStorage", "file-key"] as const)("requires encrypted %s storage, pe
       expect(client.peerRole).toBe(4);
       const expected = new Map<number, number>(Array.from({ length: 13 }, (_, i) => [i + 1, 1]));
       expected.set(Pwf3ProfileId.THREADS_CORE, 2);
-      expected.set(Pwf3ProfileId.CONNECT, 2);
+      expected.set(Pwf3ProfileId.CONNECT, 3);
       expect(client.profiles).toEqual(expected);
       expect(server.peer).toBe("viewer");
       client.request(1, "thread.describe", 1000, tuple(tuple("t", "codex"), true), client.signal);

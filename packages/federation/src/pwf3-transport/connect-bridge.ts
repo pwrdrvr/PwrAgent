@@ -11,7 +11,7 @@ type Local = {
   forward(peer: string): boolean;
 };
 type SummaryReader = (phone: Session, limit: number, cursor: Uint8Array | undefined,
-  signal: AbortSignal) => Promise<Pwf3IpcResult<CollectionResponse>>;
+  signal: AbortSignal, knownRev?: Uint8Array) => Promise<Pwf3IpcResult<CollectionResponse>>;
 
 type Link = {
   summaries?: SummaryReader;
