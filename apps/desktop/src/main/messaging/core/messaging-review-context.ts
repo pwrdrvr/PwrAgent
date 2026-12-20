@@ -39,11 +39,11 @@ export interface MessagingReviewHost {
   readonly newIntentId: (prefix: string) => string;
   readonly getBackendSummary: (backend: AppServerBackendKind, federationTarget?: FederationTarget) => Promise<BackendSummary | undefined>;
   readonly admitTodoReview: (binding: MessagingBindingRecord, todoId: string, request: StartReviewRequest) => Promise<"started" | "scheduled">;
-  readonly finishTodoReviewSetup: (binding: MessagingBindingRecord, event: MessagingInboundEvent, pendingIntentId: string) => Promise<void>;
+  readonly finishTodoReviewSetup: (binding: MessagingBindingRecord, event: MessagingInboundEvent, pendingIntentId: string) => Promise<"restored" | "superseded" | "unavailable">;
 }
 
 export interface MessagingReviewContext {
-  readonly store: Pick<MessagingStoreLike, "upsertPendingIntent" | "getBinding" | "getPendingIntent" | "deletePendingIntent">;
+  readonly store: Pick<MessagingStoreLike, "updatePendingIntentIfActive" | "getBinding" | "getPendingIntent" | "deletePendingIntent">;
   readonly backend: Pick<MessagingBackendBridge, "submitReview" | "listBackends">;
   readonly capabilityProfile: MessagingCapabilityProfile;
   readonly now: () => number;

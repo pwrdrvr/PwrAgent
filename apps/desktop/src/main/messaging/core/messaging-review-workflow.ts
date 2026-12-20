@@ -113,10 +113,10 @@ export class MessagingReviewWorkflow {
       await this.context.store.deletePendingIntent(pending.id);
       return undefined;
     }
-    return await this.context.store.upsertPendingIntent({
+    return await this.context.store.updatePendingIntentIfActive({
       ...pending,
       surface: result.surface ?? pending.surface,
-    });
+    }, this.context.now());
   }
 
   buildReviewIntent(params: {
@@ -1258,12 +1258,11 @@ export class MessagingReviewWorkflow {
       todoId: pendingIntent.intent.review.todoId,
     });
     const result = await this.context.host().deliver(intent, binding, event);
-    if (pendingIntent.intent.review.todoId && !await this.context.store.getPendingIntent(pendingIntent.id, { now: this.context.now() })) return;
-    await this.context.store.upsertPendingIntent({
+    await this.context.store.updatePendingIntentIfActive({
       ...pendingIntent,
       intent,
       surface: result.surface ?? pendingIntent.surface,
-    });
+    }, this.context.now());
   }
 
   async cancelReviewPendingIntent(
@@ -1274,9 +1273,12 @@ export class MessagingReviewWorkflow {
       ? await this.context.store.getBinding(pendingIntent.bindingId)
       : undefined;
     await this.context.store.deletePendingIntent(pendingIntent.id);
+    const surface = pendingIntent.surface ?? event.sourceSurface ?? event.interaction;
+    let restoreFailed = false;
     if (binding && !binding.revokedAt && pendingIntent.intent.kind === "review" && pendingIntent.intent.review.todoId) {
-      await this.context.host().finishTodoReviewSetup(binding, event, pendingIntent.id);
-      if (pendingIntent.surface && isSameMessagingSurface(pendingIntent.surface, binding.todoSurface ?? binding.pinnedTodoSurface)) return;
+      const restore = await this.context.host().finishTodoReviewSetup(binding, event, pendingIntent.id);
+      restoreFailed = restore === "unavailable";
+      if (!restoreFailed && isSameMessagingSurface(surface, binding.todoSurface ?? binding.pinnedTodoSurface)) return;
     }
     await this.context.host().deliver(
       buildConfirmationIntent({
@@ -1284,8 +1286,8 @@ export class MessagingReviewWorkflow {
         capabilityProfile: this.context.capabilityProfile,
         createdAt: this.context.now(),
         title: "Review cancelled",
-        body: "No review was started.",
-        targetSurface: pendingIntent.surface ?? event.interaction,
+        body: restoreFailed ? "No review was started. Use /todos to reopen the navigator." : "No review was started.",
+        targetSurface: surface,
         delivery: {
           mode: "update",
           replaceMarkup: true,

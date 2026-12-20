@@ -691,6 +691,49 @@ describe("messaging todo navigator workflow", () => {
     expect(harness.delivered.at(-1)).toMatchObject({ kind: "review", targetSurface: surface });
   });
 
+  it("does not recreate a picker cancelled before its delivery returns", async () => {
+    const todo = makeTodo({ id: "review", action: { type: "start_review" } });
+    const shown = Promise.withResolvers<void>();
+    const delivered = Promise.withResolvers<void>();
+    const harness = await createTodoHarness({ initialTodos: [todo], pauseReviewPicker: async () => {
+      shown.resolve();
+      await delivered.promise;
+    } });
+    await harness.controller.handleThreadTodosChanged({ backend: "codex", threadId: "thread-1", at: 6000 });
+    const open = harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "todo:dispatch:start_review", value: { todoId: todo.id } }));
+    await shown.promise;
+    const pickerId = harness.delivered.at(-1)!.id;
+    const deleted = Promise.withResolvers<void>();
+    const remove = harness.store.deletePendingIntent.bind(harness.store);
+    vi.spyOn(harness.store, "deletePendingIntent").mockImplementationOnce(async (id) => {
+      await remove(id);
+      deleted.resolve();
+    });
+    const cancel = harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "review:cancel" }));
+    await deleted.promise;
+    delivered.resolve();
+    await Promise.all([open, cancel]);
+    expect(await harness.store.getPendingIntent(pickerId, { now: 6000 })).toBeUndefined();
+    await harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "review:summary:start" }));
+    expect(harness.scheduledActions).toHaveLength(0);
+  });
+
+  it("clears the review controls and confirms Cancel when the owner cannot redraw the to-do", async () => {
+    const todo = makeTodo({ id: "review", action: { type: "start_review" } });
+    const harness = await createTodoHarness({ initialTodos: [todo] });
+    await harness.controller.handleThreadTodosChanged({ backend: "codex", threadId: "thread-1", at: 6000 });
+    const surface = (await harness.store.getBinding(harness.binding.id))?.todoSurface;
+    await harness.controller.handleInboundEvent(makeCallbackEvent({
+      actionId: "todo:dispatch:start_review", sourceSurface: surface, value: { todoId: todo.id },
+    }));
+    vi.mocked(harness.backend.listThreadTodos!).mockRejectedValueOnce(new Error("Owner offline"));
+    await harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "review:cancel", sourceSurface: surface }));
+    expect(harness.delivered.at(-1)).toMatchObject({
+      kind: "confirmation", title: "Review cancelled", body: expect.stringContaining("/todos"),
+      targetSurface: surface, delivery: expect.objectContaining({ replaceMarkup: true }),
+    });
+  });
+
   it("rejects a superseded review picker handle even when a newer picker reuses its surface", async () => {
     const todo = makeTodo({ id: "review", action: { type: "start_review" } });
     const harness = await createTodoHarness({ initialTodos: [todo] });
@@ -1207,13 +1250,13 @@ describe("messaging todo navigator workflow", () => {
     expect(remainingPending).toBeUndefined();
   });
 
-  it("retires previous binding's pinned to-do navigator when switching threads and preserves concurrent surfaces", async () => {
+  it.each([false, true])("unpins the previous binding after switching threads (markup edit fails: %s)", async (failTodoRetirementOnce) => {
     const startTodo = makeTodo({
       id: "t-switch-thread",
       title: "Old thread card",
       action: { type: "start_thread", prompt: "Run" },
     });
-    const harness = await createTodoHarness({ initialTodos: [startTodo] });
+    const harness = await createTodoHarness({ initialTodos: [startTodo], failTodoRetirementOnce });
 
     // Concurrent status render + todo navigator sync must keep BOTH surfaces persisted.
     await Promise.all([

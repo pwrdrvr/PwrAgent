@@ -1,4 +1,5 @@
 {
+  "messaging-review-todo-immediate-start": {"commits": 3, "note": "Admit and claim one review, then release the reservation and complete the to-do in one transaction.", "observedWalBytes": 70040, "rowsChanged": 4, "statements": 4},
   "messaging-review-todo-admission": {"commits": 3, "note": "One operator dispatch creates, claims and queues the scheduled review. The source to-do resolves only when the review starts.", "observedWalBytes": 61800, "rowsChanged": 3, "statements": 3},
   "factory-launch-verifier-pause": {"commits": 1, "note": "Retire a verifier after the base changes at a scoped Commit pause. A repeated wake is read-only.", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
   "factory-launch-branches-stop": {"commits": 26, "note": "One failed verification and one exhausted two-round review on two linked branches.", "observedWalBytes": 193704, "rowsChanged": 40, "statements": 40},

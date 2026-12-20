@@ -214,6 +214,7 @@ type TodoNavigatorSyncOptions = {
   event?: MessagingInboundEvent;
   finishedReviewPickerId?: string;
 };
+type TodoReviewRestore = "restored" | "superseded" | "unavailable";
 
 export class MessagingTodoWorkflow {
   private readonly renderLock = new PerKeyAsyncLock();
@@ -450,7 +451,7 @@ export class MessagingTodoWorkflow {
       this.recentCompletedByBindingId.delete(latest.id);
       this.launchesByBindingId.delete(latest.id);
       const retired = latest.todoSurface || latest.pinnedTodoSurface
-        ? await this.retireBindingTodoUnlocked(latest, event)
+        ? await this.retireBindingTodoUnlocked(latest, event, undefined, { finalRetirement: true })
         : latest;
       await this.flushPendingUnpinsUnlocked(retired, event);
       this.pendingUnpinsByBindingId.delete(latest.id);
@@ -557,8 +558,8 @@ export class MessagingTodoWorkflow {
   private async syncBindingNavigator(
     binding: MessagingBindingRecord,
     options: TodoNavigatorSyncOptions,
-  ): Promise<void> {
-    await this.renderLock.run(binding.id, async () => {
+  ): Promise<TodoReviewRestore | undefined> {
+    return await this.renderLock.run(binding.id, async () => {
       const currentBinding = await this.context.store.getBinding(binding.id);
       if (!currentBinding || currentBinding.revokedAt) {
         await this.clearActivePendingIntent(binding.id);
@@ -571,10 +572,10 @@ export class MessagingTodoWorkflow {
       if (options.finishedReviewPickerId) {
         // A replacement picker can finish rendering while cleanup waits here.
         const state = this.getNavigatorState(binding.id);
-        if (state.activePendingIntentId && state.activePendingIntentId !== options.finishedReviewPickerId) return;
-        if (state.activePendingIntentId === options.finishedReviewPickerId) {
-          this.stateByBindingId.set(binding.id, { ...state, activePendingIntentId: undefined, activeSubmode: undefined });
-        }
+        if (state.activePendingIntentId && state.activePendingIntentId !== options.finishedReviewPickerId) return "superseded";
+        this.stateByBindingId.set(binding.id, {
+          ...state, activePendingIntentId: undefined, activeSubmode: undefined, lastRenderedFingerprint: undefined,
+        });
       }
       await this.flushPendingUnpinsUnlocked(currentBinding, options.event);
       let todos: ThreadTodo[];
@@ -607,14 +608,15 @@ export class MessagingTodoWorkflow {
         }
         if (currentBinding.todoSurface || currentBinding.pinnedTodoSurface) {
           const startingText = this.buildActiveStartingRetirementText(starting);
-          await this.retireBindingTodoUnlocked(
+          const retired = await this.retireBindingTodoUnlocked(
             currentBinding,
             options.event,
             startingText,
             startingText ? { startingMode: true, fallbackOnEditFailure: false } : undefined,
           );
+          if (options.finishedReviewPickerId && (retired.todoSurface || retired.pinnedTodoSurface)) return "unavailable";
         }
-        return;
+        return "restored";
       }
 
       const previousState = this.getNavigatorState(currentBinding.id);
@@ -655,6 +657,7 @@ export class MessagingTodoWorkflow {
         state: nextState,
         automatic: options.automatic,
       });
+      return this.getNavigatorState(currentBinding.id).lastRenderedFingerprint ? "restored" : "unavailable";
     });
   }
 
@@ -1990,8 +1993,8 @@ export class MessagingTodoWorkflow {
     binding: MessagingBindingRecord,
     event: MessagingInboundEvent,
     pendingIntentId: string,
-  ): Promise<void> {
-    await this.safeSyncBindingNavigator(binding, { automatic: false, event, finishedReviewPickerId: pendingIntentId });
+  ): Promise<TodoReviewRestore> {
+    return await this.safeSyncBindingNavigator(binding, { automatic: false, event, finishedReviewPickerId: pendingIntentId }) ?? "unavailable";
   }
 
   private async executeSimpleDispatch(
@@ -2527,7 +2530,7 @@ export class MessagingTodoWorkflow {
       return latestBinding;
     }
     const currentBinding = latestBinding ?? binding;
-    if (!result.surface) {
+    if (!result.surface || result.outcome === "failed" || result.outcome === "discarded") {
       return currentBinding;
     }
 
@@ -2581,7 +2584,7 @@ export class MessagingTodoWorkflow {
     binding: MessagingBindingRecord,
     event?: MessagingInboundEvent,
     retiredText?: string,
-    options?: { startingMode?: boolean; fallbackOnEditFailure?: boolean },
+    options?: { startingMode?: boolean; fallbackOnEditFailure?: boolean; finalRetirement?: boolean },
   ): Promise<MessagingBindingRecord> {
     await this.clearActivePendingIntent(binding.id);
     const ownedTodoSurface = binding.todoSurface;
@@ -2649,7 +2652,7 @@ export class MessagingTodoWorkflow {
           binding,
           event,
         );
-        if (!retiredText && result.failureReason !== "target_not_found"
+        if (!options?.finalRetirement && !retiredText && result.failureReason !== "target_not_found"
           && (result.outcome === "failed" || result.outcome === "discarded")) return binding;
       } catch (error) {
         this.context.logger.debug?.("messaging todo retirement update failed", {
@@ -2658,7 +2661,7 @@ export class MessagingTodoWorkflow {
           threadId: binding.threadId,
         });
         // Keep the owned surface so a later Refresh can strip its markup.
-        if (!retiredText) return binding;
+        if (!options?.finalRetirement && !retiredText) return binding;
       }
     }
 
@@ -2984,9 +2987,9 @@ export class MessagingTodoWorkflow {
   private async safeSyncBindingNavigator(
     binding: MessagingBindingRecord,
     options: TodoNavigatorSyncOptions,
-  ): Promise<void> {
+  ): Promise<TodoReviewRestore | undefined> {
     try {
-      await this.syncBindingNavigator(binding, options);
+      return await this.syncBindingNavigator(binding, options);
     } catch (error) {
       this.context.logger.debug?.("messaging todo navigator sync failed", {
         bindingId: binding.id,

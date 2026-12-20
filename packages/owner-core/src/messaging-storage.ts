@@ -176,6 +176,11 @@ export interface MessagingStorage<Records extends MessagingStorageRecords> {
     pendingIntent: Records["pendingIntent"],
   ): Promise<Records["pendingIntent"]>;
 
+  updatePendingIntentIfActive(
+    pendingIntent: Records["pendingIntent"],
+    now: number,
+  ): Promise<Records["pendingIntent"] | undefined>;
+
   getPendingIntent(
     id: string,
     options?: { now?: number },
@@ -334,6 +339,7 @@ export type MessagingStoreLike<Records extends MessagingStorageRecords> = Pick<
   | "upsertTopicCleanupProposal"
   | "getTopicCleanupProposal"
   | "upsertPendingIntent"
+  | "updatePendingIntentIfActive"
   | "getPendingIntent"
   | "findActivePendingIntentForChannel"
   | "findActivePendingIntentsForChannel"

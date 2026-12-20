@@ -194,6 +194,7 @@ export interface ScheduledThreadActionStorage {
     turnId: string | undefined,
     now: number,
     ownerId?: string,
+    completeSource?: () => void,
   ): ScheduledThreadAction | undefined;
   markHeld(
     id: string,

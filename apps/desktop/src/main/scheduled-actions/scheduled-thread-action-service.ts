@@ -496,7 +496,7 @@ export class ScheduledThreadActionService {
     }
     const reviewTodo = request.origin === "messaging" && request.kind === "review" ? request.review?.todo : undefined;
     const validateTodo = this.options.validateMessagingReviewTodo;
-    if (reviewTodo && (!validateTodo || typeof reviewTodo.id !== "string" || !reviewTodo.id)) {
+    if (reviewTodo && (!validateTodo || !this.options.resolveStartedReviewTodo || typeof reviewTodo.id !== "string" || !reviewTodo.id)) {
       throw new Error("The owner could not validate this review to-do.");
     }
     if (reviewTodo && request.review?.runMode === "claude-code-review" && !request.review.messagingSource) {
@@ -803,10 +803,9 @@ export class ScheduledThreadActionService {
           fastMode: action.review.fastMode,
         }, true);
         const updated = response.status === "started"
-          ? this.options.store.markStarted(
-              action.id,
+          ? this.markReviewStarted(
+              action,
               response.response.turnId,
-              this.now(),
               this.ownerId,
             )
           : this.options.store.markQueued(
@@ -1125,12 +1124,11 @@ export class ScheduledThreadActionService {
     if (!action || action.kind !== "review") return;
     let updated: ScheduledThreadAction | undefined;
     if (params.status === "started") {
-      updated = this.options.store.markStarted(
-        action.id,
+      updated = this.markReviewStarted(
+        action,
         typeof params.reviewTurnId === "string"
           ? params.reviewTurnId
           : undefined,
-        this.now(),
       );
     } else if (params.status === "failed") {
       updated = this.options.store.markFailed(
@@ -1153,7 +1151,7 @@ export class ScheduledThreadActionService {
     action: ScheduledThreadAction,
   ): Promise<void> {
     if (action.status === "started") {
-      if (action.kind === "review" && action.review?.todo) {
+      if (action.kind === "review" && action.origin !== "messaging" && action.review?.todo) {
         try {
           this.options.resolveStartedReviewTodo?.({
             id: action.review.todo.id,
@@ -1180,6 +1178,23 @@ export class ScheduledThreadActionService {
         threadId: action.threadId,
       });
     }
+  }
+
+  private markReviewStarted(
+    action: ScheduledThreadAction,
+    turnId: string | undefined,
+    ownerId?: string,
+  ): ScheduledThreadAction | undefined {
+    const todo = action.origin === "messaging" ? action.review?.todo : undefined;
+    // Release the admission reservation and resolve its source card in one
+    // owner transaction. A subsequent open card is then an explicit reopen.
+    return this.options.store.markStarted(action.id, turnId, this.now(), ownerId, todo
+      ? () => this.options.resolveStartedReviewTodo?.({
+          id: todo.id, backend: action.backend, threadId: action.threadId,
+          // Admission checked the checklist before reserving this attempt.
+          allowOpenItems: true,
+        })
+      : undefined);
   }
 
   private async publish(action: ScheduledThreadAction): Promise<void> {

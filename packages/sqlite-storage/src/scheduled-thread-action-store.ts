@@ -193,7 +193,7 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     return this.stateDb.raw.transaction(() => {
       validateTodo();
       const last = latestAttempt.get(prefix, `${prefix}~`) as Pick<ScheduledThreadActionRow, "action_id" | "status"> | undefined;
-      if (last && last.status !== "failed" && last.status !== "cancelled") {
+      if (last && last.status !== "failed" && last.status !== "cancelled" && last.status !== "started") {
         throw new Error("A review is already admitted for this to-do.");
       }
       const attempt = last ? Number(last.action_id.slice(prefix.length).split(":", 1)[0]) + 1 : 1;
@@ -977,14 +977,21 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     turnId: string | undefined,
     now: number,
     ownerId?: string,
+    completeSource?: () => void,
   ): ScheduledThreadAction | undefined {
-    return this.transition(
+    const transition = () => this.transition(
       id,
       ["dispatching", "queued"],
       { status: "started", turnId, errorMessage: undefined },
       now,
       { clearClaim: true, expectedOwner: ownerId },
     );
+    if (!completeSource) return transition();
+    return this.stateDb.raw.transaction(() => {
+      const started = transition();
+      if (started) completeSource();
+      return started;
+    }).immediate();
   }
 
   markHeld(
