@@ -12,8 +12,10 @@ const projectKey = "directory:/fixture";
 const base = "a".repeat(40);
 const head = "b".repeat(40);
 
-function fixture(scheduler?: fc.Scheduler) {
-  const state = { head, base, writes: 0, skills: [...FACTORY_PR_LATE_SKILLS] as string[], markdown: undefined as string | undefined };
+function fixture(step: (boundary?: "head" | "save") => Promise<void> = async () => {}) {
+  const state = {
+    head, base, commits: [] as string[], skills: [...FACTORY_PR_LATE_SKILLS] as string[], markdown: undefined as string | undefined,
+  };
   const env: FactorySetupEnvironment = {
     owner: { instanceId: "local", label: "Fixture" }, ownership: { complete: true, warnings: [] },
     localThreadRefs: ["excluded", "included"], localOnly: false, repositoryKey: "github.com/org/repo",
@@ -30,7 +32,6 @@ function fixture(scheduler?: fc.Scheduler) {
       } },
     },
   };
-  const step = async () => { if (scheduler) await scheduler.schedule(Promise.resolve()); };
   const ports: FactoryReconciliationPorts = {
     async readRegisteredPolicy() {
       await step();
@@ -43,11 +44,13 @@ function fixture(scheduler?: fc.Scheduler) {
     },
     async environment() { await step(); return env; },
     async skills() { await step(); return state.skills; },
-    async head() { await step(); return state.head; },
+    async head() { await step("head"); return state.head; },
     async save(write) {
-      await step();
-      if (write.revision !== factorySettingsRevision(env.config, projectKey)) throw new Error("stale");
-      state.writes++;
+      await step("save");
+      const current = factorySettingsRevision(env.config, projectKey);
+      if (write.revision !== current) throw new Error("stale");
+      state.commits.push(current);
+      if (write.grants.includes("track_project")) env.config.tracking = { [projectKey]: true };
     },
   };
   return { state, env, ports, engine: createFactorySetupReconciler(ports) };
@@ -87,7 +90,7 @@ it.each(["head", "base", "project", "owner", "settings", "account", "policy", "s
       case "skills": state.skills.pop(); break;
     }
     expect((await engine.apply(plan, plan.requiredGrants)).status).toBe("stale");
-    expect(state.writes).toBe(0);
+    expect(state.commits).toEqual([]);
   },
 );
 
@@ -101,7 +104,7 @@ it("never uses machine scope, caller-edited settings, expired approvals or parti
   env.ownership.complete = false;
   const blocked = await engine.plan(projectKey);
   expect((await engine.apply(blocked, blocked.requiredGrants)).status).toBe("partial");
-  expect(state.writes).toBe(0);
+  expect(state.commits).toEqual([]);
 });
 
 it("a moved HEAD during operator revalidation cannot authorize a write", async () => {
@@ -109,26 +112,56 @@ it("a moved HEAD during operator revalidation cannot authorize a write", async (
   const plan = await engine.plan(projectKey);
   const result = await engine.apply(plan, plan.requiredGrants, async () => { state.head = "c".repeat(40); });
   expect(result.status).toBe("stale");
-  expect(state.writes).toBe(0);
+  expect(state.commits).toEqual([]);
 });
 
-it("rejects overlapping edits at the guarded save and never reports unverified success", async () => {
-  await fc.assert(fc.asyncProperty(fc.scheduler(), async (scheduler) => {
-    const { state, env, ports } = fixture(scheduler);
-    const { engine } = fixture();
-    const plan = await engine.plan(projectKey);
-    const subject = createFactorySetupReconciler(ports);
-    const apply = subject.apply(plan, plan.requiredGrants);
-    const edit = scheduler.schedule(Promise.resolve()).then(() => {
-      env.config.tracking = { [projectKey]: true };
-    });
+async function overlap(order: "head" | "save" | "after" | fc.Scheduler) {
+  const scheduler = typeof order === "string" ? undefined : order;
+  let applying = false;
+  let editFirst: boolean | undefined;
+  const { engine, state, env } = fixture(async (boundary) => {
+    if (!applying) return;
+    if (scheduler) await scheduler.schedule(Promise.resolve());
+    if (boundary === order && editFirst === undefined) edit();
+  });
+  // Only tracking needs approval. A concurrent import preference changes the
+  // same revision without satisfying or undoing the proposed grant.
+  env.config.projectPolicies = { [projectKey]: { autopilotMode: "semi_auto" } };
+  const assignment = env.config.workflowLibrary!.assignments[projectKey]!;
+  assignment.workflowId = "pr-late";
+  assignment.openPrAuthority = "auto_ready";
+  assignment.automation = {
+    ...assignment.automation!, mode: "live", repairAuthority: "auto_push", mergeAuthority: "observe",
+  };
+  function edit() {
+    editFirst = state.commits.length === 0;
+    env.config.projectPolicies = { [projectKey]: { autopilotMode: "semi_auto", prImport: "mine" } };
+  }
+
+  const approvedRevision = factorySettingsRevision(env.config, projectKey);
+  const plan = await engine.plan(projectKey);
+  expect(plan.requiredGrants).toEqual(["track_project"]);
+  applying = true;
+  const apply = engine.apply(plan, plan.requiredGrants);
+  if (scheduler) {
     let done = false;
-    const work = Promise.all([apply, edit]).finally(() => { done = true; });
+    const work = Promise.all([apply, scheduler.schedule(Promise.resolve()).then(edit)]).finally(() => { done = true; });
     await drainSchedulerUntil(scheduler, () => done);
-    const [result] = await work;
-    expect(result.status).not.toBe("applied");
-    expect(state.writes).toBeLessThanOrEqual(1);
-  }), { numRuns: dstRunCount(12) });
+    await work;
+  }
+  const result = await apply;
+  if (order === "after") edit();
+  if (!scheduler) expect(editFirst).toBe(order !== "after");
+  expect(state.commits).toEqual(editFirst ? [] : [approvedRevision]);
+  expect(result.status).toBe(editFirst ? "stale" : "applied");
+  expect(result.readback).toContainEqual({ setting: "tracked", value: !editFirst });
+  expect(env.config.projectPolicies?.[projectKey]?.prImport).toBe("mine");
+}
+
+it.each(["head", "save", "after"] as const)("guards commits when a concurrent edit lands at %s", overlap);
+
+it("rejects overlapping edits at the guarded save", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), overlap), { numRuns: dstRunCount(12) });
 });
 
 it("does not expand live publication or repair on the previous route when Jev is declined", async () => {
@@ -194,7 +227,7 @@ it("keeps the actual save behind the last authority check even if discovery succ
   await expect(engine.apply(plan, plan.requiredGrants, async () => {
     if (++validations === 2) throw new Error("lease changed");
   })).rejects.toThrow("lease changed");
-  expect(state.writes).toBe(0);
+  expect(state.commits).toEqual([]);
 });
 
 it("reports failed saves using the actual state without leaking private errors", async () => {

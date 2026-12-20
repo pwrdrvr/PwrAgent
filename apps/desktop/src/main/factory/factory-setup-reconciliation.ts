@@ -214,8 +214,10 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
     if (key !== "directory:" + project.directory) throw new Error("The registered project changed.");
     const skills = await ports.skills(key).catch((): string[] => []);
     const env = await ports.environment(key, project.origin);
-    const snapshot = projectSetupSnapshot(key, env, project);
     const head = await ports.head(project.directory);
+    // The proposal snapshot and the guarded write revision must observe the
+    // same settings, even if an operator edits them while Git resolves HEAD.
+    const snapshot = projectSetupSnapshot(key, env, project);
     return describe(snapshot, project, env, FACTORY_PR_LATE_SKILLS.filter((name) => skills.includes(name)), head);
   }
 
