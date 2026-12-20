@@ -47,10 +47,13 @@ export class SetupProposalStore implements SetupStore {
   }
 
   list() {
-    const rows = this.db.raw.prepare(`SELECT payload FROM setup_proposals
-      WHERE status IN ('pending','blocked','applying') OR rowid IN
-        (SELECT rowid FROM setup_proposals ORDER BY created DESC LIMIT 100)
-      ORDER BY created DESC, rowid DESC`).pluck().all() as string[];
+    // An OR with the time window scans closed history. Collect just the
+    // open ids and the newest ids, then read their payloads by primary key.
+    const rows = this.db.raw.prepare(`SELECT payload FROM setup_proposals WHERE rowid IN (
+        SELECT rowid FROM setup_proposals INDEXED BY setup_open WHERE status IN ('pending','blocked','applying')
+        UNION ALL
+        SELECT rowid FROM (SELECT rowid FROM setup_proposals ORDER BY created DESC, rowid DESC LIMIT 100)
+      ) ORDER BY created DESC, rowid DESC`).pluck().all() as string[];
     return rows.map(row => JSON.parse(row) as SetupRecord);
   }
 

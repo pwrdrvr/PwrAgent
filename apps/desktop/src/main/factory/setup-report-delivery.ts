@@ -31,12 +31,7 @@ export function setupReportDelivery(
 
   function deliver(local: Owner, report: Report): Promise<void> {
     const { operation, origin } = report;
-    if (report.dispatch) {
-      // The exclusive owner changed after crossing the external boundary.
-      // A missing acknowledgement is not evidence that the provider refused.
-      if (report.dispatch !== dispatch) settle(local, report, "uncertain");
-      return Promise.resolve();
-    }
+    if (report.dispatch) return Promise.resolve();
     const pending = delivering.get(operation);
     if (pending) return pending;
     if (registry.hasQueuedTurn({ ...origin, queueEntryId: operation })) return Promise.resolve();
@@ -70,7 +65,21 @@ export function setupReportDelivery(
       }
       recovered = key;
       try {
-        for (const report of store.reports(local)) {
+        const pending = store.reports(local);
+        // Finish the previous owner's claims before yielding. A second
+        // window must not see a half-reconciled set of acknowledgements.
+        let dirty = false;
+        try {
+          for (const report of pending) {
+            if (report.dispatch && report.dispatch !== dispatch && store.settleReport(local, report, "uncertain")) {
+              dirty = true;
+            }
+          }
+        } finally {
+          if (dirty) changed();
+        }
+        for (const report of pending) {
+          if (report.dispatch) continue;
           const current = owner();
           if (current?.machineId !== local.machineId || current.instanceId !== local.instanceId) {
             recovered = undefined;

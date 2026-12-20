@@ -107,10 +107,14 @@ it("fences replay by operation, owner and origin even outside the card window, w
     const terminal = store.get(p.id)!;
     for (let i = 1; i <= 101; i++) {
       expect(store.write({ ...terminal, sequence: 1, proposal: {
-        ...terminal.proposal, id: "recent-" + i, createdAt: p.createdAt + i,
+        ...terminal.proposal, id: "recent-" + i, createdAt: p.createdAt + 1,
       } })).toBe(true);
     }
-    expect(store.list().some(r => r.proposal.id === p.id)).toBe(false);
+    // Timestamps can coincide after an operator batch. The newest 100
+    // terminal receipts must be selected in the same order they are shown.
+    expect(store.list().map(row => row.proposal.id)).toEqual(
+      Array.from({ length: 100 }, (_, i) => "recent-" + (101 - i)),
+    );
     const wake = vi.spyOn(registry, "deliverOwnerWakeup").mockResolvedValue(undefined);
     const service = desktopSetupProposals(registry, store, new SqliteOverlayStore(db), f.ports, () => local);
     await service.operator.list();
@@ -138,6 +142,36 @@ it("fences replay by operation, owner and origin even outside the card window, w
     await registry.close();
     db.close();
     vi.unstubAllEnvs();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("refreshes once when reconciling a batch of interrupted report acknowledgements", async () => {
+  const { dbPath, tempDir } = createTempStateDb("setup-reports-");
+  const db = StateDb.open(dbPath);
+  const store = new SetupProposalStore(db);
+  const overlay = new SqliteOverlayStore(db);
+  const registry = createDesktopBackendRegistry({
+    codexClient: new MockBackendClient({ threads: [] }), overlayStore: overlay, threadTitleGenerationService: null,
+  });
+  const local = { instanceId: "local", machineId: "machine" };
+  const f = fixture(store);
+  try {
+    for (const turnId of ["one", "two", "three"]) {
+      const p = await f.requester.request({ ...caller, turnId }, project);
+      await f.operator.decide({ action: "deny", id: p.id, version: p.version });
+      expect(store.claimReport(local, "setup:" + p.id + ":1", "previous")).toBe(true);
+    }
+    const service = desktopSetupProposals(registry, store, overlay, f.ports, () => local);
+    const changed = vi.fn();
+    service.operator.subscribe(changed);
+    const results = await Promise.all([service.operator.list(), service.operator.list()]);
+    for (const rows of results) expect(rows.map(r => r.deliveryUncertain)).toEqual([true, true, true]);
+    expect(changed).toHaveBeenCalledOnce();
+    expect(store.reports(local)).toEqual([]);
+  } finally {
+    await registry.close();
+    db.close();
     removeTempStateDbDir(tempDir);
   }
 });
