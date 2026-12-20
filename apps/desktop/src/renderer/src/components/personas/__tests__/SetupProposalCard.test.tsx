@@ -208,13 +208,14 @@ it("maps remaining grants to failed settings and keeps unapproved gaps out of th
   expect(actual).toHaveTextContent("WasEffective now");
   expect(actual).toHaveTextContent("Not applied · Denied by policy");
   expect(actual).not.toHaveTextContent("No route");
-  expect(screen.getByText("No route")).toBeVisible();
+  expect(screen.getByText("decisionModel · No route")).toBeVisible();
+  expect(screen.getByText("decisionModel · Jev account unavailable")).toBeVisible();
   expect(screen.getByText("Propose remaining changes")).toBeEnabled();
   expect(screen.queryByText("Proposed")).toBeNull();
   view.rerender(<SetupProposalCard proposal={{ ...partial, approvedGrants: ["track_project"] }} busy={false} decide={vi.fn()} />);
-  expect(screen.getByRole("status")).toHaveTextContent("Applied");
+  expect(screen.getByRole("status")).toHaveTextContent(/^Applied$/);
   expect(actual).not.toHaveTextContent("Not applied");
-  expect(screen.getByText("Denied by policy")).toBeVisible();
+  expect(screen.getByText("openPrAuthority, publish · Denied by policy")).toBeVisible();
 });
 
 it("shows project and machine scope and only offers refresh after expiry", () => {

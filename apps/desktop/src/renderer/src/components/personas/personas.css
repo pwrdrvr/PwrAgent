@@ -75,7 +75,7 @@
   gap: 4px;
 }
 
-.persona-form .settings-nav__group-label {
+.persona-card .settings-nav__group-label {
   margin-inline: 0;
 }
 
@@ -122,10 +122,11 @@
   max-height: calc(40vh - 12px);
   box-sizing: border-box;
   width: auto;
-  border-inline-start: 3px solid var(--accent);
+  border-inline-start: 3px solid var(--proposal-tone, var(--accent));
 }
 
 .persona-body {
+  container-type: scroll-state;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 6px;
@@ -169,19 +170,19 @@
 }
 
 .persona-card:is([data-status="denied"], [data-status="expired"]) {
-  border-inline-start-color: var(--text-muted);
+  --proposal-tone: var(--text-muted);
 }
 
 .persona-card:is([data-status="partial"], [data-status="blocked"], [data-status="stale"]) {
-  border-inline-start-color: var(--status-warning);
+  --proposal-tone: var(--status-warning);
 }
 
 .persona-card[data-status="failed"] {
-  border-inline-start-color: var(--danger-text);
+  --proposal-tone: var(--danger-text);
 }
 
 .persona-card[data-status="applied"] {
-  border-inline-start-color: var(--status-ok);
+  --proposal-tone: var(--status-ok);
 }
 
 .persona-diff {
@@ -265,10 +266,68 @@
 
 .persona-card.transcript-request > header [role="status"] {
   flex: none;
+  color: var(--proposal-tone, var(--text-secondary));
+  font-size: 12px;
+  font-weight: 600;
   max-width: 42%;
   margin-inline-start: auto;
 }
 
 .persona-diff + .persona-fact {
   margin-top: 8px;
+}
+
+.persona-card.transcript-request > header strong {
+  flex: 1;
+  min-width: 0;
+}
+
+.persona-actions button[aria-pressed="true"] {
+  background: var(--bg-row-active);
+  border-color: var(--accent-border);
+}
+
+/* The fade is ink overflow, like the composer band. It must not extend the scroll range. */
+@container scroll-state(scrollable: bottom) {
+  .persona-body::after {
+    content: "";
+    position: sticky;
+    bottom: 0;
+    height: 0;
+    margin-top: -6px;
+    pointer-events: none;
+    border-image: linear-gradient(to top, var(--bg-panel), transparent) 0 fill / 0 / 20px 0 0;
+  }
+}
+
+.persona-diff > code {
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.persona-diff > code > span {
+  white-space: normal;
+}
+
+@container (width < 320px) {
+  .persona-diff {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .persona-diff.persona-head,
+  .persona-diff:not(.persona-head)::after {
+    display: none;
+  }
+
+  .persona-diff code:last-child {
+    grid-column: 1;
+    grid-row: auto;
+  }
+
+  .persona-diff > code::before {
+    display: block;
+    content: attr(data-column);
+    color: var(--text-secondary);
+    font: 12px var(--font-sans);
+  }
 }

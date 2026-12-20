@@ -58,16 +58,26 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
   const changes = new Map(plan.changes.map((change) => [change.setting, change]));
   const failures = new Map<FactorySetupGrant, Set<string>>();
   const omissions = new Set<string>();
+  const settingsByGrant = new Map<FactorySetupGrant, string[]>();
+  for (const { grant, setting } of plan.changes) {
+    const names = settingsByGrant.get(grant) ?? [];
+    names.push(setting);
+    settingsByGrant.set(grant, names);
+  }
+  function omit(grant: FactorySetupGrant, reason: string) {
+    const names = settingsByGrant.get(grant);
+    omissions.add(names ? names.join(", ") + " · " + reason : reason);
+  }
   for (const entry of plan.prerequisites) {
-    if (actual || !plan.changes.some((change) => change.grant === entry.grant)) omissions.add(entry.reason);
+    if (actual || !settingsByGrant.has(entry.grant)) omit(entry.grant, entry.reason);
   }
   for (const { grant, reason } of remaining) {
     if (status === "failed") continue;
-    if (status === "partial" && approved.has(grant) && plan.changes.some((change) => change.grant === grant)) {
+    if (status === "partial" && approved.has(grant) && settingsByGrant.has(grant)) {
       const reasons = failures.get(grant) ?? new Set<string>();
       failures.set(grant, reasons.add(reason));
     } else {
-      omissions.add(reason);
+      omit(grant, reason);
     }
   }
   const failureMessage = proposal.reason || remaining.map(item => item.reason).join(" ") || "Unable to verify setup.";
@@ -86,7 +96,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
         <strong>Setup proposal · Configure PwrAgent on this machine</strong>
         {version > 1 && <span className="chip">v{version}</span>}
         <span className="persona-row" role="status">{status === "applying" && <span className="pending-spinner" />}
-          {displayStatus === "applied" && readback.length ? "Applied · read back" : labels[displayStatus]}
+          {labels[displayStatus]}
         </span>
       </header>
       <footer className="persona-actions">
@@ -99,7 +109,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
           {status === "stale" && <button className="button button--secondary" disabled={busy} onClick={deny}>Deny</button>}
           {pending && <>
             <button className="button button--primary" disabled={!canApprove} onClick={approve}>Approve</button>
-            <button className="button button--secondary" aria-expanded={expanded}
+            <button className="button button--secondary" aria-expanded={expanded} aria-pressed={expanded}
               onClick={() => setExpanded(!expanded)}>Review each</button>
             <button className="button button--secondary" disabled={busy} onClick={deny}>Deny</button>
             <input aria-label="Reason for denial" maxLength={512} placeholder="Reason (optional)"
@@ -150,8 +160,8 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
                 <code>{setting}</code>
                 {blocker && Array.from(blocker, (reason) => <span key={reason}>Blocked · {reason}</span>)}
               </label>
-              <code>{change ? valueText(change.before) : "—"}</code>
-              <code>{actual ? observed.has(setting) ? valueText(observed.get(setting)) : "—" : valueText(change?.after)}
+              <code data-column={actual ? "Was" : "Now"}>{change ? valueText(change.before) : "—"}</code>
+              <code data-column={actual ? "Effective now" : "Proposed"}>{actual ? observed.has(setting) ? valueText(observed.get(setting)) : "—" : valueText(change?.after)}
                 {failure && Array.from(failure, (message) => <span key={message}>Not applied · {message}</span>)}
               </code>
             </div>;

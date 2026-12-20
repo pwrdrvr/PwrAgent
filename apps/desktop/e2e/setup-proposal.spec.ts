@@ -129,6 +129,14 @@ test("review one grouped setup request and decline it in the origin without crea
       expect(await card.evaluate(el => [
         el, ...el.querySelectorAll<HTMLElement>(".persona-body, .persona-actions"),
       ].map(node => [node.className, node.scrollWidth - node.clientWidth]).filter(([, excess]) => Number(excess) > 1))).toEqual([]);
+      const values = card.locator(".persona-diff > code[data-column]");
+      await expect(values.first()).toHaveCSS("white-space", "pre");
+      await expect.poll(() => values.evaluateAll(nodes => {
+        const [before, after] = nodes.map(node => node.getBoundingClientRect());
+        return before.bottom <= after.top;
+      })).toBe(true);
+      await expect.poll(() => card.locator(".persona-body").evaluate(body =>
+        getComputedStyle(body, "::after").position)).toBe("sticky");
       // Keep the rail and size the viewport to give the proposal itself 560 CSS pixels.
       const width = await card.evaluate(el => innerWidth - el.getBoundingClientRect().width + 560);
       await app.window.setViewportSize({ width: Math.round(width), height: 2250 });
