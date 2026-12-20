@@ -169,7 +169,6 @@ function createRemoteFixtureApi(options?: {
   scheduler?: fc.Scheduler;
 }): {
   api: DesktopApi;
-  addThread: (thread: NavigationThreadSummary) => void;
 } {
   const listed = [...(options?.threads ?? [
     makeRemoteThread("thread-alpha", "Alpha design thread", 200),
@@ -177,7 +176,9 @@ function createRemoteFixtureApi(options?: {
   ])];
   const offPage = [...(options?.offPageThreads ?? [])];
   const schedule = <T,>(label: string, fn: () => Promise<T>): Promise<T> =>
-    options?.scheduler ? options.scheduler.scheduleFunction(fn)() : fn();
+    options?.scheduler
+      ? options.scheduler.schedule(Promise.resolve(), label).then(fn)
+      : fn();
 
   const base = navigationOwnerApiFixture({
     readPopulation: async () => ({
@@ -202,6 +203,12 @@ function createRemoteFixtureApi(options?: {
         workMode: request.workMode ?? "local",
       };
     },
+    archiveThread: async (request) => ({
+      backend: request.backend,
+      threadId: request.threadId,
+      archivedAt: 1_000,
+      cleanup: [],
+    }),
     readThread: async ({ backend = "codex", threadId }) => ({
       backend,
       threadId,
@@ -241,12 +248,7 @@ function createRemoteFixtureApi(options?: {
       }),
   };
 
-  return {
-    api,
-    addThread: (thread) => {
-      listed.unshift(thread);
-    },
-  };
+  return { api };
 }
 
 function assertTitleHoverAndSidebarSelectionAgree(view: ReturnType<typeof render>, expectedKey: string): void {
@@ -529,6 +531,80 @@ describe("Selection identity unity between loaded thread frame and sidebar list"
         { numRuns: 5 },
       );
     } finally {
+      restoreTarget();
+    }
+  });
+
+  it("advances selection epoch synchronously on functional updaters so queued refreshes cannot clobber archive fallbacks", async () => {
+    const restoreTarget = setRendererFederationTarget(M2_TARGET);
+    const offPage = makeRemoteThread("thread-offpage", "Off-page search hit", 50);
+    let releaseFirstRefresh!: () => void;
+    let notifyFirstRefreshHeld!: () => void;
+    const firstRefreshHeld = new Promise<void>((resolve) => {
+      notifyFirstRefreshHeld = resolve;
+    });
+    let holdNextPage = false;
+    const { api: baseApi } = createRemoteFixtureApi({ offPageThreads: [offPage] });
+    const api: DesktopApi = {
+      ...baseApi,
+      getNavigationQueryPage: async (request, consumer) => {
+        if (holdNextPage) {
+          holdNextPage = false;
+          notifyFirstRefreshHeld();
+          await new Promise<void>((resolve) => {
+            releaseFirstRefresh = resolve;
+          });
+        }
+        return baseApi.getNavigationQueryPage!(request, consumer);
+      },
+    };
+    let handle!: HarnessHandle;
+    const view = render(
+      <RemoteViewerHarness
+        desktopApi={api}
+        onHandle={(next) => {
+          handle = next;
+        }}
+      />,
+    );
+    try {
+      await waitFor(() => {
+        expect(handle.navigation.selectedThread?.id).toBe("thread-alpha");
+      });
+
+      const expectedAlphaKey = federatedThreadIdentityKey({
+        backend: "codex",
+        target: M2_TARGET,
+        threadId: "thread-alpha",
+      });
+
+      // Hold the first refresh in flight, queue showThread(offPage) behind it,
+      // then trigger a functional setSelectedItemKey (archiveThread) BEFORE React
+      // renders and release the held refresh in the same turn.
+      holdNextPage = true;
+      let refreshPromise!: Promise<void>;
+      let showPromise!: Promise<void>;
+      let archivePromise!: Promise<unknown>;
+      await act(async () => {
+        refreshPromise = handle.navigation.refresh();
+        await firstRefreshHeld;
+        showPromise = handle.navigation.showThread({
+          backend: "codex",
+          federationTarget: M2_TARGET,
+          threadId: "thread-offpage",
+        });
+        archivePromise = handle.navigation.archiveThread(offPage);
+        releaseFirstRefresh();
+        await Promise.all([refreshPromise, showPromise, archivePromise]);
+      });
+
+      await waitFor(() => {
+        expect(handle.navigation.selectedThreadKey).toBe(expectedAlphaKey);
+      });
+      expect(handle.navigation.selectedThread?.id).toBe("thread-alpha");
+      assertTitleHoverAndSidebarSelectionAgree(view, expectedAlphaKey);
+    } finally {
+      view.unmount();
       restoreTarget();
     }
   });

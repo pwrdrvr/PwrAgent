@@ -225,7 +225,10 @@ import {
   rebindWindowConfigStoreSubscriptions,
   stopWindowDiagnostics,
 } from "./window";
-import { primaryMainWindowWebContents } from "./primary-main-window";
+import {
+  primaryMainWindowWebContents,
+  registerPrimaryMainWindowThreadOpener,
+} from "./primary-main-window";
 import { isLocalMainWindowWebContents, subscribersForChannel } from "./window-channels";
 import { requestOpenMainView } from "./window-open-main-view";
 import { requestOpenNewThread } from "./window-open-new-thread";
@@ -1881,6 +1884,16 @@ export function bootstrapApp(): void {
       quitAppOnMainWindowClose(createMainWindow({
         onShown: markMainWindowBooted,
         initialSettings,
+        startupCpuProfiler,
+      }));
+    });
+    // Local thread requested from a remote viewer or auxiliary window with no
+    // local main window open: open one and navigate to the thread once ready.
+    registerPrimaryMainWindowThreadOpener((initialThread) => {
+      if (isWindowCreationBlocked()) return;
+      quitAppOnMainWindowClose(createMainWindow({
+        onShown: markMainWindowBooted,
+        initialThread,
         startupCpuProfiler,
       }));
     });

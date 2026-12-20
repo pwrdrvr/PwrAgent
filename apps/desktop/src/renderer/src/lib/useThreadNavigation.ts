@@ -3997,6 +3997,10 @@ export function useThreadNavigation(
     () => canonicalizeSelectionKey(rawSelectedItemKey),
     [canonicalizeSelectionKey, rawSelectedItemKey],
   );
+  // Tracks the latest pending canonical selection synchronously so functional
+  // updaters evaluate without deferring `selectionEpochRef` increments into
+  // React state updaters (which are async and double-invoked in StrictMode).
+  const pendingSelectedItemKeyRef = useRef<string | undefined>(selectedItemKey);
   const selectionEpochRef = useRef(0);
   const setSelectedItemKey = useCallback(
     (
@@ -4005,19 +4009,15 @@ export function useThreadNavigation(
         | undefined
         | ((current: string | undefined) => string | undefined),
     ): void => {
-      if (typeof next === "function") {
-        setRawSelectedItemKey((current) => {
-          const canonicalCurrent = canonicalizeSelectionKey(current);
-          const canonicalNext = canonicalizeSelectionKey(next(canonicalCurrent));
-          if (canonicalNext !== canonicalCurrent) {
-            selectionEpochRef.current += 1;
-          }
-          return canonicalNext;
-        });
-        return;
+      const canonicalCurrent = canonicalizeSelectionKey(pendingSelectedItemKeyRef.current);
+      const canonicalNext = canonicalizeSelectionKey(
+        typeof next === "function" ? next(canonicalCurrent) : next,
+      );
+      if (canonicalNext !== canonicalCurrent) {
+        pendingSelectedItemKeyRef.current = canonicalNext;
+        selectionEpochRef.current += 1;
       }
-      selectionEpochRef.current += 1;
-      setRawSelectedItemKey(canonicalizeSelectionKey(next));
+      setRawSelectedItemKey(canonicalNext);
     },
     [canonicalizeSelectionKey, setRawSelectedItemKey],
   );
