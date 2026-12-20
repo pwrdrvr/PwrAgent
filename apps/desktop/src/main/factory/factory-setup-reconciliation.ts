@@ -11,6 +11,7 @@ import {
 import type { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
 import { factorySettingsRevision, setupDigest } from "../settings/factory-project-automation";
 import { readFactoryProjectHead } from "./factory-branch-evidence";
+import { hasExplicitFactoryPolicy } from "./factory-local-authority";
 import { projectSetupSnapshot, type FactorySetupEnvironment, type FactorySetupOrigin } from "./factory-project-setup";
 
 type Project = ParsedFactoryPolicy & { directory: string; origin?: FactorySetupOrigin };
@@ -23,6 +24,7 @@ export interface FactoryReconciliationWrite {
   revision: string;
   decisionRevision?: string;
   grants: Grant[];
+  preserveTracking?: boolean;
 }
 
 export interface FactoryReconciliationPorts {
@@ -152,6 +154,10 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
   };
   return {
     plan, current, snapshot, decisionRevision, jev, revision: factorySettingsRevision(env.config, projectKey),
+    // An older project may have opted into tracking through standing merge
+    // alone. Revoking it must not also remove the project from Factory.
+    preserveTracking: current.tracked && env.config.tracking?.[projectKey] === undefined
+      && current.standingMergeAuthority && !hasExplicitFactoryPolicy({ ...localPolicy, standingMergeAuthority: false }),
     readback: Object.entries(observed).map(([setting, value]) => ({ setting, value })),
   };
 }
@@ -216,6 +222,7 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
       const route = grants.includes("route_jev");
       const write = {
         projectKey, grants, revision: before.revision,
+        preserveTracking: grants.includes("observe_merge") && before.preserveTracking,
         decisionRevision: route || grants.includes("semi_auto") ? before.decisionRevision : undefined,
         assignment: route ? { ...assignment, automation: { ...automation, models: { ...automation.models, decision: before.jev } } }
           : assignment,
@@ -254,8 +261,8 @@ export function createDesktopFactorySetupReconciler(service: ReturnType<typeof g
     environment: (key, origin) => service.readFactoryReconciliationEnvironment(key, origin),
     head: readFactoryProjectHead,
     skills: async (projectKey) => (await service.listFactoryProjectSkills({ projectKey })).skills.map((skill) => skill.name),
-    async save({ projectKey, assignment, revision, decisionRevision, grants }) {
-      await service.saveFactorySetupAssignment(projectKey, assignment, revision, undefined, decisionRevision, grants);
+    async save({ projectKey, assignment, revision, decisionRevision, grants, preserveTracking }) {
+      await service.saveFactorySetupAssignment(projectKey, assignment, revision, preserveTracking, decisionRevision, grants);
     },
   });
 }

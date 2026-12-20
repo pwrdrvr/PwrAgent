@@ -203,12 +203,11 @@ export function readFactoryWorkflowLibrary(factoryTable: Record<string, TomlValu
   return { workflows, snippets, assignments };
 }
 
-/** Edit one project's assignment against the file being saved, leaving other owners' rows intact. */
 // Operator proposals can approve a subset. Patch only its columns, in the same
 // guarded write as tracking and policy. Never reserialize overrides or snippets.
 function approvedProjectEdit(
   projectKey: string, before: FactoryProjectWorkflowAssignment | undefined,
-  grants: readonly FactorySetupGrant[], decision?: string,
+  grants: readonly FactorySetupGrant[], decision?: string, preserveTracking?: boolean,
 ): TomlEdit {
   const row: TomlRow = { project_key: projectKey };
   const remove: string[] = [];
@@ -217,7 +216,7 @@ function approvedProjectEdit(
       workflowId: before?.workflowId ?? BUILTIN_PR_EARLY_WORKFLOW_ID, automation: resolveFactoryProjectAutomation(),
     }));
   }
-  if (grants.includes("track_project")) row.tracked = true;
+  if (grants.includes("track_project") || preserveTracking) row.tracked = true;
   if (grants.includes("pr_late")) row.workflow = BUILTIN_PR_LATE_WORKFLOW_ID;
   if (grants.includes("open_ready_pr")) row.open_pr_authority = "auto_ready";
   if (grants.includes("repair_push")) row.repair_authority = "auto_push";
@@ -241,6 +240,7 @@ function approvedProjectEdit(
   };
 }
 
+/** Edit one project's assignment against the file being saved, leaving other owners' rows intact. */
 export function factoryProjectWorkflowEdits(
   factoryTable: Record<string, TomlValue> | undefined,
   projectKey: string,
@@ -250,7 +250,9 @@ export function factoryProjectWorkflowEdits(
 ): TomlEdit[] {
   const library = readFactoryWorkflowLibrary(factoryTable);
   const before = library.assignments[projectKey];
-  if (operatorGrants) return [approvedProjectEdit(projectKey, before, operatorGrants, assignment.automation?.models.decision)];
+  if (operatorGrants) {
+    return [approvedProjectEdit(projectKey, before, operatorGrants, assignment.automation?.models.decision, operatorTracking)];
+  }
   if (operatorTracking === undefined && raisesProjectAutomation(before, assignment)) {
     throw new Error("Only the local operator can raise Factory automation authority.");
   }
