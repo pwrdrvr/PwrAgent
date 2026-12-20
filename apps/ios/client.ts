@@ -5,6 +5,7 @@ import type { OpenReview, ReviewLink } from "./forge-links";
 import { messageArticle } from "./transcript";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, listControls, reducedMotion } from "./list-controls";
+import { DashboardSupervisor, RetrySchedule } from "./connection-supervisor";
 import { DashboardState, type Tab } from "./dashboard-state";
 import { gatewaySession, type GatewayWindow } from "./gateway";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
@@ -110,12 +111,12 @@ let computers: Computer[] = [];
 let lifetime = new AbortController();
 let detailLifetime = new AbortController();
 let signingIn: AbortSignal | undefined;
+let dashboardSupervisor: DashboardSupervisor | undefined;
 let rejoin: (() => void) | undefined;
 let detailReturnFocus: HTMLElement | undefined;
 let detailReturnKey: string | undefined;
 let detailAnimations: Animation[] = [];
 let pendingPop: ((restoreFocus: boolean, runAfterPop: boolean) => void) | undefined;
-let dashboardRefresh: (() => void) | undefined;
 let computersSheetSignature = "";
 
 type ActiveDashboard = {
@@ -279,7 +280,7 @@ function clearDetailControls() {
   back.textContent = "Back";
   back.hidden = true;
   back.onclick = null;
-  refresh.onclick = dashboardRefresh ?? null;
+  refresh.onclick = dashboardSupervisor?.recheck.run ?? null;
 }
 
 function pushView(name: string, previous: () => void, backLabel = "Back") {
@@ -387,7 +388,7 @@ function begin(name: string) {
   lifetime.abort();
   lifetime = new AbortController();
   activeDashboard = undefined;
-  dashboardRefresh = undefined;
+  dashboardSupervisor = undefined;
   detailReturnFocus = detailReturnKey = undefined;
   skipNextPopAnim = false;
   rejoin = undefined;
@@ -563,10 +564,11 @@ function openDashboard(returnTo?: ReviewReturn) {
   const owners: Owner[] = computers.map(host => ({
     host, state: "Connecting", ...dashboard.range(host), observations: new Map(),
   }));
+  const supervisor = dashboardSupervisor = new DashboardSupervisor(signal, owners);
   signal.addEventListener("abort", () => {
     for (const owner of owners) {
       clearTimeout(owner.expiry);
-      dashboard.detach(owner.host);
+      dashboard.detach(owner.host, supervisor.hiddenAt);
     }
   }, { once: true });
   // Arm all deadlines before queuing work. Four stalled reads must not
@@ -599,13 +601,8 @@ function openDashboard(returnTo?: ReviewReturn) {
   const all = () => owners.flatMap(owner => [...owner.items.values()]);
   rejoin = home;
   dock.hidden = false;
-  dashboardRefresh = () => {
-    for (const owner of owners) {
-      if (owner.viewer) void owner.load?.();
-      else owner.reconnect?.();
-    }
-  };
-  refresh.onclick = dashboardRefresh;
+  const recheck = supervisor.recheck;
+  refresh.onclick = recheck.run;
   status.onclick = () => {
     flushPendingPop(false, false);
     if (!document.body.classList.contains("compact") || !detailPane.hidden) return;
@@ -1218,13 +1215,9 @@ function openDashboard(returnTo?: ReviewReturn) {
     for (const item of owners) if (item.host.via === host.id) item.available?.();
     if (settingsOpen) render();
   };
-  const worker = async () => {
-    while (!signal.aborted && queue.length) {
-      const owner = queue.shift()!;
-      await watch(owner, signal, render, gateways.get(owner.host.via ?? ""), () => changed(owner.host));
-    }
-  };
-  for (let i = 0; i < Math.min(4, owners.length); i++) void worker();
+  for (const owner of queue) {
+    watch(owner, signal, render, gateways.get(owner.host.via ?? ""), () => changed(owner.host), supervisor);
+  }
 }
 
 // Measure at commit time so scrolling during a slow refresh wins. Use the
@@ -1401,9 +1394,10 @@ function armExpiry(owner: Owner, deadline: number | undefined, render: () => voi
   }, Math.max(0, deadline - Date.now()));
 }
 
-async function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: Owner | undefined, changedRoutes: () => void) {
+function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: Owner | undefined,
+  changedRoutes: () => void, supervisor: DashboardSupervisor) {
   const { host } = owner;
-  let failures = 0;
+  const schedule = new RetrySchedule();
   let preferBackup = false;
   const offered = () => !!gateway?.viewer?.offers?.some(o => o.id === host.id && o.key === host.key);
   activeRoutes.delete(host);
@@ -1449,6 +1443,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
         armExpiry(owner, dashboard.detach(host), render);
       } else purgeProjection();
       owner.state = state;
+      supervisor.recheck.settle(owner);
       socket?.close();
       changedRoutes();
       render();
@@ -1459,7 +1454,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
           owner.reconnect = undefined;
           owner.state = "Connecting";
           render();
-          void dial();
+          supervisor.enqueue(dial);
         };
         owner.reconnect = reconnect;
         preferBackup = !via && state === "Offline";
@@ -1467,10 +1462,10 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
           owner.available = () => { if (offered()) reconnect(); };
         }
         const alternate = via ? !!host.hostname : preferBackup && offered();
-        const delay = alternate && failures === 0 ? 0 : Math.min(30000, 2000 * 2 ** failures);
-        failures++;
-        if (host.hostname || offered()) {
-          retry = setTimeout(reconnect, delay);
+        const delay = schedule.failed(alternate);
+        const wake = supervisor.consumeWake(owner) && state === "Offline";
+        if (!document.hidden && (host.hostname || offered())) {
+          retry = setTimeout(reconnect, wake ? 0 : delay);
         }
       }
     }
@@ -1547,7 +1542,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
         owner.updated = owner.lastSeen = Date.now();
         clearTimeout(owner.expiry);
         dashboard.commit(host, owner);
-        failures = 0;
+        schedule.applied();
         loadFailures = 0;
       } catch (error) {
         if (signal.aborted || stopped) return;
@@ -1568,6 +1563,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
       } finally {
         if (!signal.aborted && !stopped) {
           owner.busy = appending = false;
+          if (!refreshRequested) supervisor.recheck.settle(owner);
           if (refreshRequested) {
             // The append has now committed or failed. Reload the resulting
             // depth once, including any invalidations received while busy.
@@ -1636,7 +1632,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
             render();
           },
           fail: error => offline(accessDenied(error) ? "Access removed" : "Offline"),
-          publish(view) {
+          publish(view, refreshing) {
             const name = safeName(view.name);
             if (name && ownerNames.get(host) !== name) {
               ownerNames.set(host, name);
@@ -1655,7 +1651,8 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
             owner.updated = owner.lastSeen = Date.now();
             clearTimeout(owner.expiry);
             dashboard.commit(host, owner);
-            failures = 0;
+            schedule.applied();
+            if (!refreshing) supervisor.recheck.settle(owner);
             render();
           },
         });
@@ -1674,7 +1671,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
       }
     } catch { offline(); }
   }
-  await dial();
+  supervisor.enqueue(dial);
 }
 
 function addOwner(gateway: Computer, offer: Offer, existing?: Computer) {
@@ -2624,6 +2621,8 @@ document.addEventListener("visibilitychange", () => {
   const signing = signingIn === lifetime.signal || signingIn === detailLifetime.signal;
   if (document.hidden && rejoin && !signing) {
     flushDrafts();
+    const current = lifetime;
+    if (detailPane.hidden && dashboardSupervisor?.hide(() => current.abort())) return;
     detailLifetime.abort();
     lifetime.abort();
     activeDashboard = undefined;
@@ -2635,8 +2634,9 @@ document.addEventListener("visibilitychange", () => {
     setBaseInert(false);
     receipt.replaceChildren();
     footer.hidden = true;
-  } else if (!document.hidden && (lifetime.signal.aborted || detailLifetime.signal.aborted)) {
-    rejoin?.();
+  } else if (!document.hidden) {
+    if (!lifetime.signal.aborted && dashboardSupervisor?.resume() === false) lifetime.abort();
+    if (lifetime.signal.aborted || detailLifetime.signal.aborted) rejoin?.();
   }
 });
 

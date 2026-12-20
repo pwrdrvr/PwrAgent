@@ -580,7 +580,21 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
               capturing = true;
               requestAnimationFrame(() => requestAnimationFrame(() => {
                 const proof = new RealSocket("${endpoint}/test/trusted");
-                proof.onclose = () => { window.trusted = true; capturing = false; };
+                proof.onclose = () => {
+                  const anchor = q("button.thread");
+                  const visibility = hidden => {
+                    Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+                    document.dispatchEvent(new Event("visibilitychange"));
+                  };
+                  visibility(true);
+                  visibility(false);
+                  delete document.hidden;
+                  window.dispatchEvent(new Event("online"));
+                  window.dispatchEvent(new Event("pwragent-network-change"));
+                  if (q("button.thread") !== anchor) return notify("error/wake-remount");
+                  window.trusted = true;
+                  capturing = false;
+                };
               }));
               return;
             }

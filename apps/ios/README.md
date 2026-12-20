@@ -119,11 +119,23 @@ a refresh before sending when the owner reports changes. Updates arrive at
 turn and item boundaries, without token streaming or background push. Paged
 replay returns message text. It omits terminal access, tools, attachments,
 workspace transfers, new threads, steering, approvals and remote routing.
-A phone can save 32 computers. Private inventories start up to four initial
-connections at once. Each owner allows up to 16 devices. Opening a thread
+A phone can save 32 computers. Initial dashboard connections and reconnects
+share four dial slots. Each owner allows up to 16 devices. Opening a thread
 pushes over the mounted dashboard while dashboard subscriptions stay live
-underneath. Backgrounding the app closes sessions. Closing a session drops
-its authority immediately. Retained rows expire after 90 seconds unless
+underneath. Backgrounding a detail view closes its sessions.
+
+A live single-gateway dashboard keeps its connection for a background
+absence shorter than five seconds. On return or a network path change,
+the phone tests the encrypted session with one outstanding PING. A missing
+PONG closes the session after three seconds. The first reconnect after a
+path change can run immediately. Other transient failures use exponential
+backoff with jitter, capped at 30 seconds. Ten seconds of stable service
+reset the delay. The supervisor never submits a reply. An explicit recheck
+bypasses the local delay and shares a pending result with repeated requests
+until the refreshed range is applied, the attempt fails or the view closes.
+
+Closing a session drops its authority immediately. Retained rows expire
+after 90 seconds unless
 revalidated by a fresh read or an authorized resume. A refusal, identity
 mismatch or loss of read permission removes affected rows immediately. A
 transport close alone can also mean revocation, so the phone treats retained
