@@ -20,7 +20,7 @@ it("shares an opaque resource identity across exporters without labeling metrics
 function traceFixture(rejectFirst = false) {
   let mono = 0;
   let metrics = 0;
-  const batches: { spanId: string; startTimeUnixNano: string; endTimeUnixNano: string }[][] = [];
+  const batches: { name: string; parentSpanId?: string; spanId: string; startTimeUnixNano: string; endTimeUnixNano: string }[][] = [];
   const exporter = new Pwf3OtlpExporter({
     endpoint,
     monotonicNow: () => mono,
@@ -155,4 +155,57 @@ it.each(["replacement", "restart"])("isolates an open RETURNING iterator across 
     next.stop();
     db.close();
   }
+});
+
+it("keeps a callback failure and rollback after 63 routine writes fill a refresh", async () => {
+  const db = openInMemoryStateDb();
+  const { exporter, batches } = traceFixture();
+  const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+  try {
+    db.raw.exec("CREATE TABLE sample (id INTEGER PRIMARY KEY)");
+    exporter.start();
+    const insert = db.raw.prepare("INSERT INTO sample VALUES (?)");
+    const transaction = db.raw.transaction(() => {
+      for (let i = 0; i < 63; i++) insert.run(i);
+      throw new Error("abort");
+    });
+    await exporter.refresh("threads.list", "demand", async () => {
+      // A handled failure still needs to trigger sampling of the successful root.
+      expect(transaction).toThrow("abort");
+    });
+    await exporter.flush();
+    const spans = batches[0] ?? [];
+    expect(spans.map(span => span.name)).toEqual(expect.arrayContaining([
+      "threads.list", "sqlite.begin", "sqlite.callback", "sqlite.rollback",
+    ]));
+    expect(spans).toHaveLength(65);
+    expect(spans.slice(1).every(span => span.parentSpanId === spans[0].spanId)).toBe(true);
+    const duration = exporter.buildMetricsPayload().resourceMetrics[0].scopeMetrics[0].metrics
+      .find(metric => metric.name === "pwragent.operation.duration");
+    if (!duration || !("histogram" in duration)) throw new Error("missing histogram");
+    expect(duration.histogram.dataPoints.find(point => point.attributes.some(attr =>
+      attr.key === "operation" && "stringValue" in attr.value && attr.value.stringValue === "sqlite.write",
+    ))?.count).toBe("63");
+  } finally {
+    random.mockRestore();
+    exporter.stop();
+    db.close();
+  }
+});
+
+it("keeps a nested slow commit ahead of routine writes when the export queue is nearly full", async () => {
+  const { exporter, batches } = traceFixture();
+  for (let i = 0; i < 509; i++) exporter.recordOperation("sqlite.checkpoint", 15, "ok");
+  await exporter.refresh("threads.list", "demand", async () => {
+    for (let i = 0; i < 100; i++) exporter.recordOperation("sqlite.write", 0.01, "ok");
+    await exporter.refresh("owner.navigation", "owner", async () => {
+      exporter.recordOperation("sqlite.commit", 25, "ok");
+    });
+  });
+  await exporter.flush();
+  expect(batches[0]).toHaveLength(512);
+  const [root, owner, commit] = batches[0].slice(-3);
+  expect([root.name, owner.name, commit.name]).toEqual(["threads.list", "owner.navigation", "sqlite.commit"]);
+  expect(owner.parentSpanId).toBe(root.spanId);
+  expect(commit.parentSpanId).toBe(owner.spanId);
 });

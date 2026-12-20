@@ -15,6 +15,8 @@ const DEFAULT_TIMEOUT_MS = 2_000;
 const MAX_BACKOFF_MS = 120_000;
 const MAX_METRIC_SERIES = 512;
 const MAX_PENDING_LOGS = 64;
+const MAX_REFRESH_SPANS = 65;
+const SLOW_OPERATION_MS = 10;
 let processInstanceId: string | undefined;
 const MAX_ATTRIBUTE_LENGTH = 128;
 
@@ -277,12 +279,28 @@ type Measurement = {
   endMs: number;
 };
 
-type RefreshContext = {
-  // Reserve the parent's slot before running children. Negative slots are over budget.
-  slot: number;
+type RefreshTrace = {
   pending: Array<{ parent: number; measurement?: Measurement }>;
+  writes: Array<{ parent: number; measurement: Measurement }>;
+};
+
+type RefreshContext = {
+  slot: number;
+  trace: RefreshTrace;
   closed: boolean;
 };
+
+// Only routine writes are expendable leaves. Keeping them separate lets us
+// reclaim a slot in constant time without renumbering any parent references.
+function reserveSpan(trace: RefreshTrace, parent: number): number {
+  if (trace.pending.length >= MAX_REFRESH_SPANS) return -1;
+  if (trace.pending.length + trace.writes.length >= MAX_REFRESH_SPANS) trace.writes.pop();
+  return trace.pending.push({ parent }) - 1;
+}
+
+function isRoutine(name: Operation, elapsedMs: number, result: Outcome): boolean {
+  return name !== "sqlite.rollback" && result === "ok" && elapsedMs < SLOW_OPERATION_MS;
+}
 
 function operationAttributes(name: Operation, result: Outcome, reason?: string) {
   return [kvString("operation", name), kvString("result", result),
@@ -401,9 +419,9 @@ export class Pwf3OtlpExporter {
     if (this.stopped) return load();
     const signal = this.stopController.signal;
     const parent = this.activeContext();
-    const pending = parent?.pending ?? [];
-    const slot = pending.length < 65 ? pending.push({ parent: parent?.slot ?? -1 }) - 1 : -1;
-    const context = { slot, pending, closed: false };
+    const trace = parent?.trace ?? { pending: [], writes: [] };
+    const slot = reserveSpan(trace, parent?.slot ?? -1);
+    const context = { slot, trace, closed: false };
     const start = performance.now();
     const reason = trigger && ["user", "scheduled", "post-turn", "demand", "refresh", "continuation",
       "rebaseline", "pins", "renderer", "owner", "remote"].includes(trigger) ? trigger : "other";
@@ -439,13 +457,16 @@ export class Pwf3OtlpExporter {
         const queued = typeof sentAt === "number" && sentAt <= end && sentAt >= end - 300_000;
         this.recordOperation(name, queued ? end - sentAt : elapsed, outcome, reason, context, end);
       }
-      if (!parent) pending.length = 0;
+      if (!parent) {
+        trace.pending.length = 0;
+        trace.writes.length = 0;
+      }
     }
   }
 
   private activeContext(): RefreshContext | undefined {
     const current = this.context.getStore();
-    return current && !current.closed && current.pending.length ? current : undefined;
+    return current && !current.closed && current.trace.pending.length ? current : undefined;
   }
 
   recordOperation(name: Operation, elapsedMs: number, result: Outcome, reason?: string,
@@ -457,31 +478,43 @@ export class Pwf3OtlpExporter {
     if (this.spans.length >= 512) return;
     const parent = current ? undefined : this.activeContext();
     if (parent) {
-      if (parent.pending.length < 65) {
-        parent.pending.push({ parent: parent.slot, measurement: { name, elapsedMs, result, reason, endMs } });
+      const { pending, writes } = parent.trace;
+      if ((name === "sqlite.write" || name === "sqlite.write.implicit") && isRoutine(name, elapsedMs, result)) {
+        if (pending.length + writes.length < MAX_REFRESH_SPANS) {
+          writes.push({ parent: parent.slot, measurement: { name, elapsedMs, result, reason, endMs } });
+        }
+      } else {
+        const slot = reserveSpan(parent.trace, parent.slot);
+        if (slot >= 0) pending[slot].measurement = { name, elapsedMs, result, reason, endMs };
       }
       return;
     }
     if (current) {
-      const reserved = current.pending[current.slot];
+      const reserved = current.trace.pending[current.slot];
       if (!reserved) return;
       reserved.measurement = { name, elapsedMs, result, reason, endMs };
       if (current.slot !== 0) return;
     }
     // Defer random IDs, timestamps and OTLP objects until the root sampling decision.
-    if (name !== "sqlite.rollback" && elapsedMs < 10 && result === "ok" && Math.random() >= 1 / 256
-      && !current?.pending.some(({ measurement: child }) => child && (child.result !== "ok" || child.elapsedMs >= 10))) return;
+    if (isRoutine(name, elapsedMs, result) && Math.random() >= 1 / 256
+      && !current?.trace.pending.some(({ measurement: child }) =>
+        child && !isRoutine(child.name, child.elapsedMs, child.result))) return;
     const traceId = randomBytes(16).toString("hex");
     if (!current) {
       this.appendSpan(traceId, { name, elapsedMs, result, reason, endMs });
       return;
     }
     const ids: string[] = [];
-    for (const [slot, child] of current.pending.entries()) {
+    for (const [slot, child] of current.trace.pending.entries()) {
       if (this.spans.length >= 512) break;
       // Detached work may still be running when this root finishes.
       if (!child.measurement || (slot > 0 && !ids[child.parent])) continue;
       ids[slot] = this.appendSpan(traceId, child.measurement, ids[child.parent]);
+    }
+    // Give outcomes priority even when the global queue has fewer slots left.
+    for (const write of current.trace.writes) {
+      if (this.spans.length >= 512) break;
+      if (ids[write.parent]) this.appendSpan(traceId, write.measurement, ids[write.parent]);
     }
   }
 
