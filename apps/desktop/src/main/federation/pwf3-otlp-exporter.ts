@@ -22,6 +22,26 @@ const RPC_DURATION_BOUNDS_MS = [
   1, 5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 15_000, 60_000,
 ] as const;
 
+// Keep the established RPC buckets. Local operations (especially SQLite)
+// frequently finish in microseconds, well below the first RPC boundary.
+const OPERATION_DURATION_BOUNDS_MS = [
+  0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, ...RPC_DURATION_BOUNDS_MS,
+] as const;
+
+// Count gauges with unit "1" translate to *_ratio in Prometheus. Describe
+// the counted object instead, and leave units out of duration names.
+const rendererSignals = {
+  commits: ["commits", "{commit}"],
+  paints: ["paints", "{paint}"],
+  long_tasks: ["long_tasks", "{task}"],
+  commit_ms: ["commit.duration", "ms"],
+  paint_ms: ["paint.duration", "ms"],
+  long_task_ms: ["long_task.duration", "ms"],
+  transcripts: ["transcripts", "{transcript}"],
+  items: ["items", "{item}"],
+  retained_bytes: ["retained_bytes", "By"],
+} as const satisfies Record<keyof RendererBatch, readonly [string, string]>;
+
 const log = getMainLogger("pwragent:federation-otlp");
 
 export type Pwf3OtlpConfig =
@@ -52,8 +72,7 @@ type OtlpSumDataPoint = {
   attributes: OtlpKeyValue[];
   startTimeUnixNano: string;
   timeUnixNano: string;
-  asInt: string;
-};
+} & ({ asInt: string; asDouble?: never } | { asDouble: number; asInt?: never });
 
 type OtlpGaugeDataPoint = {
   attributes: OtlpKeyValue[];
@@ -232,6 +251,7 @@ type HistogramEntry = {
   attributes: OtlpKeyValue[];
   count: number;
   sum: number;
+  bounds: readonly number[];
   buckets: number[];
 };
 
@@ -336,7 +356,7 @@ export class Pwf3OtlpExporter {
   }
 
   private readonly windows = new Map<number, RendererBatch>();
-  private readonly rendererTotals = new Map<string, number>();
+  private readonly rendererTotals = new Map<keyof RendererBatch, number>();
 
   renderer(window: number, batch?: RendererBatch): void {
     if (!batch) {
@@ -417,7 +437,7 @@ export class Pwf3OtlpExporter {
   recordOperation(name: Operation, elapsedMs: number, result: Outcome, reason?: string,
     current?: RefreshContext, endMs = this.now()): void {
     if (this.stopped) return;
-    this.addHistogram(this.operations, name + result + reason, elapsedMs,
+    this.addHistogram(this.operations, OPERATION_DURATION_BOUNDS_MS, name + result + reason, elapsedMs,
       () => operationAttributes(name, result, reason), () => [], "other");
     this.revision++;
     if (this.spans.length >= 512) return;
@@ -435,7 +455,7 @@ export class Pwf3OtlpExporter {
       if (current.slot !== 0) return;
     }
     // Defer random IDs, timestamps and OTLP objects until the root sampling decision.
-    if (elapsedMs < 10 && result === "ok" && Math.random() >= 1 / 256
+    if (name !== "sqlite.rollback" && elapsedMs < 10 && result === "ok" && Math.random() >= 1 / 256
       && !current?.pending.some(({ measurement: child }) => child && (child.result !== "ok" || child.elapsedMs >= 10))) return;
     const traceId = randomBytes(16).toString("hex");
     if (!current) {
@@ -610,7 +630,7 @@ export class Pwf3OtlpExporter {
       const method = sanitizeAttrValue(params.method ?? "other", 64);
       const outcome = params.error ? "error" : "ok";
       this.addHistogram(
-        this.rpcDuration,
+        this.rpcDuration, RPC_DURATION_BOUNDS_MS,
         `${method}\0${outcome}`,
         params.latencyMs,
         () => [
@@ -762,13 +782,18 @@ export class Pwf3OtlpExporter {
       for (const key of ["transcripts", "items", "retained_bytes"] as const) {
         let total = 0;
         for (const batch of this.windows.values()) total += batch[key];
-        gauge("pwragent.renderer." + key, key === "retained_bytes" ? "By" : "1", total);
+        const [suffix, unit] = rendererSignals[key];
+        gauge("pwragent.renderer." + suffix, unit, total);
       }
       for (const [key, total] of this.rendererTotals) {
+        const [suffix, unit] = rendererSignals[key];
         metrics.push({
-          name: "pwragent.renderer." + key, unit: key.endsWith("_ms") ? "ms" : "1",
+          name: "pwragent.renderer." + suffix, unit,
           sum: { aggregationTemporality: 2, isMonotonic: true,
-            dataPoints: [{ attributes: [], startTimeUnixNano: startNano, timeUnixNano: nowNano, asInt: String(Math.round(total)) }] },
+            dataPoints: [{
+              attributes: [], startTimeUnixNano: startNano, timeUnixNano: nowNano,
+              ...(unit === "ms" ? { asDouble: total } : { asInt: String(Math.round(total)) }),
+            }] },
         });
       }
       gauge("process.memory.usage", "By", memory.rss);
@@ -796,9 +821,9 @@ export class Pwf3OtlpExporter {
             startTimeUnixNano: startNano,
             timeUnixNano: nowNano,
             count: String(entry.count),
-            sum: Number(entry.sum.toFixed(3)),
+            sum: entry.sum,
             bucketCounts: entry.buckets.map(String),
-            explicitBounds: [...RPC_DURATION_BOUNDS_MS],
+            explicitBounds: [...entry.bounds],
           })),
         },
       });
@@ -990,6 +1015,7 @@ export class Pwf3OtlpExporter {
 
   private addHistogram(
     map: Map<string, HistogramEntry>,
+    bounds: readonly number[],
     key: string,
     sample: number,
     buildAttrs: () => OtlpKeyValue[],
@@ -1003,15 +1029,16 @@ export class Pwf3OtlpExporter {
         attributes: targetKey === key ? buildAttrs() : buildOverflowAttrs(),
         count: 0,
         sum: 0,
-        buckets: new Array<number>(RPC_DURATION_BOUNDS_MS.length + 1).fill(0),
+        bounds,
+        buckets: new Array<number>(bounds.length + 1).fill(0),
       };
       map.set(targetKey, entry);
     }
     entry.count += 1;
     entry.sum += sample;
-    let bucketIndex: number = RPC_DURATION_BOUNDS_MS.length;
-    for (let i = 0; i < RPC_DURATION_BOUNDS_MS.length; i += 1) {
-      if (sample <= RPC_DURATION_BOUNDS_MS[i]) {
+    let bucketIndex: number = bounds.length;
+    for (let i = 0; i < bounds.length; i += 1) {
+      if (sample <= bounds[i]) {
         bucketIndex = i;
         break;
       }

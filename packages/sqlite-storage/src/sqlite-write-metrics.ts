@@ -290,40 +290,45 @@ export function attachSqliteWriteMetrics(params: {
       if (dml) active?.recordDmlAttempt();
     };
 
+    // Classify before execution. A constraint error can itself end the
+    // transaction, and an implicit write includes the whole statement.
+    const writeKind = (): "sqlite.write" | "sqlite.write.implicit" | undefined => {
+      if (!recorder || !dml) return;
+      return db.inTransaction ? "sqlite.write" : "sqlite.write.implicit";
+    };
+    const observeResult = (kind: ReturnType<typeof writeKind>, start: number, outcome: Outcome) => {
+      if (kind) recorder?.recordOperation(kind, performance.now() - start, outcome);
+      sampleStatement();
+    };
     const originalRun = statement.run.bind(statement);
     statement.run = function (...args: unknown[]) {
       if (!active && !recorder) return Reflect.apply(originalRun, statement, args);
-      const start = recorder ? performance.now() : 0;
+      const kind = writeKind();
+      const start = kind ? performance.now() : 0;
       countAttempt();
+      let outcome: Outcome = "ok";
       try {
         const result = Reflect.apply(originalRun, statement, args);
-        if (recorder && dml && !db.inTransaction) recorder.recordOperation("sqlite.commit", performance.now() - start, "ok");
         if (active && legacyDml) {
           writeStatements++;
           active.record(result.changes, !db.inTransaction, table);
         }
         return result;
       } catch (error) {
-        recorder?.recordOperation("sqlite.write", performance.now() - start, failed(error));
+        outcome = failed(error);
         throw error;
       } finally {
-        sampleStatement();
+        observeResult(kind, start, outcome);
       }
     };
 
     if (!active && !statement.reader) return statement;
-    const observeResult = (start: number, outcome: Outcome) => {
-      if (recorder && dml) {
-        const implicitCommit = outcome === "ok" && !db.inTransaction;
-        recorder.recordOperation(implicitCommit ? "sqlite.commit" : "sqlite.write", performance.now() - start, outcome);
-      }
-      sampleStatement();
-    };
     const afterStatement = <Result>(execute: (...args: unknown[]) => Result) =>
       (...args: unknown[]): Result => {
         if (!active && !recorder) return execute(...args);
         countAttempt();
-        const start = recorder ? performance.now() : 0;
+        const kind = writeKind();
+        const start = kind ? performance.now() : 0;
         let outcome: Outcome = "ok";
         try {
           return execute(...args);
@@ -331,7 +336,7 @@ export function attachSqliteWriteMetrics(params: {
           outcome = failed(error);
           throw error;
         } finally {
-          observeResult(start, outcome);
+          observeResult(kind, start, outcome);
         }
       };
     statement.get = afterStatement(statement.get.bind(statement));
@@ -341,12 +346,13 @@ export function attachSqliteWriteMetrics(params: {
     statement.iterate = (...args: unknown[]) => {
       if (!active && !recorder) return originalIterate(...args);
       countAttempt();
-      const start = recorder ? performance.now() : 0;
+      const kind = writeKind();
+      const start = kind ? performance.now() : 0;
       let iterator: ReturnType<typeof originalIterate>;
       try {
         iterator = originalIterate(...args);
       } catch (error) {
-        observeResult(start, failed(error));
+        observeResult(kind, start, failed(error));
         throw error;
       }
       // SQLite finishes RETURNING on exhaustion, early close or failure.
@@ -354,7 +360,7 @@ export function attachSqliteWriteMetrics(params: {
       const complete = (outcome: Outcome) => {
         if (finished) return;
         finished = true;
-        observeResult(start, outcome);
+        observeResult(kind, start, outcome);
       };
       const next = iterator.next.bind(iterator);
       iterator.next = () => {
@@ -423,16 +429,24 @@ export function attachSqliteWriteMetrics(params: {
   db.transaction = ((fn: (...args: unknown[]) => unknown) => {
     let entry: number | undefined;
     let exit = 0;
+    let callbackError: unknown;
+    let needsRollback = false;
     let phase: "sqlite.begin" | "sqlite.rollback" | "sqlite.commit" = "sqlite.begin";
     const wrapped = originalTransaction(function (this: unknown, ...args: unknown[]) {
       if (entry === undefined) return Reflect.apply(fn, this, args);
       phase = "sqlite.rollback";
       recorder?.recordOperation("sqlite.begin", performance.now() - entry, "ok");
       entry = undefined;
+      const callbackStart = performance.now();
       try {
         const value = Reflect.apply(fn, this, args);
         phase = "sqlite.commit";
         return value;
+      } catch (error) {
+        recorder?.recordOperation("sqlite.callback", performance.now() - callbackStart, failed(error));
+        callbackError = error;
+        needsRollback = db.inTransaction;
+        throw error;
       } finally {
         exit = performance.now();
       }
@@ -457,9 +471,22 @@ export function attachSqliteWriteMetrics(params: {
           }
           return result;
         } catch (error) {
-          if (sink) sink.recordOperation(phase, performance.now() - (entry ?? exit), failed(error));
+          if (sink && phase === "sqlite.rollback") {
+            // better-sqlite3 rethrows the original callback error after a
+            // successful undo. Only a failed undo replaces that exception.
+            const elapsed = performance.now() - exit;
+            if (needsRollback) {
+              sink.recordOperation("sqlite.rollback", elapsed, Object.is(error, callbackError) ? "ok" : failed(error));
+            }
+          } else if (sink) {
+            sink.recordOperation(phase, performance.now() - (entry ?? exit), failed(error));
+          }
           throw error;
         } finally {
+          if (sink) {
+            entry = undefined;
+            callbackError = undefined;
+          }
           if (!nested) sampleWal?.();
         }
       };

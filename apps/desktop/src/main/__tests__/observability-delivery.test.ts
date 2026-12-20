@@ -77,8 +77,8 @@ it("observes each RETURNING completion or error exactly once, including early it
     expect(() => insert.all(4)).toThrow();
     expect(() => insert.iterate(4).next()).toThrow();
     expect(record.mock.calls.map(([name, , outcome]) => [name, outcome])).toEqual([
-      ...Array(5).fill(["sqlite.commit", "ok"]),
-      ...Array(3).fill(["sqlite.write", "error"]),
+      ...Array(5).fill(["sqlite.write.implicit", "ok"]),
+      ...Array(3).fill(["sqlite.write.implicit", "error"]),
     ]);
   } finally {
     exporter.stop();
@@ -102,7 +102,31 @@ it("distinguishes a deferred constraint failure at commit from a throwing callba
     expect(() => tx(true)).toThrow("callback");
     expect(record.mock.calls.map(([name, , outcome]) => [name, outcome])).toEqual([
       ["sqlite.begin", "ok"], ["sqlite.write", "ok"], ["sqlite.commit", "error"],
-      ["sqlite.begin", "ok"], ["sqlite.write", "ok"], ["sqlite.rollback", "error"],
+      ["sqlite.begin", "ok"], ["sqlite.write", "ok"], ["sqlite.callback", "error"], ["sqlite.rollback", "ok"],
+    ]);
+  } finally {
+    exporter.stop();
+    db.close();
+  }
+});
+
+it("keeps run statement timing separate from explicit commit and reports a busy callback once", () => {
+  const db = openInMemoryStateDb();
+  const exporter = new Pwf3OtlpExporter({ endpoint });
+  const record = vi.spyOn(exporter, "recordOperation");
+  try {
+    db.raw.exec("CREATE TABLE sample (id INTEGER PRIMARY KEY)");
+    exporter.start();
+    const insert = db.raw.prepare("INSERT INTO sample VALUES (?)");
+    insert.run(1);
+    expect(() => insert.run(1)).toThrow();
+    db.raw.transaction(() => insert.run(2))();
+    const busy = Object.assign(new Error("blocked"), { code: "SQLITE_BUSY" });
+    expect(() => db.raw.transaction(() => { throw busy; })()).toThrow(busy);
+    expect(record.mock.calls.map(([name, , result]) => [name, result])).toEqual([
+      ["sqlite.write.implicit", "ok"], ["sqlite.write.implicit", "error"],
+      ["sqlite.begin", "ok"], ["sqlite.write", "ok"], ["sqlite.commit", "ok"],
+      ["sqlite.begin", "ok"], ["sqlite.callback", "busy"], ["sqlite.rollback", "ok"],
     ]);
   } finally {
     exporter.stop();

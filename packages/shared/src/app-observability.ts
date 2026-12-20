@@ -4,7 +4,7 @@ export type Refresh = "threads.list" | "projects.list" | "navigation.page" | "ow
   | "federation.navigation" | "git.status" | "forge.status" | "pull_requests.refresh"
   | "renderer.navigation" | "ipc.navigation";
 export type Operation = Refresh | "sqlite.begin" | "sqlite.commit" | "sqlite.rollback" | "sqlite.checkpoint"
-  | "sqlite.write" | "event_loop.stall";
+  | "sqlite.callback" | "sqlite.write" | "sqlite.write.implicit" | "event_loop.stall";
 export type Outcome = "ok" | "busy" | "error";
 
 export interface AppRecorder {
