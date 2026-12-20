@@ -205,12 +205,13 @@
     grid-column: 1 / -1;
   }
 
+  .persona-diff.persona-head span:last-child,
   .persona-diff code:last-child {
     grid-column: 3;
     grid-row: 2;
   }
 
-  .persona-diff::after {
+  .persona-diff:not(.persona-head)::after {
     content: "→";
     grid-column: 2;
     grid-row: 2;
@@ -255,4 +256,19 @@
   display: block;
   font-family: var(--font-sans);
   color: var(--text-secondary);
+}
+
+.persona-card.transcript-request > header {
+  flex-wrap: nowrap;
+  align-items: start;
+}
+
+.persona-card.transcript-request > header [role="status"] {
+  flex: none;
+  max-width: 42%;
+  margin-inline-start: auto;
+}
+
+.persona-diff + .persona-fact {
+  margin-top: 8px;
 }

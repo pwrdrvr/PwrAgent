@@ -113,6 +113,12 @@ test("review one grouped setup request and decline it in the origin without crea
     await expect(card.getByRole("button", { name: "Deny" })).toBeVisible();
     await expect(card).toContainText("Single ready PR");
     await expect(card).toContainText("Not included");
+    const statusBesideTitle = () => card.locator("header").evaluate(header => {
+      const title = header.querySelector("strong")!.getBoundingClientRect();
+      const status = header.querySelector('[role="status"]')!.getBoundingClientRect();
+      return status.left >= title.right && status.top < title.bottom;
+    });
+    expect(await statusBesideTitle()).toBe(true);
     if (capture) {
       await card.screenshot({ path: path.join(capture, "pending.png") });
       await app.window.getByRole("button", { name: "Hide sidebar" }).click();
@@ -151,8 +157,10 @@ test("review one grouped setup request and decline it in the origin without crea
     await card.getByLabel("Reason for denial").fill("Keep current settings");
     await card.getByRole("button", { name: "Deny" }).click();
     await expect(card).toHaveAttribute("data-status", "denied");
-    await expect(card).toContainText("Denied by you · Keep current settings");
-    await expect(card).toContainText("No changes made.");
+    await expect(card.getByRole("status")).toHaveText("Denied");
+    await expect(card).toContainText("Keep current settings · No changes made.");
+    expect(await statusBesideTitle()).toBe(true);
+
     await expect(card).not.toContainText("setup_status");
     await expect(card.getByRole("button", { name: "Approve" })).toHaveCount(0);
     if (capture) await card.screenshot({ path: path.join(capture, "denied.png") });

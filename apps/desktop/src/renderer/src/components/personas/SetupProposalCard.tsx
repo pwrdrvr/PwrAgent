@@ -86,13 +86,12 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
         <strong>Setup proposal · Configure PwrAgent on this machine</strong>
         {version > 1 && <span className="chip">v{version}</span>}
         <span className="persona-row" role="status">{status === "applying" && <span className="pending-spinner" />}
-          {status === "denied" ? "Denied by you" + (proposal.reason ? " · " + proposal.reason : "")
-            : displayStatus === "applied" && readback.length ? "Applied · read back" : labels[displayStatus]}
+          {displayStatus === "applied" && readback.length ? "Applied · read back" : labels[displayStatus]}
         </span>
       </header>
       <footer className="persona-actions">
-        {status === "failed" && <PersonaWarning>Couldn't apply: {failureMessage}</PersonaWarning>}
-        {proposal.selfApprovalRefused && (pending || status === "stale") && <PersonaWarning>{SELF_APPROVAL_WARNING}</PersonaWarning>}
+        {status === "failed" && <PersonaWarning>Couldn’t apply: {failureMessage}</PersonaWarning>}
+        {proposal.selfApprovalRefused && pending && <PersonaWarning>{SELF_APPROVAL_WARNING}</PersonaWarning>}
         {decide && <div className="persona-row">
           {(status === "stale" || status === "expired") &&
             <button className="button button--primary" disabled={busy}
@@ -107,7 +106,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
               value={reason} onChange={(event) => setReason(event.target.value)} />
           </>}
           {status === "partial" &&
-            <button className="button button--secondary" disabled={busy}
+            <button className="button button--primary" disabled={busy}
               onClick={() => decide({ id, version, action: "refresh" })}>Propose remaining changes</button>}
           {status === "failed" && <>
             <button className="button button--primary" disabled={busy}
@@ -117,9 +116,11 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
         </div>}
       </footer>
       <div className="persona-body">
-        {status === "denied" && !proposal.dismissedFrom && !readback.length && <div>No changes made.</div>}
+        {status === "denied" && <div>
+          {[proposal.reason, !proposal.dismissedFrom && !readback.length && "No changes made."].filter(Boolean).join(" · ")}
+        </div>}
         {status === "stale" && <div>Settings changed since this was proposed.</div>}
-        {proposal.deliveryFailed && <PersonaWarning>Couldn't post this result to the origin thread.</PersonaWarning>}
+        {proposal.deliveryFailed && <PersonaWarning>Couldn’t post this result to the origin thread.</PersonaWarning>}
         <div>Who applies it · {agent ? agent.name + " · Existing Agent"
           : status === "failed" || proposal.dismissedFrom || status === "applying" ? "New Setup Agent"
           : status === "denied" || status === "expired" ? "New Setup Agent (not created)"
@@ -155,7 +156,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
               </code>
             </div>;
           })}
-          {plan.info?.map(({ setting, value }, i) => <div key={i}>{setting} · {value}</div>)}
+          {plan.info?.map(({ setting, value }, i) => <div className="persona-fact" key={i}>{setting} · {value}</div>)}
         </section>
         {raises.length > 0 && pending && <div><strong>You’re raising</strong>
           {raises.map(({ setting, after, grant }) => <div key={setting}>

@@ -154,9 +154,9 @@ it("keeps refusal and delivery notices separate from the operator decision", () 
   expect(screen.queryByText(warning)).toBeNull();
   view.rerender(<SetupProposalCard proposal={{ ...proposal, version: 4, status: "denied",
     reason: "Leave it", deliveryFailed: true }} busy={false} decide={decide} />);
-  expect(screen.getByText("Denied by you · Leave it")).toBeInTheDocument();
-  expect(screen.getByText("No changes made.")).toBeInTheDocument();
-  expect(screen.getByText("Couldn't post this result to the origin thread.")).toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent(/^Denied$/);
+  expect(screen.getByText("Leave it · No changes made.")).toBeInTheDocument();
+  expect(screen.getByText("Couldn’t post this result to the origin thread.")).toBeInTheDocument();
 });
 
 it("paints the opaque setup panel above the positioned thread watermark", () => {
@@ -247,7 +247,7 @@ it("allows a failed result to be dismissed without asserting that nothing change
   const view = render(<SetupProposalCard proposal={failed} busy={false} decide={decide} />);
   expect(screen.getAllByRole("button").map(el => el.textContent)).toEqual(["Retry", "Deny"]);
   expect(screen.getByText("Retry")).toHaveClass("button--primary");
-  expect(screen.getByText("Couldn't apply: Unable to verify setup.")).toBeVisible();
+  expect(screen.getByText("Couldn’t apply: Unable to verify setup.")).toBeVisible();
   fireEvent.click(screen.getByText("Deny"));
   expect(decide).toHaveBeenCalledWith({ id: failed.id, version: failed.version, action: "deny" });
   view.rerender(<SetupProposalCard proposal={{ ...failed, status: "denied", dismissedFrom: "failed" }}
