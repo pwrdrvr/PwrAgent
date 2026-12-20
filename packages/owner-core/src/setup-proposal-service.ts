@@ -28,6 +28,12 @@ export interface SetupStore {
   write(record: SetupRecord): boolean;
 }
 
+export class SetupBootstrapUncertain extends Error {
+  constructor() {
+    super("Setup Agent creation could not be verified. No additional worker will be created.");
+  }
+}
+
 export interface SetupPorts {
   store: SetupStore;
   now(): number;
@@ -35,7 +41,10 @@ export interface SetupPorts {
   owner(): { instanceId: string; machineId: string } | undefined;
   origin(thread: SetupThread, project: string, turnId?: string): { title?: string; stamp?: string } | undefined;
   candidate(origin: SetupThread, project: string): Promise<Candidate | null>;
-  create(origin: SetupThread, project: string, turnId?: string): Promise<SetupThread>;
+  create(
+    origin: SetupThread, project: string, turnId: string | undefined,
+    proposal: SetupProposal, authorize: () => void, revalidate: () => Promise<void>,
+  ): Promise<SetupThread>;
   inspect(thread: SetupThread, project: string): Promise<Candidate | null>;
   plan(project: string): Promise<FactorySetupPlan>;
   apply(plan: FactorySetupPlan, grants: readonly FactorySetupGrant[], authorize: () => Promise<void>): Promise<FactorySetupOutcome>;
@@ -130,19 +139,36 @@ export function createSetupProposalService(ports: SetupPorts): {
     if (open(p) && expired(p)) return finish(record, { status: "expired" });
     if (p.status === "applying" && record.applyingPid && !ports.alive(record.applyingPid)) {
       // The write may have committed before the crash. Never repeat it on recovery.
+      if (!p.agent) {
+        try {
+          await ports.candidate(p.origin, p.plan.projectKey);
+        } catch (error) {
+          if (error instanceof SetupBootstrapUncertain) {
+            return finish(record, { status: "failed", bootstrapUncertain: true, reason: error.message });
+          }
+          throw error;
+        }
+      }
       return finish(record, { status: "failed", reason: "Setup was interrupted. Read current settings before approving again." });
     }
     return p;
   }
 
-  async function prepare(caller: SetupCaller, project: string, previous?: SetupRecord): Promise<SetupRecord> {
+  async function prepare(caller: SetupCaller, project: string, previous?: SetupRecord, discovery = false): Promise<SetupRecord> {
     const origin = identity(caller);
     const owner = requireOwner(previous);
     if (!project.startsWith("directory:") || !isAbsolute(project.slice(10)) || project.length > 512
       || !ports.origin(origin, project, caller.turnId)) throw new Error("Select an exact linked local project.");
     const plan = jsonPlan(await ports.plan(project));
     checkPlan(plan, project);
-    const candidate = await ports.candidate(origin, project);
+    let candidate: Candidate | null = null;
+    let uncertainty: SetupBootstrapUncertain | undefined;
+    try {
+      candidate = await ports.candidate(origin, project);
+    } catch (error) {
+      if (discovery || !(error instanceof SetupBootstrapUncertain)) throw error;
+      uncertainty = error;
+    }
     const source = ports.origin(origin, project, caller.turnId);
     if (!source || candidate && same(candidate, origin) || owner.instanceId !== plan.instanceId
       || !isDeepStrictEqual(owner, requireOwner(previous))) throw new Error("Setup origin or owner changed.");
@@ -157,7 +183,8 @@ export function createSetupProposalService(ports: SetupPorts): {
         id: previous?.proposal.id ?? randomUUID(), version: (previous?.proposal.version ?? 0) + 1,
         origin, originTitle: source.title, agent: agentRef(candidate), plan, createdAt,
         expiresAt: createdAt + 15 * 60_000, authority: "one-shot", approvedGrants: [],
-        status: plan.prerequisites.length ? "blocked" : "pending",
+        status: uncertainty ? "failed" : plan.prerequisites.length ? "blocked" : "pending",
+        ...(uncertainty ? { bootstrapUncertain: true, reason: uncertainty.message } : {}),
       },
     };
   }
@@ -238,7 +265,10 @@ export function createSetupProposalService(ports: SetupPorts): {
       if (grants.length && !p.agent) {
         if (await ports.candidate(p.origin, project)) throw new Stale();
         current();
-        const created = await ports.create(p.origin, project, record.turnId);
+        const created = await ports.create(p.origin, project, record.turnId, p, current, async () => {
+          current();
+          if (!isDeepStrictEqual(jsonPlan(await ports.plan(project)), p.plan)) throw new Stale();
+        });
         if (same(created, p.origin)) throw new Stale();
         const agent = await ports.inspect(created, project);
         if (!agent || !same(agent, created)) throw new Stale();
@@ -255,7 +285,9 @@ export function createSetupProposalService(ports: SetupPorts): {
       const outcome = await ports.apply(structuredClone(p.plan), [...grants], authorize);
       result = { status: outcome.status, outcome, readbackAt: ports.now() };
     } catch (error) {
-      result = expired(p) ? { status: "expired" }
+      result = error instanceof SetupBootstrapUncertain
+        ? { status: "failed", bootstrapUncertain: true, reason: error.message }
+        : expired(p) ? { status: "expired" }
         : error instanceof Stale ? { status: "stale", reason: "Scope, settings or Agent changed." }
           : { status: "failed", reason: "Unable to verify setup. Check current settings before retrying." };
     }
@@ -273,7 +305,7 @@ export function createSetupProposalService(ports: SetupPorts): {
         publish(record, { ...p, selfApprovalRefused: true });
       },
       async discover(caller, project) {
-        const { agent, plan } = (await prepare(caller, project)).proposal;
+        const { agent, plan } = (await prepare(caller, project, undefined, true)).proposal;
         return { agent, plan };
       },
       request,

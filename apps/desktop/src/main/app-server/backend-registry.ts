@@ -84,7 +84,7 @@ import { beginUpdateBlockingWork, holdUpdateBlockingWork } from "../app-update-a
 import { buildPwrAgentMessagingPdfToolRouter } from "../agent-tools/pwragent-messaging-agent-tools";
 import { requestShowThread, ownerNotifications as getDesktopNotificationService, getOptionalOwnerHostServices, getOwnerHostServices } from "../owner-host";
 import { buildGuardianOverrideApprovedNotification } from "@pwragent/owner-core/codex-app-server/auto-review";
-import { ThreadCreationLifecycle, type PreparedThreadCreation, type ThreadCreationPreparation } from "@pwragent/owner-core/thread-creation-lifecycle";
+import { ThreadCreationLifecycle, type PreparedThreadCreation, type ThreadCreationPreparation, type ThreadCreationPorts } from "@pwragent/owner-core/thread-creation-lifecycle";
 import { buildTurnStartEvent, buildTurnStartFailureEvent, ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import { ThreadInterruptionLifecycle } from "@pwragent/owner-core/thread-interruption-lifecycle";
 import { ThreadSteeringLifecycle, type ThreadSteeringSubmission } from "@pwragent/owner-core/thread-steering-lifecycle";
@@ -11758,9 +11758,25 @@ export class DesktopBackendRegistry {
      */
     pendingStart?: PendingThreadStartDescriptor;
   }, preparedStart?: PendingThreadStartReporter): Promise<StartThreadResponse> {
+    return this.startThreadWithAdmission(params, preparedStart);
+  }
+
+  /** Trusted host hook only. Never accept a provider admission callback from a thread start request. */
+  startSetupWorker(
+    params: Parameters<DesktopBackendRegistry["startThread"]>[0],
+    admit: NonNullable<ThreadCreationPorts["withWorkspaceWrite"]>,
+  ) {
+    return this.startThreadWithAdmission(params, undefined, admit);
+  }
+
+  private async startThreadWithAdmission(
+    params: Parameters<DesktopBackendRegistry["startThread"]>[0],
+    preparedStart?: PendingThreadStartReporter,
+    admit?: ThreadCreationPorts["withWorkspaceWrite"],
+  ) {
     assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
     return await this.withPendingThreadStart(params, preparedStart ? undefined : params.pendingStart, async (pending) =>
-      await listingDiagnostics.trace("workflow", { query: "thread-start" }, () => this.startThreadPrepared(params, preparedStart ?? pending)));
+      await listingDiagnostics.trace("workflow", { query: "thread-start" }, () => this.startThreadPrepared(params, preparedStart ?? pending, admit)));
   }
 
   startThreadWithoutLaunchpad(request: StartThreadRequest): Promise<StartThreadResponse> {
@@ -11920,8 +11936,8 @@ export class DesktopBackendRegistry {
     };
   }
 
-  private async startThreadPrepared(params: Parameters<DesktopBackendRegistry["startThread"]>[0], pending?: PendingThreadStartReporter): Promise<StartThreadResponse> {
-    const created = await new ThreadCreationLifecycle().prepare(async (resources) => await this.prepareThreadCreation(params, resources, pending), (stage, error) => {
+  private async startThreadPrepared(params: Parameters<DesktopBackendRegistry["startThread"]>[0], pending?: PendingThreadStartReporter, admit?: ThreadCreationPorts["withWorkspaceWrite"]): Promise<StartThreadResponse> {
+    const created = await new ThreadCreationLifecycle().prepare(async (resources) => await this.prepareThreadCreation(params, resources, pending, admit), (stage, error) => {
       backendRegistryLog.warn("thread creation preparation cleanup failed", {
         backend: params.backend, stage, error: error instanceof Error ? error.message : String(error),
       });
@@ -11937,7 +11953,7 @@ export class DesktopBackendRegistry {
     return created;
   }
 
-  private async prepareThreadCreation(params: Parameters<DesktopBackendRegistry["startThread"]>[0], resources: ThreadCreationPreparation, pending?: PendingThreadStartReporter): Promise<PreparedThreadCreation<Omit<StartThreadResponse, "backend" | "threadId" | "pinnedRank" | "autoPinFailure">>> {
+  private async prepareThreadCreation(params: Parameters<DesktopBackendRegistry["startThread"]>[0], resources: ThreadCreationPreparation, pending?: PendingThreadStartReporter, admit?: ThreadCreationPorts["withWorkspaceWrite"]): Promise<PreparedThreadCreation<Omit<StartThreadResponse, "backend" | "threadId" | "pinnedRank" | "autoPinFailure">>> {
     this.assertThreadOwnership();
     this.assertNotBootstrap("startThread");
     const {
@@ -12344,7 +12360,10 @@ export class DesktopBackendRegistry {
       },
       withWorkspaceWrite: async (submit) => await this.withArchiveWorkspaceWrite(
         [cwd ?? "", ...(resolvedLinkedDirectories ?? []).map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)],
-        () => stackWorktree ? stackWorktree.admit(submit) : submit(),
+        () => {
+          const create = () => admit ? admit(submit) : submit();
+          return stackWorktree ? stackWorktree.admit(create) : create();
+        },
       ),
       rejection: (error) => userActionableMcpConnectionConfigError(error, mcpConnectionRegistrations),
       recordAcceptance: (identity) => {

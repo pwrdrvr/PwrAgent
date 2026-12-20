@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createSetupProposalService, type SetupPorts } from "@pwragent/owner-core/setup-proposal-service";
+import { createSetupProposalService, SetupBootstrapUncertain, type SetupPorts } from "@pwragent/owner-core/setup-proposal-service";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { SetupThread } from "@pwragent/shared/setup-proposal";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -38,7 +38,7 @@ export function wireSetupProposals(
 export function desktopSetupProposals(
   registry: DesktopBackendRegistry,
   store: ReturnType<typeof setupProposalStorage>,
-  overlay: Pick<ReturnType<typeof getDesktopOverlayStore>, "getThreadOverlayState">,
+  overlay: Pick<ReturnType<typeof getDesktopOverlayStore>, "getThreadOverlayState" | "setupBootstrap">,
   reconciler: Pick<SetupPorts, "plan" | "apply">,
   owner: SetupPorts["owner"],
 ) {
@@ -48,6 +48,7 @@ export function desktopSetupProposals(
     if (row && row.archivedAt === undefined && row.source === thread.backend && row.id === thread.threadId
       && row.linkedDirectories.some(dir => "directory:" + dir.path === project)) return row;
   };
+  const bootstrap = overlay.setupBootstrap;
   const inspect: SetupPorts["inspect"] = async (thread, project) => {
     if (!local(thread, project)) return null;
     const roles = registry.assignedAgents?.store;
@@ -58,10 +59,17 @@ export function desktopSetupProposals(
     const mode = await registry.resolveAgentCallerExecutionMode({ ...thread, overlay: state });
     const tools = roles.tools(thread, { liveAssignment: true });
     const isolated = store.isolated(thread);
+    const claim = bootstrap.read(project);
+    if (claim) {
+      const localOwner = owner();
+      if (claim.machine !== localOwner?.machineId || claim.instance !== localOwner.instanceId
+        || claim.backend !== thread.backend || claim.threadId !== thread.threadId
+        || isolated !== "setup-agent") return null;
+    }
     // An isolated worker cannot be reused as an authorized Agent. The dedicated
     // receipt worker is permanently tool-less, including between approvals.
     if (isolated !== undefined) {
-      if (isolated !== "setup-agent" || mode !== "default" || roles.tools(thread)?.length !== 0
+      if (!claim || isolated !== "setup-agent" || mode !== "default" || roles.tools(thread)?.length !== 0
         || agent.name !== setupAgent.name || agent.instructions !== setupAgent.instructions) return null;
     } else if (mode !== "full-access" || (tools && !tools.includes("configure_factory_project_workflow"))) {
       return null;
@@ -80,6 +88,16 @@ export function desktopSetupProposals(
       return row && { title: row.title, stamp: JSON.stringify([row.model, row.reasoningEffort]) };
     },
     async candidate(origin, project) {
+      const claim = bootstrap.read(project);
+      if (claim) {
+        // The provider may have accepted a submission even if its response
+        // never arrived. Only a fully verified recorded identity is reusable.
+        if (claim.threadId && !(origin.backend === claim.backend && origin.threadId === claim.threadId)) {
+          const candidate = await inspect({ backend: claim.backend, threadId: claim.threadId }, project);
+          if (candidate) return candidate;
+        }
+        throw new SetupBootstrapUncertain();
+      }
       for (const thread of store.agents()) {
         if (origin.backend === thread.backend && origin.threadId === thread.threadId) continue;
         const candidate = await inspect(thread, project);
@@ -87,11 +105,16 @@ export function desktopSetupProposals(
       }
       return null;
     },
-    async create(origin, project, turnId) {
+    async create(origin, project, turnId, proposal, authorize, revalidate) {
       const source = local(origin, project);
       const roles = registry.assignedAgents?.store;
-      if (!source || !roles || !owner()) throw new Error("Setup worker is unavailable.");
-      const started = await registry.startThread({
+      const localOwner = owner();
+      if (!source || !roles || !localOwner) throw new Error("Setup worker is unavailable.");
+      const key = {
+        project, machine: localOwner.machineId, instance: localOwner.instanceId,
+        proposal: proposal.id, version: proposal.version, backend: origin.backend,
+      };
+      const started = await registry.startSetupWorker({
         backend: origin.backend, cwd: project.slice("directory:".length), directoryKey: project,
         workMode: "local", requiredWorkMode: "local", model: source.model, reasoningEffort: source.reasoningEffort,
         executionMode: "default", rejectExecutionModePromotion: true, agent: setupAgent,
@@ -105,12 +128,22 @@ export function desktopSetupProposals(
             child, parent: { ...origin, turnId }, roleSlug: "setup-agent", roleName: setupAgent.name,
             agentMode: "isolated", title: setupAgent.name, startedAt: now, finishedAt: now,
             model: source.model, status: "completed",
-          }, () => roles.restrict(child, []));
+          }, () => {
+            roles.restrict(child, []);
+            bootstrap.bind(key, child);
+          });
         },
+      }, async submit => {
+        await revalidate();
+        bootstrap.reserve(key, authorize);
+        return submit();
+      }).catch(error => {
+        if (bootstrap.read(project)) throw new SetupBootstrapUncertain();
+        throw error;
       });
       const child = { backend: started.backend, threadId: started.threadId };
-      if (child.backend !== origin.backend || child.threadId === origin.threadId || roles.tools(child)?.length !== 0) {
-        throw new Error("Unable to verify setup worker restriction.");
+      if (child.backend !== origin.backend || child.threadId === origin.threadId || !await inspect(child, project)) {
+        throw new SetupBootstrapUncertain();
       }
       return child;
     },
