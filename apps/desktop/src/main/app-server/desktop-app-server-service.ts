@@ -69,7 +69,7 @@ import type { FactoryLaunchPublicationPorts } from "../factory-launch-publish";
 import type { ForgePrToolPreflightResult } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { GitlabPrToolClient } from "../pr-status/gitlab-pr-tool-client";
 import type { ForgePrToolArgs, ForgePrToolOperation } from "../pr-status/forge-pr-tool-contract";
-import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "../pr-status/forge-tool-contract";
+import { ForgeReadError, repositoryKey as forgeRepositoryKey, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import { createScopedSshResolver, readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import {
@@ -4838,6 +4838,7 @@ class DesktopAppServerService {
 
   private forgeCiClient?: ForgeCiClient;
   private workflowReads?: TranscriptWorkflowReads;
+  private readonly workflowScopes = new Map<string, Promise<Set<string>>>();
   private githubPrToolClient?: GithubPrToolClient;
   private gitlabPrToolClient?: GitlabPrToolClient;
   private pullRequestArtifactsService?: PullRequestArtifactsService;
@@ -8943,11 +8944,23 @@ class DesktopAppServerService {
     return { backend: kind, thread, overlay, directories, remotes, attached: overlay?.prs ?? [], branch: thread.observedGitBranch ?? thread.gitBranch };
   }
 
-  /** Resolve scope for every caller before sharing a provider lookup. */
+  /** Share only outstanding inventory and remote reads. Every link must
+   * still select a repository belonging to its own backend and thread. */
   async readTranscriptWorkflow(backend: string, threadId: string, url: string) {
     const ref = parseCiRunUrl(url);
     if (!ref || ref.repository.provider !== "github") throw new ForgeReadError("invalid_arguments", "Use a GitHub Actions run link.");
-    resolveForgeRepositories({ repository: ref.repository }, await this.resolveForgeThreadScope(backend, threadId));
+    const key = JSON.stringify([backend, threadId]);
+    let scope = this.workflowScopes.get(key);
+    if (!scope) {
+      if (this.workflowScopes.size >= 8) throw new ForgeReadError("rate_limited", "Too many workflow lookups. Try again shortly.");
+      scope = this.resolveForgeThreadScope(backend, threadId)
+        .then((resolved) => new Set(resolveForgeRepositories({}, resolved).map(forgeRepositoryKey)))
+        .finally(() => this.workflowScopes.delete(key));
+      this.workflowScopes.set(key, scope);
+    }
+    if (!(await scope).has(forgeRepositoryKey(ref.repository))) {
+      throw new ForgeReadError("forbidden", "Repository is outside the target thread's linked remotes and attached PR/MR repositories.");
+    }
     this.workflowReads ??= new TranscriptWorkflowReads(this.getForgeCiClient());
     return this.workflowReads.read(url);
   }
