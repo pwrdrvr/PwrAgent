@@ -3465,6 +3465,7 @@ export function ThreadView(props: ThreadViewProps) {
         skillCatalogTargetKey={props.skillCatalogTargetKey}
         onEnsureSkillsLoaded={props.onEnsureSkillsLoaded}
         codexSkillProfiles={props.codexSkillProfiles}
+        onOpenProviderSettings={props.onOpenProviderSettings}
         onOpenCodexSkillProfiles={props.onOpenCodexSkillProfiles}
         onPickDirectoryForReference={props.onPickDirectoryForReference}
         pastedImageMaxPatches={props.pastedImageMaxPatches}

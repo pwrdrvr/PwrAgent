@@ -5202,6 +5202,24 @@ function readBootstrapLogFilePath(): string {
 const bootstrapLogFilePath = readBootstrapLogFilePath();
 
 if (process.contextIsolated) {
+  contextBridge.exposeInMainWorld("__pwragentMetrics", {
+    subscribe: (receive: (active: boolean) => void) => {
+      let changed = false;
+      const listener = (_event: unknown, active: boolean) => {
+        changed = true;
+        receive(active);
+      };
+      ipcRenderer.on("observability:active", listener);
+      void ipcRenderer.invoke("observability:batch").then(active => {
+        if (!changed) receive(active === true);
+      }).catch(() => {});
+      return () => {
+        changed = true;
+        ipcRenderer.removeListener("observability:active", listener);
+      };
+    },
+    send: (batch: unknown) => ipcRenderer.invoke("observability:batch", batch),
+  });
   contextBridge.exposeInMainWorld("pwragent", desktopApi);
   contextBridge.exposeInMainWorld("__pwragentAppearance", bootstrapAppearance);
   // Surface the OS platform synchronously so the index.html bootstrap can set

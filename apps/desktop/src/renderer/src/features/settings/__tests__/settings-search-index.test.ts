@@ -5,6 +5,7 @@ import {
   buildSettingsSearchIndex,
   renderSettingsSearchIndexModule,
 } from "../../../../../../scripts/settings-search-index.mjs";
+import { buildSettingsSearchItems, searchSettings } from "../settings-search";
 import { SETTINGS_SEARCH_INDEX } from "../settings-search-index.generated";
 
 // The index is read from the panes' own JSX. These tests rebuild it, so a
@@ -25,6 +26,18 @@ describe("the Settings search index", () => {
       current === renderSettingsSearchIndexModule(built.entries),
       "settings-search-index.generated.ts is stale: run `pnpm --filter @pwragent/desktop settings-search:index`.",
     ).toBe(true);
+  });
+
+  it.each(["Outpost model proxies", "host keeps the key"])("finds provider sharing by %s", (query) => {
+    const items = buildSettingsSearchItems({
+      index: SETTINGS_SEARCH_INDEX,
+      sections: [{ id: "models", label: "AI Providers", category: "Agents" }],
+      pages: () => [{ sub: "model-providers", label: "Model providers" }],
+      agentPages: [],
+      requirements: {},
+    });
+    expect(searchSettings(items, query).results.some((item) =>
+      item.label === "Share with Outposts" && item.target.sub === "model-providers")).toBe(true);
   });
 
   it.each([

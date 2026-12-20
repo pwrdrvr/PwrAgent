@@ -400,11 +400,11 @@ const inventory: Record<string, Disposition> = {
   syncFactoryRefineryAssignment: ["command.dispatch", "factory.refinery"],
 };
 
-it("accounts for each of the 184 backend names once, including four retired handlers", () => {
+it("accounts for each backend name once, including four retired handlers", () => {
   const source = readFileSync(new URL("../../../../federation/src/federation-backend-methods.ts", import.meta.url), "utf8");
   const table = source.split("export const FEDERATION_BACKEND_METHODS = {")[1].split("} as const")[0];
   const names = Array.from(table.matchAll(/"backend\.([^"]+)"/g), m => m[1]);
-  expect(names).toHaveLength(184);
+  expect(new Set(names).size).toBe(names.length);
   expect(Object.keys(inventory).sort()).toEqual(names.sort());
   expect(Object.values(inventory).filter(([m]) => m === "retired")).toHaveLength(4);
   for (const [name, [method, tag]] of Object.entries(inventory)) {

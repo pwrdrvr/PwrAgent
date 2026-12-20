@@ -1,4 +1,5 @@
-import { recorder } from "@pwragent/shared/app-observability";
+import { isRendererBatch } from "@pwragent/shared/renderer-metrics";
+import { recorder, setRecordingListener } from "@pwragent/shared/app-observability";
 import { readRetainedTranscriptAudio } from "../../app-server/transcript-audio";
 import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
 import { LiveCollections } from "../../app-server/pwf3-live-collections";
@@ -422,6 +423,7 @@ export function registerAppServerIpcHandlers(
   readFactoryLinearScopeOptions?: Parameters<typeof registerFactoryIpcHandlers>[5],
   readFactoryAtlassianScopeOptions?: Parameters<typeof registerFactoryIpcHandlers>[6],
 ): void {
+  registerRendererMetrics();
   registerFactoryIpcHandlers(
     appServerService,
     factoryAdmission,
@@ -2121,7 +2123,32 @@ export function registerAppServerIpcHandlers(
   );
 }
 
+function registerRendererMetrics(): void {
+  setRecordingListener(active => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.webContents.isDestroyed()) window.webContents.send("observability:active", active);
+    }
+  });
+  ipcMain.removeHandler("observability:batch");
+  ipcMain.handle("observability:batch", (event, batch?: unknown) => {
+    if (batch === undefined) return Boolean(recorder);
+    if (!recorder || !isRendererBatch(batch)) return false;
+    const sender = event.sender;
+    const id = sender.id;
+    if (!observedWindows.has(sender)) {
+      observedWindows.add(sender);
+      sender.once("destroyed", () => recorder?.renderer(id));
+    }
+    recorder.renderer(id, batch);
+    return true;
+  });
+}
+
+const observedWindows = new WeakSet<Electron.WebContents>();
+
 export async function disposeAppServerIpcHandlers(): Promise<void> {
+  setRecordingListener(undefined);
+  ipcMain.removeHandler("observability:batch");
   disposeFactoryIpcHandlers();
   ipcMain.removeHandler(NAVIGATION_HAS_REMOTE_THREAD_PIN_CHANNEL);
   ipcMain.removeHandler(THREAD_DEPENDENCIES_CHANNEL);

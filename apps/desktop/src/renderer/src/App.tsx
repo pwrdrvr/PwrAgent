@@ -3095,6 +3095,9 @@ function DesktopAppShell(props: {
     ? navigation.selectedLaunchpad.backend === "codex"
     : Boolean(loadThreadDetail && navigation.selectedThread?.federation
       && navigation.selectedThread.codexSkillProfile);
+  const openProviderSettings = useCallback((focus?: string) => {
+    openSettingsSection("models", focus);
+  }, [openSettingsSection]);
   const openCodexSkillProfiles = useCallback(() => {
     openSettingsSection("models", "codex-skill-profiles");
   }, [openSettingsSection]);
@@ -4149,7 +4152,7 @@ function DesktopAppShell(props: {
         backendError: backendSummaries.error,
         backends: backendSummaries.backends,
         providerHost,
-        onOpenProviderSettings: (focus?: string) => openSettingsSection("models", focus),
+        onOpenProviderSettings: openProviderSettings,
         onRequestAntigravityQuota: backendSummaries.requestAntigravityQuota,
         applications,
         codexFastAllowed:

@@ -1,3 +1,5 @@
+import type { RendererBatch } from "./renderer-metrics";
+
 export type Refresh = "threads.list" | "projects.list" | "navigation.page" | "owner.navigation"
   | "federation.navigation" | "git.status" | "forge.status" | "pull_requests.refresh"
   | "renderer.navigation" | "ipc.navigation";
@@ -8,6 +10,7 @@ export type Outcome = "ok" | "busy" | "error";
 export interface AppRecorder {
   /** Exact JSON size of a navigation snapshot, shared across its delivery layers. */
   readonly navigationBytes: WeakMap<object, number>;
+  renderer(window: number, batch?: RendererBatch): void;
   refresh<T>(name: Refresh, trigger: string | undefined, load: () => Promise<T>, sentAt?: number): Promise<T>;
   recordOperation(name: Operation, elapsedMs: number, result: Outcome): void;
 }
@@ -38,4 +41,10 @@ export function watchRecorder(hook: Hook): void {
 
 function notifyRecorderChange(): void {
   for (const ref of hooks) ref.deref()?.();
+  onRecordingChange?.(Boolean(recorder));
+}
+
+let onRecordingChange: ((active: boolean) => void) | undefined;
+export function setRecordingListener(listener?: (active: boolean) => void): void {
+  onRecordingChange = listener;
 }
