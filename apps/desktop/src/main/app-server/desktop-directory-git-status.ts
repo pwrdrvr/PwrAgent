@@ -1,3 +1,4 @@
+import { recorder } from "@pwragent/shared/app-observability";
 import { navigationDirectoryGitRevisions } from "@pwragent/owner-core/navigation-query-projection";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -178,10 +179,10 @@ export class DesktopDirectoryGitStatus {
       automaticLimit: STARTUP_DIRECTORY_GIT_STATUS_REFRESH_LIMIT,
     });
 
-    const promise = this.refreshDirectoryGitStatuses(
-      directories,
-      params.force === true,
-    )
+    const promise = (recorder
+      ? recorder.refresh("git.status", params.force ? "user" : "scheduled",
+          () => this.refreshDirectoryGitStatuses(directories, params.force === true))
+      : this.refreshDirectoryGitStatuses(directories, params.force === true))
       .catch((error) => {
         this.ports.logDebug("directoryGitStatusRefresh:failed", {
           error: error instanceof Error ? error.message : String(error),

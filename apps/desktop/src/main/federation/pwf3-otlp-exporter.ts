@@ -1,5 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes, randomUUID } from "node:crypto";
-import { installRecorder, type Operation, type Outcome } from "@pwragent/shared/app-observability";
+import { installRecorder, type Operation, type Outcome, type Refresh } from "@pwragent/shared/app-observability";
 import { getMainLogger } from "../log";
 
 export const PWF3_OTLP_ENDPOINT_ENV = "PWRAGENT_FEDERATION_OTLP_ENDPOINT";
@@ -245,6 +246,26 @@ export interface Pwf3OtlpExporterOptions {
   fetchImpl?: OtlpFetch;
 }
 
+type Measurement = {
+  name: Operation;
+  elapsedMs: number;
+  result: Outcome;
+  reason?: string;
+  endMs: number;
+};
+
+type RefreshContext = {
+  // Reserve the parent's slot before running children. Negative slots are over budget.
+  slot: number;
+  pending: Array<{ parent: number; measurement?: Measurement }>;
+  closed: boolean;
+};
+
+function operationAttributes(name: Operation, result: Outcome, reason?: string) {
+  return [kvString("operation", name), kvString("result", result),
+    ...(reason ? [kvString("trigger", reason)] : [])];
+}
+
 /**
  * Zero-dependency OTLP/HTTP JSON exporter for Federation/PWF3 metrics and
  * lifecycle events. Compatible with Aspire Dashboard, Grafana LGTM, and
@@ -320,24 +341,114 @@ export class Pwf3OtlpExporter {
   private stalls = 0;
   private lag = 0;
 
-  recordOperation(name: Operation, elapsedMs: number, result: Outcome): void {
-    const attributes = () => [kvString("operation", name), kvString("result", result)];
-    this.addHistogram(this.operations, name + result, elapsedMs, attributes, () => [], "other");
+  private readonly context = new AsyncLocalStorage<RefreshContext>();
+  readonly navigationBytes = new WeakMap<object, number>();
+  private readonly rows = new Map<string, CounterEntry>();
+  private readonly bytes = new Map<string, CounterEntry>();
+
+  async refresh<T>(name: Refresh, trigger: string | undefined, load: () => Promise<T>, sentAt?: number): Promise<T> {
+    if (this.stopped) return load();
+    const signal = this.stopController.signal;
+    const parent = this.activeContext();
+    const pending = parent?.pending ?? [];
+    const slot = pending.length < 65 ? pending.push({ parent: parent?.slot ?? -1 }) - 1 : -1;
+    const context = { slot, pending, closed: false };
+    const start = performance.now();
+    const reason = trigger && ["user", "scheduled", "post-turn", "demand", "refresh", "continuation",
+      "rebaseline", "pins", "renderer", "owner", "remote"].includes(trigger) ? trigger : "other";
+    let outcome: Outcome = "error";
+    try {
+      const value = await this.context.run(context, load);
+      if (signal.aborted) return value;
+      outcome = "ok";
+      try {
+        const record = value as Record<string, unknown> | undefined;
+        const page = record && Array.isArray(record.entries) ? record : undefined;
+        const rows = Array.isArray(value) ? value : page
+          ? [page.modelGroups, page.directories, page.entries].find(Array.isArray)
+          : [record?.threads, record?.prs, record?.projects, record?.observations].find(Array.isArray);
+        const attrs = () => [kvString("operation", name), kvString("trigger", reason)];
+        this.addCounter(this.rows, name + reason, rows?.length ?? 0, attrs, () => [], "other");
+        let bytes = page && this.navigationBytes.get(page);
+        if (bytes === undefined) {
+          bytes = Buffer.byteLength(JSON.stringify(value) ?? "");
+          // Remote and window-delta snapshots may not have a local owner measurement.
+          if (page) this.navigationBytes.set(page, bytes);
+        }
+        this.addCounter(this.bytes, name + reason, bytes, attrs, () => [], "other");
+      } catch {
+        // Non-JSON results must still reach their caller.
+      }
+      return value;
+    } finally {
+      context.closed = true;
+      if (!signal.aborted) {
+        const elapsed = performance.now() - start;
+        const end = this.now();
+        const queued = typeof sentAt === "number" && sentAt <= end && sentAt >= end - 300_000;
+        this.recordOperation(name, queued ? end - sentAt : elapsed, outcome, reason, context, end);
+      }
+      if (!parent) pending.length = 0;
+    }
+  }
+
+  private activeContext(): RefreshContext | undefined {
+    const current = this.context.getStore();
+    return current && !current.closed && current.pending.length ? current : undefined;
+  }
+
+  recordOperation(name: Operation, elapsedMs: number, result: Outcome, reason?: string,
+    current?: RefreshContext, endMs = this.now()): void {
+    if (this.stopped) return;
+    this.addHistogram(this.operations, name + result + reason, elapsedMs,
+      () => operationAttributes(name, result, reason), () => [], "other");
     this.revision++;
-    if (this.spans.length >= 512 || (elapsedMs < 10 && result === "ok" && Math.random() >= 1 / 256)) return;
-    const end = BigInt(toNanoString(this.now()));
+    if (this.spans.length >= 512) return;
+    const parent = current ? undefined : this.activeContext();
+    if (parent) {
+      if (parent.pending.length < 65) {
+        parent.pending.push({ parent: parent.slot, measurement: { name, elapsedMs, result, reason, endMs } });
+      }
+      return;
+    }
+    if (current) {
+      const reserved = current.pending[current.slot];
+      if (!reserved) return;
+      reserved.measurement = { name, elapsedMs, result, reason, endMs };
+      if (current.slot !== 0) return;
+    }
+    // Defer random IDs, timestamps and OTLP objects until the root sampling decision.
+    if (elapsedMs < 10 && result === "ok" && Math.random() >= 1 / 256
+      && !current?.pending.some(({ measurement: child }) => child && (child.result !== "ok" || child.elapsedMs >= 10))) return;
+    const traceId = randomBytes(16).toString("hex");
+    if (!current) {
+      this.appendSpan(traceId, { name, elapsedMs, result, reason, endMs });
+      return;
+    }
+    const ids: string[] = [];
+    for (const [slot, child] of current.pending.entries()) {
+      if (this.spans.length >= 512) break;
+      // Detached work may still be running when this root finishes.
+      if (!child.measurement || (slot > 0 && !ids[child.parent])) continue;
+      ids[slot] = this.appendSpan(traceId, child.measurement, ids[child.parent]);
+    }
+  }
+
+  private appendSpan(traceId: string, measurement: Measurement, parentSpanId?: string): string {
+    const { name, elapsedMs, result, reason, endMs } = measurement;
+    const spanId = randomBytes(8).toString("hex");
+    const end = BigInt(toNanoString(endMs));
     const duration = BigInt(Math.round(elapsedMs * 1_000_000));
+    const attributes = operationAttributes(name, result, reason);
+    if (name.startsWith("sqlite.")) attributes.push(kvString("db.system.name", "sqlite"), kvString("db.connection", "writer"));
     this.spans.push({
-      traceId: randomBytes(16).toString("hex"),
-      spanId: randomBytes(8).toString("hex"),
-      name, kind: 1,
+      traceId, spanId, parentSpanId, name, kind: 1,
       startTimeUnixNano: (end > duration ? end - duration : 0n).toString(),
       endTimeUnixNano: end.toString(),
-      attributes: name.startsWith("sqlite.")
-        ? [...attributes(), kvString("db.system.name", "sqlite"), kvString("db.connection", "writer")]
-        : attributes(),
+      attributes,
       status: { code: result === "ok" ? 0 : 2 },
     });
+    return spanId;
   }
 
   start(): void {
@@ -373,6 +484,7 @@ export class Pwf3OtlpExporter {
     this.spans.length = 0;
     this.stopped = true;
     this.stopController.abort();
+    this.context.disable();
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
@@ -616,6 +728,8 @@ export class Pwf3OtlpExporter {
       });
     };
 
+    pushSum("pwragent.refresh.rows", "{row}", this.rows);
+    pushSum("pwragent.refresh.bytes", "By", this.bytes);
     pushSum("pwragent.federation.wire.bytes", "By", this.wireBytes);
     pushSum("pwragent.federation.uncompressed.bytes", "By", this.uncompressedBytes);
     pushSum("pwragent.federation.frames", "{frame}", this.frames);

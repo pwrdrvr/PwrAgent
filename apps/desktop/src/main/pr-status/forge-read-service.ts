@@ -1,3 +1,4 @@
+import { recorder } from "@pwragent/shared/app-observability";
 import { type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { getForgeHostRegistry } from "./forge-host-registry";
 import { ForgeReadError, repositoryKey, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "./forge-tool-contract";
@@ -94,7 +95,9 @@ export class ForgeReadService {
         if (!this.options.enabled(r.provider)) throw new ForgeReadError("provider_disabled", `${r.provider} is disabled in Settings → Git; cached reads remain available.`);
         if (!registry.isHostEnabled(r.provider, r.host)) throw new ForgeReadError("provider_disabled", `${r.host} is disabled in Settings → Git; cached reads remain available.`);
       }
-      const refreshed = await this.options.refresh(args, repositories);
+      const refreshed = recorder
+        ? await recorder.refresh("forge.status", "refresh", () => this.options.refresh(args, repositories))
+        : await this.options.refresh(args, repositories);
       signal?.throwIfAborted();
       observations = refreshed.filter(matches).map((pr) => ({ pr, fetchedAt: Date.now() }));
       source = "provider";
