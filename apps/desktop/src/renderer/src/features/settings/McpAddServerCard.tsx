@@ -416,6 +416,9 @@ export function McpAddServerCard(props: {
   const [draftName, setName] = useState("");
   /** The operator typed the name; nothing derived overwrites it after that. */
   const [nameTouched, setNameTouched] = useState(false);
+  /** The pasted config named the server; the server's own name does not replace it, but a new paste does. */
+  const [nameFromConfig, setNameFromConfig] = useState(false);
+  const nameKept = nameTouched || nameFromConfig;
   const [nameError, setNameError] = useState<string>();
   const [remoteDraft, setRemoteDraft] = useState<RemoteConnectionDraft>(emptyRemoteConnectionDraft);
   const [headersExpanded, setHeadersExpanded] = useState(false);
@@ -478,10 +481,15 @@ export function McpAddServerCard(props: {
   );
   // A cached probe can outlive a paste or a change to the saved accounts.
   const name = useMemo(
-    () => !nameTouched && probeResult?.ok
-      ? deriveRemoteConnectionName(sameAddress, probeResult.serverUrl, probeResult.serverName)
-      : draftName,
-    [draftName, nameTouched, probeResult, sameAddress],
+    () => {
+      if (nameTouched) return draftName;
+      // A config's name still steps aside for an account already using it at this address.
+      if (nameFromConfig) return draftName && suggestDistinctConnectionName(draftName, sameAddress);
+      return probeResult?.ok
+        ? deriveRemoteConnectionName(sameAddress, probeResult.serverUrl, probeResult.serverName)
+        : draftName;
+    },
+    [draftName, nameFromConfig, nameTouched, probeResult, sameAddress],
   );
 
   const clearProbeTimer = useCallback(() => {
@@ -500,6 +508,7 @@ export function McpAddServerCard(props: {
     setSource("");
     setName("");
     setNameTouched(false);
+    setNameFromConfig(false);
     setNameError(undefined);
     setRemoteDraft(emptyRemoteConnectionDraft());
     setHeadersExpanded(false);
@@ -678,7 +687,10 @@ export function McpAddServerCard(props: {
     setParseError(undefined);
     setError(undefined);
     setNameError(undefined);
-    if (!nameTouched && text !== source) setName("");
+    if (!nameTouched && text !== source) {
+      setName("");
+      setNameFromConfig(false);
+    }
     const trimmed = text.trim();
     if (!trimmed) {
       setKind("remote");
@@ -736,7 +748,7 @@ export function McpAddServerCard(props: {
     if (!nameTouched) {
       setName(draft.suggestedName);
       // A name the config chose stays put when the test reports the server's own name.
-      if (draft.nameFromConfig) setNameTouched(true);
+      setNameFromConfig(draft.nameFromConfig === true);
     }
     if (draft.kind === "remote") {
       setKind("remote");
@@ -880,7 +892,7 @@ export function McpAddServerCard(props: {
     }
     if (issuerPinHost(result, remoteDraft)) return;
     const derivedName = deriveRemoteConnectionName(connectionsFor(result.serverUrl), result.serverUrl, result.serverName);
-    const displayName = !nameTouched && derivedName ? derivedName : resolvedName(derivedName);
+    const displayName = !nameKept && derivedName ? derivedName : resolvedName(derivedName);
     if (!displayName) {
       setNameError("");
       focusLater(() => nameRef.current);
@@ -925,7 +937,7 @@ export function McpAddServerCard(props: {
       const result = await api({ stdio: launch });
       if (submitSeq !== submitSeqRef.current) return undefined;
       setLocalTest(result);
-      if (result.ok && !nameTouched) {
+      if (result.ok && !nameKept) {
         const derived = deriveLocalConnectionName(
           launch.command,
           launch.args,
@@ -950,7 +962,7 @@ export function McpAddServerCard(props: {
       setError("Adding MCP connections is unavailable in this build.");
       return;
     }
-    const displayName = !nameTouched && fallbackName?.trim()
+    const displayName = !nameKept && fallbackName?.trim()
       ? fallbackName.trim()
       : resolvedName(fallbackName);
     if (!displayName) {
@@ -1323,11 +1335,17 @@ export function McpAddServerCard(props: {
                 if (next === "local" && kind !== "local") {
                   clearProbeTimer();
                   probeQueue.cancelAll();
-                  if (!nameTouched) setName("");
+                  if (!nameTouched) {
+                    setName("");
+                    setNameFromConfig(false);
+                  }
                   if (source.trim() && !looksLikeUrlText(source)) convertToLocal(source);
                   else setKind("local");
                 } else if (next === "remote" && kind !== "remote") {
-                  if (!nameTouched) setName("");
+                  if (!nameTouched) {
+                    setName("");
+                    setNameFromConfig(false);
+                  }
                   setKind("remote");
                 }
               }}
@@ -1394,7 +1412,7 @@ export function McpAddServerCard(props: {
               resolvedCommand={localTest?.ok ? localTest.command : undefined}
               onChange={(next) => {
                 setError(undefined);
-                if (!nameTouched && next.commandLine !== localDraft.commandLine) {
+                if (!nameKept && next.commandLine !== localDraft.commandLine) {
                   setName("");
                 }
                 setLocalDraft(next);

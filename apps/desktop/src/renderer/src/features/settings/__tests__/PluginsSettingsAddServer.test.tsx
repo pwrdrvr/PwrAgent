@@ -763,6 +763,26 @@ describe("Add server card", () => {
     expect(testStdio).toHaveBeenCalled();
   });
 
+  it("replaces a config's name when a different server is pasted, and keeps it while the command is edited", async () => {
+    const api = createApi([]);
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+
+    pasteInto(frontDoor(), JSON.stringify({ mcpServers: { "1password": { command: "1password-mcp" } } }));
+    let card = addCard();
+    expect(within(card).getByLabelText("Name")).toHaveValue("1password");
+    fireEvent.change(within(card).getByLabelText(/^Command/), { target: { value: "1password-mcp --verbose" } });
+    expect(within(card).getByLabelText("Name")).toHaveValue("1password");
+
+    fireEvent.click(within(card).getByRole("radio", { name: /Server URL/i }));
+    card = addCard();
+    expect(within(card).getByLabelText("Name")).toHaveValue("");
+    const server = within(card).getByLabelText("Server");
+    fireEvent.change(server, { target: { value: "" } });
+    pasteInto(server, JSON.stringify({ mcpServers: { linear: { url: "https://mcp.linear.app/mcp" } } }));
+    expect(within(addCard()).getByLabelText("Name")).toHaveValue("linear");
+  });
+
   it("clears a stale untouched URL or command name when switching to Local command or editing the command line", async () => {
     const testStdio = vi.fn().mockResolvedValue({
       ok: true as const,
