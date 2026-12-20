@@ -12,6 +12,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { buildPullRequestStatusKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import { selectLeadPullRequest, selectSignalPullRequests } from "@pwragent/shared/pull-request-rollup";
 import { CloseIcon, EyeIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { TOOLTIP_GAP, tooltipBridgeRect } from "../../lib/tooltip-placement";
@@ -54,12 +55,12 @@ import {
   resolvePrChipQueueBadge,
 } from "./pr-chip-state";
 import { prBranchBehindLabel, type PrBranchDrift } from "./pr-branch-drift";
+import { createRepoPrefixMatcher } from "./thread-pr-repository";
 import {
   prNumberLabel,
   prOverflowLabel,
   prRollupLabel,
   prStackTimeLabel,
-  resolvePrOverflow,
   resolvePrRollup,
 } from "./pr-rollup";
 
@@ -199,23 +200,45 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
   const orderIndices = new Map(ordered.map((pr, index) => [pr.url, index]));
   const groupCount = entries.length;
   const held = props.heldPrUrls && new Set(props.heldPrUrls.split("\n"));
-  const visiblePreview = held ? props.prs.filter((pr) => !held.has(pr.url)) : props.prs;
-  const signalPrs = held ? listPrs.filter((pr) => !held.has(pr.url)) : listPrs;
+  const isHeld = (pr: PrSummary) =>
+    Boolean(held && resolveLifecycleState(pr) === "open" && held.has(pr.url));
   const overflow = props.variant === "overflow";
   const overflowLabel = countUnknown ? "More PRs" : prOverflowLabel(moreCount);
   // The PRs the chip itself speaks for: all of them, or the ones the lead
   // chip beside it leaves out. The list always holds every PR.
   const overflowLeadUrl = overflow
-    ? props.leadPrUrl ?? (resolvePrOverflow(visiblePreview)?.lead ?? visiblePreview[0])?.url
+    ? props.leadPrUrl ?? selectLeadPullRequest(props.prs, isHeld)?.url
     : undefined;
-  const chipRollup = resolvePrRollup(overflowLeadUrl ? signalPrs.filter((pr) => pr.url !== overflowLeadUrl) : signalPrs);
+  const chipScopePrs = overflowLeadUrl
+    ? listPrs.filter((pr) => pr.url !== overflowLeadUrl)
+    : listPrs;
+  const chipSignalPrs = selectSignalPullRequests(chipScopePrs, isHeld);
+  const chipRollup = resolvePrRollup(chipSignalPrs);
+  const chipHeldOnly = chipScopePrs.length > 0 && chipSignalPrs.length === 0;
+  const listSignalRollup = !open
+    ? undefined
+    : !overflow
+      ? chipRollup
+      : held
+        ? resolvePrRollup(selectSignalPullRequests(listPrs, isHeld))
+        : listRollup;
   const repoPrefixed = new Set(props.repoPrefixedUrls.split("\n"));
-  const summaryText = incomplete ? (attachments.failed ? "Couldn’t load all PRs" : "Loading PRs…")
-    : held ? resolvePrRollup(signalPrs)?.summary ?? "Held by lower stack layers" : listRollup?.summary;
+  const listRepoPrefix = attachments.prs && props.stackThread
+    ? createRepoPrefixMatcher(props.stackThread, attachments.prs)
+    : undefined;
+  const summaryText = !open ? undefined
+    : incomplete ? (attachments.failed ? "Couldn’t load all PRs" : "Loading PRs…")
+    : held ? listSignalRollup?.summary ?? "Held by lower stack layers" : listRollup?.summary;
+  const chipSummary = chipRollup?.summary ?? (chipHeldOnly ? "Held by lower stack layers" : undefined);
   const presentation = chipRollup && resolvePrChipPresentation(chipRollup.representative);
-  const lead = chipRollup?.lead;
+  const lead = chipRollup?.lead ?? (chipHeldOnly ? listRollup?.lead : undefined);
   const leadLabel = lead && !overflow
-    ? prNumberLabel(lead, repoPrefixed.has(lead.url) || props.needsRepoPrefix?.(lead, listPrs) === true)
+    ? prNumberLabel(
+        lead,
+        repoPrefixed.has(lead.url)
+          || listRepoPrefix?.(lead) === true
+          || (!listRepoPrefix && props.needsRepoPrefix?.(lead, listPrs) === true),
+      )
     : undefined;
   // A prefixed lead (`org/repo#n`) draws its number as its own run, which
   // is what the draft bar centers under.
@@ -694,14 +717,15 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
 
   const renderRow = (pr: PrSummary, index: number, member?: CompactStackMembership) => {
     const showRowRepoPrefix = repoPrefixed.has(pr.url)
-      || props.needsRepoPrefix?.(pr, listPrs) === true;
+      || listRepoPrefix?.(pr) === true
+      || (!listRepoPrefix && props.needsRepoPrefix?.(pr, listPrs) === true);
     const label = prNumberLabel(pr, showRowRepoPrefix);
     const lifecycle = resolveLifecycleState(pr);
     const behind = lifecycle !== "merged"
       ? prBranchBehindLabel(driftFor(pr))
       : undefined;
-    const isHeld = lifecycle !== "merged" && held && held.has(pr.url);
-    const status = isHeld && !member?.heldBy ? "Held by a lower stack layer" : behind
+    const isHeldRow = lifecycle === "open" && held && held.has(pr.url);
+    const status = isHeldRow && !member?.heldBy ? "Held by a lower stack layer" : behind
       ? `${prStatusLabel(pr)} · ${behind}`
       : prStatusLabel(pr);
     // The time each stack sorts by, so the order reads as one.
@@ -720,8 +744,8 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     const accessibleStatus = member
       ? [stackLayerReadiness(pr, knownPrStatus(status), health), health].filter(Boolean).join(" · ")
       : status;
-    const rowPresentation = isHeld ? undefined : resolvePrChipPresentation(pr);
-    const rowWaitingForCi = lifecycle !== "merged" && !isHeld && Boolean(watchFor(pr)?.ci);
+    const rowPresentation = isHeldRow ? undefined : resolvePrChipPresentation(pr);
+    const rowWaitingForCi = lifecycle !== "merged" && !isHeldRow && Boolean(watchFor(pr)?.ci);
     const openRow = (): void => {
       dismissImmediately();
       props.onOpen(pr.url);
@@ -792,7 +816,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
             label={label}
             repoPrefix={prChipRepoPrefix(label, showRowRepoPrefix)}
             pulse={rowPresentation?.hasFailingChecksStillRunning === true}
-            queueBadge={isHeld ? undefined : resolvePrChipQueueBadge(pr)}
+            queueBadge={isHeldRow ? undefined : resolvePrChipQueueBadge(pr)}
             watchingCi={rowWaitingForCi}
             hideDot={Boolean(member)}
             draft={rowPresentation?.isDraft === true}
@@ -830,10 +854,10 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
         aria-label={overflow
           ? `${overflowLabel}: ${moreCount}${countUnknown ? "+" : ""} more ${
             moreCount === 1 ? "pull request" : "pull requests"
-          }${props.attachmentThread || !chipRollup ? "" : `, ${chipRollup.summary}`}${waitingForCi ? ", waiting for CI" : ""}`
+          }${props.attachmentThread || !chipSummary ? "" : `, ${chipSummary}`}${waitingForCi ? ", waiting for CI" : ""}`
           : `${countLabel} pull requests${
             leadLabel ? `, ${leadLabel} open` : ""
-          }${props.attachmentThread || !chipRollup ? "" : `, ${chipRollup.summary}`}${waitingForCi ? ", waiting for CI" : ""}`}
+          }${props.attachmentThread || !chipSummary ? "" : `, ${chipSummary}`}${waitingForCi ? ", waiting for CI" : ""}`}
         className={className}
         data-pr-rollup=""
         // Opens its own card: the thread row's card waits while the pointer is here.
@@ -890,7 +914,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
             {/* The draft bar marks the lead PR, so it centers under its
                 dot and number rather than the whole pill. */}
             <span className="pr-chip__lead">
-              <span className="pr-chip__dot" aria-hidden="true" ref={dotRef} />
+              {presentation ? <span className="pr-chip__dot" aria-hidden="true" ref={dotRef} /> : null}
               <span className="pr-chip__label">
                 {leadPrefix
                   ? (

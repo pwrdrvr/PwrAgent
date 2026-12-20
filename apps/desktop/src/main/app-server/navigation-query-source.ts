@@ -55,7 +55,7 @@ import {
   compactStackMembership, MAX_COMPACT_STACK_MEMBERSHIPS, STACK_DETAIL_REUSE_MS,
   type CompactStackMembership, type SelectedStackLayer, type StackSummary,
 } from "@pwragent/shared/stacks/stack-status";
-import { comparePullRequestStack } from "@pwragent/shared/pull-request-rollup";
+import { resolveLifecycleState, selectLeadPullRequest } from "@pwragent/shared/pull-request-rollup";
 import { readNavigationCheckout, readNavigationCheckouts } from "../git-info/directory-store";
 
 // Keep a bounded comparison candidate across nearby refreshes. The serving
@@ -1531,12 +1531,26 @@ function previewStackMemberships(members: CompactStackMembership[], prs?: readon
     if (!byPr.has(identity)) byPr.set(identity, member);
   }
   // Retain the membership of the lead PR even when its position is beyond
-  // the compact preview. The row prefers an unheld PR, if one is attached.
-  const ordered = prs?.toReversed().sort(comparePullRequestStack);
+  // the compact preview. Open PRs always beat terminal PRs; among open PRs,
+  // prefer an unheld PR when one is attached.
+  const openIdentities = new Set<string>();
+  for (const pr of prs ?? []) {
+    if (resolveLifecycleState(pr) === "open") {
+      openIdentities.add(`${pr.provider}:${pr.org}/${pr.repo}`.toLowerCase() + `#${pr.number}`);
+    }
+  }
   const membership = (pr: PrSummary) => byPr.get(`${pr.provider}:${pr.org}/${pr.repo}`.toLowerCase() + `#${pr.number}`);
-  const lead = ordered?.find((pr) => !membership(pr)?.heldBy) ?? ordered?.[0];
+  const lead = prs ? selectLeadPullRequest(prs, (pr) => Boolean(membership(pr)?.heldBy)) : undefined;
   const keep = lead && membership(lead);
-  const preview = members.slice(0, MAX_COMPACT_STACK_MEMBERSHIPS);
+  // Prioritize memberships for open PRs ahead of historical terminal layers
+  // so active held layers do not lose their stack metadata past the cap.
+  const prioritized = openIdentities.size > 0
+    ? [
+        ...members.filter((member) => openIdentities.has(`${member.repository}#${member.number}`)),
+        ...members.filter((member) => !openIdentities.has(`${member.repository}#${member.number}`)),
+      ]
+    : members;
+  const preview = prioritized.slice(0, MAX_COMPACT_STACK_MEMBERSHIPS);
   if (keep && !preview.includes(keep)) preview[preview.length - 1] = keep;
   return { stackMemberships: preview, stackLeadPrKey: lead && buildPullRequestStatusKey(lead) };
 }
