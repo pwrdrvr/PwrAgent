@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { PersonaDirectory } from "@pwragent/shared/persona-directory";
 import { AgentsPanel } from "../PersonaPanels";
@@ -28,10 +28,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function open() {
+async function open(snapshot = directory) {
   const mutate = vi.fn(async () => directory);
   const onOpenThread = vi.fn();
-  vi.stubGlobal("pwragent", { readPersonaDirectory: async () => directory, mutatePersona: mutate });
+  vi.stubGlobal("pwragent", { readPersonaDirectory: async () => snapshot, mutatePersona: mutate });
   render(<AgentsPanel onOpenThread={onOpenThread} />);
   fireEvent.click(await screen.findByText("Coordinator"));
   return { mutate, onOpenThread };
@@ -45,19 +45,23 @@ it("keeps Full access, effective grants and role limits separate across backend 
   expect(screen.getByText("Other")).toBeInTheDocument();
   expect(screen.getByText("Effective grants").parentElement?.textContent).toBe("Effective grantsgrant_bgrant_a");
   expect(screen.getByText("role_limit")).toBeInTheDocument();
-  for (const button of screen.getAllByText("Open thread")) fireEvent.click(button);
-  expect(onOpenThread.mock.calls).toEqual([["claude", "1"], ["codex", "1"]]);
+  fireEvent.click(screen.getByText("Open thread"));
+  fireEvent.click(screen.getByText("Other"));
+  fireEvent.click(screen.getByText("Open thread"));
+  expect(onOpenThread.mock.calls).toEqual([["codex", "1"], ["claude", "1"]]);
 });
 
 it("duplicates role defaults without copying identity or authority", async () => {
   const { mutate } = await open();
   fireEvent.click(screen.getByText("Duplicate"));
+  expect(screen.getByText("No owner tools")).toBeInTheDocument();
+  expect(screen.getByText(/The copy starts with no owner tools/)).toBeInTheDocument();
   const slug = screen.getByLabelText("Slug");
   expect(slug).toHaveValue("coordinator-copy");
   fireEvent.change(slug, { target: { value: "coordinator" } });
-  expect(screen.getByText("Create role")).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Create role" })).toBeDisabled();
   fireEvent.change(slug, { target: { value: "other" } });
-  fireEvent.click(screen.getByText("Create role"));
+  fireEvent.click(screen.getByRole("button", { name: "Create role" }));
   await waitFor(() => expect(mutate).toHaveBeenCalledWith({
     action: "create", definition: {
       name: "Coordinator copy", slug: "other", description: "Triage", scope: "profile", mode: "singleton",
@@ -74,4 +78,68 @@ it("sends the revision presented for confirmation only after explicit narrowing"
   await waitFor(() => expect(mutate).toHaveBeenCalledWith({
     action: "revoke", id: role.id, updatedAt: 42, grant: "role_limit",
   }));
+});
+
+it.each([
+  { tools: undefined, chip: "No role limit", body: "No role limit. Worker permissions still apply." },
+  { tools: [], chip: "No owner tools", body: "None. Workers can’t call PwrAgent owner tools." },
+  { tools: ["second", "first"], chip: "Allowlist · 2", body: undefined },
+])("preserves the owner limit in detail and read-only edit: $chip", async ({ tools, chip, body }) => {
+  const { mutate } = await open({ ...directory, roles: [{ ...role, toolAllowlist: tools }] });
+  function checkLimit() {
+    expect(screen.getByText(chip)).toBeInTheDocument();
+    if (body) expect(screen.getByText(body)).toBeInTheDocument();
+    else expect(screen.getAllByText(/^(first|second)$/, { selector: "code" }).map((node) => node.textContent)).toEqual(tools);
+  }
+  checkLimit();
+  fireEvent.click(screen.getByText("Edit"));
+  checkLimit();
+  expect(screen.queryByText("Revoke…")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText("Save"));
+  await waitFor(() => expect(mutate).toHaveBeenCalledWith({
+    action: "edit", id: role.id, updatedAt: role.updatedAt, name: role.name, description: role.description,
+  }));
+});
+
+it("starts created roles with an explicit empty list", async () => {
+  const { mutate } = await open();
+  fireEvent.click(screen.getByText("Create"));
+  expect(screen.getByText("No owner tools")).toBeInTheDocument();
+  expect(screen.getByText("Saved as an empty allowlist. Tools are added outside this form.")).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Tester" } });
+  fireEvent.change(screen.getByLabelText("Description"), { target: { value: "Fixture" } });
+  fireEvent.click(screen.getByRole("button", { name: "Create role" }));
+  await waitFor(() => expect(mutate).toHaveBeenCalledWith({
+    action: "create", definition: expect.objectContaining({ toolAllowlist: [] }),
+  }));
+});
+
+it("shows only the selected Agent's actual grants, links and access", async () => {
+  const worker = { backend: "claude", threadId: "1" } as const;
+  const target = { backend: "codex", threadId: "2" } as const;
+  const { onOpenThread } = await open({
+    ...directory,
+    workers: directory.workers.map((item) => item.backend === "claude" ? { ...item, grants: ["effective"] } : item),
+    relationships: [
+      { worker, kind: "automation", label: "Nightly", target },
+      { worker, kind: "workflow", label: "Review" },
+    ],
+  });
+  fireEvent.click(screen.getByText("Other"));
+  const detail = within(screen.getByRole("article"));
+  expect(detail.getByLabelText("Agent thread")).toBeInTheDocument();
+  expect(detail.getByText("Full access")).toBeInTheDocument();
+  expect(detail.getByText("effective")).toBeInTheDocument();
+  expect(detail.getByText("Relationships")).toBeInTheDocument();
+  expect(detail.getByText(/Started by/)).toBeInTheDocument();
+  expect(detail.getByText(/Workflow steps · Review/)).toBeInTheDocument();
+  expect(detail.queryByRole("button", { name: "Review" })).toBeNull();
+  fireEvent.click(detail.getByRole("button", { name: "Nightly" }));
+  expect(onOpenThread).toHaveBeenCalledWith("codex", "2");
+  expect(detail.queryByText(/Tool allowlist|Pause|Duplicate|Edit/)).toBeNull();
+  fireEvent.click(screen.getByText("Viewer"));
+  const other = within(screen.getByRole("article"));
+  expect(other.queryByText(/Relationships|Full access|Effective grants|Tool allowlist|Pause|Duplicate|Edit/)).toBeNull();
+  fireEvent.click(other.getByText("Open thread"));
+  expect(onOpenThread).toHaveBeenLastCalledWith("codex", "3");
 });

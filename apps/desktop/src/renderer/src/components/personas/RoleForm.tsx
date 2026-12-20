@@ -3,6 +3,7 @@ import type { AssignedAgent } from "@pwragent/shared/assigned-agents";
 import type { PersonaDirectory, PersonaMutation } from "@pwragent/shared/persona-directory";
 import { useSettingsDraft } from "../../features/settings/useSettingsDraft";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { RoleAllowlist } from "./RoleAllowlist";
 import { Select } from "../Select";
 
 export type RoleDraft = { action: "create" } | { action: "duplicate" | "edit"; role: AssignedAgent };
@@ -89,6 +90,7 @@ export function RoleForm({ draft, directory, busy, save, cancel }: {
         <div>{mode === "singleton" ? "Standing" : "Per task"} · {project || "All projects"}</div>
         <div>Runs as · {backend} · {model} · {effort}</div>
         <div>Fixed after creation. Duplicate to change.</div>
+        <RoleAllowlist tools={role?.toolAllowlist} />
       </> : <>
         <div className="persona-row" role="group" aria-label="Mode">
           <button type="button" className="button button--secondary" aria-pressed={mode === "singleton"}
@@ -120,8 +122,9 @@ export function RoleForm({ draft, directory, busy, save, cancel }: {
           }} />
         <Select aria-label="Reasoning" value={effort} placeholder={effort || "Default"}
           options={efforts.map((value) => ({ value, label: value }))} onChange={(value) => set("effort", value)} />
-        <div>Authority: none. Ask from any thread, then approve the proposal.</div>
-        {duplicate && <div>The tool allowlist isn’t copied.</div>}
+        <div><span className="chip">No owner tools</span></div>
+        <div>Saved as an empty allowlist. Tools are added outside this form.</div>
+        {duplicate && <div>The tool allowlist isn’t copied. The copy starts with no owner tools.</div>}
       </>}
       <div className="persona-row">
         {discard ? <>
