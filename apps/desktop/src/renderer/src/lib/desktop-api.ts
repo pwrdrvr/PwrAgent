@@ -1,3 +1,5 @@
+import type { PersonaDirectory, PersonaMutation } from "@pwragent/shared/persona-directory";
+import type { SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
 import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
 import type { SavePlanToWorkspaceRequest, SavePlanToWorkspaceResponse } from "../../../shared/plan-workspace-save";
 import type {
@@ -2866,6 +2868,11 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
    * Saved prompts for the composer's `/` picker: the operator's own, from
    * `~/.pwragent/prompts/`, and the project's `.agents/prompts/`.
    */
+  readPersonaDirectory?: () => Promise<PersonaDirectory>;
+  mutatePersona?: (input: PersonaMutation) => Promise<PersonaDirectory>;
+  listSetupProposals?: () => Promise<SetupProposal[]>;
+  decideSetupProposal?: (input: SetupProposalDecision) => Promise<SetupProposal>;
+  onSetupProposalsChanged?: (listener: () => void) => () => void;
   listSavedPrompts?: (
     request: SavedPromptsListRequest,
   ) => Promise<SavedPromptsListResult>;

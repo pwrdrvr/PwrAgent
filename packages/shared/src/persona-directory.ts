@@ -14,6 +14,7 @@ export type PersonaWorker = TaskThread & {
 export type PersonaRelationship = {
   roleId?: string;
   worker?: TaskThread;
+  target?: TaskThread;
   kind: "delegates" | "workflow" | "automation" | "route";
   label: string;
 };
@@ -23,6 +24,9 @@ export type PersonaDirectory = {
   instanceId: string;
   machine: string;
   defaults: Pick<AssignedAgent, "defaultBackend" | "defaultModel" | "defaultReasoningEffort">;
+  backends: import("./contracts/backend").BackendSummary[];
+  queueDepth: Record<string, number>;
+  presets: { id: string; name: string }[];
   roles: AssignedAgent[];
   workers: PersonaWorker[];
   projects: string[];
