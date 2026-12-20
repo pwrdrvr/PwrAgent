@@ -34,6 +34,7 @@ export class AssignedAgentService {
     signal.throwIfAborted();
     const initial = this.registry.get(slug, projectKey);
     if (!initial) throw new Error("Unknown assigned agent");
+    if (initial.paused) throw new Error("Assigned agent is paused");
     const ticket = initial.mode === "singleton" ? this.registry.enqueue(initial.id, host.caller) : undefined;
     const previous = this.tails.get(initial.id);
     let wake!: () => void;

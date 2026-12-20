@@ -54,9 +54,9 @@ export class DesktopAssignedAgents {
   constructor(private readonly host: DesktopBackendRegistry, readonly store = assignedAgentStorage()) {
     this.lifecycle = new AssignedAgentService(store);
     if (host.turnRouting) host.turnRouting.workerDefaults = (slug, projectKey) => {
-      const model = (agent?: AgentDefinition) => agent && ({
+      const model = (agent?: AgentDefinition) => agent && !agent.paused ? ({
         backend: agent.defaultBackend, model: agent.defaultModel, reasoningEffort: agent.defaultReasoningEffort,
-      });
+      }) : undefined;
       const role = store.get(slug, undefined, true);
       const repository = projectKey ? store.get(slug, projectKey, true) : undefined;
       const agent = repository ?? role;
@@ -85,7 +85,7 @@ export class DesktopAssignedAgents {
   previewWorker(actor: TaskThread, slug: string, allowed?: ReadonlySet<string>) {
     const projectKey = this.project(actor);
     const agent = this.store.get(slug, projectKey);
-    if (!agent || (allowed && (!agent.toolAllowlist || agent.toolAllowlist.some(name => !allowed.has(name))))
+    if (!agent || agent.paused || (allowed && (!agent.toolAllowlist || agent.toolAllowlist.some(name => !allowed.has(name))))
       || (agent.activeSingletonThreadRef?.threadId === actor.threadId && agent.defaultBackend === actor.backend)) return;
     return {
       projectKey, backend: agent.defaultBackend, model: agent.defaultModel,
@@ -167,6 +167,7 @@ export class DesktopAssignedAgents {
     const projectKey = scope === "profile" ? undefined : project;
     const initial = this.store.get(slug, projectKey, scope !== undefined);
     if (!initial || (scope && initial.scope !== scope)) throw new Error("Unknown assigned agent");
+    if (initial.paused) throw new Error("Assigned agent is paused");
     if (initial.activeSingletonThreadRef?.threadId === actor.threadId && initial.defaultBackend === actor.backend) {
       throw new Error("A singleton cannot wait on itself");
     }

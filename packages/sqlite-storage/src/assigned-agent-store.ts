@@ -269,7 +269,7 @@ export class AssignedAgentStore {
     if (typeof definition !== "string") return [];
     const role = JSON.parse(definition) as AssignedAgent;
     const bound = role.activeSingletonThreadRef;
-    if (role.mode !== edge.agentMode || (role.mode === "singleton"
+    if (role.paused || role.mode !== edge.agentMode || (role.mode === "singleton"
       && (bound?.backend !== ref.backend || bound.threadId !== ref.threadId))) return [];
     if (!role.toolAllowlist) return saved;
     if (!saved) return role.toolAllowlist;

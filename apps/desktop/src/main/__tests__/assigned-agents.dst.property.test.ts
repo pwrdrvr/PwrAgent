@@ -256,3 +256,17 @@ it("never retries an isolated dispatch in a thread claimed by competing work", a
   expect(attempts).toEqual(["worker-1", "worker-2"]);
   expect(result.threadId).toBe("worker-2");
 });
+
+it.each(["singleton", "isolated"] as const)("pausing a %s role prevents admission before any side effect", async (mode) => {
+  const role: AssignedAgent = {
+    slug: "lead", id: "1", name: "Lead", scope: "profile", description: "", mode, paused: true,
+    defaultBackend: "codex", defaultModel: "test", defaultReasoningEffort: "low", updatedAt: 1, createdAt: 1,
+  };
+  const unexpected = (): never => { throw new Error("Side effect before admission"); };
+  const service = new AssignedAgentService({
+    get: () => role, enqueue: unexpected, release: unexpected, first: unexpected, bind: unexpected,
+  });
+  await expect(service.dispatch(role.slug, undefined, {
+    prepare: unexpected, active: unexpected, busy: unexpected, wait: unexpected, create: unexpected, run: unexpected,
+  }, new AbortController().signal)).rejects.toThrow("Assigned agent is paused");
+});
