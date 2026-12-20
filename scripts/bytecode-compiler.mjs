@@ -123,7 +123,13 @@ async function compileInto(listing, modules, options) {
       records.push(record);
     } else if (record) {
       const position = /^\s*(\d+) [SE]>/.exec(line);
-      if (position) record.positions.push(Number(position[1]));
+      if (position) {
+        record.positions.push(Number(position[1]));
+        // The ESM entry suspends at source offset zero before user code.
+        if (position[1] === "0" && /\bSuspendGenerator(?:\.(?:Wide|ExtraWide))?\s+.*,\s+\[0\]\s*$/.test(line)) {
+          record.initialSuspendAtStart = true;
+        }
+      }
     }
   };
   if (!listing) readJsonRpcLines(child.stdout, read);

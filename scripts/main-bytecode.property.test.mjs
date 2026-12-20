@@ -109,6 +109,28 @@ it("returns one process's records in the caller's module order however the modul
   }
 }, 60_000);
 
+it("keeps the production module wrapper classification when VM frames appear in its listing", () => {
+  const code = `${" ".repeat(464)}initialize();\nexport function mapped() { work(); }\n(() => { work(); })();`;
+  const module = {
+    file: "fixture.js", variant: "production", code,
+    map: { version: 3, sources: ["fixture.ts"], names: [], mappings: [[], [[0, 0, 0, 0]], []] },
+  };
+  const wrapper = { name: "(anonymous)", bytes: 44_849, positions: [0, 0, 0, 464], initialSuspendAtStart: true };
+  const mapped = { name: "mapped", bytes: 25_601, positions: [code.indexOf("work")] };
+  const unmapped = { name: "(anonymous)", bytes: 25_601, positions: [code.lastIndexOf("work")] };
+  const vmConstructor = { name: "SourceTextModule", bytes: 437, positions: [12] };
+  const vmCallback = { name: "(anonymous)", bytes: 51, positions: [14] };
+
+  const classify = (records) => annotateBytecode(process.cwd(), module, records).map(({ classification }) => classification);
+  expect(classify([wrapper, mapped, unmapped])).toEqual([
+    "synthetic-module-wrapper", "first-party", "unmapped",
+  ]);
+  expect(classify([vmConstructor, wrapper, mapped, unmapped, vmCallback])).toEqual([
+    "unmapped", "synthetic-module-wrapper", "first-party", "unmapped", "unmapped",
+  ]);
+  expect(classify([unmapped, mapped])).toEqual(["unmapped", "first-party"]);
+});
+
 // Compiler integrations launch isolated Vite/Node/Electron processes. Their
 // harness timeout allows compilation work; no assertion measures elapsed time.
 it("rejects an extracted anonymous helper in real SSR and Oxc output, then accepts separated frames", async () => {
@@ -164,7 +186,8 @@ it("keeps an oversized function budgeted when its source map has no original loc
     const report = join(directory, "report.json");
     writeFileSync(entry, "export function owner() { return 1; }");
     const body = Array.from({ length: 4000 }, (_, i) => `value.x += ${i};`).join("\n");
-    writeFileSync(output, `export function unmapped(value) { ${body} return value; }`);
+    // This anonymous async arrow starts at offset zero and also suspends.
+    writeFileSync(output, `async (value) => { await 0; ${body} return value; };\nexport function unmapped(value) { ${body} return value; }`);
     writeFileSync(output + ".map", JSON.stringify({ version: 3, sources: [], names: [], mappings: "" }));
     writeFileSync(scope, JSON.stringify({ roots: [relative(root, entry)], productionFiles: [relative(root, output)] }));
     const result = spawnSync(process.execPath, [join(root, "scripts/check-main-bytecode.mjs"), "--scope", scope, "--report", report], { cwd: root, encoding: "utf8", maxBuffer: 128 * 1024 });
@@ -173,7 +196,10 @@ it("keeps an oversized function budgeted when its source map has no original loc
     expect(result.stderr).toContain("budget 25600");
     const records = JSON.parse(readFileSync(report, "utf8")).records;
     for (const runtime of ["Node", "Electron"]) {
-      expect(records.some((record) => record.runtime === runtime && record.classification === "unmapped" && record.name === "unmapped" && record.bytes > bytecodeBudget)).toBe(true);
+      const production = records.filter((record) => record.runtime === runtime && record.variant === "production");
+      expect(production.filter((record) => record.classification === "synthetic-module-wrapper")).toHaveLength(1);
+      expect(production.some((record) => record.classification === "unmapped" && record.name === "unmapped" && record.bytes > bytecodeBudget)).toBe(true);
+      expect(production.some((record) => record.classification === "unmapped" && record.name === "(anonymous)" && record.generatedStart === 0 && record.bytes > bytecodeBudget)).toBe(true);
     }
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 30_000);
