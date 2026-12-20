@@ -357,6 +357,10 @@ class ManagedConnect {
       gateway: {
         local: () => runtime.localFederationInstanceId(),
         owners: phone => runtime.connectBridge.summaryOwners(phone),
+        retained: (device, grants, owners) => active()
+          && this.pins.some(pin => !pin.revoked && pin.id === device && (pin.scopes & grants) === grants)
+          && runtime.connectBridge.retainsSummaryOwners(owners),
+        setEventSubscriptions: (id, subscriptions) => runtime.setEventSubscriptions(id, subscriptions),
       },
       canonicalReview: async (pr, signal) => {
         // The overlay owns membership. Consult the status registry without

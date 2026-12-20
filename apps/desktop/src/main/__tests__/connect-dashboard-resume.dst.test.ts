@@ -14,7 +14,7 @@ import type { DashboardGateway } from "../federation/connect-dashboard";
 const { SUB_OPEN, SUB_ACK, EVENT_BATCH, SUB_RESET } = Pwf3FrameType.EventStream;
 afterEach(() => vi.useRealTimers());
 
-function model(owners: DashboardGateway["owners"] = () => new Map()) {
+function model(owners: DashboardGateway["owners"] = () => new Map(), options: Partial<DashboardGateway> = {}) {
   vi.useFakeTimers();
   let version = 0;
   const index = vi.fn(async (_signal?: AbortSignal) => ({ directories: [], threads: Array.from({ length: 51 }, (_, n) => ({
@@ -23,7 +23,7 @@ function model(owners: DashboardGateway["owners"] = () => new Map()) {
   })) }));
   const reads = new ConnectReads({
     index, canonicalReview: async () => undefined, read: async () => ({}),
-    gateway: { local: () => "gateway", owners },
+    gateway: { local: () => "gateway", owners, ...options },
   });
   function connect(peer = "device-a", receiveScopes = 3n) {
     const life = new AbortController();
@@ -232,6 +232,114 @@ it("does no detached reads and rejects cross-device, future and changed-grant cu
   expect(await future.open({ epoch: initial.epoch, seq: 2n })).toEqual([SUB_RESET]);
   future.close();
   expect(await m.connect("device-a", 7n).open(initial)).toEqual([SUB_RESET]);
+});
+
+it("holds independent navigation demand for contributing owners until the last subscriber leaves", async () => {
+  const demand = new Map<string, readonly string[]>();
+  const page = remotePage(1);
+  page.value.items[0]!.set(8, 200);
+  const owners: NonNullable<ReturnType<DashboardGateway["owners"]>> = new Map();
+  owners.set("owner", async () => page);
+  owners.set("refused", async () => failure(E.ERR_SCOPE_DENIED));
+  const m = model(() => new Map(owners), {
+    setEventSubscriptions(id, subscriptions) {
+      for (const entry of subscriptions) {
+        expect(entry.eventClasses).toEqual(["navigation"]);
+        expect(entry.threadSelection).toEqual({ kind: "all" });
+      }
+      if (subscriptions.length) demand.set(id, subscriptions.map(entry => entry.sourceInstanceId));
+      else demand.delete(id);
+    },
+  });
+  const first = m.connect();
+  const subscription = new AbortController();
+  const initial = await first.read();
+  expect(await first.open(initial, subscription.signal)).toEqual([SUB_ACK]);
+  expect([...demand.values()]).toEqual([["owner"]]);
+  const other = m.connect("device-b");
+  expect(await other.open(await other.read())).toEqual([SUB_ACK]);
+  subscription.abort();
+  expect([...demand.values()]).toEqual([["owner"]]);
+  await vi.advanceTimersByTimeAsync(200);
+  expect(other.replies).toHaveLength(1);
+  page.value.collection_rev[0] = 1;
+  page.value.items[0]!.set(4, "Changed");
+  if ([...demand.values()].some(ids => ids.includes("owner"))) m.reads.invalidateRemote("owner");
+  await vi.advanceTimersByTimeAsync(200);
+  expect(other.replies.map(frame => frame.frameType)).toEqual([SUB_ACK, EVENT_BATCH]);
+  const batch = decodeValue(eventBatch(dashboardChange), eventFields(other.replies[1]!));
+  expect(batch.events[0]!.upserts[0]!.summary.title).toBe("Changed");
+  other.close();
+  expect(demand.size).toBe(0);
+  m.reads.dispose();
+});
+
+it.each([false, true])("purges history on a later owner's refusal despite a stale cursor (checkpoint expired=%s)", async expire => {
+  let changed = false;
+  const stale = async () => changed ? failure(E.ERR_CURSOR_EXPIRED) : remotePage();
+  const late = Promise.withResolvers<void>();
+  const revoked = async () => {
+    if (!changed) return remotePage();
+    await late.promise;
+    return failure(E.ERR_PEER_REVOKED);
+  };
+  const m = model(() => new Map([["alpha", stale], ["zulu", revoked]]));
+  const phone = m.connect();
+  const initial = await phone.read();
+  await phone.open(initial);
+  if (expire) await vi.advanceTimersByTimeAsync(89999);
+  changed = true;
+  const result = expect(phone.read(initial.page.next_cursor)).rejects.toThrow("Missing head");
+  if (expire) await vi.advanceTimersByTimeAsync(1);
+  late.resolve();
+  await result;
+  expect(phone.replies.map(frame => frame.frameType)).toEqual([SUB_ACK, SUB_RESET]);
+  expect(eventFields(phone.replies[1]!).get(3)).toBe(E.ERR_SCOPE_DENIED);
+  phone.close();
+  changed = false;
+  expect(await m.connect().open(initial)).toEqual([SUB_RESET]);
+  m.reads.dispose();
+});
+
+it("keeps grace on unrelated refreshes and purges a revoked pairing even if later restored", async () => {
+  let paired = true;
+  const m = model(() => new Map(), { retained: (device, grants) => paired && device === "device-a" && grants === 3n });
+  const first = m.connect();
+  const initial = await first.read();
+  first.close();
+  m.reads.refreshDashboard();
+  expect(m.index).toHaveBeenCalledOnce();
+  const resumed = m.connect();
+  expect(await resumed.open(initial)).toEqual([SUB_ACK]);
+  resumed.close();
+  paired = false;
+  m.reads.refreshDashboard();
+  paired = true;
+  expect(await m.connect().open(initial)).toEqual([SUB_RESET]);
+  m.reads.dispose();
+});
+
+it("evicts by latest detachment after reconnecting out of creation order", async () => {
+  const m = model();
+  const a = m.connect();
+  const first = await a.read();
+  const b = m.connect("device-b");
+  const second = await b.read();
+  a.close();
+  b.close();
+  const again = m.connect();
+  expect(await again.open(first)).toEqual([SUB_ACK]);
+  await vi.advanceTimersByTimeAsync(1);
+  again.close();
+  await vi.advanceTimersByTimeAsync(1);
+  for (let n = 0; n < 7; n++) {
+    const next = m.connect("device-" + n);
+    await next.read();
+    next.close();
+  }
+  expect(await m.connect().open(first)).toEqual([SUB_ACK]);
+  expect(await m.connect("device-b").open(second)).toEqual([SUB_RESET]);
+  m.reads.dispose();
 });
 
 it("invalidates the least recently detached epoch when a ninth device reads", async () => {

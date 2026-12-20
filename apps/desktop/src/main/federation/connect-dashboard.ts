@@ -5,6 +5,7 @@ import { encodeCollectionPage } from "@pwragent/federation/pwf3/budget-encoder";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import { record, seq, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { DashboardHistory } from "./connect-dashboard-history";
+import type { FederationEventSubscription } from "@pwragent/shared/contracts/federation";
 import {
   Pwf3PeerRole, Pwf3ProfileId as Profile, WireErrorCode as E,
   type CollectionRead, type CollectionResponse, type DetCbor, type Pwf3IpcResult,
@@ -13,6 +14,8 @@ import {
 export interface DashboardGateway {
   local(): string;
   owners: ConnectBridge["summaryOwners"];
+  retained?(device: string, grants: bigint, owners: Readers): boolean;
+  setEventSubscriptions?(consumer: string, subscriptions: readonly FederationEventSubscription[]): void;
 }
 
 type Result = Pwf3IpcResult<CollectionResponse>;
@@ -64,7 +67,7 @@ export class ConnectDashboard {
   get busy() { return !!this.reading; }
   get pendingRead() { return this.reading; }
 
-  constructor(private readonly gateway: DashboardGateway,
+  constructor(readonly gateway: DashboardGateway,
     private readonly local: (phone: Session, cursor: Uint8Array | undefined, signal: AbortSignal) => Promise<Result>) {}
 
   binding(phone: Session) {
@@ -119,6 +122,18 @@ export class ConnectDashboard {
     this.reading = idle.promise;
     try {
       await Promise.all(Array.from({ length: Math.min(4, ids.length) }, worker));
+      // Refusal invalidates the whole retained epoch. Inspect all completed
+      // legs before cancellation, checkpoint expiry or any ordinary error.
+      if (history) {
+        for (const [id, result] of results) {
+          if (result.ok || !history.includedOwner(id)) continue;
+          const code = result.error.code;
+          if (code === E.ERR_SCOPE_DENIED || code === E.ERR_AUTH_FAILED || code === E.ERR_PEER_REVOKED) {
+            this.close(key);
+            return failure(E.ERR_SCOPE_DENIED);
+          }
+        }
+      }
       signal.throwIfAborted();
       if (history?.signal.aborted || !this.matches(phone, { grants, local, owners })) {
         this.close(key);
@@ -139,7 +154,7 @@ export class ConnectDashboard {
           if (code !== E.ERR_SCOPE_DENIED && code !== E.ERR_AUTH_FAILED && code !== E.ERR_PEER_REVOKED) {
             if (history?.includedOwner(id)) return failure(E.ERR_CURSOR_EXPIRED);
             partial = true;
-          } else if (history?.includedOwner(id)) return failure(E.ERR_SCOPE_DENIED);
+          }
           continue;
         }
         if (result.value.kind !== "Page") return failure(E.ERR_INVALID_REQUEST);

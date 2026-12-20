@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import type { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
@@ -26,10 +27,35 @@ type View = {
 // belongs to a Session, but closing that Session releases all of its authority.
 export class DashboardStreams {
   private readonly views = new Map<string, View>();
+  private readonly consumer = "connect-dashboard:" + randomUUID();
+  private interested = new Set<string>();
   private scheduled?: NodeJS.Timeout;
   private draining = false;
 
   constructor(private readonly aggregate: ConnectDashboard) {}
+
+  // The runtime merges this consumer with desktop interest. Only owners
+  // that authorized a page may contribute, and only while a feed is live.
+  private syncInterest() {
+    const { gateway } = this.aggregate;
+    if (!gateway.setEventSubscriptions) return;
+    const next = new Set<string>();
+    for (const view of this.views.values()) {
+      if (!view.subscription || view.subscription.signal.aborted) continue;
+      for (const id of view.binding.owners.keys()) {
+        if (view.history.includedOwner(id)) next.add(id);
+      }
+    }
+    const added = [...next].filter(id => !this.interested.has(id));
+    if (!added.length && next.size === this.interested.size) return;
+    this.interested = next;
+    gateway.setEventSubscriptions(this.consumer, [...next].map(sourceInstanceId => ({
+      sourceInstanceId, eventClasses: ["navigation"], threadSelection: { kind: "all" },
+    })));
+    // A change may have raced the snapshot and the start of demand.
+    // Reconcile once through the same coalesced, authorized read path.
+    for (const id of added) this.invalidate(id);
+  }
 
   private drop(view: View, denied = false) {
     if (this.views.get(view.device) !== view) return;
@@ -38,6 +64,7 @@ export class DashboardStreams {
     view.history.dispose();
     this.aggregate.close(view.history);
     view.subscription?.remove(denied ? E.ERR_SCOPE_DENIED : E.ERR_CURSOR_EXPIRED);
+    this.syncInterest();
   }
 
   dispose() {
@@ -55,6 +82,7 @@ export class DashboardStreams {
     view.opening = undefined;
     view.subscription?.remove();
     view.subscription = undefined;
+    this.syncInterest();
     view.expires = performance.now() + 90000;
     const timer = view.expiry = setTimeout(() => {
       if (view.expiry === timer) this.drop(view);
@@ -63,7 +91,11 @@ export class DashboardStreams {
 
   refresh() {
     for (const view of this.views.values()) {
-      if (!view.phone || !this.aggregate.matches(view.phone, view.binding)) this.drop(view, true);
+      const { gateway } = this.aggregate;
+      const valid = view.phone ? this.aggregate.matches(view.phone, view.binding)
+        : gateway.local() === view.binding.local
+          && gateway.retained?.(view.device, view.binding.grants, view.binding.owners);
+      if (!valid) this.drop(view, true);
     }
   }
 
@@ -81,7 +113,10 @@ export class DashboardStreams {
     if (this.aggregate.busy) return failure(E.ERR_OVERLOADED_BUSY);
     if (prior) this.drop(prior);
     if (this.views.size >= 8) {
-      const oldest = [...this.views.values()].find(v => !v.phone) ?? this.views.values().next().value!;
+      // Prefer the earliest grace deadline. Keep insertion order for ties
+      // and for the fallback when all eight phones are still attached.
+      const oldest = [...this.views.values()].reduce((a, b) =>
+        (b.expires ?? Infinity) < (a.expires ?? Infinity) ? b : a);
       this.drop(oldest);
     }
     const view: View = { device, phone, request, binding, dirty: false, history: new DashboardHistory() };
@@ -138,6 +173,7 @@ export class DashboardStreams {
         // authorization survives that boundary, even on the same socket.
         if (view.updating || view.binding.owners.size) view.dirty = true;
         remove();
+        this.syncInterest();
       };
       // Let the native publisher stop first. Removing its source before
       // its abort listener runs would echo a reset to a closed stream.
@@ -145,6 +181,7 @@ export class DashboardStreams {
       if (signal.aborted) detach();
       else signal.addEventListener("abort", detach, { once: true });
       await handling;
+      this.syncInterest();
     } finally {
       if (view.opening === signal) view.opening = undefined;
       if (view.dirty && view.subscription) this.schedule();
@@ -190,7 +227,10 @@ export class DashboardStreams {
     view.dirty = false;
     try {
       const result = await this.aggregate.read(phone, view.request, signal, () => {}, view.history);
-      if (result.ok) return;
+      if (result.ok) {
+        if (view.subscription && result.value.kind === "Page") this.syncInterest();
+        return;
+      }
       if (result.error.code === E.ERR_OVERLOADED_BUSY) view.dirty = true;
       else this.drop(view, result.error.code === E.ERR_SCOPE_DENIED);
       return result.error.code;

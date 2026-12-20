@@ -88,8 +88,21 @@ export class ConnectBridge {
   // Federation summaries use the authenticated peer link. Private offers
   // and the forwarding flag are exclusively for opaque Lane 4 circuits.
   summaryOwners(phone: Session) {
-    const owners = new Map<string, SummaryReader>();
     if (!phone.authenticatedConnectIngress || ![...this.phones].some(link => link.session === phone)) return;
+    return this.summaryLinks();
+  }
+
+  // A detached phone has no authority to discover readers or perform a
+  // read. It may retain its epoch only while the original links still match.
+  retainsSummaryOwners(previous: ReadonlyMap<string, SummaryReader>) {
+    const current = this.summaryLinks();
+    if (!current || current.size !== previous.size) return false;
+    for (const [id, read] of previous) if (current.get(id) !== read) return false;
+    return true;
+  }
+
+  private summaryLinks() {
+    const owners = new Map<string, SummaryReader>();
     for (const link of this.peers) {
       const { peer: id, profiles, features, role, peerRole } = link.session;
       if (!id || !link.summaries || (profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 2

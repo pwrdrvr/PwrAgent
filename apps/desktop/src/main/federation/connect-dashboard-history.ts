@@ -23,7 +23,7 @@ export class DashboardHistory {
   private bytes = 0;
   private snapshotBytes = 0;
   private hashes = new Map<string, Buffer>();
-  private included: string[] = [];
+  private included = new Set<string>();
   revision?: Buffer;
   private readonly lifetime = new AbortController();
   get signal() { return this.lifetime.signal; }
@@ -31,7 +31,7 @@ export class DashboardHistory {
   // Missing contributors might have denied the device. Do not replay
   // formerly visible rows, including changes preceding a removal.
   includedOwner(owner: string) {
-    return this.included.includes(owner);
+    return this.included.has(owner);
   }
 
   install(page: Page, snapshotBytes: number) {
@@ -53,7 +53,7 @@ export class DashboardHistory {
     const initial = !this.revision;
     this.revision = Buffer.from(page.collection_rev);
     this.hashes = hashes;
-    this.included = [...owners];
+    this.included = owners;
     this.snapshotBytes = snapshotBytes;
     if (initial) return true;
     const event: DashboardChange = {
