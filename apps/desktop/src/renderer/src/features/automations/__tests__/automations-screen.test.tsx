@@ -417,6 +417,64 @@ describe("nav chrome parity with Settings", () => {
   });
 });
 
+describe("automation working directory inventory", () => {
+  const all = Array.from({ length: 102 }, (_, index) => ({
+    key: String(index), kind: "directory" as const, label: "Project " + index, path: "/work/project-" + index,
+  }));
+
+  async function openPicker(saved?: string) {
+    const slow = Promise.withResolvers<void>();
+    const read = vi.fn(async ({ query, cursor }: { query: { filter?: string; paths?: string[] }; cursor?: string }) => {
+      const filter = query.filter ?? "";
+      const matching = query.paths ? all.filter(row => query.paths?.includes(row.path))
+        : all.filter(row => row.path.includes(filter) || row.label.includes(filter));
+      if (filter === "Project 100") await slow.promise;
+      const offset = Number(cursor ?? 0);
+      const complete = matching.length <= offset + 100;
+      return {
+        protocol: 2, entries: [], coverage: { state: "complete" }, queryKey: filter, complete,
+        directories: matching.slice(offset, offset + 100), nextCursor: complete ? undefined : "100",
+      };
+    });
+    const api = {
+      listAutomations: async () => ({ automations: [{ ...automation, executionProfile: { cwd: saved } }] }),
+      getNavigationQueryPage: read,
+    } as unknown as DesktopApi;
+    render(<AutomationsScreen desktopApi={api} directories={all.slice(0, 100)} threads={[thread]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    fireEvent.click(screen.getByText(/^Advanced settings/));
+    return { read, slow };
+  }
+
+  it("retains rows until the latest owner search returns and selects a match past row 100", async () => {
+    const { slow, read } = await openPicker();
+    fireEvent.click(screen.getByRole("button", { name: "Choose a project" }));
+    const input = screen.getByPlaceholderText("Find a directory");
+    await screen.findByRole("option", { name: /Project 0/ });
+    fireEvent.change(input, { target: { value: "Project 100" } });
+    await waitFor(() => expect(read.mock.calls.some(([r]) => r.query.filter === "Project 100")).toBe(true));
+    expect(screen.queryByText("No matches.")).toBeNull();
+    expect(screen.getByRole("option", { name: /Project 0/ })).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "Project 101" } });
+    await screen.findByRole("option", { name: /Project 101/ });
+    await act(async () => slow.resolve());
+    fireEvent.click(screen.getByRole("option", { name: /Project 101/ }));
+    expect(screen.getByPlaceholderText("Inherit the Agent's directory")).toHaveValue("/work/project-101");
+    fireEvent.click(screen.getByRole("button", { name: "Project: Project 101" }));
+    fireEvent.change(screen.getByPlaceholderText("Find a directory"), { target: { value: "missing" } });
+    await screen.findByText("No matches.");
+  });
+
+  it("resolves an off-page saved path and continues browsing at the end of the list", async () => {
+    await openPicker(all[101].path);
+    fireEvent.click(await screen.findByRole("button", { name: "Project: Project 101" }));
+    const list = screen.getByRole("listbox", { name: "Tracked directories" });
+    await within(list).findByRole("option", { name: /Project 99/ });
+    fireEvent.scroll(list, { target: { scrollTop: 1000 } });
+    await within(list).findByRole("option", { name: /Project 100/ });
+  });
+});
+
 describe("editor stack", () => {
   const renderScreen = (overrides: Partial<DesktopApi> = {}) =>
     render(

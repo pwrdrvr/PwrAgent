@@ -21,12 +21,6 @@ export function AutomationsWindow() {
       protocol: 2, consumer: "settings", query: { kind: "messaging-threads", agentOnly: true, filter: "" }, pageSize: 100,
     } : undefined,
   });
-  const directories = useNavigationQueryResource({
-    desktopApi: api,
-    request: api?.getNavigationQueryPage ? {
-      protocol: 2, consumer: "settings", query: { kind: "directory-index" }, pageSize: 100,
-    } : undefined,
-  });
   const openThread = useCallback((backend: WindowShowThreadRequest["backend"], threadId: string, turnId?: string) => {
     void api?.openThreadInMainWindow?.({ backend, threadId, turnId });
   }, [api]);
@@ -48,7 +42,6 @@ export function AutomationsWindow() {
       <AutomationsScreen desktopApi={api} destination={destination}
         agents={<AgentsPanel onOpenThread={openThread} />}
         threads={threads.state?.page?.entries.map(entry => entry.row) ?? []}
-        directories={directories.state?.page?.directories}
         onOpenPrompts={link}
         onOpenFactory={prKey => link({ prKey })}
         onOpenWorkflowAgent={actor => openThread(actor.backend, actor.threadId)}
