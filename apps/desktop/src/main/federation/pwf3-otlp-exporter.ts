@@ -1,3 +1,4 @@
+import { rendererFields, type RendererBatch } from "@pwragent/shared/renderer-metrics";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes, randomUUID } from "node:crypto";
 import { installRecorder, type Operation, type Outcome, type Refresh } from "@pwragent/shared/app-observability";
@@ -332,6 +333,22 @@ export class Pwf3OtlpExporter {
 
   setResourceIdentity(identity: { instanceId?: string; appVersion?: string }): void {
     if (identity.appVersion) this.appVersion = identity.appVersion;
+  }
+
+  private readonly windows = new Map<number, RendererBatch>();
+  private readonly rendererTotals = new Map<string, number>();
+
+  renderer(window: number, batch?: RendererBatch): void {
+    if (!batch) {
+      this.windows.delete(window);
+    } else {
+      this.windows.set(window, batch);
+      for (const key of rendererFields) {
+        if (key === "transcripts" || key === "items" || key === "retained_bytes") continue;
+        this.rendererTotals.set(key, (this.rendererTotals.get(key) ?? 0) + batch[key]);
+      }
+    }
+    this.revision++;
   }
 
   private readonly operations = new Map<string, HistogramEntry>();
@@ -742,6 +759,18 @@ export class Pwf3OtlpExporter {
       const gauge = (name: string, unit: string, value: number) => metrics.push({
         name, unit, gauge: { dataPoints: [{ attributes: [], timeUnixNano: nowNano, asInt: String(Math.round(value)) }] },
       });
+      for (const key of ["transcripts", "items", "retained_bytes"] as const) {
+        let total = 0;
+        for (const batch of this.windows.values()) total += batch[key];
+        gauge("pwragent.renderer." + key, key === "retained_bytes" ? "By" : "1", total);
+      }
+      for (const [key, total] of this.rendererTotals) {
+        metrics.push({
+          name: "pwragent.renderer." + key, unit: key.endsWith("_ms") ? "ms" : "1",
+          sum: { aggregationTemporality: 2, isMonotonic: true,
+            dataPoints: [{ attributes: [], startTimeUnixNano: startNano, timeUnixNano: nowNano, asInt: String(Math.round(total)) }] },
+        });
+      }
       gauge("process.memory.usage", "By", memory.rss);
       gauge("v8js.memory.heap.used", "By", memory.heapUsed);
       gauge("pwragent.event_loop.lag", "ms", this.lag);

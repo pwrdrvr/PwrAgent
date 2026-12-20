@@ -95,6 +95,10 @@ export class ThreadSessionCache<T extends RetainedSession> {
   };
   readonly getSummary = () => this.summary;
 
+  retainedSessions() {
+    return this.sessions.values();
+  }
+
   get(key: string | undefined) {
     return key === undefined ? undefined : this.sessions.get(key);
   }
