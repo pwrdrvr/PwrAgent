@@ -11092,6 +11092,20 @@ describe("SettingsScreen", () => {
     expect(localRow().querySelector(".settings-nav__subchip")).toBeNull();
   });
 
+  it.each(["add", "key/ak_mathos01", "sharing/studio"])("keeps provider navigation for action %s", (action) => {
+    render(
+      <SettingsScreen
+        initialSection="models"
+        initialSubsection={`model-providers/${action}`}
+        settings={createSettingsState()}
+        onClose={() => undefined}
+      />,
+    );
+    const nav = screen.getByRole("navigation", { name: "Settings sections" });
+    expect(within(nav).getByRole("button", { name: /Model providers/ })).toHaveAttribute("aria-current", "page");
+    expect(document.querySelector(".settings-titlebar__current")).toHaveTextContent("Model providers");
+  });
+
   it("lists every AI provider in the nav under the same kind headings as the AI Providers page", () => {
     render(
       <SettingsScreen

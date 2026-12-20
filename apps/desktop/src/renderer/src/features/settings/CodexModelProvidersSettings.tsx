@@ -197,6 +197,7 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
       current = false;
     };
   }, [scanImports, props.codexHomesKey]);
+  const atLimit = props.providers.length >= CODEX_MODEL_PROVIDER_LIMIT;
   const lastNewDraftSignal = useRef(props.openNewDraftSignal ?? 0);
   const listRef = useRef<HTMLDivElement>(null);
   const revealNewDraft = useRef(false);
@@ -204,13 +205,14 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
     const nextSignal = props.openNewDraftSignal ?? 0;
     if (nextSignal > lastNewDraftSignal.current) {
       lastNewDraftSignal.current = nextSignal;
+      if (atLimit) return;
       testGeneration.current += 1;
       revealNewDraft.current = true;
       setDraft(newProvider(harness));
       setError(undefined);
       setTest(undefined);
     }
-  }, [props.openNewDraftSignal, harness]);
+  }, [props.openNewDraftSignal, harness, atLimit]);
   // Setup's "Add provider" sits above this section: bring the new form into
   // view once it has rendered, with the Name field focused.
   useEffect(() => {
@@ -267,11 +269,13 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
           ? props.providers.map((entry) => entry.id === draft.existingId ? provider : stripKeyState(entry))
           : [...others, provider],
       );
+      const effectiveSharing = draft.sharing ?? readSharing(linked);
+      if (effectiveSharing.mode !== "off" && provider.apiKeyId
+        && (draft.sharing || provider.apiKeyId !== editing?.apiKeyId)
+        && !apiKeyById.get(provider.apiKeyId)?.allowedFeatures.includes("outpost_model_proxy")) {
+        throw new Error("Allow Outpost model proxies on this key in API Keys before sharing.");
+      }
       if (draft.sharing) {
-        const key = props.snapshot?.apiKeys?.keys.find((item) => item.id === provider.apiKeyId);
-        if (draft.sharing.mode !== "off" && provider.apiKeyId && !key?.allowedFeatures.includes("outpost_model_proxy")) {
-          throw new Error("Allow Outpost model proxies on this key in API Keys before sharing.");
-        }
         sharing = validateOutpostModelProxies(updateSharing(proxies, provider, draft.sharing));
       }
     } catch (problem) {
@@ -451,12 +455,16 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
   useEffect(() => {
     const action = props.initialAction;
     if (!action || action === opened.current || draft) return;
-    if (action === "add" && props.providers.length < CODEX_MODEL_PROVIDER_LIMIT) {
+    if (atLimit && (action === "add" || action.startsWith("key/"))) {
+      opened.current = action;
+      return;
+    }
+    if (action === "add") {
       setDraft(newProvider(harness));
     } else if (action.startsWith("key/")) {
       const id = action.slice(4);
       const entry = vaultOpenCodeEntries.find((item) => item.apiKeyId === id);
-      if (!entry || props.providers.length >= CODEX_MODEL_PROVIDER_LIMIT) return;
+      if (!entry) return;
       setDraft(draftFromVaultKey(entry, apiKeyById.get(id), existingProviderIds));
     } else if (action.startsWith("sharing/")) {
       const provider = props.providers.find((item) => item.id === action.slice(8));
@@ -466,10 +474,9 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
         ?.scrollIntoView?.({ block: "center" }));
     }
     opened.current = action;
-  }, [harness, props.initialAction, props.providers, draft, vaultOpenCodeEntries, apiKeyById, existingProviderIds]);
+  }, [atLimit, harness, props.initialAction, props.providers, draft, vaultOpenCodeEntries, apiKeyById, existingProviderIds]);
 
   const disabled = props.saving || busy;
-  const atLimit = props.providers.length >= CODEX_MODEL_PROVIDER_LIMIT;
   // An endpoint that is already a provider has nothing left to import.
   const importable = isOpenCode
     ? []
@@ -499,7 +506,7 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
           testGeneration.current += 1;
           setTest(undefined);
         }
-        setDraft((current) => current ? applyPatch(current, patch) : current);
+        setDraft((current) => current ? applyPatch(current, patch, existingProviderIds) : current);
       }}
       onSave={() => void save()}
       onCancel={close}
@@ -530,6 +537,11 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
         ref={listRef}
         role="group"
       >
+        {atLimit && !draft ? (
+          <p className="settings-field__help" role="status">
+            You’ve reached the limit of {CODEX_MODEL_PROVIDER_LIMIT} model providers. Remove a provider before adding another.
+          </p>
+        ) : null}
         {totalSectionCount === 0 && !draft ? (
           <p className="settings-empty">
             {isOpenCode
@@ -2066,6 +2078,7 @@ function draftFromProvider(provider: DesktopCodexModelProvider): ProviderDraft {
 function applyPatch(
   draft: ProviderDraft,
   patch: Partial<ProviderDraft>,
+  takenIds: ReadonlySet<string>,
 ): ProviderDraft {
   const next = { ...draft, ...patch };
   if (
@@ -2099,7 +2112,8 @@ function applyPatch(
     next.testModel = undefined;
   }
   if (patch.name !== undefined && !next.idEdited && !next.existingId) {
-    next.id = slugifyProviderId(patch.name);
+    const slug = slugifyProviderId(patch.name);
+    next.id = slug ? suggestCodexModelProviderId(slug, takenIds) : "";
   }
   return next;
 }

@@ -12,7 +12,7 @@ import type {
   CodexModelProviderTestResult,
   DesktopCodexModelProvider,
 } from "@pwragent/shared/codex-model-providers";
-import { usesPortableCodexToolDiscovery } from "@pwragent/shared/codex-model-providers";
+import { CODEX_MODEL_PROVIDER_LIMIT, isValidCodexModelProviderId, usesPortableCodexToolDiscovery } from "@pwragent/shared/codex-model-providers";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { chooseSelectOption } from "../../../test/select";
@@ -933,6 +933,58 @@ describe("CodexModelProvidersSettings", () => {
   it("derives an id from a name", () => {
     expect(slugifyProviderId("Refuseless AI")).toBe("refuseless-ai");
     expect(slugifyProviderId("42 Bonsai!")).toBe("bonsai");
+  });
+
+  it.each(["Ollama", "LM Studio", "OpenRouter"])("offers a free valid ID for preset %s", (preset) => {
+    const taken = ["ollama-2", "lm-studio", "openrouter"];
+    renderSettings(taken.map((id) => ({ ...refuseless, id })));
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.click(screen.getByRole("button", { name: preset }));
+    const id = screen.getByRole<HTMLInputElement>("textbox", { name: "Provider ID" }).value;
+    expect(isValidCodexModelProviderId(id)).toBe(true);
+    expect(taken).not.toContain(id);
+    expect(screen.getByRole("button", { name: "Next" })).toBeEnabled();
+  });
+
+  it.each(["add", "key/ak_mathos01"])("explains capacity for registration action %s", (initialAction) => {
+    const providers = Array.from({ length: CODEX_MODEL_PROVIDER_LIMIT }, (_, i) => ({ ...refuseless, id: "host" + i }));
+    render(<ModelProvidersSettings harness="all" initialAction={initialAction} providers={providers}
+      saving={false} onRefresh={vi.fn()} onSave={vi.fn()} />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Remove a provider before adding another");
+    expect(screen.getByRole("button", { name: "Add provider" })).toBeDisabled();
+  });
+
+  it.each([true, false])("checks a replacement key against untouched grants (allOutposts=%s)", async (allOutposts) => {
+    const key = {
+      provider: "custom", secretStored: true, boundFeatures: [], fingerprint: "sk-a…1234",
+      allowedFeatures: ["codex_model_provider"],
+    };
+    const snapshot = {
+      secretStorage: { available: true, encrypted: true, backend: "safeStorage" },
+      apiKeys: {
+        keys: [
+          { ...key, id: "ak_original01", name: "Original", allowedFeatures: [...key.allowedFeatures, "outpost_model_proxy"] },
+          { ...key, id: "ak_replaced01", name: "Replacement" },
+        ],
+        legacySlots: { codexModelProviderIds: [] },
+      },
+      federation: {
+        memberRole: { value: "full" },
+        outpostModelProxies: [{ id: "shared", codexProviderId: refuseless.id, allOutposts, authorizedPeerId: "outpost" }],
+      },
+    } as unknown as DesktopSettingsSnapshot;
+    const { onSave } = renderSettings([{ ...refuseless, apiKeyId: "ak_original01" }], undefined, undefined, snapshot);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit" })); });
+    await chooseSelectOption(screen.getByRole("combobox", { name: "API key" }), "Replacement · sk-a…1234");
+    fireEvent.click(screen.getByRole("button", { name: "Save and reconnect" }));
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent(/Allow Outpost model proxies/);
+    fireEvent.click(screen.getByRole("radio", { name: "Off" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save and reconnect" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith([
+      expect.objectContaining({ apiKeyId: "ak_replaced01" }),
+    ], []));
   });
 
   it("requires a deliberate harness choice for generic registration", async () => {

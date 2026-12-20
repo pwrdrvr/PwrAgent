@@ -45,7 +45,7 @@ import { MessagingSettings } from "./MessagingSettings";
 import { ModelsSettings } from "./ModelsSettings";
 import { apiKeysNavSummary } from "./ApiKeysSettings";
 import { useLocalDecisionServerListing } from "./DecisionModelSettings";
-import { modelServiceEntries } from "./provider-kinds";
+import { modelServiceEntries, THIRD_PARTY_MODELS } from "./provider-kinds";
 import { ProfilesSettings } from "./ProfilesSettings";
 import { PricingSettings } from "./PricingSettings";
 import { ApplicationsSettings } from "./ApplicationsSettings";
@@ -674,7 +674,9 @@ export function SettingsScreen(props: {
   // A Plugins route to one connection's row belongs to the gateway child.
   const navSub = section === "plugins" && pluginsRouteConnectionId(route.sub)
     ? PLUGINS_MCP_GATEWAY_SECTION_ID
-    : route.sub;
+    : section === "models" && route.sub?.startsWith(`${THIRD_PARTY_MODELS.focus}/`)
+      ? THIRD_PARTY_MODELS.focus
+      : route.sub;
   // Environments routes name a project and file rather than a nav child.
   const activeSubLabel = !route.sub
     ? undefined
