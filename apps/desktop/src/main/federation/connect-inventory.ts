@@ -1,6 +1,7 @@
 import { resolveCheckState, resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
 import { isNavigationThreadInAttention, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import { buildThreadIdentityKey, isNavigationThreadRunning, navigationThreadInAttentionScope, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
@@ -53,7 +54,9 @@ export function threadRow(thread: NavigationThreadSummary, index: Inventory, now
   const state = attention(thread, index, now);
   row.set(18, state);
   row.set(19, thread.inbox?.inInbox === true && !isThreadSnoozed(thread, now));
-  const projectLabel = thread.checkoutProject?.label ?? thread.linkedDirectories?.[0]?.label;
+  const primaryDirectory = thread.linkedDirectories?.[0];
+  const projectLabel = thread.checkoutProject?.label
+    ?? (primaryDirectory ? classifyDirectory(primaryDirectory).label : undefined);
   if (projectLabel) row.set(20, boundedText(projectLabel, 100));
   if (thread.prs?.length) {
     row.set(21, thread.prs.slice(0, 8).map(pr => tuple(
