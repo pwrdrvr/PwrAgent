@@ -1722,6 +1722,7 @@ export class DesktopBackendRegistry {
   private threadTodoHandler?: PwrAgentThreadTodoHandler;
   private terminalOutputHandler?: TerminalOutputToolHandler;
   assignedAgents?: DesktopAssignedAgents;
+  setupProposalOperator?: import("@pwragent/shared/setup-proposal").SetupProposalOperator;
   workflowHandler?: WorkflowHandler;
   scriptHandler?: ScriptHandler;
   private readEmbeddingAgentTool?: () => import("../agent-tools/agent-tool-definition").AgentToolDefinition | undefined;
@@ -4046,6 +4047,15 @@ export class DesktopBackendRegistry {
     batchId: string;
     text: string;
   }): Promise<void> {
+    return this.deliverOwnerWakeup(params, "decision-batch:" + params.batchId, "Decision batch finished", params.batchId);
+  }
+
+  async deliverOwnerWakeup(
+    params: { backend: string; threadId: string; text: string },
+    queueEntryId: string,
+    title: string,
+    reference: string,
+  ): Promise<void> {
     const wake = {
       backend: params.backend as AppServerBackendKind,
       threadId: params.threadId,
@@ -4053,14 +4063,13 @@ export class DesktopBackendRegistry {
       origin: "automation" as const,
       messageOrigin: { kind: "pwragent" as const },
     };
-    const queueEntryId = `decision-batch:${params.batchId}`;
     const lock = await this.readThreadLock(wake.backend, wake.threadId);
     if (lock) {
       await this.submitHeldTurn({
         ...wake,
         queueEntryId,
         holdReason: threadLockRefusalMessage(lock),
-        title: "Decision batch finished",
+        title,
       });
       return;
     }
@@ -4071,7 +4080,7 @@ export class DesktopBackendRegistry {
         project,
         queueEntryId,
         source: "other",
-        summary: summarizeProjectHeldWakeup(`Decision batch finished: ${params.batchId}`),
+        summary: summarizeProjectHeldWakeup(`${title}: ${reference}`),
       });
       return;
     }
