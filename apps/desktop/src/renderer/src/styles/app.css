@@ -11203,12 +11203,32 @@ button.stack-display__thread,
    where the confirm button takes the pill's place under the pointer; a
    status line keeps to the left. */
 .pr-status-card__merge-row {
+  --merge-slot-h: max(24px, calc(1.2em + 9.6px));
+  font-size: 12px;
+  min-height: calc(var(--merge-slot-h) + 2px);
   display: flex;
   min-width: 0;
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
   padding: 2px 6px 0;
+}
+
+.pr-status-card__merge-row :is(.todo-split__pill, .thread-todo-card__button),
+.pr-status-card__merge-checking {
+  min-height: var(--merge-slot-h);
+}
+
+.pr-status-card__merge-checking {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: 999px;
+  color: var(--text-secondary);
+  line-height: 1.2;
+  white-space: nowrap;
 }
 
 .pr-status-card__links {
@@ -11226,6 +11246,14 @@ button.stack-display__thread,
   padding: 3px 0;
   color: var(--text-secondary);
   font-size: 12px;
+}
+
+.pr-status-card__merge-reason {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.2;
 }
 
 /* The chevron's list opens inside the card: a floating menu would take the
@@ -52056,11 +52084,12 @@ div.composer-error-row__toggle {
 /* The DataTooltipLayer portal. One instance serves every declarative
    `data-tooltip` control in the window, so it has to clear every surface
    such a control can sit in: the composer and transcript, the director voice
-   panel (135), and the full-window Settings and Automations layers (120).
-   That is the 140 layer `.pr-status-card` and `.messaging-status-tooltip` use
-   for the same reason. */
+   panel (135), the full-window Settings and Automations layers (120), and
+   the portalled popover layer (150) of the model settings panel on to-do
+   cards and Settings, whose rail and Recent rows explain themselves in
+   tooltips. At 140 those drew under the panel. */
 .viewport-tooltip.data-tooltip-layer {
-  z-index: 140;
+  z-index: 160;
 }
 
 /* A path from PathWrappingText (lib/path-wrapping-text.tsx). Each segment
@@ -67121,6 +67150,26 @@ button.stepped-bar__tick:focus-visible {
 .model-settings__option:hover .model-settings__quick-detail,
 .model-settings__option:focus-visible .model-settings__quick-detail {
   color: var(--text-secondary);
+}
+
+/* A Recent setting whose provider cannot run now is dimmed like the
+   provider's rail row; its tooltip says why, and it can still be picked.
+   Current is dimmed the same way once such a setting is picked; its check
+   keeps the accent. The meter's lit ticks and the speed bolts are dimmed
+   too: in the open composer panel they are otherwise the accent, so the row
+   read as half available. */
+.model-settings__quick-row.is-unavailable,
+.model-settings__quick-row.is-unavailable .model-settings__pill-provider,
+.model-settings__quick-row.is-unavailable .model-settings__pill-effort,
+.model-settings__quick-row.is-unavailable .model-settings__pill-bolt,
+.model-settings__current-row.is-unavailable,
+.model-settings__current-row.is-unavailable .model-settings__pill-provider,
+.model-settings__current-row.is-unavailable .model-settings__pill-bolt {
+  color: var(--text-muted);
+}
+
+.model-settings__quick-row.is-unavailable .model-settings__meter i.is-on {
+  background: var(--text-muted);
 }
 
 .model-settings__footnote {

@@ -416,6 +416,9 @@ export function McpAddServerCard(props: {
   const [draftName, setName] = useState("");
   /** The operator typed the name; nothing derived overwrites it after that. */
   const [nameTouched, setNameTouched] = useState(false);
+  /** The pasted config named the server; the server's own name does not replace it, but a new paste does. */
+  const [nameFromConfig, setNameFromConfig] = useState(false);
+  const nameKept = nameTouched || nameFromConfig;
   const [nameError, setNameError] = useState<string>();
   const [remoteDraft, setRemoteDraft] = useState<RemoteConnectionDraft>(emptyRemoteConnectionDraft);
   const [headersExpanded, setHeadersExpanded] = useState(false);
@@ -478,10 +481,15 @@ export function McpAddServerCard(props: {
   );
   // A cached probe can outlive a paste or a change to the saved accounts.
   const name = useMemo(
-    () => !nameTouched && probeResult?.ok
-      ? deriveRemoteConnectionName(sameAddress, probeResult.serverUrl, probeResult.serverName)
-      : draftName,
-    [draftName, nameTouched, probeResult, sameAddress],
+    () => {
+      if (nameTouched) return draftName;
+      // A config's name still steps aside for an account already using it at this address.
+      if (nameFromConfig) return draftName && suggestDistinctConnectionName(draftName, sameAddress);
+      return probeResult?.ok
+        ? deriveRemoteConnectionName(sameAddress, probeResult.serverUrl, probeResult.serverName)
+        : draftName;
+    },
+    [draftName, nameFromConfig, nameTouched, probeResult, sameAddress],
   );
 
   const clearProbeTimer = useCallback(() => {
@@ -500,6 +508,7 @@ export function McpAddServerCard(props: {
     setSource("");
     setName("");
     setNameTouched(false);
+    setNameFromConfig(false);
     setNameError(undefined);
     setRemoteDraft(emptyRemoteConnectionDraft());
     setHeadersExpanded(false);
@@ -678,7 +687,10 @@ export function McpAddServerCard(props: {
     setParseError(undefined);
     setError(undefined);
     setNameError(undefined);
-    if (!nameTouched && text !== source) setName("");
+    if (!nameTouched && text !== source) {
+      setName("");
+      setNameFromConfig(false);
+    }
     const trimmed = text.trim();
     if (!trimmed) {
       setKind("remote");
@@ -733,7 +745,11 @@ export function McpAddServerCard(props: {
   };
 
   const applyParsedDraft = (draft: ParsedMcpConnectionDraft, original: string, commandLine: boolean) => {
-    if (!nameTouched) setName(draft.suggestedName);
+    if (!nameTouched) {
+      setName(draft.suggestedName);
+      // A name the config chose stays put when the test reports the server's own name.
+      setNameFromConfig(draft.nameFromConfig === true);
+    }
     if (draft.kind === "remote") {
       setKind("remote");
       setSource(draft.serverUrl);
@@ -876,7 +892,7 @@ export function McpAddServerCard(props: {
     }
     if (issuerPinHost(result, remoteDraft)) return;
     const derivedName = deriveRemoteConnectionName(connectionsFor(result.serverUrl), result.serverUrl, result.serverName);
-    const displayName = !nameTouched && derivedName ? derivedName : resolvedName(derivedName);
+    const displayName = !nameKept && derivedName ? derivedName : resolvedName(derivedName);
     if (!displayName) {
       setNameError("");
       focusLater(() => nameRef.current);
@@ -921,7 +937,7 @@ export function McpAddServerCard(props: {
       const result = await api({ stdio: launch });
       if (submitSeq !== submitSeqRef.current) return undefined;
       setLocalTest(result);
-      if (result.ok && !nameTouched) {
+      if (result.ok && !nameKept) {
         const derived = deriveLocalConnectionName(
           launch.command,
           launch.args,
@@ -946,7 +962,7 @@ export function McpAddServerCard(props: {
       setError("Adding MCP connections is unavailable in this build.");
       return;
     }
-    const displayName = !nameTouched && fallbackName?.trim()
+    const displayName = !nameKept && fallbackName?.trim()
       ? fallbackName.trim()
       : resolvedName(fallbackName);
     if (!displayName) {
@@ -1319,17 +1335,71 @@ export function McpAddServerCard(props: {
                 if (next === "local" && kind !== "local") {
                   clearProbeTimer();
                   probeQueue.cancelAll();
-                  if (!nameTouched) setName("");
+                  if (!nameTouched) {
+                    setName("");
+                    setNameFromConfig(false);
+                  }
                   if (source.trim() && !looksLikeUrlText(source)) convertToLocal(source);
                   else setKind("local");
                 } else if (next === "remote" && kind !== "remote") {
-                  if (!nameTouched) setName("");
+                  if (!nameTouched) {
+                    setName("");
+                    setNameFromConfig(false);
+                  }
                   setKind("remote");
                 }
               }}
             />
           )}
         </div>
+
+        {kind === "batch" && batch ? null : (
+          <div className="settings-mcp-add__field">
+            <label className="settings-mcp-add__label" htmlFor={`${id}-name`}>Name</label>
+            <div className="settings-mcp-add__control">
+              <input
+                ref={nameRef}
+                aria-describedby={nameClash !== undefined ? `${id}-name-error` : undefined}
+                aria-invalid={nameClash !== undefined ? true : undefined}
+                className="settings-input"
+                disabled={disabled}
+                id={`${id}-name`}
+                placeholder={kind === "local" ? "Project files" : "Atlassian"}
+                value={name}
+                onChange={(event) => {
+                  setName(event.target.value);
+                  setNameTouched(true);
+                  setNameError(undefined);
+                }}
+                onFocus={(event) => {
+                  if (!nameTouched && sameAddress.length > 0) event.currentTarget.select();
+                }}
+              />
+              {nameClash !== undefined ? (
+                <p className="settings-mcp-add__field-error" id={`${id}-name-error`} role="alert">
+                  {nameClash
+                    ? <>{nameClash} already uses this name for this address.</>
+                    : <>Name this connection.</>}
+                  {nameClash ? (
+                    <button
+                      className="settings-mcp-add__status-action"
+                      disabled={disabled}
+                      type="button"
+                      onClick={() => {
+                        setName(suggestDistinctConnectionName(name, sameAddress));
+                        setNameTouched(true);
+                        setNameError(undefined);
+                        focusLater(() => primaryRef.current);
+                      }}
+                    >
+                      Use &ldquo;{suggestDistinctConnectionName(name, sameAddress)}&rdquo;
+                    </button>
+                  ) : null}
+                </p>
+              ) : null}
+            </div>
+          </div>
+        )}
 
         {kind === "local" ? (
           <>
@@ -1342,7 +1412,7 @@ export function McpAddServerCard(props: {
               resolvedCommand={localTest?.ok ? localTest.command : undefined}
               onChange={(next) => {
                 setError(undefined);
-                if (!nameTouched && next.commandLine !== localDraft.commandLine) {
+                if (!nameKept && next.commandLine !== localDraft.commandLine) {
                   setName("");
                 }
                 setLocalDraft(next);
@@ -1409,53 +1479,7 @@ export function McpAddServerCard(props: {
           </div>
         )}
 
-        {kind === "batch" && batch ? renderBatch(batch) : (
-          <div className="settings-mcp-add__field">
-            <label className="settings-mcp-add__label" htmlFor={`${id}-name`}>Name</label>
-            <div className="settings-mcp-add__control">
-              <input
-                ref={nameRef}
-                aria-describedby={nameClash !== undefined ? `${id}-name-error` : undefined}
-                aria-invalid={nameClash !== undefined ? true : undefined}
-                className="settings-input"
-                disabled={disabled}
-                id={`${id}-name`}
-                placeholder={kind === "local" ? "Project files" : "Atlassian"}
-                value={name}
-                onChange={(event) => {
-                  setName(event.target.value);
-                  setNameTouched(true);
-                  setNameError(undefined);
-                }}
-                onFocus={(event) => {
-                  if (!nameTouched && sameAddress.length > 0) event.currentTarget.select();
-                }}
-              />
-              {nameClash !== undefined ? (
-                <p className="settings-mcp-add__field-error" id={`${id}-name-error`} role="alert">
-                  {nameClash
-                    ? <>{nameClash} already uses this name for this address.</>
-                    : <>Name this connection.</>}
-                  {nameClash ? (
-                    <button
-                      className="settings-mcp-add__status-action"
-                      disabled={disabled}
-                      type="button"
-                      onClick={() => {
-                        setName(suggestDistinctConnectionName(name, sameAddress));
-                        setNameTouched(true);
-                        setNameError(undefined);
-                        focusLater(() => primaryRef.current);
-                      }}
-                    >
-                      Use &ldquo;{suggestDistinctConnectionName(name, sameAddress)}&rdquo;
-                    </button>
-                  ) : null}
-                </p>
-              ) : null}
-            </div>
-          </div>
-        )}
+        {kind === "batch" && batch ? renderBatch(batch) : null}
 
         {kind === "remote" && ipc ? (
           <div className="settings-mcp-add__field">

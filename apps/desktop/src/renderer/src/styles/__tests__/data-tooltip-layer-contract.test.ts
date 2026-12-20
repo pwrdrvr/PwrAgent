@@ -60,5 +60,8 @@ describe("data-tooltip layer contract", () => {
     // context, and the director voice panel floats over them.
     expect(layer).toBeGreaterThan(zIndex(cssRuleBody(".app-shell__settings-layer", appCss)));
     expect(layer).toBeGreaterThan(zIndex(cssRuleBody(".director-voice-panel", voiceCss)));
+    // The model settings panel is portalled on to-do cards and in Settings,
+    // and its rail and Recent rows carry data-tooltips.
+    expect(layer).toBeGreaterThan(zIndex(cssRuleBody(".model-settings__panel--below", appCss)));
   });
 });

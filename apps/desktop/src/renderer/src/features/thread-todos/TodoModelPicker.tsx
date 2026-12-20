@@ -20,7 +20,7 @@ import {
 } from "../composer/ModelSettingsPicker";
 import { modelSettingsSearchEntries } from "../composer/model-settings-search";
 import { MODEL_DEFAULT_EFFORT, splitEffortChoices } from "../composer/model-settings-picker-model";
-import { providerPickerDropdownOptions } from "../composer/provider-picker-options";
+import { providerPickerDropdownOptions, recentProviderState } from "../composer/provider-picker-options";
 import { useTodoDispatchBackends, useTodoDispatchContext } from "./TodoDispatchProvider";
 import { customTodoDispatchSettings, formatTodoDispatchSettings, todoDispatchRecentResolves } from "./todo-dispatch-model";
 
@@ -142,6 +142,7 @@ export function TodoModelPicker(props: MachinePickerProps) {
       model: entry?.label ?? settings.model ?? "Default model",
       ...(settings.reasoningEffort ? { effort: settings.reasoningEffort, effortStops: stopsFor(settings) } : {}),
       ...(detail ? { detail } : {}),
+      ...recentProviderState(providerChoices.options, settings.backend, settings.model),
       selected: todoSettingsIdentity(settings) === selectedIdentity,
       onPick: () => props.onPick(settings),
     };

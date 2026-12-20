@@ -19,7 +19,8 @@ statement time. No telemetry queries or writes. Refreshes report rows and bytes.
 Renderer measurements cover commits, paint latency, long tasks and retained data.
 
 Only fixed operation, trigger, result, process and error categories belong on
-metrics. Keep identifiers on spans only. Never include arguments, SQL, paths,
+metrics. A random service.instance.id resource attribute distinguishes process
+lifetimes. Keep application identifiers on spans only. Never include arguments, SQL, paths,
 titles, text, error messages or credentials. Local refusal records retain the
 existing peer and method plus a bounded router code. Correlate sampled owner work
 through async context. Keep slow operations (10 ms or longer), stalls and errors,

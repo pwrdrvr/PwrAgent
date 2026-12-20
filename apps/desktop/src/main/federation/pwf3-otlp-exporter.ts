@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { installRecorder, type Operation, type Outcome, type Refresh } from "@pwragent/shared/app-observability";
 import { getMainLogger } from "../log";
 
@@ -14,6 +14,7 @@ const DEFAULT_TIMEOUT_MS = 2_000;
 const MAX_BACKOFF_MS = 120_000;
 const MAX_METRIC_SERIES = 512;
 const MAX_PENDING_LOGS = 64;
+let processInstanceId: string | undefined;
 const MAX_ATTRIBUTE_LENGTH = 128;
 
 const RPC_DURATION_BOUNDS_MS = [
@@ -362,7 +363,7 @@ export class Pwf3OtlpExporter {
   }
 
   recordOperation(name: Operation, elapsedMs: number, result: Outcome, reason?: string,
-    current?: { traceId: string; spanId: string; children: object[] }, end = this.now()): void {
+    current?: { traceId: string; spanId: string; children: object[] }, endMs = this.now()): void {
     const attributes = () => [kvString("operation", name), kvString("result", result),
       ...(reason ? [kvString("trigger", reason)] : [])];
     this.addHistogram(this.operations, name + result + reason, elapsedMs, attributes, () => [], "other");
@@ -371,13 +372,15 @@ export class Pwf3OtlpExporter {
     const children = current?.children ?? parent?.children;
     if (this.spans.length >= 512 || (parent && parent.children.length >= 64)) return;
     if (!parent && elapsedMs < 10 && result === "ok" && Math.random() >= 1 / 256) return;
+    const end = BigInt(toNanoString(endMs));
+    const duration = BigInt(Math.round(elapsedMs * 1_000_000));
     const span = {
       traceId: current?.traceId ?? parent?.traceId ?? randomBytes(16).toString("hex"),
       spanId: current?.spanId ?? randomBytes(8).toString("hex"),
       parentSpanId: parent?.spanId,
       name, kind: 1,
-      startTimeUnixNano: toNanoString(end - elapsedMs),
-      endTimeUnixNano: toNanoString(end),
+      startTimeUnixNano: (end > duration ? end - duration : 0n).toString(),
+      endTimeUnixNano: end.toString(),
       attributes: name.startsWith("sqlite.")
         ? [...attributes(), kvString("db.system.name", "sqlite"), kvString("db.connection", "writer")]
         : attributes(),
@@ -638,7 +641,9 @@ export class Pwf3OtlpExporter {
       body: { stringValue: sanitizeAttrValue(params.body, 128) },
       attributes: attrs,
     });
-    this.revision += 1;
+    // Include an initial gauge snapshot with the runtime enable log. Later
+    // logs have their own queue and do not invalidate cumulative metrics.
+    if (this.revision === 0) this.revision++;
   }
 
   buildMetricsPayload(nowMs = this.now()): OtlpMetricsPayload {
@@ -762,7 +767,7 @@ export class Pwf3OtlpExporter {
     }
     this.beforeFlush?.();
     const isDirty = this.revision !== this.exportedRevision;
-    if (!isDirty && this.pendingLogs.length === 0) {
+    if (!isDirty && this.pendingLogs.length === 0 && this.spans.length === 0) {
       return true;
     }
     this.flushing = true;
@@ -771,14 +776,17 @@ export class Pwf3OtlpExporter {
     const targetRevision = this.revision;
     const logsToSend = this.pendingLogs.splice(0, MAX_PENDING_LOGS);
     let logsDelivered = logsToSend.length === 0;
+    let pendingPeak = 0;
     try {
       if (isDirty) {
         const metricsPayload = this.buildMetricsPayload(now);
+        pendingPeak = this.lag;
         this.lag = 0;
         await this.postJson(`${this.endpoint}/v1/metrics`, metricsPayload, stopSignal);
         if (this.stopped || stopSignal.aborted) {
           return false;
         }
+        pendingPeak = 0;
         this.exportedRevision = Math.max(this.exportedRevision, targetRevision);
       }
       if (logsToSend.length > 0) {
@@ -790,7 +798,9 @@ export class Pwf3OtlpExporter {
         }
       }
       if (this.spans.length) {
-        const spans = this.spans.splice(0);
+        // Keep the in-flight prefix in the bounded queue until acknowledged.
+        // A concurrent recording can only append after this snapshot.
+        const spans = this.spans.slice();
         await this.postJson(`${this.endpoint}/v1/traces`, {
           resourceSpans: [{
             resource: { attributes: this.resourceAttributes() },
@@ -798,6 +808,7 @@ export class Pwf3OtlpExporter {
           }],
         }, stopSignal);
         if (stopSignal.aborted) return false;
+        this.spans.splice(0, spans.length);
       }
       if (this.consecutiveFailures > 0) {
         log.info("federation OTLP collector recovered", {
@@ -814,6 +825,9 @@ export class Pwf3OtlpExporter {
       if (this.stopped || stopSignal.aborted) {
         return false;
       }
+      // Heartbeats continue while the POST is in flight. Retain both peaks
+      // until metrics succeed, independently of later log or trace failures.
+      this.lag = Math.max(this.lag, pendingPeak);
       if (!logsDelivered && logsToSend.length > 0) {
         this.requeueLogs(logsToSend);
       }
@@ -859,6 +873,7 @@ export class Pwf3OtlpExporter {
 
   private resourceAttributes(): OtlpKeyValue[] {
     const attrs: OtlpKeyValue[] = [
+      kvString("service.instance.id", processInstanceId ??= randomUUID()),
       kvString("service.name", process.versions.electron ? "pwragent.desktop" : "pwragent.headless"),
     ];
     if (this.appVersion) attrs.push(kvString("service.version", this.appVersion));

@@ -42,10 +42,12 @@ and requires no PwrAgent restart.
 
 ```bash
 docker run --rm -d --name pwragent-aspire \
-  -p 127.0.0.1:18888:18888 -p 127.0.0.1:18889:18889 \
+  -p 127.0.0.1:18888:18888 -p 127.0.0.1:18889:18890 \
   -e DOTNET_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS=true \
   mcr.microsoft.com/dotnet/aspire-dashboard:latest
 ```
+
+Aspire uses container port `18890` for OTLP/HTTP and `18889` for OTLP/gRPC.
 
 Then enable live export via MCP:
 
@@ -59,6 +61,9 @@ Then enable live export via MCP:
 ```
 
 Open `http://127.0.0.1:18888` (Metrics -> `pwragent` and Structured Logs).
+
+If `failedBatches` grows, run `docker port pwragent-aspire` and check that
+`18890/tcp` maps to `127.0.0.1:18889`.
 
 ### Option B: Grafana LGTM (Prometheus + Loki + `mcp-grafana` queries)
 

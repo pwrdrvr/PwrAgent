@@ -2,9 +2,13 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { formatCodexProviderModelId } from "@pwragent/shared/codex-model-providers";
 import type { BackendModelOption, CodexModelProviderCatalogState } from "@pwragent/shared/contracts/backend";
-import { buildProviderPickerEntries, type ProviderPickerBackend } from "@pwragent/shared/provider-picker";
+import {
+  buildProviderPickerEntries,
+  codexModelProviderPickerValue,
+  type ProviderPickerBackend,
+} from "@pwragent/shared/provider-picker";
 import { modelSettingsSearchEntries } from "../model-settings-search";
-import { providerPickerDropdownOptions } from "../provider-picker-options";
+import { providerPickerDropdownOptions, recentProviderState } from "../provider-picker-options";
 
 /**
  * The provider rail. Every provider the owner offers keeps its place, in
@@ -28,6 +32,17 @@ const ownerArbitrary = fc.record({
   others: fc.subarray(["claude", "acp:grok"] as const),
 });
 type Owner = typeof ownerArbitrary extends fc.Arbitrary<infer T> ? T : never;
+
+/** A Recent setting: on a registered model provider, on OpenAI, or on another backend. */
+const recentArbitrary = fc.oneof(
+  fc.record({
+    on: fc.constant("provider" as const),
+    id: fc.constantFrom(...PROVIDER_IDS),
+    model: fc.constantFrom(...UPSTREAM_IDS),
+  }),
+  fc.record({ on: fc.constant("openai" as const), model: fc.option(fc.constantFrom(...UPSTREAM_IDS), { nil: undefined }) }),
+  fc.record({ on: fc.constantFrom("claude" as const, "acp:grok" as const) }),
+);
 
 function toBackends(owner: Owner): ProviderPickerBackend[] {
   const models: BackendModelOption[] = [
@@ -80,6 +95,30 @@ describe("the provider rail", () => {
       const runnable = entries.filter((entry) => !cannotRun(owner, entry.value));
       expect(found.map((row) => [row.providerValue, row.modelValue])).toEqual(
         runnable.flatMap((entry) => entry.models.map((model) => [entry.value, model.id])));
+    }), { numRuns: 100 });
+  });
+
+  it("dims a Recent setting exactly when its provider's rail row is dimmed, with that row's tooltip", () => {
+    fc.assert(fc.property(ownerArbitrary, fc.array(recentArbitrary, { maxLength: 6 }), (owner, recents) => {
+      const entries = buildProviderPickerEntries(toBackends(owner));
+      const { options } = providerPickerDropdownOptions(entries, undefined);
+      for (const recent of recents) {
+        const state = recent.on === "provider"
+          ? recentProviderState(options, "codex", formatCodexProviderModelId(recent.id, recent.model))
+          : recent.on === "openai"
+            ? recentProviderState(options, "codex", recent.model)
+            : recentProviderState(options, recent.on, `${recent.on}-model`);
+        // Only a registered model provider can be dimmed; OpenAI and other
+        // backends never are.
+        const row = recent.on === "provider"
+          ? options.find((option) => option.value === codexModelProviderPickerValue(recent.id))
+          : undefined;
+        const dimmed = row !== undefined && cannotRun(owner, row.value);
+        expect(Boolean(state.unavailable), JSON.stringify(recent)).toBe(dimmed);
+        expect(Boolean(state.unavailable)).toBe(Boolean(row?.unavailable));
+        expect(state.unavailableReason).toBe(
+          dimmed ? [row.description, row.tooltip].filter(Boolean).join(". ") || undefined : undefined);
+      }
     }), { numRuns: 100 });
   });
 });

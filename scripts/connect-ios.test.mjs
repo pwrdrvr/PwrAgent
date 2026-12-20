@@ -46,6 +46,12 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
   dom = new JSDOM(source("Web/index.html"), { pretendToBeVisual: true });
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", window.document);
+  // jsdom has no modal top layer. Native focus and presentation are exercised on iOS.
+  window.HTMLDialogElement.prototype.showModal ??= function() { this.open = true; };
+  window.HTMLDialogElement.prototype.close ??= function() {
+    this.open = false;
+    this.dispatchEvent(new window.Event("close"));
+  };
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const host = { id: ownerId, hostname: "test.example.com", label, key: "A".repeat(43), team: "team.cloudflareaccess.com", device, protocol: 3, provisioned: true };
   const opened = [], failures = new Map();
@@ -105,7 +111,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       const next = String(cursor + 1);
       if (!list) {
         const limit = args.get(2);
-        await history?.(cursor, limit);
+        await history?.(cursor, limit, rows);
         return tuple(rows.slice(0, limit).map(row => tuple(row.get(1), [row])), next, undefined, tuple(1, 0));
       }
       const result = new Map([[6, rows], [7, next]]);
@@ -445,6 +451,194 @@ it("clears a revoked transcript without a reconnect or a stale reply", async () 
   expect(document.getElementById("status").textContent).toContain("removed access");
   expect(opens()).toBe(2);
   expect(calls.some(([, method]) => method === "command.dispatch")).toBe(false);
+});
+
+it("renders ordinary transcript structure without interpreting markup as executable content", async () => {
+  const { main, tick } = await phone({ history(_cursor, _limit, rows) {
+    rows[0] = tuple("0", "user", "Review handoff\n" + "Detail ".repeat(50), "automation");
+    rows[1] = tuple("1", "user", "<script>alert(1)</script> [bad](javascript:alert) [local](file:///tmp/test)");
+    rows[2].set(3, [
+      "## Result", "1. **Passed**", "2. *Next* with `code`", "", "- [Docs](https://example.org/docs)",
+      "![Chart](https://tracker.example/pixel)", "```html", "<img src=x> **literal**", "```",
+    ].join("\n"));
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  expect(main.querySelector("article h2")?.textContent).toBe("Result");
+  expect(main.querySelector("ol strong")?.textContent).toBe("Passed");
+  expect(main.querySelector("ol em")?.textContent).toBe("Next");
+  expect(main.querySelector("li code")?.textContent).toBe("code");
+  expect(main.querySelector("pre code")?.textContent).toContain("<img src=x> **literal**");
+  expect(main.querySelector("ul a")?.href).toBe("https://example.org/docs");
+  expect(main.querySelectorAll("a")).toHaveLength(1);
+  expect(main.querySelector("script,img,iframe,object")).toBeNull();
+  expect(main.textContent).toContain("<script>alert(1)</script>");
+  expect(main.textContent).toContain("Chart");
+  expect(main.querySelector("details summary")?.textContent).toContain("Automation");
+  expect(main.querySelector("details")?.open).toBe(false);
+  expect(main.querySelector(".latest-answer small")?.textContent).toContain("Latest answer");
+});
+
+it.each([
+  ["github.com", "org", "pull", "#"],
+  ["gitlab.com", "group/subgroup", "-/merge_requests", "!"],
+])("reads only a tapped %s review and ignores a closed sheet's answer", async (provider, org, path, mark) => {
+  const gate = Promise.withResolvers();
+  const url = "https://" + provider + "/" + org.toUpperCase() + "/App/" + path + "/42";
+  let lookups = 0;
+  const { main, tick, calls, disconnect } = await phone({
+    navigation: 4,
+    reviews: [tuple(provider, org, "app", 42, "Saved")],
+    history(_cursor, _limit, rows) {
+      for (const row of rows) row.set(3, ("[Change](" + url + ") ").repeat(12));
+    },
+    page: async (result, _, id, review) => {
+      if (!review) return result;
+      lookups++;
+      expect(review).toEqual(tuple(provider, org, "app", 42));
+      if (lookups === 1) await gate.promise;
+      result.get(6)[0].set(21, [tuple(provider, org, "app", 42, "Review from owner", "passing", "open")
+        .set(12, "a".repeat(40)).set(13, mark === "!" ? "gitlab" : "github")]);
+      return result.set(10, tuple(123456));
+    },
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  const chips = main.querySelectorAll("button.forge-chip");
+  expect(chips).toHaveLength(36);
+  expect(chips[0].textContent).toContain("App" + mark + "42");
+  expect(lookups).toBe(0);
+  chips[0].focus();
+  chips[0].click();
+  chips[0].click();
+  await tick();
+  expect(lookups).toBe(1);
+  const sheet = document.querySelector("dialog");
+  expect(sheet.querySelector("a").href).toBe(url);
+  sheet.querySelector("button").click();
+  gate.resolve();
+  await tick();
+  expect(document.querySelector("dialog")).toBeNull();
+  expect(document.activeElement).toBe(chips[0]);
+  chips[0].click();
+  await tick();
+  const detail = document.querySelector("dialog");
+  expect(detail.textContent).toContain("Review from owner");
+  expect(detail.textContent).toContain("a".repeat(40));
+  expect(detail.textContent).toContain("Last checked");
+  expect(calls.some(([, method]) => method === "command.dispatch")).toBe(false);
+  disconnect(ownerId);
+  expect(document.querySelector("dialog")).toBeNull();
+});
+
+it("keeps a sheet through activity during and after verification, until detachment", async () => {
+  const gate = Promise.withResolvers();
+  const reviews = [tuple("github.com", "Acme", "Web", 7, "Attached review")];
+  let checks = 0, summaries = 0;
+  const { main, tick, invalidate } = await phone({
+    navigation: 4, reviews,
+    history(_cursor, _limit, rows) {
+      rows[0].set(3, "https://github.com/Acme/Web/pull/7");
+    },
+    async page(result, _, id, review) {
+      if (!review) summaries++;
+      if (review) {
+        checks++;
+        await gate.promise;
+        result.set(10, tuple(123456));
+      }
+      return result;
+    },
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  main.querySelector("button.forge-chip").click();
+  await tick();
+  const sheet = document.querySelector("dialog");
+  expect(checks).toBe(1);
+  invalidate();
+  await tick(450);
+  expect(document.querySelector("dialog")).toBe(sheet);
+  gate.resolve();
+  await tick();
+  expect(sheet.textContent).toContain("Attached review");
+  const before = summaries;
+  for (let i = 0; i < 50; i++) invalidate();
+  await tick(450);
+  expect(document.querySelector("dialog")).toBe(sheet);
+  expect(summaries - before).toBe(1);
+  expect(checks).toBe(1);
+  reviews.length = 0;
+  invalidate();
+  await tick(450);
+  expect(document.querySelector("dialog")).toBeNull();
+});
+
+it("keeps authored links separate from review authority and code", async () => {
+  const { main, tick, calls } = await phone({
+    navigation: 4,
+    history(_cursor, _limit, rows) {
+      rows[0].set(3, "https://github.com/acme/web/pull/7#files");
+      rows[1].set(3, "`https://github.com/acme/web/pull/9` https://github.com.invalid/acme/web/pull/8");
+      rows[2].set(3, "https://github.com/acme/web/issues/4 https://gitlab.com/acme/web/-/issues/3");
+    },
+    reviews: [tuple("github.com", "other", "web", 7, "Different review")],
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  expect(main.querySelectorAll("button.forge-chip")).toHaveLength(1);
+  expect(main.querySelectorAll("a.forge-chip")).toHaveLength(2);
+  main.querySelector("button.forge-chip").click();
+  await tick();
+  const detail = document.querySelector("dialog");
+  expect(detail.textContent).not.toContain("Different review");
+  expect(detail.querySelector("a").href).toBe("https://github.com/acme/web/pull/7#files");
+  expect(calls.some(([, method]) => method === "command.dispatch")).toBe(false);
+});
+
+it("bounds rich nodes and keeps long or incomplete input readable without fetching it", async () => {
+  const dense = "- **value**\n".repeat(1500);
+  const large = "# " + "x".repeat(40000);
+  const { main, tick } = await phone({ history(_cursor, _limit, rows) {
+    rows[0].set(3, dense);
+    rows[1].set(3, large);
+    rows[2].set(3, "[private](https://user:password@example.org) [bad](data:text/html,x)\n```\nhttps://example.org");
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  const messages = main.querySelectorAll(".message-body");
+  expect(messages[0].textContent).toBe(dense);
+  expect(messages[1].textContent).toBe(large);
+  expect(main.querySelectorAll("article *").length).toBeLessThan(20);
+  expect(main.querySelector("a,img")).toBeNull();
+  expect(main.querySelector("pre code")?.textContent).toBe("https://example.org");
+});
+
+it("replaces only the streamed article and leaves earlier links focused across paging", async () => {
+  let last = "A **partial";
+  const { main, tick, invalidate } = await phone({ history(cursor, _limit, rows) {
+    if (cursor) return;
+    rows[0].set(3, "[Docs](https://example.org/docs)");
+    rows[2].set(3, last);
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  const original = [...main.querySelectorAll("article")];
+  expect(original[2].textContent).toContain("**partial");
+  const link = original[0].querySelector("a");
+  link?.focus();
+  last += " answer**";
+  invalidate();
+  await tick(401);
+  const updated = [...main.querySelectorAll("article")];
+  expect(updated.filter(node => !original.includes(node))).toHaveLength(1);
+  expect(updated[2].querySelector("strong")?.textContent).toBe("partial answer");
+  expect(link).toBeTruthy();
+  expect(document.activeElement).toBe(link);
+  main.firstElementChild.click();
+  await tick();
+  expect(main.querySelectorAll("article")).toHaveLength(5);
+  expect(document.activeElement).toBe(link);
 });
 
 it("keeps the earlier page after a double tap on its cursor", async () => {
@@ -921,6 +1115,68 @@ it.each(["head", "thread"])("opens the current review after only its %s changes"
   main.querySelector(".notice").click();
   await tick();
   expect(calls.at(-1)).toEqual([ownerId, "thread.history", change === "thread" ? "1" : "0", "codex"]);
+});
+
+it.each(["attached", "moved", "navigate", "gateway"])("returns from a linked thread only to the original current review (%s)", async outcome => {
+  const pr = tuple("github.com", "org", "repo", 7, "Repair", "passing", "open");
+  const inventory = Promise.withResolvers();
+  let returning = false, exact = 0;
+  const routed = outcome === "gateway" ? [{ id: computerId(3), key: "B".repeat(43), via: ownerId, hostname: "", team: "" }] : [];
+  const { main, tick } = await phone({ navigation: 4, extra: routed, offers: routed, page: async (page, _, id, review) => {
+    if (id !== (routed[0]?.id ?? ownerId)) return page;
+    if (returning && !review) await inventory.promise;
+    const target = returning && outcome === "moved" ? 1 : 0;
+    page.get(6)[target].set(21, [new Map(pr).set(12, returning ? "new-sha" : "old-sha")]);
+    if (review) {
+      exact++;
+      page.set(10, tuple(100 + exact));
+    }
+    return page;
+  } });
+  selectTab("Reviews");
+  main.scrollTop = 60;
+  main.querySelector(".review").focus();
+  main.querySelector(".review").click();
+  await tick();
+  expect(main.textContent).toContain("old-sha");
+  main.scrollTop = 140;
+  main.querySelector(".notice").click();
+  await tick();
+  const back = document.getElementById("back");
+  expect(back.textContent).toContain("Review #7");
+  returning = true;
+  const gateway = Promise.withResolvers();
+  if (routed.length) {
+    const open = openViewer.getMockImplementation();
+    openViewer.mockImplementationOnce(async (...args) => {
+      await gateway.promise;
+      return open(...args);
+    });
+  }
+  back.click();
+  await tick();
+  if (routed.length) {
+    expect(exact).toBe(1);
+    gateway.resolve();
+    await tick();
+  }
+  expect(main.querySelector(".facts")).toBeNull();
+  if (outcome === "navigate") selectTab("Threads");
+  inventory.resolve();
+  await tick();
+  if (outcome === "moved" || outcome === "navigate") {
+    expect(exact).toBe(1);
+    expect(main.querySelector(".facts")).toBeNull();
+    expect(main.querySelector(outcome === "navigate" ? ".thread" : ".review")).toBeTruthy();
+    return;
+  }
+  expect(exact).toBe(2);
+  expect(main.textContent).toContain("new-sha");
+  expect(document.activeElement).toBe(main.querySelector(".notice"));
+  expect(main.scrollTop).toBe(140);
+  back.click();
+  expect(main.scrollTop).toBe(60);
+  expect(document.activeElement).toBe(main.querySelector(".review"));
 });
 
 it("discards review details when the operator leaves the list during the exact read", async () => {

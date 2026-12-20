@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { Pwf3CollectionId as Id, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, Pwf3FrameType, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import type { DurableTurnPayload, DurableTurnReceipt, SubmitDurableTurnRequest, GetDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
 import { connectOrigin, hostId } from "@pwragent/federation/connect";
@@ -10,6 +10,7 @@ import { CborSizeError, encodeCbor, failure } from "@pwragent/federation/pwf3/cb
 import { encodeWireError } from "@pwragent/federation/pwf3/codec";
 import { CollectionRpc } from "@pwragent/federation/pwf3-navigation/rpc";
 import { ConnectDashboard, type DashboardGateway } from "./connect-dashboard";
+import { DashboardStreams } from "./connect-dashboard-streams";
 import { ConnectFeed } from "./connect-feed";
 import { body, record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { fields, type Options, type Session } from "@pwragent/federation/pwf3-transport/session";
@@ -66,15 +67,15 @@ export class ConnectReads {
   private sequence = 1n;
   private busy = 0;
 
-  private readonly aggregate?: ConnectDashboard;
+  private readonly aggregate?: DashboardStreams;
 
   constructor(private readonly owner: Owner) {
-    if (owner.gateway) this.aggregate = new ConnectDashboard(owner.gateway, async (session, cursor, signal) => {
+    if (owner.gateway) this.aggregate = new DashboardStreams(new ConnectDashboard(owner.gateway, async (session, cursor, signal) => {
       const index = await this.inventory(signal);
       return this.collections.read("local:" + session.peer, {
         collection_id: Id.THREAD_LIST, scope_params: inventoryScope, cursor, page_limit: 50,
       }, { ...deniedSources, [Id.THREAD_LIST]: () => this.dashboard(index, session) });
-    });
+    }));
   }
 
   private async inventory(signal: AbortSignal) {
@@ -124,12 +125,14 @@ export class ConnectReads {
   }
 
   invalidateOwnerName() {
+    this.aggregate?.invalidate();
     for (const [session, events] of this.feeds) {
       if (!events.thread && (session.profiles?.get(1) ?? 0) >= 3) events.log.rotate();
     }
   }
 
   invalidate(changed?: ReadonlySet<string>) {
+    this.aggregate?.invalidate();
     this.sequence++;
     for (const [session, events] of this.feeds) {
       const thread = events.thread;
@@ -139,9 +142,13 @@ export class ConnectReads {
     }
   }
 
+  invalidateRemote(owner: string) { this.aggregate?.invalidate(owner); }
+  refreshDashboard() { this.aggregate?.refresh(); }
+  dispose() { this.aggregate?.dispose(); }
+
   closed = (session: Session) => {
     this.feeds.delete(session);
-    this.aggregate?.close(session);
+    this.aggregate?.closed(session);
   };
 
   handle: Options["handle"] = async (frame, signal, session) => {
@@ -157,6 +164,10 @@ export class ConnectReads {
       this.feeds.set(session, feed);
     }
     if (frame.lane === 3) {
+      if (this.aggregate && !envelope.has(5) && frame.frameType === Pwf3FrameType.EventStream.SUB_OPEN
+        && envelope.get(2) === "dashboard") {
+        return this.aggregate.open(frame, signal, session, feed.server);
+      }
       if (envelope.has(5) || !await feed.server.handle(frame, signal, session)) session.close();
       return;
     }

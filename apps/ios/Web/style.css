@@ -78,6 +78,28 @@ small { display: block; font-size: .79rem; font-weight: normal; color: var(--sec
 article { white-space: pre-wrap; padding: 12px 0; line-height: 1.45; -webkit-user-select: text; }
 article small { color: var(--muted); margin-bottom: 5px; }
 article.user { margin: 12px 0 8px 12%; background: #302115; padding: 12px; border-radius: 16px 16px 5px 16px; }
+article.latest-answer { border-inline-start: 2px solid var(--accent); padding-inline-start: 12px; }
+article.latest-answer > small { color: var(--bright); }
+article summary { min-height: 44px; padding: 8px 0; color: var(--secondary); cursor: pointer; }
+article summary small { display: inline; margin-inline-end: .6em; color: var(--bright); }
+article details:not([open]) summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.message-body :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 1.08em; line-height: 1.25; font-weight: 650; text-transform: none; letter-spacing: normal;
+  color: inherit; margin: 1em 0 .4em;
+}
+.message-body h1 { font-size: 1.4em; }
+.message-body h2 { font-size: 1.2em; }
+.message-body :is(p, ol, ul, pre) { white-space: normal; margin: .65em 0; color: inherit; }
+.message-body > :first-child { margin-top: 0; }
+.message-body > :last-child { margin-bottom: 0; }
+.message-body :is(ol, ul) { padding-inline-start: 1.65em; }
+.message-body li + li { margin-top: .3em; }
+.message-body li::marker, .message-body a { color: var(--bright); }
+.message-body a { text-underline-offset: .18em; }
+.message-body a span, .image-fallback { font-size: .85em; color: var(--secondary); }
+.message-body code { font: .9em ui-monospace, monospace; white-space: pre-wrap; background: var(--panel); }
+.message-body pre { overflow-x: auto; padding: .75em; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.message-body pre code { white-space: pre; color: inherit; }
 p { line-height: 1.5; color: var(--secondary); }
 code { color: var(--bright); font-size: .95rem; }
 h1 + code { font-size: 1.55rem; letter-spacing: .12em; }
@@ -97,3 +119,20 @@ footer, #tabs { background: var(--panel); padding: 8px 12px; border-top: 1px sol
 .facts div + div { border-top: 1px solid var(--line); }
 .facts small { margin: 0 0 4px; color: var(--muted); }
 .facts code { font-size: .83rem; }
+
+.message-body .forge-chip {
+  display: inline-flex; align-items: center; vertical-align: middle; max-width: 100%; min-height: 44px;
+  padding: 6px 10px; font: 550 .86rem ui-monospace, monospace; text-decoration: none;
+  color: var(--bright); background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+  overflow-wrap: anywhere; text-align: start;
+}
+.forge-sheet {
+  position: fixed; inset: auto 0 0; margin: 0 auto; width: 100%; max-width: 36rem; max-height: 85dvh;
+  padding: 0 18px 20px; overflow: auto; overflow-wrap: anywhere; color: inherit; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 20px 20px 0 0;
+}
+.forge-sheet::backdrop { background: rgb(0 0 0 / 65%); }
+.forge-sheet .row { position: sticky; top: 0; background: var(--panel); padding: 6px 0; }
+.forge-sheet .row h2 { font: 550 .87rem ui-monospace, monospace; text-transform: none; margin: 0; }
+.forge-sheet h1 { font-size: 1.35rem; }
+.forge-sheet a { display: flex; align-items: center; min-height: 44px; color: var(--bright); }

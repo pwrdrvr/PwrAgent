@@ -1,0 +1,109 @@
+import { createHash } from "node:crypto";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import { ReplayLog, type ReplayCursor } from "@pwragent/federation/pwf3-transport/replay-log";
+import type { CollectionResponse } from "@pwragent/shared/contracts/pwf3";
+import {
+  dashboardChange, dashboardItem, dashboardMetadata, eventBatch, type DashboardChange, type DashboardItem,
+} from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+
+type Page = Extract<CollectionResponse, { kind: "Page" }>;
+const batch = eventBatch(dashboardChange);
+
+function key({ owner, summary }: DashboardItem) {
+  return { owner, backend: summary.backend, threadId: summary.threadId };
+}
+
+// Retain only fingerprints of the live head. History size includes a full
+// one-event batch with the largest possible subscription ID.
+export class DashboardHistory {
+  readonly log = new ReplayLog<DashboardChange, null>(null, () => null, 128);
+  private readonly entries: { seq: bigint; expires: number; bytes: number }[] = [];
+  private timer?: NodeJS.Timeout;
+  private bytes = 0;
+  private snapshotBytes = 0;
+  private hashes = new Map<string, Buffer>();
+  private included = new Set<string>();
+  revision?: Buffer;
+  private readonly lifetime = new AbortController();
+  get signal() { return this.lifetime.signal; }
+
+  // Missing contributors might have denied the device. Do not replay
+  // formerly visible rows, including changes preceding a removal.
+  includedOwner(owner: string) {
+    return this.included.has(owner);
+  }
+
+  install(page: Page, snapshotBytes: number) {
+    if (this.revision?.equals(page.collection_rev)) return true;
+    const metadata = decodeValue(dashboardMetadata, page.metadata);
+    const owners = new Set(metadata.coverage.map(c => c.owner));
+    const hashes = new Map<string, Buffer>();
+    const order: DashboardChange["order"] = [];
+    const upserts: DashboardItem[] = [];
+    for (const row of page.items) {
+      const item = decodeValue(dashboardItem, row);
+      const identity = key(item);
+      const id = JSON.stringify([identity.owner, identity.backend, identity.threadId]);
+      const digest = createHash("sha256").update(encodeCbor(row)).digest();
+      if (!this.hashes.get(id)?.equals(digest)) upserts.push(item);
+      hashes.set(id, digest);
+      order.push(identity);
+    }
+    const initial = !this.revision;
+    this.revision = Buffer.from(page.collection_rev);
+    this.hashes = hashes;
+    this.included = owners;
+    this.snapshotBytes = snapshotBytes;
+    if (initial) return true;
+    const event: DashboardChange = {
+      order, upserts, collectionRev: page.collection_rev, metadata,
+      ...page.next_cursor ? { nextCursor: page.next_cursor } : {},
+    };
+    const { epoch, seq } = this.log.current;
+    const bytes = encodeCbor(encodeValue(batch, {
+      subId: 0xffffffff, epoch, baseSeq: seq, newSeq: seq + 1n, events: [event],
+    })).length;
+    if (bytes > 65536) return false;
+    this.prune(bytes);
+    this.entries.push({ seq: seq + 1n, expires: performance.now() + 90000, bytes });
+    this.bytes += bytes;
+    this.schedule();
+    this.log.append(event);
+    return true;
+  }
+
+  affordable(cursor: ReplayCursor) {
+    const { epoch, seq } = this.log.current;
+    if (epoch !== cursor.epoch || cursor.seq > seq) return false;
+    this.prune(0);
+    if (seq - cursor.seq > BigInt(this.entries.length)) return false;
+    let bytes = 0;
+    for (const entry of this.entries) if (entry.seq > cursor.seq) bytes += entry.bytes;
+    return bytes <= this.snapshotBytes;
+  }
+
+  dispose() {
+    this.lifetime.abort();
+    clearTimeout(this.timer);
+  }
+
+  private prune(incoming: number) {
+    const now = performance.now();
+    while (this.entries.length && (this.entries[0]!.expires <= now
+      || this.bytes + incoming > 256 * 1024 || (incoming && this.entries.length >= 128))) {
+      const removed = this.entries.shift()!;
+      this.bytes -= removed.bytes;
+      this.log.pruneThrough(removed.seq);
+    }
+  }
+
+  private schedule() {
+    if (this.timer || !this.entries.length) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      this.prune(0);
+      this.schedule();
+    }, Math.max(1, Math.ceil(this.entries[0]!.expires - performance.now()))).unref();
+  }
+}

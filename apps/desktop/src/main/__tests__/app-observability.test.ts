@@ -23,6 +23,8 @@ it("observes an already-open connection without writing or leaking payloads", as
   vi.useFakeTimers();
   try {
     const timers = vi.getTimerCount();
+    const prepare = db.raw.prepare;
+    const pragma = db.raw.pragma;
     exporter.start();
     tx.immediate(false);
     expect(() => tx(true)).toThrow("private failure");
@@ -40,6 +42,8 @@ it("observes an already-open connection without writing or leaking payloads", as
     expect(JSON.stringify(bodies)).not.toMatch(/private failure|PASSIVE|total_changes/);
     exporter.stop();
     expect(recorder).toBeUndefined();
+    expect(db.raw.prepare).toBe(prepare);
+    expect(db.raw.pragma).toBe(pragma);
     expect(vi.getTimerCount()).toBe(timers);
   } finally {
     exporter.stop();
