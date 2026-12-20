@@ -24,6 +24,7 @@ import {
   type FederationBackendOperations,
 } from "../federation/federation-backend-bridge";
 import { FederationRouter } from "../federation/federation-router";
+import { mergeOutpostProviders } from "../settings/outpost-model-providers";
 import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
 
@@ -763,7 +764,11 @@ describe("Codex model provider publication", () => {
     await checkRuntimeDiscovery("models", 16_384);
   });
 
-  it("discovers OpenCode-only providers on save and keeps Codex and OpenCode summaries in lockstep across harness toggles on local and federation surfaces", async () => {
+  async function openCodeOwner(options?: {
+    providers: () => CodexModelProviderSettings[];
+    fetch: (url: string, init?: RequestInit) => Promise<Response>;
+    timer: { set: (run: () => Promise<void>, delay: number) => unknown; clear: (handle: unknown) => void };
+  }) {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pwragent-provider-harnesses-pub-"));
     const configPath = path.join(tempRoot, "config.toml");
     await writeFile(configPath, "");
@@ -773,9 +778,9 @@ describe("Codex model provider publication", () => {
       selectedCommand: "/opt/pwragent/codex",
       selectedVersion: "0.162.1",
     });
-    const configuredProviders = (): CodexModelProviderSettings[] =>
-      [...(configStore.read("models").codex?.providers ?? [])] as CodexModelProviderSettings[];
-    const providerFetch = vi.fn(async () =>
+    const configuredProviders = options?.providers ?? ((): CodexModelProviderSettings[] =>
+      [...(configStore.read("models").codex?.providers ?? [])] as CodexModelProviderSettings[]);
+    const providerFetch = options?.fetch ?? vi.fn(async () =>
       new Response(JSON.stringify({ data: ENDPOINT_MODELS.map((id) => ({ id })) })),
     );
     const openCodeAgent = {
@@ -795,7 +800,7 @@ describe("Codex model provider publication", () => {
         schemaVersion: 1 as const,
         status: "discovered" as const,
         models: {
-          availableModels: [{ id: "mathos/mathos-coder", label: "MathOS/mathos-coder" }],
+          availableModels: options ? [] : [{ id: "mathos/mathos-coder", label: "MathOS/mathos-coder" }],
         },
       },
     };
@@ -821,7 +826,89 @@ describe("Codex model provider publication", () => {
       resolveCodexModelProviders: configuredProviders,
       resolveCodexModelProviderKeys: async () => ({}),
       codexModelProviderFetch: providerFetch,
+      codexProviderCatalogRetryTimer: options?.timer,
     });
+    return { registry, configStore, tempRoot };
+  }
+
+  // A synced provider is discoverable without starting either harness. Only
+  // the current grant may publish, even if a superseded GET finishes last.
+  it.each(["recover", "remove", "replace", "cancel"] as const)("retries a synced OpenCode-only catalog: %s", async (action) => {
+    const declaration = {
+      id: "proxy", name: "Shared", port: 8787, placeholder: "ph_example_123456", harnesses: ["opencode"],
+    };
+    let providers = mergeOutpostProviders("gateway", [declaration], []).providers;
+    const pending = new Map<() => Promise<void>, number>();
+    const started = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<Response>();
+    const models = (id: string) => Response.json({ data: [{ id }] });
+    let attempts = 0;
+    const fetch = vi.fn(async (url: string) => {
+      if (url.includes(":8788/")) return models("replacement");
+      if (++attempts === 1) return new Response(null, { status: 503 });
+      started.resolve();
+      return held.promise;
+    });
+    const { registry, configStore, tempRoot } = await openCodeOwner({
+      providers: () => providers,
+      fetch,
+      timer: {
+        set: (run, delay) => {
+          pending.set(run, delay);
+          return run;
+        },
+        clear: (handle) => pending.delete(handle as () => Promise<void>),
+      },
+    });
+    const notices: string[] = [];
+    registry.onEvent((event) => {
+      if (event.notification.method === "backend/providerStatus/updated") notices.push(event.backend);
+    });
+    const peer = federationListBackends(registry);
+    const picker = async () => {
+      const entries = buildProviderPickerEntries(await peer());
+      expect(entries.some((entry) => entry.codexModelProviderId === "proxy")).toBe(false);
+      const entry = entries.find((item) => item.openCodeProviderId === "proxy");
+      return entry && { status: entry.catalog?.status, models: entry.models.map((model) => model.id) };
+    };
+    try {
+      await registry.applyCodexModelProviderConfigChange();
+      expect(fetch).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/:8787.*\/models$/u), expect.objectContaining({ method: "GET" }));
+      expect(await picker()).toEqual({ status: "unavailable", models: [] });
+      expect([...pending.values()]).toEqual([65_000]);
+      if (action === "cancel") {
+        providers = [];
+        await registry.applyCodexModelProviderConfigChange();
+        expect(pending.size).toBe(0);
+        expect(await picker()).toBeUndefined();
+        return;
+      }
+      const [fire] = pending.keys();
+      pending.delete(fire);
+      const retry = fire();
+      await Promise.race([started.promise, retry.then(() => { throw new Error("Retry skipped the endpoint"); })]);
+      if (action !== "recover") {
+        providers = mergeOutpostProviders("gateway", action === "remove" ? [] : [{ ...declaration, port: 8788 }], providers).providers;
+        await registry.applyCodexModelProviderConfigChange();
+      }
+      notices.length = 0;
+      held.resolve(models("recovered"));
+      await retry;
+      expect(notices).toEqual(action === "recover" ? ["acp:opencode"] : []);
+      expect(await picker()).toEqual(action === "remove" ? undefined : {
+        status: "ready", models: [action === "recover" ? "proxy/recovered" : "proxy/replacement"],
+      });
+      expect(pending.size).toBe(0);
+    } finally {
+      held.resolve(models("late"));
+      await registry.close();
+      configStore.dispose();
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("discovers OpenCode-only providers on save and keeps Codex and OpenCode summaries in lockstep across harness toggles on local and federation surfaces", async () => {
+    const { registry, configStore, tempRoot } = await openCodeOwner();
     const federationBackends = federationListBackends(registry);
     try {
       // 1. Save as OpenCode-only: Codex stays clean, OpenCode discovers models immediately (ready, not pending).
