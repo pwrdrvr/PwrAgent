@@ -1,4 +1,4 @@
-import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type {
   NavigationGitFilterKind,
   NavigationGitStateCounts,
@@ -22,6 +22,8 @@ import {
   type NavigationDirectoryStateKind,
 } from "@pwragent/shared/navigation-thread-filter";
 import { PlusIcon } from "../../icons";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { useEventCallback } from "../../lib/useEventCallback";
 import {
   ATTENTION_SCOPE_LABELS,
   AttentionIndicator,
@@ -246,7 +248,7 @@ export function DirectoriesFilterStrip(props: {
               <button
                 key={`emoji:${key}`}
                 type="button"
-                className={`dir-strip__chip dir-strip__chip--emoji dir-strip__chip--${mode}`}
+                className={`dir-strip__chip dir-strip__chip--${mode}`}
                 data-emoji-filter-state={mode}
                 data-tri-state={mode}
                 aria-label={`Emoji ${emoji}: ${stateDesc}. Click to ${nextDesc}. Delete removes it.`}
@@ -392,7 +394,8 @@ export function DirectoriesFilterStrip(props: {
  * Keyboard-accessible non-modal dialog rendering the Directories tri-state
  * filter card. Opened from the strip's `+` button, `⌥⌘F`, or `↓` on the
  * focused Directories tab. Arrow Up/Down walks focusable controls; Escape
- * closes and returns focus to the trigger.
+ * (through the dismissable-layer stack) closes and returns focus to the
+ * trigger.
  */
 export function DirectoriesFilterDialog(props: {
   open: boolean;
@@ -410,6 +413,19 @@ export function DirectoriesFilterDialog(props: {
   onChange: (filter: NavigationThreadFilter | undefined) => void;
 }) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    returnFocusRef.current = props.returnFocusTo ?? null;
+  });
+  // Stable, so a parent re-render (every live navigation event) never re-runs
+  // the open effect and pulls focus back to the first row mid-walk.
+  const close = useEventCallback(props.onClose);
+  useDismissableLayer({
+    open: props.open,
+    onDismiss: close,
+    surfaceRef: dialogRef,
+    triggerRef: returnFocusRef,
+  });
 
   useEffect(() => {
     if (!props.open) return;
@@ -419,14 +435,14 @@ export function DirectoriesFilterDialog(props: {
     first?.focus();
     const onPointerDown = (event: MouseEvent) => {
       if (!container.contains(event.target as Node)) {
-        props.onClose();
+        close();
       }
     };
     window.addEventListener("mousedown", onPointerDown);
     return () => {
       window.removeEventListener("mousedown", onPointerDown);
     };
-  }, [props.open, props.onClose]);
+  }, [props.open, close]);
 
   if (!props.open) return null;
 
@@ -440,12 +456,6 @@ export function DirectoriesFilterDialog(props: {
   };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      closeAndReturnFocus();
-      return;
-    }
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     const container = dialogRef.current;
     if (!container) return;

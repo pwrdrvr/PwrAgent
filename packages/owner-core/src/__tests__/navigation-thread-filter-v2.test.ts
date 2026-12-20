@@ -68,19 +68,19 @@ describe("navigation-query-projection v2 threadFilter and threadGitStates", () =
   const sampleThreads: NavigationThreadSummary[] = [
     makeThread("1", {
       threadStatus: "active",
-      gitWorkingState: { dirtyFiles: 2, untrackedFiles: 0, unpushedCommits: 0 },
+      gitWorkingState: { dirtyFiles: 2, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0 },
       reactions: ["🚀"],
     }),
     makeThread("2", {
       threadStatus: "idle",
       inbox: { inInbox: true },
-      gitWorkingState: { dirtyFiles: 0, untrackedFiles: 1, unpushedCommits: 3 },
+      gitWorkingState: { dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 1, unpushedCommits: 3 },
       reactions: ["👀"],
     }),
     makeThread("3", {
       threadStatus: "idle",
       inbox: { inInbox: false },
-      gitWorkingState: { dirtyFiles: 0, untrackedFiles: 0, unpushedCommits: 2 },
+      gitWorkingState: { dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 2 },
       reactions: ["🚀", "👀"],
     }),
     makeThread("4", {
@@ -90,14 +90,13 @@ describe("navigation-query-projection v2 threadFilter and threadGitStates", () =
     }),
     makeThread("5", {
       threadStatus: "active",
-      // Approval-needed thread to verify exclude veto.
-      needsApproval: true,
-      gitWorkingState: { dirtyFiles: 1, untrackedFiles: 0, unpushedCommits: 1 },
+      // Approval-needed (through approvalRequestThreadKeys) to verify the exclude veto.
+      gitWorkingState: { dirtyFiles: 1, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 1 },
     }),
     makeThread("6", {
       // Settled threads must not be counted in threadGitStates or matched.
       settledAt: 99,
-      gitWorkingState: { dirtyFiles: 4, untrackedFiles: 2, unpushedCommits: 5 },
+      gitWorkingState: { dirtyFiles: 4, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 2, unpushedCommits: 5 },
     }),
   ];
 

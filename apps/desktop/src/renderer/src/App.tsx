@@ -56,6 +56,7 @@ import {
   federatedThreadIdentityKey,
   isRemoteFederationTarget,
   type FederationInstanceId,
+  type FederationRemoteTarget,
   type FederationTarget,
 } from "@pwragent/shared/contracts/federation";
 import {
@@ -1831,6 +1832,11 @@ function DesktopAppShell(props: {
     attentionScope: navigation.attentionScope,
     reactionFilter: navigation.reactionFilter,
   });
+  // The All Machines sidebar lists the fan-out's merged rows, not this owner's
+  // pages. Per-row consumers (peer event subscriptions, draft and queued
+  // chips, thread links) read the population the sidebar shows, or remote
+  // rows there never refresh live and never show their drafts.
+  const windowThreads = isAllMachinesWindow ? allMachinesNav.threads : navigation.threads;
   const sidebarThreadActions = useSidebarThreadActions(desktopApi, showAppNotice, navigation.refresh);
   const unbindMessagingBinding = useEventCallback(
     async (
@@ -1928,13 +1934,13 @@ function DesktopAppShell(props: {
   }, [copySelectedThreadDiagnosticsInfo, desktopApi]);
   const recentRemoteThreads = useRecentRemoteThreads({
     selectedThread: navigation.selectedThread,
-    threads: navigation.threads,
+    threads: windowThreads,
   });
   const scheduledActionFederationTargets = useFederationThreadEventSubscriptions({
     desktopApi,
     enabled: true,
     selectedThread: navigation.selectedThread,
-    threads: navigation.threads,
+    threads: windowThreads,
     retainedRemoteThreads: recentRemoteThreads,
   });
   const { api: directorVoiceApi, openSettings: openDirectorVoiceSettings } =
@@ -2040,7 +2046,7 @@ function DesktopAppShell(props: {
   const { windowFederationTarget, windowBackendSummaries, backendSummaries } = useShellBackendSummaries(
     desktopApi, normalAppEnabled, activeFederationTarget, remoteReadsSuspended, !sidebarHidden,
   );
-  const remoteSidebarBackends = useSidebarOwnerBackends(desktopApi, navigation.threads, {
+  const remoteSidebarBackends = useSidebarOwnerBackends(desktopApi, windowThreads, {
     enabled: normalAppEnabled,
     windowInstanceId: windowFederationTarget?.instanceId,
   });
@@ -2508,13 +2514,13 @@ function DesktopAppShell(props: {
   // key so it threads down beside approvalRequestThreadKeys.
   const queuedMessageThreadKeys = useThreadQueuedMessageIndicators({
     composerDraftStore,
-    threads: navigation.threads,
+    threads: windowThreads,
   });
   // Per-thread "Draft" chip state and the Drafts lens's population, from the
   // same store. Local to this window by design — see useThreadDraftIndicators.
   const draftThreadKeys = useThreadDraftIndicators({
     composerDraftStore,
-    threads: navigation.threads,
+    threads: windowThreads,
   });
   const unassignedThreadDraftCount = useUnassignedThreadDraftCount(composerDraftStore);
   const mountedTodoThreadKeys = useMemo(() => navigation.threads.filter((thread) => thread.federation)
@@ -2724,7 +2730,7 @@ function DesktopAppShell(props: {
   }, [selectThreadNavigation, setActiveContextTabPersisted, setContextRailPinnedPersisted, setMainView]);
   const showStackThread = navigation.showThread;
   const stackNavigation = useMemo(() => ({
-    findThread: createStackThreadFinder(navigation.threads),
+    findThread: createStackThreadFinder(windowThreads),
     openThread: (owner: NavigationThreadSummary, key: string) => {
       const target = parseThreadIdentityKey(key);
       if (!target) return;
@@ -2735,7 +2741,7 @@ function DesktopAppShell(props: {
         federationTarget: owner.federation?.ref.target ?? readRendererFederationTarget(),
       }).catch((error) => console.warn("Opening the stack thread failed.", error));
     },
-  }), [navigation.threads, setMainView, showStackThread]);
+  }), [setMainView, showStackThread, windowThreads]);
   // A request whose thread never came on screen must not fire when the
   // operator opens that thread some other way later.
   useEffect(() => {
@@ -2798,7 +2804,7 @@ function DesktopAppShell(props: {
   );
   const offscreenQuestionAnswers = useOffscreenQuestionAnswers({
     submitThreadReply: desktopApi?.submitThreadReply,
-    findThread: (threadKey) => navigation.threads.find((candidate) =>
+    findThread: (threadKey) => windowThreads.find((candidate) =>
       threadSummaryIdentityKey(candidate) === threadKey),
     onUserRepliedToThread: reportUserRepliedToThread,
   });
@@ -3402,7 +3408,7 @@ function DesktopAppShell(props: {
       return undefined;
     }
     const identityKey = threadSummaryIdentityKey(sendToMachineThread);
-    const live = navigation.threads.find((thread) =>
+    const live = windowThreads.find((thread) =>
       threadSummaryIdentityKey(thread) === identityKey) ?? sendToMachineThread;
     const linked = live.linkedDirectories[0];
     const project = handoffProjectFor(live);
@@ -3496,13 +3502,13 @@ function DesktopAppShell(props: {
     threadKey: string,
     entry: { flyFrom?: DOMRect; initialChoice?: ThreadHandoffChoice },
   ): void => {
-    const thread = navigation.threads.find((candidate) =>
+    const thread = windowThreads.find((candidate) =>
       threadSummaryIdentityKey(candidate) === threadKey)
       ?? handoffThreadsRef.current.get(threadKey);
     if (!thread) return;
     setSendToMachineEntry(entry);
     setSendToMachineThread(thread);
-  }, [navigation.threads]);
+  }, [windowThreads]);
   const closeSendToMachine = (): void => {
     if (sendToMachineKey) {
       for (const transfer of Object.values(handoffTransfers)) {
@@ -4164,6 +4170,30 @@ function DesktopAppShell(props: {
     if (thread) await navigation.sendThreadPrAutoDispatchNow(thread, fingerprint);
   });
 
+  // In All Machines every thread can live on a different machine, so the
+  // selected thread's owner names the reply target, the stale notice, and the
+  // jump into that owner's own window.
+  const allMachinesSelectedOwner = ((): {
+    target?: FederationRemoteTarget;
+    label: string;
+    staleSinceMs?: number;
+  } | undefined => {
+    const thread = navigation.selectedThread;
+    if (!isAllMachinesWindow || !thread) return undefined;
+    const target = thread.federation?.ref.target;
+    if (!target || !isRemoteFederationTarget(target)) {
+      return { label: localMachine.shortLabel ?? localMachine.label };
+    }
+    const machine = allMachinesNav.machinesById.get(target.instanceId);
+    return {
+      target,
+      label: machine?.shortLabel
+        ?? machine?.label
+        ?? thread.federation?.instanceLabel
+        ?? target.instanceId,
+      staleSinceMs: machine?.staleSinceMs,
+    };
+  })();
   const threadViewProps = buildThreadViewProps();
 
   function buildThreadViewProps() {
@@ -4325,45 +4355,30 @@ function DesktopAppShell(props: {
         selectedLaunchpad: navigation.selectedLaunchpad,
         launchpadMachine,
         threadMachine,
+        replyMachineLabel: allMachinesSelectedOwner?.label,
         openInOwnerWindow: (() => {
-          if (!isAllMachinesWindow || !navigation.selectedThread) return undefined;
-          const target = navigation.selectedThread.federation?.ref.target;
-          if (!target || !isRemoteFederationTarget(target)) return undefined;
-          const machine = allMachinesNav.machinesById.get(target.instanceId);
-          const label = machine?.shortLabel
-            ?? machine?.label
-            ?? navigation.selectedThread.federation?.instanceLabel
-            ?? target.instanceId;
+          const thread = navigation.selectedThread;
+          const target = allMachinesSelectedOwner?.target;
+          if (!thread || !target) return undefined;
           return {
-            label,
+            label: allMachinesSelectedOwner.label,
             onOpen: () => {
               void desktopApi?.openFederationWindow?.({
                 target,
-                initialThread: {
-                  target,
-                  backend: navigation.selectedThread!.source,
-                  threadId: navigation.selectedThread!.id,
-                },
+                initialThread: { target, backend: thread.source, threadId: thread.id },
               });
             },
           };
         })(),
-        staleOwnerNotice: (() => {
-          if (!isAllMachinesWindow || !navigation.selectedThread) return undefined;
-          const target = navigation.selectedThread.federation?.ref.target;
-          if (!target || !isRemoteFederationTarget(target)) return undefined;
-          if (!allMachinesNav.staleMachineIds.has(target.instanceId)) return undefined;
-          const machine = allMachinesNav.machinesById.get(target.instanceId);
-          return {
-            machineLabel: machine?.shortLabel
-              ?? machine?.label
-              ?? navigation.selectedThread.federation?.instanceLabel
-              ?? target.instanceId,
-            staleSinceMs: machine?.staleSinceMs,
-          };
-        })(),
+        staleOwnerNotice: allMachinesSelectedOwner?.target
+          && allMachinesNav.staleMachineIds.has(allMachinesSelectedOwner.target.instanceId)
+          ? {
+              machineLabel: allMachinesSelectedOwner.label,
+              staleSinceMs: allMachinesSelectedOwner.staleSinceMs,
+            }
+          : undefined,
         selectedThread: navigation.selectedThread,
-        threads: navigation.threads,
+        threads: windowThreads,
         suppressBranchDriftDialog: mainView === "settings",
         directories: navigation.launchpadDirectories,
         fullAccessRiskWarningDismissed:
@@ -4604,7 +4619,7 @@ function DesktopAppShell(props: {
         activeThread={navigation.selectedThread}
         onOpenRemoteViewer={openRemoteViewerFromLink}
         onShowThread={showThreadFromLink}
-        threads={navigation.threads}
+        threads={windowThreads}
       >
         <EvacuationHost
           desktopApi={desktopApi}
@@ -4832,7 +4847,7 @@ function DesktopAppShell(props: {
             selectedItemKey={navigation.selectedItemKey}
             thinkingThreadKeys={session.thinkingThreadKeys}
             agentCommandThreadKeys={session.agentCommandThreadKeys}
-            threads={isAllMachinesWindow ? allMachinesNav.threads : navigation.threads}
+            threads={windowThreads}
             automationsActive={mainView === "automations"}
             automationsSchedulingStatus={automationsSchedulingStatus}
             threadSearchActive={mainView === "search"}
@@ -5089,7 +5104,7 @@ function DesktopAppShell(props: {
                 history={historyNav}
                 remotePeerOffline={remotePeerOffline}
                 state={threadSearchState}
-                threads={isAllMachinesWindow ? allMachinesNav.threads : navigation.threads}
+                threads={windowThreads}
                 allMachines={isAllMachinesWindow}
                 machineOptions={isAllMachinesWindow
                   ? allMachinesNav.machines.filter((m) => m.status !== "offline")
@@ -5309,7 +5324,7 @@ function DesktopAppShell(props: {
                 }}
                 desktopApi={desktopApi}
                 directories={navigation.directories}
-                threads={isAllMachinesWindow ? allMachinesNav.threads : navigation.threads}
+                threads={windowThreads}
                 onClose={() => setMainView("thread")}
                 onOpenMessagingActivity={openMessagingActivityWindow}
                 onOpenMessagingSettings={openMessagingSettings}

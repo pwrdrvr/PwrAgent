@@ -33,7 +33,9 @@ const TRI_STATES = ["neutral", "include", "exclude"] as const;
 function oraclePasses(thread: SyntheticThread, filter: NavigationThreadFilter | undefined): boolean {
   if (!filter) return true;
   const active = thread.threadStatus === "active";
-  const review = !active && thread.inbox.inInbox;
+  // To review is the Attention rule: an idle thread that is unread or that
+  // holds work only the operator can release (a held queue).
+  const review = !active && (thread.inbox.inInbox || thread.queueHeld === true);
   const carriedStates = new Set<string>();
   if (active) carriedStates.add("active");
   if (review) carriedStates.add("review");
@@ -183,6 +185,18 @@ describe("navigation-thread-filter v2", () => {
     });
     expect(counts).toEqual({ uncommitted: 2, unpushed: 1, unknown: 2 });
     expect(navigationThreadGitKinds(undefined)).toBeUndefined();
+  });
+
+  it("counts a read, held thread as To review, so excluding To review hides it", () => {
+    // Shrunk counterexample: the oracle once read To review as unread only.
+    const heldRead: SyntheticThread = {
+      threadStatus: "idle", inbox: { inInbox: false }, hasOpenQuestion: false, queueHeld: true,
+      dependencyWaiting: undefined, reactions: [],
+      gitWorkingState: { dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0 },
+    };
+    const excludeReview: NavigationThreadFilter = { states: { include: [], exclude: ["review"] } };
+    expect(passesNavigationThreadFilter(heldRead, excludeReview)).toBe(false);
+    expect(oraclePasses(heldRead, excludeReview)).toBe(false);
   });
 
   it("matches the independent oracle across generated threads and tri-state filters", () => {

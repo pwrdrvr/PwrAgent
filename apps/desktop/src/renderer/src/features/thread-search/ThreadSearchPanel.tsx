@@ -504,6 +504,15 @@ function ThreadSearchRemoteViewerButton(props: {
   );
 }
 
+/** The chip's state and what its next click does, as the card and strip say. */
+function triStateChipDescription(mode: "include" | "exclude" | "neutral"): string {
+  return mode === "include"
+    ? "showing only these. Click to hide these instead."
+    : mode === "exclude"
+      ? "hidden. Click to stop filtering on this."
+      : "not filtered. Click to show only these.";
+}
+
 function describeRemoteInstance(instance: ThreadSearchRemoteInstance): string {
   if (instance.failed) return `${instance.instanceLabel} unavailable`;
   if (instance.cancelled) return `${instance.instanceLabel} stopped`;
@@ -688,7 +697,7 @@ function ThreadSearchFilterGrid(props: {
                 type="button"
                 className={`thread-search-filters__chip thread-search-filters__chip--${mode}`}
                 data-tri-state={mode}
-                aria-label={`State ${label}: ${mode === "include" ? "showing only these" : mode === "exclude" ? "hidden" : "not filtered"}.`}
+                aria-label={`State ${label}: ${triStateChipDescription(mode)}`}
                 onClick={() =>
                   applyFilter({
                     threadFilter: cycleNavigationThreadFilterState(parsed.threadFilter, kind),
@@ -718,7 +727,7 @@ function ThreadSearchFilterGrid(props: {
                 type="button"
                 className={`thread-search-filters__chip thread-search-filters__chip--${mode}`}
                 data-tri-state={mode}
-                aria-label={`Working tree ${label}: ${mode === "include" ? "showing only these" : mode === "exclude" ? "hidden" : "not filtered"}.`}
+                aria-label={`Working tree ${label}: ${triStateChipDescription(mode)}`}
                 onClick={() =>
                   applyFilter({
                     threadFilter: cycleNavigationThreadFilterGit(parsed.threadFilter, kind),
@@ -964,7 +973,7 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
     >
       <ThreadPlaceholderHeader
         desktopApi={props.desktopApi}
-        title={props.allMachines ? "Search" : "Search"}
+        title="Search"
         onOpenMessagingActivity={props.onOpenMessagingActivity}
         onOpenMessagingSettings={props.onOpenMessagingSettings}
         layout={

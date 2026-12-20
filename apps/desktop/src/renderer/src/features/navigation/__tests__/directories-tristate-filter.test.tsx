@@ -13,11 +13,10 @@ function DirectoriesTriStateHarness() {
     <div>
       <DirectoriesFilterStrip
         filter={filter}
-        matchedThreads={2}
-        matchedProjects={1}
+        matches={{ keys: new Set(["project"]), total: 2 }}
+        facets={[{ emoji: "🚀", count: 5 }]}
         onChange={setFilter}
-        onClearAll={() => setFilter(undefined)}
-        onOpenDialog={() => setDialogOpen(true)}
+        onOpenFilterDialog={() => setDialogOpen(true)}
       />
 
       <DirectoriesFilterDialog
@@ -25,7 +24,7 @@ function DirectoriesTriStateHarness() {
         title="Directories"
         caption="Threads grouped by linked Git directory"
         footer="Show All Directories"
-        counts={{ active: 4, review: 7 }}
+        counts={{ activeLocal: 4, review: 7 }}
         gitCounts={{ uncommitted: 3, unpushed: 2, unknown: 1 }}
         reactions={{
           facets: [{ emoji: "🚀", count: 5 }],
@@ -54,7 +53,8 @@ describe("Directories tri-state filter UX", () => {
       fireEvent.click(inProgress);
     });
     expect(dialog.isConnected).toBe(true);
-    expect(inProgress.getAttribute("aria-pressed")).toBe("true");
+    expect(inProgress.getAttribute("aria-pressed")).toBeNull();
+    expect(inProgress.getAttribute("aria-label")).toMatch(/showing only these\. Click to hide these instead\./);
     expect(screen.getByTestId("directory-filter-strip")).toBeTruthy();
 
     // Click 2 (different row): additive include To review — dialog stays open
@@ -62,26 +62,26 @@ describe("Directories tri-state filter UX", () => {
       fireEvent.click(toReview);
     });
     expect(dialog.isConnected).toBe(true);
-    expect(toReview.getAttribute("aria-pressed")).toBe("true");
+    expect(toReview.getAttribute("aria-label")).toMatch(/showing only these/);
 
     // Click 3 (In progress again): cycles to exclude
     act(() => {
       fireEvent.click(inProgress);
     });
     expect(dialog.isConnected).toBe(true);
-    expect(inProgress.getAttribute("aria-pressed")).toBe("mixed");
+    expect(inProgress.getAttribute("aria-label")).toMatch(/hidden\. Click to stop filtering on this\./);
 
     // Click 4 (In progress third click): cycles back to neutral
     act(() => {
       fireEvent.click(inProgress);
     });
-    expect(inProgress.getAttribute("aria-pressed")).toBe("false");
+    expect(inProgress.getAttribute("aria-label")).toMatch(/not filtered\. Click to show only these\./);
 
     // Click 5 (Working tree): include Unpushed commits -> strip joins facets with AND
     act(() => {
       fireEvent.click(unpushed);
     });
-    expect(unpushed.getAttribute("aria-pressed")).toBe("true");
+    expect(unpushed.getAttribute("aria-label")).toMatch(/showing only these/);
     const strip = screen.getByTestId("directory-filter-strip");
     expect(strip.textContent).toContain("AND");
 
@@ -106,7 +106,7 @@ describe("Directories tri-state filter UX", () => {
         open
         title="Directories"
         caption="Threads grouped by linked Git directory"
-        counts={{ active: 2, review: 3 }}
+        counts={{ activeLocal: 2, review: 3 }}
         gitCounts={{ uncommitted: 1, unpushed: 2, unknown: 0 }}
         filter={undefined}
         onChange={vi.fn()}
@@ -120,5 +120,68 @@ describe("Directories tri-state filter UX", () => {
       fireEvent.keyDown(dialog, { key: "Escape" });
     });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps keyboard focus where the operator walked when the parent re-renders", () => {
+    function Parent(props: { tick: number }) {
+      const [, setOpen] = useState(true);
+      return (
+        <div>
+          <button type="button">Directories tab {props.tick}</button>
+          <DirectoriesFilterDialog
+            open
+            title="Directories"
+            caption="Threads grouped by linked Git directory"
+            counts={{ activeLocal: 2, review: 3 }}
+            gitCounts={{ uncommitted: 1, unpushed: 2, unknown: 0 }}
+            filter={undefined}
+            onChange={vi.fn()}
+            // A fresh closure each render, as Sidebar passes it.
+            onClose={() => setOpen(false)}
+          />
+        </div>
+      );
+    }
+    const { rerender } = render(<Parent tick={0} />);
+    const dialog = screen.getByRole("dialog", { name: /Directories filter/i });
+    act(() => {
+      fireEvent.keyDown(dialog, { key: "ArrowDown" });
+    });
+    act(() => {
+      fireEvent.keyDown(dialog, { key: "ArrowDown" });
+    });
+    const walkedTo = document.activeElement;
+    expect(walkedTo).not.toBe(dialog.querySelector("button"));
+    act(() => {
+      rerender(<Parent tick={1} />);
+    });
+    expect(document.activeElement).toBe(walkedTo);
+  });
+
+  it("returns focus to its trigger on Escape", () => {
+    const trigger = document.createElement("button");
+    document.body.append(trigger);
+    const onClose = vi.fn();
+    render(
+      <DirectoriesFilterDialog
+        open
+        returnFocusTo={trigger}
+        title="Directories"
+        caption="Threads grouped by linked Git directory"
+        counts={{ activeLocal: 2, review: 3 }}
+        gitCounts={{ uncommitted: 1, unpushed: 2, unknown: 0 }}
+        filter={undefined}
+        onChange={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+    const dialog = screen.getByRole("dialog", { name: /Directories filter/i });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    act(() => {
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
   });
 });

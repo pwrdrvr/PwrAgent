@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { MenuItemConstructorOptions } from "electron";
 import type { DesktopPwrAgentProfileSummary } from "@pwragent/shared/contracts/settings";
 import {
+  ALL_MACHINES_MENU_ITEM_ID,
   buildApplicationMenuTemplate,
   type ApplicationMenuActions,
 } from "../shell/menu";
@@ -734,7 +735,10 @@ describe("buildApplicationMenuTemplate", () => {
 
       const allMachines = items.find((item) => item.label === "All Machines");
       expect(allMachines?.type).toBe("checkbox");
+      // macOS keeps the built menu across focus changes and re-checks the row by id.
+      expect(allMachines?.id).toBe(ALL_MACHINES_MENU_ITEM_ID);
       expect(allMachines?.checked).toBe(true);
+      expect(items.find((item) => item.label === "default")?.checked).toBe(false);
       expect(allMachines?.accelerator).toBe("CmdOrCtrl+Shift+M");
       (allMachines?.click as (() => void) | undefined)?.();
       expect(openAllMachinesWindow).toHaveBeenCalledTimes(1);

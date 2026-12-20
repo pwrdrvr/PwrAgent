@@ -370,7 +370,8 @@ function TriStateFilterRow(props: {
         tabIndex={inert ? -1 : 0}
         className={`attention-card__row attention-card__row--pick tri-filter-row tri-filter-row--${state}${state === "include" ? " is-selected" : ""}`}
         data-tri-state={state}
-        aria-pressed={state === "include" ? "true" : state === "exclude" ? "mixed" : "false"}
+        // Tri-state, so `aria-pressed` cannot describe it ("mixed" reads as
+        // half pressed, not hidden). The name carries the state and next click.
         aria-label={ariaLabel}
         onMouseDown={inert ? keepFocusOnTrigger : undefined}
         onClick={props.onCycle}
@@ -381,7 +382,7 @@ function TriStateFilterRow(props: {
   }
   return (
     <div
-      className="attention-card__row attention-card__row--pick tri-filter-row tri-filter-row--neutral"
+      className="attention-card__row attention-card__row--pick tri-filter-row"
       data-zero="true"
       data-tri-state="neutral"
     >

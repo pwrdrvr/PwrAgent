@@ -140,22 +140,24 @@ describe("Directories filter", () => {
     const card = screen.getByRole("tooltip");
     expect(card).toHaveTextContent("Threads grouped by linked Git directory");
     // Held counts the read and the pinned held threads, not the settled one.
-    const held = within(card).getByRole("button", { name: /^Held/ });
+    const held = within(card).getByRole("button", { name: /^State Held:/ });
     expect(held).toHaveTextContent("2");
-    expect(within(card).getByRole("button", { name: /^Waiting/ })).toHaveTextContent("1");
-    expect(within(card).queryByRole("button", { name: /^Question/ })).toBeNull();
+    expect(within(card).getByRole("button", { name: /^State Waiting:/ })).toHaveTextContent("1");
+    expect(within(card).queryByRole("button", { name: /^State Question:/ })).toBeNull();
     fireEvent.click(held);
-    expect(onDirectoryFilterChange).toHaveBeenLastCalledWith({ state: "held" });
+    expect(onDirectoryFilterChange).toHaveBeenLastCalledWith({ states: { include: ["held"] } });
   });
 
   it("keeps the projects, lists only their matches, and names the filter", async () => {
     const onDirectoryFilterChange = vi.fn();
     renderSidebar({ directoryFilter: { state: "held" }, onDirectoryFilterChange });
-    const tab = screen.getByRole("tab", { name: "Directories, showing held only" });
+    const tab = screen.getByRole("tab", { name: "Directories, showing held" });
     expect(tab).toHaveAttribute("data-directory-filter", "true");
     const browser = screen.getByRole("region", { name: "Thread browser" });
+    const strip = screen.getByRole("region", { name: "Active Directories filter" });
     // Two projects match; the quiet project is left out.
-    expect(within(browser).getByText("Held · 2 projects")).toBeInTheDocument();
+    expect(strip).toHaveTextContent("2 threads · 2 projects");
+    expect(within(strip).getByRole("button", { name: /^State Held: showing only these/ })).toBeInTheDocument();
     expect(within(browser).getByText("dormer")).toBeInTheDocument();
     expect(within(browser).getByText("pwragnt")).toBeInTheDocument();
     expect(within(browser).queryByText("riser")).toBeNull();
@@ -167,8 +169,6 @@ describe("Directories filter", () => {
     expect(within(browser).queryByText("Unpinned")).toBeNull();
     expect(within(browser).queryByText("Settled")).toBeNull();
 
-    const strip = within(browser).getByText("Held · 2 projects").closest(".attention-scope") as HTMLElement;
-    expect(within(strip).getByText("2")).toBeInTheDocument();
     const results = await axe.run(strip, { runOnly: ["button-name", "aria-prohibited-attr", "aria-allowed-role"] });
     expect(results.violations).toEqual([]);
     // Show All is the keyboard's way back.
@@ -182,7 +182,7 @@ describe("Directories filter", () => {
     const onDirectoryFilterChange = vi.fn();
     renderSidebar({ directoryFilter: { state: "question" }, onDirectoryFilterChange });
     const browser = screen.getByRole("region", { name: "Thread browser" });
-    expect(within(browser).getByText(/No question threads in any project\./)).toBeInTheDocument();
+    expect(within(browser).getByText(/No threads in any project match this filter\./)).toBeInTheDocument();
     fireEvent.click(within(browser).getAllByRole("button", { name: "Show All" }).at(-1)!);
     expect(onDirectoryFilterChange).toHaveBeenLastCalledWith(undefined);
   });
@@ -190,7 +190,7 @@ describe("Directories filter", () => {
   it("clears both parts from the card's footer", () => {
     const onDirectoryFilterChange = vi.fn();
     renderSidebar({ directoryFilter: { state: "held", reactions: { include: ["🚀"] } }, onDirectoryFilterChange });
-    fireEvent.focus(screen.getByRole("tab", { name: "Directories, showing held only, filtered by emoji" }));
+    fireEvent.focus(screen.getByRole("tab", { name: "Directories, showing held, emoji 🚀" }));
     const card = screen.getByRole("tooltip");
     fireEvent.click(within(card).getByRole("button", { name: /Show All Directories/ }));
     expect(onDirectoryFilterChange).toHaveBeenLastCalledWith(undefined);
@@ -220,7 +220,9 @@ describe("Continue After delivery to review", () => {
   it("filters Directories to it", () => {
     renderSidebar({ threads: population, directories: projects, directoryFilter: { state: "delivery" } });
     const browser = screen.getByRole("region", { name: "Thread browser" });
-    expect(within(browser).getByText("Delivery to review · 1 project")).toBeInTheDocument();
+    const strip = screen.getByRole("region", { name: "Active Directories filter" });
+    expect(strip).toHaveTextContent("1 thread · 1 project");
+    expect(within(strip).getByRole("button", { name: /^State Delivery to review: showing only these/ })).toBeInTheDocument();
     expect(within(browser).getByText("Bring-up continuation")).toBeInTheDocument();
     expect(within(browser).queryByText("Quiet thread")).toBeNull();
   });
@@ -249,7 +251,9 @@ describe("Continue After prerequisite held on the operator", () => {
   it("filters Directories to it", () => {
     renderSidebar({ threads: population, directories: projects, directoryFilter: { state: "blocked" } });
     const browser = screen.getByRole("region", { name: "Thread browser" });
-    expect(within(browser).getByText("Waiting on you · 1 project")).toBeInTheDocument();
+    const strip = screen.getByRole("region", { name: "Active Directories filter" });
+    expect(strip).toHaveTextContent("1 thread · 1 project");
+    expect(within(strip).getByRole("button", { name: /^State Waiting on you: showing only these/ })).toBeInTheDocument();
     expect(within(browser).getByText("CPU analysis")).toBeInTheDocument();
     expect(within(browser).queryByText("Quiet thread")).toBeNull();
   });

@@ -33,6 +33,8 @@ const REMOTE_INSTANCES_LABEL = "Remote Instances";
 const OTHER_PROFILES_LABEL = "Other Profiles";
 
 export const ACTIVE_PROFILE_MENU_ITEM_ID = "active-profile";
+/** The Profiles menu's All Machines row, checked while that window is focused. */
+export const ALL_MACHINES_MENU_ITEM_ID = "all-machines";
 
 export type ApplicationMenuProfile = Pick<
   DesktopPwrAgentProfileSummary,
@@ -405,6 +407,7 @@ function buildFederationPeerItems(
   const allMachinesItem: MenuItemConstructorOptions[] = options.actions.openAllMachinesWindow
     ? [
         {
+          id: ALL_MACHINES_MENU_ITEM_ID,
           label: "All Machines",
           type: "checkbox",
           checked: Boolean(options.focusedAllMachinesWindow),

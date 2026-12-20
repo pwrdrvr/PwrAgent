@@ -139,7 +139,7 @@ export function FederationStarMapPreview(props: {
           {offline ? ` · ${offline} ${serving ? "offline" : "known"}` : null}
         </span>
         {props.chips.length > 0 ? (
-          <div className="federation-sky__chips" aria-label="Machines">
+          <div className="federation-sky__chips" role="group" aria-label="Machines">
             {props.localLabel ? (
               <span className="federation-sky__chip is-online">
                 {props.localLabel}
@@ -157,6 +157,9 @@ export function FederationStarMapPreview(props: {
                 {chip.host}
               </span>
             ))}
+            {props.chips.length > 6 ? (
+              <span className="federation-sky__chip is-offline">+{props.chips.length - 6}</span>
+            ) : null}
           </div>
         ) : null}
         <div className="federation-sky__ctas">

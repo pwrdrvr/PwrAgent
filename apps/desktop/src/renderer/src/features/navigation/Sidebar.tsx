@@ -7237,8 +7237,25 @@ function DirectoriesLensTab(props: {
     onFilterChangeRef.current?.(normalized);
   }, []);
   const hideRef = useRef<() => void>(() => undefined);
+  // Every owner read hands over new count and facet objects that rarely
+  // change what the card shows. Key the card on the values, or an open card
+  // is rebuilt and pushed into its portal on every page.
   const counts = props.counts;
-  const gitCounts = props.gitCounts;
+  const countsKnown = counts !== undefined;
+  const active = counts?.active ?? 0;
+  const review = counts?.review ?? 0;
+  const approval = counts?.approval;
+  const input = counts?.input;
+  const question = counts?.question;
+  const failed = counts?.failed;
+  const held = counts?.held;
+  const delivery = counts?.delivery;
+  const blocked = counts?.blocked;
+  const waiting = counts?.waiting;
+  const gitUncommitted = props.gitCounts?.uncommitted;
+  const gitUnpushed = props.gitCounts?.unpushed;
+  const gitUnknown = props.gitCounts?.unknown;
+  const reactionFacets = useStableReactionFacets(props.reactionFacets);
   const pickable = Boolean(props.onFilterChange);
   const caption = props.allMachines
     ? "Projects on every machine, grouped by repository"
@@ -7248,20 +7265,22 @@ function DirectoriesLensTab(props: {
     () => (
       <DirectoriesTriStateCard
         counts={{
-          activeLocal: counts?.active ?? 0,
-          review: counts?.review ?? 0,
-          approval: counts?.approval,
-          input: counts?.input,
-          question: counts?.question,
-          failed: counts?.failed,
-          held: counts?.held,
-          delivery: counts?.delivery,
-          blocked: counts?.blocked,
-          waiting: counts?.waiting,
-          unknownLocal: pickable && !counts,
-          unknownReview: pickable && !counts,
+          activeLocal: active,
+          review,
+          approval,
+          input,
+          question,
+          failed,
+          held,
+          delivery,
+          blocked,
+          waiting,
+          unknownLocal: pickable && !countsKnown,
+          unknownReview: pickable && !countsKnown,
         }}
-        gitCounts={gitCounts}
+        gitCounts={gitUncommitted === undefined || gitUnpushed === undefined || gitUnknown === undefined
+          ? undefined
+          : { uncommitted: gitUncommitted, unpushed: gitUnpushed, unknown: gitUnknown }}
         partialCounts={props.partialCounts}
         note={props.note}
         title={title}
@@ -7277,24 +7296,36 @@ function DirectoriesLensTab(props: {
           apply(undefined);
         } : undefined}
         reactions={pickable ? {
-          facets: props.reactionFacets,
+          facets: reactionFacets ?? [],
           filter: filter?.reactions,
           onChange: (reactions) => apply({ ...filterRef.current, reactions }),
         } : undefined}
       />
     ),
     [
+      active,
       apply,
+      approval,
+      blocked,
       caption,
-      counts,
+      countsKnown,
+      delivery,
+      failed,
       filter,
       footer,
-      gitCounts,
+      gitUncommitted,
+      gitUnknown,
+      gitUnpushed,
+      held,
+      input,
       pickable,
       props.note,
       props.partialCounts,
-      props.reactionFacets,
+      question,
+      reactionFacets,
+      review,
       title,
+      waiting,
     ],
   );
   const { tooltip, handlers } = useLensTabCard(card);

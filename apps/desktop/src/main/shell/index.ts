@@ -242,6 +242,7 @@ import { requestReplayOnboarding } from "./window-replay-onboarding";
 import { requestCopyLocalDiagnosticsInfo } from "./window-copy-local-diagnostics-info";
 import {
   ACTIVE_PROFILE_MENU_ITEM_ID,
+  ALL_MACHINES_MENU_ITEM_ID,
   buildApplicationMenuTemplate,
   type ApplicationMenuFederationPeer,
 } from "./menu";
@@ -1249,10 +1250,13 @@ function installWindowMenuRefreshHandlers(): void {
       if (isMac) {
         // AppKit owns the native Window menu and its window ordering. A focus
         // change only changes this check mark; keep the installed menu intact.
+        const allMachinesFocused = isAllMachinesWindowWebContents(window.webContents);
         const activeProfile = applicationMenu?.getMenuItemById(ACTIVE_PROFILE_MENU_ITEM_ID);
         if (activeProfile) {
-          activeProfile.checked = !isFederationWindowWebContents(window.webContents);
+          activeProfile.checked = !isFederationWindowWebContents(window.webContents) && !allMachinesFocused;
         }
+        const allMachines = applicationMenu?.getMenuItemById(ALL_MACHINES_MENU_ITEM_ID);
+        if (allMachines) allMachines.checked = allMachinesFocused;
       }
       refresh();
     });

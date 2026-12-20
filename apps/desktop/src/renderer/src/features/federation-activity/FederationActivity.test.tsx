@@ -525,9 +525,12 @@ describe("Activity report controls", () => {
     ]);
     // The transport is in the name, not on the face; the chip list it replaced is gone.
     expect(buttons.slice(0, 2).map((button) => button.textContent?.trim())).toEqual(["Laptop", "Travel laptop"]);
-    // An offline instance is not drawn, as the Profiles menu leaves it out; the caption counts it.
-    expect(within(sky).queryByText("Build VM")).not.toBeInTheDocument();
-    expect(sky).toHaveTextContent("Star Map · 2 online · 1 offline");
+    // An offline instance is no body on the sky, as the Profiles menu leaves it
+    // out; the caption counts it and the machine chips name it as offline.
+    expect(within(sky).queryByRole("button", { name: /Build VM/ })).not.toBeInTheDocument();
+    const machineChips = within(sky).getByRole("group", { name: "Machines" });
+    expect(within(machineChips).getByText("Build VM").closest(".federation-sky__chip")).toHaveClass("is-offline");
+    expect(sky.querySelector(".federation-sky__label")).toHaveTextContent(/^4 machines · 3 online · 1 offline$/);
     expect(screen.queryByRole("list", { name: "Federation instances" })).not.toBeInTheDocument();
     fireEvent.click(within(sky).getByRole("button", { name: "Open Travel laptop CF on the Star Map" }));
     await waitFor(() => expect(openStarMapWindow).toHaveBeenCalledWith({ instanceId: "travel" }));
@@ -616,7 +619,7 @@ describe("Activity report controls", () => {
       onOpen={vi.fn()} />);
     const empty = await openSky();
     expect(empty).toHaveTextContent("No other instances yet");
-    expect(empty.querySelector(".federation-sky__label")).toHaveTextContent(/^Star Map$/);
+    expect(empty.querySelector(".federation-sky__label")).toHaveTextContent(/^1 machine · 1 online$/);
     expect(within(empty).getAllByRole("button")).toEqual([within(empty).getByRole("button", { name: "Open the Star Map" })]);
   });
 
@@ -631,7 +634,7 @@ describe("Activity report controls", () => {
       onOpen={vi.fn()} />);
     const sky = await openSky();
     expect(sky).toHaveTextContent("No other instances online");
-    expect(sky).toHaveTextContent("Star Map · 2 offline");
+    expect(sky.querySelector(".federation-sky__label")).toHaveTextContent(/^3 machines · 1 online · 2 offline$/);
     expect(within(sky).getAllByRole("button")).toEqual([within(sky).getByRole("button", { name: "Open the Star Map" })]);
   });
 
@@ -647,7 +650,7 @@ describe("Activity report controls", () => {
       onOpen={vi.fn()} />);
     const sky = await openSky();
     expect(sky).toHaveTextContent("Not connected");
-    expect(sky.querySelector(".federation-sky__label")).toHaveTextContent(/^Star Map · 2 known$/);
+    expect(sky.querySelector(".federation-sky__label")).toHaveTextContent(/^3 machines · 1 online · 2 known$/);
     expect(sky).not.toHaveTextContent("offline");
   });
 

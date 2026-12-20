@@ -902,6 +902,8 @@ export type ThreadViewProps = {
   launchpadMachine?: LaunchpadMachineControl;
   /** The selected thread's machine, for the header; see `ThreadHeader`. */
   threadMachine?: MachineChipValue;
+  /** All Machines names the machine a reply runs on in the composer. */
+  replyMachineLabel?: string;
   /** Shown in All Machines window to jump into a remote thread's peer viewer. */
   openInOwnerWindow?: {
     label: string;
@@ -3440,6 +3442,7 @@ export function ThreadView(props: ThreadViewProps) {
           </div>
         </div>
       ) : <Composer
+        replyMachineLabel={props.replyMachineLabel}
         backends={props.backends}
         applications={props.applications}
         integratedTerminal={integratedTerminal}

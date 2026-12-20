@@ -596,6 +596,11 @@ export type ComposerProps = {
   bindOptimisticUserMessageToTurn?: (id: string, turnId: string) => void;
   backends?: BackendSummary[];
   applications?: DesktopApplicationsSnapshot;
+  /**
+   * The All Machines window names the machine a reply runs on, since rows
+   * from every machine share one list. It outranks the rotating tip.
+   */
+  replyMachineLabel?: string;
   /** Shows and hides this thread's integrated terminal panel. */
   integratedTerminal?: ComposerTerminalToggleProps;
   codexFastAllowed?: boolean;
@@ -13651,6 +13656,8 @@ function useComposerController(props: ComposerProps) {
         : `Start a new thread in ${props.launchpad?.directoryLabel ?? "this directory"}`}${
         launchpadRemoteMachineLabel ? ` on ${launchpadRemoteMachineLabel}` : ""
       }`
+      : props.replyMachineLabel
+      ? `Reply on ${props.replyMachineLabel}…`
       : composerTip ?? "Reply to this thread";
     const handleComposerChange = (
       nextDraft: string,
