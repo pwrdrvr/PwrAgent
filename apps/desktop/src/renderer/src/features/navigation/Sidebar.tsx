@@ -4592,9 +4592,9 @@ function SidebarContent(props: SidebarProps) {
       // The card's buttons stay out of the Tab order and close with it, so
       // focus goes back to the row when the menu closes.
       contextMenuOpenerRef.current = row.querySelector<HTMLElement>(".thread-row__open");
-      return () => {
-        if (cardMenuRef.current?.position === position) setContextMenu(undefined);
-      };
+      // Only the menu this opened: a right-click that ended it has its own
+      // menu up by the time the closing card asks.
+      return () => setContextMenu((current) => current?.requestedPosition === position ? undefined : current);
     };
     const settle = buildThreadCardSettleAction(
       live,

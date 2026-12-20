@@ -759,6 +759,127 @@ describe("sidebar thread card", () => {
     expect(screen.queryByRole("menu")).toBeNull();
   });
 
+  // The card's ⋮ menu against a model of who holds what: one menu at most;
+  // a menu from the card has its card up, for the same thread; a menu from
+  // a row is the one the last right-click asked for. Only the operations a
+  // pointer and keyboard can make, guarded where one cannot happen.
+  type CardMenuOp =
+    | { kind: "hover"; row: CardMenuRow }
+    | { kind: "cardMenu" }
+    | { kind: "rightClick"; row: CardMenuRow }
+    | { kind: "escape" }
+    | { kind: "blur" }
+    | { kind: "pressMenu" }
+    | { kind: "leaveCard" }
+    | { kind: "cross"; row: CardMenuRow };
+  type CardMenuRow = "a" | "b" | "c";
+  type CardMenuModel = {
+    card?: CardMenuRow;
+    menu?: { from: "card" | "row"; row: CardMenuRow };
+  };
+
+  function replayCardMenu(ops: readonly CardMenuOp[]): void {
+    const view = renderSidebar({
+      threads: [thread("a"), thread("b"), thread("c")],
+      onArchiveThread: async () => undefined,
+    });
+    const model: CardMenuModel = {};
+    const menus = (): HTMLElement[] => screen.queryAllByRole("menu");
+    const check = (label: string): void => {
+      const shown = menus();
+      const menu = shown[0];
+      const title = card()?.querySelector(".thread-info-card__title, h2, h3")?.textContent ?? card()?.textContent;
+      const shownCard = (["a", "b", "c"] as const).find((id) => title?.includes(`Thread ${id}`));
+      expect({
+        label,
+        menus: shown.length,
+        menu: menu ? (menu.classList.contains("thread-context-menu--over-card") ? "card" : "row") : undefined,
+        card: card() ? shownCard : undefined,
+      }).toEqual({
+        label,
+        menus: model.menu ? 1 : 0,
+        menu: model.menu?.from,
+        card: model.card,
+      });
+    };
+    try {
+      for (const [step, op] of ops.entries()) {
+        const label = `${step}: ${JSON.stringify(op)}`;
+        if (op.kind === "hover") {
+          if (model.menu) continue;
+          move(document.querySelector(".sidebar")!, rowTitle(op.row));
+          act(() => vi.advanceTimersByTime(PROJECT_CARD_HOVER_DELAY_MS + HOVER_CARD_SWAP_REST_MS));
+          model.card = op.row;
+        } else if (op.kind === "cardMenu") {
+          const shown = card();
+          if (!shown || model.menu || !model.card) continue;
+          fireEvent.click(within(shown).getByRole("button", { name: "More thread actions", hidden: true }));
+          model.menu = { from: "card", row: model.card };
+        } else if (op.kind === "rightClick") {
+          fireEvent.contextMenu(rowTitle(op.row));
+          model.menu = { from: "row", row: op.row };
+          model.card = undefined;
+        } else if (op.kind === "escape") {
+          fireEvent.keyDown(menus()[0] ?? document.body, { key: "Escape" });
+          if (!model.menu || model.menu.from === "card") model.card = undefined;
+          model.menu = undefined;
+        } else if (op.kind === "blur") {
+          // Whether a row's own menu outlives the window's focus is not this model's.
+          if (model.menu?.from === "row") continue;
+          act(() => { window.dispatchEvent(new Event("blur")); });
+          model.card = undefined;
+          model.menu = undefined;
+        } else if (op.kind === "pressMenu") {
+          const menu = menus()[0];
+          if (!menu) continue;
+          fireEvent.pointerDown(menu);
+        } else if (op.kind === "leaveCard") {
+          const shown = card();
+          if (!shown) continue;
+          fireEvent.mouseEnter(shown);
+          fireEvent.mouseLeave(shown);
+          act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS * 2));
+          if (model.menu?.from !== "card") model.card = undefined;
+        } else {
+          if (model.menu?.from !== "card") continue;
+          move(document.querySelector(".sidebar")!, rowTitle(op.row));
+          act(() => vi.advanceTimersByTime(PROJECT_CARD_HOVER_DELAY_MS * 2));
+        }
+        check(label);
+      }
+    } finally {
+      view.unmount();
+    }
+  }
+
+  const cardMenuRow = fc.constantFrom<CardMenuRow>("a", "b", "c");
+  const cardMenuOp: fc.Arbitrary<CardMenuOp> = fc.oneof(
+    fc.record({ kind: fc.constant("hover" as const), row: cardMenuRow }),
+    fc.constant({ kind: "cardMenu" as const }),
+    fc.record({ kind: fc.constant("rightClick" as const), row: cardMenuRow }),
+    fc.constant({ kind: "escape" as const }),
+    fc.constant({ kind: "blur" as const }),
+    fc.constant({ kind: "pressMenu" as const }),
+    fc.constant({ kind: "leaveCard" as const }),
+    fc.record({ kind: fc.constant("cross" as const), row: cardMenuRow }),
+  );
+
+  // Found by the model: the right-click hid the card, and the card's closing
+  // took the right-click's new menu with it, since the card's own close ran
+  // before the sidebar had let go of the card's menu.
+  it("leaves a right-click's menu open when it ends the card's ⋮ menu", () => {
+    replayCardMenu([{ kind: "hover", row: "a" }, { kind: "cardMenu" }, { kind: "rightClick", row: "a" }]);
+  });
+
+  it("keeps the card's ⋮ menu and its card in step with what the operator did", () => {
+    fc.assert(fc.property(
+      fc.array(cardMenuOp, { minLength: 1, maxLength: 12 }),
+      (ops) => replayCardMenu(ops),
+    // A mounted sidebar per run: raise this in a local edit to search wider
+    // (500 runs found nothing past the pinned case above).
+    ), { numRuns: 3 });
+  });
+
   // Found by the scaling audit: every hover, and every navigation update
   // while a card was up, walked the whole thread list for its sub-threads.
   it("walks no thread list to open a card or keep it current", async () => {
