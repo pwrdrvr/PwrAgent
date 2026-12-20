@@ -1116,6 +1116,8 @@ export class MessagingController {
       newIntentId: (...args) => this.newIntentId(...args),
       getBackendSummary: (...args) => this.getBackendSummary(...args),
       readBoundThreadConfiguration: (...args) => this.readBoundThreadConfiguration(...args),
+      admitTodoReview: (...args) => this.todoWorkflow.admitTodoReview(...args),
+      finishTodoReviewSetup: (...args) => this.todoWorkflow.finishTodoReviewSetup(...args),
     };
   }
 
@@ -1224,7 +1226,7 @@ export class MessagingController {
       claudeCodeReviewSupportedForBinding: (...args) => this.reviewWorkflow.claudeCodeReviewSupportedForBinding(...args),
       deliverReviewUnsupported: (...args) => this.reviewWorkflow.deliverReviewUnsupported(...args),
       submitMessagingReview: (...args) => this.reviewWorkflow.submitMessagingReview(...args),
-      presentReviewPicker: (...args) => this.reviewWorkflow.presentReviewPicker(...args),
+      presentReviewPicker: async (...args) => { await this.reviewWorkflow.presentReviewPicker(...args); },
       deliverDefaultAgentCommandError: (...args) => this.deliverDefaultAgentCommandError(...args),
       presentDefaultAgentAssignmentBrowser: (...args) => this.browse.presentDefaultAgentAssignmentBrowser(...args),
       clearDefaultAgentAssignment: (...args) => this.clearDefaultAgentAssignment(...args),

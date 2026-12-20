@@ -61,7 +61,7 @@ describe("messaging review owner ports", () => {
       const calls: string[] = [];
       store = new Proxy(real.store, { get(target, property) {
         if (property === "getBinding") return async (id: string) => { calls.push("binding"); return target.getBinding(id); };
-        if (property === "upsertPendingIntent") return async (record: typeof pending) => { calls.push("pending"); return target.upsertPendingIntent(record); };
+        if (property === "updatePendingIntentIfActive") return async (record: typeof pending, now: number) => { calls.push("pending"); return target.updatePendingIntentIfActive(record, now); };
         const value = Reflect.get(target, property, target);
         return typeof value === "function" ? value.bind(target) : value;
       } });

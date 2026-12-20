@@ -658,8 +658,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   ownerSubscriptions.add(installGithubMergeStackTransport({
     requestGithubForOperatorMergePreflight: (...args) => service.getForgeCiClient().requestGithubForOperatorMergePreflight(...args),
   }));
-  const scheduledActions = initializeScheduledThreadActionService(registry, (todo) =>
-    getThreadTodoService().resolveStartedReview(todo),
+  const scheduledActions = initializeScheduledThreadActionService(
+    registry,
+    (todo) => getThreadTodoService().resolveStartedReview(todo),
+    (request) => getThreadTodoService().validateMessagingReviewTodo(request),
   );
   const automations = initializeDesktopAutomationService(registry);
   if (bootMode === "active-profile") {

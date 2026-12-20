@@ -176,6 +176,32 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     return action;
   }
 
+  createMessagingReviewTodo(
+    input: CreateScheduledThreadActionRecord,
+    todoId: string,
+    validateTodo: () => void,
+  ): ScheduledThreadAction {
+    // Scope an indexed ID range to the source card. Keep distinct attempt IDs
+    // so late queue outcomes cannot update a retry of a failed action.
+    const prefix = `scheduled-action:review-todo:${createHash("sha256").update(todoId).digest("hex")}:`;
+    const latestAttempt = this.stateDb.raw.prepare(`
+      SELECT action_id, status FROM scheduled_thread_actions
+      WHERE action_id >= ? AND action_id < ?
+      ORDER BY action_id DESC
+      LIMIT 1
+    `);
+    return this.stateDb.raw.transaction(() => {
+      validateTodo();
+      const last = latestAttempt.get(prefix, `${prefix}~`) as Pick<ScheduledThreadActionRow, "action_id" | "status"> | undefined;
+      if (last && last.status !== "failed" && last.status !== "cancelled" && last.status !== "started") {
+        throw new Error("A review is already admitted for this to-do.");
+      }
+      const attempt = last ? Number(last.action_id.slice(prefix.length).split(":", 1)[0]) + 1 : 1;
+      const sequence = String(attempt).padStart(12, "0");
+      return this.create({ ...input, id: `${prefix}${sequence}:${input.id.replace(/^scheduled-action:/, "")}` });
+    }).immediate();
+  }
+
   createAgentFollowUp(
     input: CreateScheduledThreadActionRecord,
     maxActive: number,
@@ -669,6 +695,10 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
       where.push("thread_id = ?");
       values.push(request.threadId);
     }
+    if (request.kind) {
+      where.push("kind = ?");
+      values.push(request.kind);
+    }
     if (typeof request.terminalUpdatedAfter === "number") {
       const scope = where.length ? " WHERE " + where.join(" AND ") + " AND " : " WHERE ";
       if (request.backend && request.threadId) {
@@ -947,14 +977,21 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     turnId: string | undefined,
     now: number,
     ownerId?: string,
+    completeSource?: () => void,
   ): ScheduledThreadAction | undefined {
-    return this.transition(
+    const transition = () => this.transition(
       id,
       ["dispatching", "queued"],
       { status: "started", turnId, errorMessage: undefined },
       now,
       { clearClaim: true, expectedOwner: ownerId },
     );
+    if (!completeSource) return transition();
+    return this.stateDb.raw.transaction(() => {
+      const started = transition();
+      if (started) completeSource();
+      return started;
+    }).immediate();
   }
 
   markHeld(

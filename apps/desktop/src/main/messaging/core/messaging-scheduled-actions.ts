@@ -30,6 +30,10 @@ export function parseMessagingSchedule(
 }
 
 export function scheduledActionDisplayId(actionId: string): string {
+  if (actionId.startsWith("scheduled-action:review-todo:")) {
+    const attemptId = actionId.slice(actionId.lastIndexOf(":") + 1);
+    return attemptId.slice(0, 8);
+  }
   return actionId.replace(/^scheduled-action:/, "").slice(0, 8);
 }
 

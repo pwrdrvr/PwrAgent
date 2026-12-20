@@ -8,7 +8,7 @@ import type {
   NavigationLaunchpadDefaults,
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
-import type { ReviewAfterAction, ReviewRunMode } from "@pwragent/shared/contracts/agent";
+import type { ReviewAfterAction, ReviewRunMode, StartReviewRequest } from "@pwragent/shared/contracts/agent";
 import type { MessagingBindingRecord, MessagingCapabilityProfile, MessagingDeliveryResult, MessagingInboundEvent, MessagingPendingIntentRecord, MessagingSurfaceIntent, MessagingSurfaceRef } from "@pwragent/messaging-interface";
 import type { MessagingBackendBridge } from "./messaging-adapter";
 import type { MessagingControllerLogger, MessagingDeliveryGuard } from "./messaging-backend-event-helpers";
@@ -27,6 +27,7 @@ export type MessagingReviewSubmission = {
   reasoningEffort?: string;
   targetSurface?: MessagingSurfaceRef;
   pendingIntentId?: string;
+  todoId?: string;
 } & ({ target: AppServerReviewTarget } | { pullRequestArgs: string });
 
 export interface MessagingReviewHost {
@@ -37,10 +38,12 @@ export interface MessagingReviewHost {
   readonly deliver: (intent: MessagingSurfaceIntent, binding?: MessagingBindingRecord, event?: MessagingInboundEvent, guard?: MessagingDeliveryGuard) => Promise<MessagingDeliveryResult>;
   readonly newIntentId: (prefix: string) => string;
   readonly getBackendSummary: (backend: AppServerBackendKind, federationTarget?: FederationTarget) => Promise<BackendSummary | undefined>;
+  readonly admitTodoReview: (binding: MessagingBindingRecord, todoId: string, request: StartReviewRequest) => Promise<"started" | "scheduled">;
+  readonly finishTodoReviewSetup: (binding: MessagingBindingRecord, event: MessagingInboundEvent, pendingIntentId: string) => Promise<"restored" | "superseded" | "unavailable">;
 }
 
 export interface MessagingReviewContext {
-  readonly store: Pick<MessagingStoreLike, "upsertPendingIntent" | "getBinding" | "deletePendingIntent">;
+  readonly store: Pick<MessagingStoreLike, "updatePendingIntentIfActive" | "getBinding" | "getPendingIntent" | "deletePendingIntent">;
   readonly backend: Pick<MessagingBackendBridge, "submitReview" | "listBackends">;
   readonly capabilityProfile: MessagingCapabilityProfile;
   readonly now: () => number;
