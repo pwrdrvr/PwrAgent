@@ -351,6 +351,11 @@ describe("connect-inventory project labels", () => {
 
     const withoutProject = makeThread({ linkedDirectories: [] });
     expect(threadRow(withoutProject, EMPTY_INDEX, 1_700_000_000_000, "list").has(20)).toBe(false);
+
+    // Partial runtime/JS callers may omit `directories` on the inventory object.
+    const partialIndex = { threads: [withoutProject] } as unknown as NavigationQueryIndex;
+    expect(threadRow(withoutProject, partialIndex, 1_700_000_000_000, "list").has(20)).toBe(false);
+    expect(project(partialIndex, 1n).row(0)).toMatchObject({ item: expect.any(Map) });
   });
 
   it("resolves owner-collapsed workspace rows, grouped checkouts, folded worktrees, case aliases, redirects, and home preference from index.directories", () => {

@@ -65,7 +65,7 @@ function projectLookup(index: Inventory): ProjectLookup {
   const directoryByThreadKey = new Map<string, string>();
   const caseProjects = new Map<string, string>();
   const foldedProjects = new Map<string, string>();
-  for (const directory of index.directories) {
+  for (const directory of index.directories ?? []) {
     if (directory.kind === "unlinked" || directory.localAvailability === "unconfigured") continue;
     const isWorkspace = directory.kind === "workspace"
       || Boolean(directory.path && classifyDirectory({
@@ -76,12 +76,13 @@ function projectLookup(index: Inventory): ProjectLookup {
       }).kind === "workspace");
     const label = isWorkspace ? SCRATCH_WORKSPACE_LABEL : formatDirectoryDisplayLabel(directory);
     if (!label) continue;
+    const threadKeys = directory.threadKeys ?? [];
     if (isWorkspace) {
-      for (const key of directory.threadKeys) workspaceByThreadKey.set(key, label);
+      for (const key of threadKeys) workspaceByThreadKey.set(key, label);
     } else if (directory.checkoutPaths) {
-      for (const key of directory.threadKeys) checkoutByThreadKey.set(key, label);
+      for (const key of threadKeys) checkoutByThreadKey.set(key, label);
     } else {
-      for (const key of directory.threadKeys) directoryByThreadKey.set(key, label);
+      for (const key of threadKeys) directoryByThreadKey.set(key, label);
     }
     for (const alias of index.worktreeProjectAliases?.[directory.key] ?? []) {
       foldedProjects.set(alias, label);
@@ -105,7 +106,7 @@ function projectLookup(index: Inventory): ProjectLookup {
 
 function resolveProjectLabel(thread: NavigationThreadSummary, index: Inventory): string | undefined {
   if (thread.checkoutProject?.label) return thread.checkoutProject.label;
-  const lookup = index.directories.length ? projectLookup(index) : undefined;
+  const lookup = index.directories?.length ? projectLookup(index) : undefined;
   if (lookup) {
     const threadKey = buildThreadIdentityKey(thread.source, thread.id);
     const ownerLabel = lookup.workspaceByThreadKey.get(threadKey)
