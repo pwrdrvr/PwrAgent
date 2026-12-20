@@ -1,8 +1,10 @@
 import { connectAuthor, connectOrigin } from "../../packages/federation/src/connect";
 
+import { forgeLink, type OpenReview } from "./forge-links";
+
 // The phone receives text, not trusted HTML or an attachment capability.
 // Limit parsing and node creation per item. Preserve the entire source on overflow.
-function markdown(text: string) {
+function markdown(text: string, openReview: OpenReview) {
   const body = document.createElement("div");
   body.className = "message-body";
   if (text.length > 32768) {
@@ -30,10 +32,23 @@ function markdown(text: string) {
     if (/^https:\/\//i.test(raw) && !/[\s\\]/.test(raw) && URL.canParse(raw)) {
       const url = new URL(raw);
       if (!url.username && !url.password && url.hostname) {
-        const anchor = append(parent, "a", label || url.host);
+        const forge = forgeLink(url);
+        const review = forge?.review;
+        if (forge && review) {
+          const chip = append(parent, "button", forge.label);
+          chip.className = "forge-chip";
+          chip.setAttribute("aria-haspopup", "dialog");
+          chip.setAttribute("aria-label", [label, url.host, forge.label].filter(Boolean).join(" · "));
+          chip.onclick = () => openReview(review, url.href, chip);
+          return;
+        }
+        const anchor = append(parent, "a", forge?.label || label || url.host);
         anchor.href = url.href;
         anchor.rel = "noreferrer noopener";
-        if (label && label !== url.host) append(anchor, "span", " · " + url.host);
+        if (forge) {
+          anchor.className = "forge-chip";
+          anchor.setAttribute("aria-label", [label, url.host, forge.label].filter(Boolean).join(" · "));
+        } else if (label && label !== url.host) append(anchor, "span", " · " + url.host);
         return;
       }
     }
@@ -116,7 +131,7 @@ function markdown(text: string) {
   return body;
 }
 
-export function messageArticle(role: string, origin: unknown, text: string, latest: boolean) {
+export function messageArticle(role: string, origin: unknown, text: string, latest: boolean, openReview: OpenReview) {
   const article = document.createElement("article");
   const author = document.createElement("small");
   author.textContent = (latest ? "Latest answer · " : "") + connectAuthor(role, origin);
@@ -128,12 +143,12 @@ export function messageArticle(role: string, origin: unknown, text: string, late
     details.append(summary);
     // Do not parse hidden automation reports until they are requested.
     details.addEventListener("toggle", () => {
-      if (details.open && !summary.nextSibling) details.append(markdown(text));
+      if (details.open && !summary.nextSibling) details.append(markdown(text, openReview));
     });
     article.append(details);
   } else {
     article.classList.toggle("user", role === "user");
-    article.append(author, markdown(text));
+    article.append(author, markdown(text, openReview));
   }
   return article;
 }

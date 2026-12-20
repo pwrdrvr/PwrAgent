@@ -119,3 +119,20 @@ footer, #tabs { background: var(--panel); padding: 8px 12px; border-top: 1px sol
 .facts div + div { border-top: 1px solid var(--line); }
 .facts small { margin: 0 0 4px; color: var(--muted); }
 .facts code { font-size: .83rem; }
+
+.message-body .forge-chip {
+  display: inline-flex; align-items: center; vertical-align: middle; max-width: 100%; min-height: 44px;
+  padding: 6px 10px; font: 550 .86rem ui-monospace, monospace; text-decoration: none;
+  color: var(--bright); background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+  overflow-wrap: anywhere; text-align: start;
+}
+.forge-sheet {
+  position: fixed; inset: auto 0 0; margin: 0 auto; width: 100%; max-width: 36rem; max-height: 85dvh;
+  padding: 0 18px 20px; overflow: auto; overflow-wrap: anywhere; color: inherit; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 20px 20px 0 0;
+}
+.forge-sheet::backdrop { background: rgb(0 0 0 / 65%); }
+.forge-sheet .row { position: sticky; top: 0; background: var(--panel); padding: 6px 0; }
+.forge-sheet .row h2 { font: 550 .87rem ui-monospace, monospace; text-transform: none; margin: 0; }
+.forge-sheet h1 { font-size: 1.35rem; }
+.forge-sheet a { display: flex; align-items: center; min-height: 44px; color: var(--bright); }
