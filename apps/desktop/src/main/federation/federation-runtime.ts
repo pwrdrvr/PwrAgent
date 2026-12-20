@@ -24,6 +24,7 @@ import type {
   GetFederationTelemetryResult,
   GetFederationTelemetryToolArgs,
 } from "@pwragent/shared/contracts/federation-tools";
+import { Pwf3LiveSessions } from "./pwf3-live-sessions";
 import { Pwf3ObservabilityHub, pwf3WireErrorName } from "./pwf3-observability";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices } from "./pwf3-desktop-engine";
@@ -1939,6 +1940,23 @@ export class DesktopFederationRuntime {
   // A signed legacy offer permits one trial. Only a verified PWF3 session
   // makes its proof durable and prohibits future legacy reconnects.
   private pendingGatewayMigration?: string;
+  private gatewayMigrated = false;
+  private gatewayAutomatic = false;
+
+  private gatewayProtocol(): FederationHealthStatus["gatewayProtocol"] {
+    const negotiated = this.client
+      ? { negotiated: this.client.wireVersion === 3 ? "pwf3" as const : "legacy" as const }
+      : {};
+    if (this.gatewayMigrated && this.gatewayAutomatic) {
+      if (!this.client && this.lastConnectionFailureKind) {
+        return { state: "native_unavailable", refusal: "migration_pinned" };
+      }
+      return { state: "native_required", ...negotiated };
+    }
+    if (this.gatewayMigrated) return { state: "explicit_legacy_override", ...negotiated };
+    return { state: this.gatewayAutomatic && this.pendingGatewayMigration ? "native_trial" : "legacy_allowed", ...negotiated };
+  }
+
   private migrationFailed = false;
   private carrierStartupFailed = false;
 
@@ -2344,7 +2362,9 @@ export class DesktopFederationRuntime {
    */
   private readonly transferLedger = new FederationTransferLedger();
   private readonly activityLedger = new FederationActivityLedger();
+  private readonly liveSessions = new Pwf3LiveSessions();
   private readonly pwf3Observability = new Pwf3ObservabilityHub({
+    sessions: this.liveSessions,
     onWireTransfer: (info) => {
       this.transferLedger.record(info);
     },
@@ -2354,7 +2374,7 @@ export class DesktopFederationRuntime {
       }
     },
     countLegacyConnections: () =>
-      (this.server?.activeConnections().length ?? 0)
+      (this.server?.activeConnectionCount ?? 0)
       + (this.client && !this.pwf3Session ? 1 : 0),
     isStopping: () => this.stopping,
   });
@@ -2818,6 +2838,7 @@ export class DesktopFederationRuntime {
     for (const peer of this.shutdown.snapshot()) this.shutdown.disconnected(peer.instanceId);
     this.carrierAbort?.abort();
     this.pwf3Session = undefined;
+    this.liveSessions.clear();
     this.pwf3Observability.stop();
     this.legacyLinks.clear();
     this.gatewayCheckoutV2 = false;
@@ -3138,10 +3159,11 @@ export class DesktopFederationRuntime {
         // Only what the peer told this instance directly; a gossiped
         // directory entry cannot speak for how another peer treats us.
         const assignsLocalRole = this.assignedRoles.get(peer.id);
-        const pwf3 = this.pwf3Observability.getActiveSession(peer.id);
-        const transportProtocol = pwf3
+        const direct = this.router?.getConnection(peer.id);
+        const pwf3 = direct?.wireVersion === 3 ? this.liveSessions.active.get(peer.id) : undefined;
+        const transportProtocol = direct?.wireVersion === 3
           ? ("pwf3" as const)
-          : peer.status === "connected" && Boolean(this.router?.getConnection(peer.id))
+          : peer.status === "connected" && direct
             ? ("legacy" as const)
             : undefined;
         return transfer || short || assignsLocalRole || pwf3 || transportProtocol
@@ -3192,6 +3214,7 @@ export class DesktopFederationRuntime {
             : this.reconnectTimer || this.connectionAttempt
               ? "connecting"
               : "disconnected";
+      health.gatewayProtocol = this.gatewayProtocol();
       health.unavailableReason = this.lastConnectionError;
       const endpoints =
         this.configuredEndpoints.length > 0
@@ -3203,30 +3226,35 @@ export class DesktopFederationRuntime {
         ...this.endpointStatuses.get(url),
       }));
     }
-    health.activeConnections = this.server?.activeConnections() ?? [];
+    health.activeConnections = (this.server?.activeConnections() ?? [])
+      .filter(conn => this.router?.getConnection(conn.peerId)?.wireVersion !== 3)
+      .map(conn => ({ ...conn, protocol: "legacy" }));
     const incomingPeers = new Set(
       health.activeConnections
         .filter((conn) => conn.direction === "incoming")
         .map((conn) => conn.peerId),
     );
-    for (const active of this.pwf3Observability.listActiveSessions()) {
-      if (active.direction === "incoming" && !incomingPeers.has(active.peerId)) {
+    for (const active of this.liveSessions.active.values()) {
+      const direct = this.router?.getConnection(active.peerId);
+      if (active.direction === "incoming" && !incomingPeers.has(active.peerId)
+        && (!direct || direct.wireVersion === 3)) {
         incomingPeers.add(active.peerId);
         health.activeConnections.push({
           peerId: active.peerId,
           direction: "incoming",
           protocol: "pwf3",
-          pwf3Features: active.features,
+          pwf3Features: [...active.features],
         });
       }
     }
     if (this.client && this.gatewayInstanceId && this.gatewayUrl) {
-      const outgoingPwf3 = this.pwf3Observability.getActiveSession(this.gatewayInstanceId);
+      const outgoingPwf3 = this.pwf3Session && this.liveSessions.active.get(this.gatewayInstanceId);
       health.activeConnections.push({
         peerId: this.gatewayInstanceId,
         direction: "outgoing",
         endpoint: this.gatewayUrl,
-        ...(outgoingPwf3 ? { protocol: "pwf3" as const, pwf3Features: outgoingPwf3.features } : {}),
+        protocol: this.client.wireVersion === 3 ? "pwf3" : "legacy",
+        ...(outgoingPwf3 ? { pwf3Features: [...outgoingPwf3.features] } : {}),
       });
     }
     if (this.gatewayListenerError) {
@@ -3589,6 +3617,7 @@ export class DesktopFederationRuntime {
     clearGatewayAssignedMemberRole();
     this.pendingGatewayMigration = undefined;
     state.write("gatewayPwf3Migration", "");
+    this.gatewayMigrated = false;
     state.write("gatewayInstanceId", "");
     state.write("gatewayPublicKey", "");
     state.write("gatewayNoisePublicKey", "");
@@ -4163,6 +4192,7 @@ export class DesktopFederationRuntime {
     clearGatewayAssignedMemberRole();
     this.pendingGatewayMigration = undefined;
     state.write("gatewayPwf3Migration", "");
+    this.gatewayMigrated = false;
     state.write("gatewayInstanceId", payload.gatewayInstanceId);
     state.write("gatewayPublicKey", payload.gatewayPublicKeyPem);
     state.write(
@@ -6618,10 +6648,17 @@ export class DesktopFederationRuntime {
             },
             connected: connection => this.registerGatewayConnection(connection),
             disconnected: connection => this.unregisterGatewayConnection(connection),
-            observePwf3Session: (session, direction) =>
-              this.pwf3Observability.observeSession(session, direction, {
-                migrated: direction === "outgoing" && this.migratingPwf3Client,
-              }),
+            sessionOpened: (session, direction) => {
+              const registration = this.liveSessions.open(session, direction);
+              try {
+                return this.pwf3Observability.observeSession(session, direction, {
+                  registration, migrated: direction === "outgoing" && this.migratingPwf3Client,
+                });
+              } catch {
+                log.warn("PWF3 session diagnostics unavailable");
+                return undefined;
+              }
+            },
             callbacks: peerId => ({
               onEnvelope: envelope => { void this.receiveEnvelope(envelope, peerId); },
               onEnvelopeTransfer: info => {
@@ -6789,6 +6826,8 @@ export class DesktopFederationRuntime {
     }
 
     if (mode === "client" || mode === "dual") {
+      this.gatewayMigrated = Boolean(desktopFederationState.read("gatewayPwf3Migration"));
+      this.gatewayAutomatic = protocolMode === "auto" || protocolMode === "experimental_v3";
       const configured = config.gatewayEndpoints;
       // Last line of defense before anything is dialed: the config file is
       // hand-editable and may predate endpoint validation.
@@ -7199,8 +7238,10 @@ export class DesktopFederationRuntime {
     const canMigrate = production?.adaptClient !== undefined && production === this.activeCarrier();
     const { protocolMode = DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT, gatewayUrl: pairingUrl } =
       settingsService.readFederationConfig();
-    const savedMigration = protocolMode === "auto" || protocolMode === "experimental_v3"
-      ? desktopFederationState.read("gatewayPwf3Migration") : undefined;
+    const persisted = desktopFederationState.read("gatewayPwf3Migration");
+    this.gatewayAutomatic = protocolMode === "auto" || protocolMode === "experimental_v3";
+    this.gatewayMigrated = Boolean(persisted);
+    const savedMigration = this.gatewayAutomatic ? persisted : undefined;
     const trial = eligible && canMigrate && !savedMigration ? this.pendingGatewayMigration : undefined;
     const proof = savedMigration || trial;
     const migrated = proof ? restoreGatewayMigration(proof,
@@ -7241,6 +7282,7 @@ export class DesktopFederationRuntime {
       if (this.pendingGatewayMigration !== trial) throw new Error("PWF3 migration superseded");
       try {
         desktopFederationState.write("gatewayPwf3Migration", trial);
+        this.gatewayMigrated = true;
         this.pendingGatewayMigration = undefined;
       } catch (error) {
         // Never take the fallback path after a successful handshake.
@@ -7553,7 +7595,7 @@ export class DesktopFederationRuntime {
       capabilities: [...params.client.capabilities],
       protocolVersion: params.isPwf3
         ? PWF3_VERSION
-        : (existing?.protocolVersion ?? FEDERATION_PROTOCOL_VERSION),
+        : FEDERATION_PROTOCOL_VERSION,
       endpoint: existing?.endpoint ?? params.gatewayUrl,
       profileName: existing?.profileName,
       notes: existing?.notes,
@@ -8549,13 +8591,14 @@ export class DesktopFederationRuntime {
     advertised: FederationPeerSummary | undefined,
     direct: FederationRouterConnection | undefined,
   ): FederationPeerSummary | undefined {
-    const transport = direct && this.pwf3Observability.getActiveSession(id);
+    const transport = direct?.wireVersion === 3 ? this.liveSessions.active.get(id) : undefined;
     return this.directory.resolve(id, stored, advertised, direct, {
       self: !!advertised && this.remotePeerSources.get(id) === id,
       label: () => this.defaultPeerLabel(id),
       role: () => this.defaultPeerRole(id),
       live: () => this.isAdvertisedPeerRouteLive(id),
-      version: transport ? PWF3_VERSION : undefined, connectedAt: transport?.connectedAt,
+      version: direct ? direct.wireVersion ?? FEDERATION_PROTOCOL_VERSION : undefined,
+      connectedAt: transport?.connectedAt,
     });
   }
 

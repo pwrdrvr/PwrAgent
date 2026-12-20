@@ -43,7 +43,7 @@ export function FederationProtocolSettings(props: {
     <SettingsSection
       eyebrow="Experimental"
       title="Federation protocol v3"
-      description="Upgrade connections to paired peers that support Federation Protocol v3 (PWF3). Peers that do not support it stay on the legacy protocol. Off by default."
+      description="Off by default. An initial PWF3 trial can use legacy if v3 is unavailable. After migration, the gateway must support v3. Turning this off selects legacy for all peers and preserves the migration for when you turn it back on."
       chip={enabled ? "On" : "Off"}
       chipKind={enabled ? "ok" : "default"}
     >

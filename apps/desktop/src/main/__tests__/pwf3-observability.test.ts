@@ -25,6 +25,8 @@ import {
   resetFederationTrafficHistory,
 } from "../federation/federation-traffic-capture";
 import { FederationTransferLedger } from "../federation/federation-transfer-ledger";
+import type { Pwf3LiveSessions } from "../federation/pwf3-live-sessions";
+import { FederationGatewayWebSocketServer } from "../federation/federation-transport";
 import { Pwf3ObservabilityHub } from "../federation/pwf3-observability";
 import { observePwf3Session, resetPwf3Telemetry } from "../federation/pwf3-telemetry";
 import { measureSqliteWrites, readSqliteWriteMetrics, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
@@ -224,6 +226,7 @@ describe("PWF3 live observability integration", () => {
         localAppVersion: "1.6.30",
         now: now() + 1_000,
       });
+      expect(telemetry.byteAccounting).toContain("before record encryption");
       expect(telemetry.peers[0]).toMatchObject({
         peerId: "pwr_m5_max",
         protocol: "pwf3",
@@ -481,14 +484,15 @@ describe("get_federation_telemetry MCP tool and list_federation_instances transp
       store(): { listPeers(): FederationPeerSummary[] };
       remotePeerDirectory: Map<string, FederationPeerSummary>;
       remotePeerSources: Map<string, string>;
-      pwf3Observability: Pwf3ObservabilityHub;
+      liveSessions: Pwf3LiveSessions;
+      readFederationTelemetry(): Promise<GetFederationTelemetryResult>;
       readRuntimeConfig(): { mode: "gateway"; publicUrl: string; gatewayEndpoints: string[]; cloudflareAccessOAuthEnabled: boolean };
       readClientEnrollment(): undefined;
       activeCelestialAssignments(): [];
       health(): Promise<FederationHealthStatus>;
     };
     runtime.localInstanceId = "pwr_m4_mini";
-    const directConn = { peerId: "pwr_m5_max", capabilities: ["thread_navigation", "gateway_relay"] };
+    const directConn = { wireVersion: 3, peerId: "pwr_m5_max", capabilities: ["thread_navigation", "gateway_relay"] };
     runtime.router = {
       listConnections: () => [directConn],
       getConnection: (id) => (id === "pwr_m5_max" ? directConn : undefined),
@@ -527,7 +531,7 @@ describe("get_federation_telemetry MCP tool and list_federation_instances transp
     runtime.activeCelestialAssignments = () => [];
 
     const controller = new AbortController();
-    runtime.pwf3Observability.observeSession(
+    runtime.liveSessions.open(
       {
         peer: "pwr_m5_max",
         sessionBindingId: Buffer.alloc(32, 9),
@@ -555,8 +559,52 @@ describe("get_federation_telemetry MCP tool and list_federation_instances transp
         protocol: "pwf3",
         pwf3Features: ["zstd", "native"],
       });
+
+      // A legacy replacement owns the router before the superseded socket
+      // finishes closing. Diagnostics must agree even in that interval.
+      directConn.wireVersion = 1;
+      expect((await runtime.health()).peers[0]).toMatchObject({ transportProtocol: "legacy", protocolVersion: 1 });
+      expect((await runtime.readFederationTelemetry()).peers[0]).toMatchObject({ protocol: "legacy", protocolVersion: 1 });
+      controller.abort();
+      runtime.router = { getConnection: () => undefined, listConnections: () => [] };
+      runtime.remotePeerDirectory.clear();
+      const disconnected = await runtime.health();
+      expect(disconnected.activeConnections).toEqual([]);
+      expect(disconnected.peers[0]?.transportProtocol).toBeUndefined();
+      expect((await runtime.readFederationTelemetry()).peers[0]?.protocol).toBe("disconnected");
     } finally {
       controller.abort();
     }
   });
+});
+
+it("counts legacy sockets without projecting them or refreshing gauges on a stale native close", () => {
+  const server = Object.create(FederationGatewayWebSocketServer.prototype);
+  server.connections = new Map([["legacy", { peerId: "legacy" }]]);
+  const enumerate = vi.spyOn(server, "activeConnections");
+  const runtime = new DesktopFederationRuntime() as unknown as {
+    server: FederationGatewayWebSocketServer;
+    pwf3Observability: Pwf3ObservabilityHub;
+    liveSessions: Pwf3LiveSessions;
+  };
+  runtime.server = server;
+  const hub = runtime.pwf3Observability;
+  const gauges = vi.fn();
+  Object.assign(hub, { otlp: { setActiveConnections: gauges, recordLogEvent() {} } });
+  function accept() {
+    const controller = new AbortController();
+    const session = { peer: "native", signal: controller.signal, features: 256n } as Session;
+    hub.observeSession(session, "incoming", { registration: runtime.liveSessions.open(session, "incoming") });
+    return controller;
+  }
+  const old = accept();
+  const current = accept();
+  expect(gauges).toHaveBeenCalledWith("legacy", 1);
+  expect.soft(enumerate).not.toHaveBeenCalled();
+  gauges.mockClear();
+  old.abort();
+  expect(gauges).not.toHaveBeenCalled();
+  expect(runtime.liveSessions.active.get("native")?.signal).toBe(current.signal);
+  current.abort();
+  expect(gauges).toHaveBeenCalledWith("pwf3", 0);
 });

@@ -992,6 +992,10 @@ export class FederationGatewayWebSocketServer {
     return true;
   }
 
+  get activeConnectionCount(): number {
+    return this.connections.size;
+  }
+
   activeConnections(): FederationActiveConnection[] {
     return [...this.connections.values()].map((connection) => ({
       peerId: connection.peerId,

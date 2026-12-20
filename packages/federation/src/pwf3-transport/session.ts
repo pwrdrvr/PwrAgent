@@ -29,6 +29,7 @@ export interface FrameMeta {
 }
 
 // Only transport metadata crosses this boundary. No payload or endpoint identifiers.
+// Bytes count the encoded frame before record sealing, excluding network overhead.
 export interface FrameObserver {
   selected(method: string, routed?: boolean): void;
   sent(lane: number, frameType: number, bytes: number, method?: string, meta?: FrameMeta): void;
@@ -102,12 +103,6 @@ function extractSubResetError(payload: Uint8Array): E | undefined {
   return typeof code === "number" && Number.isInteger(code) ? (code as E) : undefined;
 }
 
-function extractInboundRpcMethod(payload: Uint8Array): string | undefined {
-  const decoded = decodeCbor(payload);
-  if (!decoded.ok || !(decoded.value instanceof Map)) return undefined;
-  return boundMethodLabel(decoded.value.get(1));
-}
-
 const blobScope = 512n;
 // The mux recognizes reverse relay IDs. Keep reverse direct bindings in a
 // separate internal mask so dropping the forward grant leaves them intact.
@@ -177,7 +172,19 @@ export class Session {
   private readonly realtimeCredit = new Map<number, Set<{ remaining: number; done?: () => void }>>();
 
   observeFrames(observer: FrameObserver) {
-    this.observer = observer;
+    // A diagnostic sink can disappear mid-session. Detach it on the first
+    // failure without disrupting dispatch, delivery credit or writer progress.
+    this.observer = {
+      selected: (method, routed) => {
+        try { observer.selected(method, routed); } catch { this.observer = undefined; }
+      },
+      sent: (lane, type, size, method, meta) => {
+        try { observer.sent(lane, type, size, method, meta); } catch { this.observer = undefined; }
+      },
+      received: (lane, type, size, error, meta) => {
+        try { observer.received(lane, type, size, error, meta); } catch { this.observer = undefined; }
+      },
+    };
   }
 
   allocateRpcId() {
@@ -725,14 +732,17 @@ export class Session {
     let bytes = item.bytes;
     let method: string | undefined;
     if (frame.lane === 2 && frame.frameType === 1) {
-      const updated = budget(frame, now - item.queued);
-      if (updated.left <= 0) {
+      // request() already validated the positive deadline and bounded the
+      // method. An immediate flush needs neither a CBOR read nor a rewrite.
+      const pending = now === item.queued && this.pendingRpc.get(frame.streamId);
+      const updated = pending ? undefined : budget(frame, now - item.queued);
+      if (updated && updated.left <= 0) {
         this.pendingRpc.get(frame.streamId)?.remove();
         this.dispatchError(frame.streamId, E.ERR_DEADLINE_EXCEEDED);
         this.scheduleFlush();
         return;
       }
-      if (updated.changed) {
+      if (updated?.changed) {
         encodedFrame = updated.frame;
         bytes = unwrap(Pwf3Codec.encode(updated.frame, this.codec));
         if (bytes.length > item.bytes.length && (bytes.length > this.mux.dataAvailable
@@ -748,7 +758,7 @@ export class Session {
           return;
         }
       }
-      method = boundMethodLabel(updated.method);
+      method = pending ? pending.method : boundMethodLabel(updated?.method);
     }
     let sentMeta: FrameMeta | undefined;
     if (this.observer) {
@@ -843,7 +853,9 @@ export class Session {
         }
         this.onControl(frame);
       } else {
-        if (this.observer) {
+        // Observe requests at dispatch, where the validated method is
+        // available without decoding or retaining another copy of params.
+        if (this.observer && !(frame.lane === 2 && frame.frameType === 1)) {
           const wireErr = frame.lane === 2 && frame.frameType === 3 ? decodeWireError(frame.payload) : undefined;
           const error = wireErr
             ? (wireErr.ok ? wireErr.value.code : E.ERR_PROTOCOL_VIOLATION)
@@ -853,9 +865,7 @@ export class Session {
           const pending = frame.lane === 2 && (frame.frameType === 2 || frame.frameType === 3)
             ? this.pendingRpc.get(frame.streamId)
             : undefined;
-          const method = frame.lane === 2 && frame.frameType === 1
-            ? extractInboundRpcMethod(frame.payload)
-            : pending?.method;
+          const method = pending?.method;
           const latencyMs = pending ? Math.max(0, this.options.now() - pending.startedAt) : undefined;
           this.observer.received(frame.lane, frame.frameType, data.length, error, {
             uncompressedBytes: uncompressedFrameSize(frame),
@@ -973,8 +983,8 @@ export class Session {
         || (frame.frameType === 5 && frame.payload.length === 2
           && Buffer.from(frame.payload).readUInt16BE() === E.ERR_CANCELLED)));
     const previous = cancel ? undefined : this.deliveries.get(key);
-    const run = () => this.closed ? undefined : this.dispatch(frame);
-    const work = previous ? previous.then(run) : this.dispatch(frame);
+    const run = () => this.closed ? undefined : this.dispatch(frame, size);
+    const work = previous ? previous.then(run) : this.dispatch(frame, size);
     const done = work.then(() => {
       if (this.closed) return;
       const stream = (lane === 2 && frame.frameType === 5) || (lane === 3 && frame.frameType === 1);
@@ -1045,7 +1055,7 @@ export class Session {
     }
   }
 
-  private async dispatch(frame: Pwf3Frame) {
+  private async dispatch(frame: Pwf3Frame, observedBytes?: number) {
     const { lane, streamId, frameType } = frame;
     if (lane !== 2) {
       if (lane === 4 && frameType === Pwf3FrameType.RealtimeIo.CONNECT) {
@@ -1108,8 +1118,15 @@ export class Session {
       if (frameType !== 5) rpc.remove();
       return this.options.handle(frame, this.lifetime.signal, this);
     }
-    if (this.role === PeerRole.client) return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
-    const decoded = decodeCbor(frame.payload);
+    const decoded = this.role === PeerRole.client ? undefined : decodeCbor(frame.payload);
+    if (this.observer && observedBytes !== undefined) {
+      this.observer.received(lane, frameType, observedBytes, undefined, {
+        uncompressedBytes: uncompressedFrameSize(frame),
+        compressed: (frame.flags & Pwf3Flag.COMPRESSED_ZSTD) !== 0,
+        method: decoded?.ok && decoded.value instanceof Map ? boundMethodLabel(decoded.value.get(1)) : "other",
+      });
+    }
+    if (!decoded) return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
     if (!decoded.ok || !(decoded.value instanceof Map)) return this.dispatchError(streamId, E.ERR_INVALID_REQUEST, true);
     const envelope = decoded.value;
     const method = envelope.get(1);

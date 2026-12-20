@@ -267,7 +267,7 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
 );
 
 const upgradeCases = ["enroll once", "restart during enroll", "restart during migration", "restart after close",
-  "gateway first", "client first", "changed signing identity", "SSH fallback", "Cloudflare fallback", "OAuth", "mTLS",
+  "gateway first", "client first", "changed signing identity", "gateway key changed after override", "SSH fallback", "Cloudflare fallback", "OAuth", "mTLS",
   "secure invite", "missing primary", "unreachable primary", "certificate has expired", "bad certificate",
   "new shell permission", "disconnect during a read", "mixed routes", "missing route", "handshake closed"] as const;
 it.each(upgradeCases)("honors the authenticated migration decision with %s", async first => {
@@ -303,6 +303,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       restart(): Promise<void>;
       scheduleReconnect(migration?: boolean): number | undefined;
       migrationFailed: boolean;
+      gatewayProtocol(): unknown;
       client: FederationClientWebSocketClient;
       router: { getConnection(peer: string): { resourceCheckoutProtocol?: 2 } | undefined };
       cloudflareSignInExpiring?: { endpoint: string };
@@ -407,6 +408,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     await client.startAfterLeaseAcquired("client", configure(false, first === "client first" || first === "OAuth" ? "auto" : "legacy", [endpoint()], edge));
     expect(client.client.capabilities).not.toContain("pwf3_ready_v1");
     expect(client.pwf3Session).toBeUndefined();
+    expect(client.gatewayProtocol()).toEqual({ state: "legacy_allowed", negotiated: "legacy" });
     if (first === "gateway first") {
       expect(client.client.peerDirectoryDelta).toBe(true);
       const gatewayLabel = () => client.visiblePeers().find(peer => peer.id === "gateway_one")?.label;
@@ -463,6 +465,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       const routes = certificateFailure ? [endpoint()] : [primary, endpoint()];
       await client.startAfterLeaseAcquired("client", configure(false, "auto", routes, edge));
       await vi.waitFor(() => expect(reconnect).toHaveBeenCalledWith(true));
+      expect(client.gatewayProtocol()).toEqual({ state: "native_trial" });
       vi.mocked(connectFederationClient).mockClear();
       vi.mocked(dial).mockClear();
       if (certificateFailure) {
@@ -507,6 +510,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
         expect(client.router.getConnection("gateway_one")?.resourceCheckoutProtocol).toBe(2);
       });
       expect(dial).toHaveBeenCalledOnce();
+      expect(client.gatewayProtocol()).toEqual({ state: "legacy_allowed", negotiated: "legacy" });
       expect(client.pwf3Session).toBeUndefined();
       expect(viewer.getMeta("federation_gateway_pwf3_migration")).toBeFalsy();
       expect(mocks.warn.mock.calls.some(([message]) => /PWF3.*legacy/.test(message))).toBe(true);
@@ -516,6 +520,30 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     }
     await vi.waitFor(() => expect(client.pwf3Session?.peer, client.lastConnectionError).toBe("gateway_one"), { timeout: 4000 });
     expect(viewer.getMeta("federation_gateway_pwf3_migration"), client.lastConnectionError).toBeTruthy();
+    if (first === "gateway key changed after override") {
+      const saved = viewer.getMeta("federation_gateway_pwf3_migration");
+      await client.stop();
+      client = runtime("client_one", new FederationStore(viewer));
+      await client.startAfterLeaseAcquired("client", configure(false, "legacy"));
+      expect(client.gatewayProtocol()).toEqual({ state: "explicit_legacy_override", negotiated: "legacy" });
+      await client.stop();
+      await gateway.stop();
+      // Same logical gateway, but the process now holds a different signing
+      // key. The viewer still holds the original valid proof and pin.
+      gatewayKeys = generateFederationIdentityKeyPair();
+      gateway = runtime("gateway_one", store);
+      await gateway.startAfterLeaseAcquired("gateway", configure(true));
+      client = runtime("client_one", new FederationStore(viewer));
+      vi.mocked(connectFederationClient).mockClear();
+      vi.mocked(dial).mockClear();
+      await client.startAfterLeaseAcquired("client", configure(false));
+      expect(dial).toHaveBeenCalledOnce();
+      expect(connectFederationClient).not.toHaveBeenCalled();
+      expect(client.gatewayProtocol()).toEqual({ state: "native_unavailable", refusal: "migration_pinned" });
+      expect(client.client).toBeUndefined();
+      expect(viewer.getMeta("federation_gateway_pwf3_migration")).toBe(saved);
+      return;
+    }
     if (first === "mixed routes") {
       await client.stop();
       client = runtime("client_one", new FederationStore(viewer));
@@ -817,6 +845,7 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     client = runtime("client_one", new FederationStore(viewer));
     await client.startAfterLeaseAcquired("client", configure(false));
     expect(client.lastConnectionError).toContain("invalid saved PWF3 migration");
+    expect(client.gatewayProtocol()).toEqual({ state: "native_unavailable", refusal: "migration_pinned" });
     expect(client.client).toBeUndefined();
     expect(client.pwf3Session).toBeUndefined();
   } finally {

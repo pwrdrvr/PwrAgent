@@ -29,12 +29,12 @@ const app = require(path.join(process.argv[2], "dist/index.js"));
 // counters so the probe cannot retain sessions, frames or shell contents.
 const frames = {};
 const dispatch = app.Session.prototype.dispatch;
-app.Session.prototype.dispatch = function (frame) {
+app.Session.prototype.dispatch = function (frame, ...args) {
   const { lane, frameType, streamId, payload } = frame;
   const method = lane === 2 && frameType === 1 ? app.body(payload).get(1) : frameType;
   const key = [this.peer, lane, method, lane === 4 && streamId >= 0x40000000 ? "relay" : "plain"].join("/");
   frames[key] = (frames[key] ?? 0) + 1;
-  return dispatch.call(this, frame);
+  return dispatch.call(this, frame, ...args);
 };
 
 async function run() {
@@ -110,6 +110,19 @@ async function run() {
         upstream: runtime.gatewayInstanceId, pwf3: runtime.pwf3Session?.peer,
         paths, migrations, outbound, directoryFrames, peerStatusListeners: runtime.peerStatusListeners.size };
     },
+    health: () => runtime.health(),
+    telemetry: () => runtime.readFederationTelemetry({ includeCounters: false }),
+    noObserver: fail => {
+      runtime.pwf3Observability.stop();
+      runtime.pwf3Observability.observeSession = () => {
+        if (fail) throw new Error("fixture diagnostic sink unavailable");
+      };
+    },
+    configure: async federation => {
+      await services.settings.writeConfigPatchTargeted({ federation });
+      await services.onConfigPatchWritten({ federation });
+    },
+    shells: () => Boolean(runtime.pwf3Session.peerReceiveScopes & 64n),
     frames: () => frames,
     usage: () => {
       global.gc();

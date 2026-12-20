@@ -48,7 +48,7 @@ interface Host extends NativeHost {
   dependencies: (peer: string, thread: Parameters<AuthorizedInventory["dependencies"]>[0]) => Promise<readonly ThreadDependency[]>;
   connected(connection: FederationGatewayConnection): void;
   disconnected(connection: FederationGatewayConnection): void;
-  observePwf3Session?(session: Session, direction: "incoming" | "outgoing"): FrameObserver | undefined;
+  sessionOpened?(session: Session, direction: "incoming" | "outgoing"): FrameObserver | undefined;
   canPublishDirectory?(): boolean;
   publishedDirectory?(principal: string): DirectoryRow[];
   installDirectory?(peer: string, entries: readonly PeerDirectoryEntry[], removes?: readonly string[]): void;
@@ -439,7 +439,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     // A new SAS/CPace pin has no authenticated legacy capability list. Keep
     // it out of the router, including all implicit relay and mutation rights.
     if ((callbacks && !capabilities) || session.signal.aborted) throw new Error("No authenticated application grant");
-    observePwf3Session(session, host.observePwf3Session?.(session, callbacks ? "outgoing" : "incoming"));
+    observePwf3Session(session, host.sessionOpened?.(session, callbacks ? "outgoing" : "incoming"));
     const receiver = callbacks ?? host.callbacks(peer);
     const link = new EnvelopeLink(session, capabilities ?? [], {
       ...receiver,
