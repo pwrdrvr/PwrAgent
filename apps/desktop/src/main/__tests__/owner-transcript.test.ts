@@ -57,6 +57,8 @@ it.each([false, true])("installs a mid-window history cut then replays the prefi
 
 it("captures committed text racing a paused provider page and rechecks access before delivery", async () => {
   const { client, owner } = await network(false);
+  await client.history.read({ thread, limit: 1 }, 5000, new AbortController().signal);
+  for (const listener of owner.listeners) void listener(start);
   const gate = Promise.withResolvers<void>();
   owner.reads.set("t", gate.promise);
   const installed = vi.fn(), changed = vi.fn(), failed = vi.fn();
@@ -179,60 +181,100 @@ it("retires a pending routed generation on a grant loss even after restoration",
   subscription.suspend();
 });
 
-it.each(["earlier", "earlierλ"])("preserves a pre-existing message when the first page (%s) races a flush", async prefix => {
+const message = (value: string) => ({
+  id: "i", type: "message", text: value, role: "assistant", turn: { id: "active" },
+});
+
+it.each(["earlier", "earlierλ"])("preserves a pre-existing message when a refresh (%s) races a flush", async prefix => {
   const { client, owner } = await network(false);
+  const read = () => client.history.read({ thread, limit: 1 }, 5000, new AbortController().signal);
+  owner.entries.push(message("earlier"));
+  expect(await read()).toMatchObject({ ok: true, value: { turns: [{ items: [{ content: "earlier" }] }] } });
   const gate = Promise.withResolvers<void>();
   owner.reads.set("t", gate.promise);
-  owner.entries.push({ id: "i", type: "message", text: prefix, role: "assistant", turn: { id: "active" } });
-  const read = client.history.read({ thread, limit: 1 }, 5000, new AbortController().signal);
+  const refresh = read();
   await drain();
   for (const listener of owner.listeners) void listener(text("λ"));
   ownerCapabilities(owner.desktop.registry).transcripts.stream.flush();
+  owner.entries[owner.entries.length - 1] = message(prefix);
   gate.resolve();
-  expect(await read).toMatchObject({ ok: true, value: { turns: [{ items: [{ content: "earlierλ" }] }] } });
+  expect(await refresh).toMatchObject({ ok: true, value: { turns: [{ items: [{ content: "earlierλ" }] }] } });
 });
 
+// The same page and live run can come from different prior messages. The
+// oracle uses the writer's ordered input, never an overlap with the page.
 it.each([
-  { flushed: false, prefix: "earlierλ", batch: "λβ", final: "earlierλβ" },
-  { flushed: true, prefix: "earlierλ", batch: "λβ", final: "earlierλβ" },
-  { flushed: true, prefix: "earlierλλ", batch: "λλ", final: "earlierλλλ" },
-])("joins across partial provider overlap ($prefix, $batch, flushed $flushed)", async ({ flushed, prefix, batch, final }) => {
-  const { client, owner } = await network(false);
-  const read = owner.desktop.registry.readThread.bind(owner.desktop.registry);
+  { flushed: false, prior: "earlierλ", batch: "λλ", sampled: "earlierλλ" },
+  { flushed: true, prior: "earlierλ", batch: "λλ", sampled: "earlierλλ" },
+  { flushed: true, prior: "earlier", batch: "λλ", sampled: "earlierλλ" },
+  { flushed: false, prior: "earlier", batch: "λβ", sampled: "earlierλ" },
+  { flushed: true, prior: "earlier", batch: "λβ", sampled: "earlierλ" },
+  { flushed: false, prior: "earlier😀", batch: "😀😀", sampled: "earlier😀" },
+  { flushed: true, prior: "earlier😀", batch: "😀λ", sampled: undefined },
+])("recovers an unobserved start ($prior + $batch, page $sampled, flushed $flushed)", async ({ flushed, prior, batch, sampled }) => {
+  const { client, owner } = await network(flushed);
   const gate = Promise.withResolvers<void>();
-  const page = (value: string) => ({ id: "i", type: "message", text: value, role: "assistant", turn: { id: "active" } });
-  owner.entries.push(page(prefix));
-  const reads = vi.spyOn(owner.desktop.registry, "readThread").mockImplementationOnce(async request => {
-    await gate.promise;
-    const partial = structuredClone(await read(request));
-    owner.entries[owner.entries.length - 1] = page(final);
-    return partial;
-  });
+  owner.reads.set("t", gate.promise);
+  const reads = vi.spyOn(owner.desktop.registry, "readThread");
   const installed = vi.fn(), changed = vi.fn(), failed = vi.fn();
   const sub = client.subscribeThread(thread, changed, failed, installed);
+  const emit = (event: AgentEvent) => { for (const listener of owner.listeners) void listener(event); };
+  const stream = ownerCapabilities(owner.desktop.registry).transcripts.stream;
   const opening = sub.resume();
   await drain();
-  const stream = ownerCapabilities(owner.desktop.registry).transcripts.stream;
-  for (const listener of owner.listeners) void listener(text(batch));
+  for (const scalar of batch) emit(text(scalar));
   if (flushed) stream.flush();
+  if (sampled !== undefined) owner.entries.push(message(sampled));
   gate.resolve();
   await opening;
   await drain();
-  for (const listener of owner.listeners) void listener(text("!"));
+  expect(failed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ code: E.ERR_CURSOR_EXPIRED }));
+  expect(reads).toHaveBeenCalledOnce();
+  expect(installed).not.toHaveBeenCalled();
+  // An explicit second read can be just as stale as the first. A different
+  // thread remains readable. Neither request drains the pending run.
+  await sub.resume();
+  expect(failed).toHaveBeenCalledTimes(2);
+  expect(reads).toHaveBeenCalledTimes(2);
+  expect(stream.pendingText("codex", "t")?.delta).toBe(flushed ? undefined : batch);
+  expect(await client.history.read({ thread: { ...thread, threadId: "other" }, limit: 1 }, 5000,
+    new AbortController().signal)).toMatchObject({ ok: true });
+  const final = prior + batch + "!";
+  emit(text("!"));
   stream.flush();
   await drain();
+  expect(installed).not.toHaveBeenCalled();
+  expect(changed).not.toHaveBeenCalled();
+  expect(reads).toHaveBeenCalledTimes(3);
+  // A full completion is authoritative even if history still lags. Test
+  // convergence both before and after the viewer resumes.
+  const converge = () => {
+    owner.entries.splice(1, owner.entries.length - 1, message(final));
+  };
+  if (flushed) converge();
+  emit({ backend: "codex", notification: { method: "item/completed",
+    params: { threadId: "t", turnId: "active", item: { id: "i", type: "agentMessage", text: final } } } });
+  await sub.resume();
+  await drain();
+  expect(installed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    turns: [expect.objectContaining({ items: [expect.objectContaining({ content: final, offset: 0 })] })],
+  }));
+  converge();
+  const next = (delta: string) => emit({ backend: "codex", notification: {
+    method: "item/agentMessage/delta", params: { threadId: "t", turnId: "active", itemId: "j", delta },
+  } });
+  next("😀");
+  stream.flush();
+  next("λ");
+  stream.flush();
+  await drain();
+  expect(changed.mock.calls).toMatchObject([[{ items: [{ content: "😀", offset: 0 }] }], [{ items: [{ content: "λ", offset: 4 }] }]]);
+  expect(failed).toHaveBeenCalledTimes(2);
+  expect(reads).toHaveBeenCalledTimes(4);
   sub.suspend();
-  expect(failed).not.toHaveBeenCalled();
-  let result = installed.mock.calls[0]![0].turns.at(-1).items[0].content;
-  for (const [turn] of changed.mock.calls) for (const item of turn.items) {
-    expect(item.offset).toBe(Buffer.byteLength(result));
-    result += item.content;
-  }
-  expect(result).toBe(final + "!");
-  expect(reads).toHaveBeenCalledTimes(2);
 });
 
-it("expires a second racing baseline instead of publishing an uncertain prefix", async () => {
+it("expires each racing baseline instead of publishing an uncertain prefix", async () => {
   const { client, owner } = await network(true);
   owner.entries.push({ id: "i", type: "message", text: "partial", role: "assistant", turn: { id: "active" } });
   const read = owner.desktop.registry.readThread.bind(owner.desktop.registry);
@@ -242,6 +284,9 @@ it("expires a second racing baseline instead of publishing an uncertain prefix",
   });
   const result = await client.history.read({ thread, limit: 1 }, 5000, new AbortController().signal);
   expect(result).toMatchObject({ ok: false, error: { code: E.ERR_CURSOR_EXPIRED } });
+  expect(reads).toHaveBeenCalledOnce();
+  const retry = await client.history.read({ thread, limit: 1 }, 5000, new AbortController().signal);
+  expect(retry).toMatchObject({ ok: false, error: { code: E.ERR_CURSOR_EXPIRED } });
   expect(reads).toHaveBeenCalledTimes(2);
 });
 
@@ -283,5 +328,64 @@ it("flushes a final partial window before completion and cancels the timer on de
   } finally {
     off();
     vi.useRealTimers();
+  }
+});
+
+it("requires full completion of every unresolved item before accepting a lagging page", async () => {
+  const { client, owner } = await network(false);
+  const gate = Promise.withResolvers<void>();
+  owner.reads.set("t", gate.promise);
+  const read = () => client.history.read({ thread, limit: 1 }, 5000, new AbortController().signal);
+  const opening = read();
+  await drain();
+  const emit = (event: AgentEvent) => { for (const listener of owner.listeners) void listener(event); };
+  const complete = (id: string, text?: string) => emit({ backend: "codex", notification: {
+    method: "item/completed", params: { threadId: "t", turnId: "active", item: { id, type: "agentMessage", text } },
+  } });
+  emit(text("λ"));
+  emit({ backend: "codex", notification: {
+    method: "item/agentMessage/delta", params: { threadId: "t", turnId: "active", itemId: "j", delta: "β" },
+  } });
+  gate.resolve();
+  const expired = { ok: false, error: { code: E.ERR_CURSOR_EXPIRED } };
+  expect(await opening).toMatchObject(expired);
+  complete("j", "λβ");
+  expect(await read()).toMatchObject(expired);
+  complete("j", "λβ"); // Redelivery cannot drop the authoritative text.
+  complete("i");
+  expect(await read()).toMatchObject(expired);
+  complete("i", "λλ");
+  expect(await read()).toMatchObject({ ok: true, value: { turns: [{ items: [
+    { itemId: "i", content: "λλ" }, { itemId: "j", content: "λβ" },
+  ] }] } });
+});
+
+it("does not flush another reader's pending text to establish a new baseline", async () => {
+  const { client, owner } = await network(false);
+  const local = vi.fn();
+  const off = subscribeLocalTranscript(owner.desktop.registry, local);
+  const emit = (event: AgentEvent) => { for (const listener of owner.listeners) void listener(event); };
+  const installed = vi.fn(), changed = vi.fn(), failed = vi.fn();
+  const sub = client.subscribeThread(thread, changed, failed, installed);
+  try {
+    emit(text("λλ"));
+    owner.entries.push(message("earlierλλ"));
+    await sub.resume();
+    expect(failed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ code: E.ERR_CURSOR_EXPIRED }));
+    expect(installed).not.toHaveBeenCalled();
+    expect(local).not.toHaveBeenCalled();
+    emit(text("!"));
+    ownerCapabilities(owner.desktop.registry).transcripts.stream.flush();
+    expect(local).toHaveBeenCalledExactlyOnceWith(text("λλ!"), true);
+    owner.entries[1] = message("earlierλλλ!");
+    emit({ backend: "codex", notification: { method: "turn/completed",
+      params: { threadId: "t", turnId: "active", turn: { id: "active", status: "completed", output: [] } } } });
+    await sub.resume();
+    await drain();
+    expect(installed.mock.calls).toMatchObject([[{ turns: [{ items: [{ content: "earlierλλλ!" }] }] }]]);
+    expect(changed).not.toHaveBeenCalled();
+  } finally {
+    sub.suspend();
+    off();
   }
 });

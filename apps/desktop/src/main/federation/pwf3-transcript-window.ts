@@ -3,35 +3,48 @@ import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
 import { historySegments, type HistorySegment, type HistorySnapshot } from "../app-server/pwf3-history-projection";
 
-type Pending = { itemId: string; turnId?: string; delta: string };
+type Pending = { itemId: string };
+type Item = { offset: number; chunks?: string[]; prefix?: "missing" | "recovered" };
 
 // A provider page may contain some, all or none of the dirty run. Expose
 // only committed bytes. The very next log record then starts at precisely
 // the end of the installed message, for existing and new readers alike.
 export class TranscriptWindow {
-  private readonly items = new Map<string, { offset: number; chunks?: string[] }>();
+  private readonly items = new Map<string, Item>();
   private retained = 0;
   private readonly budget = 256 * 1024;
 
-  private observedStart = false;
-  private captured = false;
+  private anchored = false;
 
   clear(observedStart = false) {
-    this.observedStart = observedStart;
-    this.captured = false;
+    this.anchored = observedStart;
     this.items.clear();
     this.retained = 0;
   }
 
-  forget(itemId: string) {
+  complete(itemId: string, text?: string) {
     const item = this.items.get(itemId);
-    if (item?.chunks) this.retained -= item.offset;
-    this.items.delete(itemId);
+    if (!item) return;
+    if (item.prefix && text === undefined) return;
+    if (item.chunks) this.retained -= item.offset;
+    if (item.prefix && text !== undefined) {
+      // Keep the authoritative replacement across duplicate completions
+      // and preserve insertion order when items finish out of order.
+      this.items.set(itemId, { offset: 0, chunks: [], prefix: "recovered" });
+      this.store(itemId, text);
+    } else {
+      this.items.delete(itemId);
+    }
   }
 
   append(itemId: string, delta: string) {
-    const item = this.items.get(itemId) ?? { offset: 0, chunks: [] as string[] };
+    return this.store(itemId, delta, !this.anchored);
+  }
+
+  private store(itemId: string, delta: string, missingPrefix = false) {
+    const item: Item = this.items.get(itemId) ?? { offset: 0, chunks: [] };
     if (!this.items.has(itemId) && this.items.size >= 512) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+    if (missingPrefix) item.prefix = "missing";
     const offset = item.offset;
     const bytes = Buffer.byteLength(delta);
     if (item.chunks && this.retained + bytes <= this.budget) {
@@ -46,17 +59,18 @@ export class TranscriptWindow {
     return offset;
   }
 
-  // Without a witnessed turn start, the page may have been sampled anywhere
-  // inside the first batch. Never infer that cut from the text of that page.
-  needsBaseline(view: HistorySnapshot, turnId?: string, pending?: Pending) {
-    if (this.observedStart || this.captured || !turnId || (!this.items.size && !pending)) return false;
-    const index = view.indexOf(turnId);
-    return index >= 0 && view.at(index).items.some(item => item.role === "assistant" && item.origin === "message"
-      && (this.items.has(item.itemId) || pending?.itemId === item.itemId));
-  }
-
   capture(view: HistorySnapshot, snapshot: ReplayCursor, turnId?: string, pending?: Pending): HistorySnapshot {
     if (!turnId) return { ...view, snapshot };
+    // An unversioned page cannot tell us how much of a racing run it
+    // includes, even if multiple reads agree. Leave this feed uninstalled
+    // until completion resolves each affected item or the turn changes.
+    // Reading must neither flush a pending run nor advance the replay log.
+    if (!this.anchored) {
+      if (pending) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+      for (const item of this.items.values()) {
+        if (item.prefix === "missing") throw new CommandError(E.ERR_CURSOR_EXPIRED);
+      }
+    }
     const position = view.indexOf(turnId);
     const index = position < 0 ? view.length : position;
     const original = position < 0 ? [] : view.at(index).items;
@@ -69,34 +83,10 @@ export class TranscriptWindow {
     }
     // A first read can join an already-running turn. Seed its byte offsets
     // exactly once. Subsequent reads never advance a live cursor.
-    const seeds = new Map<string, string>();
     for (const [id, parts] of provider) {
-      const live = this.items.get(id);
-      if (live && (this.observedStart || this.captured)) continue;
-      let text = parts.join("");
-      const dirty = pending?.itemId === id ? pending.delta : "";
-      if (dirty && (this.observedStart || this.captured)) text = "";
-      else if (live || dirty) {
-        // The owner took this baseline after the observed bytes and checked
-        // that the feed did not advance. Subtract only the unpublished tail.
-        if (live && !live.chunks) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-        const committed = live?.chunks?.join("") ?? "";
-        const observed = committed + dirty;
-        if (text.endsWith(observed)) text = text.slice(0, text.length - dirty.length);
-        else {
-          // A lagging provider can precede the entire run. If even a partial
-          // overlap is possible, require a new cut instead of guessing.
-          if (text && observed.includes(text.at(-1)!)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-          text += committed;
-        }
-      }
-      seeds.set(id, text);
+      if (!this.items.has(id)) this.store(id, pending?.itemId === id ? "" : parts.join(""));
     }
-    for (const [id, text] of seeds) {
-      this.forget(id);
-      this.append(id, text);
-    }
-    this.captured = true;
+    this.anchored = true;
 
     if (!this.items.size) return { ...view, snapshot };
     const seen = new Set<string>();

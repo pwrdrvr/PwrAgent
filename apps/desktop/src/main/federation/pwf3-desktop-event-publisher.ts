@@ -256,10 +256,11 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         case "item/completed": {
           const { item, turnId } = notification.params;
           if (active && turnId && turnId !== active) return;
-          // Completion may replace streamed text. Let the refreshed history
-          // own this one item without discarding other live item offsets.
+          // A full item can establish a missing prefix even while the
+          // provider is behind. Never substitute a tool's output for text.
           if (!item || typeof item !== "object" || !("id" in item) || typeof item.id !== "string") return reset();
-          window.forget(item.id);
+          window.complete(item.id, "type" in item && item.type === "agentMessage"
+            && "text" in item && typeof item.text === "string" ? item.text : undefined);
           return log.rotate();
         }
         case "turn/completed": {
@@ -295,16 +296,6 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     });
     return {
       ...registration,
-      baseline(view: HistorySnapshot, turnId?: string) {
-        const dirty = transcripts?.stream.pendingText(scope.backend, scope.threadId);
-        if (!window.needsBaseline(view, active ?? dirty?.turnId ?? turnId, dirty)) return;
-        const cursor = log.current;
-        return () => {
-          const next = transcripts?.stream.pendingText(scope.backend, scope.threadId);
-          return cursor.epoch === log.current.epoch && cursor.seq === log.current.seq
-            && dirty?.itemId === next?.itemId && dirty?.turnId === next?.turnId && dirty?.delta === next?.delta;
-        };
-      },
       capture(view: HistorySnapshot, turnId?: string) {
         const dirty = transcripts?.stream.pendingText(scope.backend, scope.threadId);
         active ??= dirty?.turnId ?? turnId;

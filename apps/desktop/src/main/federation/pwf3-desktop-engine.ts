@@ -231,21 +231,12 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         const release = retain(group, id, feed);
         try {
           const snapshot = feed.cursor();
-          let stable: (() => boolean) | undefined;
-          for (;;) {
-            const result = await source.capture(thread, signal, latestLimit);
-            signal.throwIfAborted();
-            if (link.signal.aborted || ingress(viewer) !== link || group.all.get(id) !== feed || !result
-              || !visible(viewer, thread) || !isAppServerBackendKind(thread.backend)) return;
-            if (feed.cursor().epoch !== snapshot.epoch || (stable && !stable())) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-            // One bounded confirmation read for an already-running turn. A
-            // second race invalidates only this capture, never the live log.
-            if (!stable) {
-              stable = feed.baseline(result, active);
-              if (stable) continue;
-            }
-            return feed.capture(result, active);
-          }
+          const result = await source.capture(thread, signal, latestLimit);
+          signal.throwIfAborted();
+          if (link.signal.aborted || ingress(viewer) !== link || group.all.get(id) !== feed || !result
+            || !visible(viewer, thread) || !isAppServerBackendKind(thread.backend)) return;
+          if (feed.cursor().epoch !== snapshot.epoch) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          return feed.capture(result, active);
         } finally {
           release();
         }
