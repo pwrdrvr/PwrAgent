@@ -603,6 +603,13 @@ function openDashboard(returnTo?: ReviewReturn) {
   dock.hidden = false;
   const recheck = supervisor.recheck;
   refresh.onclick = recheck.run;
+  const recheckButton = byId("recheck") as HTMLButtonElement;
+  recheckButton.onclick = recheck.run;
+  signal.addEventListener("abort", () => { recheckButton.onclick = null; }, { once: true });
+  recheck.subscribe(pending => {
+    recheckButton.disabled = pending;
+    recheckButton.textContent = pending ? "Rechecking…" : "Recheck dashboard";
+  });
   status.onclick = () => {
     flushPendingPop(false, false);
     if (!document.body.classList.contains("compact") || !detailPane.hidden) return;
@@ -1464,7 +1471,9 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: O
         const alternate = via ? !!host.hostname : preferBackup && offered();
         const delay = schedule.failed(alternate);
         const wake = supervisor.consumeWake(owner) && state === "Offline";
-        if (!document.hidden && (host.hostname || offered())) {
+        // The sign-in sheet hides WebKit without suspending the dashboard.
+        // Keep the retry timer. The supervisor admits dials only when visible.
+        if (supervisor.hiddenAt === undefined && (host.hostname || offered())) {
           retry = setTimeout(reconnect, wake ? 0 : delay);
         }
       }

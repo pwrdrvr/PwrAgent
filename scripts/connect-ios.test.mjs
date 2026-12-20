@@ -1048,6 +1048,54 @@ function pathRestored() {
   window.dispatchEvent(new window.Event("pwragent-network-change"));
 }
 
+it.each(["before", "during"])("admits one sibling retry for a disconnect %s interactive sign-in", async when => {
+  const { main, detail, tick, opened, disconnect } = await phone({ multiple: true });
+  const bridge = window.webkit.messageHandlers.phone.postMessage;
+  const original = bridge.getMockImplementation();
+  const signing = Promise.withResolvers();
+  bridge.mockImplementation(request => {
+    if (request.action !== "open") return original(request);
+    if (request.interactive === "yes") return signing.promise;
+    return Promise.resolve("sign-in");
+  });
+  main.querySelector("button.thread").click();
+  await tick();
+  const signIn = [...detail.querySelectorAll("button")].find(button => button.textContent === "Sign in");
+  signIn.click();
+  await tick();
+  const interactive = bridge.mock.calls.find(([request]) => request.interactive === "yes")[0];
+  const sibling = interactive.slot === ownerId ? officeId : ownerId;
+  bridge.mockImplementation(original);
+  if (when === "before") disconnect(sibling);
+  visibility(true);
+  if (when === "during") disconnect(sibling);
+  await tick(2000);
+  expect(opened).toHaveLength(2);
+  signing.resolve("ready");
+  await tick();
+  visibility(false);
+  await tick();
+  expect(opened.slice(2)).toEqual([sibling]);
+  await tick(2000);
+  expect(opened).toHaveLength(3);
+});
+
+it("probes the final handoff after a successful early probe, coalescing a burst", async () => {
+  const { probe, tick } = await phone();
+  window.dispatchEvent(new window.Event("online"));
+  expect(probe).toHaveBeenCalledOnce();
+  await tick(300);
+  for (let i = 0; i < 20; i++) window.dispatchEvent(new window.Event("pwragent-network-change"));
+  await tick(200);
+  expect(probe).toHaveBeenCalledTimes(2);
+  await tick(1000);
+  expect(probe).toHaveBeenCalledTimes(2);
+  pathRestored();
+  visibility(true);
+  await tick(500);
+  expect(probe).toHaveBeenCalledTimes(3);
+});
+
 it("checks one live gateway after a short return and a burst of path changes without remounting", async () => {
   const { follow, row, snapshot } = dashboardFixture();
   const { main, tick, opened, probe, calls } = await phone({
@@ -1136,32 +1184,40 @@ it("permits one prompt reconnect after a silent handoff without clearing accumul
   expect(opens()).toBe(6);
 });
 
-it("shares one explicit recheck promise until the fresh gateway range is applied or aborted", async () => {
+function openRecheck() {
+  const options = document.getElementById("options");
+  expect(options.closest("[hidden], [inert]")).toBeNull();
+  options.click();
+  const sheet = document.getElementById("filter-sheet");
+  expect(sheet.open).toBe(true);
+  const button = [...sheet.querySelectorAll("button")].find(item => item.textContent === "Recheck dashboard");
+  expect(button).toBeDefined();
+  expect(button.closest("[hidden], [inert]")).toBeNull();
+  return button;
+}
+
+it("shares one visible Filters recheck until the gateway range is applied or aborted", async () => {
   const { follow, row, snapshot } = dashboardFixture();
   const { tick, calls, main } = await phone({ followDashboard: follow, page: () => snapshot(0, [row("a", "Work", 1)]) });
-  const check = document.getElementById("refresh").onclick;
+  const check = openRecheck();
   follow.mockImplementation(() => {});
-  const pending = check();
-  expect(pending).toBeInstanceOf(Promise);
+  check.click();
+  expect(check.disabled).toBe(true);
+  check.click();
   await tick();
-  expect(check()).toBe(pending);
-  const settled = vi.fn();
-  pending.then(settled);
-  await tick();
-  expect(settled).not.toHaveBeenCalled();
+  expect(check.disabled).toBe(true);
   expect(calls).toHaveLength(2);
   follow.mock.calls.at(-1)[1].ready();
   await tick();
-  expect(settled).toHaveBeenCalledOnce();
-  const next = check();
-  expect(next).not.toBe(pending);
-  next.then(settled);
+  expect(check.disabled).toBe(false);
+  check.click();
+  document.getElementById("close-filters").click();
   main.querySelector(".thread").click();
   await tick();
-  expect(settled).toHaveBeenCalledOnce();
+  expect(check.disabled).toBe(true);
   visibility(true);
   await tick();
-  expect(settled).toHaveBeenCalledTimes(2);
+  expect(check.disabled).toBe(false);
 });
 
 it("reports one pending transition and settles only after every participating route", async () => {
@@ -1200,11 +1256,11 @@ it("allows an explicit recheck after a private reconnect failed during catch-up"
   disconnect(ownerId);
   await tick(1000); // After redial, before the automatic page retry.
   expect(page).toHaveBeenCalledTimes(2);
-  const done = vi.fn();
-  document.getElementById("refresh").onclick().then(done);
+  const check = openRecheck();
+  check.click();
   await tick();
   expect(page).toHaveBeenCalledTimes(3);
-  expect(done).toHaveBeenCalledOnce();
+  expect(check.disabled).toBe(false);
   await tick(1000);
   expect(page).toHaveBeenCalledTimes(3);
 });
@@ -1999,7 +2055,7 @@ it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_AUTH_FAILED, WireErro
     expect(opens()).toBe(2);
   });
 
-it("reconnects a dropped owner once on header refresh and retains the selected filter", async () => {
+it("reconnects a dropped owner immediately from Filters and retains the selected filter", async () => {
   const { main, tick, disconnect, opens } = await phone({ multiple: true });
   const select = document.querySelector("#filters select");
   select.value = officeId;
@@ -2007,7 +2063,9 @@ it("reconnects a dropped owner once on header refresh and retains the selected f
   disconnect(officeId);
   expect(document.getElementById("status").textContent).toContain("Office offline");
   expect(main.querySelectorAll(".thread")).toHaveLength(1);
-  document.getElementById("refresh").click();
+  openRecheck().click();
+  await tick();
+  expect(opens()).toBe(3);
   await tick(5000);
   expect(document.querySelector("#filters select")).toBe(select);
   expect(select.value).toBe(officeId);

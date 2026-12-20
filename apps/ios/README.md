@@ -130,8 +130,8 @@ the phone tests the encrypted session with one outstanding PING. A missing
 PONG closes the session after three seconds. The first reconnect after a
 path change can run immediately. Other transient failures use exponential
 backoff with jitter, capped at 30 seconds. Ten seconds of stable service
-reset the delay. The supervisor never submits a reply. An explicit recheck
-bypasses the local delay and shares a pending result with repeated requests
+reset the delay. The supervisor never submits a reply. Choose **Filters**
+then **Recheck dashboard** to bypass the local delay. Requests share a result
 until the refreshed range is applied, the attempt fails or the view closes.
 
 Closing a session drops its authority immediately. Retained rows expire

@@ -87,6 +87,7 @@ export class DashboardSupervisor {
   readonly recheck: DashboardRecheck;
   private readonly probes = new WeakMap<Route, number>();
   private lastWake = -Infinity;
+  private trailingProbe?: ReturnType<typeof setTimeout>;
   private suspend?: ReturnType<typeof setTimeout>;
   hiddenAt?: number;
 
@@ -96,6 +97,7 @@ export class DashboardSupervisor {
     window.addEventListener("pwragent-network-change", this.wake);
     signal.addEventListener("abort", () => {
       clearTimeout(this.suspend);
+      clearTimeout(this.trailingProbe);
       this.pending.length = 0;
       window.removeEventListener("online", this.wake);
       window.removeEventListener("pwragent-network-change", this.wake);
@@ -122,16 +124,34 @@ export class DashboardSupervisor {
   private wake = () => {
     if (this.signal.aborted || document.hidden || this.hiddenAt !== undefined) return;
     const now = Date.now();
-    if (now >= this.lastWake && now - this.lastWake < 500) return;
+    const elapsed = now - this.lastWake;
+    if (elapsed >= 0 && elapsed < 500) {
+      // The first PONG may predate the final path change. Check once
+      // more at the end of the window without repeating offline retries.
+      if (this.trailingProbe === undefined && this.routes.some(route => route.state === "Live")) {
+        this.trailingProbe = setTimeout(() => {
+          this.trailingProbe = undefined;
+          if (!document.hidden && this.hiddenAt === undefined) this.probeLive(Date.now());
+        }, 500 - elapsed);
+      }
+      return;
+    }
+    clearTimeout(this.trailingProbe);
+    this.trailingProbe = undefined;
     this.lastWake = now;
+    this.probeLive(now);
+    for (const route of this.routes) if (route.state === "Offline") route.reconnect?.();
+    this.drain();
+  };
+
+  private probeLive(now: number) {
     for (const route of this.routes) {
       if (route.state === "Live" && route.viewer) {
         this.probes.set(route, now);
         route.viewer.checkLiveness();
-      } else if (route.state === "Offline") route.reconnect?.();
+      }
     }
-    this.drain();
-  };
+  }
 
   // A path change may arrive before a dead socket is detected. Allow
   // exactly one prompt redial in the probe window, preserving backoff.
@@ -155,7 +175,12 @@ export class DashboardSupervisor {
   }
 
   resume() {
-    if (this.hiddenAt === undefined) return;
+    if (this.hiddenAt === undefined) {
+      // Interactive sign-in preserves the dashboard without arming hide().
+      // Retry timers can still have enqueued work while WebKit was hidden.
+      this.drain();
+      return;
+    }
     const elapsed = Date.now() - this.hiddenAt;
     clearTimeout(this.suspend);
     if (elapsed < 0 || elapsed >= 5000) return false;
