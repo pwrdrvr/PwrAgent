@@ -3970,8 +3970,9 @@ function SidebarContent(props: SidebarProps) {
     setDirectoryContextMenu(undefined);
   };
   // The row whose ⋮ button owns the open menu, for its `aria-expanded`. A PR
-  // chip's right-click menu is a different menu, so it leaves ⋮ collapsed.
-  const actionsMenuThreadKey = contextMenu?.pullRequest
+  // chip's right-click menu is a different menu, so it leaves ⋮ collapsed,
+  // and so does the menu hanging from the thread card's own ⋮.
+  const actionsMenuThreadKey = contextMenu?.pullRequest || contextMenu?.overCard
     ? undefined
     : contextMenuThreadKey;
   const [worktreeAvailability, setWorktreeAvailability] = useState<{ key: string; available: boolean; thread?: NavigationThreadSummary }>();

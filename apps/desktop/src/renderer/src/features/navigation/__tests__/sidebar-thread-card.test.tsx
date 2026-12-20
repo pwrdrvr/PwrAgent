@@ -733,6 +733,7 @@ describe("sidebar thread card", () => {
     const menu = screen.getByRole("menu");
     expect({ left: menu.style.left, top: menu.style.top }).toEqual({ left: "500px", top: "632px" });
     expect(menu).toHaveClass("thread-context-menu--over-card");
+    expect(row("a").querySelector(".thread-row__overflow-button")).toHaveAttribute("aria-expanded", "false");
 
     // Leaving the card for its menu, pressing in the menu, or crossing
     // another row on the way keeps the card, past every grace and delay.
