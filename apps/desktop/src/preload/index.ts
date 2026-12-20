@@ -1,3 +1,5 @@
+import type { PersonaDirectory, PersonaMutation } from "@pwragent/shared/persona-directory";
+import type { SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
 import { describePwf3Thread, desktopNavigationReads, readCollection } from "./pwf3-collection";
 import type {
   FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
@@ -2832,6 +2834,21 @@ const desktopApi = Object.freeze({
     request: import("@pwragent/shared/turn-routing").FactoryRoutingRequest,
   ): Promise<import("@pwragent/shared/turn-routing").FactoryRoutingResult> =>
     await ipcRenderer.invoke(FACTORY_ROUTING_CHANNEL, request),
+  readWorkerGrants: async (ref: import("@pwragent/shared/assigned-agents").TaskThread): Promise<string[]> =>
+    await ipcRenderer.invoke("personas:grants", ref),
+  readPersonaDirectory: async (): Promise<PersonaDirectory> =>
+    await ipcRenderer.invoke("personas:read"),
+  mutatePersona: async (input: PersonaMutation): Promise<PersonaDirectory> =>
+    await ipcRenderer.invoke("personas:change", input),
+  listSetupProposals: async (): Promise<SetupProposal[]> =>
+    await ipcRenderer.invoke("setup-proposals:list"),
+  decideSetupProposal: async (input: SetupProposalDecision): Promise<SetupProposal> =>
+    await ipcRenderer.invoke("setup-proposals:decide", input),
+  onSetupProposalsChanged: (listener: () => void): (() => void) => {
+    const onChange = () => listener();
+    ipcRenderer.on("setup-proposals:changed", onChange);
+    return () => { ipcRenderer.removeListener("setup-proposals:changed", onChange); };
+  },
   listSavedPrompts: async (
     request: SavedPromptsListRequest,
   ): Promise<SavedPromptsListResult> =>

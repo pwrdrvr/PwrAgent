@@ -1,4 +1,5 @@
 {
+  "persona-pause": {"commits": 1, "note": "Pause one idle assigned role", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
   "factory-launch-verifier-pause": {"commits": 1, "note": "Retire a verifier after the base changes at a scoped Commit pause. A repeated wake is read-only.", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
   "factory-launch-branches-stop": {"commits": 26, "note": "One failed verification and one exhausted two-round review on two linked branches.", "observedWalBytes": 193704, "rowsChanged": 40, "statements": 40},
   "factory-launch-branches-publish": {"commits": 32, "note": "Two linked branches with three admissions each, signed repairs, verification and one lost publication reply.", "observedWalBytes": 329696, "rowsChanged": 44, "statements": 44},

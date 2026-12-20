@@ -1722,7 +1722,47 @@ export class DesktopBackendRegistry {
   private threadTodoHandler?: PwrAgentThreadTodoHandler;
   private terminalOutputHandler?: TerminalOutputToolHandler;
   assignedAgents?: DesktopAssignedAgents;
-  setupProposalOperator?: import("@pwragent/shared/setup-proposal").SetupProposalOperator;
+  private setupOperator?: import("@pwragent/shared/setup-proposal").SetupProposalOperator;
+  private stopSetupObservation?: () => void;
+  private setupApprovalKeys = new Set<string>();
+
+  get setupProposalOperator() {
+    return this.setupOperator;
+  }
+
+  set setupProposalOperator(service: import("@pwragent/shared/setup-proposal").SetupProposalOperator | undefined) {
+    this.stopSetupObservation?.();
+    this.setupOperator = service;
+    this.setupApprovalKeys.clear();
+    if (!service) return;
+    // Keep navigation projections synchronous. Rebuild on proposal transitions,
+    // never once per thread, turn or incoming text fragment.
+    let generation = 0;
+    const refresh = () => {
+      const revision = ++generation;
+      void service.list().then(rows => {
+        if (revision !== generation) return;
+        const next = new Set(rows.filter(p => p.status === "pending" || p.status === "blocked")
+          .map(p => buildThreadIdentityKey(p.origin.backend, p.origin.threadId)));
+        const previous = this.setupApprovalKeys;
+        this.setupApprovalKeys = next;
+        for (const key of new Set([...previous, ...next])) {
+          if (previous.has(key) === next.has(key)) continue;
+          const thread = parseThreadIdentityKey(key);
+          if (!thread) continue;
+          void this.publishLocalEvent({
+            backend: thread.backend, federationLocalOnly: true,
+            notification: { method: "navigation/invalidated", params: {
+              sourceMethod: "setup/approval", threadId: thread.threadId,
+            } },
+          }).catch(error => backendRegistryLog.warn("Setup approval invalidation failed", { error: String(error) }));
+        }
+      }).catch(error => backendRegistryLog.warn("Setup approval projection failed", { error: String(error) }));
+    };
+    const unsubscribe = service.subscribe(refresh);
+    this.stopSetupObservation = () => { generation++; unsubscribe(); };
+    refresh();
+  }
   workflowHandler?: WorkflowHandler;
   scriptHandler?: ScriptHandler;
   private readEmbeddingAgentTool?: () => import("../agent-tools/agent-tool-definition").AgentToolDefinition | undefined;
@@ -21304,7 +21344,7 @@ export class DesktopBackendRegistry {
 
   /** Compact navigation signal only; never expose pending prompts or response options. */
   getNavigationInputRequestThreadKeys(): ReadonlySet<string> {
-    const keys = new Set<string>();
+    const keys = new Set(this.setupApprovalKeys);
     for (const pending of this.pendingServerRequests.values()) {
       keys.add(buildThreadIdentityKey(pending.backend, pending.notification.params.threadId));
     }
@@ -21316,7 +21356,7 @@ export class DesktopBackendRegistry {
     approvalRequestThreadKeys: ReadonlySet<string>;
     userInputRequestThreadKeys: ReadonlySet<string>;
   } {
-    const approvalRequestThreadKeys = new Set<string>();
+    const approvalRequestThreadKeys = new Set(this.setupApprovalKeys);
     const userInputRequestThreadKeys = new Set<string>();
     for (const pending of this.pendingServerRequests.values()) {
       const key = buildThreadIdentityKey(pending.backend, pending.notification.params.threadId);

@@ -78,6 +78,34 @@ type LineageOptions = { limit?: number; includeContext?: boolean; latest?: boole
 export class AssignedAgentStore {
   constructor(private readonly state: StateDb, private readonly alive: (pid: number) => boolean) {}
 
+  /** Local operator directory. Read the actual bindings, never join a worker by display name. */
+  directory() {
+    const roles = (this.state.raw.prepare("SELECT definition FROM assigned_agents ORDER BY slug, project")
+      .pluck().all() as string[]).map(value => JSON.parse(value) as AssignedAgent);
+    const agents = this.state.raw.prepare(`SELECT thread_id AS key, json_extract(payload, '$.agent.name') AS name
+      FROM threads WHERE json_valid(payload) AND json_type(payload, '$.agent.name') = 'text'`)
+      .all() as { key: string; name: string }[];
+    // Recent delegation evidence, not a scan of every historical turn.
+    const recent = (this.state.raw.prepare("SELECT metadata FROM task_edges ORDER BY rowid DESC LIMIT 200")
+      .pluck().all() as string[]).map(value => JSON.parse(value) as TaskEdge);
+    const queues = this.state.raw.prepare("SELECT agent, count(*) AS depth FROM assigned_waiters GROUP BY agent")
+      .all() as { agent: string; depth: number }[];
+    const queueDepth = Object.fromEntries(queues.map(row => [row.agent, row.depth]));
+    return { roles, agents, recent, queueDepth };
+  }
+
+  /** Compare and change under the same writer lock across all desktop instances. */
+  changeRole(input: AgentDefinition, expected?: Pick<AssignedAgent, "id" | "updatedAt">, remove = false) {
+    return this.state.raw.transaction(() => {
+      const current = this.get(input.slug, input.projectKey, true);
+      if (expected ? !current || current.id !== expected.id || current.updatedAt !== expected.updatedAt : !!current) {
+        throw new Error("Role changed. Refresh the directory.");
+      }
+      if (remove && current) this.delete(current);
+      else this.upsert(input);
+    }).immediate();
+  }
+
   list(projectKey?: string): AssignedAgent[] {
     return (this.state.raw.prepare("SELECT definition FROM assigned_agents WHERE project IN ('', ?) ORDER BY slug, project")
       .pluck().all(projectKey ?? "") as string[]).map((data) => JSON.parse(data) as AssignedAgent);

@@ -191,6 +191,7 @@ import {
   onKeybindingsChanged,
   registerKeybindingsIpcHandlers,
 } from "./ipc/keybindings";
+import { registerPersonaIpc } from "./ipc/persona-ipc";
 import { registerSavedPromptsIpcHandlers } from "./ipc/saved-prompts-ipc";
 import {
   disposeWindowPointerIpcHandlers,
@@ -1789,6 +1790,7 @@ export function bootstrapApp(): void {
     // keybindings.toml is shared by every profile: a save from any window,
     // in this process or another, re-labels this process's menu.
     registerSavedPromptsIpcHandlers();
+    registerPersonaIpc();
     registerKeybindingsIpcHandlers();
     onKeybindingsChanged(() => {
       installApplicationMenu();
