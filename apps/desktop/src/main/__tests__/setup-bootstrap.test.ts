@@ -101,3 +101,61 @@ it("refuses an expired receipt inside workspace admission before invoking the pr
     removeTempStateDbDir(tempDir);
   }
 });
+
+it("recovers an interrupted applying receipt without submitting an unacknowledged worker again", async () => {
+  const { dbPath, tempDir } = createTempStateDb("setup-interrupted-");
+  let h = host(dbPath);
+  try {
+    const p = await h.request("one");
+    const write = h.store.write.bind(h.store);
+    vi.spyOn(h.store, "write").mockImplementation(record => {
+      if (record.proposal.status !== "applying") throw new Error("process stopped before reporting");
+      return write(record);
+    });
+    h.start.mockRejectedValueOnce(new Error("provider reply lost"));
+    await expect(h.operator.decide(approve(p))).rejects.toThrow("process stopped");
+    expect(h.start).toHaveBeenCalledOnce();
+    await h.close();
+    h = host(dbPath);
+    const interrupted = h.store.get(p.id)!;
+    expect(interrupted.proposal.status).toBe("applying");
+    // The two simulated hosts share the test runner's process.
+    expect(h.store.write({ ...interrupted, applyingPid: -1, sequence: interrupted.sequence + 1 })).toBe(true);
+    const [result] = await h.operator.list();
+    expect(result).toMatchObject({ status: "failed", bootstrapUncertain: true, approvedGrants: [] });
+    await h.operator.decide(approve(await h.request("two")));
+    expect(h.start).not.toHaveBeenCalled();
+    expect(h.save).not.toHaveBeenCalled();
+  } finally {
+    await h.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("binds a late acknowledgement without spending the expired receipt, then verifies the exact worker after restart", async () => {
+  const { dbPath, tempDir } = createTempStateDb("setup-late-");
+  const now = vi.spyOn(Date, "now");
+  let h = host(dbPath);
+  try {
+    const first = await h.request("one");
+    h.start.mockImplementationOnce(async () => {
+      now.mockReturnValue(first.expiresAt);
+      return { threadId: worker.threadId };
+    });
+    expect((await h.operator.decide(approve(first))).status).toBe("expired");
+    expect(h.save).not.toHaveBeenCalled();
+    expect(h.roles.tools(worker)).toEqual([]);
+    await h.close();
+    h = host(dbPath);
+    const second = await h.request("two");
+    expect(second.agent).toMatchObject(worker);
+    expect(second.approvedGrants).toEqual([]);
+    expect((await h.operator.decide(approve(second))).status).toBe("applied");
+    expect(h.save).toHaveBeenCalledOnce();
+    expect(h.start).not.toHaveBeenCalled();
+  } finally {
+    now.mockRestore();
+    await h.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
