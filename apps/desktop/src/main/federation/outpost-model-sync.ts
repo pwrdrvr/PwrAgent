@@ -26,6 +26,8 @@ type SyncState = {
   status: SyncStatus;
   connection?: object;
   requested?: ProxyDeclaration[];
+  requestedIds?: Set<string>;
+  forceNext?: boolean;
   force?: boolean;
   sending?: boolean;
   next?: ProxyDeclaration[];
@@ -71,7 +73,7 @@ export class OutpostModelSync {
 
   snapshot(peer: string, proxyId?: string) {
     const state = this.states.get(peer);
-    if (proxyId && state?.requested && !state.requested.some((row) => row.id === proxyId)) return {};
+    if (proxyId && state?.requestedIds && !state.requestedIds.has(proxyId)) return {};
     if (proxyId && state?.conflicts?.has(proxyId)) {
       return { provisioning: "conflict" as const, provisioningError: conflict };
     }
@@ -113,8 +115,10 @@ export class OutpostModelSync {
     // A failed attempt must be eligible on the next reconcile.
     if (!state.force && state.status !== "failed" && isDeepStrictEqual(state.requested, rows)) return;
     this.states.set(peer, state);
+    state.forceNext ||= state.force;
     state.force = false;
     state.requested = rows;
+    state.requestedIds = new Set(rows.map((row) => row.id));
     state.next = rows;
     state.status = "pending";
     state.reason = undefined;
@@ -126,9 +130,15 @@ export class OutpostModelSync {
       while (state.next && this.states.get(peer) === state) {
         const pending = state.next;
         state.next = undefined;
+        state.forceNext = false;
         const reply = await this.send(peer, pending).catch(() => "failed");
         if (this.states.get(peer) !== state) return;
-        if (state.next) continue;
+        if (state.next) {
+          // An edit undone before the acknowledgement needs no second write.
+          // Preserve explicit replays and retry a failed delivery.
+          if (reply !== "synced" || state.forceNext || !isDeepStrictEqual(pending, state.next)) continue;
+          state.next = undefined;
+        }
         // Display only protocol-defined messages, never arbitrary peer text or errors.
         const reason = reply && typeof reply === "object" && "reason" in reply ? reply.reason : undefined;
         if (reason === conflict && reply && typeof reply === "object" && "conflicts" in reply

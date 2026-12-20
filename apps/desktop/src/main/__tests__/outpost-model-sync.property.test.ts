@@ -248,3 +248,37 @@ it("never reports a removed or unsent grant as acknowledged", async () => {
     expect(sync.snapshot("a", row.id).provisioning).toBe(rows.length ? "synced" : undefined);
   }
 });
+
+it("indexes requested IDs once for a full provisioning snapshot", () => {
+  for (const size of [4, 8, 16]) {
+    let reads = 0;
+    const rows = Array.from({ length: size }, (_, i) => ({
+      ...row, get id() { reads++; return String(i); },
+    }));
+    const sync = new OutpostModelSync(async () => "synced", () => {});
+    sync.update("a", rows);
+    for (let i = 0; i < size; i++) expect(sync.snapshot("a", String(i)).provisioning).toBe("pending");
+    expect(sync.snapshot("a", "removed")).toEqual({});
+    expect.soft(reads).toBeLessThanOrEqual(size);
+  }
+});
+
+it("does not resend an acknowledged grant after a queued removal is undone", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(fc.boolean(), { maxLength: 12 }),
+    fc.boolean(), fc.boolean(), async (scheduler, edits, failed, replay) => {
+      const sends: ProxyDeclaration[][] = [];
+      const sync = new OutpostModelSync((peer, rows) => {
+        sends.push(rows);
+        return scheduler.schedule(Promise.resolve(failed && sends.length === 1 ? "failed" : "synced"), peer);
+      }, () => {});
+      const connection = {};
+      for (const grant of [true, false, ...edits]) {
+        sync.update("a", grant ? [{ ...row }] : [], connection);
+      }
+      if (replay) sync.retry();
+      sync.update("a", [{ ...row }], connection);
+      await drainSchedulerUntil(scheduler, () => sync.status("a") !== "pending");
+      expect(sync.status("a")).toBe("synced");
+      expect(sends).toEqual(failed || replay ? [[row], [row]] : [[row]]);
+    }), { numRuns: dstRunCount(10), examples: [[fc.schedulerFor([1, 2]), [], false, false]] });
+});
