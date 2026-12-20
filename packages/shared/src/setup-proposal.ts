@@ -8,6 +8,7 @@ export type FactorySetupGrant = typeof factorySetupGrants[number];
 export type FactorySetupBlocker = { grant: FactorySetupGrant; reason: string };
 
 export interface FactorySetupPlan {
+  info?: { setting: string; value: string }[];
   projectKey: string;
   instanceId: string;
   repositoryKey?: string;
