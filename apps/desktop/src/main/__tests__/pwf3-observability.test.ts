@@ -1,3 +1,4 @@
+import { Pwf3OtlpExporter } from "../federation/pwf3-otlp-exporter";
 import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -559,4 +560,19 @@ describe("get_federation_telemetry MCP tool and list_federation_instances transp
       controller.abort();
     }
   });
+});
+
+it("reports the router code on both telemetry surfaces without exporting the peer", () => {
+  const exporter = new Pwf3OtlpExporter({ endpoint: "http://127.0.0.1:4318" });
+  const hub = new Pwf3ObservabilityHub({ otlpExporter: exporter });
+  hub.recordRefusal({ peerId: "private-peer", surface: "router", reason: "instance_shutting_down" });
+  const health = buildFederationHealthStatus({
+    config: { mode: "gateway", publicUrl: "" },
+    instanceId: "private-instance",
+    peers: [],
+  });
+  expect(hub.snapshotTelemetry({ health }).resetsAndRefusals.refusalsByReason).toEqual({ instance_shutting_down: 1 });
+  const metrics = JSON.stringify(exporter.buildMetricsPayload());
+  expect(metrics).toContain("instance_shutting_down");
+  expect(metrics).not.toContain("private-peer");
 });
