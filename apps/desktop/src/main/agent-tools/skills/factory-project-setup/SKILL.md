@@ -6,6 +6,8 @@ description: Set up Factory workflows for a project: inspect repository policy a
 
 Identify the local project by its registered `directory:…` projectKey. For “this project”, use operator focus or the current thread’s project. Resolve an ambiguous project or machine before making changes. Call `read_factory_project_setup` with the key. Report the policy ref, status and warnings, effective workflow source, and delivery-loop mode. An unresolved default branch needs investigation before proposing a replacement policy.
 
+Read `owner`, `tracked`, `ownership`, `setupRoute` and `eligibleThreadRefs`. A missing, oversized or partial peer inventory leaves the local policy and skills readable. Resolve the warnings and inspect again before changing setup. An ordinary coding thread, including one with Full Access, can inspect. Ask an authorized full-access Agent to configure the tracked project or open Factory → Project setup on its owning machine.
+
 ## Discover verification and review requirements
 
 Inspect repository instructions, CI workflow triggers and job names, package scripts, and the project skills returned by inspection. Match test, lint and build commands to those used by CI. Confirm required checks from branch protection or rulesets when available. Record unknown requirements explicitly. Select relevant skills by their discovered names and paths. A Voice Manager can use the returned policy and skills and send repository discovery to the project worktree.
@@ -19,6 +21,12 @@ Use the returned presets, including `pr-early`, `pr-late`, and `local-delivery`,
 ```
 
 Set `openPrAuthority` to `ask`, `auto_draft`, or `auto_ready` to retain or lower an existing ceiling. The operator raises this ceiling from Factory's controls. Repository workflow gates can require stricter authority. Local delivery uses `.pwragent/FACTORY.md` `verify.commands`, independent review, and operator-confirmed landing.
+
+To preview changes, use `assign_workflow` with `preview: true` and the latest `expectedRevision`. Check the ordered `preview`, effective workflow, local Semi-auto grant, pause, thread exclusions, model plan and separate spend, Open PR, repair push and low-risk merge controls. Supply that revision again to save, omitting `preview`. Omit `automation` to preserve settings. To narrow permissions, copy mode, paused, excludedThreadRefs, models, spendUsd, repairAuthority and mergeAuthority from assignment.automation. Only the operator can resume, remove exclusions, raise authority or attest provider costs. Never supply cost guarantees from an Agent. A changed model plan needs fresh operator confirmation.
+
+Read the cost limits from `automation` for the effective budget, including any lower repository limit. The saved `assignment.automation` can still show previously approved costs during a provider outage. Treat missing effective guarantees as a hold. A decision model needs a named account selected in Settings. An environment override or legacy fallback cannot establish that identity. If auto-commit is off, the implementation thread supplies the clean commit before the automatic steps begin.
+
+Read `requestCeilings` separately from the spending budget. Each day a project can admit up to 24 distinct threads. Each thread can use up to 8 turn attempts across investigation, review, repair and fallback, plus 8 decisions. These limits apply even with no marginal cost. Automatic PR creation also requires Settings → Git → Agent forge tools to allow pull requests for the repository and implementing thread. Never change these permissions during setup.
 
 Omitting `steps` restores the preset for this project. To customize it, supply the complete ordered step list. Start from the existing steps to preserve unrelated gates. Each step has a unique `id`, `kind`, `label` (up to 40 characters) and `gate`, with optional `badge` (up to 18 characters) and `enabled`. Commit is first. PR workflows include one enabled `open_pr` step. Local delivery includes Verify, independent review, Rebase and `land_local`.
 

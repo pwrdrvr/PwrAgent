@@ -22,6 +22,26 @@ afterEach(() => {
 });
 
 describe("ScheduledThreadActionStore", () => {
+  it("loads one review payload across a mixed thread's scheduled backlog", () => {
+    const payloads = new MemoryScheduledThreadActionPayloadStore();
+    const actions = new ScheduledThreadActionStore(stateDb, payloads);
+    const thread = { backend: "codex", threadId: "thread" } as const;
+    actions.create({ ...thread, id: "review", kind: "review", origin: "messaging", scheduledFor: 100, now: 1,
+      displayText: "Review", review: { target: { type: "uncommittedChanges" }, todo: { id: "todo" } } });
+    const read = vi.spyOn(payloads, "read");
+    let index = 0;
+    for (const backlog of [8, 16, 32]) {
+      for (; index < backlog; index++) {
+        actions.create({ ...thread, id: `reply-${index}`, kind: "turn", origin: "desktop", scheduledFor: 100, now: 1,
+          displayText: "Reply", turn: { input: [{ type: "text", text: "Reply" }] } });
+      }
+      read.mockClear();
+      const listed = actions.list({ ...thread, kind: "review" });
+      expect.soft(read.mock.calls.length, `payload reads with ${backlog} unrelated actions`).toBe(1);
+      expect.soft(listed.map((action) => action.id)).toEqual(["review"]);
+    }
+  });
+
   it("reads bounded wake previews once per immutable payload and skips hidden history", () => {
     const payloads = new MemoryScheduledThreadActionPayloadStore();
     const previews = new ScheduledThreadActionStore(stateDb, payloads);

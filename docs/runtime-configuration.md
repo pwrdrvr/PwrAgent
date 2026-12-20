@@ -144,6 +144,29 @@ commands. The shared module is
 
 The table is additive: no older shape exists, so there is no legacy key.
 
+### Federation OTLP telemetry (opt-in)
+
+The Federation switch controls app, renderer, SQLite and wire telemetry.
+It exports content-free metrics, traces and session lifecycle logs to a local OpenTelemetry OTLP/HTTP JSON collector
+(such as Aspire Dashboard, Grafana LGTM, or Jaeger v2) using Node's built-in
+`fetch`. Export is disabled by default with zero timers or network overhead.
+
+- `PWRAGENT_FEDERATION_OTLP_ENDPOINT` — Base OTLP/HTTP URL (for example
+  `http://127.0.0.1:4318` or `http://127.0.0.1:18889`). Requests are sent to
+  `<endpoint>/v1/metrics`, `<endpoint>/v1/traces` and `<endpoint>/v1/logs` with a short timeout and
+  silent exponential backoff when the collector is offline. Embedded URL
+  credentials, query strings, and fragments are rejected.
+- `PWRAGENT_FEDERATION_OTLP_INTERVAL_MS` — Optional export interval in
+  milliseconds (default `15000`, clamped to `1000`–`300000`).
+- `PWRAGENT_FEDERATION_OTLP_ALLOW_REMOTE=1` — By default only loopback hosts
+  (`localhost`, `127.0.0.1`, `::1`) are accepted. Set to `1` to allow a
+  non-loopback `https://` collector endpoint.
+- Runtime toggling via MCP: agents can inspect current settings or enable/disable
+  loopback-only OTLP export on a running instance without restarting via
+  `configure_federation_observability` (and read live wire telemetry via
+  `get_federation_telemetry`). Runtime MCP configuration never allows remote
+  non-loopback endpoints.
+
 ### Dev-only env vars
 
 These variables are for development only.

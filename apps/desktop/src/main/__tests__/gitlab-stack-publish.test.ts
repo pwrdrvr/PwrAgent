@@ -1,10 +1,15 @@
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, inject, it, onTestFinished, vi } from "vitest";
+import { setTimeout as delay } from "node:timers/promises";
+import { expect, inject, it, onTestFinished, vi, type TestContext } from "vitest";
 import { StackGit } from "@pwragent/owner-core/stacks/engine/git";
 import type { GhStack, GhStackCatalog } from "@pwragent/shared/stacks/catalog";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import * as gitExecutable from "../app-server/git-executable";
+import { OwnedCommandCleanupError } from "../owned-text-command";
+import { isProcessIdAlive } from "../process-tree";
 import { mergeForgePullRequest, setSharedGitLabPrFetcher } from "../pr-status/forge-thread-pull-request-merge";
 import type { GitLabPrFetcher } from "../pr-status/gitlab-pr-fetcher";
 import { stackPublishRemote } from "../stacks/forge-stack-publish";
@@ -19,6 +24,46 @@ import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 vi.mock("../native-relay-path", () => ({ nativeRelayPath: () => inject("nativeHelperFixtures").stackEngine!.relay }));
 
+const publicationGit = new AsyncLocalStorage<{
+  signal: AbortSignal;
+  pending: Set<Promise<unknown>>;
+  unverifiedDrains: Set<OwnedCommandCleanupError>;
+}>();
+
+vi.mock("../app-server/git-executable", async (importOriginal) => {
+  const actual = await importOriginal<typeof gitExecutable>();
+  const runGitCommand: typeof gitExecutable.runGitCommand = async (cwd, args, options, schedule) => {
+    const scope = publicationGit.getStore();
+    if (!scope) return await actual.runGitCommand(cwd, args, options, schedule);
+    scope.signal.throwIfAborted();
+    const signal = options?.signal ? AbortSignal.any([scope.signal, options.signal]) : scope.signal;
+    const command = actual.runGitCommand(cwd, args, { ...options, signal, ownProcessTree: true }, schedule);
+    scope.pending.add(command);
+    try {
+      return await command;
+    } catch (error) {
+      if (error instanceof OwnedCommandCleanupError) scope.unverifiedDrains.add(error);
+      if (scope.signal.aborted && error instanceof Error && error.name === "AbortError" && error.cause === scope.signal.reason) {
+        throw scope.signal.reason;
+      }
+      throw error;
+    } finally {
+      scope.pending.delete(command);
+    }
+  };
+  return { ...actual, runGitCommand };
+});
+
+vi.mock("../windows-job-wrapper", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../windows-job-wrapper")>();
+  const wrapCommandInWindowsJob: typeof actual.wrapCommandInWindowsJob = (options) => {
+    const compiledLauncher = inject("nativeHelperFixtures").windowsGitJobLauncher;
+    if (!compiledLauncher) throw new Error("The Windows Git fixture launcher is unavailable.");
+    return actual.wrapCommandInWindowsJob({ ...options, compiledLauncher });
+  };
+  return { ...actual, wrapCommandInWindowsJob };
+});
+
 const repository = { provider: "gitlab", host: "gitlab.com", owner: "fixture/subgroup", repo: "stack" } as const;
 const root = "projects/fixture%2Fsubgroup%2Fstack";
 const actor = { backend: "codex", threadId: "upper-owner" } as const;
@@ -32,18 +77,167 @@ const replayScenarios = [
   ["advanced lower and upper targeting lower", true, "lower"],
 ] as const;
 
-it.each(replayScenarios)("replays only the upper changes and can retry publication (%s)", async (_scenario, lowerAdvanced, initialBase) => {
+it.for(replayScenarios)("replays only the upper changes and can retry publication (%s)", ([, lowerAdvanced, initialBase], context) =>
+  runPublicationFixture(context, own => replayPublication(lowerAdvanced, initialBase, own)));
+
+type PublicationCleanup = (gitDrained: boolean) => Promise<void>;
+
+function runPublicationFixture(
+  { onTestFinished, signal }: Pick<TestContext, "onTestFinished" | "signal">,
+  replay: (own: (cleanup: PublicationCleanup) => void) => Promise<void>,
+): Promise<void> {
+  let cleanup: PublicationCleanup | undefined;
+  const teardown = new AbortController();
+  const scope = {
+    signal: AbortSignal.any([signal, teardown.signal]),
+    pending: new Set<Promise<unknown>>(),
+    unverifiedDrains: new Set<OwnedCommandCleanupError>(),
+  };
+  const running = publicationGit.run(scope, () => replay((close) => { cleanup = close; }));
+  onTestFinished(async () => {
+    // A detached command may still belong to this test after its body settles.
+    // Keep the aborted scope attached to late continuations across tests.
+    teardown.abort(new Error("Publication fixture finished"));
+    const [body] = await Promise.allSettled([running]);
+    await Promise.allSettled(scope.pending);
+    // Command failures can settle before this hook starts. Retain shutdown
+    // failures separately so the fixture survives an unverified process tree.
+    const failures = new Set<unknown>(scope.unverifiedDrains);
+    if (body.status === "rejected" && signal.aborted && body.reason !== signal.reason) {
+      failures.add(body.reason);
+    }
+    vi.restoreAllMocks();
+    try {
+      await cleanup?.(scope.unverifiedDrains.size === 0);
+    } catch (error) {
+      failures.add(error);
+    }
+    if (failures.size === 1) throw failures.values().next().value;
+    if (failures.size > 1) throw new AggregateError([...failures], "Publication fixture teardown failed");
+  });
+  return running;
+}
+
+async function waitForGitHelperPid(pidFile: string, signal: AbortSignal): Promise<number> {
+  for (;;) {
+    signal.throwIfAborted();
+    const pid = await readFile(pidFile, { encoding: "utf8", signal }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return "";
+    });
+    if (/^[1-9]\d*\n$/.test(pid)) return Number(pid);
+    await delay(20, undefined, { signal });
+  }
+}
+
+it("retains the fixture when a settled Git command could not verify shutdown", async (context) => {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pwragent-unverified-git-")));
+  const failure = new OwnedCommandCleanupError("Fixture could not verify Git shutdown");
+  let finish!: () => Promise<void>;
+  try {
+    await runPublicationFixture({
+      signal: context.signal,
+      onTestFinished: callback => { finish = async () => { await callback(context); }; },
+    }, async own => {
+      own(async gitDrained => {
+        if (gitDrained) await rm(cwd, { recursive: true, force: true });
+      });
+      await Promise.allSettled([gitExecutable.runGitCommand(cwd, ["--version"], {
+        beforeSpawn: () => { throw failure; },
+      })]);
+    });
+    await expect(finish()).rejects.toBe(failure);
+    await expect(realpath(cwd)).resolves.toBe(cwd);
+  } finally {
+    // The injected failure happened before spawn, so the oracle owns this path.
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+it("drains publication Git before removing a timed-out fixture and refuses late commands", async (context) => {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pwragent-gitlab-deadline-")));
+  const pidFile = join(cwd, "helper.pid");
+  const script = join(cwd, "hold.cjs");
+  const deadline = new AbortController();
+  const timeout = new Error("Fixture test deadline");
+  const quote = (value: string) => "'" + value.replaceAll("\\", "/").replaceAll("'", "'\\''") + "'";
+  let finish: (() => Promise<void>) | undefined;
+  let finishing: Promise<void> | undefined;
+  let lateCommand!: () => ReturnType<typeof gitExecutable.runGitCommand>;
+  let pid = 0;
+  let helperAliveAtCleanup: boolean | undefined;
+  let workspaceSafeToRemove = true;
+  let childOutcome: Promise<PromiseSettledResult<unknown>[]> | undefined;
+  try {
+    await writeFile(script, [
+      // Keep the helper alive through graceful termination so teardown must join the tree.
+      'process.on("SIGTERM", () => {});',
+      'require("node:fs").writeFileSync(process.argv[2], String(process.pid) + "\\n");',
+      "setInterval(() => {}, 1000);",
+    ].join("\n"));
+    const running = runPublicationFixture({
+      signal: AbortSignal.any([context.signal, deadline.signal]),
+      onTestFinished: callback => { finish = async () => { await callback(context); }; },
+    }, async own => {
+      own(async gitDrained => {
+        workspaceSafeToRemove = gitDrained;
+        helperAliveAtCleanup = isProcessIdAlive(pid);
+        if (gitDrained) await rm(cwd, { recursive: true, force: true });
+      });
+      await gitExecutable.runGitCommand(cwd, ["init", "-q"]);
+      const child = gitExecutable.runGitCommand(cwd, [
+        "-c", `alias.held=!${quote(process.execPath)} ${quote(script)} ${quote(pidFile)}`, "held",
+      ]);
+      // The body can finish on a different branch of work while Git is live.
+      childOutcome = Promise.allSettled([child]);
+      lateCommand = AsyncLocalStorage.bind(() => gitExecutable.runGitCommand(cwd, ["rev-parse", "--git-dir"]));
+    });
+    await running;
+    const ready = new AbortController();
+    const pidRead = waitForGitHelperPid(pidFile, AbortSignal.any([context.signal, ready.signal]));
+    try {
+      pid = await Promise.race([pidRead, childOutcome!.then(([result]) => {
+        throw new Error("Publication Git exited before its helper reported the PID", {
+          cause: result?.status === "rejected" ? result.reason : undefined,
+        });
+      })]);
+    } finally {
+      ready.abort();
+      await Promise.allSettled([pidRead]);
+    }
+    deadline.abort(timeout);
+    await expect(lateCommand()).rejects.toBe(timeout);
+    finishing = finish?.();
+    await finishing;
+    expect(helperAliveAtCleanup).toBe(false);
+    expect(await childOutcome).toEqual([{ status: "rejected", reason: timeout }]);
+    await expect(lateCommand()).rejects.toBe(timeout);
+  } finally {
+    // Rescue the fixture when running this oracle against the original hook.
+    deadline.abort(timeout);
+    if (isProcessIdAlive(pid)) {
+      try { process.kill(pid, "SIGKILL"); } catch { /* The abort may already have reaped it. */ }
+    }
+    try {
+      await childOutcome;
+      await (finishing ?? finish?.());
+    } finally {
+      if (workspaceSafeToRemove) await rm(cwd, { recursive: true, force: true });
+    }
+  }
+});
+
+async function replayPublication(lowerAdvanced: boolean, initialBase: "main" | "lower", own: (cleanup: PublicationCleanup) => void) {
   const parentDir = await realpath(await mkdtemp(join(tmpdir(), "pwragent-gitlab-stack-")));
   const cwd = join(parentDir, "workspace");
   const bare = join(parentDir, "remote.git");
   const db = openInMemoryStateDb();
-  setDesktopOverlayStoreForTests(new SqliteOverlayStore(db));
-  onTestFinished(async () => {
-    vi.restoreAllMocks();
+  own(async gitDrained => {
     resetDesktopOverlayStoreForTests();
     db.close();
-    await rm(parentDir, { recursive: true, force: true });
+    if (gitDrained) await rm(parentDir, { recursive: true, force: true });
   });
+  setDesktopOverlayStoreForTests(new SqliteOverlayStore(db));
   const fixture = new StackGit(stackGitRunner, parentDir);
   await fixture.output(["init", "-b", "main", cwd]);
   await fixture.output(["init", "--bare", bare]);
@@ -187,7 +381,7 @@ it.each(replayScenarios)("replays only the upper changes and can retry publicati
     { branch: "upper", base: lowerIntegration, pullRequest: { number: 2 } },
   ] }] } });
   expect(complete).toHaveBeenCalledTimes(2);
-});
+}
 
 const upperSha = "a".repeat(40);
 const lowerSha = "b".repeat(40);

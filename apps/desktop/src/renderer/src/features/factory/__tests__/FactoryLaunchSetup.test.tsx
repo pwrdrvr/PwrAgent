@@ -1,0 +1,213 @@
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  resolveEffectiveProjectWorkflow, resolveFactoryProjectAutomation,
+  type FactoryProjectSetupSnapshot, type FactoryProjectSetupRequest,
+} from "@pwragent/shared/factory-workflow";
+import { chooseSelectOption } from "../../../test/select";
+import { useUnsavedSettingsGuard } from "../../settings/UnsavedSettingsChanges";
+import { FactoryLaunchSetup } from "../FactoryLaunchSetup";
+
+afterEach(cleanup);
+
+const projectKey = "directory:/fixture";
+const ref = "pwragent://thread/fixture?backend=codex";
+
+function snapshot(request: FactoryProjectSetupRequest): FactoryProjectSetupSnapshot {
+  const assignment = "assignment" in request ? request.assignment : { workflowId: "pr-early" };
+  const workflow = resolveEffectiveProjectWorkflow(projectKey, { assignments: { [projectKey]: assignment }, workflows: [], snippets: [] });
+  return {
+    projectKey, assignment, workflow, profileWorkflow: workflow, effectiveMode: "off",
+    revision: "action" in request && request.action === "save" ? "r2" : "r1",
+    owner: { instanceId: "fixture", label: "Test owner" },
+    ownership: { complete: "action" in request, warnings: ["Missing peer", "Oversized inventory"] },
+    tracked: "tracked" in request && request.tracked, eligibleThreadRefs: [ref],
+    automation: resolveFactoryProjectAutomation(assignment), openPrAuthority: assignment.openPrAuthority ?? "ask",
+    plan: { digest: "plan", summaries: ["Test provider"], holds: [] },
+    preview: workflow.steps.map((step) => ({ automatic: false, stepId: step.id, reason: "Observe" })),
+  };
+}
+
+function mount(setup: (request: FactoryProjectSetupRequest) => Promise<FactoryProjectSetupSnapshot>) {
+  return render(<FactoryLaunchSetup projects={[{ key: projectKey, label: "Fixture", path: "/fixture" }]}
+    api={{ factoryProjectSetup: setup }} items={[]} snippets={[]} onSaved={vi.fn()} onPolicy={vi.fn()} />);
+}
+
+it("reads through partial peers, binds the preview and reopens with the owner's saved exclusions and prompt order", async () => {
+  let current = snapshot({ projectKey });
+  const setup = vi.fn(async (request: FactoryProjectSetupRequest) => {
+    if (!("action" in request)) return current;
+    const result = snapshot(request);
+    if (request.action === "save") current = result;
+    return result;
+  });
+  const view = mount(setup);
+  fireEvent.click(await screen.findByText("Start from PR Late"));
+  expect(screen.getByText("Missing peer")).toBeVisible();
+  expect(screen.getByText("Oversized inventory")).toBeVisible();
+  fireEvent.click(screen.getByText("Track project"));
+  fireEvent.click(screen.getByText("Pause automation"));
+  fireEvent.click(screen.getByText("Exclude thread"));
+  chooseSelectOption(screen.getByLabelText("Independent review with auto-fix"), "No automatic repairs");
+  fireEvent.change(screen.getByLabelText("Investigation prompt"), { target: { value: "Check the branch" } });
+  fireEvent.click(screen.getByText("Add prompt before review"));
+  fireEvent.change(screen.getByLabelText("Additional check prompt"), { target: { value: "Check again" } });
+  fireEvent.click(screen.getByText("Preview changes"));
+  await screen.findByText("Owner preview");
+  expect(current.revision).toBe("r1");
+  expect(screen.getByLabelText("Merge")).toHaveAttribute("data-value", "observe");
+  chooseSelectOption(screen.getByLabelText("Merge"), "Auto-merge low risk");
+  expect(screen.queryByText("Save PR Late")).toBeNull();
+  fireEvent.change(screen.getByLabelText("Coding turn maximum (USD)"), { target: { value: "0" } });
+  fireEvent.click(screen.getByText("Preview changes"));
+  fireEvent.click(await screen.findByText("Save PR Late"));
+  await screen.findByText("Saved on Test owner");
+  expect(setup.mock.calls.at(-1)?.[0]).toMatchObject({
+    projectKey, action: "save", expectedRevision: "r1", tracked: true, expectedPlanDigest: "plan", reattestCosts: true,
+    assignment: { openPrAuthority: "ask", automation: {
+      mode: "observe", repairAuthority: "ask", mergeAuthority: "auto_low", paused: true,
+      excludedThreadRefs: [ref], turnMaxUsd: 0, spendUsd: 0,
+    } },
+  });
+  expect(current.workflow.steps.map((step) => step.kind)).toEqual(["commit", "prompt", "prompt", "review", "rebase", "verify", "open_pr"]);
+  expect(current.workflow.steps.find((step) => step.kind === "review")?.resolveFindings).toBe(false);
+  view.unmount();
+  mount(setup);
+  fireEvent.click(await screen.findByText("Edit PR Late"));
+  expect(screen.getByLabelText("Investigation prompt")).toHaveValue("Check the branch");
+  expect(screen.getByLabelText("Independent review with auto-fix")).toHaveAttribute("data-value", "off");
+  expect(screen.getByLabelText("Additional check prompt")).toHaveValue("Check again");
+  expect(screen.getByText("Remove exclusion")).toBeInTheDocument();
+  expect(screen.getByText("Resume automation")).toBeInTheDocument();
+});
+
+it("retains unsaved edits after a stale save and invalidates the approval preview", async () => {
+  mount(async (request) => {
+    if ("action" in request && request.action === "save") throw new Error("Stale revision");
+    return snapshot(request);
+  });
+  fireEvent.click(await screen.findByText("Start from PR Late"));
+  fireEvent.change(screen.getByLabelText("Investigation prompt"), { target: { value: "Unpublished" } });
+  fireEvent.click(screen.getByText("Preview changes"));
+  fireEvent.click(await screen.findByText("Save PR Late"));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Stale revision");
+  expect(screen.getByLabelText("Investigation prompt")).toHaveValue("Unpublished");
+  expect(screen.queryByText("Save PR Late")).toBeNull();
+});
+
+it("keeps all newly eligible worktrees available across exclusion edits before first save", async () => {
+  mount(async (request) => {
+    const owner = snapshot(request);
+    const eligibleThreadRefs = owner.tracked
+      ? [ref, ref.replace("fixture", "second")].filter((value) => !owner.automation.excludedThreadRefs.includes(value))
+      : [];
+    return { ...owner, eligibleThreadRefs };
+  });
+  fireEvent.click(await screen.findByText("Start from PR Late"));
+  fireEvent.click(screen.getByText("Track project"));
+  fireEvent.click(screen.getByText("Preview changes"));
+  await screen.findByText("Owner preview");
+  expect(screen.queryAllByText("Exclude thread")).toHaveLength(2);
+  fireEvent.click(screen.getAllByText("Exclude thread")[0]!);
+  expect(screen.getByText("Exclude thread")).toBeInTheDocument();
+  expect(screen.queryByText("Save PR Late")).toBeNull();
+  fireEvent.click(screen.getByText("Preview changes"));
+  await screen.findByText("Owner preview");
+  fireEvent.click(screen.getByText("Remove exclusion"));
+  expect(screen.getAllByText("Exclude thread")).toHaveLength(2);
+});
+
+it("saves the configured daily limit on unrelated edits under a lower effective ceiling", async () => {
+  const saved = snapshot({ projectKey, action: "save", tracked: true, expectedRevision: "r1",
+    assignment: { workflowId: "pr-late", automation: { ...resolveFactoryProjectAutomation(), spendUsd: 4 } } });
+  const setup = vi.fn(async (request: FactoryProjectSetupRequest) => "action" in request
+    ? snapshot(request)
+    : { ...saved, localPolicy: { dailySpendUsd: 3 }, automation: { ...saved.automation, spendUsd: 3 } });
+  mount(setup);
+  fireEvent.click(await screen.findByText("Edit PR Late"));
+  fireEvent.click(screen.getByText("Pause automation"));
+  fireEvent.click(screen.getByText("Preview changes"));
+  fireEvent.click(await screen.findByText("Save PR Late"));
+  await screen.findByText("Saved on Test owner");
+  expect(setup.mock.calls.at(-1)?.[0]).toMatchObject({ action: "save", assignment: { automation: { spendUsd: 4 } } });
+});
+
+it("withdrawing the last guarantee lets a paused project save an unresolved model plan", async () => {
+  const setup = vi.fn(async (request: FactoryProjectSetupRequest) => ({
+    ...snapshot(request), plan: { digest: "unresolved", summaries: [], holds: ["Choose a model"] },
+  }));
+  mount(setup);
+  fireEvent.click(await screen.findByText("Start from PR Late"));
+  fireEvent.click(screen.getByText("Pause automation"));
+  const field = screen.getByLabelText("Jev call maximum (USD)");
+  fireEvent.change(field, { target: { value: "0" } });
+  fireEvent.change(field, { target: { value: "" } });
+  fireEvent.click(screen.getByText("Preview changes"));
+  await screen.findByText("Owner preview");
+  expect(setup.mock.calls.at(-1)?.[0]).not.toHaveProperty("reattestCosts");
+  expect(screen.getByText("Save PR Late")).toBeEnabled();
+});
+
+function GuardedSetup({ setup, close, saved }: {
+  setup: (request: FactoryProjectSetupRequest) => Promise<FactoryProjectSetupSnapshot>;
+  close: () => void;
+  saved: () => void;
+}) {
+  const guard = useUnsavedSettingsGuard();
+  return guard.provide(<>
+    <button type="button" onClick={() => guard.confirmLeave(close)}>Close</button>
+    <FactoryLaunchSetup projects={[{ key: projectKey, label: "Fixture", path: "/fixture" }]}
+      api={{ factoryProjectSetup: setup }} items={[]} snippets={[]} onSaved={saved} onPolicy={vi.fn()} />
+    {guard.dialog}
+  </>);
+}
+
+it("requires preview before offering Save in the leave prompt", async () => {
+  render(<GuardedSetup setup={async (request) => snapshot(request)} close={vi.fn()} saved={vi.fn()} />);
+  fireEvent.click(await screen.findByText("Start from PR Late"));
+  fireEvent.click(screen.getByText("Close"));
+  expect(screen.getByRole("alertdialog")).toHaveTextContent(/preview/i);
+  expect(screen.queryByText("Save changes")).toBeNull();
+  fireEvent.click(screen.getByText("Keep editing"));
+  fireEvent.click(screen.getByText("Preview changes"));
+  await screen.findByText("Owner preview");
+  fireEvent.click(screen.getByText("Close"));
+  expect(screen.getByText("Save changes")).toBeEnabled();
+});
+
+it("refuses a leave request until the owner's direct save reaches Factory", async () => {
+  const close = vi.fn();
+  const saved = vi.fn();
+  let finish!: () => void;
+  const saving = new Promise<void>((resolve) => { finish = resolve; });
+  render(<GuardedSetup setup={async (request) => {
+    if ("action" in request && request.action === "save") await saving;
+    return snapshot(request);
+  }} close={close} saved={saved} />);
+  fireEvent.click(await screen.findByText("Start from PR Late"));
+  fireEvent.click(screen.getByText("Preview changes"));
+  fireEvent.click(await screen.findByText("Save PR Late"));
+  fireEvent.click(screen.getByText("Close"));
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  expect(close).not.toHaveBeenCalled();
+  await act(async () => finish());
+  expect(saved).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByText("Close"));
+  expect(close).toHaveBeenCalledOnce();
+});
+
+it("requires another preview after a stale save attempted from the leave prompt", async () => {
+  render(<GuardedSetup setup={async (request) => {
+    if ("action" in request && request.action === "save") throw new Error("Stale revision");
+    return snapshot(request);
+  }} close={vi.fn()} saved={vi.fn()} />);
+  fireEvent.click(await screen.findByText("Start from PR Late"));
+  fireEvent.click(screen.getByText("Preview changes"));
+  await screen.findByText("Owner preview");
+  fireEvent.click(screen.getByText("Close"));
+  fireEvent.click(screen.getByText("Save changes"));
+  await screen.findByRole("alert");
+  expect(await screen.findByRole("alertdialog", { name: "Unsaved changes to PR Late" })).toHaveTextContent(/preview/i);
+  expect(screen.queryByText("Save changes")).toBeNull();
+});

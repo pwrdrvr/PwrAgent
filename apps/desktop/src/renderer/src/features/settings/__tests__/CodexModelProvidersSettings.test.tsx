@@ -12,7 +12,7 @@ import type {
   CodexModelProviderTestResult,
   DesktopCodexModelProvider,
 } from "@pwragent/shared/codex-model-providers";
-import { usesPortableCodexToolDiscovery } from "@pwragent/shared/codex-model-providers";
+import { CODEX_MODEL_PROVIDER_LIMIT, isValidCodexModelProviderId, usesPortableCodexToolDiscovery } from "@pwragent/shared/codex-model-providers";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { chooseSelectOption } from "../../../test/select";
@@ -21,7 +21,6 @@ import {
   checkNoNestedInteractive,
 } from "../../../test/ui-interaction-invariants";
 import {
-  CodexModelProvidersSettings,
   ModelProvidersSettings,
   slugifyProviderId,
 } from "../CodexModelProvidersSettings";
@@ -44,6 +43,7 @@ function renderSettings(
   backends?: BackendSummary[],
   snapshot?: DesktopSettingsSnapshot,
   health?: { peers: unknown[]; outpostModelProxies: unknown[] },
+  harness: "codex" | "opencode" = "codex",
 ) {
   const onSave = vi.fn(async (_providers: CodexModelProviderSettings[]) => true);
   const onRefresh = vi.fn(async () => undefined);
@@ -106,7 +106,8 @@ function renderSettings(
     ...(scan ? { scanCodexModelProviderImports } : {}),
   } as unknown as DesktopApi;
   const view = (current: DesktopCodexModelProvider[]) => (
-    <CodexModelProvidersSettings
+    <ModelProvidersSettings
+      harness={harness}
       backends={backends}
       desktopApi={desktopApi}
       snapshot={snapshot}
@@ -144,6 +145,32 @@ it("saves selected Outposts with a Codex provider and never exposes a managed en
   await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.any(Array), [
     expect.objectContaining({ codexProviderId: "refuseless", authorizedPeerId: "outpost", upstreamUrl: "" }),
   ]));
+});
+
+it.each(["codex", "opencode"] as const)("locks the captured Outpost grant during a %s provider save", async (harness) => {
+  const snapshot = { federation: { memberRole: { value: "full" } } } as DesktopSettingsSnapshot;
+  const { onSave } = renderSettings([refuseless], undefined, undefined, snapshot, undefined, harness);
+  const save = Promise.withResolvers<boolean>();
+  onSave.mockReturnValueOnce(save.promise);
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  const sharing = screen.getByRole("radiogroup", { name: "Share with Outposts" });
+  const radios = within(sharing).getAllByRole("radio");
+  fireEvent.click(within(sharing).getByRole("radio", { name: "Selected" }));
+  const outpost = await screen.findByRole("switch", { name: /Build runner/ });
+  fireEvent.click(outpost);
+  for (const control of [...radios, outpost]) expect(control).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Save and reconnect" }));
+  try {
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.any(Array), [
+      expect.objectContaining({ codexProviderId: refuseless.id, authorizedPeerId: "outpost" }),
+    ]);
+    for (const radio of radios) expect.soft(radio).toBeDisabled();
+    expect.soft(outpost).toBeDisabled();
+  } finally {
+    await act(async () => save.resolve(false));
+  }
+  for (const control of [...radios, outpost]) expect(control).toBeEnabled();
+  expect(outpost).toHaveAttribute("aria-checked", "true");
 });
 
 it("does not clear a legacy key if sharing fails validation", async () => {
@@ -193,7 +220,7 @@ it("offers only directly enrolled Outposts for automatic sharing", async () => {
     expect(screen.queryByRole("switch", { name: /Relayed runner/ })).toBeNull();
     // The sibling stays visible, with why it can't be chosen and no control to try.
     expect(screen.getByText("Relayed runner")).toBeInTheDocument();
-    expect(screen.getByText(/Enrolled on your gateway; share from there\./)).toBeInTheDocument();
+    expect(screen.getByText("Enrolled on your gateway. Share from there.")).toBeInTheDocument();
   }
 });
 
@@ -359,6 +386,7 @@ describe("CodexModelProvidersSettings", () => {
   it("adds a provider with a key, models and rates, storing the key first", async () => {
     const { onSave, createApiKey } = renderSettings();
     fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.click(screen.getByRole("button", { name: "Full editor" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "Refuseless" } });
     expect(screen.getByRole("textbox", { name: "Provider ID" })).toHaveValue("refuseless");
     fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://api.refuseless.example/v1/" } });
@@ -377,6 +405,7 @@ describe("CodexModelProvidersSettings", () => {
       name: "Refuseless",
       baseUrl: "https://api.refuseless.example/v1",
       models: ["glm-5.3-abliterated"],
+      harnesses: ["codex"],
       rates: [{ model: "glm-5.3-abliterated", inputPerMillion: 2, outputPerMillion: 3 }],
       apiKeyId: "ak_codex000001",
     }]);
@@ -385,6 +414,7 @@ describe("CodexModelProvidersSettings", () => {
   it("refuses a reserved id before writing anything", () => {
     const { onSave } = renderSettings();
     fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.click(screen.getByRole("button", { name: "Full editor" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Provider ID" }), { target: { value: "openai" } });
     expect(screen.getByText(/"openai" is reserved/u)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add and reconnect" })).toBeDisabled();
@@ -538,6 +568,7 @@ describe("CodexModelProvidersSettings", () => {
       }
       renderSettings(listed);
       fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+      fireEvent.click(screen.getByRole("button", { name: "Full editor" }));
       const form = screen.getByRole("group", { name: "Add model provider" });
       const list = screen.getByRole("group", { name: "Codex model providers" });
       for (const entry of listed) {
@@ -857,6 +888,7 @@ describe("CodexModelProvidersSettings", () => {
       latencyMs: 90,
     } as never);
     fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.click(screen.getByRole("button", { name: "Full editor" }));
     expect(screen.getByText("Test the connection to read the endpoint's models.")).toBeInTheDocument();
     fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "MathOS" } });
     // Typed with a trailing slash, which the test's request drops.
@@ -929,15 +961,106 @@ describe("CodexModelProvidersSettings", () => {
     expect(slugifyProviderId("42 Bonsai!")).toBe("bonsai");
   });
 
-  it("renders OpenCode harness mode with OC rows, vault rows, Make a provider, skipped keys, and no Outposts", async () => {
+  it.each(["Ollama", "LM Studio", "OpenRouter"])("offers a free valid ID for preset %s", (preset) => {
+    const taken = ["ollama-2", "lm-studio", "openrouter"];
+    renderSettings(taken.map((id) => ({ ...refuseless, id })));
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.click(screen.getByRole("button", { name: preset }));
+    const id = screen.getByRole<HTMLInputElement>("textbox", { name: "Provider ID" }).value;
+    expect(isValidCodexModelProviderId(id)).toBe(true);
+    expect(taken).not.toContain(id);
+    expect(screen.getByRole("button", { name: "Next" })).toBeEnabled();
+  });
+
+  it.each(["add", "key/ak_mathos01"])("explains capacity for registration action %s", (initialAction) => {
+    const providers = Array.from({ length: CODEX_MODEL_PROVIDER_LIMIT }, (_, i) => ({ ...refuseless, id: "host" + i }));
+    render(<ModelProvidersSettings harness="all" initialAction={initialAction} providers={providers}
+      saving={false} onRefresh={vi.fn()} onSave={vi.fn()} />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Remove a provider before adding another");
+    expect(screen.getByRole("button", { name: "Add provider" })).toBeDisabled();
+  });
+
+  it.each([true, false])("checks a replacement key against untouched grants (allOutposts=%s)", async (allOutposts) => {
+    const key = {
+      provider: "custom", secretStored: true, boundFeatures: [], fingerprint: "sk-a…1234",
+      allowedFeatures: ["codex_model_provider"],
+    };
+    const snapshot = {
+      secretStorage: { available: true, encrypted: true, backend: "safeStorage" },
+      apiKeys: {
+        keys: [
+          { ...key, id: "ak_original01", name: "Original", allowedFeatures: [...key.allowedFeatures, "outpost_model_proxy"] },
+          { ...key, id: "ak_replaced01", name: "Replacement" },
+        ],
+        legacySlots: { codexModelProviderIds: [] },
+      },
+      federation: {
+        memberRole: { value: "full" },
+        outpostModelProxies: [{ id: "shared", codexProviderId: refuseless.id, allOutposts, authorizedPeerId: "outpost" }],
+      },
+    } as unknown as DesktopSettingsSnapshot;
+    const { onSave } = renderSettings([{ ...refuseless, apiKeyId: "ak_original01" }], undefined, undefined, snapshot);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit" })); });
+    await chooseSelectOption(screen.getByRole("combobox", { name: "API key" }), "Replacement · sk-a…1234");
+    fireEvent.click(screen.getByRole("button", { name: "Save and reconnect" }));
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent(/Allow Outpost model proxies/);
+    fireEvent.click(screen.getByRole("radio", { name: "Off" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save and reconnect" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith([
+      expect.objectContaining({ apiKeyId: "ak_replaced01" }),
+    ], []));
+  });
+
+  it("requires a deliberate harness choice for generic registration", async () => {
+    const onSave = vi.fn(async () => true);
+    render(<ModelProvidersSettings harness="all" providers={[]} saving={false}
+      desktopApi={{ testCodexModelProvider: vi.fn() } as unknown as DesktopApi} onRefresh={vi.fn()} onSave={onSave} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    expect(screen.getByRole("dialog")).toContainElement(document.querySelector(".guided-setup--stable"));
+    fireEvent.click(screen.getByRole("button", { name: "OpenRouter" }));
+    expect(screen.getByRole("button", { name: "OpenRouter" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByText(/The test reads/)).toHaveTextContent(/up to ten short.*read-only fixture through Codex/);
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByRole("button", { name: "Next" })).toBeDisabled();
+    for (const option of within(screen.getByRole("radiogroup", { name: "Runs on" })).getAllByRole("radio")) {
+      expect(option).toHaveAttribute("aria-checked", "false");
+    }
+    fireEvent.click(screen.getByRole("radio", { name: "OpenCode" }));
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(onSave).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Add and reconnect" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith([
+      expect.objectContaining({ baseUrl: "https://openrouter.ai/api/v1", harnesses: ["opencode"] }),
+    ]));
+  });
+
+  it.each(["Ollama", "LM Studio"])("drops free local pricing after replacing %s with a remote URL", async (preset) => {
+    const onSave = vi.fn(async (_providers: CodexModelProviderSettings[]) => true);
+    render(<ModelProvidersSettings harness="opencode" providers={[]} saving={false}
+      onRefresh={vi.fn()} onSave={onSave} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.click(screen.getByRole("button", { name: preset }));
+    const baseUrl = "https://remote.example/v1";
+    fireEvent.change(screen.getByLabelText("Base URL"), { target: { value: baseUrl } });
+    for (let i = 0; i < 4; i++) fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add and reconnect" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith([expect.objectContaining({ baseUrl })]));
+    expect(onSave.mock.calls[0][0][0].local).not.toBe(true);
+  });
+
+  it("renders OpenCode harness mode with OC rows, vault rows, vault promotion and direct Outpost sharing", async () => {
     const onSave = vi.fn(async () => true);
     const onRefresh = vi.fn(async () => undefined);
     const onManageApiKeys = vi.fn();
     const onReplaceVaultKey = vi.fn();
     const testCodexModelProvider = vi.fn(async () => ({
       models: { ok: true, count: 14 },
-      responses: { ok: false, model: "refuseless-r2", error: "HTTP 404" },
-      chatCompletions: { ok: true, model: "refuseless-r2", latencyMs: 640, reasoningContent: true },
+      responses: { ok: true, model: "fixture-reasoner", latencyMs: 120 },
+      chatCompletions: { ok: true, model: "fixture-reasoner", latencyMs: 640, reasoningContent: true },
       latencyMs: 212,
     }));
     const openCodeBackend: BackendSummary = {
@@ -1000,7 +1123,7 @@ describe("CodexModelProvidersSettings", () => {
             name: "MathOS personal",
             fingerprint: "nuc_…0001",
             valueSha256Prefix: "11111111",
-            allowedFeatures: ["codex_model_provider"],
+            allowedFeatures: ["codex_model_provider", "outpost_model_proxy"],
             createdAt: "2026-01-01T00:00:00.000Z",
             updatedAt: "2026-01-01T00:00:00.000Z",
             secretStored: true,
@@ -1019,7 +1142,10 @@ describe("CodexModelProvidersSettings", () => {
       models: { codex: { providers: [refuseless] } },
     } as unknown as DesktopSettingsSnapshot;
     const desktopApi = {
-      readFederationHealth: async () => ({ health: { peers: [], outpostModelProxies: [] } }),
+      readFederationHealth: async () => ({ health: { peers: [
+        { id: "runner", label: "Build runner", canRevoke: true, status: "connected", host: { outpost: { kind: "outpost" } } },
+        { id: "remote", label: "Relayed", canRevoke: false, status: "connected", host: { outpost: { kind: "outpost" } } },
+      ], outpostModelProxies: [] } }),
       testCodexModelProvider,
     } as unknown as DesktopApi;
 
@@ -1053,19 +1179,33 @@ describe("CodexModelProvidersSettings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Replace key…" }));
     expect(onReplaceVaultKey).toHaveBeenCalledWith("ak_or01");
 
-    // Promote vault row into a full provider draft; Outposts stays hidden on OpenCode.
-    fireEvent.click(screen.getByRole("button", { name: "Make a provider" }));
+    // A vault key starts with its existing harness and can be shared here.
+    fireEvent.click(screen.getByRole("button", { name: "Add as provider…" }));
     // The form says which key it came from; "New provider" alone hid that.
     expect(screen.getByText("New provider from “MathOS personal”")).toBeInTheDocument();
-    expect(screen.getByRole("textbox", { name: "Provider name" })).toHaveValue("MathOS");
-    expect(screen.getByRole("textbox", { name: "Base URL" })).toHaveValue("https://os.openmathmodel.org/v1");
-    expect(screen.queryByText("Share with Outposts")).not.toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByRole("radiogroup", { name: "Share with Outposts" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
 
-    // Connection test displays /chat/completions and verdict line.
+    // Supporting both protocols must not opt a vault provider into Codex.
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
     await waitFor(() => expect(screen.getByText(/reasoning_content streamed/u)).toBeInTheDocument());
     expect(screen.getByText("/chat/completions")).toBeInTheDocument();
-    expect(screen.getByText(/Works on OpenCode as OC MathOS/u)).toBeInTheDocument();
+    expect(screen.getByText("Works on Codex and OpenCode.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Selected" }));
+    fireEvent.click(await screen.findByRole("switch", { name: "Build runner" }));
+    expect(screen.queryByRole("switch", { name: "Relayed" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add and reconnect" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith([
+      expect.objectContaining({ id: "refuseless" }),
+      expect.objectContaining({ id: "mathos", apiKeyId: "ak_mathos01", harnesses: ["opencode"] }),
+    ], [expect.objectContaining({ codexProviderId: "mathos", authorizedPeerId: "runner" })]));
   });
 
   it("Setup's Add provider opens a new draft and focuses its Name field", () => {
@@ -1216,7 +1356,7 @@ describe("CodexModelProvidersSettings", () => {
     ]);
   });
 
-  it("pre-fills Runs on from Test connection verdict and saves harnesses when narrowed", async () => {
+  it("keeps the OpenCode entry point selection after a matching test", async () => {
     const onSave = vi.fn(async () => true);
     const onRefresh = vi.fn(async () => undefined);
     const testCodexModelProvider = vi.fn(async (): Promise<CodexModelProviderTestResult> => ({
@@ -1237,17 +1377,18 @@ describe("CodexModelProvidersSettings", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.click(screen.getByRole("button", { name: "Full editor" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "DeepSeek" } });
     fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://api.deepseek.example/v1" } });
 
     const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
-    expect(within(runsOnGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+    expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
 
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
     await waitFor(() => {
       expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
     });
-    expect(screen.getByText(/Pre-filled from Test connection/u)).toBeInTheDocument();
+    expect(await screen.findByText(/Suggested by test/u)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Add and reconnect" }));
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
@@ -1261,7 +1402,7 @@ describe("CodexModelProvidersSettings", () => {
     ]);
   });
 
-  it("pre-fills Runs on to Codex when /responses passes and /chat/completions fails, and respects manual override", async () => {
+  it("starts on Codex when /responses passes and /chat/completions fails, and respects manual override", async () => {
     const { onSave, testCodexModelProvider } = renderSettings([]);
     testCodexModelProvider.mockResolvedValue({
       models: { ok: true, count: 1, items: [{ id: "o4-mini" }] },
@@ -1271,6 +1412,7 @@ describe("CodexModelProvidersSettings", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.click(screen.getByRole("button", { name: "Full editor" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "ResponsesOnly" } });
     fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://api.responses.example/v1" } });
 
@@ -1302,7 +1444,7 @@ describe("CodexModelProvidersSettings", () => {
       ...refuseless,
       harnesses: ["opencode"],
     };
-    const { testCodexModelProvider } = renderSettings([openCodeProvider]);
+    const { testCodexModelProvider } = renderSettings([openCodeProvider], undefined, undefined, undefined, undefined, "opencode");
     testCodexModelProvider.mockResolvedValue({
       models: { ok: true, count: 1, items: [{ id: "glm-5.3-abliterated" }] },
       responses: { ok: true, model: "glm-5.3-abliterated" },
@@ -1330,15 +1472,16 @@ describe("CodexModelProvidersSettings", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.click(screen.getByRole("button", { name: "Full editor" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "DeepSeek" } });
     fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://api.deepseek.example/v1" } });
     expect(screen.getByRole("combobox", { name: "Tool discovery" })).toBeInTheDocument();
 
     const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
-    await waitFor(() => {
-      expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
-    });
+    await screen.findByText(/Suggested by test/u);
+    expect(within(runsOnGroup).getByRole("radio", { name: "Codex" })).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(within(runsOnGroup).getByRole("radio", { name: "OpenCode" }));
     // Tool discovery only changes how Codex loads tools.
     expect(screen.queryByRole("combobox", { name: "Tool discovery" })).not.toBeInTheDocument();
     expect(screen.queryByText(/can't use this endpoint/u)).not.toBeInTheDocument();
@@ -1392,6 +1535,7 @@ describe("CodexModelProvidersSettings", () => {
 
     // 1. Manual choice on a new draft survives Base URL edits and subsequent Test connection.
     fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.click(screen.getByRole("button", { name: "Full editor" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "Custom" } });
     fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://one.example/v1" } });
     const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
@@ -1414,8 +1558,9 @@ describe("CodexModelProvidersSettings", () => {
       expect.objectContaining({ id: "custom", harnesses: ["codex"] }),
     ]));
 
-    // 2. Auto-filled suggestion from Test connection reverts to Both if Base URL changes afterward.
+    // 2. The suggestion clears and the Codex choice remains if Base URL changes afterward.
     fireEvent.click(await screen.findByRole("button", { name: "Add provider" }));
+    fireEvent.click(screen.getByRole("button", { name: "Full editor" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "Suggested" } });
     fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://old.example/v1" } });
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
@@ -1427,11 +1572,11 @@ describe("CodexModelProvidersSettings", () => {
       });
     });
     const nextGroup = screen.getByRole("radiogroup", { name: "Runs on" });
-    expect(within(nextGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByText(/Pre-filled from Test connection/u)).toBeInTheDocument();
+    expect(within(nextGroup).getByRole("radio", { name: "Codex" })).toHaveAttribute("aria-checked", "true");
+    expect(await screen.findByText(/Suggested by test/u)).toBeInTheDocument();
 
     fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://new.example/v1" } });
-    expect(within(nextGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+    expect(within(nextGroup).getByRole("radio", { name: "Codex" })).toHaveAttribute("aria-checked", "true");
     expect(screen.queryByText(/Pre-filled from Test connection/u)).not.toBeInTheDocument();
 
     // 3. Incrementing openNewDraftSignal cancels an in-flight test from the prior draft.
@@ -1455,8 +1600,9 @@ describe("CodexModelProvidersSettings", () => {
         chatCompletions: { ok: true, model: "stale-model" },
       });
     });
+    fireEvent.click(screen.getByRole("button", { name: "Full editor" }));
     const freshGroup = screen.getByRole("radiogroup", { name: "Runs on" });
-    expect(within(freshGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+    expect(within(freshGroup).getByRole("radio", { name: "Codex" })).toHaveAttribute("aria-checked", "true");
     expect(screen.queryByText(/Pre-filled from Test connection/u)).not.toBeInTheDocument();
   });
 
@@ -1467,7 +1613,7 @@ describe("CodexModelProvidersSettings", () => {
     };
     const onSave = vi.fn(async () => true);
     const onRefresh = vi.fn(async () => undefined);
-    for (const harness of ["codex", "opencode"] as const) {
+    for (const harness of ["codex", "all"] as const) {
       cleanup();
       const { container } = render(
         <ModelProvidersSettings

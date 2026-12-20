@@ -27,6 +27,8 @@ export function carriesThreadFiles(envelope: FederationProtocolEnvelope): boolea
 const threadFilesDenied = "Thread files require PWF3 THREADS_CORE v2 and blob write on every hop.";
 
 export type FederationRouterConnection = {
+  /** Local carrier identity. A standalone listener defaults to version 1. */
+  wireVersion?: 1 | 3;
   /** Set by the authenticated session, never by advertised peer metadata. */
   pwf3ThreadFiles?: () => boolean;
   streamBarrier?: boolean;
@@ -134,6 +136,12 @@ export class FederationRouter {
     return this.connections.get(peerId);
   }
 
+  sameWireVersion(source: FederationInstanceId, destination: FederationInstanceId): boolean {
+    const from = this.connections.get(source);
+    const to = this.connections.get(destination);
+    return !!from && !!to && (from.wireVersion ?? 1) === (to.wireVersion ?? 1);
+  }
+
   listConnections(): FederationRouterConnection[] {
     return [...this.connections.values()];
   }
@@ -198,7 +206,7 @@ export class FederationRouter {
     // The audit line is written before the refusal reply leaves, so a peer
     // that observes a refusal can never read an audit that lacks it.
     let audited = false;
-    const audit = () => {
+    const audit = (code: string) => {
       if (audited || !params.sourcePeerId) return;
       audited = true;
       const sourceRole = this.options.peerRole?.(params.sourcePeerId) ?? "full";
@@ -208,13 +216,14 @@ export class FederationRouter {
       this.options.auditRefusal?.({
         peerId: relayedContained ? params.envelope.sourceInstanceId : params.sourcePeerId,
         method: "method" in params.envelope ? params.envelope.method : params.envelope.kind,
+        reason: refusalCodes.has(code) ? code : "other",
         role: relayedContained ? "contained" : sourceRole,
         createdAt: this.now(),
       });
     };
     const roleFailure = this.checkPeerRole(params.envelope, params.sourcePeerId, audit);
     const result = roleFailure ?? await this.routeAuthorizedEnvelope({ ...params, beforeRefusalReply: audit });
-    if (result.status === "rejected") audit();
+    if (result.status === "rejected") audit(result.code);
     return result;
   }
 
@@ -237,7 +246,7 @@ export class FederationRouter {
   checkPeerRole(
     envelope: FederationProtocolEnvelope,
     sourcePeerId?: FederationInstanceId,
-    beforeRefusalReply?: () => void,
+    beforeRefusalReply?: (code: string) => void,
   ): FederationRouteResult | undefined {
     if (!sourcePeerId) return;
     const sourceContained = this.options.peerRole?.(sourcePeerId) === "contained";
@@ -534,6 +543,14 @@ export class FederationRouter {
       };
     }
 
+    if (params.sourcePeerId && !this.sameWireVersion(params.sourcePeerId, target.peerId)) {
+      const failure = this.errorEnvelope(params.envelope, {
+        code: "protocol_mismatch",
+        message: "Federation forwarding requires the same protocol on both hops.",
+      });
+      this.replyToSource(params, failure);
+      return { status: "rejected", code: failure.error.code, message: failure.error.message };
+    }
     if (carriesThreadFiles(params.envelope) && !target.pwf3ThreadFiles?.()) return this.refuseThreadFiles(params);
     const relayed = { ...params.envelope, hopCount: hopCount + 1 };
     if (relayed.kind === "blob_chunk" && target.streamBarrier && params.forwardBlob) {
@@ -655,7 +672,7 @@ export class FederationRouter {
     }
     // A failed audit write must not withhold the refusal; it still throws after.
     try {
-      route.beforeRefusalReply?.();
+      route.beforeRefusalReply?.(envelope.error.code);
     } finally {
       connection?.sendEnvelope(envelope);
     }
@@ -692,10 +709,18 @@ type FederationRouteParams = {
   sourcePeerId?: FederationInstanceId;
   forwardBlob?: (hop: FederationInstanceId, envelope: FederationBlobChunkEnvelope) => Promise<void>;
   /** Runs before an error reply is sent, so the refusal is audited first. */
-  beforeRefusalReply?: () => void;
+  beforeRefusalReply?: (code: string) => void;
 };
 
+const refusalCodes = new Set([
+  "capability_denied", "relay_origin_mismatch", "deadline_expired", "instance_shutting_down",
+  "blob_handler_unavailable", "blob_transfer_failed", "handler_failed", "method_not_found",
+  "missing_target", "relay_hop_limit", "relay_not_authorized", "target_unavailable",
+  "protocol_mismatch", PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+]);
+
 export type FederationRefusalAudit = {
+  reason: string;
   peerId: FederationInstanceId;
   method: string;
   role: FederationPeerRole;

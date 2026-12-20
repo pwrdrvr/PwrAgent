@@ -1,0 +1,172 @@
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import fc from "fast-check";
+import { afterEach, expect, it, vi } from "vitest";
+import { resolveFactoryProjectAutomation } from "@pwragent/shared/factory-workflow";
+import type { FactoryLaunchInput } from "../factory-automatic-scheduler";
+import { factoryLaunchCommands, type FactoryCheckPorts } from "../factory/factory-launch-checks";
+import { createFactoryLaunchVerify } from "../factory/factory-launch-verify";
+
+const roots: string[] = [];
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+async function fixture() {
+  const root = await mkdtemp(path.join(tmpdir(), "factory-verify-"));
+  roots.push(root);
+  const worktreePath = path.join(root, "work");
+  const evidenceDir = path.join(root, "state");
+  await mkdir(worktreePath);
+  const headOid = "b".repeat(40);
+  const baseOid = "a".repeat(40);
+  const policyKey = "profile-1";
+  const subject = { threadId: "thread", backend: "codex", projectKey: "directory:/fixture" } as const;
+  const ref = { headOid, branch: "work", baseBranch: "main", policyKey, worktreePath };
+  const done = ["investigate", "review", "rebase"].map((stepId, at) => ({
+    stepId, at, headOid, baseOid, policyKey, reviewedHeadOid: headOid, reviewId: "review-1", turnId: "turn",
+  }));
+  const input: FactoryLaunchInput = {
+    ...subject, ...ref, baseOid, ownerProjectKey: subject.projectKey,
+    claimId: "claim", planDigest: "plan", resume: false, authorize: async () => {},
+    automation: resolveFactoryProjectAutomation(), openPrAuthority: "ask",
+    step: { id: "verify", kind: "verify", label: "Verify", gate: "auto" },
+    item: {
+      ...subject, ...ref, workflowId: "pr-late", workflowName: "PR Late", detached: false, prMode: "late",
+      key: "thread:codex:thread", threadRef: "thread", projectLabel: "Fixture", title: "Work", lastActivityAt: 0,
+      review: { status: "clean", open: 0, rounds: 1 }, agentRunning: false, plan: [], badges: [],
+      disposition: { lane: "pre_pr", reasonRank: 1, pill: "Verify", pillKind: "decision", reasonLine: "Verify", auto: true },
+      git: { dirtyFiles: 0, untrackedFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, unpushedCommits: 1, baseTipCommit: baseOid },
+      run: { ...subject, workflowId: "pr-late", done, updatedAt: 1, resumedGates: [] },
+    },
+  };
+  const checks: FactoryCheckPorts = {
+    inspect: async () => [["test"], ["lint"], ["build"]],
+    run: vi.fn(async () => ({ exitCode: 0, stdout: "Passed", stderr: "" })),
+  };
+  const file = path.join(evidenceDir, "verify", createHash("sha256").update(input.claimId).digest("hex"), "result.json");
+  return { input, file, checks, open: () => createFactoryLaunchVerify({ evidenceDir, checks }) };
+}
+
+const scripts = { test: "test", lint: "pnpm typecheck && pnpm lint:boundaries", typecheck: "types", "lint:boundaries": "check", build: "build" };
+
+it("selects matching tests, widens on incomplete coverage and runs missing lint components separately", () => {
+  expect(factoryLaunchCommands(scripts, ["src/a.ts"], ["src/a.test.ts"], []))
+    .toEqual([["test", "src/a.test.ts"], ["lint"], ["build"]]);
+  expect(factoryLaunchCommands({ ...scripts, lint: "lint" }, ["src/a.ts", "other"], ["src/a.test.ts"], []))
+    .toEqual([["test"], ["lint"], ["typecheck"], ["lint:boundaries"], ["build"]]);
+  expect(() => factoryLaunchCommands({ ...scripts, lint: undefined }, ["file"], [], [])).toThrow("Missing");
+});
+
+it("cannot execute altered package configuration or branch-supplied flags and shell syntax", () => {
+  for (const file of ["nested/package.json", ".npmrc", "scripts/check.js", "vitest.workspace.mts", "pnpm-workspace.yaml"]) {
+    expect(() => factoryLaunchCommands(scripts, [file], [], [])).toThrow("configuration");
+  }
+  fc.assert(fc.property(fc.constantFrom("--config", ";", "|", "$(", "../"), fc.string(), (prefix, suffix) => {
+    expect(() => factoryLaunchCommands(scripts, ["a.ts"], [], ["pnpm test " + prefix + suffix])).toThrow("Unsupported");
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 12) });
+});
+
+it("reopens a signed result once, compares recorded commands and rejects altered local outputs", async () => {
+  const { input, checks, open, file } = await fixture();
+  const result = await open().advance(input);
+  if (result.status !== "completed") throw new Error(JSON.stringify(result));
+  expect(await open().advance({ ...input, resume: true })).toEqual(result);
+  input.item.run!.done.push(result.evidence);
+  await open().validate(input);
+  expect(checks.run).toHaveBeenCalledTimes(3);
+  expect(JSON.stringify(result)).not.toContain("Passed\"");
+  const body = await readFile(file, "utf8");
+  expect(body).toContain("Passed");
+  await expect(open().validate({ ...input, planDigest: "changed" })).rejects.toThrow("Stale");
+  await expect(open().validate({ ...input, baseOid: "d".repeat(40) })).rejects.toThrow();
+  result.evidence.verification!.commands[0]!.command = "different";
+  await expect(open().validate(input)).rejects.toThrow("receipt");
+  await writeFile(file, body.replace("Passed", "Altered"));
+  await expect(open().validate(input)).rejects.toThrow("signature");
+});
+
+it("blocks a failed command across restart, preserves output privately and never continues", async () => {
+  const { input, checks, open, file } = await fixture();
+  checks.run = vi.fn(async () => ({ exitCode: 1, stdout: "", stderr: "fixture failure" }));
+  for (const resume of [false, true]) {
+    expect(await open().advance({ ...input, resume })).toMatchObject({ status: "blocked", reason: expect.stringContaining("pnpm test failed") });
+  }
+  expect(await readFile(file, "utf8")).toContain("fixture failure");
+  expect(checks.run).toHaveBeenCalledTimes(1);
+});
+
+it("refuses an uncertain resume and an unrelated clean review without dispatching", async () => {
+  const { input, checks, open } = await fixture();
+  expect(await open().advance({ ...input, resume: true })).toMatchObject({ status: "blocked" });
+  input.item.run!.done[1]!.reviewedHeadOid = "old";
+  expect(await open().advance(input)).toMatchObject({ status: "blocked" });
+  expect(checks.run).not.toHaveBeenCalled();
+});
+
+it("fences concurrent claims and holds when the base moves during the final command", async () => {
+  const { input, checks, open } = await fixture();
+  let moved = false;
+  checks.run = vi.fn(async (_cwd, args) => {
+    if (args[0] === "build") moved = true;
+    return { exitCode: 0, stdout: "passed", stderr: "" };
+  });
+  input.authorize = async () => { if (moved) throw new Error("Base changed"); };
+  const results = await Promise.all([open().advance(input), open().advance(input)]);
+  expect(results.map((entry) => entry.status)).toEqual(["blocked", "blocked"]);
+  expect(checks.run).toHaveBeenCalledTimes(3);
+});
+
+it("widens when a same-named test belongs to an unrelated source directory", () => {
+  const tests = ["apps/desktop/src/main/__tests__/index.test.ts"];
+  expect(factoryLaunchCommands(scripts, ["packages/federation/src/pwf3/index.ts"], tests, [])[0]).toEqual(["test"]);
+  expect(factoryLaunchCommands(scripts, ["apps/desktop/src/main/index.ts"], tests, [])[0]).toEqual(["test", ...tests]);
+});
+
+it("blocks changed dependency boundary configuration", () => {
+  expect(() => factoryLaunchCommands(scripts, [".dependency-cruiser.cjs"], [], [])).toThrow("configuration");
+});
+
+it("widens if any changed test is absent from the current test inventory", () => {
+  expect(factoryLaunchCommands(scripts, ["deleted.test.ts", "a.test.ts"], ["a.test.ts"], [])[0]).toEqual(["test"]);
+});
+
+it("honors full-suite policy across whitespace variants", () => {
+  for (const command of ["pnpm  test", "pnpm\ttest"]) {
+    expect(factoryLaunchCommands(scripts, ["a.ts"], ["a.test.ts"], [command])[0]).toEqual(["test"]);
+  }
+});
+
+it("resolves the Windows pnpm shim to a trusted Node entry point without a shell", async () => {
+  const { windowsPnpmInvocation } = await import("../factory/factory-launch-checks");
+  const bin = "C:\\Program Files\\nodejs";
+  const cli = path.win32.join(bin, "node_modules", "corepack", "dist", "pnpm.js");
+  const files = new Set([bin + "\\pnpm.cmd", bin + "\\node.exe", cli]);
+  expect(windowsPnpmInvocation(bin, ["lint"], (name) => files.has(name)))
+    .toEqual({ command: bin + "\\node.exe", args: [cli, "lint"] });
+});
+
+it("does not send inspection stderr into the scheduler or SQLite on failure", async () => {
+  const { input, checks, open, file } = await fixture();
+  checks.inspect = async () => { throw new Error("Command failed: git show\nprivate fixture stderr"); };
+  const result = await open().advance(input);
+  expect(result.status).toBe("blocked");
+  expect(JSON.stringify(result)).not.toContain("private fixture");
+  expect(await readFile(file, "utf8")).toContain("private fixture stderr");
+});
+
+it("propagates cancellation to a running check and never accepts its late success", async () => {
+  const { input, open, checks } = await fixture();
+  const controller = new AbortController();
+  const signals: Array<AbortSignal | undefined> = [];
+  checks.run = async (_cwd, _args, signal) => {
+    signals.push(signal);
+    controller.abort();
+    return { exitCode: 0, stdout: "late", stderr: "" };
+  };
+  await expect(open().verifyRecovery({ ...input, reviewedHeadOid: input.headOid, signal: controller.signal }))
+    .rejects.toThrow(/cancelled/);
+  expect(signals).toEqual([controller.signal]);
+});

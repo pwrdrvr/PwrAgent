@@ -1558,6 +1558,28 @@ async function waitForLatestTransportRequest(
 }
 
 describe("CodexAppServerClient", () => {
+  it("rechecks portable discovery on one transport without rewriting the thread's MCP servers", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    let portableDiscovery = false;
+    const client = new CodexAppServerClient({ portableDiscovery: () => portableDiscovery });
+    const mcpServers = { owner_tools: { url: "http://127.0.0.1:9876/mcp", enabled: true } };
+    const start = () => client.startThread({ config: { mcp_servers: mcpServers } });
+    try {
+      await start();
+      portableDiscovery = true;
+      await start();
+
+      const configs = MockTransport.instances.at(-1)?.sentMessages
+        .map((message) => JSON.parse(message))
+        .filter(({ method }) => method === "thread/start")
+        .map(({ params }) => params.config);
+      expect(configs?.map(({ features }) => features?.code_mode_only)).toEqual([undefined, true]);
+      expect(configs?.map(({ mcp_servers }) => mcp_servers)).toEqual([mcpServers, mcpServers]);
+    } finally {
+      await client.close();
+    }
+  });
+
   // An unsubscribed thread stays resident. A resume with overrides replaces it
   // only when it has no subscribers and no live turn. Check the effective
   // session at each accepted turn, including the initial untouched worker.
@@ -13997,11 +14019,17 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
-  it("passes thread-local MCP config and redacts MCP bearer headers from observers", async () => {
+  it("passes thread-local MCP config and redacts MCP credentials from observers", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const observedMessages: string[] = [];
     const config = {
       mcp_servers: {
+        pwragent_apps: {
+          enabled: true,
+          command: "/tmp/relay",
+          args: ["--fixture"],
+          env: { PWRAGENT_CODEX_MCP_GRANT: "pwragent-stdio-fixture-secret" },
+        },
         pwragent_pdf: {
           enabled: true,
           http_headers: {
@@ -14051,7 +14079,8 @@ describe("CodexAppServerClient", () => {
     });
     expect(threadFork).toMatchObject({ config });
     expect(observedMessages.join("\n")).not.toContain("pwragent-pdf-secret");
-    expect(observedMessages.join("\n")).toContain("[redacted]");
+    expect(observedMessages.join("\n")).not.toContain("pwragent-stdio-fixture-secret");
+    expect(observedMessages.join("\n")).toContain('"PWRAGENT_CODEX_MCP_GRANT":"[redacted]"');
 
     await client.close();
   });

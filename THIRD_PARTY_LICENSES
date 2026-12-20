@@ -1443,6 +1443,7 @@ MIT
 - eventemitter3@5.0.4 | https://github.com/primus/eventemitter3
 - eventsource@3.0.7 | https://git@github.com/EventSource/eventsource
 - eventsource-parser@3.1.1 | https://github.com/rexxars/eventsource-parser
+- eventsource-parser@4.1.3 | https://github.com/rexxars/eventsource-parser
 - express@5.2.1 | expressjs/express
 - express-rate-limit@8.7.0 | https://github.com/express-rate-limit/express-rate-limit
 - extend@3.0.2 | https://github.com/justmoon/node-extend
@@ -8750,6 +8751,7 @@ eventsource-parser@3.1.1 (MIT)
 
 Applies to:
 - eventsource-parser@3.1.1 (MIT)
+- eventsource-parser@4.1.3 (MIT)
 
 Representative file: eventsource-parser@3.1.1/LICENSE
 

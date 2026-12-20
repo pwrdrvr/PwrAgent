@@ -1,3 +1,4 @@
+import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import { extractFirstMeaningfulTextInput } from "@pwragent/owner-core/thread-title-lifecycle";
 import type { ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -26,6 +27,7 @@ import {
   readTurnStatus,
   turnIdFromTerminalNotification,
 } from "./backend-registry-notifications";
+import { assertFactoryTurnPin, factoryReasoningEffort, type FactoryTurnPin } from "./factory-turn-pin";
 import type { BackendClient } from "./backend-registry-types";
 import { executionModeSettings } from "./execution-mode-settings";
 import type { RegistryContext, RegistryHost } from "./registry-context";
@@ -112,6 +114,9 @@ export class HeadlessAutomationTurns {
     suppressBindingBroadcast?: boolean;
     /** The workflow journal must be able to read this exact turn after a restart. */
     persistWorkflowTurn?: true;
+    factoryPin?: FactoryTurnPin;
+    bindProviderSlot?: (threadId: string) => void;
+    workflowAdmission?: { signal: AbortSignal; authorize: () => Promise<void>; submitting?: (pending: boolean) => void };
   }): Promise<{
     backend: AppServerBackendKind;
     headlessThreadId: string;
@@ -152,14 +157,19 @@ export class HeadlessAutomationTurns {
     const sandbox = modeSettings.sandbox;
     // Execution policy belongs to the Agent. Its model defaults only apply
     // to workers on the same provider.
-    const defaults = agentBackend === params.backend ? overlay : undefined;
+    const pin = params.factoryPin;
+    const defaults = !pin && agentBackend === params.backend ? overlay : undefined;
+    const pinnedEffort = pin && (factoryReasoningEffort(pin.model) ?? pin.reasoningEffort);
+    if (pin && (params.model !== pin.model || params.cwd !== pin.worktreePath || params.workflowAdmission)) {
+      throw new Error("Recovery worker model or checkout changed.");
+    }
     // An ordered selection is still provisional here. Admit the freshly
     // resolved member below, never the choice from before the slot wait.
     const selected = this.routing?.hasSelection?.(params.routing);
     const baseSettings = selected ? {} : await this.host().admitNewThreadModelSettings(params.backend, {
       model: params.model ?? defaults?.model,
       serviceTier: params.serviceTier ?? defaults?.serviceTier,
-      reasoningEffort: params.reasoningEffort ?? defaults?.reasoningEffort,
+      reasoningEffort: pinnedEffort ?? params.reasoningEffort ?? defaults?.reasoningEffort,
       fastMode:
         params.backend === "codex"
           ? params.fastMode ?? defaults?.fastMode
@@ -178,9 +188,19 @@ export class HeadlessAutomationTurns {
       backend: params.backend, threadId: params.agentThreadId, origin: "automation", routing: params.routing,
     };
     const routed = await this.routing?.route(request, baseSettings, cwd ? `directory:${cwd}` : undefined) ?? baseSettings;
-    const modelSettings = selected ? {
+    let modelSettings = selected ? {
       ...routed, ...await this.host().admitNewThreadModelSettings(params.backend, routed),
     } : routed;
+    const checkTarget = () => {
+      if (!pin) return;
+      if (modelSettings.model !== pin.model || ("routedApiKeyId" in modelSettings && modelSettings.routedApiKeyId !== undefined)) {
+        throw new Error("Recovery worker model or account changed during routing.");
+      }
+      if (pinnedEffort && modelSettings.reasoningEffort !== pinnedEffort) {
+        throw new Error("Recovery worker reasoning effort changed during routing.");
+      }
+    };
+    checkTarget();
     const input = prependAutomationRuntimeContext({
       approvalPolicy,
       executionMode,
@@ -264,17 +284,45 @@ export class HeadlessAutomationTurns {
     for (const registration of mcp?.registrations ?? []) registration.bindThread(headlessThread.threadId);
     let turn: Awaited<ReturnType<BackendClient["startTurn"]>>;
     try {
-      turn = await this.host().threadStarts.admit({ backend: params.backend, threadId: headlessThread.threadId }, async () => !client
-        ? await this.claude!.startTurn({ threadId: headlessThread.threadId, input, executionMode, ...modelSettings, strictMcpConfig: true })
-        : await client.startTurn({
-        threadId: headlessThread.threadId,
-        input,
-        ...(cwd ? { cwd } : {}),
-        ...modelSettings,
-        approvalPolicy,
-        approvalsReviewer: modeSettings.approvalsReviewer,
-        sandbox,
-      }), cwd);
+      const start = async (retry: boolean) => {
+        const admission = params.workflowAdmission;
+        if (retry && admission && params.routing && this.routing) {
+          admission.submitting?.(false);
+          // Keep the same thread, checkout, registrations and provider. A
+          // terminal observed during start contradicts an ingress refusal.
+          if (record.pendingTerminalNotification) throw Error("Unconfirmed workflow turn");
+          this.host().assertThreadOwnership();
+          assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
+          await admission.authorize();
+          await this.routing.refreshSelection(params.routing, params.backend, params.agentThreadId, {
+            providerId: codexProviderIdOfModel(modelSettings.model),
+          });
+          const next = await this.routing.route(request, {}, cwd ? `directory:${cwd}` : undefined);
+          modelSettings = { ...next, ...await this.host().admitNewThreadModelSettings(params.backend, next) };
+        }
+        admission?.signal.throwIfAborted();
+        return this.host().threadStarts.admit({ backend: params.backend, threadId: headlessThread.threadId }, async () => {
+          admission?.signal.throwIfAborted();
+          if (retry && record.pendingTerminalNotification) throw Error("Unconfirmed workflow turn");
+          if (pin) {
+            if (retry) throw new Error("Recovery workers cannot retry with a new selection.");
+            checkTarget();
+            await assertFactoryTurnPin(pin, modelSettings, cwd);
+          }
+          params.bindProviderSlot?.(headlessThread.threadId);
+          admission?.submitting?.(true);
+          return !client
+            ? await this.claude!.startTurn({ threadId: headlessThread.threadId, input, executionMode, ...modelSettings, strictMcpConfig: true })
+            : await client.startTurn({
+              threadId: headlessThread.threadId, input,
+              ...(cwd ? { cwd } : {}),
+              ...modelSettings, approvalPolicy, approvalsReviewer: modeSettings.approvalsReviewer, sandbox,
+            });
+        }, cwd);
+      };
+      turn = params.workflowAdmission && params.routing && this.routing && selected
+        ? await this.routing.startSelected(params.routing, params.agentThreadId, params.workflowAdmission.signal, start)
+        : await start(false);
     } catch (error) {
       this.headlessAutomationTurns.delete(pendingKey);
       if (!client && !params.persistWorkflowTurn) this.claude?.releaseEphemeralThread(headlessThread.threadId);

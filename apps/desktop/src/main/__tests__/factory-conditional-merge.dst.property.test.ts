@@ -1,3 +1,4 @@
+import { mergeEvidence } from "./helpers/factory-merge-evidence";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { FactoryAutopilotEngine, type FactoryAutopilotStore } from "@pwragent/owner-core/factory-autopilot-engine";
@@ -217,8 +218,8 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
                 mergeableState: st.mergeableState,
                 independentReviewCoversHead: st.independentReviewCoversHead,
                 openReviewBlockers: st.openReviewBlockers,
+                ...mergeEvidence(st.headOid, BASE_SHA),
                 liveReviewRunning: st.liveReviewRunning,
-                changedFiles: ["src/example.ts"],
                 assessmentImpact: "limited",
                 riskBand: "low",
               };
@@ -556,7 +557,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
           mergeableState: "clean",
           independentReviewCoversHead: false,
           openReviewBlockers: 0,
-          changedFiles: ["src/example.ts"],
+          ...mergeEvidence(HEAD_A, BASE_SHA),
           assessmentImpact: "limited",
           riskBand: "low",
         }),
@@ -649,7 +650,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
               mergeableState: "clean",
               independentReviewCoversHead: true,
               openReviewBlockers: 0,
-              changedFiles: ["src/example.ts"],
+              ...mergeEvidence(HEAD_A, BASE_SHA),
               assessmentImpact: "limited",
               riskBand: "low",
             };
@@ -664,7 +665,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
             mergeableState: "clean",
             independentReviewCoversHead: true,
             openReviewBlockers: 0,
-            changedFiles: ["src/example.ts"],
+            ...mergeEvidence(HEAD_A, BASE_SHA),
             assessmentImpact: "limited",
             riskBand: "low",
           };
@@ -748,7 +749,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
             mergeableState: "clean",
             independentReviewCoversHead: true,
             openReviewBlockers: 0,
-            changedFiles: ["src/example.ts"],
+            ...mergeEvidence(HEAD_A, BASE_SHA),
             assessmentImpact: "limited",
             riskBand: "low",
           };
@@ -909,7 +910,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
               passGates.push(resolve);
             });
           }
-          // Only pass 18 (after post-loop follow-up continuation) sees checksState === "passed".
+          // First pass 18 (after post-loop follow-up continuation) sees checksState === "passed".
           return {
             turnOutcome: "completed",
             lifecycle: "open",
@@ -920,7 +921,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
             mergeableState: "clean",
             independentReviewCoversHead: true,
             openReviewBlockers: 0,
-            changedFiles: ["src/example.ts"],
+            ...mergeEvidence(HEAD_A, BASE_SHA),
             assessmentImpact: "limited",
             riskBand: "low",
           };
@@ -967,7 +968,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
       }
 
       await initialEval;
-      expect(obsPass).toBe(TOTAL_PENDING_PASSES + 1);
+      expect(obsPass).toBe(TOTAL_PENDING_PASSES + 2); // Green observation plus final revalidation.
       expect(mergeCalls).toBe(1);
       expect(engine.readRun(PROJECT_KEY, run.id)?.conditionalMergeGate?.status).toBe("merged");
     } finally {
@@ -1002,7 +1003,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
           mergeableState: "clean",
           independentReviewCoversHead: true,
           openReviewBlockers: 0,
-          changedFiles: ["src/example.ts"],
+          ...mergeEvidence(HEAD_A, BASE_SHA),
           assessmentImpact: "limited",
           riskBand: "low",
         }),
@@ -1107,7 +1108,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
           mergeableState: "clean",
           independentReviewCoversHead: true,
           openReviewBlockers: 0,
-          changedFiles: ["src/example.ts"],
+          ...mergeEvidence(HEAD_A, BASE_SHA),
           assessmentImpact: "limited",
           riskBand: "low",
         }),
@@ -1203,7 +1204,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
           mergeableState: "clean",
           independentReviewCoversHead: true,
           openReviewBlockers: 0,
-          changedFiles: ["src/example.ts"],
+          ...mergeEvidence(HEAD_A, BASE_SHA),
           assessmentImpact: "limited",
           riskBand: "low",
         }),
@@ -1293,7 +1294,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
           mergeableState: "clean",
           independentReviewCoversHead: false,
           openReviewBlockers: 0,
-          changedFiles: ["src/example.ts"],
+          ...mergeEvidence(HEAD_A, BASE_SHA),
           assessmentImpact: "limited",
           riskBand: "low",
         }),
@@ -1342,5 +1343,228 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
     } finally {
       clock.restore();
     }
+  });
+});
+
+it("rechecks a revoked hold after the durable merge claim and coalesces duplicate wakes", async () => {
+  const engine = new FactoryAutopilotEngine(createMemoryAutopilotStore());
+  const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+  let held = false;
+  let merges = 0;
+  let reads = 0;
+  const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+    readPolicy: async () => policy,
+    readGuards: async () => ({ handsOff: false, mergeHeld: held, forgeAutomationPaused: false }),
+    readLiveObservation: async () => {
+      reads++;
+      return {
+        ...mergeEvidence(HEAD_A, BASE_SHA), lifecycle: "open", draft: false, headOid: HEAD_A,
+        checksHeadOid: HEAD_A, checksState: "passed", mergeableState: "clean",
+        independentReviewCoversHead: true, openReviewBlockers: 0, riskBand: "low", assessmentImpact: "limited",
+      };
+    },
+    onTransition: ({ run }) => { if (run.conditionalMergeGate?.status === "merging") held = true; },
+    mergePullRequest: async () => { merges++; return { merged: true, summary: "merged" }; },
+    raiseDecisionTodo: async () => ({}),
+  });
+  const { run } = await coordinator.armGate({
+    projectKey: PROJECT_KEY, repository: REPO, prNumber: 42, prUrl: `https://github.com/${REPO}/pull/42`,
+    method: "squash", threadBackend: "codex", threadId: "t", threadRef: "fixture",
+    instructions: "", requestedSkills: [], policy,
+  });
+  await Promise.all(Array.from({ length: 32 }, () => coordinator.evaluateGate(PROJECT_KEY, run.id, "completed")));
+  expect(held).toBe(true);
+  expect(merges).toBe(0);
+  expect(reads).toBeLessThanOrEqual(3);
+});
+
+describe("publication approval belongs to a single run and revision", () => {
+  function fixture(checks: Partial<Pick<ConditionalMergeObservation, "requiredChecks" | "successfulChecks">> = {}) {
+    const store = createMemoryAutopilotStore();
+    const engine = new FactoryAutopilotEngine(store);
+    const publication = {
+      projectKey: PROJECT_KEY, repository: REPO, prNumber: 42, prUrl: `https://github.com/${REPO}/pull/42`,
+      threadBackend: "codex", threadId: "author", threadRef: "author", headOid: HEAD_A, baseOid: BASE_SHA, reviewedHeadOid: HEAD_A,
+    };
+    const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+    policy.autopilot.mode = "semi_auto";
+    const state = {
+      live: HEAD_A, base: BASE_SHA, grant: false,
+      onClaim: (_run: FactoryRun) => {},
+      beforeDispatch: () => {},
+      merges: [] as string[],
+    };
+    const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+      readPolicy: async () => policy,
+      readPublicationAuthority: async () => state.grant ? "auto_low" : "observe",
+      readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      readLiveObservation: async () => ({
+        ...mergeEvidence(state.live, state.base), ...checks, lifecycle: "open", draft: false, headOid: state.live,
+        checksHeadOid: state.live, checksState: "passed", mergeableState: "clean",
+        independentReviewCoversHead: true, openReviewBlockers: 0, riskBand: "low", assessmentImpact: "limited",
+      }),
+      onTransition: ({ run }) => { if (run.conditionalMergeGate?.status === "merging") state.onClaim(run); },
+      mergePullRequest: async (params) => {
+        state.beforeDispatch();
+        params.assertCurrent();
+        state.merges.push(params.headOid);
+        return { merged: true, summary: "merged" };
+      },
+      raiseDecisionTodo: async () => ({}),
+    });
+    const current = () => engine.listRunsByPrNumber(42)[0]!;
+    return { engine, store, current, policy, publication, coordinator, state };
+  }
+
+  it.each([
+    { requiredChecks: [], reason: "No required checks are configured" },
+    { requiredChecks: undefined, reason: "Unable to verify required checks" },
+  ])("holds four green jobs without verified requirements ($reason)", async ({ requiredChecks, reason }) => {
+    const { publication, coordinator, state } = fixture({
+      requiredChecks, successfulChecks: ["Lint", "Build", "Test", "Desktop E2E"],
+    });
+    state.grant = true;
+    const gate = await coordinator.observePublication(publication);
+    expect(state.merges).toEqual([]);
+    expect(gate?.reason).toContain(reason);
+  });
+
+  it("does not transfer authority to a later live revision until its own verified publication", async () => {
+    const { publication, coordinator, state } = fixture();
+    await coordinator.observePublication(publication);
+    state.live = HEAD_B;
+    state.grant = true;
+    await coordinator.observePrEvent({ prNumber: 42 });
+    expect(state.merges).toEqual([]);
+    const latest = await coordinator.observePublication({ ...publication, headOid: HEAD_B, reviewedHeadOid: HEAD_B });
+    expect(latest).toMatchObject({ initialHeadOid: HEAD_B, reviewedHeadOid: HEAD_B, status: "merged" });
+    expect(state.merges).toEqual([HEAD_B]);
+  });
+
+  it("does not use stale policy or replace the published base with a newer observed base", async () => {
+    const { publication, coordinator, policy, state } = fixture();
+    policy.source.commitOid = HEAD_B;
+    state.grant = true;
+    await coordinator.observePublication(publication);
+    expect(state.merges).toEqual([]);
+    state.base = HEAD_B;
+    await coordinator.observePrEvent({ prNumber: 42 });
+    await coordinator.observePrEvent({ prNumber: 42 });
+    expect(state.merges).toEqual([]);
+  });
+
+  it.each(["pause", "take_over", "review_comments_observed"] as const)("honors %s during claim", async (kind) => {
+    const { engine, current, coordinator, publication, state } = fixture();
+    state.grant = true;
+    state.onClaim = (run) => {
+      engine.applyEvent(PROJECT_KEY, run.id, {
+        kind, headOid: HEAD_A, at: 2, comments: [{ id: "r1", author: "Lee", authorKind: "human", body: "Please fix", createdAt: 2 }],
+      });
+    };
+    await coordinator.observePublication(publication);
+    expect(state.merges).toEqual([]);
+    if (kind !== "review_comments_observed") expect(current().status).toBe(kind === "pause" ? "paused" : "taken_over");
+  });
+
+  it("rechecks takeover synchronously after the last asynchronous guard", async () => {
+    const { engine, current, coordinator, publication, state } = fixture();
+    state.grant = true;
+    state.beforeDispatch = () => { engine.applyEvent(PROJECT_KEY, current().id, { kind: "take_over", at: 3 }); };
+    await coordinator.observePublication(publication);
+    expect(state.merges).toEqual([]);
+    expect(current().status).toBe("taken_over");
+  });
+
+  it("cannot borrow the prior publication's review or thread when a new publication has no proof", async () => {
+    const { coordinator, publication, state } = fixture();
+    await coordinator.observePublication(publication);
+    state.grant = true;
+    const result = await coordinator.observePublication({
+      ...publication, reviewedHeadOid: undefined, threadId: "new", threadRef: "new",
+    });
+    expect(state.merges).toEqual([]);
+    expect(result).toMatchObject({ threadId: "new", recommendation: "hold" });
+  });
+
+  it("refuses a revoked opt-in after the durable claim", async () => {
+    const { coordinator, state, publication } = fixture();
+    state.grant = true;
+    state.onClaim = () => { state.grant = false; };
+    const gate = await coordinator.observePublication(publication);
+    expect(state.merges).toEqual([]);
+    expect(gate).toMatchObject({ status: "aborted", recommendation: "hold" });
+  });
+
+  it("revalidates policy and base identity after the durable claim", async () => {
+    const { coordinator, state, publication, policy } = fixture();
+    state.grant = true;
+    state.onClaim = () => { policy.source.commitOid = HEAD_B; };
+    const gate = await coordinator.observePublication(publication);
+    expect(state.merges).toEqual([]);
+    expect(gate?.reason).toContain("policy");
+  });
+
+  it("preserves a manual follow-up gate installed between discovery and publication", async () => {
+    const { store, coordinator, publication, engine, policy, current } = fixture();
+    const run = engine.attachOrUpdateManualPr({
+      ...publication, title: "Fixture", url: publication.prUrl, repositoryId: REPO, policy,
+    }).run;
+    const list = store.listRunsByPrNumber!;
+    store.listRunsByPrNumber = (...args) => {
+      const old = list(...args);
+      store.listRunsByPrNumber = list;
+      engine.applyEvent(PROJECT_KEY, run.id, {
+        kind: "conditional_merge_updated", at: 1, gate: {
+          ...publication, id: "manual", status: "waiting_turn", method: "squash",
+          instructions: "Follow up", requestedSkills: [], armedAt: 1, updatedAt: 1,
+        },
+      });
+      return old;
+    };
+    await coordinator.observePublication(publication);
+    expect(current().conditionalMergeGate).toMatchObject({ id: "manual", status: "waiting_turn" });
+  });
+});
+
+it.each(["observation", "decision"] as const)("retains one archive decision when queue binding races %s", async (phase) => {
+  const engine = new FactoryAutopilotEngine(createMemoryAutopilotStore());
+  const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+  const blocked = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  let at = 100;
+  let decisions = 0;
+  async function suspend() {
+    started.resolve();
+    await blocked.promise;
+  }
+  const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+    now: () => ++at,
+    readPolicy: async () => policy,
+    readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+    readLiveObservation: async () => {
+      if (phase === "observation") await suspend();
+      return { lifecycle: "open", headOid: HEAD_A };
+    },
+    mergePullRequest: async () => { throw new Error("Unexpected merge"); },
+    raiseDecisionTodo: async () => {
+      const todoId = `todo-${++decisions}`;
+      if (phase === "decision") await suspend();
+      return { todoId };
+    },
+  });
+  const { run } = await coordinator.armGate({
+    projectKey: PROJECT_KEY, repository: REPO, prNumber: 42, prUrl: `https://github.com/${REPO}/pull/42`,
+    threadBackend: "codex", threadId: "owner", threadRef: "owner", queueEntryId: "q",
+    policy, method: "squash", instructions: "", requestedSkills: [],
+  });
+  const thread = { backend: "codex", threadId: "owner" };
+  const archive = coordinator.observeTurnEvent({ ...thread, status: "archived" });
+  await started.promise;
+  await coordinator.observeTurnEvent({ ...thread, status: "started", turnId: "turn", queueEntryId: "q" });
+  blocked.resolve();
+  await archive;
+  expect(decisions).toBe(1);
+  expect(engine.readRun(PROJECT_KEY, run.id)?.conditionalMergeGate).toMatchObject({
+    status: "aborted", decisionTodoId: "todo-1", turnId: "turn",
   });
 });

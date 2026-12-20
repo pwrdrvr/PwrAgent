@@ -27,8 +27,11 @@ import type {
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
+  FactoryProjectSetupRequest,
+  FactoryProjectSetupSnapshot,
   FactoryListProjectSkillsRequestPayload,
   FactoryLocalItem,
+  FactoryWorkflowRun,
   FactoryOpenLocalPrRequestPayload,
   FactoryOpenLocalPrResultPayload,
   FactoryProjectSkillsResponse,
@@ -55,6 +58,7 @@ import {
   FACTORY_LINEAR_SCOPE_OPTIONS_CHANNEL,
   FACTORY_ATLASSIAN_SCOPE_OPTIONS_CHANNEL,
   FACTORY_LANDING_CHANNEL,
+  FACTORY_READ_STAGE_HISTORY_CHANNEL,
   FACTORY_OPEN_THREAD_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_CHANNEL,
@@ -64,6 +68,7 @@ import {
   FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
+  FACTORY_PROJECT_SETUP_CHANNEL,
   FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_READ_FEDERATION_POLICIES_CHANNEL,
@@ -108,6 +113,7 @@ const channels = [
   FACTORY_LANDING_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_CHANNEL,
+  FACTORY_READ_STAGE_HISTORY_CHANNEL,
   FACTORY_OPEN_THREAD_CHANNEL,
   FACTORY_UI_COMMAND_RESULT_CHANNEL,
   FACTORY_READ_LOCAL_ITEMS_CHANNEL,
@@ -115,6 +121,7 @@ const channels = [
   FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
+  FACTORY_PROJECT_SETUP_CHANNEL,
   FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_READ_FEDERATION_POLICIES_CHANNEL,
@@ -166,12 +173,15 @@ export function registerFactoryIpcHandlers(
     listFactoryQueueSnoozes?(): Promise<FactoryQueueSnoozeRecord[]>;
     snoozeFactoryPullRequest?(request: FactoryQueueSnoozeRequest): Promise<FactoryQueueSnoozeRecord>;
     unsnoozeFactoryPullRequest?(request: FactoryQueueUnsnoozeRequest): Promise<{ removed: boolean }>;
+    readFactoryStageHistory?(backend: FactoryWorkflowRun["backend"], threadId: string): Promise<FactoryWorkflowRun | undefined>;
     listFactoryProjects(includePinned?: boolean): Promise<FactoryProjectOption[]>;
     readFactoryLocalItems?(request: FactoryReadLocalItemsRequest): Promise<FactoryLocalItem[]>;
     advanceFactoryLocalStep?(request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload>;
+    approveFactoryLaunch?(request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload>;
     openFactoryLocalPullRequest?(request: FactoryOpenLocalPrRequestPayload): Promise<FactoryOpenLocalPrResultPayload>;
     controlFactoryThreadContinuation?(request: FactoryControlThreadContinuationRequest): Promise<FactoryControlThreadContinuationResult>;
     listFactoryProjectSkills?(request: FactoryListProjectSkillsRequestPayload): Promise<FactoryProjectSkillsResponse>;
+    factoryProjectSetup?(request: FactoryProjectSetupRequest): Promise<FactoryProjectSetupSnapshot>;
     readFactoryWorkflowLibrary?(): Promise<FactoryWorkflowLibrarySnapshot>;
     saveFactoryWorkflowLibrary?(library: FactoryWorkflowLibrarySnapshot): Promise<FactoryWorkflowLibrarySnapshot>;
     readFactoryFederationPolicies?(
@@ -296,6 +306,7 @@ export function registerFactoryIpcHandlers(
     [FACTORY_OPEN_LOCAL_PR_CHANNEL, "openFactoryLocalPullRequest"],
     [FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL, "controlFactoryThreadContinuation"],
     [FACTORY_LIST_PROJECT_SKILLS_CHANNEL, "listFactoryProjectSkills"],
+    [FACTORY_PROJECT_SETUP_CHANNEL, "factoryProjectSetup"],
     [FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL, "saveFactoryWorkflowLibrary"],
     [FACTORY_READ_FEDERATION_POLICIES_CHANNEL, "readFactoryFederationPolicies"],
     [FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, "setFactoryPeerAutopilotMode"],
@@ -304,6 +315,10 @@ export function registerFactoryIpcHandlers(
     ipcMain.handle(channel, (event, request) => {
       if (!isLocalFactoryOperator(event)) {
         throw new Error("Factory actions require the local operator window.");
+      }
+      if (method === "advanceFactoryLocalStep" && request?.approval !== undefined) {
+        if (request.instanceId || !owner.approveFactoryLaunch) throw new Error("Approve on the owning machine.");
+        return owner.approveFactoryLaunch(request);
       }
       if (!owner[method]) throw new Error("Factory requires an active owner profile.");
       return owner[method](request);
@@ -332,6 +347,15 @@ export function registerFactoryIpcHandlers(
   ipcMain.handle(FACTORY_PROJECTS_CHANNEL, (event) => {
     requireFactoryWindow(event);
     return owner.listFactoryProjects(true);
+  });
+  ipcMain.handle(FACTORY_READ_STAGE_HISTORY_CHANNEL, (event, reference: unknown) => {
+    requireFactoryWindow(event);
+    const ref = typeof reference === "string" && reference.length <= 1024 ? parseThreadUrl(reference) : undefined;
+    if (!ref?.backend || ref.profile || (ref.instanceId && ref.instanceId !== getDesktopFederationRuntime().localFederationInstanceId())) {
+      throw new Error("Open stage history on the machine that owns this local thread.");
+    }
+    if (!owner.readFactoryStageHistory) throw new Error("Stage history requires an active owner profile.");
+    return owner.readFactoryStageHistory(ref.backend, ref.threadId);
   });
   ipcMain.handle(FACTORY_OPEN_THREAD_CHANNEL, (event, reference: unknown) => {
     requireFactoryWindow(event);

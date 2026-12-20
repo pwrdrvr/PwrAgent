@@ -490,6 +490,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       return false;
     }
   });
+  // Pin the IPC opt-in for the owner lifetime. A rollback needs a cold
+  // resume, so an already subscribed Codex session keeps its live grants.
+  const codexAgentToolsNativeIpc = options?.codexAgentToolsNativeIpc
+    ?? (settingsService?.pinCodexAgentToolsNativeIpc?.() === true);
   const resolveDefaultPrAutoDispatchEnabledFn =
     options?.resolveDefaultPrAutoDispatchEnabled ??
     (() => {
@@ -1002,6 +1006,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           : Promise.resolve();
 
         await Promise.all([refreshCodex, refreshOpenCodeOnly, refreshStandaloneVault]);
+        if (shouldRefreshOpenCodeOnly) ports.observeProviderCatalogs();
         if (shouldRefreshCodex || shouldRefreshOpenCodeOnly || shouldRefreshStandalone) {
           ports.acpBackend.invalidateOpenCodeRuntimeConfig();
           await ports.emit({
@@ -1735,13 +1740,21 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       : {}),
     resolveOpenCodeCatalogSummary: () => {
       const configuredProviders = ports.resolveCodexModelProvidersFn();
-      return buildOpenCodeCatalogSummary({
+      const summary = buildOpenCodeCatalogSummary({
         providers: configuredProviders,
         codexCatalogStates: ports.codexModelProviderCatalog.catalogStatesForProviders(configuredProviders),
         vaultRecords: settingsService?.readApiKeyRecords?.() ?? [],
         readStandaloneState: (baseUrl) =>
           ports.codexModelProviderCatalog.standaloneCatalogState(baseUrl),
       });
+      const managed = new Set(configuredProviders.filter((provider) => provider.managedByGateway).map((provider) => provider.id));
+      return {
+        ...summary,
+        unproxiedProviderIds: runtimePolicy
+          ? summary.openCodeModelProviders.filter((entry) => !managed.has(entry.id)).map((entry) => entry.id)
+          : undefined,
+        outpostModels: ports.codexModelProviderCatalog.openCodeOutpostModels(configuredProviders),
+      };
     },
     resolveOpenCodeRuntimeConfig: async (context) => await resolveOpenCodeRuntimeConfigWithNotice({
       resolveCodexModelProviders: ports.resolveCodexModelProvidersFn,
@@ -2604,6 +2617,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     pendingEnvironmentLaunchStore,
     resolveCodexDefaultModeRequestUserInputFn,
     resolveCodexAgentToolsMcpFn,
+    codexAgentToolsNativeIpc,
     resolveDefaultPrAutoDispatchEnabledFn,
     resolveProviderModelDefaultsFn,
     resolveHelperModelSettingsFn,

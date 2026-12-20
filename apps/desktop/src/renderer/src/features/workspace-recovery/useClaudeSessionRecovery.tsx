@@ -2,7 +2,10 @@ import { useEffect, useMemo, useState } from "react";
 import type { DesktopApi } from "../../lib/desktop-api";
 
 /** Check only the selected local thread. A new selection, even A → B → A,
- * must not inherit an earlier check or an in-flight recovery. */
+ * must not inherit an earlier check or an in-flight recovery. The composer
+ * shows while the check runs: nearly every session is still there, and the
+ * check reads Claude's session files, so waiting on it delays every visit.
+ * Only a confirmed missing session replaces the composer. */
 export function useClaudeSessionRecovery(threadId: string | undefined, api: DesktopApi | undefined) {
   const check = api?.isClaudeResumeSessionMissing;
   const onAgentEvent = api?.onAgentEvent;
@@ -34,11 +37,7 @@ export function useClaudeSessionRecovery(threadId: string | undefined, api: Desk
     };
   }, [selection, onAgentEvent]);
 
-  if (!selection) return null;
-  if (result?.selection !== selection) {
-    return <p className="missing-worktree-card" role="status">Checking Claude session…</p>;
-  }
-  if (!result.missing) return null;
+  if (!selection || result?.selection !== selection || !result.missing) return null;
   return (
     <ClaudeSessionRecoveryCard
       key={selection.threadId}

@@ -1,0 +1,55 @@
+name: Restore the Rust MCP test fixture
+description: Look up an exact binary from the successful main-only publisher.
+outputs:
+  directory:
+    description: Directory containing a restored binary, or empty for a source build.
+    value: ${{ steps.download.outcome == 'success' && format('{0}/mcp-stdio-test-artifact', runner.temp) || '' }}
+runs:
+  using: composite
+  steps:
+    - name: Identify Rust relay inputs
+      id: key
+      continue-on-error: true
+      shell: bash
+      run: |
+        key=$(node apps/desktop/scripts/mcp-stdio-relay-test-fixture.mjs key)
+        echo "name=$key" >> "$GITHUB_OUTPUT"
+    - name: Find an exact artifact from the trusted publisher
+      id: lookup
+      if: steps.key.outputs.name != ''
+      continue-on-error: true
+      uses: actions/github-script@v9
+      env:
+        ARTIFACT_NAME: ${{ steps.key.outputs.name }}
+      with:
+        script: |
+          const name = process.env.ARTIFACT_NAME;
+          const { owner, repo } = context.repo;
+          const repositoryId = context.payload.repository.id;
+          const { data: { artifacts } } = await github.rest.actions.listArtifactsForRepo({
+            owner, repo, name, per_page: 100,
+          });
+          for (const artifact of artifacts) {
+            const origin = artifact.workflow_run;
+            if (artifact.expired || artifact.name !== name || origin?.head_branch !== "main"
+              || origin.head_repository_id !== repositoryId || origin.repository_id !== repositoryId) continue;
+            const { data: run } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: origin.id });
+            if (run.path !== ".github/workflows/mcp-stdio-test-fixture.yml" || run.head_branch !== "main"
+              || !["push", "schedule"].includes(run.event) || run.conclusion !== "success") continue;
+            core.setOutput("run", run.id);
+            core.setOutput("artifact", artifact.id);
+            core.info(`Found ${name} in main run ${run.id}`);
+            break;
+          }
+          if (!artifacts.length) core.info(`No artifact for ${name}. Selected tests will build from source.`);
+    - name: Download the exact binary
+      id: download
+      if: steps.lookup.outputs.artifact != ''
+      continue-on-error: true
+      uses: actions/download-artifact@v8
+      with:
+        artifact-ids: ${{ steps.lookup.outputs.artifact }}
+        github-token: ${{ github.token }}
+        run-id: ${{ steps.lookup.outputs.run }}
+        path: ${{ runner.temp }}/mcp-stdio-test-artifact
+        digest-mismatch: error

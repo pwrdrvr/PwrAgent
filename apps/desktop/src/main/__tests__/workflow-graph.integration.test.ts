@@ -113,8 +113,16 @@ it("pins immutable versions and fences stale workers after SQLite reopen at each
     const nested = engine();
     const run = nested.create(parent, { private: "PRIVATE BODY" }, actor);
     await measure("workflow-nested", "Enter child, finish CI and commit approval with parent exit", async () => {
-      expect(await nested.drive(run)).toMatchObject({ status: "succeeded", exit: "delivered", count: 3 });
+      const driving = nested.drive(run);
+      const waiting = store.runs(actor, run.id);
+      expect(await driving).toMatchObject({ status: "succeeded", exit: "delivered", count: 3 });
+      expect(waiting.runs[0]).toMatchObject({ status: "waiting", activeChild: { seq: 2 } });
+      expect(waiting.steps).toMatchObject([{ seq: 2, parentSeq: 1 }, { seq: 1, childSeq: 2 }]);
     });
+    // A returned frame is still addressable in both directions.
+    expect(store.runs(actor, run.id).steps).toMatchObject([
+      { seq: 3, parentSeq: 1 }, { seq: 2, parentSeq: 1 }, { seq: 1, childSeq: 2 },
+    ]);
     expect(store.runs(actor, run.id).steps?.map((s) => [s.node, s.status])).toEqual([
       ["sign", "succeeded"], ["ci", "succeeded"], ["child", "succeeded"],
     ]);
@@ -280,7 +288,15 @@ it("runs both starters from MCP through real BB-2 scripts, BB-3 rendering and si
     expect((await call("workflow_cancel", { runId: restartedId })).isError).toBeFalsy();
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(store.runs(actor, restartedId).runs[0]?.status).toBe("waiting");
-    expect((await call("workflow_runs", { runId: restartedId })).isError).toBeFalsy();
+    const setup = { slug: "timer", version: 1, revision: 0 };
+    const dry = await measureSqliteWrites(async () => {
+      await service.desktop({ operation: "workflow_setup", actor, args: {
+        ...setup, action: "preview", sample: { eventName: "webhook", payload: {} }, triggers: [],
+      } });
+    });
+    expectSqliteWriteBudget({ scenario: "workflow-catalog-preview", note: "Desktop preview of an unsaved rule and sample", writes: dry.writes });
+    expect(store.runs(actor, restartedId).runs[0]?.status).toBe("waiting");
+    expect((await call("workflow_setup", { ...setup, action: "patch", values: {} })).isError).toBeFalsy();
     expect(store.runs(actor, restartedId).runs[0]?.status).toBe("failed");
     expect(store.recover(() => false)).toEqual([]);
     mode = "default";
@@ -477,6 +493,10 @@ it("forks a pinned failed step once, keeping child outputs, receipts and admissi
     expect(calls).toEqual([["report", { value: "PRIVATE BODY" }]]);
     const attempt = await terminal.promise;
     const result = store.runs(actor, attempt.id);
+    expect(store.runs(actor, source.id).retries).toEqual([{ id: middle.id, status: "failed" }]);
+    expect(store.runs(actor, middle.id).retries).toEqual([{ id: attempt.id, status: "succeeded" }]);
+    expect(result.runs[0]).toMatchObject({ retryOf: middle.id, attempt: 3 });
+    expect(store.runs({ ...actor, threadId: "other" }, middle.id)).toEqual({ runs: [] });
     expect(result.steps?.map(s => [s.node, s.status])).toEqual([
       ["finish", "succeeded"], ["sign", "succeeded"], ["ci", "succeeded"], ["inner", "succeeded"],
     ]);

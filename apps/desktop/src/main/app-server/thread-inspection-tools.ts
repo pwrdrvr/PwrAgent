@@ -1,8 +1,11 @@
 import { latestRecordedFailure, latestReplayError, recordedTurnError, threadTurnError, type ThreadTurnError } from "@pwragent/shared/turn-error";
+import { ThreadMessageCursors } from "./thread-message-cursors";
+import { exportThreadMessage, type ThreadMessageExportHost } from "./thread-message-export";
 import type { RegistryHostPorts } from "./registry-host-ports";
 import { randomUUID } from "node:crypto";
 import { parseManageThreadReactionsToolArgs } from "@pwragent/agent-tools/pwragent-thread-reaction-tools";
 import { MAX_THREAD_REACTIONS } from "@pwragent/shared/thread-reactions";
+import { truncateThreadDependencyTitle } from "@pwragent/shared/contracts/thread-dependencies";
 import { threadArchiveRefusalText } from "@pwragent/shared/contracts/thread-settle";
 import type { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
 import {
@@ -24,6 +27,7 @@ import {
   type ReadThreadToolArgs,
   type ThreadInspectionSummary,
   type ThreadMutationAppliedChange,
+  type ThreadReadResult,
 } from "@pwragent/shared/contracts/thread-tools";
 import {
   buildThreadIdentityKey,
@@ -122,6 +126,7 @@ import {
   normalizeThreadInspectionSearchRanks,
   readThreadInspectionBackend,
   readThreadMutationModelSettings,
+  readThreadMessagePage,
   threadInspectionFailure,
   toThreadInspectionSearchSummary,
   toThreadInspectionSummary,
@@ -170,7 +175,7 @@ export interface ThreadInspectionToolsDependencies {
  * call. The registry's construction ports satisfy it; this module never
  * imports the registry.
  */
-export interface ThreadInspectionToolsHost extends Pick<RegistryHostPorts,
+export interface ThreadInspectionToolsHost extends ThreadMessageExportHost, Pick<RegistryHostPorts,
   "dynamicToolPermissionDenied" | "isReviewFixTurn" | "listThreads" | "ownerRelativeInstanceId" | "readCausalMessagingContext"
   | "readThread" | "renameThread" | "resolveAgentCallerExecutionMode"
   | "threadHasActiveTurn"
@@ -241,7 +246,7 @@ export interface ThreadInspectionToolsHost extends Pick<RegistryHostPorts,
  * resolves this instance's own id itself.
  */
 const ROUTED_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionRequest["operation"]> = new Set([
-  "search_threads", "get_thread_status", "read_thread", "manage_thread_reactions", "mutate_thread",
+  "search_threads", "get_thread_status", "read_thread", "export_thread_message", "manage_thread_reactions", "mutate_thread",
 ]);
 
 /**
@@ -251,6 +256,7 @@ const ROUTED_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionRequest["operation"
  * project-read tools to their owners.
  */
 export class ThreadInspectionTools {
+  private readonly messageCursors = new ThreadMessageCursors();
   private readonly context: RegistryContext;
   private readonly host: RegistryHost<ThreadInspectionToolsHost>;
   private readonly forgeToolBridge: ForgeToolBridge;
@@ -554,8 +560,8 @@ export class ThreadInspectionTools {
       );
     }
 
-    if (request.operation === "read_thread") {
-      return await this.handleReadThreadInspectionRequest(request.args);
+    if (request.operation === "read_thread" || request.operation === "export_thread_message") {
+      return await this.handleReadThreadInspectionRequest(request);
     }
 
     if (request.operation === "attach_thread_pull_request") {
@@ -1044,7 +1050,9 @@ export class ThreadInspectionTools {
       try {
         const wanted = new Set(missing.filter((condition) => condition.backend === backend).map((condition) => condition.threadId));
         for (const thread of await this.host().listThreads({ backend, archived: false, callerReason: "thread-dependency-titles" })) {
-          if (wanted.has(thread.id) && thread.title.trim()) titles.set(JSON.stringify([backend, thread.id]), thread.title.trim().slice(0, 200));
+          if (!wanted.has(thread.id)) continue;
+          const title = truncateThreadDependencyTitle(thread.title.trim());
+          if (title) titles.set(JSON.stringify([backend, thread.id]), title);
         }
       } catch {
         // Titles are display-only; registration validates the thread itself.
@@ -3237,8 +3245,9 @@ export class ThreadInspectionTools {
   }
 
   private async handleReadThreadInspectionRequest(
-    args: ReadThreadToolArgs,
+    request: PwrAgentThreadInspectionRequest<"read_thread" | "export_thread_message">,
   ): Promise<PwrAgentThreadInspectionResponse> {
+    const args: ReadThreadToolArgs = request.args;
     if (!isAppServerBackendKind(args.backend)) {
       return {
         ok: false,
@@ -3259,7 +3268,8 @@ export class ThreadInspectionTools {
       };
     }
     const instanceId = args.instanceId?.trim();
-    const includeRemote = args.includeRemote !== false;
+    const includeRemote = request.operation === "export_thread_message"
+      ? Boolean(instanceId) : args.includeRemote !== false;
     if (Object.hasOwn(args, "instanceId") && !instanceId) {
       return threadInspectionFailure(
         "invalid_arguments",
@@ -3272,6 +3282,16 @@ export class ThreadInspectionTools {
         "instanceId cannot be used when includeRemote is false.",
       );
     }
+    if (request.operation === "read_thread") {
+      if (args.itemId !== undefined && (typeof args.itemId !== "string" || !args.itemId.trim()
+        || (args.includeMessages === false && args.includeEntries === false))) {
+        return threadInspectionFailure("invalid_arguments", "Provide a non-empty itemId and enable messages or entries.");
+      }
+      if (args.textOffset !== undefined && (args.itemId === undefined
+        || !Number.isSafeInteger(args.textOffset) || args.textOffset < 0)) {
+        return threadInspectionFailure("invalid_arguments", "textOffset requires itemId and must be a non-negative integer.");
+      }
+    }
     const before = args.before?.trim();
     const limit = clampInteger(
       args.limit,
@@ -3283,7 +3303,13 @@ export class ThreadInspectionTools {
       DEFAULT_THREAD_INSPECTION_READ_ENTRY_CHARS,
       MAX_THREAD_INSPECTION_READ_ENTRY_CHARS,
     );
-    const includeAccounting = args.includeEvaluation === true;
+    if (request.operation === "read_thread" && args.textCursor !== undefined) {
+      if (!args.itemId || typeof args.textCursor !== "string" || !args.textCursor) {
+        return threadInspectionFailure("invalid_arguments", "Provide a valid textCursor with its itemId.");
+      }
+      return this.messageCursors.resume(request.context, args, maxCharsPerEntry);
+    }
+    const includeAccounting = request.operation === "read_thread" && args.includeEvaluation === true;
 
     let response: AppServerReadThreadResponse | undefined;
     let remote: PwrAgentFederatedThreadInspectionResult | undefined;
@@ -3338,38 +3364,59 @@ export class ThreadInspectionTools {
 
     try {
       const replay = response.replay;
+      // Only the source read crosses Federation. Extra fields on a read-only
+      // read_thread call can never select the write path.
+      if (request.operation === "export_thread_message") {
+        return await exportThreadMessage(request, replay.messages, host);
+      }
       const status = response.threadStatus ?? replay.threadStatus;
-      const lastError = inspectionError(response, maxCharsPerEntry);
       const title = remote?.summary?.title ?? remote?.thread.title;
       const threadLinkRef = {
         backend: args.backend,
         threadId,
         ...(remote ? { instanceId: remote.instanceId } : {}),
       };
+      const read: ThreadReadResult = {
+        backend: args.backend,
+        threadId,
+        ...(response.tokenMiserEnabled !== undefined
+          ? { tokenMiserEnabled: response.tokenMiserEnabled }
+          : {}),
+        ...(remote
+          ? {
+              instanceId: remote.instanceId,
+              instanceLabel: remote.instanceLabel,
+            }
+          : {}),
+        ...(title ? { title } : {}),
+        threadUrl: buildThreadUrl(threadLinkRef),
+        threadLink: buildThreadMarkdownLink({
+          ...threadLinkRef,
+          title,
+        }),
+        limit,
+        ...(before ? { before } : {}),
+        maxCharsPerEntry,
+        pagination: replay.pagination,
+        ...(args.includeStatus === false
+          ? {}
+          : status
+            ? { status }
+            : {}),
+        ...(includeAccounting
+          ? { evaluation: remote?.evaluation ?? toThreadReadEvaluation(response) }
+          : {}),
+      };
+      const cursorFor = this.messageCursors.forRead(request.context, { ...read, status });
+      if (args.itemId !== undefined) {
+        return readThreadMessagePage(read, replay, args.itemId, args, cursorFor);
+      }
+      const lastError = inspectionError(response, maxCharsPerEntry);
       return {
         ok: true,
         data: {
           read: {
-            backend: args.backend,
-            threadId,
-            ...(response.tokenMiserEnabled !== undefined
-              ? { tokenMiserEnabled: response.tokenMiserEnabled }
-              : {}),
-            ...(remote
-              ? {
-                  instanceId: remote.instanceId,
-                  instanceLabel: remote.instanceLabel,
-                }
-              : {}),
-            ...(title ? { title } : {}),
-            threadUrl: buildThreadUrl(threadLinkRef),
-            threadLink: buildThreadMarkdownLink({
-              ...threadLinkRef,
-              title,
-            }),
-            limit,
-            ...(before ? { before } : {}),
-            maxCharsPerEntry,
+            ...read,
             ...(lastError ? { lastError } : {}),
             ...(args.includeEntries === false
               ? {}
@@ -3385,6 +3432,8 @@ export class ThreadInspectionTools {
                         maxCharsPerEntry,
                         threadLinkRef,
                         title,
+                        args.verbatim === true ? 0 : undefined,
+                        cursorFor,
                       ),
                     ),
                 }),
@@ -3399,6 +3448,8 @@ export class ThreadInspectionTools {
                         maxCharsPerEntry,
                         threadLinkRef,
                         title,
+                        args.verbatim === true ? 0 : undefined,
+                        cursorFor,
                       ),
                     ),
                 }),
@@ -3423,15 +3474,6 @@ export class ThreadInspectionTools {
                     maxCharsPerEntry,
                   ),
                 }
-              : {}),
-            pagination: replay.pagination,
-            ...(args.includeStatus === false
-              ? {}
-              : status
-                ? { status }
-                : {}),
-            ...(includeAccounting
-              ? { evaluation: remote?.evaluation ?? toThreadReadEvaluation(response) }
               : {}),
           },
         },

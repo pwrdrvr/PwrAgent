@@ -260,6 +260,7 @@ export type BackendClient = {
     onIncompletePageWalk?: () => void,
   ): Promise<AppServerThreadSummary[]>;
   listArchiveCleanupThreadsPage?: CodexAppServerClient["listArchiveCleanupThreadsPage"];
+  readArchivedThreadMembership?: CodexAppServerClient["readArchivedThreadMembership"];
   /** The listing above honors `sortKey: "updated_at"`. */
   archiveCleanupRecencyReads?: boolean;
   readArchiveCleanupThreadSummary?: CodexAppServerClient["readArchiveCleanupThreadSummary"];
@@ -942,6 +943,7 @@ export type ReviewSubAgentRecord = {
    */
   context?: AppServerReviewContext;
   pinnedBranchReview?: PinnedManagedBranchReview;
+  factoryLaunchId?: string;
   createdAt: number;
   displayText: string;
   fastMode?: boolean;
@@ -1346,6 +1348,7 @@ export type BackendRegistryMcpConnectionService =
       McpConnectionGatewayService,
       | "noteThreadHandover"
       | "threadHandoverAt"
+      | "listConnectionTools"
       | "peekThreadBridge"
       | "listConnections"
       | "setConnectionProjectToolApproval"
@@ -1540,6 +1543,8 @@ export type BackendRegistryOverlayStoreLike = OverlayStoreLike & Partial<Pick<Ow
     DesktopOwnerStorage,
     | "acknowledgeThreadEnvironmentFailure"
     | "adoptLegacyRemoteDirectoryLaunchpad"
+    | "initializeNavigationUnreadBaseline"
+    | "recordNavigationStartupCreation"
     | "readThreadGitWorkingStateCache"
     | "markStackUpdateUnread"
     | "completeThreadUsageTurn"

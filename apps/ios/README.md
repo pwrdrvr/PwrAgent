@@ -83,13 +83,36 @@ forget the old entry and pair again.
 
 ## What the phone can do
 
-Attention combines local inventories from paired owners. The owner supplies
-Attention membership, request kind, unread and pinned flags, and a bounded
-summary of up to eight attached reviews per thread. The phone never follows
-a federated copy. The thread key includes the pinned computer, backend and
-thread ID. Older computers still show their basic thread list. Filters and
-Reviews cover loaded pages only. Load more from any owner at the end of
-the list. Star a thread to include it in the phone’s Watched filter.
+Threads opens with all loaded work by recent activity. Each current owner
+sorts its own inventory before paging. Older owners may return Attention
+rows first. A page contains up to 50 rows. Scrolling near the end of All
+loads the next available pages, with up to four automatic reads at once.
+More threads remains available for manual paging and assistive input.
+
+Attention is a separate lens. The owner supplies membership, request kind,
+unread and pinned flags, and a bounded summary of up to eight attached
+reviews per thread. Filters and Reviews cover loaded pages only. Star a
+thread to include it in the phone’s Watched filter. Switching tabs, opening
+a thread or returning from the background keeps list positions and filters
+in memory. The thread key includes the pinned computer, backend and thread
+ID. With one directly paired computer on CONNECT v3, the phone requests
+one recent dashboard from that gateway. Each authorized owner contributes
+its own summaries over an authenticated link. The gateway can read the
+summaries. A partial response is marked as catching up. Remote rows include
+the federation instance ID and remain summary-only. They cannot open the
+gateway’s similarly named threads, reviews, drafts or reply routes.
+
+Phones with multiple saved pairings, private circuits or older gateways
+continue to read each paired owner's inventory directly. Neither path
+uses the desktop's cached copies of federated rows.
+
+Opening a review on a NAVIGATION v4 owner checks just that attached PR or
+MR using the owner's forge read policy and shared request budget. The list
+and detail show the owner's observation time in the phone's local time zone.
+The phone keeps up to 100 observations per owner while browsing the dashboard.
+Use Check now to verify again. A failed check can show the prior observation.
+Older owners and unchecked list entries show Last check unknown. Browsing
+the list never polls individual reviews. There is no merge action.
 
 The active screen refreshes on owner
 invalidations, including renames and rewinds. A scrolled transcript requires
@@ -97,11 +120,19 @@ a refresh before sending when the owner reports changes. Updates arrive at
 turn and item boundaries, without token streaming or background push. Paged
 replay returns message text. It omits terminal access, tools, attachments,
 workspace transfers, new threads, steering, approvals and remote routing.
-A phone can save 32 computers. The dashboard starts up to four initial
+A phone can save 32 computers. Private inventories start up to four initial
 connections at once. Each owner allows up to 16 devices. Opening a thread
 closes dashboard sessions and subscribes to just the selected computer.
-Disconnect clears that owner’s rows because a lost session can also mean
-the owner revoked access. A failed page on a connected session shows Stale.
+The list stays in memory during a brief interruption. Closing a session
+drops its authority immediately. Retained rows expire after 90 seconds
+unless revalidated by a fresh read or an authorized resume. A refusal, identity mismatch
+or loss of read permission removes affected rows immediately. A transport
+close alone can also mean revocation, so the phone treats retained rows
+as stale and requires a live authorized session to open or send.
+On private inventories, Try again retries a failed page. For an expired page or new activity, refresh
+the affected computer to reload the browsed range. The phone replaces those
+pages together only after they all load. The header refreshes all lists
+in place and retries lost connections.
 
 An approved sender can submit one pending text reply per computer, up to
 16 KiB. The phone stores an ID and pending reply in the device Keychain before
@@ -114,6 +145,13 @@ it to an empty draft before clearing the receipt. Check the thread before
 sending another copy. Clearing the receipt cannot cancel work on the computer.
 Unsubmitted drafts and watches stay in a separate per-computer entry in
 the unlocked-device-only Keychain. Forgetting the computer clears them.
+
+If Keychain is briefly unavailable, startup retries the read silently after
+200 ms, 500 ms and 1 second. Returning to the app or regaining access to
+protected data skips the wait. **Retry** appears only if the read keeps
+failing or the saved list is malformed. Pairing and connections wait for
+the whole list to load. The phone then checks any pending pairing link
+against the saved identities and its expiration time.
 
 ## Security and protocol
 
@@ -153,14 +191,24 @@ the unlocked-device-only Keychain. Forgetting the computer clears them.
   A future shared forwarding service could route by opaque recipient handles
   without decrypting records. Reusing one ciphertext across devices would
   need separate authenticated key wrapping and membership rotation.
-* The phone negotiates NAVIGATION v2 and THREADS_CORE v1. It requests
+* The phone offers NAVIGATION v4 and THREADS_CORE v1. It accepts v2 owners
+  with the pairing label as a fallback. A v3 or newer inventory carries the owner's
+  current federation display name once per page. The phone caches that name
+  with local viewer state and distinguishes duplicates by pinned key prefix.
+  The name never changes the pinned key, owner ID or Access endpoint. It requests
   the summary inventory via `collection.read` and the selected transcript
   via `thread.history`. Both include an owner cursor. A one-shot exact
   selection loads the title or the selected thread’s review details.
   The viewer follows that cursor with `events.subscribe` or `thread.subscribe`.
   The owner has changed-key notifications, so it sends `SUB_RESET` when
   a view changes and the phone refreshes the bounded snapshot. A paged
-  dashboard keeps its current rows until the operator chooses to refresh.
+  private inventory keeps its current rows until the operator chooses to refresh.
+* On a verified direct connection with CONNECT v3 the phone follows the
+  gateway dashboard from the last applied epoch and sequence. It stages
+  replay up to the acknowledged target before replacing the visible head.
+  A new head invalidates old continuations and the phone repairs the range
+  it had loaded. An expired cursor starts a fresh read. A refusal purges
+  the projection. The phone never replays a send during this process.
 * Grant 3 allows reading. With grant 7 the phone can also issue
   `command.dispatch` and `command.receipt` for a text-only `turn.start` on
   an authorized local thread. The owner checks the command hash and binds
@@ -200,7 +248,10 @@ pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 \
   apps/desktop/src/renderer/src/features/settings/__tests__/ConnectSetup.test.tsx
 ```
 
-The disposable simulator uses an isolated CA and a local TLS fixture in
+The disposable simulator first injects a locked Keychain read and a separate
+decode failure into its copy of the native bridge. It exercises the unlock
+notification and **Retry**, then injects a transient failure that must
+recover automatically before pairing. It uses an isolated CA and a local TLS fixture in
 place of Cloudflare and the browser tap. It checks anonymous HTTP and
 upgrade rejection with zero origin requests, a denied bearer, reauthentication,
 PKCE, the loopback callback and token rotation. The app pairs with two PWF3

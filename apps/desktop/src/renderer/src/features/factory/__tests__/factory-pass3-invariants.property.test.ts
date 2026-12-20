@@ -283,6 +283,21 @@ describe("Factory Pass 3 invariants (property-based)", () => {
           expect(resolvedOpen?.projectKey).toBe(projA);
           expect(resolvedOpen?.row.pr?.number).toBe(openedPrNum);
 
+          // The scheduler can acknowledge an approval before a PR number exists.
+          const pending = { projectKey: projA, publication: { threadRef: localItem.threadRef, headOid: HEAD_OID(openedPrNum) } };
+          expect(resolveFactoryReceiptTargetItem(pending, itemsBeforeOpen)).toBeUndefined();
+          expect(resolveFactoryReceiptTargetItem(pending, itemsAfterOpen)).toBeUndefined();
+          const opened = itemsAfterOpen.find((item) => item.id === expectedPrId)!;
+          const linked = { ...opened, row: { ...opened.row, linkedThread: {
+            threadRef: localItem.threadRef, backend: localItem.backend, threadId, running: false,
+            openPrCount: 1, canCloseAndSettle: true,
+          } } };
+          expect(resolveFactoryReceiptTargetItem(pending, [linked])?.id).toBe(expectedPrId);
+          expect(resolveFactoryReceiptTargetItem({ ...pending, projectKey: projB }, [linked])).toBeUndefined();
+          expect(resolveFactoryReceiptTargetItem({
+            ...pending, publication: { ...pending.publication, headOid: HEAD_OID(unrelatedPrNum) },
+          }, [linked])).toBeUndefined();
+
           // 4. Start next chunk: stays pending while stale continuation is still present and agent is idle; resolves once refreshed.
           const staleContItem = buildFactoryQueueItem({
             projectKey: projA,

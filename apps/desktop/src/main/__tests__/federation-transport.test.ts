@@ -502,6 +502,63 @@ describe("federation transport", () => {
     client.close();
   });
 
+  it("drains deferred frames in FIFO order without shifting each remaining buffer", async () => {
+    const clientKeyPair = generateFederationIdentityKeyPair();
+    const invite = createFederationEnrollmentInvite({
+      store, token: "invite-deferred-burst", gatewayInstanceId: "gateway_one",
+      generatedAt: Date.now() - 1_000, expiresAt: Date.now() + 60_000,
+    });
+    let peer!: FederationGatewayConnection;
+    server = new FederationGatewayWebSocketServer({
+      gatewayInstanceId: "gateway_one", gatewayPrivateKeyPem: gatewayKeyPair.privateKeyPem,
+      gatewayPublicKeyPem: gatewayKeyPair.publicKeyPem, host: "127.0.0.1", port: 0, store,
+      onConnection: connection => { peer = connection; },
+    });
+    const { url } = await server.start();
+    const count = 32;
+    const delivered = Promise.withResolvers<void>();
+    const received: string[] = [];
+    let socket!: WebSocket;
+    const listen = vi.spyOn(WebSocket.prototype, "on");
+    const client = await connectFederationClient({
+      url, mode: "enroll", gatewayInstanceId: "gateway_one", gatewayPublicKeyPem: gatewayKeyPair.publicKeyPem,
+      peerInstanceId: "client_one", privateKeyPem: clientKeyPair.privateKeyPem, publicKeyPem: clientKeyPair.publicKeyPem,
+      capabilities: ["event_subscriptions"], inviteToken: invite.token, label: "Client", role: "client",
+      deferReceiving: true,
+      onEnvelope: envelope => {
+        received.push(envelope.id);
+        if (received.length === count) delivered.resolve();
+      },
+    }).finally(() => {
+      // Wait for the real client socket to queue the entire burst before draining.
+      socket = listen.mock.contexts.find((candidate): candidate is WebSocket =>
+        candidate instanceof WebSocket && candidate.url === new URL(url).href)!;
+      listen.mockRestore();
+    });
+    const ready = Promise.withResolvers<void>();
+    let arrived = 0;
+    socket.on("message", () => { if (++arrived === count) ready.resolve(); });
+    const ids = Array.from({ length: count }, (_, index) => "replay-" + index);
+    for (const id of ids) peer.sendEnvelope({
+      id, kind: "notification", method: "federation.eventSubscription",
+      params: { eventClasses: ["transcript"] },
+      protocolVersion: 1, sourceInstanceId: "gateway_one", targetInstanceId: peer.peerId, createdAt: 0,
+    });
+    await ready.promise;
+    expect(received).toEqual([]);
+    const shift = vi.spyOn(Array.prototype, "shift");
+    try {
+      client.startReceiving();
+      await delivered.promise;
+      const shifts = shift.mock.results.filter(result => Buffer.isBuffer(result.value)).length;
+      expect(received).toEqual(ids);
+      expect(shifts).toBe(0);
+    } finally {
+      shift.mockRestore();
+      client.close();
+    }
+  });
+
   it("carries attachment bytes in the binary blob frame instead of JSON", async () => {
     const instanceLabel = vi.fn(() => "must not resolve for ordinary blob chunks");
     const transfers: Array<{ direction: "sent" | "received"; dataByteCount: number; byteCount: number }> = [];
@@ -1381,6 +1438,7 @@ describe("federation transport", () => {
     ) as { kind: string };
     expect(accepted.kind).toBe("auth.accepted");
     await connected;
+    expect(server.activeConnectionCount()).toBe(1);
     expect(server.activeConnections()).toEqual([{
       peerId: "client_one",
       direction: "incoming",
@@ -1397,6 +1455,7 @@ describe("federation transport", () => {
 
     await socketClosed;
     await disconnected;
+    expect(server.activeConnectionCount()).toBe(0);
     expect(server.activeConnections()).toEqual([]);
     expect(server.closePeer("client_one")).toBe(false);
     expect(store.listAudit({ peerId: "client_one" })[0]).toMatchObject({

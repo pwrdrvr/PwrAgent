@@ -26,7 +26,7 @@ export async function withAntigravityUsageReservation<T>(
       db.exec(`CREATE TABLE IF NOT EXISTS usage_reservation (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1), next_at INTEGER NOT NULL
       )`);
-      if (isSqliteWriteMetricsEnabled()) attachSqliteWriteMetrics({ db, dbPath: path });
+      attachSqliteWriteMetrics({ db, dbPath: path, budgets: isSqliteWriteMetricsEnabled() });
       previousDeadline = (db.prepare("SELECT next_at FROM usage_reservation").pluck().get() as number | undefined) ?? 0;
       if (now() < previousDeadline || !admit()) return undefined;
       const write = db.prepare(`INSERT INTO usage_reservation VALUES (1, ?)

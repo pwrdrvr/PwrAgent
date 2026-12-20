@@ -1,3 +1,4 @@
+import { ThreadTurnQueueDispatchDeferred } from "@pwragent/owner-core/thread-turn-queue";
 import { getOwnerHostServices } from "../owner-host";
 import { describe, expect, it, vi } from "vitest";
 import type { AcpJsonRpcTransport } from "../acp/acp-client";
@@ -158,6 +159,18 @@ describe("ACP ephemeral prompt", () => {
     const agent = new ScriptedAgent();
     await expect(runAcpEphemeralPrompt(agent, { ...request, allowPrompt: () => false })).rejects.toThrow();
     expect(agent.methods()).not.toContain("session/prompt");
+  });
+
+  it.each(["before", "after"])("preserves quota evidence only before submission (%s)", async phase => {
+    const hold = new ThreadTurnQueueDispatchDeferred(60_000);
+    const agent = new ScriptedAgent({ "session/prompt": () => { throw hold; } });
+    const result = runAcpEphemeralPrompt(agent, { ...request, allowPrompt: () => {
+      if (phase === "before") throw hold;
+      return true;
+    } });
+    if (phase === "before") await expect(result).rejects.toBe(hold);
+    else await expect(result).rejects.toMatchObject({ failure: "protocol" });
+    expect(agent.methods().includes("session/prompt")).toBe(phase === "after");
   });
 
   it("refuses every permission and client request the agent makes", async () => {

@@ -14,7 +14,7 @@ export async function observeWorkflowCondition(
   canonical: (url: string) => string,
   workspace: () => Promise<FactoryContinuationWorktreeHead | undefined>,
 ): Promise<WorkflowObservation> {
-  if (node.when === "timer") throw new Error("Unexpected timer");
+  if (node.when === "timer" || node.when === "event") throw new Error("Unexpected workflow wait");
   const condition: ThreadDependencyCondition = {
     backend: actor.backend, threadId: actor.threadId,
     when: node.when === "ci_failed" ? "ci_passed" : node.when,

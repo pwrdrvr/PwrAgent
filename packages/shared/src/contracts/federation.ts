@@ -672,6 +672,21 @@ export type FederationPeerSummary = {
    */
   transfer?: FederationTransferStats;
   /**
+   * Active direct transport protocol observed by this instance (`pwf3` or
+   * `legacy`). Attached only on health/diagnostics reads, never gossiped.
+   */
+  transportProtocol?: "pwf3" | "legacy";
+  /**
+   * Negotiated PWF3 core feature names (e.g. `["zstd", "native"]`) on an
+   * active direct PWF3 session. Attached only on health reads, never gossiped.
+   */
+  pwf3Features?: string[];
+  /**
+   * Negotiated PWF3 profile versions (e.g. `{ navigation: 1, threads_core: 2 }`)
+   * on an active direct PWF3 session. Attached only on health reads, never gossiped.
+   */
+  pwf3Profiles?: Record<string, number>;
+  /**
    * The role this peer assigns the local instance, as it last reported over
    * its direct connection. Attached only on health reads; absent when the
    * peer has not said (older software, or never directly connected).
@@ -833,6 +848,10 @@ export type FederationActiveConnection = {
   via?: FederationConnectionVia;
   /** The client address Cloudflare reported for a tunnelled connection. Display only; never trusted. */
   reportedClientAddress?: string;
+  /** Active transport protocol for this connection when known (`pwf3` or `legacy`). */
+  protocol?: "pwf3" | "legacy";
+  /** Negotiated PWF3 core features on this connection when `protocol === "pwf3"`. */
+  pwf3Features?: string[];
 };
 
 export type FederationHealthStatus = {

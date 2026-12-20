@@ -742,3 +742,86 @@ function transferKey(
 ): string {
   return `${sourceInstanceId}\u0000${transferId}`;
 }
+
+// Stage under exactly the same local-file policy as the standalone bridge.
+// The native command carries only text and owner-committed references.
+export async function prepareDesktopTurnInput(
+  input: readonly AppServerTurnInputItem[],
+  privateStorageRoots: readonly string[],
+  signal: AbortSignal,
+) {
+  const text: string[] = [];
+  const files = [];
+  if (input.filter(item => item.type !== "text").length > 8) throw new Error("Attach at most eight files.");
+  let remaining = MAX_TURN_INPUT_ATTACHMENT_BYTES;
+  for (const item of input) {
+    signal.throwIfAborted();
+    if (item.type === "text") {
+      text.push(item.text);
+      continue;
+    }
+    const staged = await stageTransferableInput(item, { privateStorageRoots });
+    if (!staged) throw new Error("This turn input cannot be represented by PWF3.");
+    const file = staged.type === "localFile" && staged.mimeType === THREAD_FILE_MIME
+      ? staged : await normalizeFederationImageFile(staged, true);
+    const info = await stat(file.path);
+    if (!info.isFile() || info.size > remaining) throw new Error("Invalid or oversized turn attachment.");
+    const name = sanitizeTurnAttachmentName(file.name, path.basename(file.path));
+    const bytes = await readFile(file.path, { signal });
+    if ((remaining -= bytes.length) < 0) throw new Error("Turn attachments exceed 128 MiB.");
+    if (file.type === "localFile" && file.mimeType === THREAD_FILE_MIME) {
+      files.push({ purpose: "threadFile" as const, name, bytes, mediaType: THREAD_FILE_MIME });
+    } else {
+      const mediaType = file.type === "localFile" ? file.mimeType ?? "application/octet-stream"
+        : bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")) ? "image/png"
+        : bytes[0] === 0xff && bytes[1] === 0xd8 ? "image/jpeg"
+        : bytes.toString("ascii", 0, 3) === "GIF" ? "image/gif"
+        : bytes.toString("ascii", 8, 12) === "WEBP" ? "image/webp" : undefined;
+      if (!mediaType) throw new Error("Unsupported turn image.");
+      files.push({ purpose: "turnInput" as const, name, bytes, mediaType });
+    }
+  }
+  const batch = files.map(({ bytes, ...file }) => ({
+    bytes, meta: { ...file, length: BigInt(bytes.length), digest: createHash("sha256").update(bytes).digest() },
+  }));
+  return {
+    input: text.join("\n"),
+    fingerprints: batch.map(({ meta }) => [meta.purpose, meta.name, meta.mediaType, meta.digest.toString("hex")]),
+    async upload(rpc: Pick<import("./pwf3-resource-rpc").ResourceRpc, "prepare" | "upload" | "commit" | "status" | "releaseUpload">,
+      owner: string, thread: import("@pwragent/shared/contracts/pwf3-registry").ThreadKey | string) {
+      const refs = [];
+      try {
+        // Keep every reservation abortable until the final upload succeeds.
+        for (const { bytes, meta } of batch) {
+          const { ref } = await rpc.prepare(owner, {
+            ...meta, target: typeof thread === "string" ? { kind: "project", projectKey: thread } : { kind: "thread", thread },
+            direction: "upload", requestedLifetime: 600000n,
+          }, signal);
+          refs.push(ref);
+          if (ref.name !== meta.name || ref.mediaType !== meta.mediaType) throw new Error("Attachment identity changed.");
+          await rpc.upload(ref, bytes, 0, signal);
+        }
+        for (const ref of refs) {
+          const saved = await rpc.commit(ref, signal).catch(async error => {
+            // A response can disappear after the owner has verified this
+            // exact reference. Never repeat a commit on ambiguous delivery.
+            signal.throwIfAborted();
+            const status = await rpc.status(ref, signal).catch(() => undefined);
+            if (status?.state !== "committed" || status.verifiedOffset !== ref.length) throw error;
+            return ref;
+          });
+          if (saved.transferId !== ref.transferId || saved.owner !== ref.owner || saved.purpose !== ref.purpose
+            || saved.length !== ref.length || saved.name !== ref.name || saved.mediaType !== ref.mediaType
+            || saved.lifetime !== ref.lifetime || !Buffer.from(saved.digest).equals(ref.digest)) {
+            throw new Error("Attachment verification failed.");
+          }
+        }
+        return refs;
+      } catch (error) {
+        const cleanup = AbortSignal.timeout(5000);
+        await Promise.allSettled(refs.map(ref => rpc.releaseUpload(ref, cleanup)));
+        throw error;
+      }
+    },
+  };
+}

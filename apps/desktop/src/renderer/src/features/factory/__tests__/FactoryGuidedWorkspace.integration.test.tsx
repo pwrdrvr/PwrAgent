@@ -12,7 +12,7 @@ import { FACTORY_HEALTH_THRESHOLDS_MS } from "@pwragent/shared/factory-guided-se
 import type { FactoryProjectOption, FactoryProjectProjection } from "@pwragent/shared/factory-projection";
 import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
 import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
-import { useFactoryActionReceipts } from "../FactoryActionReceipt";
+import { FactoryActionReceipt, useFactoryActionReceipts } from "../FactoryActionReceipt";
 import { useFactoryReadHealth } from "../FactoryStallRecovery";
 import { FactoryWindow } from "../FactoryWindow";
 import { readFactorySetupLocalState } from "../factory-guided-setup-storage";
@@ -332,6 +332,187 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
       result.current.dismiss(result.current.receipts[0]!.id);
     });
     expect(result.current.receipts).toHaveLength(0);
+  });
+
+  it("retains local delivery actions when PR Late resolves to a local-only workflow", async () => {
+    const item = makeLocalPrePrItem({ workflowId: "pr-late", prMode: "local" });
+    item.disposition.nextStep = {
+      status: "current", phase: "pre_pr", step: { kind: "verify", id: "verify", label: "Verify", gate: "auto" },
+    };
+    item.plan = [item.disposition.nextStep];
+    const advanceFactoryLocalStep = vi.fn(async () => ({ ok: true }));
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [LOCAL_PROJECT]),
+      readFactoryProject: vi.fn(async () => makeEmptyProjection(LOCAL_PROJECT.key)),
+      readFactoryLocalItems: vi.fn(async () => [item]),
+      advanceFactoryLocalStep,
+      openFactoryThread: vi.fn(async () => undefined),
+      readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+      onAgentEvent: vi.fn(() => () => undefined),
+    });
+    render(<FactoryWindow />);
+    fireEvent.click(await screen.findByRole("button", { name: "Run Verify" }));
+    await waitFor(() => expect(advanceFactoryLocalStep).toHaveBeenCalledWith(expect.objectContaining({ stepId: "verify" })));
+  });
+
+  async function approveReadyPr(
+    currentHead: () => string,
+    advanceFactoryLocalStep: () => Promise<unknown>,
+    projection: () => FactoryProjectProjection = () => makeEmptyProjection(LOCAL_PROJECT.key),
+    change?: (item: FactoryLocalItem) => void,
+    button = /Approve ready PR at aaaaaaaaaa/,
+  ) {
+    const makeReadyItem = (headOid: string) => {
+      const approved = { headOid, baseOid: "b".repeat(40), policyKey: "f".repeat(64) };
+      const item = makeLocalPrePrItem({
+        workflowId: "pr-late", prMode: "late", headOid, policyKey: approved.policyKey, worktreePath: "/fixture/worktree",
+      });
+      item.git.baseTipCommit = approved.baseOid;
+      item.run = {
+        backend: item.backend, threadId: item.threadId, workflowId: item.workflowId, resumedGates: [], updatedAt: NOW,
+        done: [
+          { ...approved, stepId: "review", reviewedHeadOid: headOid, at: NOW },
+          { ...approved, stepId: "verify", at: NOW, verification: {
+            commands: [{ command: "lint", exitCode: 0, outputDigest: "digest" }], signature: "sig", claimId: "claim",
+          } },
+        ],
+      };
+      item.disposition.nextStep!.step.id = "open_pr";
+      item.plan = [item.disposition.nextStep!];
+      change?.(item);
+      return item;
+    };
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [LOCAL_PROJECT]),
+      readFactoryProject: vi.fn(async () => projection()),
+      readFactoryLocalItems: vi.fn(async () => [makeReadyItem(currentHead())]),
+      advanceFactoryLocalStep,
+      openFactoryThread: vi.fn(async () => undefined),
+      readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+      onAgentEvent: vi.fn(() => () => undefined),
+    });
+    render(<FactoryWindow />);
+    const confirm = await screen.findByRole("button", { name: button });
+    await act(async () => { fireEvent.click(confirm); });
+  }
+
+  it.each([
+    { stepId: "verify", paused: false, button: /Retry Verify/ },
+    { stepId: "verify", paused: true, button: /Continue to Open PR/ },
+    { stepId: "open_pr", paused: false, button: /Retry Open PR/ },
+  ] as const)("sends only displayed consent for $stepId, paused=$paused", async ({ stepId, paused, button }) => {
+    const approval = { headOid: "a".repeat(40), baseOid: "b".repeat(40), policyKey: "f".repeat(64) };
+    const advance = vi.fn(async () => ({ ok: true, action: "continued" }));
+    await approveReadyPr(() => approval.headOid, advance, undefined, (item) => {
+      if (paused) {
+        item.disposition.pausedAfter = {
+          status: "done", phase: "pre_pr", step: { id: stepId, kind: "verify", gate: "pause", label: "Verify" },
+        };
+        item.plan = [item.disposition.pausedAfter, ...item.plan];
+      } else {
+        const failed = { stepId, ...approval, reason: "Transient error", at: NOW };
+        item.run!.failed = failed;
+        if (stepId === "verify") item.run!.done = item.run!.done.filter((step) => step.stepId !== "verify");
+        item.disposition.nextStep = {
+          status: "blocked", phase: "pre_pr", blockedReason: failed.reason,
+          step: { id: stepId, kind: stepId, gate: "auto", label: stepId === "verify" ? "Verify" : "Open PR" },
+        };
+        item.plan = [item.disposition.nextStep];
+      }
+    }, button);
+    expect(advance).toHaveBeenCalledOnce();
+    expect(advance).toHaveBeenCalledWith(expect.objectContaining({
+      stepId, approval, override: paused ? "continue_gate" : undefined, draft: undefined,
+    }));
+    await screen.findByTestId("factory-receipt-card");
+  });
+
+  it.each(["opening_pr", "opened_pr"])("reflects %s without inventing a PR number", async (action) => {
+    await approveReadyPr(() => "a".repeat(40), async () => ({ ok: true, action }));
+    const card = await screen.findByTestId("factory-receipt-card");
+    if (action === "opening_pr") {
+      expect(card).toHaveAttribute("data-state", "accepted");
+      expect(card).toHaveTextContent(/Waiting for publication/);
+    } else {
+      expect(card).toHaveAttribute("data-state", "materialized");
+      expect(card).toHaveTextContent("PR opened");
+    }
+  });
+
+  it("opens the confirmed PR receipt at the matching projected pull request", async () => {
+    let published = false;
+    const prUrl = "https://github.com/acme/app/pull/88";
+    const headOid = "a".repeat(40);
+    await approveReadyPr(() => headOid, async () => {
+      published = true;
+      return { ok: true, action: "opened_pr", prNumber: 88, prUrl };
+    }, () => ({
+      ...makeEmptyProjection(LOCAL_PROJECT.key),
+      pullRequests: published ? [{
+        number: 88, title: "Reviewed publication", url: prUrl, lifecycle: "open", draft: false, firstParty: true,
+        revision: { headOid, baseOid: "b".repeat(40) },
+        activity: { checks: "passed", review: "approved", updatedAt: NOW },
+        localState: { threads: [], agentRunning: false, snoozed: false, settled: false, mergeable: "mergeable" },
+      }] : [],
+    }));
+    const card = await screen.findByTestId("factory-receipt-card");
+    await waitFor(() => expect(card).toHaveAttribute("data-state", "materialized"));
+    fireEvent.click(within(card).getByRole("button", { name: "Go to PR #88 opened" }));
+    expect(await screen.findByTestId("factory-decision-drawer")).toHaveTextContent("Reviewed publication");
+  });
+
+  it("requires fresh consent at the new head after an uncertain publication", async () => {
+    const advanceFactoryLocalStep = vi.fn(async () => { throw new Error("Connection lost"); });
+    let head = "a".repeat(40);
+    await approveReadyPr(() => head, advanceFactoryLocalStep);
+    const pane = await screen.findByTestId("factory-receipt-pane");
+    expect(advanceFactoryLocalStep).toHaveBeenCalledWith(expect.objectContaining({
+      approval: { headOid: head, baseOid: "b".repeat(40), policyKey: "f".repeat(64) },
+    }));
+    head = "d".repeat(40);
+    const inspect = await within(pane).findByRole("button", { name: "Review evidence" });
+    await act(async () => { fireEvent.click(inspect); });
+    const newApproval = await screen.findByRole("button", { name: /Approve ready PR at dddddddddd/ });
+    expect(advanceFactoryLocalStep).toHaveBeenCalledTimes(1);
+    await act(async () => { fireEvent.click(newApproval); });
+    await screen.findByTestId("factory-receipt-pane");
+    expect(advanceFactoryLocalStep).toHaveBeenCalledTimes(2);
+    expect(advanceFactoryLocalStep).toHaveBeenLastCalledWith(expect.objectContaining({
+      approval: { headOid: head, baseOid: "b".repeat(40), policyKey: "f".repeat(64) },
+    }));
+  });
+
+  it("routes timed-out approvals to evidence and never runs the old or a replacement handler", () => {
+    window.sessionStorage.clear();
+    vi.useFakeTimers();
+    const { result } = renderHook(() => useFactoryActionReceipts());
+    const actionKey = "workflow-approval:thread:open_pr";
+    const replay = vi.fn();
+    act(() => {
+      result.current.begin({ actionKey, itemId: "thread", verb: "Open PR", itemTitle: "Branch", retryPolicy: "review_evidence" });
+      result.current.registerRetryHandler(actionKey, replay);
+    });
+    act(() => { vi.advanceTimersByTime(FACTORY_HEALTH_THRESHOLDS_MS.receiptAckTimeoutMs + 2_500); });
+    const receipt = result.current.receipts[0]!;
+    expect(receipt.state).toBe("failed");
+    act(() => { result.current.retryAndExecute(receipt.id); });
+    const replacement = vi.fn();
+    result.current.registerRetryHandler(actionKey, replacement);
+    act(() => { result.current.retryAndExecute(receipt.id); });
+    expect(replay).not.toHaveBeenCalled();
+    expect(replacement).not.toHaveBeenCalled();
+    expect(receipt.failure?.createdNothing).toBe(false);
+    expect(result.current.receipts).toHaveLength(1);
+    const restored = renderHook(() => useFactoryActionReceipts());
+    expect(restored.result.current.receipts[0]?.retryPolicy).toBe("review_evidence");
+    expect(restored.result.current.retry(receipt.id)).toBeUndefined();
+    const refresh = vi.fn();
+    const inspect = vi.fn();
+    render(<FactoryActionReceipt receipt={receipt} variant="pane" onRefresh={refresh} onGoToResult={inspect} />);
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Review evidence" }));
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(inspect).toHaveBeenCalledWith("thread", receipt);
   });
 
   it("awaits Go-live backend commands before materializing, surfaces failures honestly, and omits invalid projectKey itemId", async () => {

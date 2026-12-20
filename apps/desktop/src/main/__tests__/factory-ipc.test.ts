@@ -55,12 +55,13 @@ function invoke(channel: string, event: Invoke, data?: unknown) {
   return mocks.handlers.get(channel)!(event, data);
 }
 
+const historyRead = vi.fn();
 const read = vi.fn();
 const list = vi.fn();
 const reference = "pwragent://thread/fixture-review?backend=codex&messageId=review-proof";
 
 beforeEach(() => {
-  registerFactoryIpcHandlers({ readFactoryProject: read, listFactoryProjects: list });
+  registerFactoryIpcHandlers({ readFactoryProject: read, listFactoryProjects: list, readFactoryStageHistory: historyRead });
 });
 
 afterEach(() => {
@@ -95,6 +96,25 @@ it("limits reads, enumeration and window creation to their authorized top-level 
     expect(() => invoke(FACTORY_PROJECTS_CHANNEL, denied)).toThrow("Factory window");
   }
   expect(list).toHaveBeenCalledOnce();
+});
+
+it("reads retained stage evidence only for an exact local Factory thread", async () => {
+  const factory = windowFrame(WINDOW_KIND_FACTORY);
+  const channel = "factory:readStageHistory";
+  const receipt = { workflowId: "pr-late", updatedAt: 123 };
+  historyRead.mockResolvedValue(receipt);
+  for (const invalid of ["bad", reference + "&profile=other", reference + "&instanceId=pwr_00000000-0000-4000-a000-000000000042"]) {
+    expect(() => invoke(channel, factory, invalid)).toThrow("local thread");
+  }
+  for (const denied of [windowFrame(WINDOW_KIND_FACTORY, true), { ...factory, senderFrame: {} }]) {
+    expect(() => invoke(channel, denied, reference)).toThrow("Factory window");
+  }
+  expect(historyRead).not.toHaveBeenCalled();
+  await expect(invoke(channel, factory, reference)).resolves.toEqual(receipt);
+  const self = "pwr_00000000-0000-4000-a000-000000000042";
+  mocks.localInstanceId.mockReturnValue(self);
+  await expect(invoke(channel, factory, reference + "&instanceId=" + self)).resolves.toEqual(receipt);
+  expect(historyRead.mock.calls).toEqual([["codex", "fixture-review"], ["codex", "fixture-review"]]);
 });
 
 it("routes local and federated anchored thread links from the Factory top frame, without a fallback window", () => {

@@ -16,7 +16,9 @@ vi.mock("electron", () => ({
   },
 }));
 vi.mock("../federation/federation-runtime", () => ({}));
-vi.mock("../settings/desktop-settings-singleton", () => ({}));
+vi.mock("../settings/desktop-settings-singleton", () => ({
+  getDesktopSettingsService: () => ({ readFederationConfig: () => ({ cloudflareGatewayEnabled: true }) }),
+}));
 vi.mock("../federation/connect-service", () => ({
   getManagedConnect: () => ({ run: ipc.run, status: { linked: true, state: "failed" } }),
 }));
@@ -85,4 +87,40 @@ it("reads the saved values and retries the linked phone gateway once", async () 
   const result = await invoke({ action: "connect-repair" });
   expect(ipc.run).toHaveBeenCalledExactlyOnceWith({ action: "connect-retry" });
   expect(result).not.toHaveProperty("connectRepair");
+});
+
+it("repairs a disconnected saved gateway with browser authorization and checks Connect after the audit", async () => {
+  let connected = false;
+  let repaired = false;
+  vi.spyOn(CloudflareSetupService.prototype, "status").mockImplementation(async () =>
+    status({ connected, accessVerification: repaired ? { missing: [] } : missing }));
+  ipc.authorize.mockResolvedValue("synthetic-grant");
+  const attach = vi.spyOn(CloudflareSetupService.prototype, "connect").mockImplementation(async () => {
+    connected = true;
+  });
+  vi.spyOn(CloudflareSetupService.prototype, "audit").mockImplementation(async () => {
+    expect(connected).toBe(true);
+    repaired = true;
+    return [];
+  });
+  registerCloudflareSetupIpc();
+  const result = await invoke({ action: "connect-repair" });
+  expect(ipc.authorize).toHaveBeenCalledOnce();
+  expect(attach).toHaveBeenCalledExactlyOnceWith("synthetic-grant", "", "", "oauth", expect.any(AbortSignal));
+  expect(repaired).toBe(true);
+  expect(ipc.run).toHaveBeenCalledExactlyOnceWith({ action: "connect-retry" });
+  expect(result).not.toHaveProperty("connectRepair");
+});
+
+it("does not link or restart Connect when repair recovered the metadata but gateway checks still fail", async () => {
+  vi.spyOn(CloudflareSetupService.prototype, "status")
+    .mockResolvedValueOnce(status({ accessVerification: missing }))
+    .mockResolvedValue(status({ accessVerification: { missing: [] } }));
+  vi.spyOn(CloudflareSetupService.prototype, "audit").mockResolvedValue([]);
+  vi.spyOn(CloudflareSetupService.prototype, "requirePhonePairingAllowed").mockImplementation(() => {
+    throw new Error("Gateway checks failed.");
+  });
+  registerCloudflareSetupIpc();
+  await expect(invoke({ action: "connect-repair" })).rejects.toThrow("Gateway checks failed.");
+  expect(ipc.run).not.toHaveBeenCalled();
 });

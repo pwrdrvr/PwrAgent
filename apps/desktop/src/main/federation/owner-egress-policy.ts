@@ -30,7 +30,7 @@ export function installOwnerEgressPolicy(
     if (envelope.sourceInstanceId !== instanceId) return;
     try { assertFederationEgress(role, envelope); }
     catch (error) {
-      audit({ peerId: instanceId, method: "method" in envelope ? envelope.method : envelope.kind, role, createdAt: Date.now() });
+      audit({ peerId: instanceId, method: "method" in envelope ? envelope.method : envelope.kind, role, reason: "capability_denied", createdAt: Date.now() });
       throw error;
     }
   };

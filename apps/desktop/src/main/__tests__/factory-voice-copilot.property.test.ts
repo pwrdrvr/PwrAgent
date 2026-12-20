@@ -1,3 +1,4 @@
+import { mergeEvidence } from "./helpers/factory-merge-evidence";
 import { EventEmitter } from "node:events";
 import type { WebContents } from "electron";
 import fc from "fast-check";
@@ -709,10 +710,9 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
           reviewDecision: undefined as "approved" | "changes_requested" | "review_required" | undefined,
           independentReviewCoversHead: false,
           openReviewBlockers: 0,
-          changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+          ...mergeEvidence(HEAD_B, BASE_SHA),
           assessmentImpact: "limited" as "limited" | "disruptive" | "severe" | "unknown",
           riskBand: "low" as const,
-          filledHumanSeats: 0,
         };
 
         const mergeCalls: string[] = [];
@@ -776,7 +776,7 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
               checksState: step.ci,
               independentReviewCoversHead: step.coversHead,
               openReviewBlockers: step.openBlockers,
-              changedFiles: step.alwaysHuman ? ["AGENTS.md"] : ["apps/desktop/src/main/factory/voice.ts"],
+              changedFiles: step.alwaysHuman ? ["AGENTS.md"] : ["docs/example.md"],
               assessmentImpact: step.severe ? "severe" : "limited",
             };
             await coordinator.observePrEvent({ prNumber: 42 });
@@ -831,10 +831,9 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
       mergeableState: "clean" as const,
       independentReviewCoversHead: true,
       openReviewBlockers: 0,
-      changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+      ...mergeEvidence(HEAD_B, BASE_SHA),
       assessmentImpact: "limited" as const,
       riskBand: "low" as const,
-      filledHumanSeats: 0,
     };
     const clearGuards = { handsOff: false, mergeHeld: false, forgeAutomationPaused: false };
 
@@ -889,10 +888,9 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
       mergeableState: "clean" as const,
       independentReviewCoversHead: false,
       openReviewBlockers: 0,
-      changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+      ...mergeEvidence(HEAD_B, BASE_SHA),
       assessmentImpact: "limited" as const,
       riskBand: "low" as const,
-      filledHumanSeats: 0,
     };
     const merged: string[] = [];
     const build = () => createFactoryConditionalMergeCoordinator(engine, {
@@ -973,10 +971,9 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
             mergeableState: "clean" as const,
             independentReviewCoversHead: true,
             openReviewBlockers: 0,
-            changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+            ...mergeEvidence(HEAD_B, BASE_SHA),
             assessmentImpact: "limited" as const,
             riskBand: "low" as const,
-            filledHumanSeats: 0,
           };
         }
         return {
@@ -988,10 +985,9 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
           mergeableState: "clean" as const,
           independentReviewCoversHead: true,
           openReviewBlockers: 0,
-          changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+          ...mergeEvidence(HEAD_B, BASE_SHA),
           assessmentImpact: "limited" as const,
           riskBand: "low" as const,
-          filledHumanSeats: 0,
         };
       },
       mergePullRequest: async ({ headOid }) => {
@@ -1071,10 +1067,9 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
         mergeableState: "clean",
         independentReviewCoversHead: true,
         openReviewBlockers: 0,
-        changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+        ...mergeEvidence(HEAD_B, BASE_SHA),
         assessmentImpact: "limited",
         riskBand: "low",
-        filledHumanSeats: 0,
       },
       policy,
       guards: { handsOff: false, mergeHeld: false, forgeAutomationPaused: false },
@@ -1168,10 +1163,9 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
         mergeableState: "clean",
         independentReviewCoversHead: true,
         openReviewBlockers: 0,
-        changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+        ...mergeEvidence(HEAD_B, BASE_SHA),
         assessmentImpact: "limited",
         riskBand: "low",
-        filledHumanSeats: 0,
       }),
       mergePullRequest: async ({ headOid }) => {
         merged.push(headOid);
@@ -1211,21 +1205,39 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
 });
 
 describe("assess_factory_pr invokes registered factory_pr_review_v1 model", () => {
-  it("builds verified evidence packet and invokes factory_pr_review_v1; refuses when no decision provider is ready", async () => {
+  it.each(["independent", "published", "base moved", "missing files"])("checks revision and evidence contracts (%s)", async (source) => {
     const invokeFactoryAssessment = vi.fn(async () => ({
-      answers: {
-        impact: "limited",
-        regression_risk: "low",
-        evidence_coverage: "strong",
-        verification_confidence: "high",
-        summary: "Scoped voice integration with full tests.",
-      },
+      name: "factory_pr_review_v1", version: 1, provider: "openai", model: "gpt-6-luna",
+      answers: [
+        { name: "impact", type: "choice", choice: "limited", confidence: 1 },
+        { name: "regression_risk", type: "choice", choice: "low", confidence: 1 },
+        { name: "evidence_coverage", type: "score", score: 3, confidence: 1 },
+      ],
     }));
 
+    const path = "apps/desktop/src/main/factory/voice.ts";
     let hasProvider = false;
+    const projection = makeProjection({ prNumber: 42, headSha: HEAD_A, baseSha: BASE_SHA });
+    if (source === "missing files") delete projection.selected;
     const handler = createFactoryAgentToolsHandler({
       listProjects: async () => [SAMPLE_PROJECT],
-      readProject: async () => makeProjection({ prNumber: 42, headSha: HEAD_A, baseSha: BASE_SHA }),
+      readProject: async () => projection,
+      listAutopilotRuns: () => source === "independent" || source === "missing files" ? [] : [{
+        prNumber: 42, review: { settled: false }, conditionalMergeGate: {
+          publication: true, reviewedHeadOid: HEAD_A, publishedBaseOid: source === "published" ? BASE_SHA : HEAD_B,
+        },
+      } as FactoryRun],
+      readLivePrSnapshot: async () => source === "missing files" ? Promise.reject(new Error("offline")) : ({
+        title: "Refactor voice routing (#42)", lifecycle: "open", draft: false, headOid: HEAD_A, baseOid: BASE_SHA,
+        mergeableState: "clean", checksPassedAtHead: true, humanApprovals: [], reviewComments: [],
+        changedFiles: [path], fileCount: 1, additions: 1, deletions: 1,
+        patchFiles: [{ path, status: "modified", additions: 1, deletions: 1, patch: "@@ -1 +1 @@\n-old\n+new" }],
+      }),
+      readThreadReviewsForPr: () => source !== "independent" ? [] : [{
+        id: "voice-review", title: "Independent review", sourceKey: "review:voice", threadId: "voice-reviewer",
+        backend: "codex", status: "handled", items: [], createdAt: 1, updatedAt: 2,
+        context: { workspacePath: "/example/aster", headCommit: HEAD_A },
+      }],
       readFocus: () => ({
         focus: { view: "factory", factory: { mode: "board", repository: REPO, focusedPr: { number: 42, headSha: HEAD_A } } },
         receivedAt: Date.now(),
@@ -1234,19 +1246,34 @@ describe("assess_factory_pr invokes registered factory_pr_review_v1 model", () =
       readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true }),
       readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
       resolveDecisionAuthority: async () => hasProvider
-        ? { provider: "openai", model: "gpt-4o-mini", prepareDispatch: async () => () => {} }
+        ? { provider: "openai", model: "gpt-6-luna", prepareDispatch: async () => () => {} }
         : undefined,
       invokeFactoryAssessment,
       dispatchFollowUp: async () => ({ mode: "local_thread", threadRef: "pwragent://thread/t?backend=codex", backend: "codex", threadId: "t" }),
       mergePullRequest: async () => ({ merged: true, summary: "merged" }),
     });
 
+    if (source === "missing files" || source === "base moved") {
+      hasProvider = true;
+      const result = await handler({
+        operation: source === "missing files" ? "read_factory_pr_evidence" : "assess_factory_pr",
+        context: { caller: { backend: "codex", threadId: "voice-manager" } },
+        args: { prNumber: 42 },
+      });
+      expect(result).toMatchObject({ ok: true, data: source === "missing files"
+        ? { change: { files: [], changedFiles: 0, truncated: true } }
+        : { held: true, riskAssessment: { status: "hold" } } });
+      expect(invokeFactoryAssessment).not.toHaveBeenCalled();
+      return;
+    }
     const unavailable = await handler({
       operation: "assess_factory_pr",
       context: { caller: { backend: "codex", threadId: "voice-manager" } },
       args: { prNumber: 42 },
     });
-    expect(unavailable).toMatchObject({ ok: false, error: { code: "provider_unavailable" } });
+    expect(unavailable).toMatchObject({
+      ok: true, data: { held: true, riskAssessment: { status: "hold", reason: expect.stringContaining("decision model") } },
+    });
     expect(invokeFactoryAssessment).not.toHaveBeenCalled();
 
     hasProvider = true;
@@ -1259,7 +1286,7 @@ describe("assess_factory_pr invokes registered factory_pr_review_v1 model", () =
     expect(invokeFactoryAssessment).toHaveBeenCalledTimes(1);
     expect(invokeFactoryAssessment).toHaveBeenCalledWith(
       { backend: "codex", threadId: "voice-manager" },
-      expect.objectContaining({ provider: "openai", model: "gpt-4o-mini" }),
+      expect.objectContaining({ provider: "openai", model: "gpt-6-luna" }),
       expect.objectContaining({
         pullRequest: `https://github.com/${REPO}/pull/42`,
         headSha: HEAD_A,
@@ -1269,6 +1296,8 @@ describe("assess_factory_pr invokes registered factory_pr_review_v1 model", () =
     if (assessed.ok) {
       expect(assessed.data).toMatchObject({
         preset: "factory_pr_review_v1",
+        landingRisk: { bandRange: ["low", "low"] },
+        riskAssessment: { status: "assessed", band: "medium", headOid: HEAD_A, baseOid: BASE_SHA },
         prNumber: 42,
         headSha: HEAD_A,
         baseSha: BASE_SHA,

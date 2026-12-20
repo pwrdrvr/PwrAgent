@@ -1,7 +1,8 @@
+import { workflowEventCatalog } from "@pwragent/shared/workflow-event-catalog";
 import { factoryAgent, factorySelectionSchema, parseFactorySelection } from "@pwragent/shared/turn-routing";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import {
-  workflowObject, type WorkflowData,
+  workflowObject, workflowRetryTools, type WorkflowData,
 } from "@pwragent/shared/workflow-graph";
 import {
   agentToolFailure, agentToolSuccess, type AgentToolCallContext, type AgentToolDefinition,
@@ -12,9 +13,33 @@ const slug = { type: "string", pattern: "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$" };
 const version = { type: "integer", minimum: 1 };
 const runId = { type: "string", pattern: "^[a-f0-9-]{36}$" };
 const data = { type: "object", additionalProperties: true };
+const eventName = { type: "string", enum: workflowEventCatalog.map(item => item.name) };
+const strings = { type: "object", maxProperties: 32, additionalProperties: { type: "string" } };
+const trigger = {
+  ...data, required: ["kind", "enabled", "input"],
+  properties: {
+    kind: { type: "string", enum: ["turn_completed", "inbound_message", "event"] },
+    enabled: { type: "boolean" }, input: data, cooldownMs: { type: "integer", minimum: 0, maximum: 604800000 },
+    filter: { type: "object", additionalProperties: false, properties: {
+      body: { ...data, description: "JSON dot paths to exact scalars or lists of accepted scalars." },
+      headers: { ...data, description: "Signed header names to exact strings or lists of accepted strings." },
+    } },
+    eventName, headers: strings, mapping: { type: "object", additionalProperties: { type: "string" } },
+    schema: { type: "object", maxProperties: 32,
+      additionalProperties: { type: "string", enum: ["string", "number", "boolean", "array", "object"] } },
+    match: { type: "object", additionalProperties: false, properties: {
+      repo: { type: "string" }, label: { type: "string" }, assignee: { type: "string" }, project: { type: "string" },
+      status: { type: "string" }, appId: { type: "string" }, model: { type: "string" },
+      changed: { type: "array", maxItems: 32, items: { type: "string" } }, where: data,
+    } },
+  },
+};
 const node = {
   ...data, required: ["id", "type", "timeoutMs"],
-  description: "script, tool, decision, match, foreach, wait, approval, sub_workflow or agent_turn. For agent_turn use a literal prompt or template with optional vars, costUsd and a selection (worker, role or unassigned and concrete model, profile or ordered group). Legacy target.agent and inline model fields cannot be combined with selection. Use routing_rule_test to preview. Set waitForCompletion:false to return a taskId. Use $setup.key, $input.key, $nodes.id.key and $item in args. Declare node.alias and use $aliases.name.key or typed $aliases.name.key:number in args or vars. agent_turn.setupBindings {template:'promptKey',selector:'selectorKey'} can override template and selector from required or defaulted setup fields with prompt and selector formats. agent_turn.answerSchema maps required answer keys to string/boolean/number/object/array. Read $aliases.name.answer.key. Only reference $aliases.name.taskId when workflow_setup reports availability.tasks. Optional script pin {revision,scope?,version?,sourceHash?} uses script_get SHA-256 revision. Check workflow_setup availability first. Inspect a starter with workflow_get.",
+  description: "script, tool, decision, match, foreach, wait, approval, sub_workflow or agent_turn. For agent_turn use a literal prompt or template with optional vars, costUsd and a selection (worker, role or unassigned and concrete model, profile or ordered group). Legacy target.agent and inline model fields cannot be combined with selection. Use routing_rule_test to preview. Set waitForCompletion:false to return a taskId. Use $setup.key, $input.key, $nodes.id.key and $item in args. Declare node.alias and use $aliases.name.key or typed $aliases.name.key:number in args or vars. agent_turn.setupBindings {template:'promptKey',selector:'selectorKey'} can override template and selector from required or defaulted setup fields with prompt and selector formats. agent_turn.answerSchema maps required answer keys to string/boolean/number/object/array. Read $aliases.name.answer.key. Only reference $aliases.name.taskId when workflow_setup reports availability.tasks. Optional script pin {revision,scope?,version?,sourceHash?} uses script_get SHA-256 revision. Check workflow_setup availability first. Inspect a starter with workflow_get. "
+    + "For a data-only model use script slug workflow-model with its builtin pin, inference:'bounded' and args {prompt,data?,selector?,maxTokens?}. For extraction ask for JSON and set answerJsonSchema instead of answerSchema on a completed agent_turn or bounded script. Use validate {path:'input.data',schema} for existing data. Both require type and support nested properties, required, additionalProperties boolean, items, enum and numeric or length bounds. Invalid answers stop the run. "
+    + "Use tool notify_operator with args {action:'send',title,body} for a requested notice or get_pull_request with {number} for VCS data. Only these reads support retry {maxAttempts:2..10,backoff:'static'|'linear'|'exponential',delayMs:1..3600000} within the original timeout and step budget. "
+    + workflowRetryTools.join(", ") + ". Wait with when:'event', event:'github.issue.opened', filter:{repo:'owner/repo'}. Exact scalar dot paths match the signed payload for this Agent. Consume $nodes.id.payload on ok. Event waits allow only timers, event waits, match, validate and pinned capability-free scripts.",
 };
 const graph = {
   type: "object", additionalProperties: false, required: ["id", "slug", "version", "inputs", "nodes", "edges", "limits"],
@@ -47,11 +72,14 @@ const operations = {
   workflow_versions: ["List published graph version numbers, newest first.", { slug }, ["slug"]],
   workflow_setup: ["Read schema, revision, trigger availability and effective Agent setup. Supply revision from read for other actions. Preview and validate never write. Patch values by key (null clears), reset clears setup and binding. Bind a primary trigger with {kind:'schedule',schedule:{kind:'interval',every:5,unit:'minutes'},enabled:true,input:{}} or {kind:'turn_completed',turnId,enabled,input} for one local completion. Disable with enabled:false. Use only opaque references, never credentials. "
     + "Use pause_all to pause the primary and additional rules together. Use bind_events with triggers to replace up to 16 additional rules on the same version. Example {kind:'inbound_message',platform:'slack',conversationId:'C',actorId:'U',prefix:'inspect ',enabled:true,input:{},cooldownMs:60000}. Optional connectionId, exact source, first matching prefix wins. Requires enforced message.reply and tools.thread_orchestration. Text events inject declared text, id, platform, conversationId, connectionId and actorId as strings. Only predicates or pinned scripts without capabilities. Additional turn_completed rules require turnId. Check availability and preview with triggers first. "
+    + "Use action catalog for typed event fields. Example {kind:'event',eventName:'github.issue.opened',enabled:true,input:{},match:{repo:'org/repo'},mapping:{issue:'number'}}. Webhook rules use eventName webhook, optional schema of required payload dot paths to types, headers for exact signed sender metadata, match.where for dot-path equality, mapping from input names to payload paths. Rows require match.appId. Test with preview, triggers and sample {eventName,payload,headers?}. Event rules only run predicates or pinned capability-free scripts. Pair a local sender separately in desktop. "
     + "Preview then bind {kind:'forge',enabled:true,event:'pr-review',scope:'only',projects:['/repo'],input:{}} as a Full Access Agent. Events: merge-conflict, ci-failure, pr-review, pr-merged. Use exact project paths. One profile default per event (all with [] or except with paths). Only overrides it for listed projects. Forge supplies declared number, prKey, url, headSha, baseRefName, baseSha, project, branch, kind, commentId and continuation inputs. Provide remaining inputs. Bind latestVersion with values to replace priorForge. Stock graphs bind directly, use workflow_copy to edit. "
     + "For imported Git settings, pass preview.legacy.revision as legacyRevision when binding. Replace or reset invalid keys before preview. "
     + "The linked Agent needs the corresponding prompt and routing tool grants. Inspect prompts with prompt_template_list, prompt_template_get and prompt_template_preview. Use routing_rule_list for rules and stockSelectors, then routing_rule_test to preview routing.", {
-    slug, version, action: { type: "string", enum: ["read", "preview", "validate", "patch", "reset", "bind", "bind_events", "pause_all"] },
-    revision: { type: "integer", minimum: 0 }, legacyRevision: { type: "string" }, values: data, binding: data, triggers: { type: "array", maxItems: 16, items: data },
+    slug, version, action: { type: "string", enum: ["read", "catalog", "preview", "validate", "patch", "reset", "bind", "bind_events", "pause_all"] },
+    revision: { type: "integer", minimum: 0 }, legacyRevision: { type: "string" }, values: data, binding: data, triggers: { type: "array", maxItems: 16, items: trigger },
+    sample: { type: "object", additionalProperties: false, required: ["eventName", "payload"],
+      properties: { eventName, payload: data, headers: strings } },
   }, ["slug", "version", "action"]],
   workflow_patch_node: ["Publish one successor against the latest version. Supply node to replace by ID, or changes for an atomic structural edit. Each ID appears once. Replace with node, append with insert, delete with remove:true. Edges replace that ID's outgoing ports. Reroute incoming edges in the same edit.", {
     slug, version, node, changes: { type: "array", minItems: 1, maxItems: 256, items: {

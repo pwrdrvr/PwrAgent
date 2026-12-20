@@ -3,6 +3,7 @@ import {
 } from "@pwragent/shared/turn-routing";
 import { promptReceipt } from "../saved-prompts/prompt-template-service";
 import { setTimeout as sleep } from "node:timers/promises";
+import { ModelWorkerBusy } from "@pwragent/owner-core/ordered-model-dispatch";
 import { AssignedAgentService } from "@pwragent/owner-core/assigned-agent-service";
 import type { WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
 import { taskPhase, type AgentDefinition, type TaskActor, type TaskEdge, type TaskThread } from "@pwragent/shared/assigned-agents";
@@ -24,6 +25,8 @@ type WorkflowDispatch = {
   accepted: (turn: WorkflowActor) => void;
   // Only the owner can supply the project selected by a Forge binding.
   forgeProject?: string;
+  recheck?: () => void;
+  submitting?: (pending: boolean) => void;
   prompt?: PromptReceipt;
 };
 
@@ -76,6 +79,18 @@ export class DesktopAssignedAgents {
     const summary = this.host.getCachedThreadSummary(ref);
     const key = summary?.projectKey ?? summary?.linkedDirectories[0]?.path;
     return key && !key.startsWith("directory:") ? "directory:" + key : key;
+  }
+
+  /** Project election for a manual run. Never create or claim a singleton here. */
+  previewWorker(actor: TaskThread, slug: string, allowed?: ReadonlySet<string>) {
+    const projectKey = this.project(actor);
+    const agent = this.store.get(slug, projectKey);
+    if (!agent || (allowed && (!agent.toolAllowlist || agent.toolAllowlist.some(name => !allowed.has(name))))
+      || (agent.activeSingletonThreadRef?.threadId === actor.threadId && agent.defaultBackend === actor.backend)) return;
+    return {
+      projectKey, backend: agent.defaultBackend, model: agent.defaultModel,
+      reasoningEffort: agent.defaultReasoningEffort, pinned: agent.mode === "singleton",
+    };
   }
 
   private async authorize(actor: TaskActor, project?: string) {
@@ -142,10 +157,11 @@ export class DesktopAssignedAgents {
   dispatch(actor: TaskActor, slug: string, task: string, vars: PromptValues, callerKind: "assigned_agent" | "workflow",
     cancellation?: AbortSignal, title?: string, scope?: AgentDefinition["scope"], workflow?: WorkflowDispatch,
     selection?: FactorySelection, report?: (decision: TurnRouteDecision) => void,
-    script?: import("../agent-tools/agent-tool-definition").AgentToolCallContext["scriptRouting"],
+    routeOwner?: import("../agent-tools/agent-tool-definition").AgentToolCallContext["scriptRouting"],
     admitted?: WorkflowDispatch["accepted"]) {
     const signal = cancellation ? AbortSignal.any([this.shutdown.signal, cancellation]) : this.shutdown.signal;
     if (selection && factoryAgent(selection.worker) !== slug) throw Error("Conflicting assigned worker.");
+    const script = routeOwner?.taskOnly ? undefined : routeOwner;
     const forgeProject = workflow?.forgeProject;
     const project = forgeProject !== undefined ? "directory:" + forgeProject : script?.projectKey ?? this.project(actor);
     const projectKey = scope === "profile" ? undefined : project;
@@ -248,16 +264,42 @@ export class DesktopAssignedAgents {
         signal.throwIfAborted();
         const startedAt = Date.now();
         return this.observe(ref, signal, agent.mode === "isolated" ? actor : undefined, async () => {
-          const turn = await this.host.startAssignedTurn({
+          const start = () => this.host.startAssignedTurn({
             ...ref, executionMode, messageOrigin, input: [{ type: "text", text: prompt }],
             model: selected?.model ?? agent.defaultModel, reasoningEffort: selected ? selected.reasoningEffort : agent.defaultReasoningEffort,
             serviceTier: selected?.serviceTier, routing: selection ? routing : { callerKind, role: slug, stepKind: slug, projectKey: project,
               ...(forgeProject !== undefined ? { provenance: "forge" } : {}) },
           }, callerKind === "workflow" ? "automation" : "agent");
+          const turn = selection && this.host.turnRouting
+            ? await this.host.turnRouting.startSelected(routing, ref.threadId, signal, async retry => {
+              if (retry) {
+                workflow?.submitting?.(false);
+                await routeOwner?.recheck?.();
+                workflow?.recheck?.();
+                await authorizeRole(agent);
+                const live = this.store.get(slug, projectKey, scope !== undefined);
+                if (!live || live.id !== agent.id || live.updatedAt !== agent.updatedAt
+                  || (forgeProject !== undefined && await this.host.resolveThreadWorkspaceCwd(ref.backend, ref.threadId) !== forgeProject)
+                  || executionMode !== await this.host.resolveAgentCallerExecutionMode(ref)) {
+                  throw Error("Assigned worker changed during dispatch.");
+                }
+                signal.throwIfAborted();
+              }
+              workflow?.submitting?.(true);
+              const result = await start();
+              if (result === "busy") {
+                workflow?.submitting?.(false);
+                // Ordinary busy handling can replace the worker and plan.
+                // After a refusal that would repeat an attempted model.
+                if (retry) throw new ModelWorkerBusy("Assigned worker became busy during fallback.");
+              }
+              return result;
+            })
+            : await start();
           if (turn === "busy") return turn;
           return {
             parent: actor, child: { ...ref, turnId: turn.turnId }, workflow: workflow?.origin,
-            roleName: agent.name, roleSlug: slug, agentMode: agent.mode,
+            roleName: agent.name, roleSlug: slug, roleId: agent.id, agentMode: agent.mode,
             model: effective?.model ?? selected?.model ?? agent.defaultModel, startedAt, status: "running", title: title ?? agent.name,
             startedByLabel: this.host.getCachedThreadSummary(actor)?.title,
           };

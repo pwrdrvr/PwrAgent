@@ -45,7 +45,7 @@ import { MessagingSettings } from "./MessagingSettings";
 import { ModelsSettings } from "./ModelsSettings";
 import { apiKeysNavSummary } from "./ApiKeysSettings";
 import { useLocalDecisionServerListing } from "./DecisionModelSettings";
-import { modelServiceEntries } from "./provider-kinds";
+import { modelServiceEntries, THIRD_PARTY_MODELS } from "./provider-kinds";
 import { ProfilesSettings } from "./ProfilesSettings";
 import { PricingSettings } from "./PricingSettings";
 import { ApplicationsSettings } from "./ApplicationsSettings";
@@ -613,6 +613,9 @@ export function SettingsScreen(props: {
       const agents = new Map(acpCatalog.entries.map((entry) => [entry.registryId, entry]));
       const apiKeysNav = snapshot ? apiKeysNavSummary(snapshot) : undefined;
       return pages.map((page): SettingsNavChild => {
+        if (page.key === "model-providers") {
+          return { ...page, chip: String(snapshot?.models.codex.providers?.length ?? 0) };
+        }
         if (page.key === "codex") {
           return { ...page, dot: codex?.dot, ...(codex?.navChip ? { chip: codex.navChip } : {}) };
         }
@@ -671,7 +674,9 @@ export function SettingsScreen(props: {
   // A Plugins route to one connection's row belongs to the gateway child.
   const navSub = section === "plugins" && pluginsRouteConnectionId(route.sub)
     ? PLUGINS_MCP_GATEWAY_SECTION_ID
-    : route.sub;
+    : section === "models" && route.sub?.startsWith(`${THIRD_PARTY_MODELS.focus}/`)
+      ? THIRD_PARTY_MODELS.focus
+      : route.sub;
   // Environments routes name a project and file rather than a nav child.
   const activeSubLabel = !route.sub
     ? undefined
@@ -1497,6 +1502,11 @@ function SettingsSectionBody(props: {
             experimental: { codexAgentToolsMcp: enabled },
           });
         }}
+        onCodexAgentToolsNativeIpcChange={async (enabled: boolean) => {
+          await props.settings.writeConfig({
+            experimental: { codexAgentToolsNativeIpc: enabled },
+          });
+        }}
         onResearchEnabledChange={async (enabled: boolean) => {
           await props.settings.writeConfig({ experimental: { researchEnabled: enabled } });
         }}
@@ -1680,6 +1690,7 @@ function SettingsSectionBody(props: {
   if (props.section === "federation") {
     return (
       <FederationSettings
+        onEditSharing={(id) => props.onOpenRoute("models", "model-providers/sharing/" + id)}
         desktopApi={props.desktopApi}
         focusSectionId={props.sub}
         onOpenInvites={() => props.onOpenRoute("federation", "pairing")}

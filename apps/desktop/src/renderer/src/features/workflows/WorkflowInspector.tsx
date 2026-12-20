@@ -1,4 +1,6 @@
 import { type KeyboardEvent, useEffect, useId, useMemo, useRef, useState } from "react";
+import { ReceiptDisclosure } from "./ReceiptDisclosure";
+import { groupVisits } from "./receipt-links";
 import { WorkflowStepDetails } from "./WorkflowStepDetails";
 import type { WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import type { WorkflowReceipt } from "@pwragent/shared/workflow-setup";
@@ -70,7 +72,8 @@ export function layoutWorkflow(graph: WorkflowGraph) {
   return { nodes, edges, laneChecks, height, exitLeft, width: exitLeft + 212 };
 }
 
-export function WorkflowInspector({ graph, steps = [], editNode, current, jump, focusCurrent }: {
+export function WorkflowInspector({ graph, steps = [], editNode, current, jump, focusCurrent, openStep }: {
+  openStep?: (seq: number) => void;
   jump?: { node: string };
   focusCurrent?: boolean;
   current?: string;
@@ -104,7 +107,7 @@ export function WorkflowInspector({ graph, steps = [], editNode, current, jump, 
     canvas.current?.querySelector<HTMLButtonElement>('[data-node-index="' + i + '"]')?.focus();
   }, [jump, focusCurrent, current, positions]);
   const trace = steps.filter(s => s.slug === graph.slug && s.version === graph.version);
-  const visits = trace.filter(s => s.node === selected.node.id);
+  const visits = groupVisits(trace.filter(s => s.node === selected.node.id));
   const used = new Map<string, number>();
   for (const step of trace) {
     const key = step.node + ":" + step.port;
@@ -210,11 +213,17 @@ export function WorkflowInspector({ graph, steps = [], editNode, current, jump, 
             ? <button type="button" onClick={() => focus(positions.get(edge.to!)!)}>{edge.to}</button>
             : "Exit " + edge.exit}
         </div>)}
-        {visits.map(step => <details key={step.seq}>
-          <summary>Step {step.seq} · {step.status} · {step.port ?? "No port"}
-            {step.recovered ? " · " + step.recovered + " failures collected" : ""}</summary>
-          <WorkflowStepDetails step={step} />
-        </details>)}
+        {visits.map(group => <div key={group[0]!.seq}>
+          {group[0]!.iteration && <h4>Iteration {group[0]!.iteration}</h4>}
+          {group.map(step => <ReceiptDisclosure key={step.seq} step={step} summary={<>
+            Step {step.seq} · {step.status} · {step.port ?? "No port"}
+            {step.attempt && " · Attempt " + step.attempt}
+            {step.recovered ? " · " + step.recovered + " failures collected" : ""}
+          </>}>
+            {openStep && <button type="button" onClick={() => openStep(step.seq)}>Show receipt #{step.seq}</button>}
+            <WorkflowStepDetails step={step} />
+          </ReceiptDisclosure>)}
+        </div>)}
         {editNode && <button type="button" onClick={() => editNode(selected.node.id)}>Edit {selected.node.id}</button>}
         <h4>Definition</h4>
         <dl>{Object.entries(selected.node).filter(([key]) => !["id", "type", "timeoutMs"].includes(key))

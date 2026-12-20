@@ -39,6 +39,22 @@ let guard: string;
 beforeAll(async () => {
   bundle = realpathSync(mkdtempSync(join(tmpdir(), "pwf3-bundle-")));
   guard = await buildOwnerFixture(bundle, "headless", `
+    import { DesktopBackendRegistry } from "../app-server/backend-registry";
+    import { createHash } from "node:crypto";
+    import { writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    // Compare bytes at the owner admission boundary. Native transfers no
+    // longer create a legacy federation-turn-inputs directory.
+    const submit = DesktopBackendRegistry.prototype.submitTurn;
+    DesktopBackendRegistry.prototype.submitTurn = function(request, ...args) {
+      for (const item of request.input) {
+        if (item.type === "file") {
+          const digest = createHash("sha256").update(Buffer.from(item.data, "base64")).digest("hex");
+          writeFileSync(join(process.env.PWRAGENT_TEST_DATA, "received-" + request.threadId), digest);
+        }
+      }
+      return submit.call(this, request, ...args);
+    };
     export { getAppOverlayStore } from "../state/app-state";
     export { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
     export { readRemoteCollectionIpc } from "../app-server/pwf3-collection-ipc";
@@ -156,13 +172,14 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
     A: new URL((await state("A")).listenUrl!).port,
     C: new URL((await state("C")).listenUrl!).port,
   };
-  async function converges(phase: string) {
+  async function converges(phase: string, standaloneEdge = false) {
     await wait(async () => {
       for (const name of names) {
         const { peers, direct, outbound, upstream: currentUpstream } = await state(name);
         expect(outbound).toEqual([]);
         expect(peers.filter(peer => peer.status === "connected").map(peer => names.find(other => ids[other] === peer.instanceId)).sort(), `${phase}: ${name}`)
-          .toEqual(names.filter(other => other !== name));
+          .toEqual(names.filter(other => other !== name && (!standaloneEdge
+            || name === "C" || other === "C" || (name !== "D" && other !== "D"))));
         const adjacent = { A: [ids.B, ids.C], B: [ids.A], C: [ids.A, ids.D], D: [ids.C] };
         expect(Object.keys(direct).sort(), name).toEqual(adjacent[name].sort());
         expect(currentUpstream, name).toBe(name === "A" ? undefined : ids[upstream[name]]);
@@ -177,9 +194,13 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
     call<T>(viewer, "backend", { id: ids[owner], method, params });
   const path = [["B", "A"], ["A", "C"], ["C", "D"]] as const;
   const counters = () => Promise.all(path.map(([, to]) => call<Record<string, number>>(to, "frames")));
-  const assertHops = async (before: Awaited<ReturnType<typeof counters>>, keys: string[]) => {
+  const assertHops = async (before: Awaited<ReturnType<typeof counters>>, keys: string[], absent: string[] = []) => {
     const after = await counters();
     path.forEach(([from, to], i) => {
+      for (const key of absent) {
+        const field = ids[from] + "/" + key;
+        expect(after[i][field] ?? 0, from + " → " + to + " " + key).toBe(before[i][field] ?? 0);
+      }
       for (const key of keys) {
         const field = ids[from] + "/" + key;
         expect((after[i][field] ?? 0) - (before[i][field] ?? 0), from + " → " + to + " " + key).toBeGreaterThan(0);
@@ -223,6 +244,8 @@ topologyTest("projects thread features across every directed PWF3 route", async 
       return result.seq;
     };
     await call(owner, "seedDetail", ref);
+    await expect(remote("readDesktop", { tag: "git.pullRequests", selector: { thread: ref } }))
+      .resolves.toMatchObject({ items: [expect.objectContaining({ number: 27, title: "Fixture pull request" })] });
     await expect(remote("attachDirectoryToThread", { ...ref, path: folder })).resolves.toMatchObject({ ok: true });
     await wait(async () => {
       const detail = await remote<{ workspaceDirectories?: Array<{ path: string }> }>("getNavigationSelectedDetail", {
@@ -255,9 +278,14 @@ topologyTest("projects thread features across every directed PWF3 route", async 
     });
     await expect(remote("steerTurn", { ...ref, expectedTurnId: turnId, requestId: `steer-${threadId}`,
       input: [{ type: "text", text: "fixture guidance" }] })).resolves.toMatchObject({ turnId });
-    const queueEntryId = `queue-${threadId}`;
-    await expect(remote("startTurn", { ...ref, queueEntryId, input: [{ type: "text", text: "queued fixture" }] }))
-      .resolves.toMatchObject({ queueStatus: "queued", queueEntryId });
+    // Native commands use the caller ID for idempotence. The durable
+    // receipt assigns the queue identity used by projections and replay.
+    const queued = { ...ref, queueEntryId: `queue-${threadId}`, input: [{ type: "text", text: "queued fixture" }] };
+    const admission = await remote<{ queueEntryId: string; queueStatus: string }>("startTurn", queued);
+    expect(admission.queueStatus).toBe("queued");
+    const { queueEntryId } = admission;
+    expect(queueEntryId).toBeTruthy();
+    await expect(remote("startTurn", queued)).resolves.toMatchObject({ queueStatus: "queued", queueEntryId });
     await expect(remote("getNavigationQueueProjection", { protocol: 2, ref }))
       .resolves.toMatchObject({ entries: [expect.objectContaining({ queueEntryId })] });
     await nativeCollection(Pwf3CollectionId.THREAD_QUEUE, 1);
@@ -320,7 +348,7 @@ topologyTest("projects thread features across every directed PWF3 route", async 
 }, 45_000);
 
 topologyTest("relays binary traffic on every PWF3 route and retains terminals across reconnects", async () => {
-  const { ids, work, pwrHome, call, backend, counters, assertHops, state, converges, directoryRead } = await pairTopology("auto");
+  const { ids, work, root, call, backend, counters, assertHops, state, converges, directoryRead } = await pairTopology("auto");
 
   async function exerciseBinary(viewer: Name, owner: Name) {
     const id = ids[owner];
@@ -401,12 +429,13 @@ topologyTest("relays binary traffic on every PWF3 route and retains terminals ac
     const { turnId } = await backend<{ turnId: string }>(viewer, owner, "startTurn", { ...ref,
       input: [{ type: "text", text: "Fixture attachment" }, { type: "localFile", path: source, name }] });
     expect(turnId).toBeTruthy();
-    const staged = readFileSync(join(pwrHome(owner), "profiles/t/state/federation-turn-inputs", ids[viewer], transfer.sha256, name));
-    expect(staged.equals(bytes)).toBe(true);
+    const delivered = readFileSync(join(root, owner, "fixture", "received-" + threadId), "utf8");
+    expect(delivered).toBe(transfer.sha256);
     const audit = await call<{ events: unknown[] }>(owner, "audit");
     expect(audit.events).toContainEqual(expect.objectContaining({ peerId: ids[viewer], sessionId }));
     if (before) await assertHops(before, ["2/relay.pty/plain", "4/1/relay", "4/2/relay",
-      "5/1/plain", "5/2/plain", "5/4/plain"]);
+      "2/resource.prepare/plain", "2/resource.open/plain", "2/resource.commit/plain",
+      "5/2/plain", "5/4/plain"], ["5/1/plain"]);
     return ref;
   }
 
@@ -432,7 +461,13 @@ topologyTest("relays binary traffic on every PWF3 route and retains terminals ac
     }
     expect(graceOutput).toContain("after-reconnect");
   });
+  const beforeClose = await counters();
   await pty("close", { sessionId: graceSession });
+  const afterClose = await counters();
+  for (const method of ["domain.read", "command.dispatch"]) {
+    const key = ids.B + "/2/" + method + "/plain";
+    expect((afterClose[0][key] ?? 0) - (beforeClose[0][key] ?? 0), method).toBeGreaterThan(0);
+  }
   expect((await state("A")).migrations.sort()).toEqual([ids.B, ids.C].sort());
 
   const usage = () => call<{ heap: number; listeners: number; abort: number }>("B", "usage");
@@ -442,9 +477,11 @@ topologyTest("relays binary traffic on every PWF3 route and retains terminals ac
   for (let cycle = 0; cycle < 3; cycle++) {
     await call("C", "disconnect");
     await wait(async () => expect((await state("C")).pwf3).toBeUndefined());
+    // Recovery must restore the output writer without user input or a manual snapshot.
+    const previous = await counters();
     await call("C", "retry", ids.A);
     await converges("relay reconnect " + cycle);
-    const previous = await counters();
+    await wait(() => assertHops(previous, ["2/relay.pty/plain"]));
     await expect(remote("snapshot", { sessionId })).resolves.toMatchObject({ sessionId, status: "running" });
     await remote("input", { sessionId, dataBase64: Buffer.from("echo relay" + cycle + "\r").toString("base64") });
     await wait(() => assertHops(previous, ["2/relay.pty/plain", "4/1/relay"]));
@@ -493,6 +530,12 @@ topologyTest("keeps the paired four-node topology on PWF3 through migration, pro
       });
       const read = await backend<{ replay: { lastAssistantMessage?: string } }>(viewer, owner, "readThread", ref);
       expect(read.replay.lastAssistantMessage, suffix).toBe("Fixture result");
+      if (phase === "restarted") {
+        const matches = await backend<{ results: Array<{ threadId: string }> }>(viewer, owner, "searchThreadContent", {
+          searchId: suffix, request: { query: "Fixture result", limit: 100 },
+        });
+        expect(matches.results.map(row => row.threadId), suffix).toContain(threadId);
+      }
       const detail = await backend<{ thread?: { id: string } }>(viewer, owner, "getNavigationSelectedDetail", { protocol: 2, ref });
       expect(detail.thread?.id, suffix).toBe(threadId);
       const projects = await backend<{ directories: Array<{ path: string; key: string }> }>(viewer, owner, "getProjectPage", {});
@@ -562,6 +605,8 @@ topologyTest("keeps the paired four-node topology on PWF3 through migration, pro
   };
   submission.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest(ids.A, submission)).digest("hex");
   const receipt = await backend<DurableTurnReceipt>("D", "A", "submitTurnRequest", submission);
+  expect(receipt.nativePayloadHash).toMatch(/^[a-f0-9]{64}$/);
+  expect(receipt.payloadHash).toBe(submission.clientRequest.payloadHash);
   const receiptKey = { id: receipt.id, threadId: durableThreadId, backend: "codex" };
   await wait(async () => {
     await expect(backend("D", "A", "getTurnRequest", receiptKey)).resolves.toMatchObject({ state: "completed" });
@@ -598,8 +643,11 @@ topologyTest("keeps the paired four-node topology on PWF3 through migration, pro
     expect(snapshot.migrations).toEqual([]);
     for (const direct of Object.values(snapshot.direct)) expect(direct).toMatchObject({ checkout: 2, barrier: true });
   }
+  await expect(backend("D", "A", "getTurnRequest", receiptKey)).resolves.toMatchObject({
+    payloadHash: receipt.payloadHash, nativePayloadHash: receipt.nativePayloadHash,
+  });
   await expect(backend("D", "A", "submitTurnRequest", submission)).resolves.toMatchObject({
-    state: "completed", queueEntryId: receipt.queueEntryId, acceptedAt: receipt.acceptedAt,
+    state: "completed", queueEntryId: receipt.queueEntryId, acceptedAt: receipt.acceptedAt, nativePayloadHash: receipt.nativePayloadHash,
   });
   const quiet = await Promise.all(names.map(async name => (await state(name)).directoryFrames));
   await exerciseTurns("restarted");
@@ -607,7 +655,14 @@ topologyTest("keeps the paired four-node topology on PWF3 through migration, pro
 
   const beforeRollback = (await state("C")).paths.length;
   await replace("D", undefined, "force_legacy");
-  await converges("explicit rollback");
+  // C can serve both listeners. D can still use C on /, and B reaches C
+  // via A on v3. Neither side can relay through C across the two protocols.
+  await converges("explicit rollback", true);
+  for (const viewer of ["D", "B"] as const) {
+    await expect(backend(viewer, "C", "getProjectPage", {})).resolves.toHaveProperty("directories");
+  }
+  await expect(backend("D", "A", "getTurnRequest", receiptKey)).rejects.toThrow();
+  await expect(backend("B", "D", "getProjectPage", {})).rejects.toThrow();
   expect((await state("D")).pwf3).toBeUndefined();
   expect((await state("C")).paths.slice(beforeRollback)).toEqual(["/"]);
   await replace("D", undefined, "auto");

@@ -35,6 +35,26 @@ vi.mock("../settings/desktop-settings-singleton", () => ({
   }),
 }));
 
+it.each([1, 2, 3])("never switches GitHub accounts after deployment request %i", async (switchAfter) => {
+  let sent = 0;
+  const fetcher = vi.fn<typeof fetch>(async () => {
+    sent++;
+    return Response.json({});
+  });
+  const client = new ForgeCiClient({
+    fetch: fetcher, githubToken: async () => sent < switchAfter ? "fixture-first" : "fixture-second",
+    gitlab: { readApi: vi.fn() }, enabled: () => true, takeToken: () => true,
+  });
+  const approval = client.withCiDeploymentCredential(async (request) => {
+    await request(REPO, { path: "example/pending_deployments" });
+    await request(REPO, { path: "example/run" });
+    return request(REPO, { path: "example/pending_deployments", method: "POST" });
+  });
+  if (switchAfter < 3) await expect(approval).rejects.toThrow("account changed during approval");
+  else await expect(approval).resolves.toEqual({});
+  expect(sent).toBe(switchAfter);
+});
+
 it("binds enterprise approval preflight and write to one credential and refuses account changes", async () => {
   await fc.assert(fc.asyncProperty(fc.nat(), fc.boolean(), async (id, changed) => {
     enterprise.host = `ghe${id}.example.com`;

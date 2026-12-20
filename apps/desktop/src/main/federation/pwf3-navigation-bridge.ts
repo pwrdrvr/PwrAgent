@@ -6,13 +6,14 @@ import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import { projectCollection } from "../app-server/pwf3-collection-service";
 import { EventStream } from "@pwragent/federation/pwf3-navigation/events";
-import { CollectionRpc, registeredProjection, type CollectionRoute, type RelayRead, type Read } from "@pwragent/federation/pwf3-navigation/rpc";
-import { guardMutation, stampOrigin } from "@pwragent/federation/pwf3-navigation/origin";
+import { CollectionRpc, connectOwnerRead, registeredProjection, type CollectionRoute, type RelayRead, type Read } from "@pwragent/federation/pwf3-navigation/rpc";
+import { guardMutation, guardMutations, stampOrigin } from "@pwragent/federation/pwf3-navigation/origin";
+import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { peerRow, readDelta, readPeer, type PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { applyPeerDirDelta, type DirectorySnapshot } from "@pwragent/owner-core/pwf3-peer-dir-delta";
-import { Pwf3CollectionId as Id, WireErrorCode, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3PeerRole, Pwf3ProfileId as Profile, Pwf3CollectionId as Id, WireErrorCode, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import type { LiveCollections } from "../app-server/pwf3-live-collections";
 import type { NavigationQueryPool } from "../app-server/navigation-query-pool";
 import { NavigationQueryError } from "../app-server/navigation-query-store";
@@ -39,9 +40,10 @@ export class Pwf3NavigationBridge {
   directory?: DirectorySnapshot;
 
   constructor(private readonly session: Session, private readonly pool: Pick<NavigationQueryPool, "readCollection" | "readPwf3">,
-    private readonly owner: LiveCollections, nextId: () => number, private readonly publisher?: PeerDirectoryPublisher) {
+    private readonly owner: LiveCollections, nextId: () => number, private readonly publisher?: PeerDirectoryPublisher,
+    private readonly fullThreadAccess?: (sourceInstanceId?: string) => boolean, private readonly connectGrant?: () => number) {
     this.descriptions = new DescribeRpc(session, nextId);
-    this.rpc = new CollectionRpc(nextId);
+    this.rpc = new CollectionRpc(nextId, connectGrant);
     this.events = new EventStream(session, async (request, signal) => {
       if (!session.peer) throw new Error("Unauthenticated navigation");
       return pool.readPwf3(session.peer, request, signal, async ({ signal: admitted }) => {
@@ -70,16 +72,54 @@ export class Pwf3NavigationBridge {
     this.unsubscribe?.();
   }
 
-  spawn<T extends object>(thread: T) {
-    return stampOrigin(this.session, thread);
+  private originAuthority(sourceInstanceId?: string) {
+    const actor = sourceInstanceId || this.session.peer;
+    return this.fullThreadAccess
+      ? { fullThreadAccess: this.fullThreadAccess(sourceInstanceId), actor }
+      : sourceInstanceId ? { actor } : undefined;
   }
 
-  guard(thread: { readonly link_origin?: string }, patch: object) {
-    guardMutation(this.session, thread, patch);
+  spawn<T extends object>(thread: T, sourceInstanceId?: string) {
+    return stampOrigin(this.session, thread, this.originAuthority(sourceInstanceId));
+  }
+
+  guard(thread: { readonly link_origin?: string }, patch: object, sourceInstanceId?: string) {
+    guardMutation(this.session, thread, patch, this.originAuthority(sourceInstanceId));
+  }
+
+  guardAll(origins: () => Iterable<string | undefined>, patch: object, sourceInstanceId?: string) {
+    guardMutations(this.session, origins, patch, this.originAuthority(sourceInstanceId));
   }
 
   read(request: CollectionRead, budget: number, signal: AbortSignal, route?: CollectionRoute) {
+    // The desktop IPC reader accepts scope bytes. It must never attest a
+    // caller chosen by the renderer, even on a fully authorized peer link.
+    if (connectOwnerRead(request)) return Promise.resolve(failure(WireErrorCode.ERR_SCOPE_DENIED));
     return this.rpc.read(this.session, request, budget, signal, route);
+  }
+
+  async readConnect(phone: Session, limit: number, cursor: Uint8Array | undefined, signal: AbortSignal, knownRev?: Uint8Array) {
+    const link = this.session;
+    const allowed = () => {
+      phone.refresh();
+      // ProductionPolicy already pushes narrowing to every live session.
+      // Re-reading all on-disk pins per peer would make each page quadratic.
+      return phone.authenticatedConnectIngress && phone.peerRole === Pwf3PeerRole.client
+        && (phone.profiles?.get(Profile.NAVIGATION) ?? 0) >= 3 && (phone.profiles?.get(Profile.CONNECT) ?? 0) >= 2
+        && (phone.receiveScopes & 3n) === 3n && !link.signal.aborted
+        && (link.receiveScopes & link.peerReceiveScopes & 3n) === 3n && ((this.connectGrant?.() ?? 0) & 3) === 3;
+    };
+    if (!allowed() || !phone.peer || !link.peer) return failure(WireErrorCode.ERR_SCOPE_DENIED);
+    const device = Buffer.from(phone.peer.slice("device-".length), "base64url");
+    const result = await this.rpc.read(link, {
+      collection_id: Id.THREAD_LIST, scope_params: tuple("connect-owner", "summary", link.peer, device),
+      page_limit: limit, cursor,
+      known_rev: !cursor && (link.profiles?.get(Profile.CONNECT) ?? 0) >= 3 ? knownRev : undefined,
+    }, 5000, AbortSignal.any([signal, phone.signal]));
+    // A cancelled upstream read leaves coverage incomplete. Only a lost
+    // grant may turn the result into an authorization refusal.
+    if (!allowed()) return failure(WireErrorCode.ERR_SCOPE_DENIED);
+    return result.ok && signal.aborted ? failure(WireErrorCode.ERR_CANCELLED) : result;
   }
 
   describe(request: DescribeRequest, budget: number, signal: AbortSignal, route?: CollectionRoute) {
@@ -136,7 +176,9 @@ export class Pwf3NavigationBridge {
           const sources = owner ? await owner.forRead(request, admitted) : await this.sources(request, admitted);
           admitted.throwIfAborted();
           let encodedPage: Uint8Array | undefined;
-          const result = this.pool.readCollection(request, sources, peer, bytes => { encodedPage = bytes; });
+          const binding = connectOwnerRead(request)
+            ? JSON.stringify([peer, Buffer.from(this.session.sessionBindingId!).toString("hex")]) : peer;
+          const result = this.pool.readCollection(request, sources, binding, bytes => { encodedPage = bytes; });
           return { result, encodedPage };
         });
         (owner ?? this.owner).authorizeRead(request.collection_id);

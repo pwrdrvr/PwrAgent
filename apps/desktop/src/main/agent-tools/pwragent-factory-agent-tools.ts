@@ -77,6 +77,23 @@ const configureInputSchema = {
     projectKey: setupProjectKey,
     action: { type: "string", enum: ["assign_workflow", "enroll_dry_run", "set_linear_scope", "set_atlassian_scope", "set_item_placement", "adopt_current_thread", "set_worktree_pool_size", "purge_worktree_pool"] },
     worktreePoolSize: { type: "integer", minimum: 0, maximum: 8 },
+    expectedRevision: stepId,
+    preview: { type: "boolean" },
+    automation: {
+      type: "object", additionalProperties: false,
+      required: ["mode", "paused", "excludedThreadRefs", "repairAuthority", "mergeAuthority", "spendUsd", "models"],
+      properties: {
+        mode: { type: "string", enum: ["observe", "live"] },
+        paused: { type: "boolean" },
+        excludedThreadRefs: { type: "array", maxItems: 4096, items: { type: "string", minLength: 1, maxLength: 1024 } },
+        repairAuthority: { type: "string", enum: ["ask", "auto_push"] },
+        mergeAuthority: { type: "string", enum: ["observe", "auto_low"] },
+        spendUsd: { type: "number", minimum: 0 },
+        models: { type: "object", additionalProperties: false, properties: {
+          decision: stepId, investigation: stepId, review: stepId, repair: stepId, fallback: stepId,
+        } },
+      },
+    },
     workflowId: stepId,
     openPrAuthority: { type: "string", enum: FACTORY_OPEN_PR_AUTHORITIES },
     steps: {
@@ -149,7 +166,10 @@ export function buildPwrAgentFactoryToolDefinitions(
       }
       const response = await handler({
         operation,
-        context: { caller: { backend: context.backend, threadId: context.threadId } },
+        context: { caller: {
+          backend: context.backend, threadId: context.threadId,
+          ...(context.turnId ? { turnId: context.turnId } : {}),
+        } },
         args: parsed.args,
       } as PwrAgentFactoryRequest);
       if (response.ok) return agentToolSuccess(response.data);
@@ -161,9 +181,9 @@ export function buildPwrAgentFactoryToolDefinitions(
 function descriptionForOperation(operation: PwrAgentFactoryOperationName): string {
   switch (operation) {
     case "read_factory_project_setup":
-      return "Inspect the local project's default-branch Factory policy, workflows, skills, delivery loop and tracker readiness.";
+      return "Inspect a project's local Factory setup and workflow policy. Includes the owner, tracking, eligible threads, approval gates, configured model plan, skills and tracker readiness. Ordinary threads can inspect and direct the operator to Factory setup.";
     case "configure_factory_project_workflow":
-      return "Assign a workflow, enroll in dry run, adopt issues from this thread, resize the pool, or purge cached checkouts. Set Linear or Jira intake scope. Existing live enrollment stays live. Use factory-project-setup for repository policy PRs.";
+      return "Authorized full-access Agent only. Use assign_workflow with preview and expectedRevision from setup. Only the local Factory operator can raise authority or attest costs. Assign a workflow, enroll in dry run, adopt issues from this thread, resize the pool, or purge cached checkouts. Set Linear or Jira intake scope. Existing live enrollment stays live. Use factory-project-setup for repository policy PRs.";
     case "read_factory_state":
       return "Read Factory projects, board lanes, PR summaries, Project to-dos, backlog, and current Factory focus.";
     case "read_factory_pr_evidence":

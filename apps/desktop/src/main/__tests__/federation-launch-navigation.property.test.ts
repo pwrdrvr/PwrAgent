@@ -167,7 +167,7 @@ it.each([[0, 3], [1, 3], [3, 3], [3, 6]])("materializes a child with %i subscrib
     ]);
     await Promise.all(sidebars.map(({ window }) => window.refresh(undefined, undefined, true)));
     expectSqliteWriteBudget({ scenario: "child-launch-with-automatic-pin-and-turn", writes,
-      note: "Materialize a child, set its parent, pin it in the collapsed project and start its first turn." });
+      note: "Record a pre-baseline child creation, set its parent, pin it in the collapsed project and start its first turn." });
     expect(ownerReads).not.toHaveBeenCalled();
     expect(returnedEvents).toEqual([]);
     expect(sidebars.reduce((total, ui) => total + ui.read.mock.calls.length, 0)).toBe(0);

@@ -605,7 +605,7 @@ export function factoryInventorySyncInputs(
 
 /** The changed files and visual proof of a selected PR, the inputs to its landing risk. */
 export interface FactoryChangeSummary {
-  files: { path: string; additions: number; deletions: number }[];
+  files: { path: string; previousPath?: string; additions: number; deletions: number }[];
   /** GitHub listed more files than one read returns. */
   truncated: boolean;
   additions: number;
@@ -650,6 +650,8 @@ export interface FactoryEvidenceSnapshot {
   revision?: { headOid: string; baseOid: string };
   revisionState: "current" | "absent" | "head_changed" | "base_changed" | "head_and_base_changed" | "outside_scope";
   ci: "passed" | "failed" | "pending" | "inconclusive" | "absent" | "conflict";
+  /** Complete successful head rollup when no required contexts were selected. CI remains inconclusive. */
+  completeHeadRollup?: true;
   /** GitHub review observations do not establish independent Factory clearance. */
   review: "absent" | "stale_head" | "inconclusive" | "blocked" | "conflict";
   /** Coverage of GitHub's latest opinionated reviews from repository writers. */

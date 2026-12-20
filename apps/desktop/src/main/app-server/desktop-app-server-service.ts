@@ -1,11 +1,16 @@
+import { recorder } from "@pwragent/shared/app-observability";
 import { describeTurnError, terminalTurnError } from "@pwragent/shared/turn-error";
 import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { observeWorkflowCondition } from "../workflows/workflow-evidence";
 import type { WorkflowForgeEvent } from "@pwragent/shared/workflow-setup";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { WorkflowService } from "../workflows/workflow-service";
+import { createFactoryLaunchRecovery, type FactoryRecoveryOwnerPorts } from "../factory-launch-recovery";
+import { createRecoveryCi } from "../factory-recovery-ci";
+import { recoveryWorktree } from "../factory-recovery-owner";
+import { createFactoryRecoveryStorage } from "../storage/factory-recovery-storage";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
-import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
+import { allowsForgeRepair, forgeObserverOrder, forgeProviderBlock, readForgeRouting } from "./forge-routing";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
 import {
   applyThreadReactionMutation,
@@ -48,7 +53,8 @@ import {
   dependencyTurnSnapshot, readFederationThreadDependenciesRequest, readRemoteDependencyTurn,
 } from "./thread-dependencies-federation";
 import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
-import { ForgeReadService, repositoryFromPr } from "../pr-status/forge-read-service";
+import { ForgeReadService, repositoryFromPr, resolveForgeRepositories } from "../pr-status/forge-read-service";
+import { TranscriptWorkflowReads } from "./transcript-workflow";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
 import { GithubPrToolClient } from "../pr-status/github-pr-tool-client";
 import { PullRequestArtifactsService } from "../pr-status/pull-request-artifacts-service";
@@ -59,10 +65,12 @@ import type {
   PublishReviewArtifactResponse,
 } from "@pwragent/shared/contracts/pull-request-artifacts";
 import { ForgePrToolService, type ForgePrToolScope } from "../pr-status/forge-pr-tool-service";
+import { guardFactoryLaunchCreatePullRequest, guardFactoryLaunchLocalPr, prepareFactoryLaunchCreate } from "../factory-launch-ingress";
+import type { FactoryLaunchPublicationPorts } from "../factory-launch-publish";
 import type { ForgePrToolPreflightResult } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { GitlabPrToolClient } from "../pr-status/gitlab-pr-tool-client";
 import type { ForgePrToolArgs, ForgePrToolOperation } from "../pr-status/forge-pr-tool-contract";
-import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "../pr-status/forge-tool-contract";
+import { ForgeReadError, repositoryKey as forgeRepositoryKey, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import { createScopedSshResolver, readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import {
@@ -71,6 +79,10 @@ import {
   trackedFactoryPath,
 } from "../factory/factory-local-authority";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
+import { checkedPeerInventory } from "../factory/factory-setup-inventory";
+import { factoryModelPlan, operatorProjectSetup, type FactorySetupEnvironment, type FactorySetupOrigin } from "../factory/factory-project-setup";
+import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
+import { defaultInstanceLabel } from "../federation/federation-instance-label";
 import { readFactoryDeliveryRemote, readFactoryGitCheckout } from "../factory/factory-branch-evidence";
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
 import { landFactoryLocalDelivery, localDeliveryGit, readFactoryLocalBaseRef, readLocalDeliveryTargetWarning, verifyFactoryLocalDelivery } from "../factory/factory-local-delivery";
@@ -128,7 +140,12 @@ import {
 } from "@pwragent/shared/factory-continuation";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { defaultThreadGitRunner } from "./thread-git-actions";
-import { resolveThreadWorkspaceCwd } from "./linked-directory-identity";
+import { normalizeWorktreePathForComparison, resolveExpectedThreadBranch, resolveThreadWorkspaceCwd } from "./linked-directory-identity";
+import {
+  createFactoryAutomaticScheduler, type FactoryLaunchOwner, type FactoryLaunchReservation,
+} from "../factory-automatic-scheduler";
+import { reserveFactoryLaunchControl } from "../factory/factory-launch-controls";
+import { confirmFactoryLaunchCheckout, discoverFactoryLaunchThreads } from "../factory/factory-launch-checkout";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   advanceFactoryLocalStep,
@@ -140,7 +157,9 @@ import {
   openFactoryLocalPullRequest,
   projectFactoryRepoThreads,
   recordFactoryAutomaticWorkflowFailure,
+  resolveFactoryLaunchPlan,
   settleFactoryWorkflowRun,
+  threadHasOpenPr,
   type FactoryOwnershipThreadSummary,
 } from "../factory/factory-local-threads";
 import {
@@ -194,10 +213,15 @@ import {
 import {
   FACTORY_FEDERATION_CAPABILITY,
   FACTORY_PEER_LOCAL_ITEMS_LIMIT,
+  BUILTIN_PR_LATE_WORKFLOW_ID,
   type FactoryAdvanceLocalStepRequestPayload,
   factoryOpenPrAuthority,
+  resolveFactoryProjectAutomation,
   resolveEffectiveProjectWorkflow,
   type FactoryAdvanceLocalStepResultPayload,
+  type FactoryProjectSetupRequest,
+  type FactoryProjectSetupSnapshot,
+  type FactoryWorkflowStep,
   type FactoryListProjectSkillsRequestPayload,
   type FactoryLocalItem,
   type FactoryOpenLocalPrRequestPayload,
@@ -1669,6 +1693,9 @@ class DesktopAppServerService {
   private readonly refineryWriteChains = new Map<string, Promise<unknown>>();
   private inFlightLocalFactoryProjects: Promise<FactoryProjectOption[]> | undefined;
   private readonly automaticFactorySteps = new Map<string, string>();
+  private factoryLaunchOwner?: FactoryLaunchOwner;
+  private factoryLaunchScheduler?: ReturnType<typeof createFactoryAutomaticScheduler>;
+  private factoryLaunchTimer?: ReturnType<typeof setInterval>;
   private readonly runningFactoryWorkflowSteps = new Set<string>();
   private readonly openingFactoryPullRequests = new Set<string>();
   private factoryReviewCoverageRuntime: FactoryReviewCoverageRuntime | undefined;
@@ -1998,6 +2025,13 @@ class DesktopAppServerService {
   }
 
   async listThreads(
+    request: AppServerListThreadsRequest = {}
+  ): Promise<AppServerListThreadsResponse> {
+    return recorder ? recorder.refresh("threads.list", "demand", () => this.observeListThreads(request))
+      : this.observeListThreads(request);
+  }
+
+  private async observeListThreads(
     request: AppServerListThreadsRequest = {}
   ): Promise<AppServerListThreadsResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
@@ -2564,6 +2598,14 @@ class DesktopAppServerService {
     request: NavigationQueryRequest,
     consumerId?: string,
   ): Promise<NavigationQueryPage> {
+    return recorder ? recorder.refresh("navigation.page", request.readReason ?? "demand", () => this.observeGetNavigationQueryWirePage(request, consumerId))
+      : this.observeGetNavigationQueryWirePage(request, consumerId);
+  }
+
+  private async observeGetNavigationQueryWirePage(
+    request: NavigationQueryRequest,
+    consumerId?: string,
+  ): Promise<NavigationQueryPage> {
     if (consumerId) {
       return getDesktopNavigationQueryPool().read({
         consumerId,
@@ -2658,7 +2700,9 @@ class DesktopAppServerService {
       const target = request.federationTarget;
       const runtime = getDesktopFederationRuntime();
       const ownerPage = await this.remoteNavigationPageBaselines.read(request, async (ownerRequest) => {
-        const result = await runtime.remoteNavigationOwnerQueryPage(target, ownerRequest, rpcOptions);
+        const result = recorder
+          ? await recorder.refresh("federation.navigation", "remote", () => runtime.remoteNavigationOwnerQueryPage(target, ownerRequest, rpcOptions))
+          : await runtime.remoteNavigationOwnerQueryPage(target, ownerRequest, rpcOptions);
         rpcOptions?.signal.throwIfAborted();
         return result;
       }, request.consumer === "main-sidebar" && runtime.remoteTargetSupportsCapability(target, "navigation_page_deltas_v1"));
@@ -4197,6 +4241,13 @@ class DesktopAppServerService {
   async refreshThreadGitWorkingState(
     request: RefreshThreadGitWorkingStateRequest,
   ): Promise<RefreshThreadGitWorkingStateResponse> {
+    return recorder ? recorder.refresh("git.status", "demand", () => this.observeRefreshThreadGitWorkingState(request))
+      : this.observeRefreshThreadGitWorkingState(request);
+  }
+
+  private async observeRefreshThreadGitWorkingState(
+    request: RefreshThreadGitWorkingStateRequest,
+  ): Promise<RefreshThreadGitWorkingStateResponse> {
     if (
       request.federationTarget
       && isRemoteFederationTarget(request.federationTarget)
@@ -4415,8 +4466,38 @@ class DesktopAppServerService {
 
   private workflows?: WorkflowService;
 
+  scriptWorkbench(request: import("@pwragent/shared/script-workbench").ScriptWorkbenchRequest) {
+    if (!this.workflows) throw new Error("Scripts require an active profile.");
+    return this.workflows.scriptWorkbench(request);
+  }
+
   async workflow(request: import("@pwragent/shared/workflow-setup").WorkflowDesktopRequest) {
     if (!this.workflows) throw new Error("Workflows require an active profile.");
+    if (request.operation === "workflow_forge_routing") {
+      const attachments = new Map<string, Map<string, PrSummary>>();
+      return readForgeRouting(request.args, {
+        workflows: this.workflows,
+        index: this.primaryPrThreadsByKey,
+        registry: getDesktopBackendRegistry(),
+        store: this.getOverlayStore(),
+        polling: this.backgroundPrPollingEnabled,
+        autoFix: this.prAutoDispatchAllowed,
+        budgetPaused: this.prAutoDispatchBudgetPaused,
+        ready: !this.ownerNavigationActive || this.ownerNavigationDemandReady,
+        projectOf: thread => this.workflowProject(thread),
+        automation: project => getProjectForgeAutomationIndex().get("directory:" + project),
+        active: this.canUseAutomaticPrAttachment,
+        current: (key, owner) => {
+          const current = this.prStatusRegistry.get(key);
+          if (current) return current.pr;
+          if (!attachments.has(owner)) {
+            const prs = this.attachedPrsByThreadKey.get(owner)?.prs ?? [];
+            attachments.set(owner, new Map(prs.map(pr => [getPrStatusKey(this.prRepositoryAliases.canonicalize(pr)), pr])));
+          }
+          return attachments.get(owner)?.get(key);
+        },
+      });
+    }
     return this.workflows.desktop(request);
   }
 
@@ -4483,6 +4564,7 @@ class DesktopAppServerService {
     await this.hydrateProjectForgeAutomation();
     if (!this.ownerNavigationActive) return;
     this.startWorkflows();
+    this.startFactoryLaunchScheduler();
     this.syncPrPollingSchedulerState();
     const state = getDesktopBackendRegistry().getStartupProviderRefreshStatus()?.state;
     if (state === "ready" || state === "degraded") {
@@ -4581,7 +4663,7 @@ class DesktopAppServerService {
         if (!isCurrent()) continue;
         if (index.coverage?.state === "checking") return;
         if (!index.coverage || index.coverage.state === "complete") {
-          this.getOverlayStore().initializeNavigationUnreadBaseline(index.threads);
+          getDesktopBackendRegistry().initializeNavigationUnreadBaseline?.(index.threads);
         }
         await Promise.all([this.loadPrStatusRegistry(), this.threadPullRequestLookup.loadPrLookupRegistry()]);
         if (!isCurrent()) continue;
@@ -4710,6 +4792,8 @@ class DesktopAppServerService {
   }
 
   refreshThreadPullRequests(request: RefreshThreadPullRequestsRequest): Promise<RefreshThreadPullRequestsResponse> {
+    if (recorder) return recorder.refresh("pull_requests.refresh", request.trigger ?? "scheduled",
+      () => this.threadPullRequestLookup.refreshThreadPullRequests(request));
     return this.threadPullRequestLookup.refreshThreadPullRequests(request);
   }
 
@@ -4782,6 +4866,8 @@ class DesktopAppServerService {
   }
 
   private forgeCiClient?: ForgeCiClient;
+  private workflowReads?: TranscriptWorkflowReads;
+  private readonly workflowScopes = new Map<string, Promise<Set<string>>>();
   private githubPrToolClient?: GithubPrToolClient;
   private gitlabPrToolClient?: GitlabPrToolClient;
   private pullRequestArtifactsService?: PullRequestArtifactsService;
@@ -4939,6 +5025,71 @@ class DesktopAppServerService {
     };
   }
 
+  async readFactorySetupProject(projectKey: string) {
+    const config = getDesktopConfigStore().read("factory");
+    const entry = await this.getOverlayStore().getDirectoryLaunchpad({ directoryKey: projectKey });
+    // Explicit untracking removes dispatch authority but not the ability to inspect a registered checkout.
+    const directory = trackedFactoryPath(projectKey, isFactoryProjectTracked(projectKey, config) || undefined, entry);
+    if (!directory || projectKey !== `directory:${directory}` || !await readFactoryGitCheckout(directory)) {
+      throw new Error("Select a registered local Git checkout in Factory.");
+    }
+    const origin = await readFactoryDeliveryRemote(directory);
+    const selection = origin ? { remote: origin.remoteName ?? "origin" }
+      : await readFactoryLocalBaseRef(localDeliveryGit, directory).catch(() => undefined);
+    const parsed = await this.factoryPolicyReader.readDefaultBranchPolicy(directory, selection);
+    const result = effectiveFactoryPolicy(parsed, config.projectPolicies?.[projectKey]);
+    const policy = config.requireExactHeadReview
+      ? { ...result.policy, review: { ...result.policy.review, coverage: "exact_head" as const } }
+      : result.policy;
+    return { directory, origin, ...result, policy };
+  }
+
+  async readFactorySetupEnvironment(projectKey: string, origin?: FactorySetupOrigin): Promise<FactorySetupEnvironment> {
+    const store = getDesktopConfigStore();
+    const identity = getExistingDesktopFederationRuntime()?.factoryLocalIdentity();
+    const label = store.read("federation").instanceLabel?.trim() || defaultInstanceLabel();
+    const warnings: string[] = [];
+    const repositoryKey = origin && normalizeCanonicalRepositoryKey(`${origin.host}/${origin.owner}/${origin.repo}`);
+    if (origin && !repositoryKey) warnings.push("Cannot verify the delivery repository for this project.");
+    const [rows, summaries, bindings] = await Promise.all([
+      this.factoryOwnershipInventory(projectKey, label, { warnings, repositoryKey }).catch(() => {
+        warnings.push("Local ownership inventory unavailable.");
+        return [];
+      }),
+      getDesktopBackendRegistry().listBackends().catch(() => undefined),
+      getDesktopSettingsService().readFactoryDecisionBindings().catch(() => undefined),
+    ]);
+    if (!identity?.instanceId || !getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) {
+      warnings.push("This instance does not hold the Factory owner lease.");
+    }
+    const decision = (model?: string) => model === OPENAI_DECISIONS_MODEL ? bindings?.openai : bindings?.jev;
+    return {
+      owner: { instanceId: identity?.instanceId ?? "", label },
+      ownership: { complete: !warnings.length, warnings },
+      localThreadRefs: rows.filter((row) => row.adoptionAllowed && !parseThreadUrl(row.threadRef)?.instanceId)
+        .map((row) => row.threadRef),
+      config: store.read("factory"), localOnly: !origin, repositoryKey,
+      decisionRevision: (model) => decision(model)?.accountRevision,
+      modelPlan: (choices) => factoryModelPlan(choices, summaries?.backends ?? [], decision(choices.decision)),
+    };
+  }
+
+  async saveFactorySetupAssignment(
+    projectKey: string, assignment: FactoryProjectSetupSnapshot["assignment"], revision: string, operatorTracking?: boolean,
+    decisionRevision?: string,
+  ) {
+    if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) throw new Error("Factory owner changed.");
+    return getDesktopSettingsService().saveFactoryProjectSetup({ projectKey, assignment }, revision, operatorTracking, decisionRevision);
+  }
+
+  async factoryProjectSetup(request: FactoryProjectSetupRequest): Promise<FactoryProjectSetupSnapshot> {
+    return operatorProjectSetup({
+      readRegisteredPolicy: (key) => this.readFactorySetupProject(key),
+      environment: (key, origin) => this.readFactorySetupEnvironment(key, origin),
+      saveAssignment: (...args) => this.saveFactorySetupAssignment(...args),
+    }, request);
+  }
+
   async readFactoryWorkflowLibrary(): Promise<FactoryWorkflowLibrarySnapshot> {
     const stored = getExistingDesktopConfigStore()?.read("factory").workflowLibrary;
     return stored ?? { workflows: [], snippets: [], assignments: {} };
@@ -5007,12 +5158,14 @@ class DesktopAppServerService {
         ? this.canonicalizePrs(rawPrs)
         : undefined;
       const worktreePath = this.resolveThreadWorkingStatePath(thread);
+      const factoryTurnCwd = includeFactoryTurnCwd ? resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories) : undefined;
+      const expected = includeFactoryTurnCwd ? resolveExpectedThreadBranch({ thread, overlay }) : undefined;
       const cached = worktreePath
-        ? registry?.getThreadGitWorkingStateCache().get(worktreePath)
+        ? registry?.getThreadGitWorkingStateCache().get(factoryTurnCwd ?? worktreePath)
         : undefined;
       return {
         ...thread,
-        ...(includeFactoryTurnCwd ? { factoryTurnCwd: resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories) } : {}),
+        ...(includeFactoryTurnCwd ? { factoryTurnCwd, gitBranch: expected } : {}),
         ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}),
         ...(overlay?.snoozedUntil !== undefined ? { snoozedUntil: overlay.snoozedUntil } : {}),
         ...(overlay?.lock !== undefined ? { lock: overlay.lock } : {}),
@@ -5042,11 +5195,18 @@ class DesktopAppServerService {
   }
 
   async readFactoryDeliveryRepoThreads(projectKey: string, localHostLabel: string) {
+    return this.factoryOwnershipInventory(projectKey, localHostLabel);
+  }
+
+  private async factoryOwnershipInventory(
+    projectKey: string, localHostLabel: string, setup?: { warnings: string[]; repositoryKey?: string },
+  ) {
+    const warnings = setup?.warnings;
     const registry = getDesktopBackendRegistry();
     const [localIndex, cachedIndex, repositoryKey] = await Promise.all([
       this.readFactoryOwnershipObservation(),
       this.readFactoryCachedPeerOwnershipObservation(),
-      this.resolveCanonicalRepositoryKeyForProject(projectKey),
+      setup ? setup.repositoryKey : this.resolveCanonicalRepositoryKeyForProject(projectKey),
     ]);
     const federation = getExistingDesktopFederationRuntime();
     const peers = federation?.connectedPeerTargets().filter((peer) =>
@@ -5058,13 +5218,7 @@ class DesktopAppServerService {
         const response = await backend.readFactoryPeerLocalItems?.(
           { repositoryKeys: [repositoryKey], deliveryOwnership: true }, { deadlineAt: Date.now() + 8_000 },
         );
-        if (!response?.deliveryOwnership) {
-          throw new Error(`Cannot verify Factory thread ownership on ${peer.label}.`);
-        }
-        const threads = response.deliveryOwnership[repositoryKey];
-        if (response.truncated || !Array.isArray(threads)) {
-          throw new Error(`Factory thread ownership inventory from ${peer.label} is incomplete.`);
-        }
+        const threads = checkedPeerInventory(response, repositoryKey, peer.label);
         return threads.map((thread) => {
           const ref = parseThreadUrl(thread.threadRef);
           if (!ref?.backend || ref.instanceId) throw new Error("Invalid owner thread reference in Factory inventory.");
@@ -5074,7 +5228,11 @@ class DesktopAppServerService {
             hostLabel: peer.shortLabel ?? peer.label,
           };
         });
-      })) : [];
+      }).map((pending, index) => pending.catch((error: unknown) => {
+        if (!warnings) throw error;
+        warnings.push(`Factory ownership inventory from ${peers[index]!.label} is missing, incomplete or oversized.`);
+        return [];
+      }))) : [];
     const visible = projectFactoryRepoThreads({
       projectKey, repositoryKey, localHostLabel,
       threads: [...localIndex(projectKey, repositoryKey), ...cachedIndex(projectKey, repositoryKey).filter((thread) => {
@@ -5083,12 +5241,16 @@ class DesktopAppServerService {
       })],
       hasActiveTurn: (ref) => registry.getActiveTurnForThread(ref) !== undefined,
     });
+    if (warnings && visible.some((item) => item.status === "offline")) {
+      warnings.push("A peer with project threads is offline.");
+    }
     return [...visible, ...peerRows.flat()];
   }
 
   private async readLocalOnlyFactoryItems(
     projectKeys: readonly string[],
     options?: {
+      launch?: boolean;
       repoKeyByProjectKey?: ReadonlyMap<string, string>;
       includeLegacyFederatedPeerIds?: ReadonlySet<string>;
       effectivePoliciesByProjectKey?: ReadonlyMap<string, import("@pwragent/shared/factory-autopilot").FactoryPolicy>;
@@ -5148,13 +5310,28 @@ class DesktopAppServerService {
       return remote ? factoryDeliveryPolicyBranch(effectivePolicies.get(projectKey)?.source, remote) : undefined;
     };
 
+    let observation: Awaited<ReturnType<typeof discoverFactoryLaunchThreads>> | undefined;
     return await collectFactoryLocalItems(
       {
         listThreads: async () => {
           const localThreads = registry
             ? await registry.listThreads({ callerReason: "factory-local-items", enrichDirectories: true })
             : [];
-          const withGit = await this.hydrateFactoryLocalThreadSummaries(localThreads, registry);
+          const withGit = await this.hydrateFactoryLocalThreadSummaries(localThreads, registry, options?.launch);
+          if (options?.launch) {
+            const bases = new Map<string, { branch: string; oid: string }>();
+            for (const key of projectKeys) {
+              const branch = deliveryBase(key);
+              const oid = effectivePolicies.get(key)?.source.commitOid;
+              if (branch && oid) bases.set(key, { branch, oid });
+            }
+            observation = await discoverFactoryLaunchThreads(withGit.filter((thread) => {
+              if (!threadHasOpenPr(thread)) return true;
+              const running = workflowRunStore.get(thread.source, thread.id)?.running;
+              return running?.stepId === "open_pr" && Boolean(running.claim);
+            }), bases);
+            return observation.candidates;
+          }
           if (!options?.includeLegacyFederatedPeerIds || options.includeLegacyFederatedPeerIds.size === 0) {
             return withGit;
           }
@@ -5165,6 +5342,9 @@ class DesktopAppServerService {
           });
           return [...withGit, ...federated];
         },
+        // The only attached PR admitted above is an incomplete publication
+        // receipt. Reconcile its existing claim instead of creating another PR.
+        hasOpenPullRequest: options?.launch ? () => false : undefined,
         hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
         isLiveReviewRunning: (identity) => {
           if (!registry) return false;
@@ -5190,6 +5370,8 @@ class DesktopAppServerService {
         isLocalOnly: (projectKey) => localBases.has(projectKey),
         localBaseRef: (projectKey) => localBases.get(projectKey),
         readDeliveryBaseBranch: deliveryBase,
+        readDeliveryRemoteName: (_cwd, projectKey) => deliveryRemotes.get(projectKey),
+        readLaunchBase: options?.launch ? async (...args) => observation?.readLaunchBase(...args) : undefined,
         readLandingWarning: (projectKey, baseRef) => {
           const existing = landingWarnings.get(projectKey);
           if (existing) return existing;
@@ -5532,7 +5714,7 @@ class DesktopAppServerService {
     try {
       const workflowRunStore = createFactoryWorkflowRunStorage();
       const existing = workflowRunStore.get(identity.backend, identity.threadId);
-      if (!existing?.running) return;
+      if (!existing?.running || existing.running.claim || existing.running.manualActionId) return;
       let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
       try {
         registry = getDesktopBackendRegistry();
@@ -5596,9 +5778,9 @@ class DesktopAppServerService {
               return [];
             }
           },
-          readWorkflowRun: (backend, threadId) => workflowRunStore.get(backend, threadId),
+          readWorkflowRun: () => existing,
           saveWorkflowRun: (run) => {
-            workflowRunStore.upsert(run);
+            workflowRunStore.compareAndSet(existing, run);
           },
           readWorkflowLibrary: () => library,
           readRepoWorkflow: (projectKey) => {
@@ -5668,6 +5850,39 @@ class DesktopAppServerService {
     return items.find((candidate) => candidate.backend === backend && candidate.threadId === threadId);
   }
 
+  factoryLaunchPublicationPorts(): FactoryLaunchPublicationPorts {
+    return {
+      resolveOrigin: async (input) => {
+        const project = await this.resolveFactoryProject(input.ownerProjectKey);
+        const origin = project?.origin;
+        const checkout = await readFactoryDeliveryRemote(input.worktreePath);
+        if (!origin || !checkout || origin.host !== "github.com" || checkout.host !== origin.host
+          || checkout.owner.toLowerCase() !== origin.owner.toLowerCase()
+          || checkout.repo.toLowerCase() !== origin.repo.toLowerCase()
+          || (checkout.remoteName ?? "origin") !== (origin.remoteName ?? "origin")
+          || !getDesktopSettingsService().isForgeEnabled("github")) {
+          throw new Error("Confirm the project's GitHub delivery remote and enable GitHub before publication.");
+        }
+        if (input.step.kind !== "open_pr") return origin;
+        const registry = getDesktopBackendRegistry();
+        const repository = { ...origin, provider: "github" as const };
+        const assertForge = input.approved
+          ? await registry.prepareOperatorPullRequestPolicy(input.threadId, repository, input.backend)
+          : await registry.prepareFactoryStandingForgePolicy(input.threadId, repository, "pull_requests", input.backend);
+        assertForge();
+        return { ...origin, assertForge };
+      },
+      requestGithub: (...args) => this.getForgeCiClient().requestGithub(...args),
+      attach: async ({ backend, threadId }, url) => {
+        if (this.getOverlayStore().readThreadPullRequestUrls({ backend, threadId }).includes(url)) return;
+        const result = await getDesktopBackendRegistry().attachThreadPullRequest({ backend, threadId, url });
+        if (!result || typeof result !== "object" || !("ok" in result) || result.ok !== true) {
+          throw new Error("The ready PR exists. Resume publication to attach it to this thread.");
+        }
+      },
+    };
+  }
+
   async openFactoryLocalPullRequestForOwner(
     request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
     authorize?: (headOid: string) => Promise<void>,
@@ -5691,12 +5906,16 @@ class DesktopAppServerService {
     if (!item) {
       throw new Error("This local thread is no longer eligible in Factory.");
     }
+    if (item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && item.prMode === "late") {
+      throw new Error("Complete the PR Late workflow and approve its verified commit in Factory.");
+    }
     if (item.peer) {
       throw new Error(`This thread runs on ${item.peer.instanceLabel}. Open the pull request from that host.`);
     }
     if (!item.worktreePath) {
       throw new Error("This local thread has no local checkout path.");
     }
+    guardFactoryLaunchLocalPr(getExistingDesktopConfigStore()?.read("factory"), item);
     const ownedProjectKey = item.ownerProjectKey ?? item.projectKey;
     const project = authorize ? await this.resolveFactoryProject(ownedProjectKey)
       : await this.resolveOwnedFactoryProjectContext(ownedProjectKey, item.worktreePath);
@@ -5709,6 +5928,7 @@ class DesktopAppServerService {
 
     return await openFactoryLocalPullRequest(
       {
+        beforePublish: () => guardFactoryLaunchLocalPr(getExistingDesktopConfigStore()?.read("factory"), item),
         authorize: authorize ? async (headOid) => {
           await authorize(headOid);
           await this.assertFactoryPublicationPolicy(ownedProjectKey, cwd, origin, item.baseBranch, request.draft === true);
@@ -5766,6 +5986,7 @@ class DesktopAppServerService {
     request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
     automatic?: { headOid: string; draft?: boolean },
   ): Promise<FactoryAdvanceLocalStepResultPayload> {
+    if (request.approval) throw new Error("Only the local operator window can approve publication.");
     const key = buildThreadIdentityKey(request.backend, request.threadId);
     if (this.runningFactoryWorkflowSteps.has(key)) throw new Error("A Factory workflow step is already running for this thread.");
     this.runningFactoryWorkflowSteps.add(key);
@@ -5804,7 +6025,9 @@ class DesktopAppServerService {
     const workflowRunStore = createFactoryWorkflowRunStorage();
     const candidateProjectKey = request.ownerProjectKey ?? request.projectKey;
     const resolvedItem = await this.resolveOwnedLocalItemForAction(candidateProjectKey, request.backend, request.threadId);
-    const ownedProjectKey = resolvedItem?.ownerProjectKey ?? resolvedItem?.projectKey ?? candidateProjectKey;
+    if (!resolvedItem) throw new Error("This local thread is no longer eligible in Factory.");
+    const ownedProjectKey = resolvedItem.ownerProjectKey ?? resolvedItem.projectKey;
+    const late = resolvedItem.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && resolvedItem.prMode === "late";
     if (automatic && (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
       || !hasFactoryAutomaticWorkflowGrant(ownedProjectKey, getExistingDesktopConfigStore()?.read("factory"))
       || !resolvedItem?.disposition.auto || resolvedItem.headOid !== automatic.headOid
@@ -5812,20 +6035,15 @@ class DesktopAppServerService {
       || (automatic.draft !== undefined && Boolean(resolvedItem.disposition.nextStep.step.draft) !== automatic.draft))) {
       throw new FactoryWorkflowAuthorityChanged("Factory workflow authority or the worktree head changed.");
     }
+    const control = late ? reserveFactoryLaunchControl(resolvedItem, request, workflowRunStore) : undefined;
     return await advanceFactoryLocalStep(
       {
-        readLocalItem: async (_projectKey, backend, threadId) => {
-          if (resolvedItem && resolvedItem.backend === backend && resolvedItem.threadId === threadId) {
-            return resolvedItem;
-          }
-          return await this.resolveOwnedLocalItemForAction(ownedProjectKey, backend, threadId);
-        },
+        readLocalItem: async (_projectKey, backend, threadId) =>
+          resolvedItem.backend === backend && resolvedItem.threadId === threadId ? resolvedItem : undefined,
         readWorkflowLibrary: () => getExistingDesktopConfigStore()?.read("factory").workflowLibrary
           ?? { workflows: [], snippets: [], assignments: {} },
-        readWorkflowRun: (backend, threadId) => workflowRunStore.get(backend, threadId),
-        saveWorkflowRun: (run) => {
-          workflowRunStore.upsert(run);
-        },
+        readWorkflowRun: control?.readWorkflowRun ?? ((backend, threadId) => workflowRunStore.get(backend, threadId)),
+        saveWorkflowRun: control?.saveWorkflowRun ?? ((run) => { workflowRunStore.upsert(run); }),
         listProjectSkills: (projectKey) => this.listFactoryProjectSkills({ projectKey }),
         submitThreadReply: async ({ backend, threadId, prompt }) => {
           const result = await getDesktopBackendRegistry().submitThreadReply(
@@ -5915,14 +6133,14 @@ class DesktopAppServerService {
       { ...request, projectKey: ownedProjectKey },
     ).catch((error: unknown) => {
       const step = resolvedItem?.disposition.nextStep?.step;
-      if (automatic && resolvedItem && step && !(error instanceof FactoryWorkflowAuthorityChanged)) {
+      if (!late && automatic && step && !(error instanceof FactoryWorkflowAuthorityChanged)) {
         recordFactoryAutomaticWorkflowFailure({
           readWorkflowRun: (backend, threadId) => workflowRunStore.get(backend, threadId),
           saveWorkflowRun: (run) => { workflowRunStore.upsert(run); },
         }, resolvedItem, step, Date.now());
       }
       throw error;
-    });
+    }).finally(() => control?.finish());
   }
 
   private async resolveFactoryLocalDelivery(projectKey: string, item: FactoryLocalItem) {
@@ -5935,11 +6153,138 @@ class DesktopAppServerService {
     return { project, baseRef };
   }
 
+  installFactoryLaunchOwner(owner: FactoryLaunchOwner): void {
+    if (this.prPollingShuttingDown || this.factoryLaunchOwner) throw new Error("Factory launch owner is unavailable or already installed.");
+    this.factoryLaunchOwner = owner;
+    this.startFactoryLaunchScheduler();
+  }
+
+  async requestFactoryLaunch(): Promise<void> {
+    this.factoryLaunchScheduler?.request();
+    await this.factoryLaunchScheduler?.drain();
+  }
+
+  private startFactoryLaunchScheduler() {
+    const owner = this.factoryLaunchOwner;
+    if (!owner || this.factoryLaunchScheduler || !this.ownerNavigationActive || this.prPollingShuttingDown) return;
+    const scheduler = createFactoryAutomaticScheduler({
+      owner,
+      store: createFactoryWorkflowRunStorage(),
+      discover: async () => {
+        if (!this.factoryLaunchLeaseHeld()) return [];
+        const config = getExistingDesktopConfigStore()?.read("factory");
+        const keys = Object.entries(config?.workflowLibrary?.assignments ?? {})
+          .filter(([key, assignment]) => key.startsWith("directory:")
+            && assignment.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && assignment.automation?.mode === "live"
+            && !assignment.automation.paused && hasFactoryAutomaticWorkflowGrant(key, config))
+          .map(([key]) => key);
+        return this.readLocalOnlyFactoryItems(keys, { launch: true });
+      },
+      ready: (item, setup, reservation) => this.factoryLaunchReady(item, setup, reservation),
+      ownsClaim: () => this.factoryLaunchLeaseHeld(),
+      confirm: (item, selected, reservation) => this.confirmFactoryLaunch(item, selected, reservation),
+      failed: (error) => logDebug("Factory launch observation failed", { error: String(error) }),
+    });
+    this.factoryLaunchScheduler = scheduler;
+    // Restart, lease handover, a saved grant or a completed review can all
+    // make work eligible without a turn notification or an open window.
+    this.factoryLaunchTimer = setInterval(scheduler.request, 60_000);
+    this.factoryLaunchTimer.unref();
+    scheduler.request();
+  }
+
+  private factoryLaunchLeaseHeld(): boolean {
+    if (!this.ownerNavigationActive || this.prPollingShuttingDown
+      || !getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) return false;
+    const registry = getDesktopBackendRegistry();
+    return !registry.isRestartGateClosed() && registry.getStartupProviderRefreshStatus()?.state === "ready";
+  }
+
+  private factoryLaunchReady(
+    item: FactoryLocalItem, setup?: Awaited<ReturnType<FactoryLaunchOwner["readSetup"]>>, reservation?: FactoryLaunchReservation,
+  ): boolean {
+    if (!this.factoryLaunchLeaseHeld()) return false;
+    const config = getExistingDesktopConfigStore()?.read("factory");
+    const library = config?.workflowLibrary;
+    const assignment = library?.assignments[item.projectKey];
+    const automation = assignment?.automation;
+    if (!library || !item.worktreePath || assignment?.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID
+      || !hasFactoryAutomaticWorkflowGrant(item.projectKey, config)
+      || automation?.mode !== "live" || automation.paused || automation.excludedThreadRefs.includes(item.threadRef)) return false;
+    if (setup) {
+      // The repository can narrow publication to Ask even when the profile allows Ready.
+      const plan = resolveFactoryLaunchPlan(item.projectKey, item.worktreePath, item.branch, item.baseBranch, library, setup.workflow);
+      if (item.policyKey !== plan.policyKey) return false;
+    }
+    const registry = getDesktopBackendRegistry();
+    const key = buildThreadIdentityKey(item.backend, item.threadId);
+    return !this.runningFactoryWorkflowSteps.has(key) && !this.openingFactoryPullRequests.has(key)
+      && !registry.resolvePausedThreadProject(item)
+      && (reservation ? reservation.ownsReservation() : !registry.stackThreadActive(item) && !registry.threadSettleBusy(item));
+  }
+
+  private async confirmFactoryLaunch(
+    item: FactoryLocalItem,
+    selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean },
+    reservation?: FactoryLaunchReservation,
+  ) {
+    const registry = getDesktopBackendRegistry();
+    const { backend, threadId } = item;
+    const [project, threads, activity, locked, cwd] = await Promise.all([
+      this.resolveFactoryProject(item.projectKey),
+      this.readFactoryDeliveryRepoThreads(item.projectKey, "local"),
+      reservation ? undefined : this.readDependencyPrerequisiteActivity({ backend, threadId }),
+      registry.isThreadLocked({ backend, threadId }),
+      registry.resolveThreadWorkspaceCwd(backend, threadId),
+    ]);
+    const own = threads.filter((thread) => thread.threadRef === item.threadRef);
+    const owner = own[0];
+    const replay = selected.resume && selected.step.kind === "open_pr";
+    const otherPublisher = threads.some((thread) => thread.threadRef !== item.threadRef
+      && (thread.pullRequests.some((pr) => pr.headBranch === item.branch)
+        || thread.branches.includes(item.branch!) && (thread.status === "active" || thread.adoptionAllowed)));
+    if (!project?.path || !project.origin || !item.worktreePath || !item.branch || !cwd
+      || own.length !== 1 || !owner?.adoptionAllowed || !owner.worktreePath
+      || (owner.status !== "idle" && !(reservation && owner.status === "active"))
+      || normalizeWorktreePathForComparison(cwd) !== normalizeWorktreePathForComparison(item.worktreePath)
+      || normalizeWorktreePathForComparison(owner.worktreePath) !== normalizeWorktreePathForComparison(cwd)
+      || !owner.branches.includes(item.branch) || otherPublisher || (!replay && owner.pullRequests.length)
+      || locked || (reservation ? !reservation.ownsReservation()
+        : !activity || activity.working || (!selected.resume && activity.latestStatus !== "completed"))) {
+      throw new Error("Factory could not confirm a single idle owner on the intended branch.");
+    }
+    const { host, owner: org, repo, remoteName } = project.origin;
+    await confirmFactoryLaunchCheckout(item, project.path, `${host}/${org}/${repo}`, remoteName ?? "origin");
+    const overlay = await this.getOverlayStore().getThreadOverlayState({ backend, threadId });
+    if ((overlay?.snoozedUntil ?? 0) > Date.now()) throw new Error("The Factory thread is snoozed.");
+    if (!selected.reconcileOnly && (selected.step.kind === "verify" || selected.step.kind === "open_pr")) {
+      const live = registry.reviewsInProgress();
+      for (const review of live) {
+        if (review.parentBackend === backend && review.parentThreadId === threadId) {
+          throw new Error("Wait for the current review to finish.");
+        }
+      }
+      for (const review of createThreadReviewStorage().iterate({ backend, threadId, status: "all" })) {
+        if (review.status === "open" && review.items.some((finding) => finding.status === "open")) {
+          throw new Error("Resolve open review findings before verification or publication.");
+        }
+      }
+    }
+  }
+
+  async approveFactoryLaunch(request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload> {
+    if (!this.factoryLaunchScheduler) throw new Error("Wait for the local Factory owner to finish starting.");
+    return await this.factoryLaunchScheduler.approve(request);
+  }
+
   private scheduleAutomaticFactorySteps(items: readonly FactoryLocalItem[]) {
     if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) return;
+    if (items.some((item) => item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && item.prMode === "late"
+      && (item.disposition.auto || item.run?.running?.claim))) this.factoryLaunchScheduler?.request();
     const config = getExistingDesktopConfigStore()?.read("factory");
     const item = items.find((candidate) => {
       const step = candidate.disposition.nextStep?.step;
+      if (candidate.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && candidate.prMode === "late") return false;
       return !candidate.peer && candidate.headOid && candidate.disposition.auto && step
         && hasFactoryAutomaticWorkflowGrant(candidate.ownerProjectKey ?? candidate.projectKey, config)
         && !this.runningFactoryWorkflowSteps.has(buildThreadIdentityKey(candidate.backend, candidate.threadId))
@@ -5967,12 +6312,24 @@ class DesktopAppServerService {
       });
   }
 
+  private readonly factoryDeliveryChecks = new Map<string, Promise<boolean>>();
+
   private async advanceFactoryWorkflowAfterTurn(identity: { backend: AppServerBackendKind; threadId: string }) {
     if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) return;
     const thread = getDesktopBackendRegistry().getCachedNavigationThread(identity);
     const projectKey = thread && normalizeFactoryLocalProjectKey(thread as NavigationThreadSummary);
     const config = getExistingDesktopConfigStore()?.read("factory");
     if (!projectKey || !hasFactoryAutomaticWorkflowGrant(projectKey, config)) return;
+    if (config?.workflowLibrary?.assignments[projectKey]?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID) {
+      let remote = this.factoryDeliveryChecks.get(projectKey);
+      if (!remote) {
+        remote = this.resolveFactoryProject(projectKey, undefined, { useCachedOrigin: true })
+          .then((project) => Boolean(project?.origin))
+          .finally(() => this.factoryDeliveryChecks.delete(projectKey));
+        this.factoryDeliveryChecks.set(projectKey, remote);
+      }
+      if (await remote) return;
+    }
     const items = await this.readLocalOnlyFactoryItems([projectKey]);
     this.scheduleAutomaticFactorySteps(items.filter((item) => item.backend === identity.backend && item.threadId === identity.threadId));
   }
@@ -5980,6 +6337,7 @@ class DesktopAppServerService {
   async advanceFactoryLocalStep(
     request: FactoryAdvanceLocalStepRequestPayload,
   ): Promise<FactoryAdvanceLocalStepResultPayload> {
+    if (request.approval) throw new Error("Only the local operator window can approve publication.");
     if (request.instanceId) {
       const remote = this.resolveRemoteFactoryPeer(request.instanceId);
       if (remote) {
@@ -7056,6 +7414,7 @@ class DesktopAppServerService {
             limit,
             viewOnly: true,
             countsAsActivity: false,
+            allowProviderWake: false,
           }).catch(() => undefined);
           return response ? summarizePostReviewTurns(response.replay.messages, since, limit) : [];
         }));
@@ -7279,6 +7638,11 @@ class DesktopAppServerService {
   }
 
   async listLocalFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
+    return recorder ? recorder.refresh("projects.list", "owner", () => this.observeListLocalFactoryProjects(includePinned))
+      : this.observeListLocalFactoryProjects(includePinned);
+  }
+
+  private async observeListLocalFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
     const store = this.getOverlayStore();
     const launchpads = await store.listDirectoryLaunchpads();
     const config = getExistingDesktopConfigStore();
@@ -7654,6 +8018,10 @@ class DesktopAppServerService {
       projects: truncated ? all.slice(0, FACTORY_PEER_PROJECTS_LIMIT) : all,
       ...(truncated ? { truncated: true } : {}),
     };
+  }
+
+  async readFactoryStageHistory(backend: AppServerBackendKind, threadId: string) {
+    return createFactoryWorkflowRunStorage().get(backend, threadId);
   }
 
   async listFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
@@ -8611,6 +8979,27 @@ class DesktopAppServerService {
     return { backend: kind, thread, overlay, directories, remotes, attached: overlay?.prs ?? [], branch: thread.observedGitBranch ?? thread.gitBranch };
   }
 
+  /** Share only outstanding inventory and remote reads. Every link must
+   * still select a repository belonging to its own backend and thread. */
+  async readTranscriptWorkflow(backend: string, threadId: string, url: string) {
+    const ref = parseCiRunUrl(url);
+    if (!ref || ref.repository.provider !== "github") throw new ForgeReadError("invalid_arguments", "Use a GitHub Actions run link.");
+    const key = JSON.stringify([backend, threadId]);
+    let scope = this.workflowScopes.get(key);
+    if (!scope) {
+      if (this.workflowScopes.size >= 8) throw new ForgeReadError("rate_limited", "Too many workflow lookups. Try again shortly.");
+      scope = this.resolveForgeThreadScope(backend, threadId)
+        .then((resolved) => new Set(resolveForgeRepositories({}, resolved).map(forgeRepositoryKey)))
+        .finally(() => this.workflowScopes.delete(key));
+      this.workflowScopes.set(key, scope);
+    }
+    if (!(await scope).has(forgeRepositoryKey(ref.repository))) {
+      throw new ForgeReadError("forbidden", "Repository is outside the target thread's linked remotes and attached PR/MR repositories.");
+    }
+    this.workflowReads ??= new TranscriptWorkflowReads(this.getForgeCiClient());
+    return this.workflowReads.read(url);
+  }
+
   /** The calling thread's repositories, PRs, branch and directories. */
   private async forgePrToolScope(context: AgentToolCallContext): Promise<ForgePrToolScope> {
     const scope = await this.resolveForgeThreadScope(context.backend, context.threadId);
@@ -9017,6 +9406,12 @@ class DesktopAppServerService {
     return new ForgePrToolService({
       enabled: (provider) => getDesktopSettingsService().isForgeEnabled(provider),
       clients: { github: this.githubPrToolClient, gitlab: this.gitlabPrToolClient },
+      prepareCreate: context ? (repository, head) => prepareFactoryLaunchCreate(
+        () => getExistingDesktopConfigStore()?.read("factory"),
+        { repository, head, backend: context.backend, threadId: context.threadId },
+        (project) => this.resolveCanonicalRepositoryKeyForProject(project),
+        (projects) => this.readLocalOnlyFactoryItems(projects),
+      ) : undefined,
       defaultMergeMethod: () => getDesktopSettingsService().resolveDefaultMergeMethod(),
       assertCanMerge: (repository, number) => {
         const marker = repository.provider === "gitlab" ? "-/merge_requests" : "pull";
@@ -9088,9 +9483,20 @@ class DesktopAppServerService {
       : undefined;
   }
 
+  private async guardFactoryPrCreation(args: ForgePrToolArgs, scope: ForgePrToolScope, context: AgentToolCallContext) {
+    const repository = this.forgePrToolService().resolveRepository(args, scope);
+    await guardFactoryLaunchCreatePullRequest(
+      getExistingDesktopConfigStore()?.read("factory"),
+      { repository, head: args.head, backend: context.backend, threadId: context.threadId },
+      (project) => this.resolveCanonicalRepositoryKeyForProject(project),
+      (projects) => this.readLocalOnlyFactoryItems(projects),
+    );
+  }
+
   /** The repository and settled arguments of a call, so an approval prompt names them and a bad call fails first. */
   async prepareForgePrToolForAgent(operation: ForgePrToolOperation, args: ForgePrToolArgs, context: AgentToolCallContext): Promise<ForgePrToolPreflightResult> {
     const scope = await this.forgePrToolScope(context);
+    if (operation === "create_pull_request") await this.guardFactoryPrCreation(args, scope, context);
     if (operation === "publish_stack_layer") {
       const prepared = await this.forgePrToolService().prepare(operation, args, scope, context.signal);
       const { repository } = prepared;
@@ -9199,6 +9605,7 @@ class DesktopAppServerService {
   /** Pull request and issue tools act only in the calling thread's own repositories. */
   async runForgePrToolForAgent(operation: ForgePrToolOperation, args: ForgePrToolArgs, context: AgentToolCallContext): Promise<unknown> {
     const scope = await this.forgePrToolScope(context);
+    if (operation === "create_pull_request") await this.guardFactoryPrCreation(args, scope, context);
     if (operation === "merge_pull_request") this.assertProjectMerges(context, args, scope);
     const stackDemand = { signal: context.signal, priority: () => PR_METADATA_PRIORITY.selected };
     if (operation === "publish_stack_layer") return await this.publishStackLayer(args, context, scope);
@@ -9319,10 +9726,14 @@ class DesktopAppServerService {
     const threadId = thread.id;
     // Snapshot reads must not call rememberPrStatuses: it publishes transitions.
     const observations = new Map<string, { pr: PrSummary; fetchedAt: number }>();
-    const persisted = this.prStatusRegistryLoaded ? [] : Object.values(await this.getOverlayStore().readPrStatusCache());
-    for (const entry of [...attached.map((pr) => ({ pr, fetchedAt: overlay?.prsFetchedAt ?? 0 })), ...persisted, ...this.prStatusRegistry.values()]) {
-      const key = getPrStatusKey(entry.pr);
-      if (!observations.has(key) || observations.get(key)!.fetchedAt < entry.fetchedAt) observations.set(key, { pr: entry.pr, fetchedAt: entry.fetchedAt });
+    // Explicit provider reads never consume cached observations. In
+    // particular, checking one attached review must not scan every PR.
+    if (!args.refresh) {
+      const persisted = this.prStatusRegistryLoaded ? [] : Object.values(await this.getOverlayStore().readPrStatusCache());
+      for (const entry of [...attached.map((pr) => ({ pr, fetchedAt: overlay?.prsFetchedAt ?? 0 })), ...persisted, ...this.prStatusRegistry.values()]) {
+        const key = getPrStatusKey(entry.pr);
+        if (!observations.has(key) || observations.get(key)!.fetchedAt < entry.fetchedAt) observations.set(key, { pr: entry.pr, fetchedAt: entry.fetchedAt });
+      }
     }
     const enabled = (provider: "github" | "gitlab") => getDesktopSettingsService().isForgeEnabled(provider);
     const service = new ForgeReadService({
@@ -12087,6 +12498,11 @@ class DesktopAppServerService {
     if (this.prPollingShuttingDown) return;
     this.prPollingShuttingDown = true;
     this.ownerNavigationActive = false;
+    if (this.factoryLaunchTimer) clearInterval(this.factoryLaunchTimer);
+    this.factoryLaunchTimer = undefined;
+    this.factoryLaunchScheduler?.dispose();
+    this.factoryLaunchScheduler = undefined;
+    this.factoryLaunchOwner = undefined;
     this.invalidateOwnerNavigationMetadata();
     this.ownerNavigationPrInventory?.abort.abort();
     this.ownerNavigationMetadataAbort?.abort();
@@ -12676,10 +13092,7 @@ class DesktopAppServerService {
     // of a thread in a project that repairs it.
     const allowsRepair = (candidate: { backend: AppServerBackendKind; threadId: string }) => {
       const automation = this.threadForgeAutomation(candidate);
-      const kinds = pr.mergeState === "conflicting" && this.mergeConflictWorkflowEnabled(candidate)
-        ? ["merge-conflict" as const] : eventKinds;
-      return kinds.some((kind) => projectAllowsAutoFixKind(automation, kind))
-        && !(automation?.handsOff && findHandsOffMatch(automation, pr));
+      return allowsForgeRepair(automation, pr, eventKinds, () => this.mergeConflictWorkflowEnabled(candidate));
     };
     const winner = await store.getPrAutoDispatchCandidateWinner({
       prKey,
@@ -12716,7 +13129,21 @@ class DesktopAppServerService {
       const threadKeys = winner
         ? [buildThreadIdentityKey(winner.backend, winner.threadId)]
         : [];
-      const outcomes = threadKeys.length > 0
+      const recovery = this.launchRecovery;
+      const receipt = recovery && pr.headSha && !isTerminalPullRequest(pr) ? recovery.receipt(pr) : undefined;
+      const recoveryProject = winner && this.recoveryProject(winner);
+      const recoveryWinner = recoveryProject && recovery && this.isPrAutoDispatchAvailable()
+        && !isTerminalPullRequest(pr) && this.ownsLaunchRecovery(recoveryProject);
+      if (receipt && recovery && this.backgroundPrPollingEnabled) {
+        const owner = parseThreadUrl(receipt.threadRef);
+        if (owner?.backend && owner.threadId && this.recoveryProject({ backend: owner.backend, threadId: owner.threadId }) === receipt.projectKey) {
+          void recovery.observe({
+            backend: owner.backend, threadId: owner.threadId, pr, projectKey: receipt.projectKey,
+            threadRef: receipt.threadRef, canAdmit: async () => false,
+          }).catch(() => appServerLog.warn("Could not reconcile PR Late recovery", { prKey }));
+        }
+      }
+      const outcomes = threadKeys.length > 0 && (!receipt || !getPrAutoDispatchEventKinds(pr).length)
         ? await coordinator.handleStatusSnapshot({
             pr,
             threadKeys,
@@ -12760,8 +13187,8 @@ class DesktopAppServerService {
           !projectAllowsPrWatches(this.threadKeyForgeAutomation(threadKey))
         );
       if (this.backgroundPrPollingEnabled && (hasWatch || !watchesHeld)) {
-        const failureCoveredThreadKeys = new Set(
-          outcomes.flatMap((outcome) =>
+        const failureCoveredThreadKeys = new Set<string>(
+          recoveryProject && !recoveryWinner ? [] : outcomes.flatMap((outcome) =>
             outcome.status === "scheduled"
             || outcome.status === "pending"
             || (outcome.status === "duplicate" && pr.mergeState === "conflicting"
@@ -12770,6 +13197,16 @@ class DesktopAppServerService {
               : [],
           ),
         );
+        // A repeated failure can arrive after the Auto-fix lease was consumed,
+        // or during startup before its pending row has been restored.
+        if (receipt || (recoveryWinner && outcomes.some(outcome =>
+          outcome.status === "scheduled" || outcome.status === "pending"))) {
+          for (const key of watchThreadKeys ?? []) failureCoveredThreadKeys.add(key);
+          if (receipt) {
+            const owner = parseThreadUrl(receipt.threadRef);
+            if (owner?.backend && owner.threadId) failureCoveredThreadKeys.add(buildThreadIdentityKey(owner.backend, owner.threadId));
+          }
+        }
         const dispatched = await this.getPrStatusWatchCoordinator()
           .handleStatusSnapshot(pr, prObservedAt, failureCoveredThreadKeys);
         if (dispatched > 0) {
@@ -15700,7 +16137,7 @@ class DesktopAppServerService {
     const keys = this.primaryPrThreadsByKey.get(prKey);
     if (!keys?.size) return;
     const preferred = winner && buildThreadIdentityKey(winner.backend, winner.threadId);
-    for (const key of new Set([...(preferred ? [preferred] : []), ...keys])) {
+    for (const key of forgeObserverOrder(keys, preferred)) {
       const thread = parseThreadIdentityKey(key);
       if (!thread) continue;
       const allowed = () => {
@@ -15726,6 +16163,91 @@ class DesktopAppServerService {
     }
   }
 
+  private launchRecovery?: ReturnType<typeof createFactoryLaunchRecovery>;
+
+  private ownsLaunchRecovery(projectKey: string) {
+    return getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
+      && hasFactoryAutomaticWorkflowGrant(projectKey, getExistingDesktopConfigStore()?.read("factory"));
+  }
+
+  installFactoryLaunchRecovery(ports: FactoryRecoveryOwnerPorts) {
+    const registry = getDesktopBackendRegistry();
+    const engine = createFactoryLaunchRecovery({
+      ...ports, ...recoveryWorktree(registry),
+      store: createFactoryRecoveryStorage(),
+      ci: createRecoveryCi(this.getForgeCiClient()),
+      now: Date.now,
+      readAutomation: async (projectKey, threadRef) => {
+        const current = await ports.readAutomation(projectKey, threadRef);
+        if (this.launchRecovery !== engine || !this.ownsLaunchRecovery(projectKey)) return;
+        return current;
+      },
+      conflict: input => this.runMergeConflictWorkflow(input),
+      report: ({ backend, threadId, pr }, receipt) => {
+        const url = receipt.runId ? pr.url.replace(/\/pull\/\d+.*$/, "/actions/runs/" + receipt.runId) : pr.failedCheckUrl;
+        const counts = receipt.counters;
+        this.prActivity.record({
+          category: "repair", source: "Auto-fix", prKeys: [getPrStatusKey(pr)],
+          threadKeys: [buildThreadIdentityKey(backend, threadId)],
+          tone: receipt.phase === "held" ? "warning" : "ok",
+          message: ["PR Late", receipt.detail, url, receipt.baseRunId && "base run " + receipt.baseRunId,
+            receipt.jobIds?.length && "jobs " + receipt.jobIds.join(", "), ...receipt.models,
+            "retries " + counts.failedJobRetries + ", turns " + counts.repairTurns + ", pushes " + counts.pushes
+              + ", reserved $" + counts.reservedUsd + (counts.estimatedUsd === undefined ? "" : ", estimated $" + counts.estimatedUsd),
+          ].filter(Boolean).join(" · "),
+        });
+      },
+    });
+    this.launchRecovery = engine;
+    return () => { if (this.launchRecovery === engine) this.launchRecovery = undefined; };
+  }
+
+  private recoveryAssignment(owner: ForgeDelivery["context"]["owner"]) {
+    const project = this.threadForgeDirectoryKey(owner);
+    if (!project) return;
+    const assignment = getExistingDesktopConfigStore()?.read("factory")?.workflowLibrary?.assignments[project];
+    if (assignment && (assignment.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID || "automation" in assignment)) {
+      return { project, assignment };
+    }
+  }
+
+  private recoveryProject(owner: ForgeDelivery["context"]["owner"]) {
+    return this.recoveryAssignment(owner)?.project;
+  }
+
+  private recoveryHold(owner: ForgeDelivery["context"]["owner"]) {
+    const selected = this.recoveryAssignment(owner);
+    if (!selected) return;
+    const policy = resolveFactoryProjectAutomation(selected.assignment);
+    if (policy.mode !== "live") return "PR Late recovery held in observe mode.";
+    if (policy.paused) return "PR Late recovery held while automation is paused.";
+    if (policy.excludedThreadRefs.includes(buildThreadUrl(owner))) return "PR Late recovery held for an excluded thread.";
+  }
+
+  private recoveryRoute(owner: ForgeDelivery["context"]["owner"], pr: PrSummary) {
+    const recovery = this.launchRecovery;
+    const projectKey = this.recoveryProject(owner);
+    const receipt = recovery?.receipt(pr);
+    const prKey = getPrStatusKey(pr);
+    if (!projectKey && !receipt) return;
+    return async (canAdmit: () => Promise<boolean>, claimWorkspace: () => Promise<boolean>) => {
+      if (receipt) return "PR Late already claimed this head.";
+      if (!projectKey) return;
+      const hold = this.recoveryHold(owner);
+      if (hold) return hold;
+      if (!recovery) return;
+      const event = {
+        backend: owner.backend, threadId: owner.threadId, projectKey, threadRef: buildThreadUrl(owner), pr, claimWorkspace,
+        canAdmit: async () => await canAdmit() && this.recoveryProject(owner) === projectKey
+          && !getDesktopBackendRegistry().resolvePausedThreadProject(owner)
+          && this.prStatusRegistry.get(prKey)?.pr.baseSha === pr.baseSha
+          && this.prStatusRegistry.get(prKey)?.pr.baseRefName === pr.baseRefName,
+      };
+      const result = await recovery.handle(event);
+      return result && "PR Late recovery · " + result.phase;
+    };
+  }
+
   private getPrAutoDispatchCoordinator(): PrAutoDispatchCoordinator {
     if (!this.prAutoDispatchCoordinator) {
       const registry = getDesktopBackendRegistry();
@@ -15746,6 +16268,7 @@ class DesktopAppServerService {
           return winner?.backend === thread.backend && winner.threadId === thread.threadId;
         },
         getBudgetConfig: () => this.prAutoDispatchBudgetConfig,
+        recovery: (owner, pr) => this.recoveryRoute(owner, pr),
         ciWorkflow: (thread, pr) => {
           const workflows = this.workflows;
           if (!workflows) return;
@@ -15769,17 +16292,9 @@ class DesktopAppServerService {
           projectAllowsAutoFixKind(this.threadForgeAutomation(identity), kind),
         handsOff: (identity, pr) => {
           const match = this.prHandsOff(identity, pr);
-          return match ? describeHandsOffMatch(match) : undefined;
+          return match ? describeHandsOffMatch(match) : this.recoveryHold(identity);
         },
-        providerAutomationBlockedReason: (backend) => {
-          const policy = evaluateDesktopProviderAutomationPolicy({
-            provider: backend,
-            callerOrigin: "pr_auto_dispatch",
-          });
-          return policy.decision === "require_human_dispatch"
-            ? (policy.reason ?? `${backend} requires direct operator dispatch.`)
-            : undefined;
-        },
+        providerAutomationBlockedReason: forgeProviderBlock,
         refreshPendingPrs: async (pending) =>
           await this.refreshPendingPrAutoDispatches(pending),
         isPrAttached: ({ backend, threadId, prKey }) =>
@@ -16663,7 +17178,7 @@ class DesktopAppServerService {
     const registry = getDesktopBackendRegistry();
     if (registry.getActiveTurnForThread(target) || await registry.isThreadLocked(target)) return false;
     const response = await registry.readThread({
-      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, preserveAutomaticArchive: true,
+      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, allowProviderWake: false, preserveAutomaticArchive: true,
     });
     return !response.replay.entries.some((entry) => entry.turn?.status === "in_progress");
   }
@@ -16676,7 +17191,7 @@ class DesktopAppServerService {
     Promise<(ThreadDependencyPrerequisiteActivity & { latestStatus?: AppServerThreadTurnMetadata["status"] }) | undefined> {
     const registry = getDesktopBackendRegistry();
     const response = await registry.readThread({
-      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, preserveAutomaticArchive: true,
+      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, allowProviderWake: false, preserveAutomaticArchive: true,
     });
     // Entries arrive oldest first; a turn's latest metadata wins.
     const turns = new Map<string, AppServerThreadTurnMetadata>();
@@ -17188,6 +17703,14 @@ class DesktopAppServerService {
       }
       const didFail = status === "failed" || status === "cancelled" || status === "interrupted";
       const identity = { backend: event.backend, threadId: notification.params.threadId };
+      if (terminal && this.factoryLaunchOwner) {
+        try {
+          this.factoryLaunchOwner.onTerminal({ ...identity, turnId: terminal.id, status: terminal.status });
+        } catch (error) {
+          logDebug("Factory could not record the turn result", { error: String(error) });
+        }
+        this.factoryLaunchScheduler?.request();
+      }
       void this.settleFactoryWorkflowRunForThread(
         identity,
         didFail ? { turnFailed: { message: error ? describeTurnError(error) : `Turn ${status}` } } : undefined,

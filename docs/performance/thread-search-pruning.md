@@ -170,8 +170,8 @@ THREAD_SEARCH_BENCHMARK=1 pnpm test apps/desktop/src/main/__tests__/thread-searc
 pnpm test:sqlite-writes thread-search sqlite-write-metrics voice-navigation-write-budget owner-content-search-persistence overlay-store-usage-pricing state-db.test
 ```
 
-Benchmark logging is opt-in. Normal tests enforce query and operation budgets
-without logging plans or timings. Sandboxer is dormant and was not used.
+Passing tests enforce query and operation budgets with benchmark logging
+available on demand. Sandboxer is dormant and was not used.
 
 ## v1.4.5 native test-fixture investigation
 
@@ -212,5 +212,6 @@ property, executing the same native store path rather than copied SQL.
 The cached setup must compile each distinct statement once. A real failing
 SQLite trigger checks rollback and preparation restoration. The original
 10,000-row cases retain all indexed plan, title-retention, inventory and
-64-row slice assertions under the same five-second limit. CI phase logs
-remain bounded to one JSON record per case.
+64-row slice assertions under the same five-second limit. A failed query-budget
+test reports its recorded phases. Set `THREAD_SEARCH_BENCHMARK=1` to collect
+one phase timing record for every case, including when running on CI.

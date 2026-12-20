@@ -100,8 +100,8 @@ it("rejects unavailable operations before admission and rechecks revocation afte
 it("denies every registered operation without its feature or grants", async () => {
   const open = profile();
   const denied = { code: E.ERR_SCOPE_DENIED };
-  expect(Object.keys(queries)).toHaveLength(69);
-  expect(Object.keys(commands)).toHaveLength(156);
+  expect(Object.keys(queries)).toHaveLength(79);
+  expect(Object.keys(commands)).toHaveLength(159);
   for (const grants of [8191n, 0n]) {
     const owner = open({ capabilities: () => grants ? [] : FEDERATION_CAPABILITIES });
     const caller = { ...context, grants };
@@ -183,8 +183,9 @@ const inventory: DesktopDomainOptions["inventory"] = async () => ({
 });
 
 it("creates only in the requested viewer-visible checkout and never falls back to scratch", async () => {
-  const startThread = vi.fn().mockResolvedValue(target);
-  const owner = profile()({ inventory, registry: { startThread } as unknown as Registry });
+  const startThread = vi.fn().mockResolvedValue({ ...target, executionMode: "default" });
+  const stampOrigin = vi.fn();
+  const owner = profile()({ inventory, stampOrigin, registry: { startThread } as unknown as Registry });
   for (const projectKey of ["p", "missing"]) {
     const request: Dispatch = {
       ...lookup, tag: "thread.create", requestId: projectKey, target: { owner: lookup.owner },
@@ -193,6 +194,7 @@ it("creates only in the requested viewer-visible checkout and never falls back t
     request.payloadHash = await commandHash(request, encodeCbor);
     expect(await owner.dispatch(request, context)).toMatchObject({ outcome: projectKey === "p" ? "completed" : "failed" });
   }
+  expect(stampOrigin).toHaveBeenCalledExactlyOnceWith("viewer", target);
   expect(startThread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ directoryKey: "p", cwd: "/repo" }));
 });
 
@@ -655,4 +657,98 @@ it("preserves reviewed to-do start results and prelaunch refusals across receipt
   expect(await dispatchReviewedTodoStart("owner", client, request)).toEqual(result);
   expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: card.id, seenPrompt: "Start" }));
   expect(action).not.toHaveBeenCalled();
+});
+
+it("binds file.push to blob-write admission and replays the completed delivery without a second claim", async () => {
+  const result = { path: "/downloads/item", sizeBytes: 2, sha256: "00".repeat(32) };
+  const filePush = vi.fn(async () => result);
+  const owner = profile()({}, { filePush } as unknown as DesktopPlatformServices);
+  const request: Dispatch = {
+    tag: "file.push", owner: "owner", target: { owner: "owner" }, requestId: "file", createdAtMs: BigInt(Date.now()),
+    payloadHash: new Uint8Array(32), typedInput: { ref: {
+      transferId: "id", owner: "owner", name: "item", mediaType: "text/plain", purpose: "filePush",
+      digest: new Uint8Array(32), lifetime: BigInt(Date.now() + 5000), length: 2n,
+    } },
+  };
+  request.payloadHash = await commandHash(request, encodeCbor);
+  await expect(owner.dispatch(request, { ...context, grants: 8191n ^ 512n })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(filePush).not.toHaveBeenCalled();
+  const first = await owner.dispatch(request, { ...context, grants: 512n });
+  expect(first).toMatchObject({ outcome: "completed", result });
+  expect(await owner.dispatch(request, context)).toEqual(first);
+  expect(filePush).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ authenticatedOrigin: "viewer", grants: 512n }), request.typedInput.ref);
+});
+
+it("rechecks execution overrides and stamps attributed submissions with the authenticated peer", async () => {
+  const submitTurn = vi.fn().mockResolvedValue({ status: "started", turnId: "turn" });
+  const allowExecutionOverrides = vi.fn(() => false);
+  const owner = profile()({ allowExecutionOverrides, registry: { submitTurn, onEvent: () => vi.fn() } as unknown as Registry });
+  const request = await start("queue");
+  if (request.tag !== "turn.start") throw new Error();
+  const sourceThread = { backend: "claude" as const, threadId: "source", turnId: "invoker" };
+  const overrides = { model: "model", executionMode: "default" as const, fastMode: false, reasoningEffort: "high" };
+  Object.assign(request.typedInput, overrides, { messageOrigin: { kind: "agent", sourceThread } });
+  request.payloadHash = await commandHash(request, encodeCbor);
+  await expect(owner.dispatch(request, context)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(submitTurn).not.toHaveBeenCalled();
+  allowExecutionOverrides.mockReturnValue(true);
+  await expect(owner.dispatch(request, context)).resolves.toMatchObject({ state: "dispatched" });
+  expect(submitTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    ...overrides, origin: "automation", messageOrigin: { kind: "agent", sourceThread: { ...sourceThread, instanceId: "viewer" } },
+  }), "agent");
+});
+
+it("stamps the fork before renaming and never accepts both fork boundaries", async () => {
+  const created = { backend: "codex", threadId: "child" };
+  const stampOrigin = vi.fn();
+  const forkThread = vi.fn().mockResolvedValue({ ...created, executionMode: "default", workMode: "local", sourceThreadId: target.threadId });
+  const renameThread = vi.fn();
+  const owner = profile()({ stampOrigin, inventory, registry: { forkThread, renameThread } as unknown as Registry });
+  const request: Dispatch = {
+    ...lookup, tag: "thread.fork", createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32),
+    typedInput: { projectKey: "p", beforeTurnId: "turn", deferGoalContinuation: false, title: "child" },
+  };
+  request.payloadHash = await commandHash(request, encodeCbor);
+  await owner.dispatch(request, context);
+  expect(forkThread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    sourceThreadId: target.threadId, beforeTurnId: "turn", directoryPath: "/repo", deferGoalContinuation: false,
+  }));
+  expect(stampOrigin).toHaveBeenCalledExactlyOnceWith("viewer", created);
+  expect(stampOrigin).toHaveBeenCalledBefore(renameThread);
+  request.typedInput.turnId = "turn";
+  await expect(commandHash(request, encodeCbor)).rejects.toThrow();
+});
+
+it("rejects missing platform ports before admitting durable work", async () => {
+  const owner = profile()({}, { pty: {}, messaging: {} } as DesktopPlatformServices);
+  const base = { owner: "owner", createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32) };
+  const requests: Dispatch[] = [
+    { ...base, requestId: "rename", tag: "pty.rename", target: { sessionId: "s" }, typedInput: { lease: "l", name: "name" } },
+    { ...base, requestId: "export", tag: "messaging.exportOriginal", target: { thread: target },
+      typedInput: { attachmentId: "a", receiptId: "r" } },
+    { ...base, requestId: "push", tag: "file.push", target: { owner: "owner" }, typedInput: { ref: {
+      transferId: "f", owner: "owner", name: "f", mediaType: "text/plain", purpose: "filePush",
+      digest: new Uint8Array(32), lifetime: 1n, length: 2n,
+    } } },
+  ];
+  const measured = await measureSqliteWrites(async () => {
+    for (const request of requests) {
+      request.payloadHash = await commandHash(request, encodeCbor);
+      await expect(owner.dispatch(request, context), request.tag).rejects.toMatchObject({ code: E.ERR_PROFILE_UNSUPPORTED });
+    }
+  });
+  expect(measured.writes.commits).toBe(0);
+});
+
+it("keeps terminal consumption off the durable command path", async () => {
+  expect(Object.keys(commands)).not.toContain("pty.ack");
+  const ack = vi.fn();
+  const platform = { pty: { owns: () => true, service: { ack } } } as unknown as DesktopPlatformServices;
+  profile()({}, platform);
+  const { acknowledgePty } = createDesktopPlatformHandlers(platform);
+  const { writes } = await measureSqliteWrites(async () => {
+    for (let i = 0; i < 4; i++) acknowledgePty({ sessionId: "s", lease: "l", streamId: 5, bytes: 256 * 1024 }, context);
+  });
+  expect(ack).toHaveBeenCalledTimes(4);
+  expect(writes.commits).toBe(0);
 });

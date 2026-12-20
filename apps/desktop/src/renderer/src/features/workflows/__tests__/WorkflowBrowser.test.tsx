@@ -29,6 +29,12 @@ const stock: WorkflowGraph = {
 };
 const button = (name: string) => screen.getByRole("button", { name });
 
+async function expandReceipt() {
+  await waitFor(() => expect(document.querySelector(".wf-step > summary")).toBeTruthy());
+  fireEvent.click(document.querySelector(".wf-step > summary")!);
+  await waitFor(() => expect(document.querySelector(".wf-step > small")).toBeTruthy());
+}
+
 function fixture(options: {
   prior?: boolean | "paused" | "schedule";
   importedAttempts?: number;
@@ -127,6 +133,7 @@ function fixture(options: {
           steps: [{ seq: 1, slug: stock.slug, version: 1, node: "approve", status: "failed", started: 1, micros: 0,
             accounting: [{
               measuredMicros: 12300, estimatedMicros: 20000, promptCacheSavedMicros: 9,
+              scriptSteps: [{ kind: "agentTask", labelDigest: "b".repeat(64), outcome: "failed", replayed: true }],
               requested: { template: "merge-verify", selector: "team-verify", backend: "codex", model: "initial",
                 reasoningEffort: "medium", effective: { backend: "claude", model: "routed", reasoningEffort: "high" } },
             }, { measuredMicros: 0, estimatedMicros: 1000 }] }],
@@ -398,7 +405,8 @@ it("displays the selected receipt and retries at a failed step only with owner e
   expect(request).toHaveBeenCalledWith({ operation: "workflow_retry", actor: { backend: "codex", threadId: "agent-1" },
     args: { runId: "run-1", from: "failed_step" } });
   await screen.findByText("Run list unavailable.");
-  await screen.findByText(/Retry of run-1/);
+  const retry = await screen.findByRole("button", { name: "Copy Retry of" });
+  expect(retry.closest(".wf-identity")?.textContent).toContain("run-1");
   expect(screen.queryByText("Prepare release notes")).toBeNull();
   expect(screen.queryByText("Merge acknowledged")).toBeNull();
   expect(screen.queryByRole("button", { name: "Retry approve" })).toBeNull();
@@ -419,11 +427,14 @@ it("pairs requested and routed models with the cost on the accounted step only",
   fireEvent.click(await screen.findByRole("button", { name: "Inspect" }));
   fireEvent.click(await screen.findByRole("button", { name: "Runs" }));
   await screen.findByText("Prepare release notes");
+  await expandReceipt();
   const measured = screen.getByText(/Measured \$0\.0123/);
   const summary = measured.parentElement!;
   expect(summary.textContent).toContain("Requested · codex / initial / medium");
   expect(summary.textContent).toContain("Template merge-verify · Selector team-verify");
   expect(summary.textContent).toContain("Routed · claude / routed / high");
+  expect(summary.textContent).toContain("agentTask · Failed · Replayed");
+  expect(summary.textContent).toContain("b".repeat(64));
   expect(screen.getAllByText(/Requested ·/)).toHaveLength(1);
 });
 
@@ -517,6 +528,7 @@ it("guards prompt and Agent links while another tab owns a draft", async () => {
   expect(onOpenPrompts).not.toHaveBeenCalled();
   fireEvent.click(button("Definition"));
   fireEvent.click(button("Cancel editing"));
+  fireEvent.click(button("Discard changes"));
   fireEvent.click(button("Triggers"));
   fireEvent.change(screen.getByLabelText("project"), { target: { value: "/draft/path" } });
   fireEvent.click(button("Definition"));
@@ -542,13 +554,14 @@ it("opens the PR-selected run, reads earlier receipts and inspects a child witho
   expect((await screen.findByLabelText("Pull request workflow run")).textContent).toContain("run-1");
   fireEvent.click(await screen.findByRole("button", { name: "Earlier steps" }));
   await screen.findByText(/1 recovered failure/);
+  await expandReceipt();
   expect(request).toHaveBeenCalledWith({ operation: "workflow_runs", actor: { backend: "codex", threadId: "agent-1" },
     args: { slug: stock.slug, runId: "run-1", baseline: "regular", beforeSeq: 101 } });
   expect(screen.getAllByText("check · agent · v3").length).toBeGreaterThan(0);
   expect(screen.getAllByText(/Prompt cache savings.*[$]0.000007/)).toHaveLength(1);
   const inspector = within(screen.getByRole("region", { name: "Node inspector" }));
   fireEvent.click(inspector.getByText(/Step 1 · succeeded/));
-  fireEvent.click(inspector.getByText("Model route · item 1"));
+  fireEvent.click(await inspector.findByText("Model route · item 1"));
   expect(inspector.getByText("Why this model")).toBeTruthy();
   expect(inspector.getByText(/Role reviewer/)).toBeTruthy();
   fireEvent.click(button("Open task"));
@@ -562,6 +575,8 @@ it("opens the PR-selected run, reads earlier receipts and inspects a child witho
 it("keeps the last task status and suppresses owner exceptions on both actions", async () => {
   fixture({ runs: true, prKey: "github.com/owner/repo#7", task: "denied" });
   fireEvent.click(await screen.findByRole("button", { name: "Earlier steps" }));
+  await screen.findByText(/1 recovered failure/);
+  await expandReceipt();
   fireEvent.click(await screen.findByRole("button", { name: "Open task" }));
   await screen.findByText(/Couldn’t read this task/);
   fireEvent.click(button("Cancel task"));
@@ -573,6 +588,8 @@ it("keeps the last task status and suppresses owner exceptions on both actions",
 it("treats unknown task outcomes as terminal and never retries automatically", async () => {
   const request = fixture({ runs: true, prKey: "github.com/owner/repo#7", task: "unknown" });
   fireEvent.click(await screen.findByRole("button", { name: "Earlier steps" }));
+  await screen.findByText(/1 recovered failure/);
+  await expandReceipt();
   fireEvent.click(await screen.findByRole("button", { name: "Open task" }));
   await screen.findByText("Task task-one · Unconfirmed outcome");
   expect(screen.queryByRole("button", { name: "Cancel task" })).toBeNull();
@@ -585,7 +602,8 @@ it.each(["picker", "retry"])("clears PR selection after a %s and permits returni
   const pr = () => screen.getByLabelText("Pull request workflow run");
   if (method === "picker") chooseSelectOption(screen.getByLabelText("Workflow run"), /run-2/);
   else fireEvent.click(button("Retry approve"));
-  await screen.findByText(/Retry of run-1/);
+  const retry = await screen.findByRole("button", { name: "Copy Retry of" });
+  expect(retry.closest(".wf-identity")?.textContent).toContain("run-1");
   expect(pr().textContent).not.toContain("run-1");
   chooseSelectOption(pr(), /run-1/);
   await screen.findByText("Prepare release notes");
@@ -614,6 +632,7 @@ it("does not offer task operations on an owner without the registered task contr
   fixture({ runs: true, prKey: "github.com/owner/repo#7", task: "unavailable" });
   fireEvent.click(await screen.findByRole("button", { name: "Earlier steps" }));
   await screen.findByText(/1 recovered failure/);
+  await expandReceipt();
   expect(screen.queryByRole("button", { name: "Cancel task" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Open task" })).toBeNull();
   expect(screen.getByText("Task task-one · running")).toBeTruthy();

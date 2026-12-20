@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
@@ -45,6 +45,11 @@ async function runCatalogCase(signal: AbortSignal, [models, choice]: CatalogCase
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: /^Model for the new thread:/ }));
     });
+    // The card opens on its Recent tab; the chosen provider's row shows
+    // that provider's editor.
+    const providers = within(screen.getByRole("dialog", { name: "Model for the new thread" }))
+      .getByRole("listbox", { name: "Provider" });
+    fireEvent.click(within(providers).getByRole("option", { selected: true }));
     if (afterOpen) await afterOpen();
     signal.throwIfAborted();
     // The Provider rail chooses the Codex provider, so the Model list

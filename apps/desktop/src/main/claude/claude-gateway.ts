@@ -360,8 +360,8 @@ export class ClaudeGatewaySignInSession {
     child.stdin.on("error", () => {});
     child.on("error", () => this.fail("Claude Code could not start the gateway sign-in."));
     readline.createInterface({ input: child.stdout }).on("line", (line) => this.receive(line));
-    child.stderr.on("data", (chunk: Buffer) => {
-      this.stderrTail = `${this.stderrTail}${chunk.toString("utf8")}`.slice(-MAX_TEXT);
+    child.stderr.setEncoding("utf8").on("data", (text: string) => {
+      this.stderrTail = `${this.stderrTail}${text}`.slice(-MAX_TEXT);
     });
     child.on("close", () => {
       if (isClaudeGatewaySignInFinished(this.step)) return;

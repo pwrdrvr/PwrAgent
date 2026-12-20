@@ -260,7 +260,7 @@ export function ConnectGatewaySetup(props: SetupProps & {
         </div>}
       </>}
       {step === 2 && plan && <>
-        <SettingsCopyValue label="hostname" value={plan.hostname} />
+        <SettingsCopyValue iconOnly label="hostname" value={plan.hostname} />
         <div className="cloudflare-setup__checks">
           {[saved ? "Saved gateway found" : "Active domain and available hostname", "Access team · " + plan.teamDomain,
             "cloudflared installed"].map(label => <div key={label} className="is-pass"><span>PASS</span><strong>{label}</strong></div>)}
@@ -270,7 +270,7 @@ export function ConnectGatewaySetup(props: SetupProps & {
         <p>Traffic will go to {props.listener}.{props.modeChange} Cloudflare checks write permissions during creation.</p>
       </>}
       {step === 3 && <>
-        {gatewayHostname && <SettingsCopyValue label="hostname" value={gatewayHostname} />}
+        {gatewayHostname && <SettingsCopyValue iconOnly label="hostname" value={gatewayHostname} />}
         {marks.length ? <ol className="pair-progress connect-progress" aria-label="Gateway setup progress">
           {marks.map(({ label, state }) => <li key={label} className={`is-${state}`}>
             <span>{state === "now" ? "NOW" : state === "fail" ? "FAIL" : "DONE"}</span>
@@ -294,7 +294,7 @@ export function ConnectGatewaySetup(props: SetupProps & {
         </div> : null}
       </>}
       {step === 4 && <>
-        {status.hostname && <SettingsCopyValue label="hostname" value={status.hostname} />}
+        {status.hostname && <SettingsCopyValue iconOnly label="hostname" value={status.hostname} />}
         {props.computer}
         <p>HTTPS and WebSocket checks passed. PwrAgent will check the iPhone route before showing a QR code. Sign in on the phone and compare the codes on both devices.</p>
       </>}

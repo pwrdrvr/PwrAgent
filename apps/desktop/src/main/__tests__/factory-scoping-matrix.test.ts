@@ -23,6 +23,7 @@ import {
   FACTORY_MERGE_PR_CHANNEL,
   FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_OPEN_THREAD_CHANNEL,
+  FACTORY_READ_STAGE_HISTORY_CHANNEL,
   FACTORY_OPEN_SETTINGS_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
@@ -31,6 +32,7 @@ import {
   FACTORY_READ_FEDERATION_POLICIES_CHANNEL,
   FACTORY_READ_LOCAL_ITEMS_CHANNEL,
   FACTORY_READ_SETTINGS_RETURN_CHANNEL,
+  FACTORY_PROJECT_SETUP_CHANNEL,
   FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_READY_PR_CHANNEL,
   FACTORY_REMOTE_PR_SEARCH_CHANNEL,
@@ -588,12 +590,15 @@ describe("Factory IPC 29-channel x 9-sender authorization matrix", () => {
     snoozeFactoryPullRequest: vi.fn(async () => ({ ok: "snooze" })),
     unsnoozeFactoryPullRequest: vi.fn(async () => ({ removed: true })),
     listFactoryProjects: vi.fn(async () => [{ key: "directory:/repo" }]),
+    readFactoryStageHistory: vi.fn(),
     readFactoryLocalItems: vi.fn(async () => []),
     advanceFactoryLocalStep: vi.fn(async () => ({ ok: "advance" })),
+    approveFactoryLaunch: vi.fn(async () => ({ ok: true, action: "opened_pr", prNumber: 88, prUrl: "https://example.com/pull/88" })),
     openFactoryLocalPullRequest: vi.fn(async () => ({ ok: "openPr" })),
     controlFactoryThreadContinuation: vi.fn(async () => ({ ok: "continuation" })),
     listFactoryProjectSkills: vi.fn(async () => ({ skills: [] })),
     readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+    factoryProjectSetup: vi.fn(),
     saveFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
     readFactoryFederationPolicies: vi.fn(async () => ({ repositories: {} })),
     setFactoryPeerAutopilotMode: vi.fn(async () => ({ ok: true })),
@@ -625,6 +630,12 @@ describe("Factory IPC 29-channel x 9-sender authorization matrix", () => {
     { channel: FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, policy: "local_factory_only", spy: () => ipcMocks.settingsReturn.takeRestore },
     { channel: FACTORY_PROJECTS_CHANNEL, policy: "local_factory_only", spy: () => ownerMocks.listFactoryProjects },
     {
+      channel: FACTORY_READ_STAGE_HISTORY_CHANNEL,
+      policy: "local_factory_only",
+      payload: "pwragent://thread/thr-1?backend=codex",
+      spy: () => ownerMocks.readFactoryStageHistory,
+    },
+    {
       channel: FACTORY_OPEN_THREAD_CHANNEL,
       policy: "local_factory_only",
       payload: "pwragent://thread/thr-1?backend=codex",
@@ -651,6 +662,7 @@ describe("Factory IPC 29-channel x 9-sender authorization matrix", () => {
     { channel: FACTORY_OPEN_LOCAL_PR_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.openFactoryLocalPullRequest },
     { channel: FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.controlFactoryThreadContinuation },
     { channel: FACTORY_LIST_PROJECT_SKILLS_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.listFactoryProjectSkills },
+    { channel: FACTORY_PROJECT_SETUP_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.factoryProjectSetup },
     { channel: FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.saveFactoryWorkflowLibrary },
     { channel: FACTORY_READ_FEDERATION_POLICIES_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.readFactoryFederationPolicies },
     { channel: FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.setFactoryPeerAutopilotMode },
@@ -679,6 +691,22 @@ describe("Factory IPC 29-channel x 9-sender authorization matrix", () => {
     disposeFactoryIpcHandlers();
     resetFactoryCommandBus();
     vi.clearAllMocks();
+  });
+
+  it("sends exact publication approval only through the local operator route", async () => {
+    const handler = ipcMocks.handlers.get(FACTORY_ADVANCE_LOCAL_STEP_CHANNEL)!;
+    const request = {
+      backend: "codex", threadId: "ordinary", projectKey: "directory:/repo", stepId: "open_pr",
+      approval: { headOid: "head", baseOid: "base", policyKey: "policy" },
+    };
+    const senders = buildSenders();
+    await expect(handler(senders.localFactory, request)).resolves.toEqual({
+      ok: true, action: "opened_pr", prNumber: 88, prUrl: "https://example.com/pull/88",
+    });
+    expect(() => handler(senders.remoteFactoryRegistry, request)).toThrow("local operator");
+    expect(() => handler(senders.localFactory, { ...request, instanceId: "peer" })).toThrow("owning machine");
+    expect(ownerMocks.approveFactoryLaunch).toHaveBeenCalledExactlyOnceWith(request);
+    expect(ownerMocks.advanceFactoryLocalStep).not.toHaveBeenCalled();
   });
 
   it("covers every registered Factory IPC handler with exact allow/deny enforcement across all 9 sender roles", async () => {

@@ -1,0 +1,9 @@
+{
+  "script-workbench-action": {"commits": 2, "note": "Execute a keyed counter action and record the receipt", "observedWalBytes": 28840, "rowsChanged": 5, "statements": 6},
+  "script-workbench-restore": {"commits": 1, "note": "Restore an exact pin into a new version", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 2},
+  "script-workbench-retire": {"commits": 1, "note": "Retire a checked head", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},
+  "script-workbench-copy": {"commits": 1, "note": "Copy a private revision", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 2},
+  "script-workbench-run": {"commits": 1, "note": "Execute one pinned publication", "observedWalBytes": 16480, "rowsChanged": 2, "statements": 3},
+  "script-workbench-inspect": {"commits": 0, "note": "Exact read, stale save, denials, SDK, validation and fixture", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "script-workbench-create": {"commits": 1, "note": "Publish a private script", "observedWalBytes": 16512, "rowsChanged": 1, "statements": 2}
+}

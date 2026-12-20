@@ -5,7 +5,9 @@ import type {
 } from "@pwragent/shared/contracts/factory-tools";
 import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
 import type {
+  FactoryApprovalRecord,
   FactoryConditionalMergeGate,
+  FactoryMergeAssessment,
   FactoryPolicy,
   FactoryPrMergeableState,
   FactoryRiskBand,
@@ -272,7 +274,16 @@ export interface ConditionalMergeObservation {
   changedFiles?: readonly string[];
   assessmentImpact?: "limited" | "disruptive" | "severe" | "unknown";
   riskBand?: FactoryRiskBand;
-  filledHumanSeats?: number;
+  baseOid?: string;
+  baseBranch?: string;
+  labels?: string[];
+  stackReady?: boolean;
+  requiredChecks?: readonly string[];
+  successfulChecks?: readonly string[];
+  approvals?: readonly FactoryApprovalRecord[];
+  assessment?: FactoryMergeAssessment;
+  requirementsError?: string;
+  publicationAuthority?: "observe" | "auto_low" | "blocked";
 }
 
 export type ConditionalMergeEvaluation =
@@ -284,6 +295,7 @@ export type ConditionalMergeEvaluation =
       nextStatus: "waiting_turn" | "waiting_review_and_ci";
       targetHeadOid?: string;
       needsIndependentReview?: boolean;
+      recommendation?: "merge" | "human_review";
       reason: string;
     }
   | {
@@ -305,16 +317,50 @@ export type ConditionalMergeEvaluation =
       reason: string;
     };
 
+export function conditionalHumanSeats(observation: ConditionalMergeObservation, policy: FactoryPolicy) {
+  const band = observation.riskBand;
+  const configured = band && policy.seats.byBand[band];
+  const requiredHumanSeats = band && configured !== undefined && [0, 1, 2].includes(configured)
+    ? Math.max(configured, { low: 0, medium: 1, high: 2 }[band]) : undefined;
+  const actors = new Set<string>();
+  for (const approval of observation.approvals ?? []) {
+    if (approval.actorKind !== "human" || approval.source !== "github" || approval.directedRun
+      || approval.commitOid.toLowerCase() !== observation.headOid?.toLowerCase()) continue;
+    const actor = approval.actor.trim().toLowerCase();
+    if (actor && !actor.endsWith("[bot]")) actors.add(actor);
+  }
+  return { requiredHumanSeats, filledHumanSeats: observation.approvals ? actors.size : undefined };
+}
+
+function smallDocumentationOrTestChange(
+  assessment: FactoryMergeAssessment,
+  changedFiles: readonly string[],
+  policy: FactoryPolicy,
+): boolean {
+  const paths = new Set(changedFiles);
+  const files = assessment.files;
+  if (!files.length || files.length > Math.min(5, policy.riskRouting?.lowRiskMaxFiles ?? 5)
+    || policy.riskRouting?.allowLowRiskFastPath === false) return false;
+  let additions = 0;
+  let deletions = 0;
+  for (const file of files) {
+    for (const path of file.previousPath ? [file.path, file.previousPath] : [file.path]) {
+      if (!paths.delete(path) || !/(^|\/)(__tests__|tests?)\/|\.(test|spec)\.[a-z]+$|\.(mdx?|rst)$/i.test(path)
+        || /(^|\/)(\.github|\.gitlab|ci|release|migrations?|auth|polic(?:y|ies)|dependencies)([./_-]|$)/i.test(path)) return false;
+    }
+    if (![file.additions, file.deletions].every((count) => Number.isSafeInteger(count) && count >= 0)) return false;
+    additions += file.additions;
+    deletions += file.deletions;
+  }
+  return paths.size === 0 && additions === assessment.additions && deletions === assessment.deletions
+    && additions + deletions > 0 && additions + deletions <= Math.min(80, policy.riskRouting?.lowRiskMaxLines ?? 80);
+}
+
 /**
- * Pure owner-side evaluator for `schedule_factory_merge_after_ready`.
- *
- * Executes merge ONLY when ALL four invariants hold at the resulting head:
- * (a) follow-up turn completed cleanly with no unresolved blockers,
- * (b) independent review covers the resulting head with zero open findings,
- * (c) CI is green at that exact head with clean mergeability,
- * (d) landing risk stays within policy limits (never silently merging
- *     `alwaysHuman` paths or `severe` impact).
- * Any violation aborts auto-merge so the owner parks and raises a Decision card.
+ * Both a scheduled follow-up and a PR Late publication need a current
+ * low-risk assessment, human seats, settled review, verified CI and clear
+ * guards. A publication also pins its revision and needs explicit opt-in.
+ * Observation can recommend a merge without returning the merge action.
  */
 export function evaluateConditionalMergeGate(input: {
   gate: FactoryConditionalMergeGate;
@@ -373,8 +419,8 @@ export function evaluateConditionalMergeGate(input: {
     }
   }
 
-  const targetHead = (observation.headOid ?? gate.targetHeadOid)?.trim().toLowerCase();
-  if (!targetHead || !isGitObjectId(targetHead)) {
+  const targetHead = observation.headOid?.trim().toLowerCase();
+  if (!targetHead || !isGitObjectId(targetHead) || /^0+$/.test(targetHead)) {
     return {
       outcome: "wait",
       nextStatus: "waiting_review_and_ci",
@@ -400,7 +446,7 @@ export function evaluateConditionalMergeGate(input: {
     };
   }
 
-  if (guards.handsOff || guards.mergeHeld || guards.forgeAutomationPaused) {
+  if (guards.handsOff !== false || guards.mergeHeld !== false || guards.forgeAutomationPaused !== false) {
     const reason = guards.handsOff
       ? "Blocked by repository hands-off rule."
       : guards.mergeHeld
@@ -445,19 +491,6 @@ export function evaluateConditionalMergeGate(input: {
       targetHeadOid: targetHead,
       reason: `Pull request #${gate.prNumber} touches sensitive path "${sensitiveMatches[0]!.path}" (${sensitiveMatches[0]!.kind}) and requires human sign-off.`,
     };
-  }
-
-  if (observation.riskBand === "high") {
-    const filled = observation.filledHumanSeats ?? 0;
-    const required = Math.max(policy.seats.byBand.high, 1);
-    if (filled < required) {
-      return {
-        outcome: "abort",
-        violationKind: "risk_exceeds_policy",
-        targetHeadOid: targetHead,
-        reason: `Pull request #${gate.prNumber} has high landing risk (${filled}/${required} human seats satisfied).`,
-      };
-    }
   }
 
   // Review blockers at resulting head immediately abort auto-merge.
@@ -531,8 +564,7 @@ export function evaluateConditionalMergeGate(input: {
   }
 
   if (
-    observation.mergeableState !== undefined
-    && observation.mergeableState !== "clean"
+    observation.mergeableState !== "clean"
     && observation.mergeableState !== "mergeable"
   ) {
     return {
@@ -541,6 +573,59 @@ export function evaluateConditionalMergeGate(input: {
       targetHeadOid: targetHead,
       reason: `Waiting for GitHub to confirm clean mergeability at ${targetHead.slice(0, 7)}.`,
     };
+  }
+
+  const wait = (reason: string, recommendation?: "merge" | "human_review"): ConditionalMergeEvaluation => ({
+    outcome: "wait", nextStatus: "waiting_review_and_ci", targetHeadOid: targetHead, reason, recommendation,
+  });
+  if (gate.publication && (targetHead !== gate.initialHeadOid || gate.publishedBaseOid !== observation.baseOid
+    || gate.reviewedHeadOid !== targetHead)) {
+    return wait("Verify and publish the current head and base before automatic merge.");
+  }
+  if (observation.agentRunning === undefined) return wait("Confirm activity for the linked thread before merging.");
+  if (observation.lifecycle !== "open" || observation.draft !== false
+    || observation.liveReviewRunning !== false || observation.agentRunning !== false || observation.openReviewBlockers !== 0) {
+    return wait("Confirm an open, ready PR with settled review and no active work.");
+  }
+  if (observation.requirementsError) return wait(observation.requirementsError);
+  if (observation.stackReady !== true) return wait("Confirm the lower stack layers have landed and the PR targets trunk.");
+  if (observation.requiredChecks?.length === 0) {
+    return wait("No required checks are configured on the base branch. Automatic merge is on hold. Review the PR manually.");
+  }
+  if (!observation.requiredChecks || !observation.successfulChecks) {
+    return wait("Unable to verify required checks. Check GitHub access and refresh the PR.");
+  }
+  const passed = new Set(observation.successfulChecks);
+  const missing = observation.requiredChecks.find((name) => !name || !passed.has(name));
+  if (missing !== undefined) return wait(`Waiting for required check ${missing} to pass on ${targetHead.slice(0, 7)}.`);
+  if (observation.reviewDecision === "review_required") return wait("GitHub requires review on this pull request.");
+  const assessment = observation.assessment;
+  const band = observation.riskBand;
+  if (!assessment || assessment.status !== "assessed") return wait(assessment?.reason || "A current risk assessment is required.");
+  if (!band || band !== assessment.band || !assessment.model?.trim()
+    || !observation.baseOid || !isGitObjectId(observation.baseOid) || /^0+$/.test(observation.baseOid)
+    || assessment.headOid !== targetHead || assessment.baseOid !== observation.baseOid
+    || !assessment.tests.length || !assessment.reviews.length || !assessment.intent?.trim()
+    || !observation.assessmentImpact || observation.assessmentImpact === "unknown") {
+    return wait("Refresh model, test and review evidence for the current head and base.");
+  }
+  if (policy.source.commitOid.toLowerCase() !== observation.baseOid) {
+    return wait("Refresh Factory policy from the current base commit.");
+  }
+  if (assessment.protectedPaths.length) return wait("Protected changes require human review.", "human_review");
+  const { requiredHumanSeats, filledHumanSeats } = conditionalHumanSeats(observation, policy);
+  if (requiredHumanSeats === undefined || filledHumanSeats === undefined) return wait("Verify current GitHub approvals and seat policy.");
+  if (filledHumanSeats < requiredHumanSeats) {
+    return wait(`${band} risk · ${filledHumanSeats}/${requiredHumanSeats} human approvals on ${targetHead.slice(0, 7)}.`, "human_review");
+  }
+  if (band !== "low" || observation.assessmentImpact !== "limited" || !smallDocumentationOrTestChange(assessment, changedFiles, policy)) {
+    return wait("Only small low-risk documentation or test changes qualify for automatic merging.", "human_review");
+  }
+  if (gate.publication) {
+    if (observation.publicationAuthority === "blocked") return wait("Check project ownership, eligibility and automation permissions.");
+    if (observation.publicationAuthority !== "auto_low" || policy.autopilot.mode !== "semi_auto") {
+      return wait("Observation only. Recommend merging this low-risk change after checking the evidence.", "merge");
+    }
   }
 
   return {

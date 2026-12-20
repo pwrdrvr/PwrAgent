@@ -154,6 +154,8 @@ describe("PwrAgent tool search relevance and delivery properties", () => {
   // and modelOptions. Runtime model/backend discovery must surface it without
   // leaking unrelated thread-mutation or registered-decision schemas.
   it("discovers list_instance_projects without unrelated tools for runtime model discovery", () => {
+    expect(searchPwrAgentTools(catalog, "inspect available models", 2).map((tool) => tool.name))
+      .toEqual(["list_instance_projects"]);
     fc.assert(fc.property(
       fc.constantFrom("available", "list", "inspect available", "show available", "supported", "which available", "what", "check"),
       fc.constantFrom("models", "agent models", "provider models", "subscription models", "backends", "providers", "modelOptions"),
@@ -201,6 +203,9 @@ describe("PwrAgent tool search relevance and delivery properties", () => {
         ? { ...spec, tools: spec.tools.filter((tool) => tool.name !== "list_instance_projects") }
         : spec,
     );
+    expect(searchPwrAgentTools(withoutModelDiscovery, "inspect available models", 1)).toEqual([]);
+    expect(searchPwrAgentTools(withoutModelDiscovery, "inspect Factory project setup and model plan", 5)
+      .map((tool) => tool.name)).toContain("read_factory_project_setup");
     fc.assert(fc.property(
       fc.constantFrom("available", "list", "inspect available", "show available", "supported", "which available", "what", "check"),
       fc.constantFrom("models", "agent models", "provider models", "subscription models", "backends", "providers", "modelOptions"),

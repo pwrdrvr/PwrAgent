@@ -74,6 +74,13 @@ import {
   runTwoTierReviewTriage,
 } from "./factory/factory-review-triage-runtime";
 import { wireOwnerFactoryTools } from "./factory/factory-owner-tools-wiring";
+import { createFactoryLaunchOwner } from "./factory-launch-owner";
+import { factoryLaunchAuthority } from "./factory/factory-launch-authority";
+import { createFactoryLaunchSpendStorage, onFactoryWorkflowRevision } from "./storage/factory-admission-storage";
+import { observeFactoryRevisions } from "./federation/pwf3-desktop-event-publisher";
+import { readFactoryDeliveryRemote } from "./factory/factory-branch-evidence";
+import { pushFactoryLaunchHead } from "./factory-launch-git";
+import { createRecoveryClassifier } from "./factory-recovery-classifier";
 import {
   closeGithubPullRequest,
   createClientAutoMergeCoordinator,
@@ -94,6 +101,7 @@ import {
   explicitlyTrackedFactoryPath,
   isFactoryProjectTracked,
   localFactoryOwner,
+  registeredFactoryProject,
 } from "./factory/factory-local-authority";
 import { createOwnerFactoryBranchReview } from "./factory/factory-branch-review-runtime";
 import { createOwnerFactoryAdmission } from "./factory/factory-admission-runtime";
@@ -651,8 +659,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   ownerSubscriptions.add(installGithubMergeStackTransport({
     requestGithubForOperatorMergePreflight: (...args) => service.getForgeCiClient().requestGithubForOperatorMergePreflight(...args),
   }));
-  const scheduledActions = initializeScheduledThreadActionService(registry, (todo) =>
-    getThreadTodoService().resolveStartedReview(todo),
+  const scheduledActions = initializeScheduledThreadActionService(
+    registry,
+    (todo) => getThreadTodoService().resolveStartedReview(todo),
+    (request) => getThreadTodoService().validateMessagingReviewTodo(request),
   );
   const automations = initializeDesktopAutomationService(registry);
   if (bootMode === "active-profile") {
@@ -1807,7 +1817,28 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     }));
   }
   let factoryDeliveryLoop: FactoryDeliveryLoopRuntime | undefined;
+  const readLaunchSetup = (projectKey: string) => service.factoryProjectSetup({ projectKey });
+  const launchAuthority = factoryLaunchAuthority({
+    leaseHeld: factoryLeaseHeld,
+    store: createFactoryLaunchSpendStorage(),
+    readSetup: readLaunchSetup,
+    primaryRepository: async projectKey => {
+      const project = await registeredFactoryProject(projectKey);
+      if (!project) return;
+      const remote = await readFactoryDeliveryRemote(project);
+      if (remote?.host.toLowerCase() !== "github.com") return;
+      const repository = remote.owner + "/" + remote.repo;
+      const authority = await service.evaluateLocalFactoryRefineryAuthority(projectKey, { leaseHeld: factoryLeaseHeld() });
+      if (authority.authorized && authority.repositoryKey.toLowerCase() === "github.com/" + repository.toLowerCase()) {
+        return repository;
+      }
+    },
+  });
   factoryConditionalMergeRef = wireOwnerFactoryTools({
+    factoryLeaseHeld,
+    readPublicationAuthority: launchAuthority.readPublicationAuthority,
+    readRiskAutomation: launchAuthority.readRiskAutomation,
+    reserveSpend: launchAuthority.reserveSpend,
     host,
     registry,
     service,
@@ -1821,6 +1852,25 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     recordTerminalPrLifecycle,
     ownerSubscriptions,
   }).conditionalMerge;
+  const launch = createFactoryLaunchOwner({
+    registry,
+    evidenceDir: path.join(resolveActiveProfileDir(), "state", "factory-launch"),
+    authority: launchAuthority,
+    readSetup: readLaunchSetup,
+    publication: service.factoryLaunchPublicationPorts(),
+    observePublication: async publication => {
+      if (!factoryConditionalMergeRef) throw new Error("The pull request is published. Factory cannot observe its merge yet.");
+      return factoryConditionalMergeRef.observePublication(publication);
+    },
+  });
+  ownerSubscriptions.add(service.installFactoryLaunchRecovery({
+    readAutomation: launchAuthority.readAutomation,
+    reserveSpend: launchAuthority.reserveSpend,
+    classify: createRecoveryClassifier(decisionHandler, settings, launchAuthority.reserveSpend),
+    verify: launch.verifyRecovery,
+    push: input => pushFactoryLaunchHead(input),
+  }));
+  service.installFactoryLaunchOwner(launch.scheduler);
   const researchEnabled = () => getDesktopSettingsService().resolveResearchEnabled?.() === true;
   const readReadyDecisionProviders = async () =>
     readyDecisionProviders(await readDecisionProvidersReadiness(getDesktopSettingsService()));
@@ -2509,7 +2559,10 @@ wireOwnerRendererEvents();
           try {
             await registry.readThread({
               ...ref,
+              includeTurns: false,
+              limit: 0,
               countsAsActivity: false,
+              allowProviderWake: false,
               preserveAutomaticArchive: true,
             });
             return true;
@@ -2580,7 +2633,10 @@ wireOwnerRendererEvents();
             const read = await remote.readThread({
               backend: remoteBackendKind,
               threadId: rawThreadId,
+              includeTurns: false,
+              limit: 0,
               countsAsActivity: false,
+              allowProviderWake: false,
             });
             const status = read.threadStatus ?? read.replay.threadStatus ?? "unknown";
             if (status === "active" || read.pendingRequest) {
@@ -2673,6 +2729,7 @@ wireOwnerRendererEvents();
           backend,
           threadId,
           countsAsActivity: false,
+          allowProviderWake: false,
           preserveAutomaticArchive: true,
         });
         return observeThreadAsDeliveryLoopTaskStatus(taskId, response, readOpts);
@@ -2686,6 +2743,7 @@ wireOwnerRendererEvents();
           backend,
           threadId,
           countsAsActivity: false,
+          allowProviderWake: false,
         });
         return observeThreadAsDeliveryLoopTaskStatus(taskId, response, readOpts);
       },
@@ -2742,6 +2800,7 @@ wireOwnerRendererEvents();
         backend,
         threadId,
         countsAsActivity: false,
+        allowProviderWake: false,
         preserveAutomaticArchive: true,
       }),
     });
@@ -2780,6 +2839,7 @@ wireOwnerRendererEvents();
             backend: parsed.backend ?? "codex",
             threadId: parsed.threadId,
             countsAsActivity: false,
+            allowProviderWake: false,
           });
           return observeOperatorReplyOnThread(
             response,
@@ -3256,6 +3316,11 @@ export function wireAppServerOwnerServices(): void {
       }
     }
   });
+  ownerSubscriptions.add(observeFactoryRevisions(
+    onFactoryWorkflowRevision,
+    listener => getDesktopConfigStore().subscribe(["factory"], listener),
+    kind => getDesktopFederationRuntime().factoryRevision(kind),
+  ));
   getDesktopFederationRuntime().setFactoryPeerHandler({
     readPeerLocalItems: async (request) => await appServerService.readFactoryPeerLocalItemsForFederation(request),
     readPeerPrStates: async (request) => await appServerService.readFactoryPeerPrStatesForFederation(request),

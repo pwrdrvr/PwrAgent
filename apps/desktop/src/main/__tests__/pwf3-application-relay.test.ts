@@ -16,15 +16,17 @@ const source = vi.hoisted(() => vi.fn());
 vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQueryIndex: source }));
 vi.mock("../app-server/pwf3-attention-order", () => ({ localAttentionOrder: () => ({ members: new Map() }) }));
 
-function relay() {
+const relayRead = ["thread_navigation", "thread_detail", "gateway_relay"];
+
+function relay(direct = false) {
   const policy = new ProductionPolicy();
   const delegate = vi.spyOn(policy, "setPwf3RpcDelegate");
   const carrier = {} as CarrierConfig;
   const originRoot = mkdtempSync(join(tmpdir(), "pwf3-relay-"));
-  let grants = ["thread_navigation", "thread_detail"];
+  let grants = direct ? relayRead : ["thread_navigation", "thread_detail"];
   const work = { rows: 0, todos: 0 };
   const app = bindApplication(policy, carrier, {
-    originRoot, full: () => true, capabilities: () => [], directory: () => [], resourceCheckoutProtocol: () => undefined,
+    originRoot, full: () => true, capabilities: () => direct ? grants : [], directory: () => [], resourceCheckoutProtocol: () => undefined,
     routing: { local: "owner", revoked: () => false, source: () => grants },
     dependencies: async () => [{
       id: "dep", mode: "all", onFailure: "wait", conditions: [
@@ -40,8 +42,8 @@ function relay() {
   const controller = new AbortController();
   const responses: Pwf3Frame[] = [];
   const session = {
-    peer: "hop", sessionBindingId: Buffer.alloc(32), signal: controller.signal, scopes: 8191n, receiveScopes: 8191n, features: 15n,
-    profiles: new Map([[1, 1], [3, 1], [4, 1]]), close: () => controller.abort(), send: (frame: Pwf3Frame) => responses.push(frame),
+    localId: "owner", peerRole: 4, peer: "hop", peerReceiveScopes: 3n, sessionBindingId: Buffer.alloc(32), signal: controller.signal, scopes: 8191n, receiveScopes: 8191n, features: 15n,
+    profiles: new Map([[1, 1], [3, 1], [4, 1], [13, 2]]), close: () => controller.abort(), send: (frame: Pwf3Frame) => responses.push(frame),
   } as unknown as Session;
   carrier.adaptClient!(session, { onEnvelope: vi.fn() });
   onTestFinished(() => {
@@ -50,9 +52,9 @@ function relay() {
     rmSync(originRoot, { recursive: true, force: true });
   });
   let streamId = 0;
-  async function read(request: CollectionRead, viewer = "viewer") {
+  async function read(request: CollectionRead, viewer = "viewer", legacy = false) {
     const params = requestMap(request);
-    const payload = encodeCbor(tuple("collection.read", 5000, params, undefined, tuple("owner", [viewer, "hop"], 8191)));
+    const payload = encodeCbor(tuple(legacy ? "navigation.read" : "collection.read", 5000, params, undefined, direct ? undefined : tuple("owner", [viewer, "hop"], 8191)));
     await delegate.mock.calls[0][0]({ lane: 2, streamId: ++streamId, frameType: 1, flags: 0, payload }, session.signal, session);
     const response = responses.shift()!;
     if (response.frameType === 3) {
@@ -139,4 +141,70 @@ it("pages each owner-local prerequisite as a distinct native edge of the same de
   expect(await read({ ...request, cursor: first.next_cursor })).toMatchObject({
     items: [tuple("dep", "all", "wait", tuple("0", "codex"), tuple("a", "claude"))],
   });
+});
+
+const mobile = (device = 1, target = "owner") => ({
+  collection_id: Id.THREAD_LIST, scope_params: tuple("connect-owner", "summary", target, Buffer.alloc(32, device)), page_limit: 1,
+});
+
+it("serves only local summaries to a direct gateway and isolates each device cursor", async () => {
+  const { grant, read } = relay(true);
+  const row = { source: "codex", id: "a", title: "Local", updatedAt: 4, linkedDirectories: [] };
+  source.mockResolvedValue({ directories: [], threads: [row, { ...row, id: "b", updatedAt: 7 },
+    { ...row, id: "copy", updatedAt: 20, federation: { instanceLabel: "Elsewhere" } }] });
+  for (const capability of relayRead) {
+    grant(relayRead.filter(value => value !== capability));
+    expect(await read(mobile())).toBe(WireErrorCode.ERR_SCOPE_DENIED);
+  }
+  grant(relayRead);
+  expect(await read(mobile(1, "elsewhere"))).toBe(WireErrorCode.ERR_SCOPE_DENIED);
+  expect(await read(mobile(), "viewer", true)).toBe(WireErrorCode.ERR_INVALID_REQUEST);
+  expect(source).not.toHaveBeenCalled();
+  const head = await read(mobile());
+  if (typeof head === "number") throw new Error(String(head));
+  expect(head.items).toEqual([tuple("b", undefined, undefined, "Local", undefined, 1, undefined, 7)
+    .set(17, "codex").set(18, "recent").set(19, false)]);
+  expect(head.next_cursor).toBeDefined();
+  expect(await read({ ...mobile(2), cursor: head.next_cursor })).toBe(WireErrorCode.ERR_CURSOR_EXPIRED);
+  const tail = await read({ ...mobile(), cursor: head.next_cursor });
+  if (typeof tail === "number") throw new Error(String(tail));
+  expect(tail.next_cursor).toBeUndefined();
+  expect(tail.items).toHaveLength(1);
+});
+
+it("drops a delayed summary when the gateway loses relay access during the owner read", async () => {
+  const { grant, read } = relay(true);
+  grant(relayRead);
+  source.mockImplementationOnce(async () => {
+    grant(["thread_navigation", "thread_detail"]);
+    return { directories: [], threads: [] };
+  });
+  expect(await read(mobile())).toBe(WireErrorCode.ERR_SCOPE_DENIED);
+  expect(source).toHaveBeenCalledOnce();
+});
+
+it("does not route the direct Connect owner leg", async () => {
+  const { grant, read } = relay();
+  grant(relayRead);
+  expect(await read(mobile())).toBe(WireErrorCode.ERR_SCOPE_DENIED);
+  expect(source).not.toHaveBeenCalled();
+});
+
+it.each([50, 100, 200])("shares one projection across device pages for %i local threads", async size => {
+  const { publish, read, work } = relay(true);
+  publish(size);
+  for (const device of [1, 2]) {
+    let cursor: Uint8Array | undefined;
+    const seen = new Set<unknown>();
+    do {
+      const result = await read({ ...mobile(device), page_limit: 25, cursor });
+      if (typeof result === "number") throw new Error(String(result));
+      for (const row of result.items) seen.add(row instanceof Map && row.get(1));
+      cursor = result.next_cursor;
+      expect(seen.size).toBeLessThanOrEqual(size);
+    } while (cursor && seen.size < size);
+    expect(cursor).toBeUndefined();
+    expect(seen.size).toBe(size);
+  }
+  expect(work.rows).toBe(size);
 });

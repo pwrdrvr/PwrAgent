@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildSpeechTranscriber,
   hasExactSlices,
@@ -85,6 +85,12 @@ describe("macOS Apple speech transcriber packaging", () => {
     const sourcePath = join(dir, "main.swift");
     const outputPath = join(dir, "speech-transcriber");
     writeFileSync(sourcePath, "// fixture\n");
+    const built = `[build-speech-transcriber] arm64 binary → ${outputPath}`;
+    const log = console.log.bind(console);
+    const progress = vi.spyOn(console, "log").mockImplementation((...args) => {
+      if (args.length === 1 && args[0] === built) return;
+      log(...args);
+    });
     try {
       let signShouldFail = true;
       let compileCalls = 0;
@@ -121,6 +127,7 @@ describe("macOS Apple speech transcriber packaging", () => {
         }),
       ).toThrow("ad-hoc signing failed");
       expect(existsSync(outputPath)).toBe(false);
+      expect(progress).not.toHaveBeenCalled();
 
       // Next build retries cleanly and promotes only after codesign succeeds.
       signShouldFail = false;
@@ -135,7 +142,9 @@ describe("macOS Apple speech transcriber packaging", () => {
       ).toBe(0);
       expect(compileCalls).toBe(2);
       expect(existsSync(outputPath)).toBe(true);
+      expect(progress.mock.calls).toEqual([[built]]);
     } finally {
+      progress.mockRestore();
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -267,7 +267,7 @@ function endpoint(id: NodeId, root: string, trace: Trace, services?: Pick<Federa
   const writes: Partial<OwnerCommands> = {
     async threadCreate(_target, input) {
       effects.push("create:" + input.backend);
-      return { state: "dispatched", result: thread };
+      return { state: "dispatched", result: { ...thread, executionMode: "default" } };
     },
     async turnStart(key, input, caller) {
       callers.push(caller);
@@ -312,7 +312,6 @@ function endpoint(id: NodeId, root: string, trace: Trace, services?: Pick<Federa
       return services as FederationServices;
     },
     todos: async () => [], dependencies: async () => [],
-    async commit() { throw new Error("Legacy blob"); },
     resources: { inbox, download: async () => ({ bytes: preview, name: "file", mediaType: "text/plain" }) },
     pty: () => ({ open: attach, snapshot: attach, resize } as unknown as FederationPtyService), output,
     historySearch: () => ({
@@ -595,7 +594,7 @@ it("matches a route lifetime model across shared hops, restoration, grants and d
   const route = new Map([["A", "G1"], ["B", "G1"]]);
   const grants = new Set(["A", "B"]);
   const connection = new AbortController();
-  const sent = vi.fn(async () => {});
+  const sent = vi.fn(async (_frame: unknown, consumed?: () => void) => consumed?.());
   const makeLeg = () => ({
     features: Pwf3CoreFeature.CORE_STREAM_RELAY,
     signal: connection.signal,
@@ -874,7 +873,7 @@ it.each([false, true])("keeps a single owner through gateway loss (indirect firs
   await trace.measure("cold", 128 * KiB, async () => {
     await net.directory(true);
     const created = await client.send({ tag: "thread.create", target: { owner: "A" }, typedInput: { backend: "codex" } });
-    expect(created.result).toEqual(thread);
+    expect(created.result).toEqual({ ...thread, executionMode: "default" });
     await view.resume();
     await pty.open(size);
     await pty.resize({ ...terminal, cols: 120, rows: 30 });

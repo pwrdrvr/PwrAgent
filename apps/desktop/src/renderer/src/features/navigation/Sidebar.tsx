@@ -491,6 +491,7 @@ type SidebarProps = {
   pagedNavigation?: ReturnType<typeof useBoundedNavigationWindow>;
   /** Paged resources whose landed page `threads` and `directories` lack. */
   pagesAwaitingRows?: readonly string[];
+  directoryIndexReady?: boolean;
   selectedThreadDirectoryKeys?: readonly string[];
   recentThreads?: NavigationThreadSummary[];
   /**
@@ -1741,6 +1742,7 @@ function SidebarContent(props: SidebarProps) {
   const directoryFilterMatcher = directoryFilterView.matcher;
   const sidebarSnapshot = useSidebarSnapshot({
     directories: sidebarDirectories,
+    directoryIndexReady: props.directoryIndexReady ?? Boolean(directoryIndexResource?.state.page),
     threads: props.threads,
     pageState: sidebarPageState,
     matcher: directoryFilterMatcher,
@@ -2023,6 +2025,7 @@ function SidebarContent(props: SidebarProps) {
   const indexSelectedItemKey = props.selectedItemKey;
   const projectIndexEntries = useMemo((): ProjectIndexEntry[] => {
     if (!projectIndexEnabled) return [];
+    const selectedKeys = new Set(selectedThreadDirectoryKeys);
     const projects = renderedDirectories.filter(
       (directory) => !isSubthreadLaunchpadKey(directory.key),
     );
@@ -2034,7 +2037,7 @@ function SidebarContent(props: SidebarProps) {
       label: formatDirectoryDisplayLabel(directory) ?? directory.label,
       containsSelection:
         indexSelectedItemKey === buildLaunchpadSelectionKey(directory.key)
-        || (selectedThreadDirectoryKeys?.includes(directory.key) ?? false),
+        || selectedKeys.has(directory.key),
       ...projectTurnMarks(directory.counts, federationViewer),
       review: (directory.counts?.review ?? 0) > 0,
       ...(isProjectForgeActivityPaused(directory) ? { forgeActivityPaused: true } : {}),
@@ -2100,7 +2103,7 @@ function SidebarContent(props: SidebarProps) {
     pinnedGroupShown,
   );
   // Counts cover the owner's full population, independently of the visible lens range.
-  const ownerCountPage = props.pagedNavigation?.resources.get("directory-index")?.state.page;
+  const ownerCountPage = directoryIndexResource?.state.page;
   // Coverage reports discovery progress separately. Suppressing the owner's
   // known counts while checking would make accepted running turns look idle.
   const ownerCounts = ownerCountPage?.counts;
@@ -3374,7 +3377,7 @@ function SidebarContent(props: SidebarProps) {
     [props.directories],
   );
 
-  const indexState = props.pagedNavigation?.resources.get("directory-index")?.state;
+  const indexState = directoryIndexResource?.state;
   const completeDirectoryIndex = Boolean(indexState?.page?.complete && !indexState.stale
     && (indexState.page.rangeStart ?? 0) === 0 && indexState.page.coverage.state === "complete");
   const completeThreadPinOrder = completeDirectoryIndex && indexState?.page?.counts.pinned !== undefined
@@ -6504,8 +6507,11 @@ function SidebarContent(props: SidebarProps) {
         {forgeAutomationDialog ? (() => {
           const directory = props.directories.find((candidate) =>
             candidate.key === forgeAutomationDialog.directory.key) ?? forgeAutomationDialog.directory;
+          const desktopApi = getDesktopApi();
           return (
             <ForgeAutomationDialog
+              routing={props.onOpenWorkflows && desktopApi && directory.path && !directory.localAvailability
+                ? { desktopApi, project: directory.path } : undefined}
               automation={directory.forgeAutomation}
               listHeldWakeups={props.onListProjectHeldWakeups
                 ? () => props.onListProjectHeldWakeups!(directory)

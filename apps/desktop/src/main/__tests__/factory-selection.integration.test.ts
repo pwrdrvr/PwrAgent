@@ -1,6 +1,9 @@
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { CodexThreadBusyBeforeStartError } from "../codex-app-server/desktop-client";
+import { ModelStartRefused } from "@pwragent/owner-core/ordered-model-dispatch";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
 import type { WorkflowRun, WorkflowStep } from "@pwragent/owner-core/workflow-graph-engine";
 import type { FactorySelection } from "@pwragent/shared/turn-routing";
@@ -308,6 +311,33 @@ function completeAssignedTurns(host: Awaited<ReturnType<typeof fixture>>["host"]
   });
 }
 
+it("previews the same repository role, model and scoped prompt as manual dispatch without starting a child", async () => {
+  const { host, graphs, workflows, finished, tempDir } = await fixture();
+  const projectKey = "directory:" + tempDir;
+  Object.assign(host, { getCachedThreadSummary: () => ({ projectKey }) });
+  host.assignedAgents!.store.upsert(singleton);
+  host.assignedAgents!.store.upsert({ ...singleton, mode: "isolated", scope: "project", projectKey, defaultModel: "second" });
+  const turns = completeAssignedTurns(host);
+  const ref = { slug: "review", version: 1 };
+  graphs.publish({
+    ...ref, id: ref.slug, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
+    nodes: [{ type: "agent_turn", id: "step", template: "work", selection: { worker: reviewer }, timeoutMs: 60000, costUsd: 1 }],
+    edges: [{ from: "step", port: "ok", exit: "done" }],
+  });
+  const args = { ...ref, setupRevision: 0 };
+  const preview = await workflows.desktop({ actor, operation: "workflow_run_preview", args });
+  expect(preview).toMatchObject({ rows: [{
+    worker: "reviewer", prompt: { key: "work", version: expect.any(String) },
+    route: { backend: "codex", source: "repository", model: "second" },
+  }] });
+  expect(JSON.stringify(preview)).not.toContain("PRIVATE TASK");
+  expect(turns).not.toHaveBeenCalled();
+  await workflows.desktop({ actor, operation: "workflow_trigger", args });
+  expect(await finished.promise).toMatchObject({ status: "succeeded" });
+  expect(turns).toHaveBeenCalledOnce();
+  expect(turns.mock.calls[0]![0].model).toBe("second");
+});
+
 it.each(["singleton", "isolated"] as const)("keeps a new %s role out of Auto-fix when its checkout changes PRs", async mode => {
   const { host, client, overlays, tempDir } = await fixture(undefined, { defaultAutoFix: true });
   if (!overlays) throw new Error("Missing PR fixture");
@@ -546,4 +576,234 @@ it("stops before child creation and records a single rejection if all members di
   expect(create).not.toHaveBeenCalled();
   expect(client.startTurnCalls).toEqual([]);
   expect(store.recent()).toMatchObject([{ auditReason: "rejected", trace: { phase: "dispatch", hops: [0, 1, 2] } }]);
+});
+
+it("advances a live group when the exact helper refuses the model before starting, within one prompt budget", async () => {
+  const { call, host, store } = await fixture();
+  const slots = host.getProviderConcurrencyScheduler();
+  const caller = buildThreadIdentityKey(actor.backend, actor.threadId);
+  slots.setCap(actor.backend, 1);
+  slots.markInFlight(actor.backend, caller);
+  const active = vi.spyOn(host, "getActiveTurnForThread").mockReturnValue(actor);
+  const requestSlot = slots.requestSlot.bind(slots);
+  vi.spyOn(slots, "requestSlot").mockImplementation(params => {
+    const slot = requestSlot(params);
+    if (slot.decision === "held") throw Error("Caller cannot finish until its synchronous script returns");
+    return slot;
+  });
+  const generate = vi.spyOn(host, "generateStructuredObject")
+    .mockResolvedValueOnce({ status: "unavailable", reason: "configured_helper_model_unavailable" })
+    .mockResolvedValueOnce({ status: "ok", object: { text: "done" } });
+  await call("script_upsert", { slug: "fallback", scope: "agent", capabilities: { agentPrompt: true },
+    source: `export default async function(ctx) {
+      return await ctx.agent.prompt({ prompt: "PRIVATE TASK", selection: ctx.input.selection });
+    }` });
+  const result = await call("script_run", { slug: "fallback", scope: "agent", input: { selection } });
+  expect(generate.mock.calls.map(([request]) => request.model)).toEqual(["first", "second"]);
+  expect(slots.isThreadInFlight(actor.backend, caller)).toBe(true);
+  expect(result).toMatchObject({ status: "succeeded", result: "done", agentPromptCount: 1 });
+  expect(store.recent()[0]).toMatchObject({ effective: { model: "second" }, trace: {
+    chosenIndex: 2, requested: selection, failures: [{ index: 1, reason: "model_unavailable" }],
+  } });
+  expect(JSON.stringify(store.recent())).not.toContain("PRIVATE TASK");
+
+  // Neither a stale actor nor a replacement turn can lend this reservation.
+  active.mockReturnValue({ ...actor, turnId: "replacement" });
+  expect(await call("script_run", { slug: "fallback", scope: "agent", input: { selection } }))
+    .toMatchObject({ status: "failed", agentPromptCount: 0 });
+  expect(generate).toHaveBeenCalledTimes(2);
+  expect(slots.isThreadInFlight(actor.backend, caller)).toBe(true);
+});
+
+it("serializes simultaneous helper calls sharing the same live caller reservation", async () => {
+  const { call, host } = await fixture();
+  const slots = host.getProviderConcurrencyScheduler();
+  const caller = buildThreadIdentityKey(actor.backend, actor.threadId);
+  slots.setCap(actor.backend, 1);
+  slots.markInFlight(actor.backend, caller);
+  const started = Promise.withResolvers<void>();
+  const queued = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let waiting = false;
+  vi.spyOn(host, "getActiveTurnForThread").mockImplementation(() => {
+    if (waiting) queued.resolve();
+    return actor;
+  });
+  const generate = vi.spyOn(host, "generateStructuredObject").mockImplementation(async () => {
+    started.resolve();
+    await finish.promise;
+    return { status: "ok", object: { text: "done" } };
+  });
+  await call("script_upsert", { slug: "share", scope: "agent", capabilities: { agentPrompt: true },
+    source: `export default async function(ctx) {
+      return await ctx.agent.prompt({ prompt: "Review", selection: ctx.input.selection });
+    }` });
+  const run = () => call("script_run", { slug: "share", scope: "agent", input: { selection } });
+  const first = run();
+  await started.promise;
+  waiting = true;
+  const second = run();
+  await queued.promise;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const concurrent = generate.mock.calls.length;
+  finish.resolve();
+  expect(await Promise.all([first, second])).toMatchObject([{ status: "succeeded" }, { status: "succeeded" }]);
+  expect(concurrent).toBe(1);
+  expect(generate).toHaveBeenCalledTimes(2);
+  expect(slots.isThreadInFlight(actor.backend, caller)).toBe(true);
+});
+
+it("keeps one durable task, child and accepted turn across provider refusal and redelivery", async () => {
+  const { host, call, client, server, store } = await fixture();
+  Object.assign(host, { agentToolMcpServer: server });
+  const start = vi.spyOn(client, "startTurn").mockRejectedValueOnce(new ModelStartRefused("overloaded"));
+  const create = vi.spyOn(client, "startThread");
+  const args = { stepId: "review", selection, task: "Review", workspaceMode: "none", waitForCompletion: false, timeoutMs: 60000 };
+  const task = await call("workflow_task_start", args);
+  expect(start.mock.calls.map(([params]) => params.model)).toEqual(["first", "second"]);
+  expect(create).toHaveBeenCalledTimes(1);
+  expect(task).toMatchObject({ status: "running", turn: { threadId: start.mock.calls[0]![0].threadId },
+    modelRoute: { chosenIndex: 2, skipped: [{ index: 0 }], failures: [{ index: 1, reason: "overloaded" }] } });
+  expect(await call("workflow_task_start", args)).toEqual(task);
+  expect(start).toHaveBeenCalledTimes(2);
+  expect(store.recent()[0]?.trace).toMatchObject({ failures: [{ index: 1, reason: "overloaded" }], chosenIndex: 2 });
+});
+
+it.each(["success", "exhausted", "ambiguous", "revoked", "cancel"] as const)(
+  "keeps the workflow journal authoritative after provider failure (%s)", async scenario => {
+    const { call, host, client, store, graphs, finished } = await fixture();
+    let taskId: string | undefined;
+    const listeners = new Set<(event: AgentEvent) => void>();
+    const submit = host.startAutomationHeadlessTurn.bind(host);
+    Object.assign(host, {
+      onEvent: (listener: (event: AgentEvent) => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      startAutomationHeadlessTurn: async (params: Parameters<typeof submit>[0]) => {
+        taskId = params.automationRunId;
+        const turn = await submit(params);
+        for (const listener of listeners) listener({ backend: "codex", notification: {
+          method: "thread/turnQueue/updated", params: {
+            automationRunId: params.automationRunId, status: "terminal", terminalStatus: "turn/completed", turnId: turn.turnId,
+          },
+        } } as AgentEvent);
+        return turn;
+      },
+    });
+    const send = client.startTurn.bind(client);
+    const start = vi.spyOn(client, "startTurn").mockImplementationOnce(async () => {
+      if (scenario === "ambiguous") throw Object.assign(Error("PRIVATE TASK 429"), { retryable: true, effects: "none" });
+      if (scenario === "revoked") store.delete(rule.id);
+      throw new ModelStartRefused("overloaded");
+    });
+    if (scenario === "exhausted") start.mockRejectedValueOnce(new ModelStartRefused("overloaded"));
+    if (scenario === "cancel") start.mockImplementationOnce(async () => {
+      await call("workflow_task_cancel", { taskId });
+      throw Error("Acceptance unknown");
+    });
+    let spare: string | undefined;
+    if (scenario === "success") {
+      const slots = host.getProviderConcurrencyScheduler();
+      // The fixture also has a live parent. Leave two worker slots.
+      slots.setCap("codex", slots.statusForProvider("codex").inFlightCount + 2);
+      start.mockImplementationOnce(async params => {
+        // Simulate backend-registry-wiring observing turn/started before startTurn returns.
+        slots.markInFlight("codex", buildThreadIdentityKey("codex", params.threadId));
+        spare = slots.requestSlot({ provider: "codex", id: "other", threadKey: "other", tier: "background" }).decision;
+        return send(params);
+      });
+    }
+    const create = vi.spyOn(client, "startThread");
+    graphs.publish({
+      id: "route", slug: "route", version: 1, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
+      nodes: [{ type: "agent_turn", id: "step", template: "work", selection, timeoutMs: 60000, costUsd: 1 }],
+      edges: [{ from: "step", port: "ok", exit: "done" }],
+    });
+    await call("workflow_trigger", { slug: "route", input: {} });
+    const run = await finished.promise;
+    const retried = scenario === "success" || scenario === "exhausted" || scenario === "cancel";
+    expect(start.mock.calls.map(([params]) => params.model)).toEqual(retried ? ["first", "second"] : ["first"]);
+    expect(create).toHaveBeenCalledTimes(1);
+    const success = scenario === "success";
+    if (success) expect(spare).toBe("admitted");
+    expect(run.status).toBe(success ? "succeeded" : scenario === "cancel" ? "cancelled" : "failed");
+    const detail = await call("workflow_runs", { runId: run.id });
+    expect(JSON.stringify(detail)).not.toContain("PRIVATE TASK");
+    expect(detail).toMatchObject({ steps: [{ accounting: [{
+      taskStatus: success ? "completed" : scenario === "cancel" ? "cancelled" : "failed",
+      estimatedMicros: success || scenario === "ambiguous" || scenario === "cancel" ? 1_000_000 : 0,
+      ...(success ? { requested: { effective: { model: "second" } } } : {}),
+    }] }] });
+    if (scenario === "cancel") return;
+    const trace = store.recent()[0]?.trace;
+    expect(trace?.failures?.map(f => f.reason)).toEqual(scenario === "ambiguous" ? ["unconfirmed"]
+      : scenario === "exhausted" ? ["overloaded", "overloaded"] : ["overloaded"]);
+    expect(trace?.stopped).toBe(success ? undefined : scenario === "revoked" ? "blocked"
+      : scenario === "ambiguous" ? "unconfirmed" : "exhausted");
+  },
+);
+
+it("persists exhaustion without billing refused helpers or reopening the guest shot", async () => {
+  const { call, host, store } = await fixture();
+  const generate = vi.spyOn(host, "generateStructuredObject")
+    .mockResolvedValue({ status: "unavailable", reason: "configured_helper_model_unavailable" });
+  await call("script_upsert", { slug: "refuse", scope: "agent", capabilities: { agentPrompt: true },
+    source: `export default async function(ctx) {
+      try { await ctx.agent.prompt({ prompt: "PRIVATE TASK", selection: ctx.input.selection }); } catch {}
+      return await ctx.agent.prompt({ prompt: "SECOND TASK", selection: ctx.input.selection });
+    }` });
+  const { result, writes } = await measureSqliteWrites(() =>
+    call("script_run", { slug: "refuse", scope: "agent", input: { selection } }));
+  expect(generate.mock.calls.map(([request]) => request.model)).toEqual(["first", "second"]);
+  expect(result).toMatchObject({ status: "failed", agentPromptCount: 0, frontierCostMicros: 0 });
+  const history = await call("script_runs", { slug: "refuse", scope: "agent" });
+  expect(JSON.stringify(history)).toContain('"stopped":"exhausted"');
+  expect(JSON.stringify(history)).not.toContain("PRIVATE TASK");
+  expect(store.recent()[0]?.trace?.failures?.map(f => f.index)).toEqual([1, 2]);
+  expectSqliteWriteBudget({ scenario: "factory-model-refusal",
+    note: "Two ordered prompt admissions, exhaustion and failed script receipt", writes });
+});
+
+it("never replays an invalid partial helper answer, even with a retryable-looking reason", async () => {
+  const { call, host, store } = await fixture();
+  const generate = vi.spyOn(host, "generateStructuredObject").mockResolvedValue({
+    status: "failed", reason: "configured_helper_model_unavailable", tokenUsage: { totalTokens: 23 },
+  });
+  await call("script_upsert", { slug: "partial", scope: "agent", capabilities: { agentPrompt: true },
+    source: `export default async function(ctx) {
+      return await ctx.agent.prompt({ prompt: "PRIVATE TASK", selection: ctx.input.selection });
+    }` });
+  expect(await call("script_run", { slug: "partial", scope: "agent", input: { selection } }))
+    .toMatchObject({ status: "failed", agentPromptCount: 1 });
+  expect(generate).toHaveBeenCalledTimes(1);
+  expect(store.recent()[0]?.trace?.stopped).toBe("unconfirmed");
+});
+
+it.each(["before", "after"])("stops on a busy assigned worker %s fallback admission", async phase => {
+  const { host, client, store } = await fixture();
+  host.assignedAgents!.store.upsert({ ...singleton, mode: "isolated" });
+  const original = host.startAssignedTurn.bind(host);
+  const turns = completeAssignedTurns(host);
+  const start = vi.spyOn(client, "startTurn").mockRejectedValueOnce(new ModelStartRefused("overloaded"));
+  if (phase === "before") turns.mockImplementationOnce(original).mockResolvedValueOnce("busy");
+  else start.mockRejectedValueOnce(new CodexThreadBusyBeforeStartError("busy"));
+  const create = vi.spyOn(client, "startThread");
+  await expect(host.assignedAgents!.dispatch(actor, singleton.slug, "Review", {}, "workflow", undefined, undefined,
+    undefined, { origin: { runId: "r", slug: "g", nodeId: "n" }, accepted: () => {} }, { ...selection, worker: reviewer }))
+    .rejects.toThrow(/busy/i);
+  expect(turns).toHaveBeenCalledTimes(2);
+  expect(create).toHaveBeenCalledTimes(1);
+  expect(store.recent()[0]?.trace).toMatchObject({ stopped: "blocked", failures: [{ index: 1, reason: "overloaded" }] });
+});
+
+it("recovers within a single assigned worker instead of starting a replacement", async () => {
+  const { host, client } = await fixture();
+  host.assignedAgents!.store.upsert({ ...singleton, mode: "isolated" });
+  const turns = completeAssignedTurns(host);
+  const start = vi.spyOn(client, "startTurn").mockRejectedValueOnce(new ModelStartRefused("overloaded"));
+  await host.assignedAgents!.dispatch(actor, singleton.slug, "Review", {}, "workflow", undefined, undefined,
+    undefined, { origin: { runId: "r", slug: "g", nodeId: "n" }, accepted: () => {} }, { ...selection, worker: reviewer });
+  expect(start.mock.calls.map(([params]) => params.model)).toEqual(["first", "second"]);
+  expect(new Set(turns.mock.calls.map(([ref]) => ref.threadId)).size).toBe(1);
 });

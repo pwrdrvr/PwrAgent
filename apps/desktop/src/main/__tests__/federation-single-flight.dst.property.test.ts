@@ -854,3 +854,30 @@ describe("Federation single-flight & slow-transport DST", () => {
     );
   });
 });
+
+it("drains a backed-up Federation FIFO without restarting the set iterator per entry", async () => {
+  const socket = { readyState: 1, bufferedAmount: 1 };
+  const drain = Promise.withResolvers<void>();
+  const sent: string[] = [];
+  const queue = new FederationOutboundQueue(socket, frame => { sent.push(frame.id); }, () => drain.promise);
+  const request = (id: string): FederationRequestEnvelope => ({
+    id, kind: "request", method: "test.method", params: {}, protocolVersion: 1,
+    sourceInstanceId: VIEWER_ID, targetInstanceId: OWNER_ID, createdAt: 1_000,
+  });
+  queue.send(request("a"), { onDispatched: () => {
+    queue.cancel("c");
+    queue.send(request("d"));
+  } });
+  queue.send(request("b"));
+  queue.send(request("c"));
+  const iterations = vi.spyOn(Set.prototype, "values");
+  try {
+    socket.bufferedAmount = 0;
+    drain.resolve();
+    await drain.promise;
+    expect(iterations.mock.calls.length).toBeLessThanOrEqual(1);
+    expect(sent).toEqual(["a", "b", "d"]);
+  } finally {
+    iterations.mockRestore();
+  }
+});

@@ -268,13 +268,19 @@ export function registerCloudflareSetupIpc(): void {
     busy = true;
     try {
       switch (request.action) {
+        case "connect-owner":
+        case "connect-route-pair":
+        case "connect-share":
+        case "connect-forward":
         case "connect-gateway":
         case "connect-unlink":
         case "connect-retry":
         case "connect-pair":
         case "connect-approve":
         case "connect-revoke":
-          if (request.action === "connect-pair" || request.action === "connect-approve") setup.requirePhonePairingAllowed();
+          if (!_event.sender || isFederationWindowWebContents(_event.sender)) throw new Error("Manage phones from a local window.");
+          if (request.action === "connect-pair" || (request.action === "connect-approve" && !getManagedConnect().status.invite?.routed)
+            || (request.action === "connect-forward" && request.enabled)) setup.requirePhonePairingAllowed();
           await getManagedConnect().run(request);
           return connectStatus();
         // One click from a phone that cannot reach this Mac: sign in only when
@@ -296,7 +302,12 @@ export function registerCloudflareSetupIpc(): void {
               verification: async () => (await setup.status()).accessVerification,
               audit: async () => { logFailedChecks("audit", await setup.audit()); },
               linked: () => getManagedConnect().status.linked,
-              connect: (action) => getManagedConnect().run({ action }),
+              connect: (action) => {
+                // The audit may have restored the phone metadata while still
+                // reporting a policy or admission failure. Do not relink yet.
+                setup.requirePhonePairingAllowed();
+                return getManagedConnect().run({ action });
+              },
               step: (step) => {
                 repairStep = step;
                 repairReached.push(step);

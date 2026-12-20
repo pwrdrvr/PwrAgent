@@ -3,8 +3,19 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
+import { parse } from "yaml";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
+
+test("provisions both relay targets before packaging the universal preview", () => {
+  const { jobs } = parse(readFileSync(join(repoRoot, ".github/workflows/preview-build.yml"), "utf8"));
+  const { steps } = jobs.preview;
+  const packageIndex = steps.findIndex(({ run }) => run?.includes("package:dryrun"));
+  expect(packageIndex).toBeGreaterThan(0);
+  const setup = steps.slice(0, packageIndex).find(({ run }) => run?.startsWith("rustup target add "));
+  expect(setup?.run.split(/\s+/)).toEqual(expect.arrayContaining(["aarch64-apple-darwin", "x86_64-apple-darwin"]));
+});
+
 const directories = [];
 const signingInputPaths = JSON.parse(readFileSync(join(repoRoot, "scripts/release/signing-input-paths.json"), "utf8"));
 const sources = new Set([

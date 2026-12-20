@@ -14,23 +14,35 @@ describe("native helper fixture ownership", () => {
     const cargo = path.resolve("apps/desktop/src/main/__tests__/maintenance-cargo-output.property.test.ts");
     const allocation = path.resolve("apps/desktop/src/main/__tests__/maintenance-disk-usage.property.test.ts");
     const ipc = path.resolve("apps/desktop/src/main/__tests__/mcp-ipc-http.test.ts");
+    const codexIpc = path.resolve("apps/desktop/src/main/__tests__/codex-agent-tool-ipc.property.test.ts");
     const launcher = path.resolve("apps/desktop/src/main/__tests__/windows-git-job-launcher.test.ts");
     fc.assert(fc.property(
-      fc.array(fc.constantFrom(cargo, allocation, ipc, launcher, path.resolve("unrelated.test.ts"))),
+      fc.array(fc.constantFrom(cargo, allocation, ipc, codexIpc, launcher, path.resolve("unrelated.test.ts"))),
       (files) => {
-        const relayConsumers = [
+        const httpConsumers = [
           ...(files.includes(cargo) ? ["maintenanceCargo"] : []),
           ...(files.includes(allocation) ? ["maintenanceAllocation"] : []),
           ...(files.includes(ipc) ? ["mcpIpc"] : []),
         ];
-        expect(nativeHelperConsumers(files, "darwin")).toEqual(relayConsumers);
+        expect(nativeHelperConsumers(files, "darwin")).toEqual([
+          ...httpConsumers,
+          ...(files.includes(codexIpc) ? ["mcpStdio"] : []),
+        ]);
         expect(nativeHelperConsumers(files, "win32")).toEqual([
-          ...relayConsumers,
+          ...httpConsumers,
           ...(files.includes(launcher) ? ["windowsGitJobLauncher"] : []),
         ]);
       },
-    ), { examples: [[[launcher]]] });
+    ), { examples: [[[launcher]], [[codexIpc]], [[ipc, codexIpc]]] });
   });
+
+  it.each([["6.4.0", []], ["6.5.0", ["mcpStdio"]], ["7.0.0", ["mcpStdio"]]] as const)(
+    "selects the stdio fixture only on a Linux kernel with peer credentials (%s)",
+    (kernel, expected) => {
+      const codexIpc = path.resolve("apps/desktop/src/main/__tests__/codex-agent-tool-ipc.property.test.ts");
+      expect(nativeHelperConsumers([codexIpc], "linux", "x64", kernel)).toEqual(expected);
+    },
+  );
 
   it("prepares the native pipe probe only for its selected Windows x64 suite", () => {
     const probe = path.resolve("apps/desktop/scripts/windows-pipe-observation.test.mjs");
@@ -95,6 +107,13 @@ describe("native helper fixture ownership", () => {
         writeFileSync(path.join(args[1]!, "pwragent-windows-job.exe"), source);
       }
     });
+    const preparing = `[native-helper-fixtures] preparing ${consumer}`;
+    const ready = `[native-helper-fixtures] ready ${consumer}`;
+    const info = console.info.bind(console);
+    const progress = vi.spyOn(console, "info").mockImplementation((...args) => {
+      if (args.length === 1 && (args[0] === preparing || args[0] === ready)) return;
+      info(...args);
+    });
     let dispose: (() => Promise<void>) | undefined;
     try {
       Object.defineProperty(process, "platform", { value: "win32" });
@@ -109,10 +128,12 @@ describe("native helper fixture ownership", () => {
       const second = provide.mock.lastCall![1][consumer];
       expect(readFileSync(second, "utf8")).toBe(source);
       expect(existsSync(first)).toBe(false);
+      expect(progress.mock.calls).toEqual([[preparing], [ready], [preparing], [ready]]);
     } finally {
       Object.defineProperty(process, "platform", { value: platform });
       Object.defineProperty(process, "arch", { value: arch });
       build.mockRestore();
+      progress.mockRestore();
       await dispose?.();
     }
   });

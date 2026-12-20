@@ -557,7 +557,7 @@ wait
 
 // A local executable stands in for the operator's migration verifier. The
 // graph, both resolver responses and the script are deliberately untrusted.
-it.skipIf(process.platform === "win32").each([true, false])("publishes a copy with pinned evidence iff the owner migration check passes (%s)", async passed => {
+it.skipIf(process.platform === "win32").each(["approved", "rejected", "lost admission"])("keeps pinned migration evidence independent of publication (%s)", async outcomeKind => {
   const { input, cwd, remote, worktrees } = await fixture(true, true);
   const { dbPath, tempDir } = createTempStateDb("copied-conflict-");
   const db = StateDb.open(dbPath);
@@ -567,7 +567,8 @@ it.skipIf(process.platform === "win32").each([true, false])("publishes a copy wi
 test "$(git rev-parse HEAD)" = "$1"
 test "$(git show "$1:shared")" = "merged shared"
 test "$(git show "$1:src/auth/key.ts")" = "merged key"
-printf '{"name":"database-migration","headSha":"%s","passed":${passed}}\\n' "$1"
+printf %s "$1" > "$0.candidate"
+printf '{"name":"database-migration","headSha":"%s","passed":${outcomeKind !== "rejected"}}\\n' "$1"
 `;
   const actor = { backend: "codex", threadId: "author" } as const;
   const owner = { backend: "claude", threadId: "owner" } as const;
@@ -655,20 +656,29 @@ printf '{"name":"database-migration","headSha":"%s","passed":${passed}}\\n' "$1"
     pr: { ...input, number: 1, url: "https://github.com/org/repo/pull/1", provider: "github.com", org: "org", repo: "repo",
       state: "failing", lifecycleState: "open", mergeState: "conflicting", checkState: "failing",
       reviewState: "ready_for_review", commitShas: [] },
-    canAdmit: async () => true,
+    canAdmit: async () => outcomeKind !== "lost admission" || !existsSync(checker + ".candidate"),
   };
   const commands = vi.spyOn(executable, "runGitCommand");
   onTestFinished(() => { commands.mockRestore(); });
   const legacy = structuredClone(DEFAULT_MERGE_CONFLICT_WORKFLOW);
   legacy.modelPlan.lowRisk = { backend: "codex", model: "unrelated-legacy-target" };
   const outcome = service.runConflict({ ...input, ...owner, prNumber: 1, canAdmit: event.canAdmit }, legacy, event);
-  if (!passed) {
+  if (outcomeKind === "lost admission") {
+    await expect(outcome).rejects.toThrow(/No verified push/);
+    expect(commands.mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+    expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
+    const candidate = await readFile(checker + ".candidate", "utf8");
+    expect(store.previousMigrationCheck(input.prKey, actor, slug)).toEqual({ status: "passed", candidate });
+    return;
+  }
+  if (outcomeKind === "rejected") {
     await expect(outcome).rejects.toThrow(/^Push blocked.*database-migration.*judge yes.*No verified push/);
     expect(commands.mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
     expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
     expect(await git(cwd, "worktree", "list", "--porcelain")).toBe(worktrees);
     expect(await git(cwd, "status", "--porcelain")).toBe("");
     expect(journal.pendingWorkflowNotices(owner)).toEqual([]);
+    expect(store.previousMigrationCheck(input.prKey, actor, slug)).toEqual({ status: "failed" });
     expect(store.runs({ ...actor, turnId: "history" }).runs[0]).toMatchObject({ status: "failed" });
     return;
   }
@@ -684,6 +694,7 @@ printf '{"name":"database-migration","headSha":"%s","passed":${passed}}\\n' "$1"
   expect(await git(cwd, "rev-parse", "HEAD")).toBe(sha);
   expect(await git(cwd, "status", "--porcelain")).toBe("");
   expect(await git(cwd, "worktree", "list", "--porcelain")).toBe(worktrees.replace(input.headSha, sha));
+  expect(store.previousMigrationCheck(input.prKey, actor, slug)).toEqual({ status: "passed", candidate: sha });
   expect(receipt).toContain("database-migration passed");
   expect(receipt).toContain("localWorktreeSynced: true");
   expect(receipt).not.toMatch(/savings|baseline|\$/i);
@@ -709,7 +720,7 @@ it.skipIf(process.platform === "win32")("denies missing, failed, stale and cance
     await install('printf \'{"name":"database-migration","passed":false,"headSha":"%s"}\' "$1"');
     await expect(tree.push(guard)).rejects.toThrow(/database-migration/);
     await install('printf \'{"name":"database-migration","passed":true,"headSha":"%s"}\' "$2"');
-    await expect(tree.push(guard)).rejects.toThrow(/database-migration/);
+    await expect(tree.push(guard)).rejects.toMatchObject({ reason: "stale" });
     const success = 'printf \'{"name":"database-migration","passed":true,"headSha":"%s"}\' "$1"';
     await install(success + "\nexit 1");
     await expect(tree.push(guard)).rejects.toThrow(/database-migration/);
@@ -725,4 +736,62 @@ it.skipIf(process.platform === "win32")("denies missing, failed, stale and cance
   expect(await git(cwd, "worktree", "list", "--porcelain")).toBe(worktrees);
   expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
   expect(await git(cwd, "rev-parse", "HEAD")).toBe(input.headSha);
+});
+
+it("PR Late never publishes when the exact detached candidate fails mandatory local checks", async () => {
+  const { cwd, remote, input } = await fixture(false);
+  await withConflictWorktree(input, async tree => {
+    await tree.inspect();
+    const verify = vi.fn(async (path: string, oid: string) => {
+      expect(path).toBe(tree.cwd);
+      expect(await git(path, "rev-parse", "HEAD")).toBe(oid);
+      throw new Error("lint failed");
+    });
+    await expect(tree.push({ ...allowed, verify })).rejects.toThrow("lint failed");
+    expect(verify).toHaveBeenCalledOnce();
+    expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
+    expect(await git(cwd, "rev-parse", "HEAD")).toBe(input.headSha);
+  });
+});
+
+it("rejects unsigned commits in the inspected detached range even when checks succeed", async () => {
+  const { input, remote } = await fixture(false);
+  await withConflictWorktree(input, async tree => {
+    await tree.inspect();
+    await expect(tree.push({ ...allowed, verify: async () => {} })).rejects.toThrow(/signature/);
+    expect(await git(remote, "rev-parse", "topic")).toBe(input.headSha);
+  });
+});
+
+it("drains an aborted recovery check before removing the checkout", async () => {
+  const { input } = await fixture(false);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const controller = new AbortController();
+  let pending: Promise<unknown> | undefined;
+  let drained = false;
+  const remove = vi.spyOn(managed, "removeManagedWorktree");
+  try {
+    const run = withConflictWorktree(input, async tree => {
+      await tree.inspect();
+      pending = tree.push({ ...allowed, signal: controller.signal, verify: async () => {
+        entered.resolve();
+        await release.promise;
+        drained = existsSync(tree.cwd);
+      } }).catch(error => error);
+      await entered.promise;
+      controller.abort("timeout");
+    });
+    await entered.promise;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const premature = remove.mock.calls.length;
+    release.resolve();
+    await run;
+    expect(await pending).toBe("timeout");
+    expect(premature).toBe(0);
+    expect(drained).toBe(true);
+  } finally {
+    release.resolve();
+    remove.mockRestore();
+  }
 });

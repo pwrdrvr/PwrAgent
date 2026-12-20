@@ -22,7 +22,7 @@ async function overflowing(page: Page, selector: string) {
     const box = element.getBoundingClientRect();
     const card = element.closest(".settings-panel")?.getBoundingClientRect();
     return card && (box.left < card.left - 0.5 || box.right > card.right + 0.5)
-      ? [element.textContent?.slice(0, 60) ?? element.tagName] : [];
+      ? [{ element: element.className, text: element.textContent?.slice(0, 60), width: box.width, left: box.left, card: card.left }] : [];
   }));
 }
 
@@ -40,15 +40,14 @@ for (const theme of ["dark", "light"] as const) {
     const readiness = connect.getByRole("status").filter({ hasText: /tunnel and computer federation keep working/ });
     await expect(readiness).toBeVisible();
     await expect(connect.getByText("Gateway connected", { exact: true })).toBeVisible();
-    // Cloudflare Access setup lives inside the PwrAgent Connect card, so it
-    // points at the one button instead of numbered steps.
-    const phone = connect.getByLabel("iPhone pairing");
-    await expect(phone).toContainText("The tunnel and computer federation keep working without them.");
-    await expect(phone).toContainText("Choose Repair and pair iPhone under iPhones below.");
-    await expect(phone.getByRole("listitem")).toHaveCount(0);
-    // The numbered setup steps sit in the collapsed Advanced group.
-    await connect.getByText("Advanced · authorization, connector, policies and removal").click();
-    await expect(connect.getByText("Needed · iPhone pairing")).toBeVisible();
+    const phone = connect.getByRole("group", { name: "iPhone pairing" });
+    await expect(phone.getByRole("button", { name: "Repair and pair iPhone" })).toBeVisible();
+    await expect(phone).not.toContainText(/step 2/i);
+    await expect(connect.getByRole("button", { name: "Sign in with Cloudflare", exact: true })).toBeVisible();
+    const advanced = connect.locator(".cloudflare-setup__advanced");
+    await advanced.locator(":scope > summary").click();
+    await expect(advanced.getByRole("button", { name: "Sign in with Cloudflare" })).toBeVisible();
+    await expect(advanced.getByLabel("Cloudflare setup API token")).toBeHidden();
     // Computer pairing codes stay in their own card.
     await expect(page.getByRole("region", { name: "Pairing", exact: true }).getByText(/iPhone/)).toHaveCount(0);
     for (const width of WIDTHS) {
@@ -72,6 +71,27 @@ for (const theme of ["dark", "light"] as const) {
     }
   });
 }
+
+test("one repair action reaches the QR without opening Advanced or asking for a token", async ({ page }) => {
+  await openPane(page, "theme=dark&cloudflare=older&repair=success");
+  await page.setViewportSize({ width: 760, height: 720 });
+  const connect = page.getByRole("region", { name: "PwrAgent Connect" });
+  await connect.getByRole("button", { name: "Repair and pair iPhone" }).click();
+  await expect(connect.locator(".connect-qr svg")).toBeVisible();
+  // The repair result should refresh account management without waiting for the five-second poll.
+  await expect(connect.getByRole("button", { name: "Sign in with Cloudflare", exact: true })).toHaveCount(0, { timeout: 1500 });
+  await expect(connect.getByRole("button", { name: "Check now" })).toBeVisible();
+  const copy = connect.getByRole("button", { name: "Copy pairing link" });
+  await expect(connect.locator(".connect-qr")).toBeFocused();
+  await expect(connect.locator(".connect-qr svg")).toBeInViewport({ ratio: 1 });
+  await expect(copy).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("Tab");
+  await expect(copy).toBeFocused();
+  await expect(connect.locator(".cloudflare-setup__advanced")).toHaveJSProperty("open", false);
+  await expect(connect.getByLabel("Cloudflare setup API token")).toBeHidden();
+  await expect(connect.getByRole("switch", { name: "Cloudflare Access for this gateway" })).toBeVisible();
+  expect(await overflowing(page, ".connect-gateway :is(.connect-qr, .settings-copyvalue, .settings-switch):visible")).toEqual([]);
+});
 
 // Each repair state on the real Settings screen: a step in progress, and
 // every stop with only its own way on. Nothing overflows, axe is clean and no
@@ -114,6 +134,12 @@ for (const theme of ["dark", "light"] as const) {
         id: violation.id, targets: violation.nodes.map((node) => node.target.join(" ")),
       })), state.repair).toEqual([]);
       expect(await repair.innerText()).not.toMatch(/secret|cf-access|token id|bearer/i);
+      if (state.repair === "account-token") {
+        await repair.getByRole("button", { name: "Connect with an account token" }).click();
+        const token = connect.getByLabel("Cloudflare setup API token");
+        await expect(token).toBeVisible();
+        await expect(token).toBeFocused();
+      }
       if (process.env.PWRAGENT_SCREENSHOT_CAPTURE === "1") {
         await repair.screenshot({ path: testInfo.outputPath(`repair-${state.repair}-${theme}.png`) });
       }
@@ -127,7 +153,7 @@ test("a refreshed gateway pairs, and a build mismatch is a note beside it", asyn
     const connect = page.getByRole("region", { name: "PwrAgent Connect" });
     await expect(connect.getByRole("button", { name: "Pair iPhone" })).toBeVisible();
     await expect(connect.getByRole("group", { name: "iPhone route" })).toHaveCount(0);
-    await expect(page.getByLabel("iPhone pairing")).toHaveCount(0);
+    await expect(connect.getByRole("button", { name: "Repair and pair iPhone" })).toHaveCount(0);
     await expect(connect.getByRole("note")).toHaveCount(scenario === "mismatch" ? 1 : 0);
     if (scenario === "mismatch") await expect(connect.getByRole("note")).toContainText("Install matching PwrAgent builds");
     if (process.env.PWRAGENT_SCREENSHOT_CAPTURE === "1") {

@@ -229,6 +229,8 @@ import {
   readFactoryProjectSettings,
   readFactoryRefineryAssignments,
 } from "./factory-project-policy";
+import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
+import { factoryDecisionBinding, factorySettingsRevision } from "./factory-project-automation";
 import { factoryProjectWorkflowEdits, factoryWorkflowLibraryEdits, readFactoryWorkflowLibrary } from "./factory-workflow-config";
 import { resolveActiveProfilePath } from "../profile";
 import {
@@ -341,6 +343,7 @@ export type DesktopSettingsConfig = {
     tokenMiserGate?: TokenMiserGateProvider;
     tokenMiserSummarizer?: TokenMiserSummarizerMode;
     codexAgentToolsMcp?: boolean;
+    codexAgentToolsNativeIpc?: boolean;
     researchEnabled?: boolean;
     fileOutlineEnabled?: boolean;
     tokenMiserFocusedSummariesEnabled?: boolean;
@@ -792,7 +795,12 @@ export function acpAgentEnabledFor(
   return agents?.[registryId]?.enabled !== false;
 }
 
-export type DesktopConfigWriteGuard = { expectedEmbeddings: EmbeddingSettings | undefined };
+export type FactorySetupWriteGuard = {
+  expectedFactoryRevision: string;
+  operatorTracking?: boolean;
+  expectedDecisionRevision?: string;
+};
+export type DesktopConfigWriteGuard = { expectedEmbeddings: EmbeddingSettings | undefined } | FactorySetupWriteGuard;
 
 /**
  * Apply a settings patch to the on-disk config by editing only the keys named
@@ -815,11 +823,12 @@ export function applyDesktopSettingsPatch(
   const tables = parseTomlTables(source, configPath, { retainUnsupportedValuePaths: RETAIN_UNSUPPORTED_CONFIG_VALUES });
   // The watcher can lag another instance. Compare the same saved table
   // that supplies the edits, preserving unrelated changes during startup.
-  if (options?.guard && JSON.stringify(readEmbeddingsTable(tables["models.embeddings"]))
+  if (options?.guard && "expectedEmbeddings" in options.guard && JSON.stringify(readEmbeddingsTable(tables["models.embeddings"]))
     !== JSON.stringify(options.guard.expectedEmbeddings)) {
     throw new Error("The saved embedding selection changed during setup.");
   }
-  const edits = desktopSettingsPatchToEdits(patch, tables, options?.appVersion);
+  const setup = options?.guard && "expectedFactoryRevision" in options.guard ? options.guard : undefined;
+  const edits = desktopSettingsPatchToEdits(patch, tables, options?.appVersion, setup);
   if (edits.length === 0) {
     return { changed: false, text: source };
   }
@@ -1074,6 +1083,7 @@ export function desktopSettingsPatchToEdits(
   patch: DesktopSettingsConfigPatch,
   currentTables: TomlTables = {},
   appVersion = desktopPackage.version,
+  setup?: FactorySetupWriteGuard,
 ): TomlEdit[] {
   const edits: TomlEdit[] = [];
 
@@ -1446,6 +1456,12 @@ export function desktopSettingsPatchToEdits(
     set(
       ["experimental", "codex_agent_tools_mcp"],
       patch.experimental.codexAgentToolsMcp,
+    );
+  }
+  if (patch.experimental?.codexAgentToolsNativeIpc !== undefined) {
+    set(
+      ["experimental", "codex_agent_tools_native_ipc"],
+      patch.experimental.codexAgentToolsNativeIpc,
     );
   }
   if (patch.experimental?.researchEnabled !== undefined) {
@@ -2798,16 +2814,39 @@ export function desktopSettingsPatchToEdits(
     set(["worktrees", "storage"], patch.worktrees.storage);
   }
   if (patch.worktrees) edits.push(...worktreeFolderEdits(patch.worktrees, currentTables));
-  const projectPolicy = patch.factory?.projectPolicy;
-  const projectTracking = patch.factory?.projectTracking;
-  const workflowLibrary = patch.factory?.workflowLibrary;
+  if (patch.factory) edits.push(...factorySettingsEdits(patch.factory, currentTables, setup));
+  return edits;
+}
+
+function factorySettingsEdits(
+  factory: NonNullable<DesktopSettingsConfigPatch["factory"]>,
+  currentTables: TomlTables,
+  setup?: FactorySetupWriteGuard,
+): TomlEdit[] {
+  const edits: TomlEdit[] = [];
+  const projectPolicy = factory.projectPolicy;
+  const projectTracking = factory.projectTracking;
+  const workflowLibrary = factory.workflowLibrary;
   let updatedProjects = currentTables.factory?.projects;
-  const projectWorkflow = patch.factory?.projectWorkflow;
+  const projectWorkflow = factory.projectWorkflow;
   if (projectWorkflow && (workflowLibrary || projectPolicy || projectTracking)) {
     throw new Error("Save a project workflow assignment separately from other Factory project edits.");
   }
   if (projectWorkflow) {
-    edits.push(...factoryProjectWorkflowEdits(currentTables.factory, projectWorkflow.projectKey, projectWorkflow.assignment));
+    const { projectKey, assignment } = projectWorkflow;
+    if (setup && setup.expectedFactoryRevision !== factorySettingsRevision({
+      ...readFactoryProjectSettings(currentTables.factory?.projects),
+      workflowLibrary: readFactoryWorkflowLibrary(currentTables.factory),
+    }, projectKey)) throw new Error("Project settings changed. Refresh Factory setup.");
+    if (setup?.expectedDecisionRevision !== undefined) {
+      const config = normalizeDesktopConfig(currentTables);
+      const model = assignment.automation?.models.decision;
+      const current = factoryDecisionBinding(model === OPENAI_DECISIONS_MODEL, config.models, config.apiKeys?.keys);
+      if (current?.accountRevision !== setup.expectedDecisionRevision || current.model !== model) {
+        throw new Error("The decision account changed. Preview Factory setup again.");
+      }
+    }
+    edits.push(...factoryProjectWorkflowEdits(currentTables.factory, projectKey, assignment, setup?.operatorTracking));
   }
   if (projectPolicy || projectTracking) {
     const policyEdit = projectPolicy && factoryProjectSettingsEdit(updatedProjects, projectPolicy.projectKey, projectPolicy.patch);
@@ -2828,15 +2867,15 @@ export function desktopSettingsPatchToEdits(
       ),
     );
   }
-  if (patch.factory?.requireExactHeadReview !== undefined) {
+  if (factory.requireExactHeadReview !== undefined) {
     edits.push({
       op: "set",
       path: ["factory", "require_exact_head_review"],
-      value: patch.factory.requireExactHeadReview,
+      value: factory.requireExactHeadReview,
     });
   }
-  if (patch.factory?.refineryAssignment) {
-    edits.push(factoryRefineryAssignmentEdit(currentTables.factory?.refinery, patch.factory.refineryAssignment));
+  if (factory.refineryAssignment) {
+    edits.push(factoryRefineryAssignmentEdit(currentTables.factory?.refinery, factory.refineryAssignment));
   }
 
   return edits;
@@ -3224,6 +3263,7 @@ function normalizeDesktopConfig(
       tokenMiserDefaultEnabled:
         readBoolean(experimental?.token_miser_default_enabled),
       codexAgentToolsMcp: readBoolean(experimental?.codex_agent_tools_mcp),
+      codexAgentToolsNativeIpc: readBoolean(experimental?.codex_agent_tools_native_ipc),
       researchEnabled: readBoolean(experimental?.research_enabled),
       fileOutlineEnabled: readBoolean(experimental?.file_outline_enabled),
       codexDefaultModeRequestUserInput: readBoolean(

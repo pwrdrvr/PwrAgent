@@ -18,6 +18,7 @@ export interface ConflictWorktreeInput {
   baseSha: string;
   isIdle: () => boolean;
   requireDatabaseMigrationCheck?: boolean;
+  signRebase?: boolean;
 }
 
 export interface ConflictTelemetry {
@@ -35,6 +36,8 @@ export interface ConflictWorktree {
   push: (guard: {
     canAdmit: () => Promise<boolean>;
     signal: AbortSignal;
+    verify?: (path: string, candidate: string, signal: AbortSignal) => Promise<void>;
+    onMigrationApproved?: (candidate: string) => void;
     onPublishing?: () => void;
   }) => Promise<{ newHeadSha: string; localWorktreeSynced: boolean; migrationChecked?: boolean }>;
 }
@@ -142,11 +145,11 @@ async function syncOwner(input: ConflictWorktreeInput, next: string): Promise<bo
   }
 }
 
-async function rebase(cwd: string, base: string): Promise<ConflictTelemetry | null> {
+async function rebase(cwd: string, base: string, sign = false): Promise<ConflictTelemetry | null> {
   try {
     // A detached HEAD alone does not protect the owner's branch if updateRefs is enabled.
     await git(cwd, "-c", "rebase.updateRefs=false", "-c", "rerere.enabled=false", "rebase",
-      ...(base === "--continue" ? [base] : ["--reapply-cherry-picks", base]));
+      ...(base === "--continue" ? [base] : [...(sign ? ["-S"] : []), "--reapply-cherry-picks", base]));
     return null;
   } catch (error) {
     const files = (await git(cwd, "diff", "--name-only", "--diff-filter=U", "-z")).split("\0").filter(Boolean);
@@ -220,7 +223,7 @@ export async function withConflictWorktree<T>(
     await addManagedWorktree({ repoRoot: cwd, worktreePath, addArgs: ["--detach", worktreePath, headSha], git: ownerGit });
     try {
       const run = (...args: string[]) => git(worktreePath, ...args);
-      const telemetry = await rebase(worktreePath, baseSha);
+      const telemetry = await rebase(worktreePath, baseSha, input.signRebase);
       let stoppedAt = telemetry && await run("rev-parse", "--verify", "REBASE_HEAD");
       let inspected: string | undefined;
       return await callback({
@@ -251,7 +254,7 @@ export async function withConflictWorktree<T>(
           inspected = head;
           return range + "\n" + diff;
         },
-        push: async ({ canAdmit, signal, onPublishing }) => {
+        push: async ({ canAdmit, signal, verify, onMigrationApproved, onPublishing }) => {
           const newHeadSha = await verifyHead(worktreePath, baseSha);
           if (newHeadSha !== inspected) throw new Error("The resolution has not been inspected at this commit.");
           if (input.requireDatabaseMigrationCheck) {
@@ -262,6 +265,18 @@ export async function withConflictWorktree<T>(
             if (await verifyHead(worktreePath, baseSha) !== newHeadSha) {
               throw new DatabaseMigrationError("changed");
             }
+            onMigrationApproved?.(newHeadSha);
+          }
+          if (verify) {
+            signal.throwIfAborted();
+            checking = (async () => {
+              await verify(worktreePath, newHeadSha, signal);
+              signal.throwIfAborted();
+              await requireSignatures(worktreePath, baseSha, newHeadSha);
+              if (await verifyHead(worktreePath, baseSha) !== newHeadSha) throw new Error("Verified head changed.");
+            })();
+            await checking;
+            signal.throwIfAborted();
           }
           await requireRemote(worktreePath, input, headSha);
           const ref = "refs/heads/" + branch;
@@ -300,4 +315,30 @@ export async function withConflictWorktree<T>(
   } finally {
     if (!retainCheckout) await rm(root, { recursive: true, force: true }).catch(error => cleanupFailure("directory", error));
   }
+}
+
+async function requireSignatures(cwd: string, headSha: string, candidate: string) {
+  const signatures = await git(cwd, "log", "--format=%G?", headSha + ".." + candidate);
+  if (!/^G(?:\r?\nG)*$/.test(signatures)) throw new Error("Repair commits must have valid trusted signatures.");
+}
+
+/** Reuse the conflict workflow's exact remote and edit-preservation checks. */
+export async function checkRecoveryCheckout(input: ConflictWorktreeInput, candidate?: string) {
+  const { cwd, branch, baseRefName, headSha } = input;
+  if (!path.isAbsolute(cwd) || await git(cwd, "rev-parse", "--is-inside-work-tree", "--show-prefix") !== "true"
+    || await git(cwd, "branch", "--show-current") !== branch
+    || await git(cwd, "rev-parse", "HEAD") !== (candidate ?? headSha)) throw new Error("Owner checkout changed.");
+  for (const ref of [branch, baseRefName]) await git(cwd, "check-ref-format", "refs/heads/" + ref);
+  await requireSettled(cwd);
+  if (candidate) {
+    if (!isGitObjectId(candidate) || await git(cwd, "merge-base", headSha, candidate) !== headSha) {
+      throw new Error("Repair does not extend the published head.");
+    }
+    await requireSignatures(cwd, headSha, candidate);
+  }
+  await requireRemote(cwd, input, headSha);
+}
+
+export async function readRecoveryHead(cwd: string) {
+  return git(cwd, "rev-parse", "HEAD");
 }

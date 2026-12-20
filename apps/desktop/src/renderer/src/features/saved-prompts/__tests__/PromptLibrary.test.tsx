@@ -91,3 +91,26 @@ it("retains the edited body while adopting the latest version for the next save"
     action: "upsert", args: expect.objectContaining({ body: "Local", expectedVersion: "newer" }),
   })));
 });
+
+it("keeps one history page and the local draft while moving both ways", async () => {
+  const command = vi.fn(async ({ action, args }: PromptCommand): Promise<PromptCommandResult> => {
+    if (action === "list") return { prompts: [], unreadable: 0 };
+    if (action !== "history") throw new Error("Unexpected command");
+    const version = args.before ? "old-version" : "new-version";
+    return { history: [{ version, author: "agent", timestamp: 10, reason: "Reviewed" }],
+      next: args.before ? undefined : version };
+  });
+  render(<PromptLibrary command={command} listAgents={undefined} onChange={vi.fn()} copy={vi.fn()} />);
+  const body = await screen.findByLabelText("Template source");
+  fireEvent.change(body, { target: { value: "Keep this draft" } });
+  const older = screen.getByRole("button", { name: "Older changes" });
+  older.focus();
+  fireEvent.click(older);
+  await screen.findByText(/old-version/);
+  expect(screen.queryByText(/new-version/)).toBeNull();
+  expect(older).toHaveFocus();
+  fireEvent.click(screen.getByRole("button", { name: "Newer changes" }));
+  await screen.findByText(/new-version/);
+  expect(screen.queryByText(/old-version/)).toBeNull();
+  expect(body).toHaveValue("Keep this draft");
+});

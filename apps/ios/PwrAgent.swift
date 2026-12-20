@@ -17,6 +17,12 @@ struct PwrAgentPhone: App {
       }
       .preferredColorScheme(.dark)
       .onOpenURL { bridge.open($0) }
+      .onChange(of: phase) { _, phase in
+        if phase == .active { bridge.resumeStartup() }
+      }
+      .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+        bridge.resumeStartup()
+      }
     }
   }
 }
@@ -28,7 +34,7 @@ private struct Reader: UIViewRepresentable {
 }
 
 enum Vault {
-  enum Failure: Error { case invalid }
+  enum Failure: Error { case invalid, protectedDataUnavailable }
   static func query(_ name: String) -> [String: Any] {
     [
       kSecClass as String: kSecClassGenericPassword,
@@ -42,6 +48,7 @@ enum Vault {
     q[kSecReturnData as String] = true
     var item: CFTypeRef?
     let status = SecItemCopyMatching(q as CFDictionary, &item)
+    if status == errSecInteractionNotAllowed { throw Failure.protectedDataUnavailable }
     if status == errSecItemNotFound { return nil }
     guard status == errSecSuccess, let bytes = item as? Data else { throw Failure.invalid }
     return bytes
@@ -73,7 +80,12 @@ enum Vault {
     let signingSlot = "sign." + slot
     switch action {
     case "read":
-      return String(decoding: try read(slot) ?? Data(), as: UTF8.self)
+      guard let bytes = try read(slot) else { return "" }
+      // Only a missing item represents a new installation. Never decode
+      // corrupt bytes into replacement characters and save them back.
+      guard let value = String(data: bytes, encoding: .utf8), slot != "hosts" || !value.isEmpty
+      else { throw Failure.invalid }
+      return value
     case "write":
       try write(slot, Data(data.utf8))
     case "readLocal", "writeLocal":
@@ -138,6 +150,10 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
     deliver()
   }
 
+  func resumeStartup() {
+    view?.evaluateJavaScript("window.storageAvailable?.()")
+  }
+
   private func deliver() {
     guard ready, let invitation, let view else { return }
     self.invitation = nil
@@ -158,6 +174,15 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
 
   func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+    // A transcript link can leave the reader only through a user activation.
+    // Keep remote pages out of the WebView that owns the phone bridge.
+    if webView === view, webView.url == page, action.sourceFrame.isMainFrame,
+      action.navigationType == .linkActivated, let url = action.request.url,
+      url.scheme == "https", url.host?.isEmpty == false, url.user == nil, url.password == nil {
+      decisionHandler(.cancel)
+      UIApplication.shared.open(url)
+      return
+    }
     decisionHandler(action.targetFrame?.isMainFrame == true && action.request.url == page ? .allow : .cancel)
   }
 
@@ -196,7 +221,11 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
       }
       return
     }
-    do { replyHandler(try Vault.handle(input), nil) }
-    catch { replyHandler(nil, "Unlock your iPhone and try again.") }
+    do {
+      guard UIApplication.shared.isProtectedDataAvailable else { throw Vault.Failure.protectedDataUnavailable }
+      replyHandler(try Vault.handle(input), nil)
+    }
+    catch Vault.Failure.protectedDataUnavailable { replyHandler(nil, "protected-data-unavailable") }
+    catch { replyHandler(nil, "storage-error") }
   }
 }

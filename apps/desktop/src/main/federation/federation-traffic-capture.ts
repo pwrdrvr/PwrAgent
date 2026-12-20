@@ -3,11 +3,103 @@ import { getMainLogger } from "../log";
 const log = getMainLogger("pwragent:federation-transport");
 let expiresAt = 0;
 const WINDOW_MS = 60_000;
+const MAX_SUMMARY_GROUPS = 256;
+const DEFAULT_TOP_TALKERS_LIMIT = 20;
+const MAX_TOP_TALKERS_LIMIT = 50;
 type FrameFields = Record<string, string | number | boolean | undefined>;
+
+export type FederationTrafficTopTalker = {
+  peerId: string;
+  protocol: "pwf3" | "legacy";
+  direction: "sent" | "received";
+  lane: string;
+  frameType: string;
+  method?: string;
+  count: number;
+  wireBytes: number;
+  uncompressedBytes?: number;
+  compressedCount?: number;
+};
+
+export type FederationTrafficWindowSummary = {
+  windowMs: number;
+  capturedAt: number;
+  recordCount: number;
+  capacityDropped: number;
+  totalWireBytesSent: number;
+  totalWireBytesReceived: number;
+  totalUncompressedBytesSent: number;
+  totalUncompressedBytesReceived: number;
+  topTalkers: FederationTrafficTopTalker[];
+  truncated: boolean;
+};
+
+type TrafficRecordSummary = {
+  direction: "sent" | "received";
+  protocol: "pwf3" | "legacy";
+  peerId: string;
+  lane: string;
+  frameType: string;
+  method?: string;
+  wireBytes: number;
+  uncompressedBytes?: number;
+  compressed?: boolean;
+};
+
+function readNonNegativeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : undefined;
+}
+
+function readShortLabel(value: unknown, fallback: string, maxLen = 64): string {
+  if (typeof value !== "string") return fallback;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, maxLen) : fallback;
+}
+
+function buildRecordSummary(direction: "sent" | "received", fields: FrameFields): TrafficRecordSummary {
+  const protocol = fields.protocol === "pwf3" ? "pwf3" : "legacy";
+  const peerRaw =
+    fields.peerId
+    ?? (direction === "sent" ? fields.targetInstanceId : fields.sourceInstanceId);
+  const peerId = readShortLabel(peerRaw, "unknown", 128);
+  const lane = readShortLabel(fields.lane, protocol === "pwf3" ? "unknown" : "legacy", 32);
+  const frameType = readShortLabel(
+    fields.frameType ?? fields.envelopeKind ?? fields.messageKind,
+    protocol === "pwf3" ? "unknown" : "envelope",
+    48,
+  );
+  const method = typeof fields.method === "string" && fields.method.trim().length > 0
+    ? fields.method.trim().slice(0, 64)
+    : undefined;
+  const wireBytes = readNonNegativeInt(fields.wireBytes)
+    ?? readNonNegativeInt(fields.byteCount)
+    ?? 0;
+  const uncompressedBytes = readNonNegativeInt(fields.uncompressedBytes)
+    ?? readNonNegativeInt(fields.dataByteCount);
+  const compressed = typeof fields.compressed === "boolean" ? fields.compressed : undefined;
+  return {
+    direction,
+    protocol,
+    peerId,
+    lane,
+    frameType,
+    ...(method ? { method } : {}),
+    wireBytes,
+    ...(uncompressedBytes !== undefined ? { uncompressedBytes } : {}),
+    ...(compressed !== undefined ? { compressed } : {}),
+  };
+}
 
 /** Metadata only: never retain an envelope, payload, or closure over one. */
 export class FederationTrafficHistory {
-  private readonly records = new Map<number, { at: number; json: string; bytes: number }>();
+  private readonly records = new Map<number, {
+    at: number;
+    json: string;
+    bytes: number;
+    summary: TrafficRecordSummary;
+  }>();
   private sequence = 0;
   private bytes = 0;
   private dropped = 0;
@@ -29,8 +121,100 @@ export class FederationTrafficHistory {
       this.removeOldest();
       this.dropped += 1;
     }
-    this.records.set(++this.sequence, { at: now, json, bytes });
+    this.records.set(++this.sequence, {
+      at: now,
+      json,
+      bytes,
+      summary: buildRecordSummary(direction, bounded),
+    });
     this.bytes += bytes;
+  }
+
+  summarize(
+    now = Date.now(),
+    options?: { peerId?: string; limit?: number },
+  ): FederationTrafficWindowSummary {
+    this.prune(now);
+    const limit = Math.max(
+      1,
+      Math.min(
+        options?.limit !== undefined && Number.isInteger(options.limit)
+          ? options.limit
+          : DEFAULT_TOP_TALKERS_LIMIT,
+        MAX_TOP_TALKERS_LIMIT,
+      ),
+    );
+    const filterPeer = options?.peerId;
+    const groups = new Map<string, FederationTrafficTopTalker>();
+    let recordCount = 0;
+    let totalWireBytesSent = 0;
+    let totalWireBytesReceived = 0;
+    let totalUncompressedBytesSent = 0;
+    let totalUncompressedBytesReceived = 0;
+
+    const cutoff = now - WINDOW_MS;
+    for (const { at, summary } of this.records.values()) {
+      if (at <= cutoff) continue;
+      if (filterPeer && summary.peerId !== filterPeer) continue;
+      recordCount += 1;
+      const uncompressed = summary.uncompressedBytes ?? summary.wireBytes;
+      if (summary.direction === "sent") {
+        totalWireBytesSent += summary.wireBytes;
+        totalUncompressedBytesSent += uncompressed;
+      } else {
+        totalWireBytesReceived += summary.wireBytes;
+        totalUncompressedBytesReceived += uncompressed;
+      }
+      let key = `${summary.peerId}\0${summary.protocol}\0${summary.direction}\0${summary.lane}\0${summary.frameType}\0${summary.method ?? ""}`;
+      const overflow = !groups.has(key) && groups.size >= MAX_SUMMARY_GROUPS;
+      if (overflow) {
+        key = `other\0${summary.protocol}\0${summary.direction}\0other\0other\0`;
+      }
+      let bucket = groups.get(key);
+      if (!bucket) {
+        bucket = {
+          peerId: overflow ? "other" : summary.peerId,
+          protocol: summary.protocol,
+          direction: summary.direction,
+          lane: overflow ? "other" : summary.lane,
+          frameType: overflow ? "other" : summary.frameType,
+          ...(overflow || !summary.method ? {} : { method: summary.method }),
+          count: 0,
+          wireBytes: 0,
+        };
+        groups.set(key, bucket);
+      }
+      bucket.count += 1;
+      bucket.wireBytes += summary.wireBytes;
+      if (summary.uncompressedBytes !== undefined) {
+        bucket.uncompressedBytes = (bucket.uncompressedBytes ?? 0) + summary.uncompressedBytes;
+      }
+      if (summary.compressed === true) {
+        bucket.compressedCount = (bucket.compressedCount ?? 0) + 1;
+      }
+    }
+
+    const sorted = [...groups.values()].sort(
+      (a, b) => b.wireBytes - a.wireBytes || b.count - a.count || a.peerId.localeCompare(b.peerId),
+    );
+    return {
+      windowMs: WINDOW_MS,
+      capturedAt: now,
+      recordCount,
+      capacityDropped: this.dropped,
+      totalWireBytesSent,
+      totalWireBytesReceived,
+      totalUncompressedBytesSent,
+      totalUncompressedBytesReceived,
+      topTalkers: sorted.slice(0, limit),
+      truncated: sorted.length > limit,
+    };
+  }
+
+  reset(): void {
+    this.records.clear();
+    this.bytes = 0;
+    this.dropped = 0;
   }
 
   snapshot(now = Date.now()): string {
@@ -63,6 +247,17 @@ export function recordFederationTraffic(direction: "sent" | "received", fields: 
 
 export function snapshotFederationTrafficHistory(): string {
   return history.snapshot();
+}
+
+export function summarizeFederationTrafficHistory(
+  options?: { peerId?: string; limit?: number },
+  now = Date.now(),
+): FederationTrafficWindowSummary {
+  return history.summarize(now, options);
+}
+
+export function resetFederationTrafficHistory(): void {
+  history.reset();
 }
 
 /** Process-local diagnostic window; never persisted or extended by activity reads. */

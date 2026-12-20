@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { Pwf3FrameType as Frame, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
@@ -93,9 +94,13 @@ async function simulate(steps: readonly Action[]) {
   const cursor = view.cursor!;
   const current = log.current;
   await view.resume(viewer);
+  // Sends on this in-memory transport complete through promises. Let the
+  // replay producer finish its microtasks before treating the queue as idle.
+  await setImmediate();
   while (queue.length) {
     deliver(queue.shift()!);
-    await Promise.resolve();
+    // A reset can read a snapshot and enqueue a fresh subscription's ACK.
+    await setImmediate();
   }
   expect(view.current).toEqual({ state: expected, cursor: current });
   expect(reads - before).toBe(cursor.epoch === current.epoch && current.seq - cursor.seq <= 4n ? 0 : 1);
@@ -109,6 +114,12 @@ it("checks epoch before deduplicating an already applied sequence", () =>
 
 it("recovers independently from two stale epochs without a valid delivery between them", () =>
   simulate(["oldEpoch", "write", "write", "write", "write", "write", "write", "oldEpoch"]));
+
+it("replays a dropped tail after duplicate deliveries", () =>
+  simulate(["write", "duplicate", "write", "duplicate", "write", "write", "drop", "drop"]));
+
+it("replays all remaining events after dropping the first queued frame", () =>
+  simulate(["write", "drop", "deliver", "write", "write", "write", "write", "drop"]));
 
 it("commits contiguous replay exactly once after faults and reconnects", async () => {
   await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(...actions), {

@@ -180,11 +180,19 @@ beforeAll(() => {
   Range.prototype.getBoundingClientRect ??= () => emptyRect;
 });
 
+// jsdom shares an interval between focus fixup and animation frames. Restoring
+// real timers can discard that interval and strand every subsequent focus
+// request. Advance Date.now() with the timeouts for elapsed-time checks.
+// For a fixed date alone, use vi.setSystemTime.
+function mockTimeouts(): void {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+}
+
 /**
  * Drive the federated thread search past its debounce and let the
  * resulting promise chain land.
  *
- * Requires `vi.useFakeTimers()` in the calling test. Proving a search
+ * Requires `mockTimeouts()` in the calling test. Proving a search
  * did NOT fire means waiting out the debounce, and doing that on the
  * wall clock costs real seconds per assertion; advancing fake timers
  * makes the same proof instant and exact.
@@ -3176,7 +3184,6 @@ describe("Composer", () => {
 
   it("renders a newly received PR repair countdown from the current clock", () => {
     const mountedAt = new Date("2026-08-01T12:00:00.000Z").getTime();
-    vi.useFakeTimers();
     vi.setSystemTime(mountedAt);
     const thread: NavigationThreadSummary = {
       id: "thread-1",
@@ -5613,7 +5620,7 @@ describe("Composer", () => {
   });
 
   it("shows a disabled spinner on the environment Run button after starting", async () => {
-    vi.useFakeTimers();
+    mockTimeouts();
     const runCodexEnvironmentAction = vi.fn(async () => ({
       backend: "codex" as const,
       threadId: "thread-1",
@@ -5689,7 +5696,6 @@ describe("Composer", () => {
   });
 
   it("does not leak environment Run busy state across thread changes", async () => {
-    vi.useFakeTimers();
     const startDeferred = createDeferred<{
       backend: "codex";
       threadId: string;
@@ -6177,7 +6183,7 @@ describe("Composer", () => {
       inbox: { inInbox: false },
     };
     const jumpSearchRemoteThreads = vi.fn(async () => ({ results: [] }));
-    vi.useFakeTimers();
+    mockTimeouts();
 
     render(
       <Composer
@@ -6437,7 +6443,7 @@ describe("Composer", () => {
       inbox: { inInbox: false },
     };
     const jumpSearchRemoteThreads = vi.fn(async () => ({ results: [] }));
-    vi.useFakeTimers();
+    mockTimeouts();
 
     render(
       <Composer
@@ -6493,7 +6499,7 @@ describe("Composer", () => {
       inbox: { inInbox: false },
     };
     const jumpSearchRemoteThreads = vi.fn(async () => ({ results: [] }));
-    vi.useFakeTimers();
+    mockTimeouts();
 
     const composer = (thread: NavigationThreadSummary) => (
       <Composer
@@ -10836,8 +10842,7 @@ describe("Composer", () => {
     });
   });
 
-  it("schedules the current draft from the send split menu", async () => {
-    vi.useFakeTimers();
+  it("schedules the current draft from the send split menu and returns focus to Reply", async () => {
     vi.setSystemTime(new Date("2026-07-10T12:00:00Z"));
     const startTurn = vi.fn(async (request: StartTurnRequest) => ({
       backend: request.backend,
@@ -10881,10 +10886,10 @@ describe("Composer", () => {
     expect(screen.getByLabelText("Scheduled message")).toHaveTextContent(
       "Check this in a bit"
     );
+    await waitFor(() => expect(textarea).toHaveFocus());
   });
 
   it("preserves a scheduled send time while editing a scheduled queued draft", async () => {
-    vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-07-10T12:00:00Z"));
     const startTurn = vi.fn(async (request: StartTurnRequest) => ({
       backend: request.backend,
@@ -10948,7 +10953,6 @@ describe("Composer", () => {
   });
 
   it("sends now when the schedule toggle is unchecked while editing a scheduled draft", async () => {
-    vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-07-10T12:00:00Z"));
     const startTurn = vi.fn(async (request: StartTurnRequest) => ({
       backend: request.backend,
@@ -11005,7 +11009,6 @@ describe("Composer", () => {
   });
 
   it("sends a scheduled queued message now via Send now when no turn is active", async () => {
-    vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-07-10T12:00:00Z"));
     const startTurn = vi.fn(async (request: StartTurnRequest) => ({
       backend: request.backend,
@@ -11058,7 +11061,6 @@ describe("Composer", () => {
   });
 
   it("keeps a scheduled message visible when Send now admits it to the backend queue", async () => {
-    vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-07-10T12:00:00Z"));
     const scheduledApi = createScheduledActionApi({
       sendNowStatus: "queued",
@@ -12215,7 +12217,6 @@ describe("Composer", () => {
   });
 
   it("preserves schedule selection through bare review configuration", async () => {
-    vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-07-10T12:00:00Z"));
     const startReview = vi.fn(async (request: StartReviewRequest) => ({
       backend: request.backend,
@@ -12275,7 +12276,6 @@ describe("Composer", () => {
 
   it.each(["15m", "30m", "1h"])("retries a rejected review with the original %s schedule", async (delay) => {
     // The owner must see the same timestamp on retry after a failed admission.
-    vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-07-10T12:00:00Z"));
     const api = createScheduledActionApi();
     const create = api.createScheduledThreadAction;
@@ -12297,7 +12297,6 @@ describe("Composer", () => {
   });
 
   it("hides the schedule toggle while the review-config panel owns the schedule", async () => {
-    vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-07-10T12:00:00Z"));
 
     render(
@@ -12339,7 +12338,6 @@ describe("Composer", () => {
   });
 
   it("schedules after the actual rate limit reset with a buffer and one jitter sample", async () => {
-    vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-07-10T12:00:00Z"));
     const startTurn = vi.fn(async (request: StartTurnRequest) => ({
       backend: request.backend,
@@ -12482,7 +12480,6 @@ describe("Composer", () => {
   });
 
   it("materializes a launchpad now with its first message scheduled for later", async () => {
-    vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-07-10T12:00:00Z"));
     const onMaterializeLaunchpad = vi.fn(async () => undefined);
 
@@ -18603,7 +18600,6 @@ describe("Composer", () => {
   });
 
   it("releases a due scheduled queued turn ahead of an earlier future scheduled turn", async () => {
-    vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-07-10T12:00:00Z"));
     const draftStore = createComposerDraftStore();
     const scopeKey = buildThreadComposerScopeKey("codex", "thread-1");
@@ -32968,7 +32964,6 @@ describe("Composer", () => {
     });
 
     it("schedules a Plan message with Plan in its turn, turns Plan off, and brings Plan back on Edit", async () => {
-      vi.useFakeTimers();
       vi.setSystemTime(new Date("2026-07-10T12:00:00Z"));
       const scheduledApi = createScheduledActionApi();
       render(

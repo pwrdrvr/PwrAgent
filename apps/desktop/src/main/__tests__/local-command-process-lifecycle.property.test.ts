@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -190,6 +191,39 @@ describe("local command process ownership", () => {
       expect(group.signals).toEqual(end === "drain" ? [] : ["SIGKILL"]);
     },
   );
+
+  it("keeps setup output intact when a code point spans two pipe reads", async () => {
+    setPlatform("darwin");
+    const child = Object.assign(mockSpawn(100), { stdout: new PassThrough(), stderr: new PassThrough() });
+    const result = applyLocalCodexEnvironmentSelection({
+      cwd: process.cwd(),
+      selection: {
+        executionTarget: "local",
+        runSetup: true,
+        environment: { id: "env", name: "Env", sourcePath: "environment.toml", setupScript: "setup", actions: [] },
+      },
+    });
+    const bytes = Buffer.from("🐈");
+    child.stderr.write(bytes.subarray(0, 2));
+    child.stdout.write("info");
+    child.stderr.write(bytes.subarray(2));
+    child.emit("close", 0, null);
+    await expect(result).resolves.toMatchObject({ setupOutput: "info🐈" });
+  });
+
+  it("decodes split gate output independently on stdout and stderr", async () => {
+    setPlatform("darwin");
+    const child = Object.assign(mockSpawn(100), { stdout: new PassThrough(), stderr: new PassThrough() });
+    const group = fakeGroup(child.pid);
+    const result = new ShellAutomationGateRunner().runGate({ command: "run-worker" });
+    const bytes = Buffer.from("🐈");
+    child.stdout.write(bytes.subarray(0, 2));
+    child.stderr.write("warning");
+    child.stdout.write(bytes.subarray(2));
+    group.drain();
+    child.emit("close", 0, null);
+    await expect(result).resolves.toMatchObject({ output: "warning🐈" });
+  });
 
   it.each(["darwin", "win32"] as const)("stops an in-flight %s gate on owner shutdown", async (platform) => {
     setPlatform(platform);

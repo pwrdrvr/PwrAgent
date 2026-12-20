@@ -1,0 +1,192 @@
+---
+name: federation-observability
+description: Use when checking app health, SQLite, renderer metrics or refresh traces, troubleshooting Federation or PWF3 traffic, bandwidth spikes, protocol versions, compression or resets, or enabling live OTLP charts in Aspire Dashboard or Grafana LGTM. Not when simply listing machines or delegating remote work.
+---
+
+# App health, refreshes and Federation traffic
+
+PwrAgent exposes content-free Federation and PWF3 wire telemetry over MCP and
+can enable a local OTLP/HTTP JSON exporter on a running instance with zero
+restart. Never log or export prompt text, thread content, or credentials.
+
+## 1. Immediate live inspection (no Docker or restart needed)
+
+Call `get_federation_telemetry` first to diagnose traffic right away:
+
+- `peers`: per-peer active protocol (`pwf3`, `legacy`, `relayed`, or
+  `disconnected`), `protocolVersion`, `appVersion`, `zstdEnabled`,
+  `pwf3Features`, `pwf3Profiles`, `uptimeMs`, `transfer` (wire bytes & frame
+  totals), and `compression` (`wireBytesSent/Received`,
+  `uncompressedBytesSent/Received`, `savedBytesSent/Received`).
+- `recentTraffic60s.topTalkers`: rolling 60-second breakdown grouped by
+  `peerId`, `protocol`, `direction`, `lane`, `frameType`, and `method`, sorted
+  by `wireBytes` descending.
+- `resetsAndRefusals`: `subResetsSent`, `subResetsReceived`,
+  `subResetsByReason`, `refusalsTotal`, `refusalsByReason`.
+- `otlpExporter`: whether OTLP export is currently active (`source`: `"env"`,
+  `"runtime"`, or `"disabled"`), its `endpoint`, `intervalMs`, and batch counts.
+
+Pass `peerId` to focus on one peer, `topTalkersLimit` (1-50) to bound rows, or
+`includeCounters: false` for compact polling snapshots. If the operator wants a
+quick chart without Docker, sample `get_federation_telemetry` a few times and
+render Markdown tables or an SVG/HTML chart.
+
+## 2. Turn on live OTLP charts without restarting PwrAgent
+
+Start a local loopback OTLP collector, then call
+`configure_federation_observability` on the running instance. Runtime MCP
+enablement accepts **loopback URLs only** (`127.0.0.1`, `localhost`, `[::1]`)
+and requires no PwrAgent restart.
+
+### Option A: Aspire Dashboard (fastest lightweight live charts + logs)
+
+```bash
+docker run --rm -d --name pwragent-aspire \
+  -p 127.0.0.1:18888:18888 -p 127.0.0.1:18889:18890 \
+  -e DOTNET_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS=true \
+  mcr.microsoft.com/dotnet/aspire-dashboard:latest
+```
+
+Aspire uses container port `18890` for OTLP/HTTP and `18889` for OTLP/gRPC.
+
+Then enable live export via MCP:
+
+```json
+{
+  "otlpEnabled": true,
+  "otlpEndpoint": "http://127.0.0.1:18889",
+  "otlpIntervalMs": 5000,
+  "flushNow": true
+}
+```
+
+Open `http://127.0.0.1:18888`. In Metrics, choose `pwragent.desktop` or
+`pwragent.headless`. Use Structured Logs for Federation events.
+
+If `failedBatches` grows, run `docker port pwragent-aspire` and check that
+`18890/tcp` maps to `127.0.0.1:18889`.
+
+### Option B: Grafana LGTM (Prometheus + Loki + `mcp-grafana` queries)
+
+```bash
+docker run --rm -d --name pwragent-lgtm \
+  -p 127.0.0.1:3000:3000 -p 127.0.0.1:4318:4318 \
+  grafana/otel-lgtm:latest
+```
+
+Then enable live export via MCP:
+
+```json
+{
+  "otlpEnabled": true,
+  "otlpEndpoint": "http://127.0.0.1:4318",
+  "otlpIntervalMs": 5000,
+  "flushNow": true
+}
+```
+
+Open `http://127.0.0.1:3000` (default login `admin` / `admin`, Explore ->
+Prometheus / Loki) or query Prometheus/Loki directly if `mcp-grafana` is
+configured.
+
+## App health and traces
+
+The same switch controls all three signals. For Aspire use the OTLP/HTTP base
+http://127.0.0.1:18889 and view http://127.0.0.1:18888. For Grafana LGTM use
+http://127.0.0.1:4318 and import docs/pwragent-grafana.json at http://127.0.0.1:3000.
+Select the Prometheus data source, then **Service** and **Process instance**.
+These map to Prometheus `job` and `instance`. Each process restart creates a
+new instance. Use a rate window covering at least four export intervals.
+For a slow page, inspect Tempo or Aspire traces for
+`renderer.navigation` and follow nested IPC, navigation, owner and database work.
+A remote call ends at the viewer's Federation span. The renderer start time comes
+from preload and ends when main finishes dispatch.
+
+- Compare `pwragent.operation.duration` count and latency by operation, trigger
+  and result. Use `pwragent.refresh.rows` and `pwragent.refresh.bytes` for volume.
+  A page can appear at several layers. Compare a single operation at a time.
+  Use wire bytes for network cost. Refresh bytes measure JSON result size.
+- Compare `sqlite.write.implicit` (whole statement including autocommit) with
+  `sqlite.write` (inside a transaction) and `sqlite.commit` (explicit commit).
+  A failed `sqlite.callback` followed by `sqlite.rollback` with result `ok`
+  means cleanup succeeded. A busy duration includes execution. The driver
+  does not expose isolated lock wait time.
+- Check `process.memory.usage`, `v8js.memory.heap.used` and
+  `pwragent.event_loop.lag`. Delays over two seconds emit stall spans.
+- Under `pwragent.renderer`, commits measure render start to layout effect.
+  Paints count dirty frames and estimate latency to the next frame callback.
+  Retained bytes estimate UTF-16 text and summary lengths from up to four
+  entries per changed session plus 64 bytes per object. Nested details and
+  attachments are excluded. Long tasks cover the whole window. Activity
+  batches wait two seconds and coalesce while a prior IPC is outstanding.
+- Read `resetsAndRefusals.refusalsByReason` for bounded router codes.
+  Compare capability_denied, method_not_found, instance_shutting_down,
+  target_unavailable and handler_failed. Use the local journal for peer and method.
+  Historical records without a reason cannot distinguish these outcomes.
+
+### Renderer queries
+
+The exporter sends cumulative event counts and duration sums in milliseconds.
+For example, `pwragent.renderer.commit.duration` divided by
+`pwragent.renderer.commits` gives a lifetime mean. To diagnose a recent
+slowdown, divide rates over the same window. These PromQL queries keep
+processes separate and leave gaps when there are no events.
+
+```promql
+rate(pwragent_renderer_commit_duration_milliseconds_total[1m])
+  / (rate(pwragent_renderer_commits_total[1m]) > 0)
+```
+
+```promql
+rate(pwragent_renderer_paint_duration_milliseconds_total[1m])
+  / (rate(pwragent_renderer_paints_total[1m]) > 0)
+```
+
+```promql
+rate(pwragent_renderer_long_task_duration_milliseconds_total[1m])
+  / (rate(pwragent_renderer_long_tasks_total[1m]) > 0)
+```
+
+Compare `pwragent_renderer_items` and `pwragent_renderer_transcripts` with
+`pwragent_renderer_retained_bytes`. These gauges sum live windows. Compare
+their trend with RSS before attributing memory growth to transcripts.
+
+## 3. Exported OTLP metrics and useful queries
+
+PwrAgent exports these bounded, content-free metrics to `/v1/metrics` and
+session lifecycle / reset / refusal events to `/v1/logs`:
+
+- `pwragent.federation.wire.bytes` (attributes: `protocol`, `direction`, `lane`, `frame.type`)
+- `pwragent.federation.uncompressed.bytes` (by `protocol`, `direction`, `lane`)
+- `pwragent.federation.frames` (wire byte attributes plus `compressed`)
+- `pwragent.federation.rpc.duration` (histogram in ms by `method`, `outcome`)
+- `pwragent.federation.rpc.errors` (by `method`, `error.code`)
+- `pwragent.federation.sub_resets` (by `direction`, `error.code`)
+- `pwragent.federation.refusals` (by `surface`, `reason`)
+- `pwragent.federation.connections.active` (gauge by `protocol`: `pwf3` or `legacy`)
+
+PromQL top talkers (bytes/sec over 1 minute):
+
+```promql
+topk(10, sum by (job, instance, direction, lane, frame_type) (rate(pwragent_federation_wire_bytes_total[1m])))
+```
+
+PromQL zstd wire savings ratio:
+
+```promql
+1 - sum by (job, instance) (rate(pwragent_federation_wire_bytes_total[1m]))
+  / (sum by (job, instance) (rate(pwragent_federation_uncompressed_bytes_total[1m])) > 0)
+```
+
+## 4. Inspecting current settings, startup env vars, and cleanup
+
+- Call `configure_federation_observability` with `{}` to inspect current OTLP
+  status, `otlpSource`, and startup environment variable names.
+- Startup environment variables (for persistent or launch-time export):
+  - `PWRAGENT_FEDERATION_OTLP_ENDPOINT` — loopback OTLP/HTTP base URL
+  - `PWRAGENT_FEDERATION_OTLP_INTERVAL_MS` — export interval (`1000`-`300000`, default `15000`)
+  - `PWRAGENT_FEDERATION_OTLP_ALLOW_REMOTE=1` — opt-in for non-loopback `https://` collectors at launch (never allowed via MCP)
+- When finished troubleshooting, turn export back off so no background timers
+  remain: call `configure_federation_observability` with `{"otlpEnabled": false}`
+  and stop the local container (`docker stop pwragent-aspire` or
+  `docker stop pwragent-lgtm`).

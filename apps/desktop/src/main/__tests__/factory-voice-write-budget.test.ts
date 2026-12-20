@@ -1,3 +1,4 @@
+import { setupOwner } from "./helpers/factory-setup";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import { rm, writeFile } from "node:fs/promises";
@@ -217,6 +218,7 @@ it("inspects project setup without writes and enrolls once in dry run", async ()
   cleanups.push(() => { settings.dispose(); other.dispose(); });
   const library = () => settings.read("factory").workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
   const ports: FactoryProjectSetupPorts = {
+    ...setupOwner(library),
     readRegisteredPolicy: async () => policy,
     readLibrary: library,
     saveAssignment: async (projectKey, assignment) => {
@@ -269,7 +271,14 @@ it("inspects project setup without writes and enrolls once in dry run", async ()
     });
     expect(result).toMatchObject({ ok: true, data: {
       profileWorkflow: { workflowId: "pr-late", steps: expect.arrayContaining([expect.objectContaining({ id: "review", gate: "pause" })]) },
-      workflow: { source: "repo", workflowName: "Shared" },
+      workflow: {
+        source: "customized", workflowName: "PR Late (Standard)", workflowId: "pr-late",
+        steps: expect.arrayContaining([
+          expect.objectContaining({ id: "review", gate: "pause" }),
+          expect.objectContaining({ id: "verify", kind: "verify" }),
+          expect.objectContaining({ id: "open_pr", gate: "ask" }),
+        ]),
+      },
     } });
   });
   expect(library()).toMatchObject({ snippets: [{ id: "shared" }], assignments: { [otherKey]: { workflowId: "pr-late" } } });
@@ -279,7 +288,7 @@ it("inspects project setup without writes and enrolls once in dry run", async ()
     operation: "configure_factory_project_workflow", context: {},
     args: { action: "assign_workflow", projectKey: PROJECT_KEY, workflowId: "pr-early" },
   });
-  expect(inherited.ok).toBe(true);
+  expect(inherited).toMatchObject({ ok: true, data: { workflow: { source: "repo", workflowName: "Shared" } } });
   expect(library().assignments[PROJECT_KEY]).toEqual({ workflowId: "pr-early" });
   const current = store.readConfig(PROJECT_KEY)!;
   const liveConfig = { ...current, mode: "live" as const };

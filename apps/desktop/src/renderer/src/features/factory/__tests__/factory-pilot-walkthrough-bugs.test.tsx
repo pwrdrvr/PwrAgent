@@ -206,6 +206,26 @@ function makeLocalItem(overrides: Partial<FactoryLocalItem> = {}): FactoryLocalI
   };
 }
 
+function reviewedLocalItem(overrides: Partial<FactoryLocalItem>): FactoryLocalItem {
+  const item = makeLocalItem(overrides);
+  const approval = { headOid: HEAD_OID(101), baseOid: BASE_OID, policyKey: "c".repeat(64) };
+  item.worktreePath = "/work/import-retry";
+  item.headOid = approval.headOid;
+  item.git.baseTipCommit = approval.baseOid;
+  item.policyKey = approval.policyKey;
+  item.run = {
+    backend: item.backend, threadId: item.threadId, workflowId: item.workflowId, resumedGates: [], updatedAt: NOW,
+    done: [
+      { ...approval, stepId: "review", at: NOW, reviewedHeadOid: approval.headOid, reviewId: "review-1" },
+      { ...approval, stepId: "verify", at: NOW, verification: {
+        commands: [{ command: "pnpm test", exitCode: 0, outputDigest: "digest" }], signature: "sig", claimId: "claim",
+      } },
+    ],
+    log: [],
+  };
+  return item;
+}
+
 afterEach(() => {
   cleanup();
   window.localStorage.clear();
@@ -507,7 +527,7 @@ describe("Factory pilot walkthrough fixes (Bugs 1–8)", () => {
   });
 
   it("Bug 6 [P1]: retains a durable accepted-action receipt after Open PR and Start next chunk instead of jumping to an unrelated PR", async () => {
-    const openPrLocal = makeLocalItem({
+    const openPrLocal = reviewedLocalItem({
       key: "thread:codex:thread-open-pr",
       threadId: "thread-open-pr",
       threadRef: "pwragent://thread/codex/thread-open-pr",
@@ -555,7 +575,7 @@ describe("Factory pilot walkthrough fixes (Bugs 1–8)", () => {
         activeLocals = [continuationLocal];
         return {
           ok: true as const,
-          action: "open_pr",
+          action: "opened_pr",
           prNumber: 5290,
           prUrl: "https://github.com/pwrdrvr/PwrAgnt/pull/5290",
         };
@@ -585,7 +605,7 @@ describe("Factory pilot walkthrough fixes (Bugs 1–8)", () => {
     });
     const drawer = await screen.findByTestId("factory-local-drawer");
     await act(async () => {
-      fireEvent.click(within(drawer).getByRole("button", { name: /^Open PR$/i }));
+      fireEvent.click(within(drawer).getByRole("button", { name: /^Approve ready PR at /i }));
     });
 
     // Must show the accepted-action receipt, NOT jump to Unrelated ready PR (#5080)!
@@ -806,7 +826,7 @@ describe("PR #5268 review findings regressions", () => {
   });
 
   it("Finding 2 [P1]: renders accepted-action receipt in Board drawer with data-drawer=true and updates selection on materialization", async () => {
-    const openPrLocal = makeLocalItem({
+    const openPrLocal = reviewedLocalItem({
       key: "thread:codex:thread-board-pr",
       threadId: "thread-board-pr",
       threadRef: "pwragent://thread/codex/thread-board-pr",
@@ -823,7 +843,7 @@ describe("PR #5268 review findings regressions", () => {
         activeLocals = [];
         return {
           ok: true as const,
-          action: "open_pr",
+          action: "opened_pr",
           prNumber: 5301,
           prUrl: "https://github.com/pwrdrvr/PwrAgnt/pull/5301",
         };
@@ -846,7 +866,7 @@ describe("PR #5268 review findings regressions", () => {
 
     const drawer = await screen.findByTestId("factory-local-drawer");
     await act(async () => {
-      fireEvent.click(within(drawer).getByRole("button", { name: /^Open PR$/i }));
+      fireEvent.click(within(drawer).getByRole("button", { name: /^Approve ready PR at /i }));
     });
 
     // Receipt must appear in the Board drawer AND keep data-drawer="true" on the Board workspace.
@@ -1195,7 +1215,7 @@ describe("Factory audit findings (DST, MBT, scaling, and parity)", () => {
   });
 
   it("Audit 2 [MBT]: switching scope to another repo does not let an out-of-scope accepted-action receipt hijack its Queue drawer", async () => {
-    const repoALocal = makeLocalItem({
+    const repoALocal = reviewedLocalItem({
       key: "thread:codex:scope-receipt-a",
       projectKey: pwrAgntProject.key,
       projectLabel: pwrAgntProject.label,
@@ -1217,7 +1237,7 @@ describe("Factory audit findings (DST, MBT, scaling, and parity)", () => {
         locals = [];
         return {
           ok: true as const,
-          action: "open_pr",
+          action: "opened_pr",
           prNumber: 909,
           prUrl: "https://github.com/pwrdrvr/PwrAgnt/pull/909",
         };
@@ -1232,7 +1252,7 @@ describe("Factory audit findings (DST, MBT, scaling, and parity)", () => {
     const rowA = await screen.findByRole("button", { name: /Repo A local change/i });
     await act(async () => { fireEvent.click(rowA); });
 
-    const openBtn = await screen.findByRole("button", { name: /^Open PR$/i });
+    const openBtn = await screen.findByRole("button", { name: /^Approve ready PR at /i });
     await act(async () => { fireEvent.click(openBtn); });
     await screen.findByTestId("factory-receipt-pane");
 

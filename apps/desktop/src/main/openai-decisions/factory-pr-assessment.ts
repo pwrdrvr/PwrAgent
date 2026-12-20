@@ -4,6 +4,8 @@ import type { OpenAIDecisionAdHocDefinition } from "@pwragent/shared/openai-deci
 export type FactoryDecisionAuthority = {
   provider: "openai" | "jev";
   model: string;
+  /** Public account binding, checked against the routed provider before any reservation. */
+  expectedApiKeyId?: string;
   prepareDispatch(): Promise<() => void>;
 };
 
@@ -53,7 +55,7 @@ export const FACTORY_PR_DEFINITION: OpenAIDecisionAdHocDefinition = {
         type: "object", additionalProperties: false, required: ["issue", "repository", "branch"],
         properties: { issue: reference, repository: reference, branch: reference },
       },
-      headSha: sha, baseSha: sha, outcome: summary, change: summary,
+      headSha: sha, baseSha: sha, outcome: { ...summary, maxLength: 256 * 1024 }, change: { ...summary, maxLength: 256 * 1024 },
       evidence: {
         type: "array", maxItems: 64,
         items: {

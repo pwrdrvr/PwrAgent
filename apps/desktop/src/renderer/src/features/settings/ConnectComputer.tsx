@@ -20,8 +20,8 @@ export function ComputerCode({ session, api, panel }: {
     {session.state === "claimed" ? <p role="status">Code accepted. Waiting for the computer to connect…</p> : <>
       <strong>Pair one computer · Contained access</strong>
       <p>On the other computer, open Settings → Federation → PwrAgent Connect → Connect to a gateway. Enter this address and sign in with an allowed email.</p>
-      <SettingsCopyValue value={session.connectEndpoint} label="Connect address" desktopApi={api} />
-      <SettingsCopyValue value={session.formattedCode} label="pairing code" desktopApi={api} />
+      <SettingsCopyValue iconOnly value={session.connectEndpoint} label="Connect address" desktopApi={api} />
+      <SettingsCopyValue iconOnly value={session.formattedCode} label="pairing code" desktopApi={api} />
       <p>Use once before {new Date(session.expiresAt).toLocaleTimeString()}. Share only with the person you want to pair.</p>
     </>}
     <button type="button" className="button button--secondary" onClick={() => {

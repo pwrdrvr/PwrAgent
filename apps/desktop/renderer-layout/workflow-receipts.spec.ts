@@ -21,6 +21,31 @@ async function measure(page: Page) {
   });
 }
 
+test("manual preview keeps its controls reachable beside a long revision and a skipped candidate", async ({ page }) => {
+  await page.goto("/workflow-receipts.html");
+  await page.getByRole("button", { name: "Triggers", exact: true }).click();
+  const preview = page.getByRole("button", { name: "Preview manual run" });
+  await preview.press("Enter");
+  await expect(page.getByText("1. primary · Skipped")).toBeVisible();
+  await expect(page.getByText("2. backup · Selected")).toBeVisible();
+  const surface = page.locator("section").filter({ has: page.getByRole("heading", { name: "Before you run" }) }).last();
+  await expect(surface.getByText("b".repeat(64))).toBeVisible();
+  for (const theme of ["dark", "light"]) {
+    await page.evaluate(value => document.documentElement.setAttribute("data-theme", value), theme);
+    for (const width of [650, 960, 1440]) {
+      await page.setViewportSize({ width, height: 2400 });
+      const { bounds, hits } = await measure(page);
+      expect(bounds.checkedControls).toBeGreaterThan(5);
+      expect(hits.checked).toBeGreaterThan(5);
+      expect([...bounds.violations, ...hits.violations], theme + " " + width).toEqual([]);
+    }
+    const { violations } = await runAxeAudit(page, ".wf");
+    expect(violations.map(v => [v.id, v.nodes.map(n => n.target)]), theme).toEqual([]);
+  }
+  await page.getByRole("button", { name: "Hide preview" }).press("Enter");
+  await expect(preview).toBeFocused();
+});
+
 test("linked workflow receipts expose the worker, route and prompt at narrow and wide widths", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));

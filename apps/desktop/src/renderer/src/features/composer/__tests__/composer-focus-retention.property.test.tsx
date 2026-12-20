@@ -144,36 +144,18 @@ function reviewPanel(): HTMLElement | null {
   return screen.queryByRole("group", { name: "Review target" });
 }
 
-/**
- * Chromium drops focus to <body>, firing focusout with no relatedTarget,
- * when the focused control becomes disabled; jsdom leaves focus on it.
- * Reproduce Chromium so a Send or Start review that disables itself is
- * seen as the stranding it is.
- */
-function dropFocusFromDisabledControl(): boolean {
-  const active = document.activeElement;
-  if (!(active instanceof HTMLButtonElement || active instanceof HTMLInputElement
-    || active instanceof HTMLTextAreaElement) || !active.disabled) {
-    return false;
-  }
-  act(() => {
-    active.disabled = false;
-    active.blur();
-    active.disabled = true;
+async function nextFrame(): Promise<void> {
+  await act(async () => {
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
   });
-  return true;
 }
 
-/**
- * Flush effects and microtasks, then one animation frame: the editor
- * applies a requested focus on its next frame.
- */
 async function settle(): Promise<void> {
-  do {
-    await act(async () => {
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    });
-  } while (dropFocusFromDisabledControl());
+  // jsdom drops focus from disabled controls after running frame callbacks.
+  // In that case Tiptap applies the resulting focus request on the next frame.
+  const focusWillDrop = document.activeElement?.matches(":disabled");
+  await nextFrame();
+  if (focusWillDrop) await nextFrame();
 }
 
 /** A keystroke lands on whatever has focus, as it does for a real user. */
@@ -202,7 +184,9 @@ function expectKeyboardFocusKept(label: string, userMovedAway: boolean): void {
   // stays wherever the user put it. Otherwise a keystroke must have
   // somewhere to go: the input, the review panel, or a surface the
   // composer opened (a menu or dialog).
-  const ok = userMovedAway ? where === "body" : where !== "body";
+  const ok = userMovedAway
+    ? where === "body"
+    : where !== "body" && !document.activeElement?.matches(":disabled");
   expect({ label, where, ok }).toEqual({ label, where, ok: true });
 }
 

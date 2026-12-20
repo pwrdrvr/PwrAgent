@@ -39,7 +39,7 @@ const actionRun = row({
   exitCode: opt(signed), exitSignal: opt(label), durationMs: opt(u53), output: opt(content),
   terminationRequestedAt: opt(u53), terminationMode: opt(one("stop", "terminate")),
 });
-const runtime = row({
+export const runtime = row({
   environmentId: opt(id), environmentName: opt(label), executionTarget: one("local", "remote"),
   selectedActionIdByEnvironmentId: opt(keyed(id)), cwd: opt(label), setupStatus: opt(one("skipped", "completed", "failed")),
   setupCommand: opt(content), setupOutput: opt(content), setupExitCode: opt(signed), setupDurationMs: opt(u53),
@@ -48,6 +48,10 @@ const runtime = row({
   actionId: opt(id), actionName: opt(label), actionCommand: opt(content), actionStatus: opt(actionStatus),
   actionPid: opt(u53), actionStartedAt: opt(u53), actionExitedAt: opt(u53), actionExitCode: opt(signed),
   actionExitSignal: opt(label), actionDurationMs: opt(u53),
+});
+export const acpRuntime = row({
+  configValues: opt(keyed(label)), currentModeId: opt(id), currentModelId: opt(id),
+  reasoningEffort: opt(label), updatedAt: opt(u53),
 });
 const branch = row({ name: label, lastCommitAt: opt(u53), inUse: opt(bool) });
 const workspace = row({
@@ -185,8 +189,7 @@ export const configurationFields = {
   codexNativeSubAgent: opt(row({ parentThreadId: id, depth: opt(u32), agentPath: opt(label),
     agentNickname: opt(label), agentRole: opt(label) })),
   codexInternalSubAgent: opt(row({ kind: one("guardian_review", "subAgentReview"), parentThreadId: opt(id) })),
-  acpRuntime: opt(row({ configValues: opt(keyed(label)), currentModeId: opt(id), currentModelId: opt(id),
-    reasoningEffort: opt(label), updatedAt: opt(u53) })),
+  acpRuntime: opt(acpRuntime),
   workspaceMissing: opt(row({
     worktreePath: label, repositoryPath: label, repositoryAvailable: bool, branch: opt(label), mainCheckoutBranch: opt(label),
     checkpoint: opt(row({ snapshotRef: id, snapshotCommit: id, sourceHead: opt(id), archivedAt: opt(u53) })),

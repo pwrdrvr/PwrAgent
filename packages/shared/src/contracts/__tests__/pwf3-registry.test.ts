@@ -96,7 +96,7 @@ const sha256 = (data: Uint8Array) => Uint8Array.from(createHash("sha256").update
 const examples = vectors(codec, sha256);
 const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
-  coreFeatureBits: 511n, profiles: new Map(Object.values(ProfileId).map(k => [k, 2])),
+  coreFeatureBits: 511n, profiles: new Map(Object.values(ProfileId).map(k => [k, k === ProfileId.NAVIGATION ? 4 : 2])),
 };
 const client = PeerRole.client;
 
@@ -313,6 +313,7 @@ const inventory: Record<string, Disposition> = {
   startMessagingClaudeReview: ["command.dispatch", "review.messaging"],
   listScheduledThreadActions: ["collection.read", 10],
   createScheduledThreadAction: ["command.dispatch", "schedule.upsert"],
+  createMessagingReviewTodo: ["command.dispatch", "schedule.upsert"],
   createScheduledPullRequestReview: ["command.dispatch", "schedule.upsert"],
   updateScheduledThreadAction: ["command.dispatch", "schedule.upsert"],
   updateScheduledPullRequestReview: ["command.dispatch", "schedule.upsert"],
@@ -399,11 +400,11 @@ const inventory: Record<string, Disposition> = {
   syncFactoryRefineryAssignment: ["command.dispatch", "factory.refinery"],
 };
 
-it("accounts for each of the 183 backend names once, including four retired handlers", () => {
+it("accounts for each backend name once, including four retired handlers", () => {
   const source = readFileSync(new URL("../../../../federation/src/federation-backend-methods.ts", import.meta.url), "utf8");
   const table = source.split("export const FEDERATION_BACKEND_METHODS = {")[1].split("} as const")[0];
   const names = Array.from(table.matchAll(/"backend\.([^"]+)"/g), m => m[1]);
-  expect(names).toHaveLength(183);
+  expect(new Set(names).size).toBe(names.length);
   expect(Object.keys(inventory).sort()).toEqual(names.sort());
   expect(Object.values(inventory).filter(([m]) => m === "retired")).toHaveLength(4);
   for (const [name, [method, tag]] of Object.entries(inventory)) {
@@ -429,7 +430,8 @@ function sample(d: Descriptor): DetCbor {
     case "pair": return [sample(d.first), sample(d.second)];
     case "union": return sample(d.variants[0]);
     case "tagged": return sample(d.cases[0][1]);
-    case "refine": return sample(d.type);
+    case "refine":
+      return d.name === "backend" ? "codex" : sample(d.type);
     case "record": {
       const entries = new Map<number, DetCbor>();
       for (const field of d.fields) {
@@ -442,7 +444,7 @@ function sample(d: Descriptor): DetCbor {
 }
 
 it("admits every registered variant, then denies missing profiles, grants and client responders", () => {
-  expect(new Set(Object.values(ProfileId)).size).toBe(12);
+  expect(new Set(Object.values(ProfileId)).size).toBe(13);
   const keys = new Set<string>();
   for (const op of pwf3Operations) {
     const key = op.method + "/" + op.variant;
@@ -454,7 +456,8 @@ it("admits every registered variant, then denies missing profiles, grants and cl
     const responder = resolved.allowedResponderRoles[0];
     const grant = resolved.requiredGrantScopes;
     const authorize = (profiles: ReadonlyMap<number, number>, mask: bigint, to: PeerRole) =>
-      authorizePwf3Operation(client, { ...support, profiles }, mask, op.method, wire, to);
+      authorizePwf3Operation(client, { ...support, profiles, authenticatedConnectIngress: op.variant === "dashboard" },
+        mask, op.method, wire, to);
     expect(authorize(support.profiles, grant, responder), key).toBeUndefined();
     expect(authorize(support.profiles, 0n, responder), key).toBe(E.ERR_SCOPE_DENIED);
     expect(authorize(support.profiles, grant, client), key).toBe(E.ERR_SCOPE_DENIED);

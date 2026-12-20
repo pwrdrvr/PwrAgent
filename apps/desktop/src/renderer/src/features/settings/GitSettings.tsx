@@ -33,6 +33,7 @@ import {
   type ThreadTodoMergeMethod,
 } from "@pwragent/shared/contracts/thread-todos";
 import { type GhStatus } from "@pwragent/shared/contracts/navigation";
+import { ForgeRoutingSummary } from "../forge-automation/ForgeRoutingSummary";
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useNavigationSettingsPreview, isNavigationPreviewCancelled } from "../../lib/navigation-settings-preview";
@@ -431,12 +432,14 @@ export function GitSettings(props: {
               return props.onPrAutoDispatchAllowedChange(enabled);
             }}
           />
+          {props.desktopApi && <ForgeRoutingSummary desktopApi={props.desktopApi}
+            revision={String(backgroundPrPolling.value) + ":" + prAutoDispatchAllowed.value} blocked={props.saving} />}
           {props.onOpenWorkflows && (
             <SettingsField
               layout="trailing"
               label="Pull request workflows"
               sub="Choose templates for merge conflicts, CI failures, reviews and merged pull requests. Set the projects each workflow handles."
-              help={props.snapshot.git?.mergeConflictWorkflow?.enabled && <>
+              help={!props.desktopApi?.workflow && props.snapshot.git?.mergeConflictWorkflow?.enabled && <>
                 <strong>The legacy Git setting no longer starts rebases.</strong>{" "}
                 Its limits apply only as starting values for {props.snapshot.git.mergeConflictWorkflow.workflowSlug}.
                 Saved workflow settings take precedence.

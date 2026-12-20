@@ -3,8 +3,11 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { WorkflowEngine, workflowSummary } from "@pwragent/owner-core/workflow-graph-engine";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
+import { AGENT_NOTIFICATION_LIMITS_DEFAULT } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ScriptCapabilities } from "@pwragent/shared/scripts";
+import type { WorkflowEventEndpoint } from "@pwragent/shared/workflow-event-catalog";
 import type { WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import type { WorkflowPin } from "@pwragent/shared/workflow-setup";
 import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
@@ -23,6 +26,7 @@ import { builtinWorkflows } from "../workflows/builtin-workflows";
 import { WorkflowService } from "../workflows/workflow-service";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { openProbe } from "./helpers/workflow-connector";
+import { postWorkflowEvent } from "./helpers/signed-workflow-event";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 const actor = { backend: "codex" as const, threadId: "author", turnId: "turn" };
@@ -36,6 +40,12 @@ function fixture(grants?: Set<string>, selected?: string[]) {
   const forge = vi.fn<ForgeReadHandler>(async () => ({
     source: "cache", observations: [{ pr: { headSha: "abc" } }],
   }));
+  // Leave the actual catalog, schemas, authorization and dispatch in the path.
+  // Only the final notification and Forge transports are local recorders.
+  const notice = vi.fn(async () => ({ ok: true as const, data: {
+    notifications: { limits: AGENT_NOTIFICATION_LIMITS_DEFAULT, sentInLastDay: 1 },
+  } }));
+  const comment = vi.fn(async () => ({ number: 17 }));
 
   let generation = 0;
   const handoff = vi.fn(async () => ({ ok: true as const, data: {
@@ -89,6 +99,7 @@ function fixture(grants?: Set<string>, selected?: string[]) {
     host.scriptHandler = scripts.handle;
     const catalogs: ResolvedAgentToolCatalog[] = resolveAgentToolCatalogs({
       mcpGatewayTools: probe?.gateway,
+      threadInspectionHandler: notice, forgePrToolHandler: comment,
       threadOrchestrationHandler: handoff as unknown as Parameters<typeof resolveAgentToolCatalogs>[0]["threadOrchestrationHandler"],
       scriptHandler: scripts.handle, scriptSdk: host["scriptSdk"], workflowHandler: workflows.handle, forgeReadHandler: forge,
     });
@@ -105,7 +116,7 @@ function fixture(grants?: Set<string>, selected?: string[]) {
       await probe?.close();
       db.close();
     }
-    return { call, workflows, close, host, store, probe };
+    return { call, workflows, close, host, store, probe, scripts };
   }
 
   let owner = open();
@@ -115,7 +126,7 @@ function fixture(grants?: Set<string>, selected?: string[]) {
     removeTempStateDbDir(tempDir);
   });
   return {
-    forge, projects, tempDir, probe: () => owner.probe!,
+    forge, notice, comment, projects, tempDir, probe: () => owner.probe!,
     handoff, interrupt, observed, complete, current: () => owner,
     call: (name: string, args: Record<string, unknown>) => owner.call(name, args),
     async reopen() {
@@ -141,6 +152,127 @@ function fixture(grants?: Set<string>, selected?: string[]) {
     },
   };
 }
+
+it.each([
+  { name: "notify_operator", args: { action: "send", title: "Issue", body: "Checked" } },
+  { name: "add_issue_comment", args: { number: 17, body: "Checked" } },
+])("rechecks $name at dispatch after the manual preview", async ({ name, args }) => {
+  const grants = new Set(["workflow_get", "workflow_upsert", "workflow_trigger", "workflow_runs", name]);
+  const f = fixture(grants);
+  const ref = { slug: "notify", version: 1 };
+  await f.call("workflow_upsert", { graph: {
+    ...ref, id: ref.slug, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
+    nodes: [{ id: "post", type: "tool", name, args, timeoutMs: 5000 }],
+    edges: [{ from: "post", port: "ok", exit: "done" }],
+  } });
+  const preview = () => f.current().workflows.desktop({ actor, operation: "workflow_run_preview", args: { ...ref, setupRevision: 0 } });
+  const dispatch = async (status: string) => {
+    const { id } = await f.call("workflow_trigger", ref);
+    await vi.waitFor(() => expect(f.current().store.load(actor, String(id)).status).toBe(status));
+  };
+  await expect(preview()).resolves.toMatchObject({ rows: [{ tools: [name], denied: [] }] });
+  grants.delete(name);
+  await dispatch("failed");
+  await expect(preview()).resolves.toMatchObject({ rows: [{ denied: [name] }] });
+  expect(f.notice).not.toHaveBeenCalled();
+  expect(f.comment).not.toHaveBeenCalled();
+  grants.add(name);
+  await dispatch("succeeded");
+  expect(name === "notify_operator" ? f.notice : f.comment).toHaveBeenCalledOnce();
+});
+
+it("does not lend the graph journal's task grant to a separately committed service action", async () => {
+  const f = fixture();
+  const schema = { type: "object", properties: {}, additionalProperties: false };
+  const published = await f.call("script_upsert", {
+    slug: "service", scope: "agent", capabilities: { tools: ["workflow_task_start"] },
+    services: { actions: [{ name: "delegate", inputSchema: schema, outputSchema: schema, expose: ["workflow"] }] },
+    source: `export default async function(ctx) {
+      await ctx.step.agentTask("dispatch", { task: "Test", waitForCompletion: false });
+      return { value: {} };
+    }`,
+  });
+  const ref = { slug: "invoke-method", version: 1 };
+  await f.call("workflow_upsert", { graph: {
+    ...ref, id: ref.slug, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
+    nodes: [{ id: "call", type: "script", slug: "service", pin: { scope: "agent", revision: published.revision },
+      inference: "bounded", args: { action: "delegate", args: {} }, timeoutMs: 5000 }],
+    edges: [{ from: "call", port: "ok", exit: "done" }],
+  } });
+  const { id } = await f.call("workflow_trigger", ref);
+  await vi.waitFor(() => expect(f.current().store.load(actor, String(id)).status).not.toBe("running"));
+  expect(f.handoff).not.toHaveBeenCalled();
+  expect(f.current().store.load(actor, String(id)).status).toBe("failed");
+  expect(await f.current().workflows.desktop({ actor, operation: "workflow_run_preview", args: { ...ref, setupRevision: 0 } }))
+    .toMatchObject({ rows: [{ unavailable: ["Script capabilities"] }] });
+});
+
+it("checks the labeled result before a keyed action and authorized notification and Forge dispatch", async () => {
+  const f = fixture();
+  const child = await f.call("script_upsert", {
+    slug: "read-issue", scope: "agent", capabilities: {},
+    source: "export default function(ctx) { return { issue: ctx.input.issue }; }",
+  });
+  const pin = await f.publish(`export default async function(ctx) {
+    return ctx.step.swarmScript("read", {
+      slug: "read-issue", scope: "agent", revision: "${child.revision}", input: ctx.input
+    });
+  }`, { scripts: true });
+  const counter = await f.call("script_upsert", {
+    slug: "issue-counter", scope: "agent", capabilities: {},
+    source: `export default function(ctx) {
+      const n = (ctx.input.object.state.n ?? 0) + 1;
+      return { value: { n }, state: { n } };
+    }`,
+    services: { objectVersion: 1, actions: [{
+      name: "count", expose: ["workflow"],
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      outputSchema: { type: "object", properties: { n: { type: "integer" } }, required: ["n"] },
+    }] },
+  });
+  const target = { slug: "issue-counter", scope: "agent", revision: String(counter.revision) } as const;
+  const ref = { slug: "report-issue", version: 1 };
+  const nodes = [
+    { id: "read", type: "script", slug, pin, args: { issue: "$input.issue" } },
+    { id: "check", type: "validate", path: "nodes.read.issue", schema: { type: "integer", minimum: 1 } },
+    { id: "record", type: "script", slug: target.slug, pin: { scope: target.scope, revision: target.revision },
+      args: { action: "count", key: "sample", args: {} } },
+    { id: "notify", type: "tool", name: "notify_operator", args: { action: "send", title: "Issue", body: "Checked" } },
+    { id: "post", type: "tool", name: "add_issue_comment", args: { number: "$nodes.read.issue", body: "Checked" } },
+  ];
+  await f.call("workflow_upsert", { graph: {
+    ...ref, id: ref.slug, inputs: { issue: "number" }, limits: { maxStepsPerRun: 5, maxIterations: 1 },
+    nodes: nodes.map(node => ({ ...node, timeoutMs: 5000 })),
+    edges: nodes.map(({ id }, i) => ({ from: id, port: "ok", ...(nodes[i + 1] ? { to: nodes[i + 1]!.id } : { exit: "done" }) })),
+  } });
+  await f.publish("export default function() { return { issue: 70 }; }", {});
+  const service = await f.reopen();
+  const inspect = () => f.current().scripts.services(actor, { ...target, op: "inspect", key: "sample" });
+  const preview = await service.desktop({ actor, operation: "workflow_run_preview", args: { ...ref, setupRevision: 0 } });
+  expect(preview).toMatchObject({ rows: [
+    { script: { ...pin, pinned: true } }, { script: { ...target, pinned: true }, service: { action: "count", objectVersion: 1 } },
+    { tools: ["notify_operator"] }, { tools: ["add_issue_comment"] },
+  ] });
+  async function run(issue: number, status: string) {
+    const { id } = await f.call("workflow_trigger", { ...ref, input: { issue } });
+    await vi.waitFor(() => expect(f.current().store.load(actor, String(id)).status).toBe(status), { timeout: 4000 });
+    return id;
+  }
+  await run(0, "failed");
+  expect(await inspect()).toEqual({ op: "inspect" });
+  expect(f.notice).not.toHaveBeenCalled();
+  expect(f.comment).not.toHaveBeenCalled();
+  const runId = await run(17, "succeeded");
+  await f.reopen();
+  expect(await f.call("workflow_runs", { runId })).toMatchObject({ runs: [{ status: "succeeded", exit: "done" }] });
+  expect(await inspect()).toMatchObject({ object: { version: 1, state: { n: 1 } } });
+  expect(f.notice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ operation: "notify_operator" }));
+  expect(f.comment).toHaveBeenCalledExactlyOnceWith("add_issue_comment", { number: 17, body: "Checked" },
+    expect.objectContaining({ threadId: actor.threadId }));
+  await f.call("script_upsert", { slug: target.slug, scope: "agent", capabilities: {}, source: "export default function() { return {}; }" });
+  expect(await f.current().workflows.desktop({ actor, operation: "workflow_run_preview", args: { ...ref, setupRevision: 0 } }))
+    .toMatchObject({ rows: [{}, { unavailable: ["Inactive service revision"] }, {}, {}] });
+});
 
 it("runs the private pin with desktop setup after reopening and shares its cursor with the replacement", async () => {
   const { call, discover, publish, reopen, forge } = fixture();
@@ -188,7 +320,7 @@ it("runs the private pin with desktop setup after reopening and shares its curso
   expect(run.id).toEqual(expect.any(String));
   await vi.waitFor(async () => {
     expect(await call("workflow_runs", { runId: run.id })).toMatchObject({
-      runs: [{ id: run.id, status: "succeeded", exit: "verified" }], steps: [{ port: "true" }, { port: "ok" }],
+      runs: [{ id: run.id, status: "succeeded", exit: "verified" }], steps: [{ port: "true" }, { port: "ok", script: { slug, ...pin } }],
     });
   }, { timeout: 4000 });
   expect(await call("script_runs", { slug })).toMatchObject({
@@ -545,7 +677,7 @@ it("reuses the exact handoff across argument reordering but rejects a different 
 });
 
 it("dispatches an exact no-capability message pin after reopen and denies a pin with a tool grant before execution", async () => {
-  const { call, publish, reopen, forge, discover } = fixture();
+  const { call, publish, reopen, forge, discover, current } = fixture();
   const safe = await publish("export default function(ctx) { return { ok: ctx.input.text === 'inspect fixture' }; }", {});
   const denied = await publish("export default async function(ctx) { return ctx.tools.get_forge_status({ branch: 'main' }); }",
     await discover());
@@ -571,7 +703,13 @@ it("dispatches an exact no-capability message pin after reopen and denies a pin 
     };
     await call("workflow_upsert", { graph });
     await call("workflow_setup", { ...ref, action: "bind_events", revision: 0,
-      triggers: [{ ...event, kind: "inbound_message", input: {}, enabled: true }] });
+      triggers: [
+        { ...event, kind: "inbound_message", input: {}, enabled: true },
+        { kind: "event", eventName: "app.row.created", match: { appId: "A" }, enabled: true,
+          input: {}, mapping: { text: "after.text" } },
+        { kind: "event", eventName: "webhook", enabled: true, headers: { "X-Event": "triage" },
+          input: {}, schema: { "issue.title": "string" }, mapping: { text: "issue.title" } },
+      ] });
   }
   const owner = await listen();
   await owner.schedules.inbound({ ...event, text: "inspect fixture", id: "inbound" }, () => true);
@@ -579,6 +717,56 @@ it("dispatches an exact no-capability message pin after reopen and denies a pin 
     expect(await call("workflow_runs", { slug: "safe" })).toMatchObject({ runs: [{ status: "succeeded", exit: "verified" }] });
     expect(await call("workflow_runs", { slug: "denied" })).toMatchObject({ runs: [{ status: "failed" }] });
   }, { timeout: 4000 });
+  const send = (id: string) => owner.publishEvent(actor, "app.row.created", id, {
+    appId: "A", model: "requests", id, after: { text: "inspect fixture" },
+  });
+  const check = (count: number) => vi.waitFor(() => {
+    for (const name of ["safe", "denied"]) {
+      const runs = current().store.runs(actor, undefined, name).runs.filter(run => run.source === "event");
+      expect(runs).toHaveLength(count);
+      for (const run of runs) {
+        expect(run).toMatchObject(name === "safe" ? { status: "succeeded", exit: "verified" } : { status: "failed" });
+      }
+    }
+  }, { timeout: 4000 });
+  await send("live");
+  await check(1);
+  // Exit after admission but before the first step. Reopen the real
+  // checkpoints and exercise the recovery engine's independent policy.
+  const drive = vi.spyOn(WorkflowEngine.prototype, "drive").mockImplementation(async run => workflowSummary(run));
+  try {
+    await send("restart");
+    expect(drive).toHaveBeenCalledTimes(2);
+  } finally {
+    drive.mockRestore();
+  }
+  const next = await reopen();
+  const { store } = current();
+  const recover = store.recover.bind(store);
+  vi.spyOn(store, "recover").mockImplementationOnce((_, report) => recover(() => false, report));
+  next.start({ available: () => true, changed: () => {} });
+  await check(2);
+  // A real signed delivery both wakes a filtered run and starts the two
+  // subscribed rules. Neither a delivery replay nor its data grants tools.
+  const listener = { slug: "watch-issue", version: 1 };
+  await call("workflow_upsert", { graph: {
+    ...listener, id: listener.slug, inputs: {}, limits: { maxIterations: 1, maxStepsPerRun: 1 },
+    nodes: [{ id: "listen", type: "wait", when: "event", event: "webhook", filter: { "issue.number": 7 }, timeoutMs: 60000 }],
+    edges: [{ from: "listen", port: "ok", exit: "confirmed" }],
+  } });
+  const { id } = await call("workflow_trigger", listener);
+  const waiting = () => store.load(actor, String(id));
+  await vi.waitFor(() => expect(waiting().status).toBe("waiting"));
+  const pair = await next.desktop({ operation: "workflow_event_endpoint", actor, args: { action: "rotate" } }) as WorkflowEventEndpoint;
+  const fire = (delivery: string, number: number, kind: string) => postWorkflowEvent(pair, delivery, {
+    eventName: "webhook", headers: { "x-event": kind }, payload: { issue: { title: "inspect fixture", number } },
+  });
+  expect(await fire("miss", 8, "ignored")).toBe(202);
+  expect(waiting().status).toBe("waiting");
+  await check(2);
+  expect(await Promise.all([fire("match", 7, "triage"), fire("match", 7, "triage")])).toEqual([202, 202]);
+  await check(3);
+  await vi.waitFor(() => expect(waiting()).toMatchObject({ status: "succeeded", exit: "confirmed", count: 1 }));
   expect(forge).not.toHaveBeenCalled();
 });
 

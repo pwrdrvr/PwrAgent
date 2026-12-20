@@ -1920,10 +1920,13 @@ export class OpenAIDecisionsService {
   }
 
   private async prepareFactoryDispatch(
-    authority: FactoryDecisionAuthority, provider: RegisteredDecisionProvider, model: string, signal?: AbortSignal,
+    authority: FactoryDecisionAuthority, provider: RegisteredDecisionProvider, model: string, apiKeyId?: string, signal?: AbortSignal,
   ): Promise<() => void> {
     if (provider !== authority.provider || model !== authority.model) {
       throw new OpenAIDecisionsError("model_unavailable", "The wire provider or model differs from the Factory standing grant.");
+    }
+    if (authority.expectedApiKeyId !== undefined && authority.expectedApiKeyId !== apiKeyId) {
+      throw new OpenAIDecisionsError("model_unavailable", "The decision account differs from the authorized Factory plan.");
     }
     const claim = await authority.prepareDispatch();
     return () => {
@@ -1958,7 +1961,7 @@ export class OpenAIDecisionsService {
         threadId: caller.threadId,
       })),
     });
-    if (authority) (await this.prepareFactoryDispatch(authority, "openai", body.model, signal))();
+    if (authority) (await this.prepareFactoryDispatch(authority, "openai", body.model, apiKeyId, signal))();
     const result = await postOpenAIDecision({
       body,
       ...(authority ? { maxRetries: 0 as const } : {}),
@@ -2036,7 +2039,7 @@ export class OpenAIDecisionsService {
       input: input.value,
       media: { provider, images: input.images },
     });
-    if (authority) (await this.prepareFactoryDispatch(authority, provider, target.model, signal))();
+    if (authority) (await this.prepareFactoryDispatch(authority, provider, target.model, target.apiKeyId, signal))();
     const result = await postSystemOneDecision({
       target,
       request,

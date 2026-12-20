@@ -2,6 +2,8 @@
 
 The owner registers stock scripts and graphs alongside user definitions. Scripts are single-run workers. Graphs own step checkpoints, cancellation, cost reservations and transitions. The owner keeps the lease and publication authority for automatic conflict resolution. A graph cannot create a checkout or acquire push permission by naming a merge tool.
 
+The [verification map](factory-verification.md) links each script and graph contract to its owner, renderer and native desktop checks.
+
 ## Developing a script
 
 Use `script_sdk` to enumerate callable names, then `script_sdk({tool})` for the current schema. Declare exact names in `capabilities.tools`. A declaration only narrows access. The owner checks the caller, tool policy, automation profile and connector scope at runtime. Test a script with `script_test` and fixture replies before publishing through `script_upsert`.

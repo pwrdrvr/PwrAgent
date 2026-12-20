@@ -1,0 +1,102 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { expect, it, vi } from "vitest";
+import { readDelta } from "@pwragent/federation/pwf3-navigation/directory";
+import { body } from "@pwragent/federation/pwf3-navigation/wire";
+import { pwf3Operations } from "@pwragent/shared/contracts/pwf3-registry";
+import { pushFederationFile } from "../federation/federation-file-push";
+import { network } from "./helpers/pwf3-desktop-network";
+
+const root = resolve(import.meta.dirname, "../../../../..");
+const forbidden = [
+  /federation\.envelope|EnvelopeLink|pwf3-envelope/,
+  /federationEnvelopeCodec|federation-frame-codec/,
+  /["'`]backend\.[A-Za-z]+|FederationProtocolEnvelope/,
+  /blob_chunk|FederationBlobChunkEnvelope/,
+  /FEDERATION_CAPABILITIES|\blegacy\s*\??\s*:\s*(?:boolean|!!|true|false)/,
+  /\/v3\/fed\/lite|pwf3_lite|liteMethods|liteMethodTable/i,
+];
+
+// Make both checks unconditional in the final deletion PR after migrating the
+// remaining 35 query tags and 109 command tags and removing pwf3-envelope.ts.
+const finalDeletion = process.env.PWF3_TIER2_FINAL_DELETE === "1";
+
+it.runIf(finalDeletion)("enforces RFC 11.5 on production modules and transport registrations", () => {
+  const problems: string[] = [];
+  const directories = ["apps/desktop/src/main", "packages/shared/src", "packages/owner-core/src", "packages/federation/src"];
+  for (const directory of directories) {
+    const base = join(root, directory);
+    const files = readdirSync(base, { recursive: true, encoding: "utf8" }).map(name => name.replaceAll("\\", "/"))
+      .filter(name => /(^|\/)pwf3[./-]/.test(name) && /\.[cm]?[jt]s$/.test(name) && !/(__tests__|\.test\.|\.spec\.)/.test(name));
+    expect(files.length, directory).toBeGreaterThan(0);
+    for (const file of files) {
+      const source = readFileSync(join(base, file), "utf8");
+      for (const pattern of forbidden) {
+        const match = pattern.exec(source);
+        if (match) problems.push(directory + "/" + file + " contains " + match[0]);
+      }
+    }
+  }
+  expect(problems).toEqual([]);
+});
+
+it("forbids embedded methods in the generated registry", () => {
+  expect(pwf3Operations.length).toBeGreaterThan(0);
+  for (const operation of pwf3Operations) {
+    for (const key of [operation.method, operation.variant]) {
+      if (typeof key === "string") expect(key).not.toMatch(/^(?:backend\.|federation\.|blob_chunk|lite\.)/);
+    }
+  }
+});
+
+it.runIf(finalDeletion)("does not send replacement pages to a peer already served by the native publisher", () => {
+  const source = readFileSync(join(root, "apps/desktop/src/main/federation/federation-runtime.ts"), "utf8");
+  const broadcast = source.match(/private broadcastPeerDirectory\([\s\S]*?\n {2}\}/)?.[0];
+  if (broadcast?.includes("replacementPages(") && broadcast.includes("application")) {
+    expect(broadcast).toMatch(/if \(this\.application\??\.update\([^;]+?\)\) (?:continue|return);/);
+  }
+});
+
+it.each([false, true])("checks decoded desktop directory, history and raw resource frames (gateway %s)", async routed => {
+  const chunks = new Map<string, Buffer[]>();
+  const upserts: string[] = [];
+  const requests: string[] = [];
+  const invalid: string[] = [];
+  const { viewer, owner, gateway, backend, client, legacy } = await network(routed, false, undefined, (to, from, frame) => {
+    const { lane, frameType, payload } = frame;
+    if (lane === 1 && frameType === 8) {
+      for (const row of readDelta(payload).upserts) upserts.push([from, to, row.peerId].join("/"));
+    } else if (lane === 2 && frameType === 1) {
+      const method = String(body(payload).get(1));
+      requests.push(method);
+      if (/^(?:backend\.|federation\.|blob_chunk|lite\.)/.test(method)) invalid.push(method);
+    } else if (lane === 5) {
+      if (frameType === 1) invalid.push("unbound bulk begin");
+      if (frameType !== 2) return;
+      const path = from + "/" + to;
+      const current = chunks.get(path) ?? [];
+      const raw = Buffer.from(payload);
+      if (raw.readBigUInt64BE() !== BigInt(current.reduce((n, part) => n + part.length, 0))) invalid.push(path);
+      current.push(raw.subarray(8));
+      chunks.set(path, current);
+    }
+  });
+  const peers = [{ id: "owner", label: "Desktop", role: "client" as const, status: "connected" as const, capabilities: [] }];
+  for (let i = 0; i < 2; i++) {
+    owner.engine.update(gateway ? "gateway" : "viewer", peers);
+    gateway?.engine.update("viewer", peers);
+  }
+  await vi.waitFor(() => expect(viewer.engine.navigation(gateway ? "gateway" : "owner")?.directory?.peers.has("owner")).toBe(true));
+  owner.permissions.filePush = true;
+  const data = Buffer.alloc(524297);
+  for (let i = 0; i < data.length; i++) data[i] = i % 256;
+  const saved = await pushFederationFile(client, data, "verified.bin");
+  expect(readFileSync(saved.path).equals(data)).toBe(true);
+  await backend.readThread({ backend: "codex", threadId: "t" });
+  expect(requests).toEqual(expect.arrayContaining(["thread.history", "resource.prepare", "resource.open", "resource.commit", "command.dispatch"]));
+  expect(upserts.sort()).toEqual(routed ? ["gateway/viewer/owner", "owner/gateway/owner"] : ["owner/viewer/owner"]);
+  expect([...chunks.keys()].sort()).toEqual(routed ? ["gateway/owner", "viewer/gateway"] : ["viewer/owner"]);
+  for (const parts of chunks.values()) expect(Buffer.concat(parts).equals(data)).toBe(true);
+  expect(invalid).toEqual([]);
+  expect(legacy).not.toHaveBeenCalled();
+});

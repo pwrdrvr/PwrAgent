@@ -80,8 +80,10 @@ it("serializes competing authorizations as single-owner assignments, even with s
             expect(result).toBe("saved");
             saved.set(owner, candidate);
           }
-          expect(paths.map(key => setup.matchForge("pr-review", key)?.actor.threadId))
-            .toEqual(assignments([...saved.values()]).map(slot => slot.owner));
+          const expected = assignments([...saved.values()]).map(slot => slot.owner);
+          expect(paths.map(key => setup.matchForge("pr-review", key)?.actor.threadId)).toEqual(expected);
+          const select = service.forgeRouting().select;
+          expect(paths.map(key => select("pr-review", key).match?.actor.threadId)).toEqual(expected);
           expect(files.size).toBe([...saved.values()].reduce((sum, slot) => sum + slot.revision, 0));
         });
         const completed = Promise.allSettled(pending.map(task => task.finally(() => { settled++; })));

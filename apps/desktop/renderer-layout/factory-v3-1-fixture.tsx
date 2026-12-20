@@ -9,7 +9,7 @@ import type {
 type FactoryPullRequestProjection = FactoryProjectProjection["pullRequests"][number];
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
-import type { FactoryLocalItem, FactoryPlannedStep } from "@pwragent/shared/factory-workflow";
+import { resolveEffectiveProjectWorkflow, resolveFactoryProjectAutomation, type FactoryLocalItem, type FactoryPlannedStep } from "@pwragent/shared/factory-workflow";
 import { NAVIGATION_QUERY_PROTOCOL_VERSION } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { FactoryWindow } from "../src/renderer/src/features/factory/FactoryWindow";
@@ -599,6 +599,20 @@ const api: Partial<DesktopApi> = {
   materializeDirectoryLaunchpad: (async () => ({ backend: "codex", threadId: "fixture-brief" })) as unknown as DesktopApi["materializeDirectoryLaunchpad"],
   submitThreadReply: (async () => ({ backend: "codex", threadId: "fixture-brief", queueStatus: "started" })) as unknown as DesktopApi["submitThreadReply"],
   listBackends: async () => ({ fetchedAt: NOW, backends: fixtureBackends }),
+  factoryProjectSetup: params.has("pr-late") ? async (request) => {
+    const { projectKey } = request;
+    const assignment = "assignment" in request ? request.assignment : { workflowId: "pr-late" };
+    const workflow = resolveEffectiveProjectWorkflow(projectKey, { assignments: { [projectKey]: assignment }, workflows: [], snippets: [] });
+    return {
+      projectKey, assignment, workflow, profileWorkflow: workflow, tracked: true, revision: "a".repeat(64),
+      owner: { instanceId: "isolated", label: "Aster" }, effectiveMode: "observe",
+      plan: { digest: "fixture", summaries: [], holds: ["Select a decision model."] },
+      ownership: { complete: false, warnings: ["Peer inventory exceeded the limit."] },
+      eligibleThreadRefs: ["pwragent://thread/local?backend=codex"], openPrAuthority: "ask",
+      automation: resolveFactoryProjectAutomation(assignment),
+      preview: workflow.steps.map((step) => ({ stepId: step.id, automatic: false, reason: "Observation only" })),
+    };
+  } : undefined,
   listFactoryProjects: async () => params.has("outside") ? [pwrAgnt] : projectsList,
   readFactoryProjectsBatch: async (req) => {
     if (errorBanner) {

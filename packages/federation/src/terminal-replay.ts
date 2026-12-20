@@ -82,6 +82,10 @@ export class TerminalReplay {
   private serialized: TerminalSnapshot | undefined;
   pendingCharacters = 0;
 
+  geometry() {
+    return { cols: this.terminal.cols, rows: this.terminal.rows, seq: this.parsedSeq };
+  }
+
   whenDrained(): Promise<void> { return this.queue; }
 
   constructor(cols: number, rows: number) {

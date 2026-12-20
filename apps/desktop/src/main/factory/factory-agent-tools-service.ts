@@ -22,7 +22,7 @@ import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryPolicy, FactoryPrMergeableState, FactoryRun } from "@pwragent/shared/factory-autopilot";
-import { landingRisk, sensitiveKind } from "@pwragent/shared/factory-landing-risk";
+import { sensitiveKind, type FactoryRiskAssessment, type LandingRisk } from "@pwragent/shared/factory-landing-risk";
 import {
   classifyFactoryQueueBucket,
   compareFactoryNeedsPriority,
@@ -42,6 +42,7 @@ import {
 import type {
   FactoryLinkedThreadSummary,
   FactoryProjectOption,
+  FactoryChangeSummary,
   FactoryProjectProjection,
   FactoryProjectPullRequest,
   FactoryProjectReadRequest,
@@ -56,23 +57,20 @@ import {
 import type { FactoryAutopilotGuardState } from "@pwragent/owner-core/factory-autopilot-engine";
 import {
   allFactoryWorkflows, FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE, normalizeWorkflowSteps, raisesFactoryOpenPrAuthority,
-  resolveEffectiveProjectWorkflow, resolvePromptSnippet,
+  resolvePromptSnippet,
   type FactoryProjectSkill, type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
 import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import { resolveEnabledTrackers } from "@pwragent/owner-core/factory-tracker";
+import { projectSetupSnapshot, setupRevision, type FactorySetupEnvironment, type FactorySetupOrigin } from "./factory-project-setup";
+import { factorySettingsRevision, raisesProjectAutomation } from "../settings/factory-project-automation";
+import { isFactoryProjectTracked } from "./factory-local-authority";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
-import {
-  FACTORY_PR_PRESET,
-  factoryEvidenceProblem,
-  type FactoryDecisionAuthority,
-} from "../openai-decisions/factory-pr-assessment";
+import { FACTORY_PR_PRESET } from "../openai-decisions/factory-pr-assessment";
 import { openFindingCount } from "../pr-status/pr-review-offer-coordinator";
-import {
-  mapFactoryPrAssessmentToJevOverrides,
-  type GithubPrLiveSnapshot,
-} from "./factory-autopilot-live-pr";
+import type { GithubPrLiveSnapshot } from "./factory-autopilot-live-pr";
+import { createFactoryRiskAssessor, type FactoryRiskPorts } from "./factory-risk-assessment";
 import type { ConditionalMergeCoordinator } from "./factory-conditional-merge-coordinator";
 import { selectFactoryReviewTarget, type FactoryReviewTarget } from "./factory-review-target";
 import {
@@ -89,8 +87,6 @@ import {
 
 const MAX_LISTED_PRS = 30;
 const MAX_LISTED_TODOS = 30;
-const MAX_LISTED_FILES = 60;
-const MAX_EVIDENCE_ITEMS = 64;
 
 export interface FactoryDispatchThreadResult {
   mode: "local_thread" | "federated_thread" | "new_worktree";
@@ -114,10 +110,12 @@ export interface FactoryGithubTrackerStatus {
 }
 
 export interface FactoryProjectSetupPorts {
-  readRegisteredPolicy(projectKey: string): Promise<ParsedFactoryPolicy>;
+  readRegisteredPolicy(projectKey: string): Promise<ParsedFactoryPolicy & { directory?: string; origin?: FactorySetupOrigin }>;
+  environment?(projectKey: string, origin?: FactorySetupOrigin): Promise<FactorySetupEnvironment>;
+  authorizedAgent?(caller: PwrAgentFactoryRequest["context"]["caller"]): Promise<boolean>;
   readLibrary(): FactoryWorkflowLibrarySnapshot;
-  saveAssignment(projectKey: string, assignment: FactoryProjectWorkflowAssignment): Promise<FactoryWorkflowLibrarySnapshot>;
-  listSkills(projectKey: string): Promise<FactoryProjectSkill[]>;
+  saveAssignment(projectKey: string, assignment: FactoryProjectWorkflowAssignment, revision: string): Promise<FactoryWorkflowLibrarySnapshot>;
+  listSkills(projectKey: string, directory?: string): Promise<FactoryProjectSkill[]>;
   worktreePool?(command: Extract<FactoryDeliveryLoopCommand, {
     action: "snapshot" | "set_worktree_pool_size" | "purge_worktree_pool";
   }>): Promise<FactoryDeliveryLoopSnapshot>;
@@ -144,17 +142,31 @@ export async function handleFactoryProjectSetup(
   request: PwrAgentFactoryRequest<"read_factory_project_setup" | "configure_factory_project_workflow">,
 ): Promise<PwrAgentFactoryResponse> {
   const { projectKey } = request.args;
-  // The owner resolves a registered, tracked directory before any project path
-  // reaches skill discovery or the delivery loop.
-  const { policy, warnings } = await ports.readRegisteredPolicy(projectKey);
+  const project = await ports.readRegisteredPolicy(projectKey);
+  const { policy, warnings } = project;
+  const route = "Open Factory → Project setup on the owning machine or ask an authorized full-access Agent. A coding thread cannot change setup. Only the local operator can grant authority.";
+  const environment = await ports.environment?.(projectKey, project.origin);
+  const authorized = await ports.authorizedAgent?.(request.context.caller) ?? false;
   if (request.operation === "read_factory_project_setup") {
     const library = ports.readLibrary();
-    const projectSkills = await ports.listSkills(projectKey);
+    const projectSkills = await ports.listSkills(projectKey, project.directory);
     const discovery = ports.linearDiscovery();
     const atlassianDiscovery = ports.atlassianDiscovery?.() ?? "missing";
     const atlassianConfigured = atlassianDiscovery !== "missing";
     const config = ports.readLoopConfig(projectKey) ?? defaultFactoryDeliveryLoopConfig(projectKey);
-    const worktreePool = await ports.worktreePool?.({ action: "snapshot", projectKey, inspectWorktreePool: true });
+    const env: FactorySetupEnvironment = environment ?? {
+      owner: { instanceId: "", label: "This machine" }, localOnly: false, config: { workflowLibrary: library },
+      ownership: { complete: false, warnings: ["Ownership inventory unavailable."] }, localThreadRefs: [],
+      modelPlan: () => ({ digest: "", summaries: [], holds: ["Model identities unavailable."] }),
+    };
+    let worktreePool: FactoryDeliveryLoopSnapshot | undefined;
+    if (env.ownership.complete && isFactoryProjectTracked(projectKey, env.config)) {
+      try {
+        worktreePool = await ports.worktreePool?.({ action: "snapshot", projectKey, inspectWorktreePool: true });
+      } catch {
+        env.ownership = { complete: false, warnings: [...env.ownership.warnings, "Delivery inventory unavailable. Check peer connectivity."] };
+      }
+    }
     const linearTeamKey = config.linearTeamKey === undefined ? policy.intake.linearTeam : config.linearTeamKey;
     const linearProjectId = config.linearProjectId === undefined ? policy.intake.linearProject : config.linearProjectId;
     const enabledTrackers = resolveEnabledTrackers({
@@ -209,8 +221,12 @@ export async function handleFactoryProjectSetup(
             : (enabledTrackers[0] ?? "none");
 
     const { ref, commitOid, path, found } = policy.source;
+    const snapshot = projectSetupSnapshot(projectKey, {
+      ...env, localOnly: environment?.localOnly ?? githubStatus?.hasGithubOrigin === false,
+    }, project);
     return { ok: true, data: {
-      projectKey,
+      ...snapshot,
+      setupRoute: { authorizedAgent: authorized, canConfigure: authorized && snapshot.ownership.complete && snapshot.tracked, guidance: route },
       policy: {
         path, ref, commitOid, found, warnings,
         status: /^0+$/.test(commitOid) ? "unresolved" : found ? "present" : "missing",
@@ -226,8 +242,6 @@ export async function handleFactoryProjectSetup(
         instructions: policy.instructionsMarkdown?.slice(0, 1024),
         repoWorkflows: policy.repoWorkflows?.map((document) => ({ name: document.name, path: document.path })),
       },
-      workflow: resolveEffectiveProjectWorkflow(projectKey, library, policy.workflow, githubStatus?.hasGithubOrigin === false),
-      profileWorkflow: resolveEffectiveProjectWorkflow(projectKey, library, undefined, githubStatus?.hasGithubOrigin === false),
       presets: allFactoryWorkflows(library.workflows),
       snippets: library.snippets.filter((snippet) => snippet.scope === "profile" || snippet.scope === projectKey),
       projectSkills,
@@ -297,6 +311,10 @@ export async function handleFactoryProjectSetup(
   const parsed = configureFactoryProjectWorkflowSchema.safeParse(request.args);
   if (!parsed.success) return { ok: false, error: { code: "invalid_arguments", message: parsed.error.message } };
   const args = parsed.data;
+  if (!authorized) return { ok: false, error: { code: "policy_blocked", message: route } };
+  if (!environment?.ownership.complete || !isFactoryProjectTracked(projectKey, environment.config)) {
+    return { ok: false, error: { code: "policy_blocked", message: "Track the local project and verify thread ownership before configuring Factory." } };
+  }
   if (args.action === "enroll_dry_run") {
     const deliveryLoop = await ports.enroll(args);
     if (deliveryLoop.mode === "live" && (
@@ -347,23 +365,37 @@ export async function handleFactoryProjectSetup(
   if (!preset) return { ok: false, error: { code: "not_found", message: "Unknown profile workflow preset." } };
   const missing = args.steps?.find((step) => step.snippetId && !resolvePromptSnippet(step.snippetId, projectKey, library.snippets));
   if (missing) return { ok: false, error: { code: "not_found", message: `Unknown prompt snippet for step ${missing.id}.` } };
-  const assignment = {
+  const previous = library.assignments[projectKey];
+  const revision = setupRevision(projectKey, environment, project);
+  if ((args.expectedRevision !== undefined && args.expectedRevision !== revision)
+    || (!args.preview && args.expectedRevision === undefined && args.automation)) {
+    return { ok: false, error: { code: "policy_blocked", message: "Read Factory setup and supply the current expectedRevision." } };
+  }
+  const automation = args.automation ? { ...previous?.automation, ...args.automation } : previous?.automation;
+  const assignment: FactoryProjectWorkflowAssignment = {
     workflowId: preset.id,
-    openPrAuthority: args.openPrAuthority ?? library.assignments[projectKey]?.openPrAuthority,
+    openPrAuthority: args.openPrAuthority ?? previous?.openPrAuthority,
+    ...(automation ? { automation } : {}),
     ...(args.steps ? { override: { basedOnRevision: preset.revision, steps: normalizeWorkflowSteps(args.steps) } } : {}),
   };
+  const proposed = projectSetupSnapshot(projectKey, environment, project, {
+    assignment, tracked: true, preserveAutomation: !args.automation,
+  });
+  if (args.preview) return { ok: true, data: { ...proposed } };
+  if (raisesProjectAutomation(previous, proposed.assignment)) {
+    return { ok: false, error: { code: "policy_blocked", message: route } };
+  }
   if (raisesFactoryOpenPrAuthority(projectKey, library, assignment)) {
     return { ok: false, error: { code: "policy_blocked", message: FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE } };
   }
-  const saved = await ports.saveAssignment(projectKey, assignment);
-  const localOnly = (await ports.githubStatus?.(projectKey))?.hasGithubOrigin === false;
-  return { ok: true, data: {
-    projectKey, profileWorkflow: resolveEffectiveProjectWorkflow(projectKey, saved, undefined, localOnly),
-    workflow: resolveEffectiveProjectWorkflow(projectKey, saved, policy.workflow, localOnly),
-  } };
+  const saved = await ports.saveAssignment(projectKey, proposed.assignment, factorySettingsRevision(environment.config, projectKey));
+  return { ok: true, data: { ...projectSetupSnapshot(projectKey, {
+    ...environment, config: { ...environment.config, workflowLibrary: saved },
+  }, project) } };
 }
 
-export interface FactoryAgentToolsDeps {
+export interface FactoryAgentToolsDeps extends FactoryRiskPorts {
+  assessRisk?: ReturnType<typeof createFactoryRiskAssessor>;
   projectSetup?: FactoryProjectSetupPorts;
   listProjects: () => Promise<FactoryProjectOption[]>;
   readProject: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
@@ -379,7 +411,6 @@ export interface FactoryAgentToolsDeps {
     | Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">;
   listProjectTodos?: (projectKey: string, repositoryKey?: string) => Promise<ThreadTodo[]>;
   listAutopilotRuns?: (projectKey: string) => FactoryRun[];
-  readLivePrSnapshot?: (params: { repository: string; prNumber: number }) => Promise<GithubPrLiveSnapshot | undefined>;
   readGithubCompare?: (params: {
     repository: string;
     reviewedHeadSha: string;
@@ -393,18 +424,14 @@ export interface FactoryAgentToolsDeps {
   hasLiveReviewForPr?: (params: { repository: string; prNumber: number }) => boolean;
   evaluateReviewCoverage?: EvaluateFactoryReviewCoverage;
   reviewDiffPorts?: ReviewDiffReaderPorts;
-  resolveDecisionAuthority: () => Promise<FactoryDecisionAuthority | undefined>;
-  invokeFactoryAssessment: (
-    caller: { backend: string; threadId: string },
-    authority: FactoryDecisionAuthority,
-    input: Record<string, unknown>,
-  ) => Promise<Record<string, unknown>>;
   recordAssessedRisk?: (params: {
     projectKey: string;
     runId: string;
     commitOid: string;
-    projection: FactoryProjectProjection;
-    jevOverrides: ReturnType<typeof mapFactoryPrAssessmentToJevOverrides>;
+    change: FactoryChangeSummary;
+    assessment: FactoryRiskAssessment;
+    risk: LandingRisk;
+    changedFiles: string[];
   }) => Promise<void>;
   dispatchFollowUp: (params: {
     project: FactoryProjectOption;
@@ -846,31 +873,11 @@ export async function resolveFactoryPrReviewCoverage(
   };
 }
 
-function extractAssessmentAnswers(raw: Record<string, unknown>): {
-  impact?: string;
-  evidence_coverage?: string;
-  regression_risk?: string;
-} {
-  const answers = (raw.answers ?? raw.result ?? raw) as Record<string, unknown>;
-  const readVal = (field: unknown): string | undefined => {
-    if (typeof field === "string") return field;
-    if (field && typeof field === "object") {
-      const rec = field as Record<string, unknown>;
-      const val = rec.value ?? rec.choice ?? rec.label ?? rec.answer;
-      if (typeof val === "string") return val;
-    }
-    return undefined;
-  };
-  return {
-    impact: readVal(answers?.impact),
-    evidence_coverage: readVal(answers?.evidence_coverage),
-    regression_risk: readVal(answers?.regression_risk),
-  };
-}
-
 export function createFactoryAgentToolsHandler(
   deps: FactoryAgentToolsDeps,
 ): PwrAgentFactoryHandler {
+  const assessRisk = deps.assessRisk ?? createFactoryRiskAssessor(deps);
+
   async function loadPrProjection(
     project: FactoryProjectOption,
     prNumber: number,
@@ -902,7 +909,7 @@ export function createFactoryAgentToolsHandler(
     project: FactoryProjectOption,
     prNumber: number,
     refresh?: boolean,
-    options?: { includeStaleness?: boolean },
+    options?: { includeStaleness?: boolean; includePatch?: boolean },
   ): Promise<{
     repository: string;
     projection: FactoryProjectProjection;
@@ -925,7 +932,7 @@ export function createFactoryAgentToolsHandler(
     const [{ projection, repository, pr }, policy, liveSnapshot] = await Promise.all([
       loadPrProjection(project, prNumber, refresh),
       deps.readPolicy(project.key),
-      deps.readLivePrSnapshot ? deps.readLivePrSnapshot({ repository: projectRepoSlug(project)!, prNumber }).catch(() => undefined) : Promise.resolve(undefined),
+      deps.readLivePrSnapshot ? deps.readLivePrSnapshot({ repository: projectRepoSlug(project)!, prNumber, includePatch: options?.includePatch }).catch(() => undefined) : Promise.resolve(undefined),
     ]);
     const selected = projection.selected?.kind === "observed" ? projection.selected : undefined;
     const headSha = (liveSnapshot?.headOid ?? pr?.revision?.headOid ?? selected?.evidence.revision?.headOid)?.toLowerCase();
@@ -987,9 +994,8 @@ export function createFactoryAgentToolsHandler(
           },
         );
 
-    const changedFilePaths: string[] = liveSnapshot?.changedFiles?.length
-      ? liveSnapshot.changedFiles
-      : (selected?.change?.files.map((f) => f.path) ?? run?.changedFiles ?? []);
+    const changedFilePaths = liveSnapshot?.patchFiles?.flatMap((file) => file.previousPath ? [file.previousPath, file.path] : [file.path])
+      ?? liveSnapshot?.changedFiles ?? selected?.change?.files.map((file) => file.path) ?? run?.changedFiles ?? [];
     const alwaysHumanMatches = matchAlwaysHumanPaths(changedFilePaths, policy);
     const sensitivePaths = changedFilePaths
       .map((filePath) => ({ path: filePath, kind: sensitiveKind(filePath) }))
@@ -1283,7 +1289,7 @@ export function createFactoryAgentToolsHandler(
       return { ok: false, error: { code: "focus_required", message: "Provide prNumber or focus a pull request in the Factory window." } };
     }
 
-    const built = await buildPrEvidencePayload(project, prNumber, args.refresh);
+    const built = await buildPrEvidencePayload(project, prNumber, args.refresh, { includePatch: true });
     const { projection, pr, liveSnapshot, staleness } = built;
     const selected = projection.selected?.kind === "observed" ? projection.selected : undefined;
     const ciReceipts = (selected?.evidence.receipts ?? []).filter(
@@ -1311,20 +1317,23 @@ export function createFactoryAgentToolsHandler(
           rollup: pr?.activity?.checks ?? (selected?.evidence.ci === "passed" || selected?.evidence.ci === "failed" || selected?.evidence.ci === "pending" ? selected.evidence.ci : undefined),
           evidenceCi: selected?.evidence.ci,
           revisionState: selected?.evidence.revisionState,
-          contexts: ciReceipts.slice(0, 40),
+          contexts: ciReceipts,
         },
-        change: selected?.change
+        change: liveSnapshot
           ? {
-              additions: selected.change.additions,
-              deletions: selected.change.deletions,
-              changedFiles: selected.change.changedFiles,
-              visualProof: selected.change.visualProof,
-              truncated: selected.change.truncated,
-              files: selected.change.files.slice(0, MAX_LISTED_FILES),
+              additions: liveSnapshot.additions,
+              deletions: liveSnapshot.deletions,
+              changedFiles: liveSnapshot.fileCount,
+              visualProof: selected?.change?.visualProof,
+              truncated: !liveSnapshot.patchFiles,
+              files: liveSnapshot.patchFiles?.map(({ patch: _patch, ...file }) => file)
+                ?? liveSnapshot.changedFiles.map((path) => ({ path })),
             }
           : {
-              changedFiles: liveSnapshot?.changedFiles.length ?? 0,
-              files: (liveSnapshot?.changedFiles ?? []).slice(0, MAX_LISTED_FILES).map((path) => ({ path })),
+              ...selected?.change,
+              files: selected?.change?.files ?? [],
+              changedFiles: selected?.change?.changedFiles ?? 0,
+              truncated: true,
             },
         alwaysHumanMatches: built.alwaysHumanMatches,
         sensitivePaths: built.sensitivePaths,
@@ -1394,146 +1403,50 @@ export function createFactoryAgentToolsHandler(
       return { ok: false, error: { code: "focus_required", message: "Provide prNumber or focus a pull request in the Factory window." } };
     }
 
-    const authority = await deps.resolveDecisionAuthority();
-    if (!authority) {
-      return {
-        ok: false,
-        error: {
-          code: "provider_unavailable",
-          message: "No decision provider (Jev or OpenAI) is ready to run factory_pr_review_v1. Configure one in Settings → AI Providers rather than scoring ad-hoc.",
-        },
-      };
+    if (!caller || !isAppServerBackendKind(caller.backend)) {
+      return { ok: false, error: { code: "policy_blocked", message: "Assessment requires an authorized owner thread." } };
     }
-
-    const built = await buildPrEvidencePayload(project, prNumber, args.refresh);
-    if (!built.headSha || !built.baseSha) {
-      return {
-        ok: false,
-        error: {
-          code: "stale_head",
-          message: `Cannot run ${FACTORY_PR_PRESET} without confirmed full headSha and baseSha for PR #${prNumber}.`,
-        },
-      };
-    }
-
+    const built = await buildPrEvidencePayload(project, prNumber, true, { includePatch: true });
     const selected = built.projection.selected?.kind === "observed" ? built.projection.selected : undefined;
     const prUrl = built.pr?.url ?? `https://github.com/${built.repository}/pull/${prNumber}`;
-    const changedFilePaths: string[] = built.liveSnapshot?.changedFiles?.length
-      ? built.liveSnapshot.changedFiles
-      : (selected?.change?.files.map((f) => f.path) ?? []);
-    const evidenceItems: Array<{ kind: string; headSha: string; baseSha?: string; reference: string; observation: string }> = [];
-
-    const ciReceipts = (selected?.evidence.receipts ?? []).filter(
-      (receipt) => receipt.kind === "integration" || receipt.kind === "test",
-    );
-    if (selected?.evidence || ciReceipts.length > 0) {
-      const passed = ciReceipts.filter((c) => c.status === "current").length;
-      const failed = ciReceipts.filter((c) => c.status === "failed").length;
-      const pending = ciReceipts.filter((c) => c.status === "pending").length;
-      evidenceItems.push({
-        kind: "integration",
-        headSha: built.headSha,
-        baseSha: built.baseSha,
-        reference: `${prUrl}/checks`,
-        observation: `CI rollup=${built.pr?.activity?.checks ?? selected?.evidence.ci ?? "unknown"} (passed=${passed}, failed=${failed}, pending=${pending}).`,
-      });
-    }
-    let reviewEvidenceCount = 0;
-    for (const review of built.settledReviews) {
-      if (reviewEvidenceCount >= 8) break;
-      const exactMatch = review.headCommit === built.headSha || review.fixedThroughCommit === built.headSha;
-      const substantialMatch =
-        built.reviewCoverage?.verdict === "covered"
-        && built.coverageAnchorReviewId === review.id
-        && review.status === "handled"
-        && review.openFindings === 0;
-      if (!exactMatch && !substantialMatch) continue;
-      reviewEvidenceCount += 1;
-      evidenceItems.push({
-        kind: "review",
-        headSha: built.headSha,
-        reference: `review:${review.id}`,
-        observation: substantialMatch && !exactMatch
-          ? `Independent review status=${review.status}, openFindings=${review.openFindings}, coverage=${built.reviewCoverage!.verdict} (${built.reviewCoverage!.reasonCode}: ${built.reviewCoverage!.reason}).`
-          : `Independent review status=${review.status}, openFindings=${review.openFindings}.`,
-      });
-    }
-    for (const artifact of (built.run?.verification?.artifacts ?? []).slice(0, 8)) {
-      if (built.run?.verification?.headOid?.toLowerCase() !== built.headSha) continue;
-      evidenceItems.push({
-        kind: artifact.kind === "screenshot" || artifact.kind === "video" ? "ux" : "test",
-        headSha: built.headSha,
-        reference: artifact.reference || `artifact:${artifact.label}`,
-        observation: `${artifact.kind}: ${artifact.label}`,
-      });
-    }
-
-    const coverageSummaryNote = built.reviewCoverage
-      ? ` Review coverage: ${built.reviewCoverage.verdict} (${built.reviewCoverage.mode}, ${built.reviewCoverage.reasonCode}: ${built.reviewCoverage.reason}).`
-      : "";
-    const packet = {
-      pullRequest: prUrl,
-      headSha: built.headSha,
-      baseSha: built.baseSha,
-      outcome: (args.outcome ?? built.pr?.title ?? built.run?.title ?? `Pull request #${prNumber}`).slice(0, 4096),
-      change: `Changed files (${changedFilePaths.length}): ${changedFilePaths.slice(0, 40).join(", ") || "none listed"}. Review staleness: ${built.staleness?.summary ?? "not computed"}${coverageSummaryNote}`.slice(0, 4096),
-      evidence: evidenceItems.slice(0, MAX_EVIDENCE_ITEMS),
-    };
-    const problem = factoryEvidenceProblem(packet);
-    if (problem) {
-      return { ok: false, error: { code: "invalid_arguments", message: problem } };
-    }
-
-    const rawResponse = await deps.invokeFactoryAssessment(
-      caller ?? { backend: "codex", threadId: `factory-assess:${prNumber}` },
-      authority,
-      packet,
-    );
-    const answers = extractAssessmentAnswers(rawResponse);
-    const jevOverrides = mapFactoryPrAssessmentToJevOverrides(rawResponse);
-
-    const changeSummary = selected?.change ?? {
-      files: changedFilePaths.map((filePath) => ({ path: filePath, additions: 0, deletions: 0 })),
-      truncated: false,
-      additions: 0,
-      deletions: 0,
-      changedFiles: changedFilePaths.length,
-      visualProof: false,
-    };
-    const rollupPassed = built.pr?.activity?.checks === "passed";
-    const risk = landingRisk(changeSummary, selected?.evidence, rollupPassed, jevOverrides);
-    const seats = evaluateSeats({
-      policy: built.policy,
-      commitOid: built.headSha,
-      changedFiles: changedFilePaths,
-      band: risk.range.bands[1],
-      score: risk.range.high,
-      jevMissing: !jevOverrides,
-      sensitiveMatches: risk.sensitive,
-      approvals: built.liveSnapshot?.humanApprovals ?? built.run?.seats?.approvals ?? [],
+    const gate = built.run?.conditionalMergeGate;
+    const reviewedHeadOid = gate?.publication && built.liveSnapshot?.baseOid
+      && gate.publishedBaseOid === built.liveSnapshot.baseOid ? gate.reviewedHeadOid : undefined;
+    const { assessment, changedFiles, decision } = await assessRisk({
+      projectKey: project.key, repository: built.repository, prNumber, prUrl, caller,
+      threadRef: buildThreadUrl({ backend: caller.backend, threadId: caller.threadId }),
+      policy: built.policy, live: built.liveSnapshot, run: built.run, evidence: selected?.evidence,
+      reviewedHeadOid, reviewCoverage: built.reviewCoverage, coverageAnchorReviewId: built.coverageAnchorReviewId,
+      settledReviews: built.settledReviews, outcome: args.outcome,
+      ready: built.openBlockers === 0 && !built.pr?.localState?.agentRunning
+        && built.pr?.localState?.managedReview !== "running" && !deps.hasLiveReviewForPr?.({ repository: built.repository, prNumber })
+        && (built.coversCurrentHead || Boolean(reviewedHeadOid && reviewedHeadOid === built.headSha)),
     });
-
+    if (!decision) return { ok: true, data: { repository: built.repository, prNumber, riskAssessment: assessment, held: true, reason: assessment.reason } };
+    const { answers, risk, change } = decision;
+    const seats = evaluateSeats({
+      policy: built.policy, commitOid: assessment.headOid, changedFiles, band: assessment.band,
+      score: risk.range.high, jevMissing: false, sensitiveMatches: risk.sensitive,
+      approvals: built.liveSnapshot?.humanApprovals ?? [],
+    });
     if (built.run && deps.recordAssessedRisk) {
       await deps.recordAssessedRisk({
-        projectKey: project.key,
-        runId: built.run.id,
-        commitOid: built.headSha,
-        projection: built.projection,
-        jevOverrides,
-      }).catch(() => undefined);
+        projectKey: project.key, runId: built.run.id, commitOid: assessment.headOid,
+        change, assessment, risk, changedFiles,
+      });
     }
-
     return {
       ok: true,
       data: {
         preset: FACTORY_PR_PRESET,
-        provider: authority.provider,
-        model: authority.model,
+        provider: assessment.provider,
+        model: assessment.model,
         repository: built.repository,
         prNumber,
-        headSha: built.headSha,
-        baseSha: built.baseSha,
+        headSha: assessment.headOid,
+        baseSha: assessment.baseOid,
         assessment: answers,
+        riskAssessment: assessment,
         landingRisk: {
           bandRange: risk.range.bands,
           scoreRange: [risk.range.low, risk.range.high],
@@ -1541,7 +1454,7 @@ export function createFactoryAgentToolsHandler(
           sensitive: risk.sensitive,
         },
         seats,
-        alwaysHumanMatches: built.alwaysHumanMatches,
+        alwaysHumanMatches: matchAlwaysHumanPaths(changedFiles, built.policy),
         reviewStaleness: built.staleness,
         ...(built.reviewCoverage ? { reviewCoverage: built.reviewCoverage } : {}),
       },

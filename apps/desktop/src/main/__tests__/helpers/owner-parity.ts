@@ -13,12 +13,12 @@ function runOwnerParity<Host extends { close(): Promise<void> }>(
   startOwners: ReadonlyArray<() => Promise<Host>>,
   check: OwnerCheck<Host>,
   withFixture: FixtureScope,
-  onStarting?: (owners: Promise<Host>[]) => void,
+  onStarting: (owners: Promise<Host>[]) => void,
 ): Promise<void> {
   const runOwners = async () => {
     signal.throwIfAborted();
     const starting = startOwners.map(async (start) => start());
-    onStarting?.(starting);
+    onStarting(starting);
     // Isolated owners can complete independently. Join both branches even
     // when startup or an assertion fails, before closing the fixture scope.
     const results = await Promise.allSettled(starting.map(async (owner) => {
@@ -39,19 +39,6 @@ function runOwnerParity<Host extends { close(): Promise<void> }>(
     signal.throwIfAborted();
     return withFixture(runOwners);
   });
-}
-
-export function checkOwnerParity<Host extends { close(): Promise<void> }>(
-  { signal, onTestFinished }: TestLifetime,
-  startOwners: ReadonlyArray<() => Promise<Host>>,
-  check: OwnerCheck<Host>,
-  withFixture: FixtureScope = (run) => run(),
-): Promise<void> {
-  const running = runOwnerParity(signal, startOwners, check, withFixture);
-  // Vitest can move on from a timed-out body while its async work is still
-  // running. Register the join before even the fixture setup can start.
-  onTestFinished(async () => { await running.catch(() => undefined); });
-  return running;
 }
 
 /** Starts isolated owners in the setup hook, then exercises them in the test. */
@@ -87,7 +74,8 @@ export function prepareOwnerParity<Host extends { close(): Promise<void> }>(
   });
   return {
     ready: ready.promise,
-    check: (check: OwnerCheck<Host>) => {
+    check: async (check: OwnerCheck<Host>) => {
+      await ready.promise;
       exercise.resolve(check);
       return running;
     },

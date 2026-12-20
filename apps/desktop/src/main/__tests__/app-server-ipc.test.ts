@@ -241,6 +241,7 @@ const federationMock = vi.hoisted(() => {
       onRemoteBackendEvent: vi.fn(() => () => {}),
       onPeerStatusChanged: vi.fn(() => () => {}),
       setFactoryPeerHandler: vi.fn(),
+      factoryRevision: vi.fn(),
       remoteThreadSummaries: vi.fn(() => remoteThreadSummaries),
       ungroupRemoteChildrenOfArchivedThread: vi.fn(async () => undefined),
     },
@@ -1478,6 +1479,29 @@ async function disposeAppServerIpcHandlers(): Promise<void> {
 }
 
 describe("app server ipc", () => {
+  it("releases Scripts results only to the same local main frame", async () => {
+    registerAppServerIpcHandlers();
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const handler = handlers.get("app-server:script-workbench")!;
+    const sender = { id: 44, mainFrame: {} };
+    const request = { op: "list", actor: { backend: "codex", threadId: "local" } };
+    const read = vi.spyOn(appServerService, "scriptWorkbench").mockResolvedValue({ op: "list", items: [] });
+    try {
+      for (const id of [999, 45]) {
+        await expect(handler({ sender: { ...sender, id }, senderFrame: sender.mainFrame }, request)).rejects.toThrow("local main");
+      }
+      await expect(handler({ sender, senderFrame: {} }, request)).rejects.toThrow("local main");
+      expect(read).not.toHaveBeenCalled();
+      await expect(handler({ sender, senderFrame: sender.mainFrame }, request)).resolves.toEqual({ op: "list", items: [] });
+      expect(read).toHaveBeenCalledWith(request);
+      const pending = handler({ sender, senderFrame: sender.mainFrame }, request);
+      sender.mainFrame = {};
+      await expect(pending).rejects.toThrow("window changed");
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   it("binds collection.read to the federation window's owner", async () => {
     registerAppServerIpcHandlers();
     const request = { collection_id: Pwf3CollectionId.THREAD_LIST, scope_params: null, page_limit: 12 };
@@ -10033,7 +10057,7 @@ describe("app server ipc", () => {
     expect(getThreadTranscriptImageRoots).not.toHaveBeenCalled();
   });
 
-  it("forwards includeAccounting, readReason, and countsAsActivity through both local and remote readThread paths", async () => {
+  it("forwards includeAccounting, readReason, allowProviderWake, and countsAsActivity through both local and remote readThread paths", async () => {
     const { APP_SERVER_READ_THREAD_CHANNEL } = await import("../../shared/ipc");
     const emptyReplay = {
       entries: [],
@@ -10066,6 +10090,7 @@ describe("app server ipc", () => {
         backend: "codex",
         threadId: "thread-local-policy",
         countsAsActivity: false,
+        allowProviderWake: false,
         readReason: "star-map-card",
         includeAccounting: false,
         viewOnly: true,
@@ -10078,6 +10103,7 @@ describe("app server ipc", () => {
       backend: "codex",
       threadId: "thread-local-policy",
       countsAsActivity: false,
+      allowProviderWake: false,
       readReason: "star-map-card",
       includeAccounting: false,
       viewOnly: true,
@@ -10093,6 +10119,7 @@ describe("app server ipc", () => {
         backend: "codex",
         threadId: "thread-remote-policy",
         countsAsActivity: false,
+        allowProviderWake: false,
         readReason: "star-map-card",
         includeAccounting: false,
         viewOnly: true,
@@ -10107,6 +10134,7 @@ describe("app server ipc", () => {
       backend: "codex",
       threadId: "thread-remote-policy",
       countsAsActivity: false,
+      allowProviderWake: false,
       readReason: "star-map-card",
       includeAccounting: false,
       viewOnly: true,
@@ -17265,7 +17293,7 @@ describe("app server ipc", () => {
       prRepositoryAliases: { learn: (requestedUrl: string | undefined, returned: Pick<PrSummary, "url"> | undefined) => boolean };
       getWorktreePrHints: (worktreePath: string) => {
         acceptedPushedCommitShas: string[];
-        openPrBaseHints: Array<{ headRefName: string; baseRefName: string; repositoryKey: string }>;
+        openPrBaseHints: Array<{ headRefName: string; baseRefName: string; headSha?: string; repositoryKey: string }>;
       };
     };
 
@@ -17287,6 +17315,7 @@ describe("app server ipc", () => {
       expect(hints.openPrBaseHints).toEqual([{
         headRefName: "ci/memory-budget-gate",
         baseRefName: "main",
+        headSha: attachedHeadSha,
         repositoryKey: "github.com/tobi/disktree",
       }]);
 

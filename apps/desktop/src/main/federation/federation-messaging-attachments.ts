@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type {
   PwrAgentMessagingAttachmentSummary,
@@ -19,6 +19,7 @@ type Rpc = Pick<FederationRpcEndpoint, "request">;
 type OriginalRequest = Extract<PwrAgentMessagingRequest, { operation: "list_messaging_attachments" | "export_messaging_attachment" }>;
 type Receipt = {
   peer: string; attachmentId: string; directory: string; expiresAt: number; receiver: FederationFilePushReceiver;
+  native?: boolean;
   attachment?: PwrAgentMessagingAttachmentSummary; file?: FilePushResult;
 };
 
@@ -63,6 +64,10 @@ export class FederationMessagingAttachmentExports {
     receiveAllowed: () => boolean;
     sendAllowed: () => boolean;
     rpc: (peer: string) => Rpc;
+    native?: (peer: string) => {
+      sendAttachment(destination: { platform: string; channelId: string; bindingId: string },
+        data: Uint8Array, mediaType: string, signal: AbortSignal): Promise<void>;
+    } | undefined;
     now?: () => number;
   }) {
     this.now = options.now ?? Date.now;
@@ -109,7 +114,9 @@ export class FederationMessagingAttachmentExports {
         method: MESSAGING_ORIGINALS_METHOD, params: { kind: "request", request, receiptId }, timeoutMs: RECEIPT_MS,
       });
       if (!response.ok) return response;
-      const attachment = receipt.attachment;
+      const remote = "attachments" in response.data && response.data.attachments.length === 1
+        ? response.data.attachments[0] : undefined;
+      const attachment = receipt.native && validAttachment(remote, this.now()) ? metadata(remote) : receipt.attachment;
       const file = receipt.file;
       // Only our receiver's completed receipt selects a LOCAL path. Ignore
       // all owner-supplied paths, including a forged FilePushResult.
@@ -117,9 +124,8 @@ export class FederationMessagingAttachmentExports {
         || !attachment || !file || !validAttachment(attachment, this.now())
         || attachment.attachmentId !== request.args.attachmentId
         || file.sizeBytes !== attachment.sizeBytes || file.sha256 !== attachment.sha256
-        || !("attachments" in response.data) || response.data.attachments.length !== 1
-        || !validAttachment(response.data.attachments[0], this.now())
-        || JSON.stringify(metadata(response.data.attachments[0])) !== JSON.stringify(attachment)) return unavailable();
+        || !validAttachment(remote, this.now())
+        || JSON.stringify(metadata(remote)) !== JSON.stringify(attachment)) return unavailable();
       const data = await verifiedOriginalAttachmentBytes(file.path, attachment);
       const retained = await this.store.retain({ data, name: attachment.name, mimeType: attachment.mimeType,
         scope: { backend: request.context.backend, threadId: request.context.threadId, instanceId: peer },
@@ -137,13 +143,27 @@ export class FederationMessagingAttachmentExports {
     }
   }
 
+  async receiveAttachment(peer: string, destination: { platform: string; channelId: string; bindingId?: string }, bytes: Buffer) {
+    const receipt = this.receipts.get(destination.channelId);
+    if (!receipt || receipt.peer !== peer || destination.platform !== "original" || bytes.length > MAX_BYTES
+      || receipt.attachmentId !== destination.bindingId || receipt.file || receipt.native || receipt.attachment
+      || !this.options.receiveAllowed() || this.now() >= receipt.expiresAt) return false;
+    receipt.native = true;
+    const file = path.join(receipt.directory, "original");
+    await writeFile(file, bytes, { flag: "wx", mode: 0o600 });
+    if (this.receipts.get(destination.channelId) !== receipt || !this.options.receiveAllowed()
+      || this.now() >= receipt.expiresAt) return false;
+    receipt.file = { path: file, sizeBytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+    return true;
+  }
+
   async handle(peer: string, input: unknown, contained: boolean): Promise<unknown> {
     const op = input as { kind?: string; request?: OriginalRequest; receiptId?: string;
       attachment?: unknown; method?: string; input?: Record<string, unknown> } | null;
     if (op?.kind === "receive") {
       const receipt = typeof op.receiptId === "string" ? this.receipts.get(op.receiptId) : undefined;
       if (!receipt || receipt.peer !== peer || !this.options.receiveAllowed() || this.now() >= receipt.expiresAt
-        || receipt.file || !Object.values(FILE_PUSH_METHODS).includes(op.method as typeof FILE_PUSH_METHODS[keyof typeof FILE_PUSH_METHODS])
+        || receipt.file || receipt.native || !Object.values(FILE_PUSH_METHODS).includes(op.method as typeof FILE_PUSH_METHODS[keyof typeof FILE_PUSH_METHODS])
         || op.input?.binary === true) throw new Error("No pending original-attachment receipt belongs to this peer.");
       if (op.method === FILE_PUSH_METHODS.begin) {
         if (receipt.attachment || !validAttachment(op.attachment, this.now())
@@ -169,6 +189,17 @@ export class FederationMessagingAttachmentExports {
     try {
       const response = await handleFederationMessagingDestination({ kind: "request", request }, peer, contained,
         async ({ attachment, data }, reauthorize) => {
+          const native = this.options.native?.(peer);
+          if (native) {
+            if (generation !== this.generation || !this.options.sendAllowed() || this.now() >= deadline
+              || !await reauthorize()) return unavailable();
+            await native.sendAttachment({
+              platform: "original", channelId: receiptId, bindingId: attachment.attachmentId,
+            }, data, attachment.mimeType, AbortSignal.timeout(Math.max(1, deadline - this.now())));
+            if (generation !== this.generation || !this.options.sendAllowed() || this.now() >= deadline
+              || !await reauthorize()) return unavailable();
+            return { ok: true, data: { attachments: [attachment] } };
+          }
           const rpc: Rpc = { request: async <T>(call: Parameters<Rpc["request"]>[0]): Promise<T> => {
             if (call.method !== FILE_PUSH_METHODS.cancel && (generation !== this.generation || this.now() >= deadline
               || !this.options.sendAllowed() || !await reauthorize())) {

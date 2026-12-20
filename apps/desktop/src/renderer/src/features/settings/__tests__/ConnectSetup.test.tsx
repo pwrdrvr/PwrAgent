@@ -20,17 +20,24 @@ it("uses an existing protected gateway and unlinks only phone access", async () 
   });
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
   expect(screen.queryByLabelText("Cloudflare domain")).not.toBeInTheDocument();
-  const signIn = screen.getByRole("button", { name: "Use protected gateway" });
+  const signIn = screen.getByRole("button", { name: "Pair iPhone" });
   await waitFor(() => expect(signIn).toBeEnabled());
   fireEvent.click(signIn);
-  const manage = await screen.findByRole("button", { name: "Pair iPhone" });
-  fireEvent.click(manage);
-  await waitFor(() => expect(manage).toBeEnabled());
+  await screen.findByRole("button", { name: "Unlink this computer" });
   fireEvent.click(screen.getByRole("button", { name: "Unlink this computer" }));
   fireEvent.click(screen.getByRole("button", { name: "Stop and unlink" }));
-  await screen.findByRole("button", { name: "Use protected gateway" });
+  await screen.findByRole("button", { name: "Pair iPhone" });
   expect(configure.mock.calls.map(([call]) => call.action).filter(name => name !== "connect-status"))
     .toEqual(["connect-gateway", "connect-pair", "connect-unlink"]);
+});
+
+it("offers only routed pairing while the owner's direct gateway is unavailable", async () => {
+  const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({
+    ...off, connect: { linked: true, state: "reconnecting", share: true, hostname: "studio.example.com" },
+  }));
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  expect(await screen.findByRole("button", { name: "Pair through a gateway" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Pair iPhone" })).not.toBeInTheDocument();
 });
 
 it("keeps pairing unavailable when Access could not be verified", async () => {
@@ -39,11 +46,11 @@ it("keeps pairing unavailable when Access could not be verified", async () => {
     return off;
   });
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-  const button = screen.getByRole("button", { name: "Use protected gateway" });
+  const button = screen.getByRole("button", { name: "Pair iPhone" });
   await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
   await screen.findByText("Access unavailable");
-  expect(screen.queryByRole("button", { name: "Pair iPhone" })).not.toBeInTheDocument();
+  expect(configure.mock.calls.some(([r]) => r.action === "connect-pair")).toBe(false);
 });
 
 it("repairs an older sign-in gateway in one click, showing each step, then shows the pairing code", async () => {
@@ -66,12 +73,11 @@ it("repairs an older sign-in gateway in one click, showing each step, then shows
     return current;
   });
   render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-  const use = screen.getByRole("button", { name: "Use protected gateway" });
+  const use = screen.getByRole("button", { name: "Pair iPhone" });
   await waitFor(() => expect(use).toBeEnabled());
   fireEvent.click(use);
   await screen.findByText(detail);
   expect(screen.getByRole("group", { name: "iPhone route" })).toHaveTextContent(/iPhone.*Cloudflare Access.*This Mac.*Access values missing/);
-  expect(screen.queryByRole("button", { name: "Use protected gateway" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Pair iPhone" })).toBeNull();
   expect(screen.queryByRole("note")).toBeNull();
   const repair = screen.getByRole("button", { name: "Repair and pair iPhone" });
@@ -281,6 +287,25 @@ it("points to the repair while gateway checks keep pairing closed", async () => 
   expect(screen.queryByRole("button")).toBeNull();
 });
 
+it("keeps forwarding controls in place without allowing new grants during a gateway check", async () => {
+  const status: CloudflareSetupStatus = { ...off, connect: {
+    linked: true, state: "online", share: true,
+    devices: [{ key: "first", send: true }, { key: "second", send: false, forward: true }],
+    invite: { nonce: "test-nonce", expires: Date.now() + 300_000, url: "pwragent-mobile://pair?example" },
+  } };
+  const api = { configureFederationCloudflare: async () => status } as DesktopApi;
+  const view = render(<ConnectSetup api={api} />);
+  const allow = await screen.findByRole("button", { name: "Allow other computers" });
+  expect(allow).toBeEnabled();
+  view.rerender(<ConnectSetup api={api} checking enabled={false} />);
+  expect(allow).toBeInTheDocument();
+  expect(allow).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Stop forwarding" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Pair through a gateway" })).toBeNull();
+  view.rerender(<ConnectSetup api={api} />);
+  expect(allow).toBeEnabled();
+});
+
 it.each([false, true])("pauses an open phone invitation on failed checks and keeps management available (candidate %s)", async candidate => {
   const status: CloudflareSetupStatus = { ...off, connect: {
     linked: true, state: "online", devices: [{ key: "paired-phone", send: false }],
@@ -315,5 +340,20 @@ it("retains the cleanup instructions after unlinking a legacy tunnel without off
   fireEvent.click(await screen.findByRole("button", { name: "Unlink this computer" }));
   fireEvent.click(screen.getByRole("button", { name: "Stop and unlink" }));
   await screen.findByText(detail);
-  expect(screen.queryByRole("button", { name: "Use protected gateway" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Pair iPhone" })).toBeNull();
+});
+
+it("pairs an unlinked iPhone on a ready gateway with one click and no account token", async () => {
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-status") return off;
+    return { ...off, connect: { linked: true, state: "online", invite: request.action === "connect-pair"
+      ? { nonce: "fixture", url: "pwragent-mobile://pair?example", expires: Date.now() + 300_000 } : undefined } };
+  });
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  const pair = screen.getByRole("button", { name: "Pair iPhone" });
+  await waitFor(() => expect(pair).toBeEnabled());
+  fireEvent.click(pair);
+  await screen.findByTitle("Pair this computer with PwrAgent on iPhone");
+  expect(configure.mock.calls.map(([r]) => r.action).filter(name => name !== "connect-status"))
+    .toEqual(["connect-gateway", "connect-pair"]);
 });

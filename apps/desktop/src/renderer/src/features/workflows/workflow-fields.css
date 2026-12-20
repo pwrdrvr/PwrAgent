@@ -1,0 +1,33 @@
+.wf .wf-control {
+  display: grid;
+  align-content: start;
+  gap: 5px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  min-width: 0;
+}
+.wf .wf-control textarea {
+  margin: 0;
+  font: var(--editor-font-weight) var(--editor-text-size)/1.45 var(--font-editor);
+}
+.wf-controls {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block: 8px;
+}
+.wf-controls > .wf-control { flex: 1 1 145px; }
+.wf-controls > .wf-control:has(textarea) { flex-basis: 240px; }
+.wf-value, .wf-property { min-width: 0; }
+.wf-property {
+  padding-inline-start: 10px;
+  border-inline-start: 1px solid var(--border-strong);
+  margin-block: 10px;
+}
+.wf-value fieldset { padding: 0; margin: 6px 0; min-width: 0; border: 0; }
+.wf-value legend { padding: 0; font-weight: 600; max-width: 100%; }
+.wf-controls button[aria-pressed="true"] { border-color: var(--accent-border); background: var(--bg-row-active); }
+@container (max-width: 500px) {
+  .wf-property { padding-inline-start: 4px; }
+}

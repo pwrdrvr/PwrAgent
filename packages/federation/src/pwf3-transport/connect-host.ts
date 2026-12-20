@@ -66,10 +66,33 @@ export type ConnectHostOptions = {
     subscribe: (refresh: () => void) => () => void;
   };
   handle: Options["handle"];
+  dashboard?: boolean;
+  connected?: (session: Session) => void;
   closed?: (session: Session) => void;
   signal: AbortSignal;
   refreshMs?: number;
 };
+
+export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"], verifiedAccess = false): Options {
+  const profiles = new Map([[1, options.local ? 4 : 3], [2, 1]]);
+  const verifiedConnectIngress = verifiedAccess && !!options.local;
+  if (options.connected) profiles.set(13, verifiedConnectIngress && options.dashboard ? 3 : 1);
+  return {
+    identity: options.identity, role: Pwf3PeerRole.owner, features: 0x120n, profiles, scopes: options.local ? 7n : 3n,
+    supportsNative: method => method === "collection.read" || method === "thread.history"
+      || method === "events.subscribe" || method === "thread.subscribe"
+      || (!!options.local && (method === "command.dispatch" || method === "command.receipt")),
+    pins, ready: options.connected, verifiedConnectIngress,
+    observePairing: options.local?.observe,
+    now: () => performance.now(),
+    async handle(frame, abort, active) {
+      active.refresh();
+      abort.throwIfAborted();
+      if (frame.route || !(frame.lane === 3 || (frame.lane === 2 && frame.frameType === 1))) return active.close();
+      await options.handle(frame, abort, active);
+    },
+  };
+}
 
 type Access = {
   hostname: string;
@@ -79,7 +102,7 @@ type Access = {
 // Only the isolated workerd fixture uses the dedicated loopback server.
 // The installed phone shares the gateway path with a separate Access-protected host.
 export function createConnectRoute(options: ConnectHostOptions, access?: Access) {
-  const { signal, identity, origin, handle } = options;
+  const { signal, origin } = options;
   signal.throwIfAborted();
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 65559, perMessageDeflate: false });
   const sessions = new Set<Session>();
@@ -136,21 +159,9 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
       if (stopped || signal.aborted || (!pins().length && !options.local?.pairing()) || sessions.size >= 16 || socket.destroyed) return socket.destroy();
       socket.setTimeout(0);
       sockets.handleUpgrade(request, socket, head, ws => {
-        const session = bindSocket(ws, {
-          identity, role: Pwf3PeerRole.owner, features: 0x120n, profiles: new Map([[1, 2], [2, 1]]), scopes: options.local ? 7n : 3n,
-          supportsNative: method => method === "collection.read" || method === "thread.history"
-            || method === "events.subscribe" || method === "thread.subscribe"
-            || (!!options.local && (method === "command.dispatch" || method === "command.receipt")),
-          pins,
-          observePairing: options.local?.observe,
-          now: () => performance.now(),
-          async handle(frame, abort, active) {
-            active.refresh();
-            abort.throwIfAborted();
-            if (frame.route || !(frame.lane === 3 || (frame.lane === 2 && frame.frameType === 1))) return active.close();
-            await handle(frame, abort, active);
-          },
-        });
+        // Set this only after Access verification. Private circuits also
+        // use phoneOptions and must never inherit the gateway ingress.
+        const session = bindSocket(ws, phoneOptions(options, pins, !!access));
         sessions.add(session);
         ws.once("close", () => {
           sessions.delete(session);

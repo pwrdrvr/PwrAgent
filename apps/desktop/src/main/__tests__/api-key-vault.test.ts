@@ -9,6 +9,9 @@ import {
   computeApiKeySha256Prefix,
   deriveApiKeyFingerprint,
 } from "@pwragent/shared/api-keys";
+import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
+import { factorySettingsRevision } from "../settings/factory-project-automation";
+import { applyDesktopSettingsPatch } from "../settings/desktop-config";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 import { verifyApiKey } from "../settings/api-key-verifier";
@@ -54,6 +57,73 @@ function createHarness(options: {
   });
   return { root, configPath, secretStore, service };
 }
+
+describe("Factory model plan account identity", () => {
+  it.each([false, true])("only verifies a default-enabled named OpenAI account when it is effective (override=%s)", async (override) => {
+    const { service, secretStore } = createHarness({
+      env: override ? { PWRAGENT_OPENAI_DECISIONS_API_KEY: "fixture-override" } : {},
+    });
+    const created = await service.createApiKey({
+      provider: "openai", name: "Fixture", value: "sk-proj-fixture00001111", allowedFeatures: ["openai_decisions"],
+      bindFeatures: [{ feature: "openai_decisions", force: true }],
+    });
+    const reads = vi.spyOn(secretStore, "getSecret");
+    const syncReads = vi.spyOn(secretStore, "getSecretSync");
+    const bindings = await service.readFactoryDecisionBindings();
+    expect(reads).not.toHaveBeenCalled();
+    expect(syncReads).not.toHaveBeenCalled();
+    expect(bindings.openai?.model).toBe(override ? undefined : OPENAI_DECISIONS_MODEL);
+    await service.writeConfigPatchTargeted({ models: { openaiDecisions: { enabled: false, apiKeyId: created.key!.id } } });
+    expect((await service.readFactoryDecisionBindings()).openai).toBeUndefined();
+  });
+
+  it("withholds Jev attestation on legacy fallback even with a retained named config row", async () => {
+    const { service, secretStore } = createHarness();
+    const created = await service.createApiKey({
+      provider: "typesafe", name: "Fixture", value: "jev-fixture00001111", allowedFeatures: ["decision_jev"],
+      bindFeatures: [{ feature: "decision_jev", force: true }],
+    });
+    expect((await service.readFactoryDecisionBindings()).jev).toBeDefined();
+    await secretStore.setSecret("typesafeJevApiKey", "legacy-fixture");
+    await secretStore.deleteSecret(apiKeySecretName(created.key!.id));
+    expect((await service.readFactoryDecisionBindings()).jev).toBeUndefined();
+  });
+
+  it("rejects a vanished binding in the same disk snapshot used by the settings writer", () => {
+    const { configPath } = createHarness({ initialToml: "# No named decision binding\n" });
+    const projectKey = "directory:/fixture";
+    const guard = { expectedFactoryRevision: factorySettingsRevision({}, projectKey),
+      operatorTracking: true, expectedDecisionRevision: "previous" };
+    expect(() => applyDesktopSettingsPatch(configPath, { factory: { projectWorkflow: {
+      projectKey, assignment: { workflowId: "pr-late", attestedPlanDigest: "a".repeat(64) },
+    } } }, { guard })).toThrow(/decision account changed/i);
+    expect(fs.readFileSync(configPath, "utf8")).toBe("# No named decision binding\n");
+  });
+
+  it("rejects an operator attestation if another instance changes the named account before save", async () => {
+    const { service, configPath } = createHarness();
+    const created = await service.createApiKey({
+      provider: "openai", name: "Fixture", value: "sk-proj-fixture00002222", allowedFeatures: ["openai_decisions"],
+      bindFeatures: [{ feature: "openai_decisions", force: true }],
+    });
+    const projectKey = "directory:/fixture";
+    const revision = (await service.readFactoryDecisionBindings()).openai!.accountRevision;
+    const raw = fs.readFileSync(configPath, "utf8");
+    const changed = raw.replaceAll(created.key!.updatedAt, "2026-10-02T03:04:05.000Z");
+    expect(changed).not.toBe(raw);
+    fs.writeFileSync(configPath, changed);
+    const save = () => service.saveFactoryProjectSetup({
+      projectKey, assignment: { workflowId: "pr-late", attestedPlanDigest: "a".repeat(64), automation: {
+        mode: "observe", paused: false, spendUsd: 5, excludedThreadRefs: [],
+        models: { decision: OPENAI_DECISIONS_MODEL }, mergeAuthority: "observe", repairAuthority: "ask",
+      } },
+    }, factorySettingsRevision({}, projectKey), true, revision);
+    await expect(save()).rejects.toThrow(/decision account changed/i);
+    expect(fs.readFileSync(configPath, "utf8")).toBe(changed);
+    fs.writeFileSync(configPath, raw);
+    expect((await save()).assignments[projectKey]?.attestedPlanDigest).toBe("a".repeat(64));
+  });
+});
 
 describe("API key vault (PWR-252)", () => {
   it("pure-JS computeApiKeySha256Prefix matches Node crypto SHA-256", () => {

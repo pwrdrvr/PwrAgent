@@ -90,6 +90,8 @@ type PrRollupChipProps = {
   onDetachAll?: (prs: readonly PrSummary[]) => void;
   /** The thread branch's base drift, for the PR on that branch. */
   branchDrift?: PrBranchDrift;
+  /** PR status key to measured drift for every attached PR in the list. */
+  branchDrifts?: ReadonlyMap<string, PrBranchDrift>;
   /** The thread's active PR watches; a CI watch draws the eye. */
   prWatches?: ThreadPrWatches;
   /**
@@ -133,6 +135,10 @@ type OpenMode = "hover" | "pinned";
  * showing over it, and the pointer keeps it while heading for it.
  */
 export const PrRollupChip = memo(function PrRollupChip(props: PrRollupChipProps) {
+  const driftFor = (pr: PrSummary): PrBranchDrift | undefined => {
+    const key = buildPullRequestStatusKey(pr);
+    return props.branchDrifts?.get(key) ?? (props.branchDrift?.prKey === key ? props.branchDrift : undefined);
+  };
   if (props.variant === "overflow") {
     return props.prs.length > 1 ? <MultiPrRollupChip {...props} /> : null;
   }
@@ -148,7 +154,7 @@ export const PrRollupChip = memo(function PrRollupChip(props: PrRollupChipProps)
           pr={pr}
           showRepoPrefix={props.repoPrefixedUrls.split("\n").includes(pr.url)}
           stackThread={props.stackThread}
-          branchDrift={props.branchDrift?.prKey === buildPullRequestStatusKey(pr) ? props.branchDrift : undefined}
+          branchDrift={driftFor(pr)}
           watch={resolvePrChipWatch(props.prWatches, pr, props.autoFixRepository)}
           onOpen={props.onOpen}
           onOpenContextMenu={props.onOpenContextMenu}
@@ -286,12 +292,16 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     resolvePrChipWatch(props.prWatches, pr, props.autoFixRepository);
   const watchStopHint = Boolean(props.onOpenContextMenu);
   const waitingForCi = chipRollup?.ordered.some((pr) => watchFor(pr)?.ci);
-  const { branchDrift, prWatches, autoFixRepository, merge, onDetach, stackThread } = props;
+  const { branchDrift, branchDrifts, prWatches, autoFixRepository, merge, onDetach, stackThread } = props;
+  const driftFor = useCallback((pr: PrSummary): PrBranchDrift | undefined => {
+    const key = buildPullRequestStatusKey(pr);
+    return branchDrifts?.get(key) ?? (branchDrift?.prKey === key ? branchDrift : undefined);
+  }, [branchDrifts, branchDrift]);
   const renderCard = useCallback((pr: PrSummary, card: PopoverRowCardControls) => (
     <>
       <PrStatusCard
         pr={pr}
-        branchDrift={branchDrift?.prKey === buildPullRequestStatusKey(pr) ? branchDrift : undefined}
+        branchDrift={driftFor(pr)}
         watch={resolvePrChipWatch(prWatches, pr, autoFixRepository)}
         watchStopHint={watchStopHint}
         stack={stackThread && stackMembershipForPr(stackThread, pr)}
@@ -310,7 +320,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
         onLayoutChange={card.relayout}
       />
     </>
-  ), [branchDrift, prWatches, autoFixRepository, watchStopHint, merge, onDetach, dismissImmediately, stackThread]);
+  ), [driftFor, prWatches, autoFixRepository, watchStopHint, merge, onDetach, dismissImmediately, stackThread]);
   const rowCard = usePopoverRowCard({
     popoverRef,
     livePrs: ordered,
@@ -687,8 +697,8 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
       || props.needsRepoPrefix?.(pr, listPrs) === true;
     const label = prNumberLabel(pr, showRowRepoPrefix);
     const lifecycle = resolveLifecycleState(pr);
-    const behind = lifecycle !== "merged" && props.branchDrift?.prKey === buildPullRequestStatusKey(pr)
-      ? prBranchBehindLabel(props.branchDrift)
+    const behind = lifecycle !== "merged"
+      ? prBranchBehindLabel(driftFor(pr))
       : undefined;
     const isHeld = lifecycle !== "merged" && held && held.has(pr.url);
     const status = isHeld && !member?.heldBy ? "Held by a lower stack layer" : behind

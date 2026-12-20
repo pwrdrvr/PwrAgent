@@ -48,18 +48,21 @@ const foreign: NavigationThreadSummary = {
 const empty = { replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } } };
 
 async function fixture(read: ConstructorParameters<typeof ConnectReads>[0]["read"],
-  delivery?: ConstructorParameters<typeof ConnectReads>[0]["replies"], send = false) {
+  delivery?: ConstructorParameters<typeof ConnectReads>[0]["replies"], send = false, navigation = 2,
+  verify?: ConstructorParameters<typeof ConnectReads>[0]["verify"],
+  canonicalReview: ConstructorParameters<typeof ConnectReads>[0]["canonicalReview"] = async pr => pr) {
   const lifetime = new AbortController();
   let index = createNavigationQuerySnapshot({
     directories: [], threads: [{ ...local, linkedDirectories: [] }, foreign],
   });
   let granted = true;
-  const handler = new ConnectReads({ index: async () => index, read, replies: delivery });
+  let name = "Studio";
+  const handler = new ConnectReads({ verify, canonicalReview, ownerName: () => name, index: async () => index, read, replies: delivery });
   let refresh = () => {};
   const port = await startConnectHost({
     identity: owner, origin: "https://connect.example", signal: lifetime.signal,
     grants: async () => granted ? [{ key, until: Date.now() + 120000 }] : [],
-    local: delivery ? {
+    local: delivery || verify ? {
       pins: () => granted ? [{ ...viewer, scopes: send ? 7n : 3n }] : [],
       pairing: () => false, observe: () => {},
       subscribe: callback => { refresh = callback; return () => {}; },
@@ -71,12 +74,13 @@ async function fixture(read: ConstructorParameters<typeof ConnectReads>[0]["read
   const dialOptions = {
     identity: viewer, endpoint: "ws://127.0.0.1:" + port, securePairing: false,
     pin, pins: () => [pin], subscribePins: () => () => {}, now: () => performance.now(),
-    role: Pwf3PeerRole.client, features: 0x120n, profiles: new Map([[1, 2], [2, 1]]), scopes: 8191n,
+    role: Pwf3PeerRole.client, features: 0x120n, profiles: new Map([[1, navigation], [2, 1]]), scopes: 8191n,
     handle: async (frame: Pwf3Frame) => { replies.get(frame.streamId)?.(frame); },
   };
   const peer = await dial(dialOptions, lifetime.signal);
   if (!peer) throw new Error("PWF3 required");
   return {
+    rename: (value: string) => { name = value; },
     close: () => lifetime.abort(),
     revoke: () => { granted = false; refresh(); },
     remove: () => { index = { directories: [], threads: [] }; },
@@ -421,6 +425,109 @@ it("keeps the entire local inventory readable at UTF-16 presentation boundaries"
   } finally { f.close(); }
 });
 
+it("checks just the selected attached MR and binds its observation to the exact read", async () => {
+  const pr = local.prs![0]!;
+  const verify = vi.fn(async () => ({ pr: { ...pr, lifecycleState: "merged" as const }, fetchedAt: 123456789 }));
+  const f = await fixture(async () => empty, undefined, false, 4, verify);
+  const request = (number: number) => tuple(Id.THREAD_LIST,
+    tuple("exact", "summary", target, tuple(pr.provider, pr.org, pr.repo, number)), undefined, 1);
+  try {
+    await f.call("collection.read", inventory);
+    expect(verify).not.toHaveBeenCalled();
+    const result = await f.call("collection.read", request(42));
+    expect(result.frameType).toBe(2);
+    const page = record(body(result.payload).get(1));
+    expect(page.get(10)).toEqual(tuple(123456789));
+    expect(page.get(6)).toMatchObject([expect.any(Map)]);
+    const rows = page.get(6);
+    if (!Array.isArray(rows)) throw Error("no rows");
+    const links = record(rows[0]).get(21);
+    if (!Array.isArray(links)) throw Error("no reviews");
+    expect(record(links[0]).get(7)).toBe("merged");
+    expect(code(await f.call("collection.read", request(43)))).toBe(E.ERR_SCOPE_DENIED);
+    expect(verify).toHaveBeenCalledTimes(1);
+  } finally { f.close(); }
+});
+
+it.each(["merge", "push", "failure"])("never dates a stale provider result after a registry %s on an unchanged overlay", async event => {
+  const initial = { ...local.prs![0]!, headSha: "before", checksAllSkipped: undefined };
+  let status = initial;
+  const verify = vi.fn(async () => {
+    status = event === "merge" ? { ...initial, lifecycleState: "merged" }
+      : event === "push" ? { ...initial, headSha: "after" } : { ...initial, checkState: "failing" };
+    return { pr: initial, fetchedAt: 123 };
+  });
+  const canonical = vi.fn(async () => status);
+  const f = await fixture(async () => empty, undefined, false, 4, verify, canonical);
+  const request = tuple(Id.THREAD_LIST,
+    tuple("exact", "summary", target, tuple(initial.provider, initial.org, initial.repo, initial.number)), undefined, 1);
+  try {
+    await f.call("collection.read", inventory);
+    expect(canonical).not.toHaveBeenCalled();
+    const page = record(body((await f.call("collection.read", request)).payload).get(1));
+    expect(page.has(10)).toBe(false);
+    const rows = page.get(6);
+    if (!Array.isArray(rows)) throw Error("no rows");
+    const links = record(rows[0]).get(21);
+    if (!Array.isArray(links)) throw Error("no reviews");
+    const link = record(links[0]);
+    expect(link.get(7)).toBe(event === "merge" ? "merged" : "open");
+    expect(link.get(12)).toBe(status.headSha);
+    expect(link.get(6)).toBe(event === "failure" ? "failing" : "passing");
+    expect(verify).toHaveBeenCalledWith(expect.anything(), initial, expect.anything());
+    expect(canonical).toHaveBeenCalledTimes(2);
+  } finally { f.close(); }
+});
+
+it("shares overlapping lookups but rechecks attachment before releasing either response", async () => {
+  const pr = local.prs![0]!;
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const verify = vi.fn(async () => {
+    started.resolve();
+    await gate.promise;
+    return { pr, fetchedAt: 123 };
+  });
+  const f = await fixture(async () => empty, undefined, false, 4, verify);
+  const request = tuple(Id.THREAD_LIST,
+    tuple("exact", "summary", target, tuple(pr.provider, pr.org, pr.repo, pr.number)), undefined, 1);
+  try {
+    const first = f.call("collection.read", request);
+    await started.promise;
+    const second = f.call("collection.read", request);
+    // A later reply on the same session witnesses admission of both requests.
+    await f.call("collection.read", inventory);
+    f.remove();
+    gate.resolve();
+    expect([code(await first), code(await second)]).toEqual([E.ERR_SCOPE_DENIED, E.ERR_SCOPE_DENIED]);
+    expect(verify).toHaveBeenCalledTimes(1);
+  } finally { gate.resolve(); f.close(); }
+});
+
+it.each([2, 3])("binds owner renames to the negotiated inventory without rescanning rows (v%i)", async navigation => {
+  const f = await fixture(async () => empty, undefined, false, navigation);
+  try {
+    let reads = 0;
+    const page = async () => record(body((await f.call("collection.read", inventory)).payload).get(1));
+    for (const count of [16, 32, 64]) {
+      f.replace({ threads: Array.from({ length: count }, (_, i) =>
+        ({ ...local, id: String(i), get title() { reads++; return "Work"; } })) });
+      reads = 0;
+      const versions = new Set<string>();
+      for (const name of ["Studio", "Home", "Studio"]) {
+        f.rename(name);
+        const result = await page();
+        expect(result.get(10)).toEqual(navigation === 3 ? tuple("complete", name) : tuple("complete"));
+        versions.add(String(result.get(2)));
+      }
+      expect(versions.size).toBe(navigation === 3 ? 2 : 1);
+      expect(reads).toBe(count);
+    }
+    f.replace({ threads: [] });
+    expect((await page()).get(10)).toEqual(navigation === 3 ? tuple("complete", "Studio") : tuple("complete"));
+  } finally { f.close(); }
+});
+
 it("publishes coverage changes on empty pages and binds them to the revision", async () => {
   const f = await fixture(async () => empty);
   try {
@@ -490,4 +597,22 @@ it("keeps the last delivered history anchor when a multi-message page exceeds th
     expect(record(body(retry.payload).get(1)).get(2)).toBe("older-0");
     expect(code(await f.call("thread.history", tuple(target, 1, anchor)))).toBe(E.ERR_CURSOR_EXPIRED);
   } finally { f.close(); }
+});
+
+it("ranks every local row by activity before paging without importing a federated copy", async () => {
+  const f = await fixture(async () => empty);
+  try {
+    const threads = Array.from({ length: 55 }, (_, i) => ({
+      ...local, id: "t" + i, updatedAt: i + 1, inbox: { ...local.inbox, inInbox: i < 5 },
+      linkedDirectories: [],
+    }));
+    f.replace({ threads: [{ ...foreign, updatedAt: 90 }, ...threads] });
+    const page = record(body((await f.call("collection.read", inventory)).payload).get(1));
+    const rows = page.get(6);
+    if (!Array.isArray(rows)) throw new Error("Missing inventory");
+    expect(rows.map(row => record(row).get(1))).toEqual(threads.slice(5).reverse().map(t => t.id));
+    expect(page.has(7)).toBe(true);
+  } finally {
+    f.close();
+  }
 });

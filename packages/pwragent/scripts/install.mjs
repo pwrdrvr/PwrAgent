@@ -16,6 +16,13 @@ if (workerData?.kind === "pwragent-native-helper") {
   mkdirSync(helperDirectory, { recursive: true });
   buildMcpIpcRelay({ outputRoot: root, packaged: true, reuse: true,
     destination: path.join(helperDirectory, "mcp-ipc-relay") });
+  const { buildMcpStdioRelay } = await import("./build-mcp-stdio-relay.mjs");
+  try {
+    buildMcpStdioRelay({ outputRoot: root, packaged: true,
+      destination: path.join(root, "resources/mcp-stdio-relay/pwragent-mcp-stdio-relay") });
+  } catch (error) {
+    console.warn(`Optional native MCP stdio relay could not be built: ${error.message}`);
+  }
 } else {
   const { stageRuntime } = await import("./stage-runtime.mjs");
   // Both preparations use synchronous native probes. A worker lets the helper

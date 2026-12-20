@@ -1280,3 +1280,62 @@ it("forwards expectedHeadSha, commitTitle, and commitMessage to gh pr merge and 
     ["pr", "merge", url, "--rebase", "--match-head-commit", sha],
   ]);
 });
+
+it("does not dispatch the SHA-guarded write after conditional authority is revoked", async () => {
+  const url = "https://github.com/fixture/merge/pull/42";
+  const sha = "a".repeat(40);
+  const recorded: string[][] = [];
+  const client = new GithubPrFetcher({
+    discoverGhCommands: async () => ({ selectedCommand: "/fixture/gh" }) as never,
+    runGhCommand: async (_command, args) => {
+      if (args[0] === "api") return { stdout: JSON.stringify({ data: { repository: { pullRequest: {
+        id: "fixture", state: "OPEN", headRefOid: sha, baseRefName: "main", isMergeQueueEnabled: false,
+        commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+      } } } }) };
+      recorded.push(args);
+      return { stdout: "" };
+    },
+  });
+  const params = { pullRequest: url, method: "squash" as const, expectedHeadSha: sha };
+  await expect(client.mergePullRequest({
+    ...params,
+    beforeConditionalMerge: async () => { throw new Error("revoked"); },
+  })).rejects.toThrow("revoked");
+  expect(recorded).toEqual([]);
+  await client.mergePullRequest({ ...params, beforeConditionalMerge: async (target) => { expect(target).toBe(url); } });
+  expect(recorded).toEqual([["pr", "merge", url, "--squash", "--match-head-commit", sha]]);
+});
+
+it.each(["pending", "pending-direct", "missing", "enabled"])("checks the cold queue before a conditional merge (%s)", async (mode) => {
+  const sha = "a".repeat(40);
+  const calls: string[] = [];
+  const client = new GithubPrFetcher({
+    discoverGhCommands: async () => ({ selectedCommand: "/fixture/gh" }) as never,
+    runGhCommand: async (_command, args) => {
+      calls.push(args.join(" "));
+      if (args.some((arg) => arg.includes("enqueuePullRequest"))) {
+        return { stdout: JSON.stringify({ data: { enqueuePullRequest: {
+          mergeQueueEntry: { state: "QUEUED", enqueuedAt: "2026-01-01T00:00:00Z" },
+        } } }) };
+      }
+      return { stdout: JSON.stringify({ data: { repository: { pullRequest: {
+        id: "fixture", state: "OPEN", headRefOid: sha, baseRefName: "main",
+        isMergeQueueEnabled: mode === "missing" ? undefined : mode !== "pending-direct",
+        commits: { nodes: [{ commit: { statusCheckRollup: { state: mode.startsWith("pending") ? "PENDING" : "SUCCESS" } } }] },
+      } } } }) };
+    },
+  });
+  const result = client.mergePullRequest({
+    pullRequest: "https://github.com/fixture/cold-queue/pull/42", method: "squash",
+    expectedHeadSha: sha, beforeConditionalMerge: async () => {},
+  });
+  if (mode === "enabled") {
+    await expect(result).resolves.toMatchObject({ queued: true });
+    expect(calls[1]).toContain("enqueuePullRequest");
+    expect(calls[1]).toContain(sha);
+  } else {
+    await expect(result).rejects.toThrow();
+    expect(calls).toHaveLength(1);
+  }
+  expect(calls.join(" ")).not.toMatch(/pr merge|enablePullRequestAutoMerge/);
+});

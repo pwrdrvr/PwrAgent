@@ -418,6 +418,7 @@ const THREAD_READ_REQUEST_SCHEMA_ARBITRARY: SchemaArbitrary<FederationThreadRead
     limit: fc.integer({ min: 1, max: 200 }),
   }),
   countsAsActivity: fc.boolean(),
+  allowProviderWake: fc.boolean(),
   readReason: fc.constantFrom("thread-view" as const, "star-map-card" as const),
   knownRevision: arbSafeSegment,
   knownPrefixes: fc.array(

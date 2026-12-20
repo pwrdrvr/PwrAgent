@@ -1,7 +1,7 @@
 import { fields, type Machine } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 
-export type Computer = Machine & { device: string; team: string };
+export type Computer = Machine & { device: string; team: string; via?: string };
 export type Thread = { id: string; backend: string; title: string };
 export type Review = {
   provider: string; org: string; repo: string; number: number; title: string;
@@ -12,6 +12,7 @@ export type Review = {
 
 export const groups = ["Needs you", "Running", "To review", "Other"] as const;
 export type Work = Thread & {
+  remote?: string;
   host: Computer; state: string; group: typeof groups[number]; unread: boolean;
   project: string; summary: string; updated: number; created: number;
   pinned: boolean; reviews: Review[]; omitted: number;
@@ -19,8 +20,10 @@ export type Work = Thread & {
 
 // Never use an id from a row as a routing authority. The pinned computer
 // that supplied this authenticated local inventory owns the route.
-export function route(host: Computer, thread: Thread) {
-  return JSON.stringify([host.id, thread.backend, thread.id]);
+export function route(host: Computer, thread: Thread & { remote?: string }) {
+  const key = [host.id, thread.backend, thread.id];
+  if (thread.remote) key.push(thread.remote);
+  return JSON.stringify(key);
 }
 
 type Value = Parameters<typeof fields>[0];

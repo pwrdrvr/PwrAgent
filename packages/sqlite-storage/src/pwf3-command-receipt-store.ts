@@ -19,6 +19,12 @@ type Row = {
 function metadata(receipt: Receipt) {
   const { value } = commandSchemas(receipt.tag).receipt.parse(receipt, "encode", []);
   if (hasTransientResult(value.tag)) delete value.result;
+  if ((value.tag === "thread.create" || value.tag === "thread.fork" || value.tag === "launchpad.materialize")
+    && value.result && "codexEnvironmentRuntime" in value.result) {
+    // Keep the live response intact. Setup and action output never belongs in the command log.
+    const { codexEnvironmentRuntime: _runtime, ...result } = value.result;
+    return { ...value, result };
+  }
   return value;
 }
 

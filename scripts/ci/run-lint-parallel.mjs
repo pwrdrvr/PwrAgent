@@ -205,7 +205,7 @@ const trackQuality = runSequence("static-and-types", [
   { label: "Release publication time budget and isolation", command: "node", args: ["scripts/check-release-publication-workflow.mjs"] },
   { label: "Oxlint", command: "pnpm", args: ["lint:oxlint"], env: { OXLINT_THREADS: "2" } },
   { label: "Typed lint", command: "pnpm", args: ["lint:oxlint:typed"], env: { OXLINT_THREADS: "2", GOMAXPROCS: "2" } },
-  { label: "Type check", command: "pnpm", args: ["typecheck", "--checkers", "2"], env: { GOMAXPROCS: "2" } },
+  { label: "Type check", command: "pnpm", args: ["typecheck", "--combined-tests", "--checkers", "2"], env: { GOMAXPROCS: "2" } },
 ]);
 
 const tracks = await Promise.all([trackDepcruise, trackBytecode, trackQuality]);

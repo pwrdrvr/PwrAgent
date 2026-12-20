@@ -22,6 +22,7 @@ import { FACTORY_WORK_ITEM_DAG_SCHEMA } from "./factory-work-item-dag-store";
 import { removeUsageActivityIndex } from "./usage-activity-index";
 import { hasSubthreadGroupIndexes, SUBTHREAD_GROUP_INDEXES } from "./subthread-group-sqlite";
 import { ensureSettledTrayDescendantsBackfilled } from "./settled-tray-backfill";
+import { ensureNavigationUnreadSchema } from "./navigation-unread-schema";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -2438,6 +2439,7 @@ export class StateDb {
         }).immediate();
       }
       ensureThreadUsageIndexCleanupV90(db);
+      if (tableExists(db, "meta")) ensureNavigationUnreadSchema(db);
       db.exec(TURN_ROUTING_SCHEMA);
       db.exec(OWNER_JOB_SCHEMA);
       // Converge a profile whose v79 or v80 came from another branch. On a
@@ -2504,17 +2506,8 @@ export class StateDb {
       applySchema();
     }
 
-    // Dev-only write accounting, attached only after schema setup so the
-    // report ranks steady-state writes. Creating a database still commits
-    // once, and an upgrade once per version, which on a suite that opens a
-    // temp db per test would otherwise skew the signal toward whichever file
-    // opened the most databases. Off unless
-    // PWRAGENT_DEV_SQLITE_WRITE_METRICS is set, and
-    // `rejectDevOnlyEnvVarsInProduction` clears that variable on packaged
-    // builds before anything reads it, so a shipped app never patches its db.
-    if (isSqliteWriteMetricsEnabled()) {
-      attachSqliteWriteMetrics({ db, dbPath });
-    }
+    // Runtime telemetry can be enabled after open. WAL sampling stays dev-only.
+    attachSqliteWriteMetrics({ db, dbPath, budgets: isSqliteWriteMetricsEnabled() });
     return new StateDb(db);
   }
 
@@ -3339,6 +3332,33 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
         log_json TEXT,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS factory_launch_days (
+        project TEXT NOT NULL,
+        day INTEGER NOT NULL,
+        micros INTEGER NOT NULL CHECK (micros >= 0),
+        PRIMARY KEY (project, day)
+      ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS factory_launch_threads (
+        project TEXT NOT NULL,
+        day INTEGER NOT NULL,
+        thread TEXT NOT NULL,
+        turns INTEGER NOT NULL,
+        decisions INTEGER NOT NULL,
+        PRIMARY KEY (project, day, thread)
+      ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS factory_launch_spend (
+        project TEXT NOT NULL,
+        claim TEXT NOT NULL,
+        plan TEXT NOT NULL,
+        thread TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        day INTEGER NOT NULL,
+        reserved INTEGER NOT NULL CHECK (reserved >= 0),
+        actual INTEGER CHECK (actual >= 0),
+        PRIMARY KEY (project, claim)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS factory_launch_overrun ON factory_launch_spend(project, plan)
+        WHERE actual > reserved;
       CREATE TABLE IF NOT EXISTS factory_thread_continuations (
         thread_key TEXT PRIMARY KEY,
         backend TEXT NOT NULL,

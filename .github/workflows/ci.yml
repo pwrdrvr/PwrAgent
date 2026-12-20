@@ -58,6 +58,7 @@ jobs:
       # `true` schedules Windows-native E2E coverage (Windows native paths,
       # ci:windows-e2e, or main pushes, scoped by Test plan unless full).
       windows_native: ${{ steps.classify.outputs.windows_native }}
+      relay_tests: ${{ steps.classify.outputs.relay_tests }}
       # `true` primes the dependency cache before fanout jobs start (lockfile or
       # manifest changes, or full_platforms). Otherwise warm-cache jobs start
       # without waiting on a lookup-only runner.
@@ -108,6 +109,7 @@ jobs:
               core.setOutput("full_platforms", "true");
               core.setOutput("macos_native", "true");
               core.setOutput("windows_native", "true");
+              core.setOutput("relay_tests", "true");
               core.setOutput("deps_changed", "true");
               core.setOutput("e2e_needs_plan", String(planTests));
               core.setOutput("main_push", "false");
@@ -138,6 +140,9 @@ jobs:
               "packages/federation/relay/viewer.ts",
               "packages/federation/src/connect.ts",
               "packages/federation/src/pwf3/cbor-values.ts",
+              "packages/federation/src/pwf3-transport/connect-channel.ts",
+              "packages/shared/src/contracts/durable-turn-requests.ts",
+              "packages/shared/src/contracts/forge-references.ts",
               "packages/shared/src/contracts/pwf3-navigation-fields.ts",
               "packages/shared/src/contracts/pwf3-registry.ts",
               "packages/shared/src/contracts/pwf3-schema.ts",
@@ -210,10 +215,14 @@ jobs:
               return true;
             };
 
+            const isRelayInput = (path) => path.startsWith("apps/desktop/native/mcp-stdio-relay/")
+              || path === "apps/desktop/scripts/build-mcp-stdio-relay.mjs"
+              || /(^|\/)(\.cargo\/config|rust-toolchain)/.test(path);
             if (context.eventName !== "pull_request") {
               const main = context.eventName === "push" && context.ref === "refs/heads/main";
               if (main) {
                 let depsChanged = true;
+                let relayTests = true;
                 let skipProduct = false;
                 let ios = true;
                 const before = context.payload.before;
@@ -230,6 +239,7 @@ jobs:
                       const paths = comparedFiles.flatMap(pathsOf);
                       ios = context.payload.forced !== false || paths.some(isIosInput);
                       depsChanged = paths.some(isDepsPath);
+                      relayTests = paths.some(isRelayInput);
                       const iosOnly = context.payload.forced === false && ios && !paths.some(needsWorkspace);
                       const releaseOnly = !context.payload.forced && comparedFiles.every((file) =>
                         file.status === "modified" && !file.previous_filename && isReleasePath(file.filename));
@@ -250,6 +260,7 @@ jobs:
                 core.setOutput("full_platforms", "false");
                 core.setOutput("macos_native", String(!skipProduct));
                 core.setOutput("windows_native", String(!skipProduct));
+                core.setOutput("relay_tests", String(!skipProduct && relayTests));
                 core.setOutput("deps_changed", String(!skipProduct && depsChanged));
                 core.setOutput("e2e_needs_plan", String(!skipProduct));
                 core.setOutput("main_push", "true");
@@ -320,6 +331,9 @@ jobs:
               || path.startsWith("apps/desktop/native/dock-tile-plugin/")
               || path.startsWith("apps/desktop/native/speech-transcriber/")
               || path.startsWith("apps/desktop/native/mcp-ipc-relay/")
+              || path.startsWith("apps/desktop/native/mcp-stdio-relay/")
+              || path === "apps/desktop/scripts/build-mcp-stdio-relay.mjs"
+              || path === "apps/desktop/scripts/mcp-stdio-relay-test-fixture.mjs"
               || path.startsWith("apps/desktop/build/")
               || path.startsWith("apps/desktop/scripts/macos-")
               || path.startsWith("apps/desktop/scripts/assemble-mac-")
@@ -388,6 +402,7 @@ jobs:
             core.setOutput("ios", String(ios));
             core.setOutput("plan_tests", String(!skipFullCi));
             core.setOutput("code_impacting", String(!skipFullCi));
+            core.setOutput("relay_tests", String(!skipFullCi && files.some(file => pathsOf(file).some(isRelayInput))));
             core.setOutput("docs_only", String(skipFullCi && !ios));
             await core.summary
               .addHeading("Changed-file classification")
@@ -747,6 +762,10 @@ jobs:
     # (~4m). See docs/linux-unit-sharding.md. Setup costs about 30s per lane.
     name: Test (lane ${{ matrix.lane }} of 6)
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     timeout-minutes: 20
     needs: [changes, install-deps, pr-test-impact-plan]
     # A pull request's test plan can narrow these lanes; see the
@@ -784,11 +803,17 @@ jobs:
           name: pr-test-impact-plan
           path: .local/ci/pr-test-impact
 
+      - name: Restore the Rust MCP test fixture
+        id: mcp-stdio
+        if: github.event_name == 'pull_request'
+        uses: ./.github/actions/restore-mcp-stdio-test-fixture
+
       - name: Test
         id: unit-tests
         continue-on-error: true
         timeout-minutes: 10
         env:
+          PWRAGENT_MCP_STDIO_TEST_ARTIFACT: ${{ steps.mcp-stdio.outputs.directory }}
           PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/unit-first.json
           # Keep the linked-input relay oracle's first-attempt phases with the retry reports.
           PWRAGENT_NATIVE_ORACLE_LINKED_INPUT_PROFILE: ${{ github.workspace }}/.local/ci/retry/native-relay-first.jsonl
@@ -808,6 +833,7 @@ jobs:
         id: unit-retry
         if: steps.unit-tests.outcome == 'failure'
         env:
+          PWRAGENT_MCP_STDIO_TEST_ARTIFACT: ${{ steps.mcp-stdio.outputs.directory }}
           # Keep the same accounting on the retry so a budget mismatch still fails.
           PWRAGENT_DEV_SQLITE_WRITE_METRICS: ${{ github.event_name == 'pull_request' && '1' || '' }}
           PWRAGENT_DEV_SQLITE_WRITE_METRICS_FILE: ${{ github.event_name == 'pull_request' && format('{0}/.local/ci/sqlite-writes/retry.jsonl', github.workspace) || '' }}
@@ -914,6 +940,22 @@ jobs:
         {"windows-main":${{ needs.windows-desktop-main.result == 'success' && (needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_windows_main_lanes || '[1,2,3,4]') || '[]' }},
          "windows-renderer":${{ needs.windows-renderer-packages.result == 'success' && (needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_windows_renderer_lanes || '[1,2]') || '[]' }}}
 
+  relay-tests:
+    name: MCP relay Rust tests (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.relay_tests == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-26, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --manifest-path apps/desktop/native/mcp-stdio-relay/Cargo.toml
+
   test-result:
     # Preserve the required `Test` status-check context while the work runs
     # as matrix lanes. `always()` is required so a failed lane reaches this
@@ -923,7 +965,7 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     needs: [changes, pr-test-impact-plan, test, renderer-layout, ios, test-macos, windows-desktop-main,
-            windows-renderer-packages, replay-linux, replay-macos, replay-windows]
+            windows-renderer-packages, replay-linux, replay-macos, replay-windows, relay-tests]
     if: >-
       always() &&
       (needs.changes.outputs.code_impacting == 'true' || needs.changes.outputs.ios == 'true')
@@ -932,6 +974,8 @@ jobs:
       - name: Require every selected iPhone, renderer layout and unit check
         env:
           IOS_REQUIRED: ${{ needs.changes.outputs.ios }}
+          RELAY_REQUIRED: ${{ needs.changes.outputs.relay_tests }}
+          RELAY_RESULT: ${{ needs.relay-tests.result }}
           IOS_RESULT: ${{ needs.ios.result }}
           WORKSPACE_REQUIRED: ${{ needs.changes.outputs.code_impacting }}
           LAYOUT_RESULT: ${{ needs.renderer-layout.result }}
@@ -950,6 +994,10 @@ jobs:
           WINDOWS_REPLAY: ${{ needs.replay-windows.result }}
         run: |
           set -euo pipefail
+          if [[ "$RELAY_REQUIRED" == "true" && "$RELAY_RESULT" != "success" ]]; then
+            echo "::error::Native MCP relay tests did not succeed ($RELAY_RESULT)."
+            exit 1
+          fi
           if [[ "$IOS_REQUIRED" == "true" && "$IOS_RESULT" != "success" ]]; then
             echo "::error::iPhone build and client tests did not succeed ($IOS_RESULT)."
             exit 1
@@ -1825,6 +1873,10 @@ jobs:
   test-macos:
     name: macOS unit tests (lane ${{ matrix.lane }} of 6)
     runs-on: macos-26
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     needs: [changes, pr-test-impact-plan]
     # Exercise the release unit-test platform before a tag is cut. Pull
     # requests and main pushes scope to Darwin-native unit tests unless
@@ -1892,10 +1944,18 @@ jobs:
               workers: os.availableParallelism(), release: os.release(), node: process.version }));
           '
 
+      - name: Restore the Rust MCP test fixture
+        id: mcp-stdio
+        if: github.event_name == 'pull_request'
+        uses: ./.github/actions/restore-mcp-stdio-test-fixture
+        env:
+          DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
+
       - name: Test (unit)
         id: unit-tests
         continue-on-error: true
         env:
+          PWRAGENT_MCP_STDIO_TEST_ARTIFACT: ${{ steps.mcp-stdio.outputs.directory }}
           # Require the icon compile check wherever Vitest assigns its suite.
           DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
           PWRAGENT_REQUIRE_ACTOOL: "1"
@@ -1920,6 +1980,7 @@ jobs:
         id: unit-retry
         if: steps.unit-tests.outcome == 'failure'
         env:
+          PWRAGENT_MCP_STDIO_TEST_ARTIFACT: ${{ steps.mcp-stdio.outputs.directory }}
           DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
           PWRAGENT_REQUIRE_ACTOOL: "1"
           PWRAGENT_GIT_BUNDLE_HANDOFF_TRACE_DIR: ${{ github.workspace }}/.local/ci/git-bundle-handoff/retry

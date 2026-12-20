@@ -17,9 +17,19 @@ const lanes = {
   5: [262144, Pwf3FrameType.BulkBlob],
 } as const satisfies Record<Pwf3Lane, [number, Record<string, number>]>;
 
-interface Options {
+export const PWF3_ZSTD_MIN_PAYLOAD_BYTES = 256;
+
+const compressibleLanes = new Set<Pwf3Lane>([
+  Pwf3Lane.InteractiveRpc,
+  Pwf3Lane.EventStream,
+  Pwf3Lane.BulkBlob,
+]);
+
+export interface Pwf3CodecOptions {
   preAuth?: boolean;
   zstd?: boolean;
+  /** Enable adaptive outbound ZSTD compression on eligible post-auth lanes. */
+  compress?: boolean;
 }
 
 interface Fields {
@@ -34,7 +44,7 @@ export interface Pwf3Frame extends Fields {
   payload: Uint8Array;
 }
 
-function limit(lane: Pwf3Lane, options: Options) {
+function limit(lane: Pwf3Lane, options: Pwf3CodecOptions) {
   return options.preAuth ? PWF3_PRE_AUTH_BYTES - PWF3_HEADER_BYTES : lanes[lane][0];
 }
 
@@ -42,15 +52,21 @@ function uint(n: number, max: number) {
   return Number.isInteger(n) && n >= 0 && n <= max;
 }
 
-function valid({ lane, flags, frameType, streamId }: Fields, options: Options) {
+function isHandshakeControl(lane: Pwf3Lane, frameType: number) {
+  const { HELLO, HELLO_ACK, SESSION_ROLE } = Pwf3FrameType.Control;
+  return lane === Pwf3Lane.Control
+    && (frameType === HELLO || frameType === HELLO_ACK || frameType === SESSION_ROLE);
+}
+
+function valid({ lane, flags, frameType, streamId }: Fields, options: Pwf3CodecOptions) {
   return uint(lane, 5) && lane > 0 && uint(flags, 7)
-    && (!(flags & Pwf3Flag.COMPRESSED_ZSTD) || options.zstd)
+    && (!(flags & Pwf3Flag.COMPRESSED_ZSTD) || (Boolean(options.zstd) && !options.preAuth && !isHandshakeControl(lane, frameType)))
     && Object.values<number>(lanes[lane][1]).includes(frameType)
     && uint(streamId, 0x7fffffff)
     && (lane === Pwf3Lane.Control || lane === Pwf3Lane.EventStream) === (streamId === 0);
 }
 
-function decodeHeader(bytes: Uint8Array, options: Options = {}): Pwf3IpcResult<Fields & { payloadLen: number }> {
+function decodeHeader(bytes: Uint8Array, options: Pwf3CodecOptions = {}): Pwf3IpcResult<Fields & { payloadLen: number }> {
   if (bytes.length < PWF3_HEADER_BYTES) return failure();
   const view = new DataView(bytes.buffer, bytes.byteOffset, PWF3_HEADER_BYTES);
   if (view.getUint32(0) !== PWF3_MAGIC) return failure();
@@ -85,7 +101,7 @@ function controlError(type: number, payload: Uint8Array) {
   }
 }
 
-function decode(bytes: Uint8Array, options: Options = {}): Pwf3IpcResult<Pwf3Frame> {
+function decode(bytes: Uint8Array, options: Pwf3CodecOptions = {}): Pwf3IpcResult<Pwf3Frame> {
   const header = decodeHeader(bytes, options);
   if (!header.ok) return header;
   const { payloadLen, ...fields } = header.value;
@@ -102,6 +118,7 @@ function decode(bytes: Uint8Array, options: Options = {}): Pwf3IpcResult<Pwf3Fra
     try {
       payload = zstdDecompressSync(payload.subarray(4), {
         maxOutputLength: Math.max(1, size),
+        rejectGarbageAfterEnd: true,
         params: { [constants.ZSTD_d_windowLogMax]: Math.ceil(Math.log2(ceiling)) },
       });
     } catch {
@@ -116,7 +133,7 @@ function decode(bytes: Uint8Array, options: Options = {}): Pwf3IpcResult<Pwf3Fra
   return { ok: true, value: { ...fields, ...route, payload } };
 }
 
-function encode(frame: Pwf3Frame, options: Options = {}): Pwf3IpcResult<Buffer> {
+function encode(frame: Pwf3Frame, options: Pwf3CodecOptions = {}): Pwf3IpcResult<Buffer> {
   const { lane, flags, frameType, streamId, route, payload } = frame;
   if (!valid(frame, options)) return failure();
   const routeLen = flags & Pwf3Flag.HAS_ROUTE_HOP ? 17 : 0;
@@ -126,13 +143,30 @@ function encode(frame: Pwf3Frame, options: Options = {}): Pwf3IpcResult<Buffer> 
   if (lane <= 3 && !isCanonicalCbor(payload)) return failure();
   const error = lane === 1 && controlError(frameType, payload);
   if (error) return failure(error);
-  const compressed = flags & Pwf3Flag.COMPRESSED_ZSTD;
-  const body = compressed ? zstdCompressSync(payload) : payload;
+  const windowLog = Math.ceil(Math.log2(ceiling));
+  let wireFlags = flags;
+  let body: Uint8Array = payload;
+  if (flags & Pwf3Flag.COMPRESSED_ZSTD) {
+    body = zstdCompressSync(payload, { params: { [constants.ZSTD_c_windowLog]: windowLog } });
+  } else if (
+    options.compress
+    && options.zstd
+    && !options.preAuth
+    && compressibleLanes.has(lane)
+    && payload.length >= PWF3_ZSTD_MIN_PAYLOAD_BYTES
+  ) {
+    const compressedBody = zstdCompressSync(payload, { params: { [constants.ZSTD_c_windowLog]: windowLog } });
+    if (compressedBody.length + 4 < payload.length && routeLen + 4 + compressedBody.length <= ceiling) {
+      wireFlags = flags | Pwf3Flag.COMPRESSED_ZSTD;
+      body = compressedBody;
+    }
+  }
+  const compressed = (wireFlags & Pwf3Flag.COMPRESSED_ZSTD) !== 0;
   const length = routeLen + (compressed ? 4 : 0) + body.length;
   if (length > ceiling) return failure(WireErrorCode.ERR_FRAME_TOO_LARGE);
   const value = Buffer.alloc(PWF3_HEADER_BYTES + length);
   value.writeUInt32BE(PWF3_MAGIC);
-  value.set([PWF3_VERSION, lane, flags, frameType], 4);
+  value.set([PWF3_VERSION, lane, wireFlags, frameType], 4);
   value.writeUInt32BE(streamId, 8);
   value.writeUInt32BE(length, 12);
   if (route) value.set(route, PWF3_HEADER_BYTES);

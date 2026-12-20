@@ -1,9 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { hostname } from "node:os";
 import type { Pin } from "@pwragent/federation/pwf3-crypto/index";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
-import { federationSocketPath } from "@pwragent/federation/pwf3-transport/connect-host";
+import { federationSocketPath, phoneOptions, type ConnectHostOptions } from "@pwragent/federation/pwf3-transport/connect-host";
 import type {
   CloudflareSetupRequest, CloudflareSetupStatus, ConnectGatewayReadiness,
 } from "@pwragent/shared/contracts/federation-cloudflare";
@@ -21,6 +20,7 @@ import {
 } from "./cloudflare-setup-storage";
 import { PhonePairing } from "./connect-pairing";
 import { connectCompatibilityDetail, connectGatewayReadiness, connectReadinessDetail } from "./connect-readiness";
+import type { ForgeObservation } from "../pr-status/forge-read-service";
 import { ConnectReads } from "./connect-reads";
 import { getDesktopFederationRuntime } from "./federation-runtime";
 import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
@@ -105,11 +105,14 @@ class ManagedConnect {
   private state: Status = { linked: false, state: "off" };
   private readonly pairing = new PhonePairing();
   private registration?: ConnectRegistration;
+  private routedInvite = false;
   private pins: Pin[] = [];
   private publicKey?: string;
   private refresh?: () => void;
   private controller?: AbortController;
   private active?: () => boolean;
+  private direct?: { active(): boolean; abort(): void };
+  private attach?: (target: Awaited<ReturnType<typeof protectedGateway>>) => void;
   private work = Promise.resolve();
   private retry?: NodeJS.Timeout;
   private failures = 0;
@@ -128,12 +131,16 @@ class ManagedConnect {
     const state: Status = observedAt === undefined ? this.state
       : { ...this.state, compatibility: { observedAt, detail: connectCompatibilityDetail } };
     if (!record) return state;
-    const status = { ...state, hostname: record.hostname, devices: record.devices };
+    const status = { ...state, hostname: record.hostname, devices: record.devices,
+      viaOnly: record.viaOnly, share: record.share && !!this.active?.() };
     const pending = this.pairing.current;
-    if (!pending || !this.publicKey || !record.gateway || !this.active?.()) return status;
+    if (pending && this.routedInvite && this.active?.()) {
+      return { ...status, invite: { ...pending, routed: true, url: "" } };
+    }
+    if (!pending || !this.publicKey || !record.gateway || !this.direct?.active()) return status;
     const params = new URLSearchParams({ id: record.host, host: record.hostname, key: this.publicKey,
       access: "oauth", team: record.gateway.team,
-      name: hostname().slice(0, 64), nonce: pending.nonce, expires: String(pending.expires) });
+      name: ownerName(), nonce: pending.nonce, expires: String(pending.expires) });
     return { ...status, invite: { ...pending, url: "pwragent-mobile://pair?" + params } };
   }
 
@@ -147,6 +154,7 @@ class ManagedConnect {
   cancel() { this.controller?.abort(); }
 
   private claim = () => {
+    if (this.held) return;
     if (!getRuntimeLeaseManager().acquire("federation", "connect").acquired) {
       throw new SetupFailure("Another instance is using Federation for this profile.");
     }
@@ -168,6 +176,8 @@ class ManagedConnect {
     this.pairing.cancel();
     this.refresh = undefined;
     this.active = undefined;
+    this.direct = undefined;
+    this.attach = undefined;
     this.publicKey = undefined;
     if (this.held) getRuntimeLeaseManager().release("federation", "connect");
     this.held = false;
@@ -186,20 +196,44 @@ class ManagedConnect {
   private async perform(request: Action) {
     if (this.stopped) return;
     const { action } = request;
-    if (action === "connect-dismiss") return this.pairing.cancel();
-    if (action === "connect-pair" || action === "connect-approve" || action === "connect-revoke") {
+    if (action === "connect-dismiss") {
+      this.pairing.cancel();
+      getDesktopFederationRuntime().connectBridge?.refresh();
+      return;
+    }
+    if (action === "connect-pair" || action === "connect-approve" || action === "connect-revoke"
+      || action === "connect-share" || action === "connect-forward" || action === "connect-route-pair") {
       const record = this.registration;
       if (!record || !this.active?.() || this.controller?.signal.aborted || !this.held
         || !getRuntimeLeaseManager().snapshot("federation").leaseHeld) throw new Error("Connect is offline.");
-      if (action === "connect-pair") {
-        if (this.state.state !== "online" || record.devices.length >= 16) throw new Error("Cannot add a phone.");
+      if (action === "connect-pair" || action === "connect-route-pair") {
+        const routed = action === "connect-route-pair";
+        if (record.devices.length >= 16 || (routed ? !record.share : !this.direct?.active())) {
+          throw new Error("Cannot add a phone.");
+        }
+        this.routedInvite = routed;
         this.pairing.begin();
+        getDesktopFederationRuntime().connectBridge?.refresh();
+        return;
+      }
+      if (action === "connect-share" || action === "connect-forward") {
+        if (typeof request.enabled !== "boolean" || (action === "connect-forward" && !record.gateway)) {
+          throw new Error("Invalid forwarding option");
+        }
+        const updated = action === "connect-share" ? { ...record, share: request.enabled }
+          : { ...record, devices: record.devices.map(device => device.key === request.key
+            ? { ...device, forward: request.enabled } : device) };
+        await saveConnectRegistration(updated);
+        this.setRegistration(updated);
+        if (!updated.share && this.routedInvite) this.pairing.cancel();
+        getDesktopFederationRuntime().connectBridge.refresh();
         return;
       }
       if (!("key" in request)) throw new Error("Device key required.");
       const devices = record.devices.filter(device => device.key !== request.key);
       if (action === "connect-approve") {
-        if (typeof request.send !== "boolean" || !this.pairing.consume(request.nonce, request.key)
+        if ((!this.routedInvite && !this.direct?.active()) || typeof request.send !== "boolean"
+          || !this.pairing.consume(request.nonce, request.key)
           || devices.length !== record.devices.length || devices.length >= 16) throw new Error("Pairing expired.");
         devices.push({ key: request.key, send: request.send });
       } else if (devices.length === record.devices.length) return;
@@ -208,19 +242,30 @@ class ManagedConnect {
       await saveConnectRegistration(updated);
       this.setRegistration(updated);
       this.refresh?.();
+      getDesktopFederationRuntime().connectBridge?.refresh();
       return;
     }
     if (action === "connect-status") return;
 
+    // Retrying the Access listener must not reset an independently pinned
+    // owner, its pending approval, or its active encrypted phone sessions.
+    const reuse = (action === "connect-retry" || action === "connect-gateway")
+      && this.registration?.share && this.active?.();
     let linked = this.state.linked;
-    this.stop();
-    const controller = this.controller = new AbortController();
-    const { signal } = controller;
+    if (reuse) {
+      clearTimeout(this.retry);
+      this.detach();
+    } else {
+      this.stop();
+      this.controller = new AbortController();
+    }
+    const { signal } = this.controller!;
+    let keepOwner = false;
     try {
-      let record = await loadConnectRegistration();
+      let record = reuse ? this.registration : await loadConnectRegistration();
       linked = !!record;
       signal.throwIfAborted();
-      if (!record && action !== "connect-gateway") {
+      if (!record && action !== "connect-gateway" && action !== "connect-owner") {
         this.state = { linked: false, state: "off" };
         return;
       }
@@ -229,7 +274,7 @@ class ManagedConnect {
         await saveConnectRegistration(undefined);
         this.stop();
         this.mismatches.clear();
-        this.state = { linked: false, state: "off", detail: record?.gateway
+        this.state = { linked: false, state: "off", detail: record?.gateway || record?.viaOnly
           ? "Phone access removed. Your gateway is unchanged."
           : "Remove the unused DNS record for " + record?.hostname + " and tunnel pwragent-" + record?.host + " in Cloudflare." };
         return;
@@ -240,7 +285,30 @@ class ManagedConnect {
         throw new SetupFailure("Connect requires secure storage. Use a signed PwrAgent build with OS credential storage enabled.");
       }
       this.state = { linked, state: "starting" };
-      const target = await protectedGateway(record, signal, this.claim);
+      if (action === "connect-owner" && !record) {
+        this.claim();
+        record = { host: randomUUID(), hostname: "", viaOnly: true, share: true,
+          privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem, devices: [] };
+        await saveConnectRegistration(record);
+        linked = true;
+      }
+      if (!reuse && (record?.share || record?.viaOnly)) {
+        this.claim();
+        signal.throwIfAborted();
+        this.setRegistration(record);
+        this.attach = this.start(record, signal);
+      }
+      if (record?.viaOnly && action !== "connect-gateway") {
+        this.state = { linked: true, state: "online" };
+        this.failures = 0;
+        return;
+      }
+      keepOwner = !!record?.share;
+      const target = await protectedGateway(record?.viaOnly ? undefined : record, signal, this.claim);
+      if (record?.viaOnly) {
+        record = { ...record, hostname: target.hostname, gateway: target.policy, viaOnly: false };
+        await saveConnectRegistration(record);
+      }
       if (!record) {
         record = { host: randomUUID(), hostname: target.hostname, gateway: target.policy,
           privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem, devices: [] };
@@ -250,12 +318,14 @@ class ManagedConnect {
       signal.throwIfAborted();
       if (!target.active()) throw new Error("Gateway changed");
       this.setRegistration(record);
-      this.start(record, target, signal);
+      this.attach ??= this.start(record, signal);
+      this.attach(target);
       this.state = { linked: true, state: "online" };
       this.failures = 0;
     } catch (error) {
       const cancelled = signal.aborted;
-      this.stop();
+      if (keepOwner && this.active?.()) this.detach();
+      else this.stop();
       if (cancelled && !linked) {
         this.state = { linked: false, state: "off" };
         return;
@@ -272,9 +342,47 @@ class ManagedConnect {
     }
   }
 
-  private start(record: ConnectRegistration, target: Awaited<ReturnType<typeof protectedGateway>>, signal: AbortSignal) {
+  private detach() {
+    this.direct?.abort();
+    this.direct = undefined;
+    if (!this.routedInvite) this.pairing.cancel();
+  }
+
+  private start(record: ConnectRegistration, signal: AbortSignal) {
     const registry = getDesktopBackendRegistry();
+    const runtime = getDesktopFederationRuntime();
+    let name = ownerName();
     const reads = new ConnectReads({
+      ownerName,
+      gateway: {
+        local: () => runtime.localFederationInstanceId(),
+        owners: phone => runtime.connectBridge.summaryOwners(phone),
+        retained: (device, grants, owners) => active()
+          && this.pins.some(pin => !pin.revoked && pin.id === device && (pin.scopes & grants) === grants)
+          && runtime.connectBridge.retainsSummaryOwners(owners),
+        setEventSubscriptions: (id, subscriptions) => runtime.setEventSubscriptions(id, subscriptions),
+      },
+      canonicalReview: async (pr, signal) => {
+        // The overlay owns membership. Consult the status registry without
+        // triggering checkout discovery or any additional forge work.
+        let inconclusive = false;
+        const [current] = await registry.canonicalizeNavigationPullRequests([pr], {
+          signal, onInconclusive: () => { inconclusive = true; },
+        }, false);
+        return inconclusive ? undefined : current;
+      },
+      verify: async (thread, pr, abort) => {
+        // The peer read handler enforces operator policy, linked repository
+        // scope, provider availability and the shared forge request budget.
+        const result = await registry.readForgeForPeer({
+          operation: "get_forge_status", backend: thread.source, threadId: thread.id,
+          args: { url: pr.url, refresh: true },
+        }, abort) as { source?: string; observations?: ForgeObservation[] };
+        abort.throwIfAborted();
+        if (result.source !== "provider" || result.observations?.length !== 1) return;
+        const observation = result.observations[0];
+        return observation && Number.isSafeInteger(observation.fetchedAt) && observation.fetchedAt > 0 ? observation : undefined;
+      },
       index: abort => loadLocalNavigationQueryIndex({ callerReason: "connect", reuseSettledLive: true, signal: abort }),
       read: request => registry.readThread(request),
       replies: {
@@ -286,8 +394,9 @@ class ManagedConnect {
     const identity = Pwf3IdentityKeyStore.fromPem(record.host, record.privateKeyPem);
     this.publicKey = Buffer.from(identity.key).toString("base64url");
     // A detached route must never consult the replacement gateway's grants.
-    const active = () => !signal.aborted && !!this.active?.();
-    const attached = target.gateway.attachPhone(record.hostname, {
+    const active = () => !signal.aborted && getRuntimeLeaseManager().snapshot("federation").leaseHeld;
+    this.active = active;
+    const options: ConnectHostOptions = {
       identity, origin: "null", signal,
       // Requests arrive only after the session role exchange, so the phone
       // making one is running a compatible build. It speaks for no other phone.
@@ -307,16 +416,56 @@ class ManagedConnect {
         }
       },
       local: {
-        pairing: () => active() && !!this.pairing.current,
-        observe: peer => { if (active()) this.pairing.observe(peer); },
+        pairing: () => active() && !this.routedInvite && !!this.pairing.current,
+        observe: peer => { if (active() && !this.routedInvite) this.pairing.observe(peer); },
         pins: () => active() ? this.pins : [],
         subscribe: refresh => {
           this.refresh = refresh;
           return () => { this.refresh = undefined; };
         },
       },
+    };
+    const bridge = runtime.connectBridge;
+    const stopPolicy = bridge?.onSummaryPolicyChanged(() => reads.refreshDashboard());
+    const stopRemote = runtime.onRemoteBackendEvent(event => {
+      const target = event.federationTarget;
+      if (target?.scope !== "remote") return;
+      const { method, params } = event.notification;
+      if (method === "federation/eventStream/changed" || method === "item/completed"
+        || navigationQueryEventRequiresRefresh(method, params)) reads.invalidateRemote(target.instanceId);
     });
-    this.active = () => attached() && target.active() && getRuntimeLeaseManager().snapshot("federation").leaseHeld;
+    const attach = (target: Awaited<ReturnType<typeof protectedGateway>>) => {
+      const ingress = new AbortController();
+      const lifetime = AbortSignal.any([signal, ingress.signal]);
+      const allowed = () => !lifetime.aborted && active() && target.active() && attached();
+      const attached = target.gateway.attachPhone(target.hostname, {
+        ...options, signal: lifetime, connected: bridge?.phone, dashboard: true,
+        local: {
+          ...options.local!,
+          pins: () => allowed() ? this.pins : [],
+          pairing: () => allowed() && !this.routedInvite && !!this.pairing.current,
+          observe: peer => { if (allowed() && !this.routedInvite) this.pairing.observe(peer); },
+        },
+      });
+      this.direct = { active: allowed, abort: () => ingress.abort() };
+    };
+    if (bridge) {
+      const owner = phoneOptions(options, options.local!.pins);
+      owner.ready = session => session.signal.addEventListener("abort", () => reads.closed(session), { once: true });
+      owner.observePairing = peer => {
+        if (active() && this.routedInvite && this.registration?.share) this.pairing.observe(peer, this.publicKey);
+      };
+      bridge.activate({
+        owner,
+        forward: peer => !!this.direct?.active() && !!this.registration?.devices.some(d => d.forward && peer === "device-" + d.key),
+        offer: () => {
+          if (!active() || !this.registration?.share || !this.publicKey) return;
+          const pending = this.routedInvite ? this.pairing.current : undefined;
+          return { id: record.host, key: this.publicKey, label: name, grant: 7,
+            ...pending ? { nonce: pending.nonce, expires: pending.expires } : {} };
+        },
+      }, signal);
+    }
     let pending: NodeJS.Timeout | undefined;
     const changed = new Set<string>();
     let all = false;
@@ -336,8 +485,25 @@ class ManagedConnect {
         all = false;
       }, 300);
     });
+    const stopLabels = runtime.onPeerLabelsChanged(() => {
+      const next = ownerName();
+      if (next === name) return;
+      name = next;
+      reads.invalidateOwnerName();
+      bridge?.refresh();
+    });
     const timer = setInterval(() => {
-      if (this.active?.()) return;
+      if (this.active?.()) {
+        if (this.direct && !this.direct.active()) {
+          this.detach();
+          void this.run({ action: "connect-retry" });
+        }
+        if (this.routedInvite && !this.pairing.current) {
+          this.routedInvite = false;
+          bridge?.refresh();
+        }
+        return;
+      }
       this.cancel();
       if (!getRuntimeLeaseManager().snapshot("federation").leaseHeld) {
         this.held = false;
@@ -346,10 +512,20 @@ class ManagedConnect {
     }, 2000);
     signal.addEventListener("abort", () => {
       unsubscribe();
+      stopRemote();
+      stopPolicy?.();
+      reads.dispose();
+      stopLabels();
       clearInterval(timer);
       clearTimeout(pending);
     }, { once: true });
+    return attach;
   }
+}
+
+function ownerName() {
+  const name = getDesktopFederationRuntime().localFederationDisplayName().trim();
+  return name && name.length <= 64 && !/[\p{Cc}\p{Cf}\uD800-\uDFFF]/u.test(name) ? name : "Computer";
 }
 
 let current: ManagedConnect | undefined;

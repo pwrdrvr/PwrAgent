@@ -246,7 +246,7 @@ import {
 import { ArchiveGroupConfirmation, useArchiveGroupConfirmation } from "./features/navigation/ArchiveGroupConfirmation";
 import { detachedRestoreNotice, detachedRestoreNotices } from "./features/workspace-recovery/detached-restore-notice";
 import { usePwrAgentProfiles } from "./lib/usePwrAgentProfiles";
-import { WorkflowNavigation } from "./features/workflows/workflow-navigation";
+import { WorkflowNavigation, type WorkflowDestination, type WorkflowSetupTarget } from "./features/workflows/workflow-navigation";
 import { PullRequestMergeProvider } from "./features/pr-status/pull-request-merge-context";
 import { usePullRequestRefresh } from "./features/pr-status/usePullRequestRefresh";
 import { useThreadGitWorkingStateRefresh } from "./features/navigation/useThreadGitWorkingStateRefresh";
@@ -382,6 +382,7 @@ import {
   useOperatorFocusPublisher,
 } from "./features/native-voice/DirectorVoice";
 import { useMainWindowDirectorVoice } from "./features/native-voice/useMainWindowDirectorVoice";
+import { ScriptWorkbenchHost } from "./features/scripts/ScriptWorkbenchHost";
 import { AutomationsScreen } from "./features/automations/AutomationsScreen";
 import { useAutomationSchedulingStatus } from "./features/automations/useAutomationSchedulingStatus";
 import {
@@ -628,7 +629,8 @@ function DesktopAppShell(props: {
     turnId?: string;
   }>();
   const [messageLinkRequest, setMessageLinkRequest] = useState<{
-    messageId: string;
+    messageId?: string;
+    turnId?: string;
     nonce: number;
     threadKey: string;
   }>();
@@ -2174,21 +2176,23 @@ function DesktopAppShell(props: {
   });
   const queueMessageLinkRequest = useCallback((request: {
     backend: AppServerBackendKind;
+    federationTarget?: FederationTarget;
     instanceId?: FederationInstanceId;
     messageId?: string;
     threadId: string;
   }): void => {
+    const target = request.federationTarget
+      ?? (request.instanceId
+        ? { scope: "remote" as const, instanceId: request.instanceId }
+        : readRendererFederationTarget());
     setMessageLinkRequest(request.messageId
       ? {
           messageId: request.messageId,
           nonce: ++messageLinkNonceRef.current,
-          threadKey: request.instanceId
+          threadKey: target && isRemoteFederationTarget(target)
             ? federatedThreadIdentityKey({
                 backend: request.backend,
-                target: {
-                  scope: "remote",
-                  instanceId: request.instanceId,
-                },
+                target,
                 threadId: request.threadId,
               })
             : buildThreadIdentityKey(request.backend, request.threadId),
@@ -3095,6 +3099,9 @@ function DesktopAppShell(props: {
     ? navigation.selectedLaunchpad.backend === "codex"
     : Boolean(loadThreadDetail && navigation.selectedThread?.federation
       && navigation.selectedThread.codexSkillProfile);
+  const openProviderSettings = useCallback((focus?: string) => {
+    openSettingsSection("models", focus);
+  }, [openSettingsSection]);
   const openCodexSkillProfiles = useCallback(() => {
     openSettingsSection("models", "codex-skill-profiles");
   }, [openSettingsSection]);
@@ -4149,7 +4156,7 @@ function DesktopAppShell(props: {
         backendError: backendSummaries.error,
         backends: backendSummaries.backends,
         providerHost,
-        onOpenProviderSettings: (focus?: string) => openSettingsSection("models", focus),
+        onOpenProviderSettings: openProviderSettings,
         onRequestAntigravityQuota: backendSummaries.requestAntigravityQuota,
         applications,
         codexFastAllowed:
@@ -4380,6 +4387,7 @@ function DesktopAppShell(props: {
         findInitialQuery: threadFindInitialQuery,
         findTurnId: threadFindTurnId,
         findFocusNonce,
+        linkedTurnId: messageLinkRequest?.threadKey === navigation.selectedThreadKey ? messageLinkRequest?.turnId : undefined,
         linkedMessageId:
           messageLinkRequest?.threadKey === navigation.selectedThreadKey
             ? messageLinkRequest?.messageId
@@ -4687,6 +4695,7 @@ function DesktopAppShell(props: {
             creatingThread={navigation.creatingThread}
             pagedNavigation={navigation.pagedNavigation}
             pagesAwaitingRows={navigation.pagesAwaitingRows}
+            directoryIndexReady={navigation.directoryIndexReady}
             selectedThreadDirectoryKeys={navigation.pagedNavigation.selectedDirectoryKeys}
             directories={navigation.directories}
             error={navigation.error}
@@ -5001,7 +5010,14 @@ function DesktopAppShell(props: {
                     });
                     return;
                   }
-                  if (plan.federationTarget) {
+                  if (plan.kind === "main-window") {
+                    await desktopApi?.openThreadInMainWindow?.({
+                      backend: plan.backend,
+                      threadId: plan.threadId,
+                    });
+                    return;
+                  }
+                  if (plan.federationTarget && !windowFederationTarget) {
                     // A peer's thread joins this window's sidebar first, as a
                     // thread link or Cmd+K adds it.
                     try {
@@ -5148,6 +5164,8 @@ function DesktopAppShell(props: {
             </SettingsSheet>
           ) : null}
 
+          {desktopApi?.scriptWorkbench && !readRendererFederationTarget() && <ScriptWorkbenchHost desktopApi={desktopApi} />}
+
           {mainView === "automations" ? (
             <div ref={layerRef} className="app-shell__settings-layer" tabIndex={-1}>
               <AutomationsScreen
@@ -5156,6 +5174,15 @@ function DesktopAppShell(props: {
                   section: "saved-prompts",
                   reveal: { kind: "section", sectionSlug, label: sectionSlug === "model-selectors" ? "Model selectors" : "Stock prompts" },
                 })}
+                onOpenWorkflowTurn={target => {
+                  setMainView("thread", () => {
+                    setMessageLinkRequest({
+                      turnId: target.turnId, nonce: ++messageLinkNonceRef.current,
+                      threadKey: buildThreadIdentityKey(target.backend, target.threadId),
+                    });
+                    void navigation.showThread({ backend: target.backend, threadId: target.threadId });
+                  });
+                }}
                 onOpenWorkflowAgent={target => {
                   setMainView("thread");
                   void navigation.showThread(target);
@@ -6048,7 +6075,7 @@ function useMainView() {
   const [savedView, setMainViewState] = useRecoverableState<MainView | "resources">("app.mainView", "thread");
   const mainView = savedView === "resources" ? "thread" : savedView;
   const mainViewRef = useRef<MainView>(mainView);
-  const [workflowTarget, setWorkflowTarget] = useState<{ project?: string; prKey?: string }>();
+  const [workflowTarget, setWorkflowTarget] = useState<WorkflowDestination>();
   // The control that opened Settings or Automations. The layer covers the
   // sidebar and main, which go inert under it, so focus returns here on
   // close rather than dropping to <body>.
@@ -6132,8 +6159,8 @@ function useMainView() {
       setProfileCreateRequested(false);
     }
   }, [mainView]);
-  const openWorkflows = useCallback((project?: string, prKey?: string) => {
-    setMainView("automations", () => setWorkflowTarget({ project, prKey }));
+  const openWorkflows = useCallback((project?: string, prKey?: string, setup?: WorkflowSetupTarget, headSha?: string) => {
+    setMainView("automations", () => setWorkflowTarget({ project, prKey, setup, headSha }));
   }, [setMainView]);
   return { mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard, workflowTarget, openWorkflows,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,

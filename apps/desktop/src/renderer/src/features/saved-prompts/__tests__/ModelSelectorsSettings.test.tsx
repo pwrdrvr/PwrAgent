@@ -8,7 +8,7 @@ import type {
   StoredTurnRoutingRule,
   TurnRouteDecision,
 } from "@pwragent/shared/turn-routing";
-import { ModelSelectorsSettings } from "../ModelSelectorsSettings";
+import { ModelSelectorsSettings, RouteDecisionView } from "../ModelSelectorsSettings";
 
 // Only the fields the selector editor reads.
 const codex = {
@@ -401,4 +401,25 @@ describe("Settings › Saved Prompts › Model selectors", () => {
     const { container } = render(<ModelSelectorsSettings backends={[codex]} />);
     expect(container).toBeEmptyDOMElement();
   });
+});
+
+it("explains pre-start fallback and never labels an unclear attempt as chosen", () => {
+  const first = { backend: "codex", model: "first" } as const;
+  const second = { backend: "codex", model: "second" } as const;
+  const decision: TurnRouteDecision = {
+    original: first, effective: second, changed: true, matchedRuleIds: [], matchedRules: [], diagnostics: [], auditReason: "routed",
+    trace: { requested: { model: { kind: "profile", name: "review" } }, worker: { kind: "unassigned" },
+      source: "rule", defaults: {}, phase: "preview", candidates: [first, second], chosenIndex: 0, skipped: [], hops: [0] },
+  };
+  const view = render(<RouteDecisionView decision={{ ...decision, effective: first }} />);
+  expect(screen.getByText(/An unclear outcome stops the group/)).toBeInTheDocument();
+  const trace = { ...decision.trace!, phase: "dispatch" as const, chosenIndex: 1, hops: [1],
+    failures: [{ index: 0, target: first, reason: "overloaded" as const }] };
+  view.rerender(<RouteDecisionView decision={{ ...decision, trace }} />);
+  expect(screen.getByText(/Provider overloaded before start/)).toBeInTheDocument();
+  expect(screen.getByText(/Fallback · codex · second/)).toBeInTheDocument();
+  view.rerender(<RouteDecisionView decision={{ ...decision, trace: { ...trace, stopped: "unconfirmed",
+    failures: [...trace.failures, { index: 1, target: second, reason: "unconfirmed" }] } }} />);
+  expect(screen.getByText(/Work may have started/)).toBeInTheDocument();
+  expect(screen.queryByText(/Chosen/)).toBeNull();
 });

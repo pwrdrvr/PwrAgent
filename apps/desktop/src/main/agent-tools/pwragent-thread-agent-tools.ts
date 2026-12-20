@@ -157,6 +157,7 @@ export function buildPwrAgentThreadToolRouter(
 /** Operations advertised only in the unified namespace, never the frozen
  * pwragent_threads one. */
 export const PWRAGENT_ONLY_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionOperationName> = new Set([
+  "export_thread_message",
   "detach_thread_pull_request",
   "manage_thread_reactions",
   "manage_thread_dependencies",
@@ -176,6 +177,7 @@ export const PWRAGENT_ONLY_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspecti
  * unattributed and unchecked against the contact's role.
  */
 const TURN_SCOPED_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionOperationName> = new Set([
+  "read_thread",
   "manage_thread_reactions",
   "mutate_thread",
   "mutate_threads",
@@ -257,7 +259,9 @@ function descriptionForOperation(
     case "search_threads":
       return "Find PwrAgent threads. Set contentMode=metadata for titles and routing without transcript reads. Connected peers contribute metadata. Use instanceId for one peer or includeRemote=false for local search. Omit query for recent threads. Results may include pending handoffs and workspace moves. Do not retry a pending operation.";
     case "read_thread":
-      return "Page through a thread's transcript and activity. Find threadId via search_threads. Pass instanceId if known. In Code Mode, parse JSON text for read.status, read.lastError and read.lastAssistantMessage. Failed activities carry turn.error even without a reply. Token Miser may condense full transcripts. Set includeEvaluation=true only for bounded aggregate pricing and Token Miser evidence. Quote threadLink or messageLink verbatim.";
+      return "Read summaries or verbatim=true for exact text. Continue with itemId=id, textCursor if present and textOffset=nextTextOffset. Repeat peer instanceId. Parse JSON text for read.status, read.lastError and read.lastAssistantMessage. Check turn.error. Token Miser may condense results. includeEvaluation adds bounded aggregate pricing. Quote threadLink or messageLink verbatim. Save via export_thread_message.";
+    case "export_thread_message":
+      return "Save a full UTF-8 message in your workspace without returning the text. Use read_thread with verbatim=true, includeEntries=false and maxCharsPerEntry=200. Pass read.messages[].id as messageId and its messageSha256. Repeat instanceId, before and limit.";
     case "get_thread_status":
       return "Read thread status, directories, repo groups, PRs, automation, pending handoffs, moves and approvals. On a local target, thread.pendingMessages lists your replaceable queueEntryIds in order. Check thread.lastError and its turnId for failures or refusals even when idle. Follow pendingApprovalGuidance and prAutomation.guidance. Omit backend and threadId for the current thread. Pass instanceId for a known peer. Reading this status does not start or convert an Auto-fix repair turn. autoFixActive only reports whether the inspected thread owns automatic monitoring. Monitoring ownership does not mean another agent is repairing the PR. The current turn is a repair turn only when PwrAgent started it with an Auto-fix PR event. During such a turn, continue only the reported repair and ignore unrelated prior context unless the user added it. When autoFixActive is true without such an event, avoid duplicate polling and follow the returned guidance. When it is false, do not assume PwrAgent will dispatch a repair turn.";
     case "attach_thread_pull_request":
@@ -655,6 +659,22 @@ function inputSchemaForOperation(
           },
         },
       };
+    case "export_thread_message":
+      return {
+        type: "object",
+        additionalProperties: false,
+        required: ["backend", "threadId", "messageId", "path"],
+        properties: {
+          backend: { type: "string" },
+          threadId: { type: "string" },
+          instanceId: { type: "string", description: "Source instance. Defaults to local only." },
+          before: { type: "string", description: "The cursor used to read the source page." },
+          limit: { type: "integer", minimum: 1, maximum: 20 },
+          messageId: { type: "string", description: "Exact ID from read.messages[].id." },
+          messageSha256: { type: "string", description: "Verifies full text. Required for message-N IDs." },
+          path: { type: "string", description: "New workspace-relative file, e.g. .local/review.md. No traversal, symlinks or overwrites." },
+        },
+      };
     case "read_thread":
       return {
         type: "object",
@@ -668,51 +688,65 @@ function inputSchemaForOperation(
           instanceId: {
             type: "string",
             description:
-              "Federation instance that owns the thread. Omit to check the local instance, then remembered and connected peers.",
+              "Thread owner. Omit to check locally, then peers.",
           },
           includeRemote: {
             type: "boolean",
             description:
-              "Whether to resolve the thread across connected Federation peers after checking locally. Defaults to true.",
+              "Check peers if absent locally. Default true.",
+          },
+          verbatim: { type: "boolean", description: "Exact message pages. Implied by itemId." },
+          itemId: {
+            type: "string",
+            description: "Read just this message ID on the same page. Repeat instanceId, before and limit.",
+          },
+          textCursor: {
+            type: "string",
+            description: "Same message snapshot for up to 5 min. Restart from zero if expired.",
+          },
+          textOffset: {
+            type: "integer",
+            minimum: 0,
+            description: "UTF-16 offset for itemId. Start at zero or continue from the returned nextTextOffset.",
           },
           before: {
             type: "string",
             description:
-              "Optional pagination cursor returned by a previous read_thread response.",
+              "History cursor from read.pagination.previousCursor.",
           },
           limit: {
             type: "integer",
             minimum: 1,
             maximum: 20,
             description:
-              "Maximum transcript entries to return, newest first in time order. Defaults to 10.",
+              "Newest entries to retain. Default 10.",
           },
           includeMessages: {
             type: "boolean",
             description:
-              "Whether to include normalized transcript messages. Defaults to true.",
+              "Include messages. Default true.",
           },
           includeEntries: {
             type: "boolean",
             description:
-              "Whether to include normalized timeline entries. Defaults to true.",
+              "Include timeline entries. Default true.",
           },
           includeStatus: {
             type: "boolean",
             description:
-              "Whether to include current thread status when available. Defaults to true.",
+              "Include status if available. Default true.",
           },
           includeEvaluation: {
             type: "boolean",
             description:
-              "Include effective Token Miser state and bounded aggregate pricing and Token Miser evidence from the owning instance. Defaults to false.",
+              "Include owner Token Miser state, savings and bounded aggregate pricing. Default false.",
           },
           maxCharsPerEntry: {
             type: "integer",
             minimum: 200,
             maximum: 20000,
             description:
-              "Maximum characters retained in each text-like transcript field. Defaults to 4000.",
+              "Per-field character limit. Default 4000.",
           },
         },
       };

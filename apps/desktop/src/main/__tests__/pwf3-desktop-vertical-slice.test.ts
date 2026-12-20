@@ -12,11 +12,14 @@ import { projectNavigationQuery } from "@pwragent/owner-core/navigation-query-pr
 import { readDelta } from "@pwragent/federation/pwf3-navigation/directory";
 import { tcpOpen } from "@pwragent/federation/pwf3-streams/realtime-io";
 import type { FederationPeerSummary } from "@pwragent/shared/contracts/federation";
+import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
+import { ConnectReads } from "../federation/connect-reads";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
+import { eventFrame, openParams } from "@pwragent/federation/pwf3-transport/subscriptions";
 import { body, requestMap, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { decodeCollectionResponse } from "@pwragent/federation/pwf3/budget-encoder";
-import { Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3PeerRole, Pwf3FrameType, Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import { describe, detail, validatePwf3Request, validatePwf3Response } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { NavigationDetailService } from "../app-server/navigation-detail-service";
@@ -91,7 +94,9 @@ async function endpoint(local: string, socket?: PassThrough) {
   }, local, originRoot, [], pin => pin)!;
   const grants = ["thread_navigation", "thread_detail"];
   const revoked = new Set<string>();
+  const connectBridge = new ConnectBridge();
   const app = bindApplication(policy, carrier, {
+    connectBridge,
     permissions: () => ({ remoteShells: true, portForwarding: !!socket }),
     services: () => ({ openRaw: async () => ({ socket, check() {}, close: () => socket?.destroy() }) }),
     pty: () => ({ open: async () => ({ sessionId: "pty", cwd: "/", shell: "sh" }), detachRawOutput() {} }),
@@ -107,23 +112,24 @@ async function endpoint(local: string, socket?: PassThrough) {
     app.dispose();
     rmSync(originRoot, { recursive: true, force: true });
   });
-  return { app, policy, carrier, identity: await carrier.keys.loadOrCreate(), grants, revoked };
+  return { app, policy, carrier, connectBridge, identity: await carrier.keys.loadOrCreate(), grants, revoked };
 }
 
 type Endpoint = Awaited<ReturnType<typeof endpoint>>;
+
+function port(remote: () => Session) {
+  return {
+    close() {}, pause() {}, resume() {},
+    write(bytes: Buffer, done: () => void) {
+      queueMicrotask(() => { remote().receive(bytes); done(); });
+    },
+  };
+}
 
 async function connect(a: Endpoint, b: Endpoint, scopes = 3n, forward = scopes) {
   const pin = ({ identity }: Endpoint) => ({ ...identity, name: identity.id, scopes });
   await a.carrier.pairing.enroll(pin(b));
   await b.carrier.pairing.enroll(pin(a));
-  function port(remote: () => Session) {
-    return {
-      close() {}, pause() {}, resume() {},
-      write(bytes: Buffer, done: () => void) {
-        queueMicrotask(() => { remote().receive(bytes); done(); });
-      },
-    };
-  }
   const ready = Promise.withResolvers<void>();
   const server: Session = new Session(port(() => client), { ...b.carrier, identity: b.identity });
   const client: Session = new Session(port(() => server), {
@@ -745,4 +751,223 @@ it.each([3, 4, 5])("drops late TCP bytes and close but rejects a fresh open (fra
   expect(socket.destroyed).toBe(true);
   await new Promise(resolve => setImmediate(resolve));
   expect(client.closeCode).toBe(frameType === 3 ? E.ERR_SCOPE_DENIED : undefined);
+});
+
+async function phoneIngress(gateway: Endpoint, verifiedConnectIngress: boolean, existing?: Endpoint) {
+  const device = existing ?? await endpoint("phone");
+  const identity = { ...device.identity, id: "device-" + Buffer.from(device.identity.key).toString("base64url") };
+  const pin = { ...gateway.identity, scopes: 3n };
+  const ready = Promise.withResolvers<Session>();
+  const common = {
+    now: () => performance.now(), profiles: new Map([[1, 3], [13, 2]]),
+    features: 0x120n, scopes: 3n, handle: async () => {},
+  };
+  const server: Session = new Session(port(() => client), {
+    ...common, identity: gateway.identity, role: Pwf3PeerRole.owner, verifiedConnectIngress,
+    ready: ready.resolve, pins: () => [{ ...identity, scopes: 3n }],
+  });
+  const client: Session = new Session(port(() => server), {
+    ...common, identity, role: Pwf3PeerRole.client, pins: () => [pin],
+  }, pin);
+  onTestFinished(() => { client.close(); server.close(); });
+  return ready.promise;
+}
+
+it("keeps the phone principal on direct encrypted owner reads and refuses desktop impersonation", async () => {
+  const gateway = await endpoint("gateway");
+  const owner = await endpoint("owner");
+  gateway.grants.push("gateway_relay");
+  owner.grants.push("gateway_relay");
+  const { client } = await connect(gateway, owner);
+  const reader = gateway.app.navigation("owner")!;
+  const phone = await phoneIngress(gateway, true);
+  const privatePhone = await phoneIngress(gateway, false);
+  const denied = { ok: false, error: { code: E.ERR_SCOPE_DENIED } };
+  index.mockClear().mockResolvedValue({ directories: [], threads: [
+    { id: "same", source: "codex", title: "Owner", linkedDirectories: [] },
+    { id: "next", source: "codex", title: "Earlier", linkedDirectories: [] },
+  ] });
+  const forged = { ...list, scope_params: tuple("connect-owner", "summary", "owner", Buffer.alloc(32)) };
+  expect(await reader.read(forged, 2000, client.signal)).toMatchObject(denied);
+  expect(await reader.readConnect(privatePhone, 1, undefined, client.signal)).toMatchObject(denied);
+  expect(index).not.toHaveBeenCalled();
+  const result = await reader.readConnect(phone, 1, undefined, client.signal);
+  if (!result.ok || result.value.kind !== "Page") throw new Error("Missing owner page");
+  expect(result.value.items).toHaveLength(1);
+  expect(result.value.next_cursor).toBeDefined();
+  const other = await phoneIngress(gateway, true);
+  expect(await reader.readConnect(other, 1, result.value.next_cursor, client.signal))
+    .toMatchObject({ ok: false, error: { code: E.ERR_CURSOR_EXPIRED } });
+  expect(await reader.readConnect(phone, 1, result.value.next_cursor, client.signal)).toMatchObject({ ok: true });
+  owner.grants.pop();
+  expect(await reader.readConnect(phone, 1, undefined, client.signal)).toMatchObject(denied);
+  owner.grants.push("gateway_relay");
+  gateway.revoked.add("owner");
+  index.mockClear();
+  expect(await reader.readConnect(phone, 1, undefined, client.signal)).toMatchObject(denied);
+  expect(index).not.toHaveBeenCalled();
+});
+
+it("keeps full owner pages on v2 links even when the gateway has a revision", async () => {
+  const gateway = await endpoint("gateway");
+  const owner = await endpoint("owner");
+  gateway.grants.push("gateway_relay");
+  owner.grants.push("gateway_relay");
+  owner.carrier.profiles = new Map(owner.carrier.profiles).set(13, 2);
+  const { client } = await connect(gateway, owner);
+  expect(client.profiles?.get(13)).toBe(2);
+  const phone = await phoneIngress(gateway, true);
+  index.mockResolvedValue({ directories: [], threads: [] });
+  const reader = gateway.app.navigation("owner")!;
+  const page = await reader.readConnect(phone, 50, undefined, client.signal);
+  if (!page.ok) throw new Error("Missing owner snapshot");
+  const result = await reader.readConnect(phone, 50, undefined, client.signal, page.value.collection_rev);
+  expect(result).toMatchObject({ ok: true, value: { kind: "Page" } });
+});
+
+it.each([1, 5, 20])("merges summaries for one verified phone across %i encrypted participants", async count => {
+  const gateway = await endpoint("gateway");
+  gateway.grants.push("gateway_relay");
+  const pinReads = vi.spyOn(gateway.carrier, "pins");
+  const remoteReplies: Uint8Array[] = [];
+  const ids = ["gateway"];
+  for (let i = 1; i < count; i++) {
+    const id = "owner-" + i;
+    const owner = await endpoint(id);
+    owner.grants.push("gateway_relay");
+    const { server } = await connect(gateway, owner);
+    const send = server.send.bind(server);
+    vi.spyOn(server, "send").mockImplementation(frame => {
+      if (frame.lane === 2 && frame.frameType === 2) remoteReplies.push(frame.payload);
+      return send(frame);
+    });
+    ids.push(id);
+  }
+  const denied = await endpoint("denied");
+  await connect(gateway, denied);
+  const device = await endpoint("phone");
+  const phone = await phoneIngress(gateway, true, device);
+  gateway.connectBridge.phone(phone);
+  const sends = vi.spyOn(phone, "send");
+  const snapshot = { directories: [], threads: Array.from({ length: 51 }, (_, i) => ({
+    id: String(i), source: "codex" as const, title: "Thread", titleSource: "explicit" as const,
+    inbox: { inInbox: false as const }, linkedDirectories: [], updatedAt: i,
+  })) };
+  index.mockClear().mockResolvedValue(snapshot);
+  const local = vi.fn(async () => snapshot);
+  const reads = new ConnectReads({
+    canonicalReview: async () => undefined, index: local, read: async () => ({}),
+    gateway: { local: () => "gateway", owners: active => gateway.connectBridge.summaryOwners(active) },
+  });
+  let streamId = 0;
+  async function request(cursor?: Uint8Array) {
+    const params = tuple(Id.THREAD_LIST, tuple("gateway", "summary"), cursor, 50);
+    const payload = encodeCbor(tuple("collection.read", 5000, params));
+    await reads.handle({ lane: 2, streamId: ++streamId, frameType: 1, flags: 0, payload }, phone.signal, phone);
+    const reply = sends.mock.calls.at(-1)![0];
+    expect(reply.frameType).toBe(2);
+    validatePwf3Response("collection.read", params, body(reply.payload).get(1)!, 0x120n, 3);
+    const decoded = decodeCollectionResponse(reply.payload.subarray(2));
+    if (!decoded.ok || decoded.value.kind !== "Page") throw new Error("Missing aggregate");
+    return decoded.value;
+  }
+  pinReads.mockClear();
+  const head = await request();
+  const headBytes = remoteReplies.reduce((total, reply) => total + reply.length, 0);
+  expect(index).toHaveBeenCalledTimes(count - 1);
+  expect(local).toHaveBeenCalledOnce();
+  expect(head.metadata).toEqual(tuple(ids.sort().map(id => tuple(id, "included")), 90));
+  expect(head.items).toHaveLength(50);
+  expect(head.next_cursor).toBeDefined();
+  const tail = await request(head.next_cursor);
+  const ordered = snapshot.threads.toReversed().flatMap(t => ids.map(id => [id, t.id]));
+  expect([...head.items, ...tail.items].map(row => {
+    if (!(row instanceof Map)) throw new Error("Expected qualified row");
+    const item = row.get(2);
+    return [row.get(1), item instanceof Map && item.get(1)];
+  })).toEqual(ordered.slice(0, 100));
+  expect(tail.collection_rev).toEqual(head.collection_rev);
+  expect(pinReads).not.toHaveBeenCalled();
+  const bytes = sends.mock.calls.map(([frame]) => frame.payload.byteLength);
+  expect(bytes).toHaveLength(2);
+  expect(Math.max(...bytes)).toBeLessThan(8192);
+  if (process.env.MBT_RUNS) console.info("Connect page evidence", { count, bytes, reads: index.mock.calls.length + local.mock.calls.length });
+  phone.close();
+  reads.closed(phone);
+  const resumed = await phoneIngress(gateway, true, device);
+  gateway.connectBridge.phone(resumed);
+  // Even the one-contributor fixture has an enrolled remote candidate.
+  // It refuses at the owner before loading its index, so this is not the
+  // local-only fast path covered by the dashboard resume state tests.
+  expect(gateway.connectBridge.summaryOwners(resumed)?.has("denied")).toBe(true);
+  // Measure the phone payload at the handler boundary. Owner RPCs use
+  // the real encrypted sessions. Phone framing and transport are excluded.
+  const writes = vi.spyOn(resumed, "sendStream").mockResolvedValue(undefined);
+  const { SUB_OPEN, SUB_ACK } = Pwf3FrameType.EventStream;
+  const open = eventFrame(SUB_OPEN, openParams({
+    subId: 1, topic: "dashboard", scope: { kind: "gateway", projection: "summary" },
+    resume: { epoch: head.resume_epoch!, seq: head.resume_seq },
+  }));
+  index.mockClear();
+  local.mockClear();
+  remoteReplies.length = 0;
+  await reads.handle(open, resumed.signal, resumed);
+  expect(writes.mock.calls.map(([frame]) => frame.frameType)).toEqual([SUB_ACK]);
+  expect(index).toHaveBeenCalledTimes(count - 1);
+  expect(local).toHaveBeenCalledOnce();
+  const ack = writes.mock.calls[0]![0].payload.byteLength;
+  const resumeBytes = remoteReplies.reduce((total, reply) => total + reply.length, 0);
+  if (process.env.MBT_RUNS) console.info("Connect owner evidence", { count, headBytes, resumeBytes });
+  expect(remoteReplies).toHaveLength(count - 1);
+  for (const reply of remoteReplies) {
+    expect(decodeCollectionResponse(reply.subarray(2))).toMatchObject({ ok: true, value: { kind: "Unchanged" } });
+    expect(reply.byteLength).toBeLessThanOrEqual(128);
+  }
+  // One id and one pair of u64s. Neither owner count nor page size
+  // should affect the acknowledgement budget.
+  expect(ack).toBeLessThanOrEqual(32);
+  if (process.env.MBT_RUNS) console.info("Connect resume evidence", { count, open: open.payload.byteLength, ack,
+    reads: index.mock.calls.length + local.mock.calls.length });
+  resumed.close();
+  reads.closed(resumed);
+  reads.dispose();
+});
+
+it("reports partial coverage when an encrypted owner read outlives the gateway deadline", async () => {
+  const gateway = await endpoint("gateway");
+  const owner = await endpoint("owner");
+  gateway.grants.push("gateway_relay");
+  owner.grants.push("gateway_relay");
+  await connect(gateway, owner);
+  const phone = await phoneIngress(gateway, true);
+  gateway.connectBridge.phone(phone);
+  const sends = vi.spyOn(phone, "send");
+  const started = Promise.withResolvers<void>();
+  const delayed = Promise.withResolvers<NavigationQueryIndex>();
+  index.mockImplementationOnce(() => {
+    started.resolve();
+    return delayed.promise;
+  });
+  const reads = new ConnectReads({
+    canonicalReview: async () => undefined, index: async () => ({ directories: [], threads: [] }),
+    read: async () => ({}), gateway: { local: () => "gateway", owners: active => gateway.connectBridge.summaryOwners(active) },
+  });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const params = tuple(Id.THREAD_LIST, tuple("gateway", "summary"), undefined, 50);
+    const payload = encodeCbor(tuple("collection.read", 10000, params));
+    const request = reads.handle({ lane: 2, streamId: 1, frameType: 1, flags: 0, payload }, phone.signal, phone);
+    await started.promise;
+    await vi.advanceTimersByTimeAsync(4500);
+    await request;
+    const reply = sends.mock.calls.at(-1)![0];
+    expect(reply.frameType).toBe(2);
+    expect(decodeCollectionResponse(reply.payload.subarray(2))).toMatchObject({
+      ok: true, value: { items: [], metadata: tuple([tuple("gateway", "catching-up")], 90) },
+    });
+  } finally {
+    delayed.resolve({ directories: [], threads: [] });
+    reads.closed(phone);
+    vi.useRealTimers();
+  }
 });

@@ -5,8 +5,9 @@ import { expect, it, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import { FederationRouter } from "@pwragent/federation/federation-router";
 import { FEDERATION_PROTOCOL_VERSION } from "@pwragent/shared/contracts/federation";
-import { OUTPOST_SYNC_CAPABILITY, OUTPOST_SYNC_METHOD, OutpostModelSync, registerOutpostModelSync } from "../federation/outpost-model-sync";
+import { OUTPOST_SYNC_CAPABILITY, OUTPOST_SYNC_METHOD, OutpostModelSync, registerOutpostModelSync, type ProxyDeclaration } from "../federation/outpost-model-sync";
 import { mergeOutpostProviders } from "../settings/outpost-model-providers";
+import { buildOpenCodeProviderConfig } from "../acp/opencode-provider-config";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 const row = { id: "proxy", name: "Shared", port: 8787, placeholder: "ph_example_123456" };
@@ -174,6 +175,70 @@ it("ignores a late failure from a replaced connection", async () => {
   expect(sync.snapshot("a", row.id).provisioning).toBe("synced");
 });
 
+async function replayReconcile(steps: ReadonlyArray<{ granted: boolean; delivered: boolean }>) {
+  const connection = {};
+  const model = "fixture-model";
+  let delivered = true;
+  let appliedGrant = false;
+  let acknowledgedGrant: boolean | undefined;
+  let providers: ReturnType<typeof mergeOutpostProviders>["providers"] = [];
+  const send = vi.fn(async (_peer: string, declarations: ProxyDeclaration[]) => {
+    if (!delivered) throw new Error("Temporary RPC delivery failure");
+    const merged = mergeOutpostProviders("m5", declarations, providers);
+    providers = merged.providers;
+    return merged.result;
+  });
+  const sync = new OutpostModelSync(send, () => {});
+  for (const [step, operation] of steps.entries()) {
+    delivered = operation.delivered;
+    const { granted } = operation;
+    const shouldSend = granted !== acknowledgedGrant;
+    if (shouldSend) {
+      acknowledgedGrant = delivered ? granted : undefined;
+      if (delivered) appliedGrant = granted;
+    }
+    send.mockClear();
+    sync.update("docker", granted ? [{ ...row, models: [model], harnesses: ["opencode"] }] : [], connection);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const openCode = buildOpenCodeProviderConfig({ providers, providerKeys: {} });
+    expect({
+      step,
+      sends: send.mock.calls.length,
+      status: sync.status("docker"),
+      openCodeModels: Object.keys(openCode?.config.provider?.[row.id]?.models ?? {}),
+    }).toEqual({
+      step,
+      sends: Number(shouldSend),
+      status: acknowledgedGrant === undefined ? "failed" : "synced",
+      openCodeModels: appliedGrant ? [model] : [],
+    });
+  }
+}
+
+it("provisions OpenCode after a failed first sync when the same connection reconciles", async () => {
+  await replayReconcile([{ granted: true, delivered: false }, { granted: true, delivered: true }]);
+});
+
+it("withdraws an OpenCode grant after a failed removal when the same connection reconciles", async () => {
+  await replayReconcile([
+    { granted: true, delivered: true },
+    { granted: false, delivered: false },
+    { granted: false, delivered: true },
+  ]);
+});
+
+it("keeps an empty snapshot eligible after repeated delivery failures on the same connection", async () => {
+  await replayReconcile([{ granted: false, delivered: false }, { granted: false, delivered: false }]);
+});
+
+it("reconciles OpenCode grants against the last delivered snapshot on the same connection", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.record({
+    granted: fc.boolean(), delivered: fc.boolean(),
+  }), { minLength: 1, maxLength: 12, size: "max" }), replayReconcile), {
+    numRuns: Number(process.env.MBT_RUNS ?? 5),
+  });
+});
+
 it("never reports a removed or unsent grant as acknowledged", async () => {
   const sync = new OutpostModelSync(async () => "synced", () => {});
   for (const rows of [[row], []]) {
@@ -182,4 +247,38 @@ it("never reports a removed or unsent grant as acknowledged", async () => {
     expect(sync.snapshot("a", "disabled").provisioning).toBeUndefined();
     expect(sync.snapshot("a", row.id).provisioning).toBe(rows.length ? "synced" : undefined);
   }
+});
+
+it("indexes requested IDs once for a full provisioning snapshot", () => {
+  for (const size of [4, 8, 16]) {
+    let reads = 0;
+    const rows = Array.from({ length: size }, (_, i) => ({
+      ...row, get id() { reads++; return String(i); },
+    }));
+    const sync = new OutpostModelSync(async () => "synced", () => {});
+    sync.update("a", rows);
+    for (let i = 0; i < size; i++) expect(sync.snapshot("a", String(i)).provisioning).toBe("pending");
+    expect(sync.snapshot("a", "removed")).toEqual({});
+    expect.soft(reads).toBeLessThanOrEqual(size);
+  }
+});
+
+it("does not resend an acknowledged grant after a queued removal is undone", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(fc.boolean(), { maxLength: 12 }),
+    fc.boolean(), fc.boolean(), async (scheduler, edits, failed, replay) => {
+      const sends: ProxyDeclaration[][] = [];
+      const sync = new OutpostModelSync((peer, rows) => {
+        sends.push(rows);
+        return scheduler.schedule(Promise.resolve(failed && sends.length === 1 ? "failed" : "synced"), peer);
+      }, () => {});
+      const connection = {};
+      for (const grant of [true, false, ...edits]) {
+        sync.update("a", grant ? [{ ...row }] : [], connection);
+      }
+      if (replay) sync.retry();
+      sync.update("a", [{ ...row }], connection);
+      await drainSchedulerUntil(scheduler, () => sync.status("a") !== "pending");
+      expect(sync.status("a")).toBe("synced");
+      expect(sends).toEqual(failed || replay ? [[row], [row]] : [[row]]);
+    }), { numRuns: dstRunCount(10), examples: [[fc.schedulerFor([1, 2]), [], false, false]] });
 });

@@ -6,6 +6,7 @@ import {
   FEDERATION_BACKEND_METHODS,
 } from "@pwragent/federation/federation-backend-methods";
 import { FEDERATION_CAPABILITIES } from "@pwragent/shared/contracts/federation";
+import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import * as factoryBranchEvidence from "../factory/factory-branch-evidence";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import {
@@ -38,6 +39,7 @@ import {
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
 import * as threadGitActions from "../app-server/thread-git-actions";
+import * as registryModule from "../app-server/backend-registry";
 import * as federationRuntimeModule from "../federation/federation-runtime";
 import * as desktopSettingsModule from "../settings/desktop-settings-singleton";
 import {
@@ -693,6 +695,69 @@ describe("factory-federation-peer", () => {
     afterEach(() => {
       vi.restoreAllMocks();
       resetAppServerServiceForTests();
+    });
+
+    it.each(["named", "legacy"] as const)("binds decision plans only to a verified named account (%s)", async (source) => {
+      resetAppServerServiceForTests();
+      const key = "directory:/fixture";
+      const local = appServerService as unknown as { factoryOwnershipInventory(): Promise<never[]> };
+      vi.spyOn(local, "factoryOwnershipInventory").mockResolvedValue([]);
+      vi.spyOn(registryModule, "getDesktopBackendRegistry").mockReturnValue({
+        listBackends: async () => ({ backends: [] }),
+      } as unknown as ReturnType<typeof registryModule.getDesktopBackendRegistry>);
+      const named = source === "named";
+      const decision = named ? OPENAI_DECISIONS_MODEL : "jev-1.14";
+      vi.spyOn(desktopSettingsModule, "getDesktopConfigStore").mockReturnValue({
+        read: (domain: string) => domain === "models"
+          ? { openaiDecisions: { apiKeyId: "key" }, decisionModels: { jev: { apiKeyId: "key", model: decision } } }
+          : domain === "apiKeys"
+            ? { keys: [{ id: "key", provider: named ? "openai" : "typesafe", allowedFeatures: ["openai_decisions", "decision_jev"] }] }
+            : { instanceLabel: "local" },
+      } as unknown as ReturnType<typeof desktopSettingsModule.getDesktopConfigStore>);
+      vi.spyOn(desktopSettingsModule, "getDesktopSettingsService").mockReturnValue({
+        readFactoryDecisionBindings: async () => named ? { openai: { model: decision, accountRevision: "rev" } } : {},
+      } as unknown as ReturnType<typeof desktopSettingsModule.getDesktopSettingsService>);
+      const env = await appServerService.readFactorySetupEnvironment(key);
+      expect(env.modelPlan({ decision }).holds.some((message) => message.includes("decision model"))).toBe(!named);
+    });
+
+    it("checks the current delivery remote even with an obsolete cached repository identity", async () => {
+      resetAppServerServiceForTests();
+      const key = "directory:/fixture";
+      const local = appServerService as unknown as {
+        resolveCanonicalRepositoryKeyForProject(key: string): Promise<string>;
+        readFactoryOwnershipObservation(): Promise<() => never[]>;
+        readFactoryCachedPeerOwnershipObservation(): Promise<() => never[]>;
+      };
+      const inventory = vi.fn(async () => ({ items: [], deliveryOwnership: { "github.com/fixture/current": [] } }));
+      vi.spyOn(local, "resolveCanonicalRepositoryKeyForProject").mockResolvedValue("github.com/fixture/old");
+      vi.spyOn(local, "readFactoryOwnershipObservation").mockResolvedValue(() => []);
+      vi.spyOn(local, "readFactoryCachedPeerOwnershipObservation").mockResolvedValue(() => []);
+      vi.spyOn(registryModule, "getDesktopBackendRegistry").mockReturnValue({
+        listBackends: async () => ({ backends: [] }),
+      } as unknown as ReturnType<typeof registryModule.getDesktopBackendRegistry>);
+      vi.spyOn(federationRuntimeModule, "getExistingDesktopFederationRuntime").mockReturnValue({
+        factoryLocalIdentity: () => ({ instanceId: "local" }),
+        connectedPeerTargets: () => [{
+          capabilities: [FACTORY_FEDERATION_CAPABILITY, "thread_navigation"], target: { instanceId: "remote" }, label: "peer",
+        }],
+        remoteBackend: () => ({ readFactoryPeerLocalItems: inventory }),
+      } as unknown as ReturnType<typeof federationRuntimeModule.getExistingDesktopFederationRuntime>);
+      vi.spyOn(desktopSettingsModule, "getDesktopConfigStore").mockReturnValue({
+        read: () => ({ instanceLabel: "local" }),
+      } as unknown as ReturnType<typeof desktopSettingsModule.getDesktopConfigStore>);
+      vi.spyOn(desktopSettingsModule, "getDesktopSettingsService").mockReturnValue({
+        readFactoryDecisionBindings: async () => ({}),
+      } as unknown as ReturnType<typeof desktopSettingsModule.getDesktopSettingsService>);
+      const remote = { host: "github.com", owner: "fixture", repo: "current" };
+      await appServerService.readFactorySetupEnvironment(key, remote);
+      expect(inventory).toHaveBeenCalledWith({
+        repositoryKeys: ["github.com/fixture/current"], deliveryOwnership: true,
+      }, expect.anything());
+      const invalid = await appServerService.readFactorySetupEnvironment(key, { ...remote, owner: "" });
+      expect(invalid.ownership.complete).toBe(false);
+      expect(invalid.ownership.warnings.join(" ")).toMatch(/repository/i);
+      expect(inventory).toHaveBeenCalledTimes(1);
     });
 
     it("resolves untracked sidebar peer repo origin and .pwragent/factory.toml workflows without local Factory tracking", async () => {

@@ -21,6 +21,7 @@ const DEV_GROUP_SHUTDOWN_GRACE_MS = 15_000;
 const DEV_GROUP_FORCE_EXIT_MS = 1_000;
 export const DEV_SETUP_SCRIPTS = [
   ["./scripts/build-mcp-ipc-relay.mjs", "--optional"],
+  ["./scripts/build-mcp-stdio-relay.mjs", "--optional"],
   ["./scripts/build-speech-transcriber.mjs", "--optional"],
   ["./scripts/stage-ripgrep-bundle.mjs", "--platform", "current"],
   "./scripts/ensure-electron-runtime.mjs",

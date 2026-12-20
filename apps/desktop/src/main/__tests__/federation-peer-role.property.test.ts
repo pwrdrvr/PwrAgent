@@ -76,7 +76,7 @@ describe("receiver-owned peer role", () => {
       expectSqliteWriteBudget({ scenario: "federation.peerRole.refusals", note: "1000 role reads and payload-free refusal journal entries: 0 SQLite commits, 0 MB/day of SQLite WAL.", writes: refusals.writes });
       const events = readFileSync(path.join(tempDir, "federation-refusals.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
       expect(events).toHaveLength(1000);
-      expect(events[999]).toEqual({ peerId: peer.id, method: "backend.startThread", role: "contained", createdAt: 999 });
+      expect(events[999]).toEqual({ peerId: peer.id, method: "backend.startThread", role: "contained", reason: "capability_denied", createdAt: 999 });
     } finally {
       db.close(); removeTempStateDbDir(tempDir);
       if (previous === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV]; else process.env[SQLITE_WRITE_METRICS_ENV] = previous;

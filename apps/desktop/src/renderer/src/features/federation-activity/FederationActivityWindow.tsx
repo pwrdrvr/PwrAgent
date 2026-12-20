@@ -263,14 +263,17 @@ export function FederationActivityScreen({ desktopApi }: { desktopApi?: DesktopA
           title="Turn Federation on or off for this app instance only"
           aria-checked={enabled}
           className={`settings-switch messaging-status-popover__switch${enabled ? " is-on" : ""}`}
-          disabled={!snapshot || pending || !desktopApi?.setFederationEnabled} onClick={() => void toggle()}>
+          disabled={!snapshot || !desktopApi?.setFederationEnabled}
+          aria-disabled={pending || undefined} onClick={() => void toggle()}>
           <span className="settings-switch__track" aria-hidden="true"><span className="settings-switch__thumb" /></span>
           <span>{enabled ? "On" : "Off"}</span>
         </button>
         <button type="button" className="messaging-status-popover__settings federation-activity__pin"
           aria-label="Always on top" aria-pressed={topmost} title="Keep this window above other windows"
-          disabled={topmostPending || !desktopApi?.setFederationActivityTopmost}
+          disabled={!desktopApi?.setFederationActivityTopmost}
+          aria-disabled={topmostPending || undefined}
           onClick={() => {
+            if (topmostPending) return;
             setTopmostPending(true);
             void desktopApi?.setFederationActivityTopmost?.(!topmost).then(setTopmost).catch(fail)
               .finally(() => setTopmostPending(false));
@@ -294,7 +297,8 @@ export function FederationActivityScreen({ desktopApi }: { desktopApi?: DesktopA
             </button>
             <button type="button" role="menuitemcheckbox" aria-checked={capturing}
               className="federation-status-control__menu-item" title={FEDERATION_CAPTURE_DESCRIPTION}
-              disabled={!snapshot || pending || !desktopApi?.setFederationTrafficCapture}
+              disabled={!snapshot || !desktopApi?.setFederationTrafficCapture}
+              aria-disabled={pending || undefined}
               onClick={() => { void capture(!capturing); }}>
               Capture previous + next 60 seconds
               <span aria-hidden="true" className="federation-status-control__menu-check">{capturing ? "✓" : ""}</span>

@@ -285,7 +285,7 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
                 </p>
                 <p className="rail-card__meta">{repositoryLabel(pr)}</p>
                 {workflows && !props.thread.federation && <button type="button" className="button button--ghost"
-                  aria-label={"Workflow runs for #" + pr.number} onClick={() => workflows(undefined, statusKey)}>Workflow runs</button>}
+                  aria-label={"Workflow runs for #" + pr.number} onClick={() => workflows(undefined, statusKey, undefined, pr.headSha)}>Workflow runs</button>}
                 <PullRequestArtifactsSection
                   pr={pr}
                   listArtifacts={props.desktopApi?.listPullRequestArtifacts}

@@ -1,3 +1,4 @@
+import { DelimitedTextReader } from "../delimited-text-reader.js";
 import { resolveMainEntryPath, runtimeResourcesPath } from "../runtime-resources";
 import { externalLinks as shell } from "../owner-host";
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
@@ -3023,6 +3024,7 @@ export class McpConnectionGatewayService {
     }
     if (!this.gatewayEnabled()) throw new Error(GATEWAY_OFF_ERROR);
     const connection = this.requireConnection(request.connectionId);
+    if (request.scriptCatalogOnly) return this.readConnectionTools(connection, undefined);
     const readAccess = request.readAccess === true;
     if (request.refresh || readAccess) this.invalidateConnectionTools(connection.id, { revise: false });
     const cached = this.toolInventories.get(connection.id);
@@ -3083,7 +3085,7 @@ export class McpConnectionGatewayService {
 
   private async readConnectionTools(
     connection: McpConnectionRecord,
-    generation: number,
+    generation: number | undefined,
     readAccess = false,
   ): Promise<ListMcpConnectionToolsResponse> {
     const discovery = new McpDiscovery(connection.id, Date.now() + MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS);
@@ -3112,10 +3114,16 @@ export class McpConnectionGatewayService {
         }
         cursors.add(cursor);
       }
+      const scriptIdentity = scriptConnectionIdentity(connection);
+      const scriptPins = definitions.map(tool => ({
+        toolName: tool.name, schemaRevision: "script-v1:" + gatewayToolRevision(scriptIdentity, 0, tool),
+      }));
+      if (generation === undefined) return { connectionId: connection.id, tools, fetchedAt: Date.now(), scriptPins };
       const skillCount = await this.countMcpSkills(session.client, discovery);
       const serverName = mcpServerInfoDisplayName(session.client.getServerVersion?.());
       const access = await this.readConnectionAccess(connection, session.client, definitions, discovery.deadlineAt, readAccess);
       const inventory: ListMcpConnectionToolsResponse = {
+        scriptPins,
         connectionId: connection.id,
         tools,
         ...(skillCount ? { skillCount } : {}),
@@ -3460,7 +3468,10 @@ export class McpConnectionGatewayService {
     this.bridgeServer = undefined;
     this.bridgeSocketPath = undefined;
     if (server) {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        for (const socket of this.rpcSockets) socket.destroy();
+      });
     }
     const directory = this.bridgeSocketDirectory;
     this.bridgeSocketDirectory = undefined;
@@ -3589,7 +3600,7 @@ export class McpConnectionGatewayService {
     return new Promise((resolve, reject) => {
       signal?.throwIfAborted();
       const socket = connect(record.socketPath);
-      let buffer = "";
+      const lines = new DelimitedTextReader("\n", maxResponseBytes - 1);
       let settled = false;
       const finish = (error?: Error, value?: T): void => {
         if (settled) return;
@@ -3616,15 +3627,15 @@ export class McpConnectionGatewayService {
         })}\n`);
       });
       socket.on("data", (chunk: string) => {
-        buffer += chunk;
-        if (buffer.length > maxResponseBytes) {
+        if (settled) return;
+        const first = lines.push(chunk).next();
+        if (first.done) return;
+        if (first.value === null) {
           finish(new Error("The MCP connection owner response was too large."));
           return;
         }
-        const newline = buffer.indexOf("\n");
-        if (newline === -1) return;
         try {
-          const response = JSON.parse(buffer.slice(0, newline)) as BridgeResponse;
+          const response = JSON.parse(first.value) as BridgeResponse;
           if (!response.ok) {
             finish(new Error(response.error));
             return;
@@ -5585,9 +5596,9 @@ export class McpConnectionGatewayService {
   }
 
   private handleBridgeSocket(socket: Socket): void {
-    // In-flight RPCs keep their old bound of 32 sockets. A socket that turns
-    // out to be an attach leaves this count when it is classified.
-    if (this.activeRpcSockets >= MAX_RPC_CONNECTIONS) {
+    // In-flight RPCs are bounded at 32 sockets. Accepted attachments move
+    // out of this count and into their own pool.
+    if (this.closePromise || this.activeRpcSockets >= MAX_RPC_CONNECTIONS) {
       socket.destroy();
       return;
     }
@@ -5598,7 +5609,7 @@ export class McpConnectionGatewayService {
     });
     socket.setEncoding("utf8");
     socket.setTimeout(MCP_CONNECTION_TOOL_TIMEOUT_MS, () => socket.destroy());
-    let buffer = "";
+    const lines = new DelimitedTextReader("\n", MAX_RPC_LINE_BYTES - 1);
     // One request per socket. Lines after it are answers to the upstream
     // server's forms, and only a request that opted in listens for them.
     let followUp: ((line: string) => void) | undefined;
@@ -5608,20 +5619,17 @@ export class McpConnectionGatewayService {
     // uncaught exception in the main process.
     socket.on("data", (chunk: string) => {
       if (refused) return;
-      buffer += chunk;
-      if (buffer.length > MAX_RPC_LINE_BYTES) {
-        // Answer once and stop reading, so a peer that keeps writing cannot
-        // grow the buffer while the answer drains.
-        refused = true;
-        buffer = "";
-        socket.pause();
-        this.respond(socket, { ok: false, error: "request too large" });
-        return;
-      }
-      let newline: number;
-      while ((newline = buffer.indexOf("\n")) !== -1) {
-        const line = buffer.slice(0, newline);
-        buffer = buffer.slice(newline + 1);
+      for (const line of lines.push(chunk)) {
+        if (line === null) {
+          // Discard further input while the refusal drains so the peer's FIN
+          // can reach the close handler. Traffic cannot extend this deadline.
+          refused = true;
+          const deadline = setTimeout(() => socket.destroy(), MCP_CONNECTION_TOOL_TIMEOUT_MS);
+          deadline.unref();
+          socket.once("close", () => clearTimeout(deadline));
+          this.respond(socket, { ok: false, error: "request too large" });
+          return;
+        }
         if (followUp) {
           try {
             followUp(line);
@@ -5762,11 +5770,11 @@ export class McpConnectionGatewayService {
    * same thread, and the next request starts a fresh process.
    */
   private attachBridge(token: string, grant: BridgeGrant, socket: Socket): void {
-    if (this.rpcSockets.delete(socket)) this.activeRpcSockets -= 1;
     if (this.bridgeAttachmentCount >= MAX_BRIDGE_ATTACHMENTS) {
       this.respond(socket, { ok: false, error: "too many attached bridges" });
       return;
     }
+    if (this.rpcSockets.delete(socket)) this.activeRpcSockets -= 1;
     socket.setTimeout(0);
     let sockets = this.bridgeAttachments.get(token);
     if (!sockets) {
@@ -6036,6 +6044,7 @@ export class McpConnectionGatewayService {
         connectionId: values.connectionId,
         ...(values.refresh === true ? { refresh: true } : {}),
         ...(values.readAccess === true ? { readAccess: true } : {}),
+        ...(values.scriptCatalogOnly === true ? { scriptCatalogOnly: true } : {}),
       });
     }
     if (operation === "broker/set-enabled") {
@@ -6229,10 +6238,7 @@ export class McpConnectionGatewayService {
     const consentEpoch = this.threadConsentEpochs.get(JSON.stringify([connection.id, owner.backend, owner.threadId]));
     // Pin the configured target. Selection, approval and session changes
     // are checked live and don't change which tool the author reviewed.
-    const scriptIdentity = createHash("sha256").update(JSON.stringify([
-      connection.id, connection.kind, connection.createdAt, connection.serverUrl, connection.authMode,
-      connection.stdio, connection.github, connection.headers, connection.oauthClient,
-    ])).digest("hex");
+    const scriptIdentity = scriptConnectionIdentity(connection);
     const tools: McpGatewayTool[] = [];
     const names = new Set<string>();
     const cursors = new Set<string>();
@@ -7249,4 +7255,11 @@ export function boundNativeBridgeInstructions(
   const lastSpace = slice.search(/\s+\S*$/u);
   const cut = lastSpace > Math.floor(budget * 0.6) ? slice.slice(0, lastSpace) : slice;
   return `${cut.trimEnd()}…`;
+}
+
+function scriptConnectionIdentity(connection: McpConnectionRecord) {
+  return createHash("sha256").update(JSON.stringify([
+    connection.id, connection.kind, connection.createdAt, connection.serverUrl, connection.authMode,
+    connection.stdio, connection.github, connection.headers, connection.oauthClient,
+  ])).digest("hex");
 }

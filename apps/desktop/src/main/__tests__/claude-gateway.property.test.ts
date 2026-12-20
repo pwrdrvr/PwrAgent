@@ -1,3 +1,4 @@
+import { writeDiagnostic } from "./fixtures/diagnostic-pipes";
 import { EventEmitter } from "node:events";
 import { lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -286,13 +287,15 @@ describe("ClaudeGatewaySignInSession", () => {
 
   it("reports Claude Code's reason when it stops without finishing", async () => {
     const { session, child } = open();
-    (child.stderr as PassThrough).write("Cloud gateway sign-in isn't available with this machine's settings.\n");
+    const stderr = child.stderr as PassThrough;
+    stderr.write("previous line\n");
+    const reason = writeDiagnostic(stderr, "Accès refusé 雪🚧 https://user:pass@example.org");
     await new Promise((resolve) => setImmediate(resolve));
     child.emit("close", 1);
     await expect(session.finished).resolves.toEqual({
       state: "error",
       message: "Claude Code stopped before the gateway sign-in finished.",
-      detail: "Cloud gateway sign-in isn't available with this machine's settings.",
+      detail: reason.replace("user:pass", "***"),
     });
   });
 

@@ -66,8 +66,7 @@
     "Tailscale Serve",
     "Transfer password",
     "Upstream API key",
-    "Upstream base URL",
-    "Who can sign in"
+    "Upstream base URL"
   ],
   "general": [
     "Agent notices per profile",
@@ -196,6 +195,20 @@
     "Legacy Python kimi-cli ignored",
     "Provider collision"
   ],
+  "models/model-providers": [
+    "API key",
+    "Base URL",
+    "Context cap (tokens)",
+    "Headers",
+    "ID",
+    "List the endpoint's models",
+    "Name",
+    "Query parameters",
+    "Runs locally",
+    "Runs on",
+    "Share with Outposts",
+    "Tool discovery"
+  ],
   "models/opencode": [
     "API key",
     "Base URL",
@@ -209,6 +222,7 @@
     "Runs locally",
     "Runs on",
     "Runtime",
+    "Share with Outposts",
     "Tool discovery"
   ],
   "network": [

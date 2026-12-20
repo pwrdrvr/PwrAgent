@@ -165,6 +165,30 @@ describe("ThreadInspectionTools", () => {
     await expect(failing.tools.getThreadInspectionMessagingBindings({ backend: "codex", threadId: "thread-1" })).resolves.toBeUndefined();
   });
 
+  it("captures whole dependency title characters with one listing per backend", async () => {
+    const prefix = "界".repeat(199);
+    const titles = [prefix + "𠮷", prefix + "🐙", prefix + "e\u0301", "a".repeat(198) + "🐙tail"];
+    const listThreads = vi.fn(async () => titles.map((title, index) => ({
+      id: String(index), source: "codex" as const, titleSource: "explicit" as const,
+      title: `  ${title}  `, linkedDirectories: [],
+    })));
+    const threadDependencyToolHandler = vi.fn();
+    const { tools } = createTools({ host: {
+      listThreads, threadDependencyToolHandler, readCausalMessagingContext: async () => ({}),
+    } });
+    const conditions = titles.map((_, index) => ({
+      backend: "codex" as const, threadId: String(index), when: "marked_done" as const,
+    }));
+    await inspect(tools, {
+      operation: "manage_thread_dependencies",
+      args: { action: "create", conditions, continuation: "Check the results." },
+    });
+    expect(listThreads).toHaveBeenCalledTimes(1);
+    expect(threadDependencyToolHandler.mock.calls[0]![0].conditions).toEqual(
+      [prefix, prefix, prefix, "a".repeat(198) + "🐙"].map((title, index) => ({ ...conditions[index], title })),
+    );
+  });
+
   it("requires a written continuation before a dependency is created", async () => {
     const unavailable = createTools();
     await expect(inspect(unavailable.tools, {

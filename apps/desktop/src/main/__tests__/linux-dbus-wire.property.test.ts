@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DBUS_MESSAGE_TYPE,
   DBusMessageFramer,
@@ -86,10 +86,6 @@ describe("decodeMessage on captured bus traffic", () => {
 });
 
 describe("DBusMessageFramer size limit", () => {
-  // Each chunk is appended to everything still pending, so the copying a
-  // message costs grows with its size times its chunk count: 8 MiB in
-  // 64 KiB chunks copied ~524 MiB. The limit refuses a message before any
-  // of its body is buffered.
   const reply = bytes(OPEN_URI_REPLY);
 
   it("accepts a message exactly at the limit", () => {
@@ -274,4 +270,18 @@ describe("session bus address", () => {
   it("authenticates as the process's uid", () => {
     expect(externalAuthRequest(1000).toString("latin1")).toBe("\0AUTH EXTERNAL 31303030\r\n");
   });
+});
+
+it("copies fragmented D-Bus payloads at most once after validating the header", () => {
+  const reply = bytes(OPEN_URI_REPLY);
+  const framer = new DBusMessageFramer(reply.length);
+  const concat = vi.spyOn(Buffer, "concat");
+  try {
+    const messages = Array.from(reply, byte => framer.push(Uint8Array.of(byte))).flat();
+    const copied = concat.mock.results.reduce((sum, call) => sum + call.value.length, 0);
+    expect(messages).toEqual([decodeMessage(reply)]);
+    expect(copied).toBeLessThanOrEqual(reply.length);
+  } finally {
+    concat.mockRestore();
+  }
 });

@@ -1,5 +1,5 @@
 import type { SpawnOptionsWithoutStdio } from "node:child_process";
-import { execFile, spawn } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -11,6 +11,7 @@ import {
   type AcpLaunchDescriptor,
 } from "./acp-launch-descriptor.js";
 import type { AcpJsonRpcTransport } from "./acp-client.js";
+import type { OwnedCodexProcess } from "../agent-tools/codex-agent-tool-ipc";
 import {
   createCommandInvocation,
   readJsonRpcLines,
@@ -304,6 +305,16 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
     return this.current?.line.stopped ?? false;
   }
 
+  readOwnedMcpProcess(): OwnedCodexProcess | undefined {
+    const connection = this.current;
+    const child = connection?.line.ownedChild;
+    if (!connection || !child) return undefined;
+    return {
+      child,
+      isCurrent: () => !this.closed && this.current === connection && connection.line.ownedChild === child,
+    };
+  }
+
   get antigravityPlain(): boolean {
     return this.current?.line.antigravityPlain ?? false;
   }
@@ -561,6 +572,12 @@ class AcpLineStdioTransport implements JsonRpcTransport {
 
   get stopped(): boolean {
     return this.failure !== undefined;
+  }
+
+  get ownedChild(): ChildProcess | undefined {
+    const child = this.childProcess;
+    return child instanceof ChildProcess && !this.stopped && !child.killed
+      && child.exitCode === null && child.signalCode === null ? child : undefined;
   }
 
   assertOpen(): void {
@@ -871,20 +888,37 @@ class AcpLineStdioTransport implements JsonRpcTransport {
       if (!this.stopped) this.messageHandler(line);
     });
     let stderrPreview = "";
-    stderr.on("data", (chunk: Buffer | string) => {
-      const text = String(chunk);
-      const preview = appendStderrPreview(stderrPreview, text);
-      stderrPreview = this.providerEnvOverlay?.redact(preview) ?? preview;
+    let clippedLine = false;
+    stderr.setEncoding("utf8").on("data", (text: string) => {
+      if (this.stopped) return;
+      const combined = stderrPreview + text;
+      const cut = combined.length - STDERR_PREVIEW_LIMIT;
+      if (cut > 0) {
+        clippedLine = combined[cut - 1] !== "\n" && combined[cut - 1] !== "\r";
+        stderrPreview = combined.slice(cut);
+      } else {
+        stderrPreview = combined;
+      }
     });
     child.on("close", () => {
+      let preview = stderrPreview;
+      stderrPreview = "";
       if (this.stopped) return;
+      // A vault value cut at the start of the tail can no longer be matched.
+      if (clippedLine && this.providerEnvOverlay?.hasSecrets) {
+        const end = preview.search(/[\r\n]/);
+        preview = end < 0 ? "" : preview.slice(end + 1);
+      }
+      // Normalize before masking so removing colors cannot reassemble a secret.
+      // Only the final diagnostic needs scanning, regardless of pipe read size.
+      const plain = stripAnsiControlSequences(preview);
+      const masked = this.providerEnvOverlay?.redact(plain) ?? plain;
       this.disconnect(
         unexpectedAcpExitError({
           code: child.exitCode,
           descriptor,
           signal: child.signalCode,
-          // The whole preview, so a URL split across chunks is still found.
-          stderr: redactUrlCredentials(stderrPreview),
+          stderr: redactUrlCredentials(masked).slice(-STDERR_PREVIEW_LIMIT),
         }),
         false,
       );
@@ -1021,13 +1055,6 @@ function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
-function appendStderrPreview(current: string, chunk: string): string {
-  const combined = `${current}${chunk}`;
-  return combined.length <= STDERR_PREVIEW_LIMIT
-    ? combined
-    : combined.slice(combined.length - STDERR_PREVIEW_LIMIT);
-}
-
 function unexpectedAcpExitError(params: {
   code: number | null;
   descriptor: AcpLaunchDescriptor;
@@ -1041,7 +1068,7 @@ function unexpectedAcpExitError(params: {
   const exit = params.signal
     ? `signal ${params.signal}`
     : `code ${params.code ?? "unknown"}`;
-  const stderr = stripAnsiControlSequences(params.stderr).trim();
+  const stderr = params.stderr.trim();
   return new Error(
     `${agent} ACP agent exited unexpectedly (${exit})${
       stderr ? `: ${stderr}` : "."

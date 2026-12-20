@@ -222,7 +222,10 @@ import { useFactoryBackendCatalogs } from "./useFactoryBackendCatalogs";
 import { useFactoryFederationTodos } from "./useFactoryFederationTodos";
 import { useFactoryFleetReads, type FactoryProjectFleetEntry } from "./useFactoryFleetReads";
 import { useFactoryKeyboard } from "./useFactoryKeyboard";
+import { isPublicationWorkflow, launchApproval } from "./factory-launch-policy";
+import { FactoryLaunchSetup } from "./FactoryLaunchSetup";
 import "./factory.css";
+import "./factory-launch.css";
 import "./factory-guided-setup.css";
 
 const MODE_LABELS: Record<FactoryAutopilotMode, string> = {
@@ -232,7 +235,7 @@ const MODE_LABELS: Record<FactoryAutopilotMode, string> = {
   enforce: "Enforce",
 };
 
-type FactoryOverlay = "policy" | "brief" | "mergeAll" | "keys" | "prepare" | "remotePrs" | null;
+type FactoryOverlay = "launch" | "policy" | "brief" | "mergeAll" | "keys" | "prepare" | "remotePrs" | null;
 
 const AUTOPILOT_IPC_CONCURRENCY = 2;
 
@@ -453,7 +456,7 @@ export function FactoryWindow() {
   const narrow = useFactoryNarrowWidth(windowRef);
 
   const closeOverlay = useCallback(() => {
-    if (overlay === "policy") {
+    if (overlay === "policy" || overlay === "launch") {
       unsaved.confirmLeave(() => setOverlay(null));
     } else {
       setOverlay(null);
@@ -465,8 +468,12 @@ export function FactoryWindow() {
       unsaved.confirmLeave(() => setOverlay(null));
       return;
     }
-    setAutopilotTargetProjectKey(targetProjectKey);
-    setOverlay("policy");
+    const open = () => {
+      setAutopilotTargetProjectKey(targetProjectKey);
+      setOverlay("policy");
+    };
+    if (overlay === "launch") unsaved.confirmLeave(open);
+    else open();
   }, [overlay, unsaved]);
 
   const markProjectTracked = useCallback((projectKey: string) => {
@@ -552,8 +559,9 @@ export function FactoryWindow() {
             added={added}
             overlay={overlay}
             autopilotTargetProjectKey={autopilotTargetProjectKey}
-            setOverlay={setOverlay}
+            setOverlay={overlay === "launch" ? (next) => unsaved.confirmLeave(() => setOverlay(next)) : setOverlay}
             closeOverlay={closeOverlay}
+            confirmLeave={unsaved.confirmLeave}
             openPolicyOverlay={openPolicyOverlay}
             onRefreshProjects={refreshProjects}
             onMarkProjectTracked={markProjectTracked}
@@ -684,6 +692,7 @@ function FactoryWorkspace(props: {
   autopilotTargetProjectKey?: string;
   setOverlay: (overlay: FactoryOverlay) => void;
   closeOverlay: () => void;
+  confirmLeave: (leave: () => void) => void;
   openPolicyOverlay: (targetProjectKey?: string) => void;
   onRefreshProjects: () => void;
   onMarkProjectTracked: (projectKey: string) => void;
@@ -2042,7 +2051,14 @@ function FactoryWorkspace(props: {
   }, [primaryLocalOnly, primaryProjectKey, primaryRepoWorkflow, projectWorkflowLibrary]);
 
   const [setupSaving, setSetupSaving] = useState(false);
-  const [initialPolicySection, setInitialPolicySection] = useState<"capacity" | "backend">();
+  const [initialPolicySection, setInitialPolicySection] = useState<"capacity" | "backend" | "mode">();
+  const [launchProjectKey, setLaunchProjectKey] = useState<string>();
+  function openLaunchSetup(key?: string) {
+    props.confirmLeave(() => {
+      setLaunchProjectKey(key);
+      props.setOverlay("launch");
+    });
+  }
   const primaryProjectKeyRef = useRef(primaryProjectKey);
   primaryProjectKeyRef.current = primaryProjectKey;
 
@@ -2371,26 +2387,44 @@ function FactoryWorkspace(props: {
       commitMessage?: string;
       branchName?: string;
       draft?: boolean;
+      approval?: FactoryAdvanceLocalStepRequestPayload["approval"];
       landing?: FactoryAdvanceLocalStepRequestPayload["landing"];
     },
     existingReceipt?: FactoryActionReceiptModel,
   ) => {
+    if (params.approval) {
+      const current = allQueueItemsRef.current.find((item) =>
+        item.projectKey === localItem.projectKey && item.localItem?.threadRef === localItem.threadRef)?.localItem;
+      const request = current && launchApproval(current)?.request;
+      if (existingReceipt || localItem.peer || params.draft || prePrReadState.loading || prePrReadState.error
+        || !request || request.stepId !== params.stepId || request.override !== params.override
+        || request.approval.headOid !== params.approval.headOid || request.approval.baseOid !== params.approval.baseOid
+        || request.approval.policyKey !== params.approval.policyKey) {
+        showToast("Refresh Factory and review the current evidence before approving.");
+        return;
+      }
+    } else if (isPublicationWorkflow(localItem) && (localItem.peer || params.override !== "release_hold")) {
+      showToast("Open the thread in Factory to inspect PR Late evidence before taking action.");
+      return;
+    }
     const advance = api?.advanceFactoryLocalStep;
     if (!advance) return;
     setLocalStepBusy(true);
     setLocalStepError(undefined);
     const stepEntry = localItem.plan.find((p) => p.step.id === params.stepId);
-    const verb = stepEntry?.step.kind === "open_pr" || params.override === "open_pr_now"
-      ? "Open PR"
-      : stepEntry?.step.kind === "commit"
-        ? "Commit"
-        : (stepEntry?.step.label ?? "Advance step");
+    const verb = params.override === "continue_gate" ? "Continue workflow"
+      : stepEntry?.step.kind === "open_pr" || params.override === "open_pr_now"
+        ? "Open PR"
+        : stepEntry?.step.kind === "commit"
+          ? "Commit"
+          : (stepEntry?.step.label ?? "Advance step");
     const ownerLabel = localItem.peer?.instanceLabel ?? guided.localHost.label;
     const canonicalItemId = factoryLocalQueueItemId(localItem);
-    const actionKey = `${canonicalItemId}:${params.stepId}`;
+    const actionKey = params.approval ? `workflow-approval:${canonicalItemId}:${params.stepId}` : `${canonicalItemId}:${params.stepId}`;
     const receipt = existingReceipt ?? actionReceipts.begin({
       actionKey,
       verb,
+      retryPolicy: params.approval ? "review_evidence" : undefined,
       itemTitle: localItem.title,
       itemId: canonicalItemId,
     });
@@ -2398,9 +2432,11 @@ function FactoryWorkspace(props: {
       projectKey: localItem.projectKey,
       threadRef: localItem.threadRef,
     });
-    actionReceipts.registerRetryHandler(actionKey, (retriedReceipt) => (
-      handleAdvanceLocalStep(localItem, params, retriedReceipt)
-    ));
+    if (!params.approval) {
+      actionReceipts.registerRetryHandler(actionKey, (retriedReceipt) => (
+        handleAdvanceLocalStep(localItem, params, retriedReceipt)
+      ));
+    }
     setSelectedSetupStep(undefined);
     setSelectedProblemKey(undefined);
     setSelectedReceiptId(receipt.id);
@@ -2414,11 +2450,22 @@ function FactoryWorkspace(props: {
         commitMessage: params.commitMessage,
         branchName: params.branchName,
         draft: params.draft,
+        ...(params.approval ? { approval: params.approval } : {}),
         landing: params.landing,
         ...(localItem.peer?.instanceId ? { instanceId: localItem.peer.instanceId } : {}),
         ...(localItem.ownerProjectKey ? { ownerProjectKey: localItem.ownerProjectKey } : {}),
       });
-      if (result.prUrl || result.prNumber !== undefined || result.action === "open_pr") {
+      if (params.approval && result.action === "opening_pr") {
+        actionReceipts.ack(receipt.id, ownerLabel, Date.now(), "Waiting for publication confirmation from the owner.");
+        const target = {
+          projectKey: localItem.projectKey,
+          publication: { threadRef: localItem.threadRef, headOid: params.approval.headOid },
+        };
+        setPendingReceiptTargets((prev) => ({
+          ...prev,
+          [receipt.id]: { receiptId: receipt.id, resultLabel: "PR opened", target },
+        }));
+      } else if (result.prUrl || result.prNumber !== undefined || result.action === "open_pr" || result.action === "opened_pr") {
         const resolvedPrNumber = result.prNumber ?? parsePrNumberFromUrl(result.prUrl);
         const resultLabel = resolvedPrNumber !== undefined ? `PR #${resolvedPrNumber} opened` : "PR opened";
         const hasPrIdentifier = resolvedPrNumber !== undefined || Boolean(result.prUrl);
@@ -2525,7 +2572,7 @@ function FactoryWorkspace(props: {
         failedAt: 1,
         code: isTimeout ? "timeout" : "transient",
         reason: message,
-        createdNothing: true,
+        createdNothing: !params.approval,
         diagnostics: {
           code: isTimeout ? "timeout" : "transient",
           lines: [
@@ -2538,7 +2585,7 @@ function FactoryWorkspace(props: {
     } finally {
       setLocalStepBusy(false);
     }
-  }, [actionReceipts, api?.advanceFactoryLocalStep, fleet, guided.localHost.label, online, projectByKey, showToast]);
+  }, [actionReceipts, api?.advanceFactoryLocalStep, fleet, guided.localHost.label, online, prePrReadState.error, prePrReadState.loading, projectByKey, showToast]);
 
   const handleControlContinuation = useCallback(async (
     localItem: FactoryLocalItem,
@@ -3669,12 +3716,18 @@ function FactoryWorkspace(props: {
           snippets={workflowLibrary?.snippets ?? []}
           skills={skillsByProject[item.projectKey] ?? []}
           busy={localStepBusy}
+          canApprove={!prePrReadState.loading && !hasPrePrReadError}
           error={localStepError}
           drawerRef={drawerRef}
           titleRef={titleRef}
           onClose={closeBoardDrawer}
           onOpenThread={(ref) => void props.openThread(ref)}
-          onEditWorkflow={() => props.openPolicyOverlay(item.projectKey)}
+          onEditWorkflow={() => {
+            if (!isPublicationWorkflow(localItem)) props.openPolicyOverlay(item.projectKey);
+            else if (localItem.peer) showToast("Configure PR Late on " + localItem.peer.instanceLabel);
+            else if (api?.factoryProjectSetup) openLaunchSetup(item.projectKey);
+            else showToast("PR Late setup is unavailable on this machine.");
+          }}
           onSetupSemiAuto={props.autopilot ? () => props.openPolicyOverlay(item.projectKey) : undefined}
           onAdvanceStep={(stepParams) => handleAdvanceLocalStep(localItem, stepParams)}
           onControlContinuation={
@@ -4189,6 +4242,7 @@ function FactoryWorkspace(props: {
           onUntrackProject={props.autopilot && !ownership.holder ? handleUntrackSidebarProject : undefined}
           trackingProjectKey={trackingProjectKey}
           trackingBlocked={Boolean(ownership.holder)}
+          onLaunchSetup={api?.factoryProjectSetup ? () => openLaunchSetup(primaryProject?.key) : undefined}
           onAddProject={props.adding?.add}
           addingProject={props.adding?.busy}
           homeView={homeView}
@@ -4611,7 +4665,9 @@ function FactoryWorkspace(props: {
                               ...baseLib,
                               assignments: {
                                 ...baseLib.assignments,
-                                [primaryProject.key]: { workflowId: targetWorkflowId,
+                                [primaryProject.key]: baseLib.assignments[primaryProject.key]?.workflowId === targetWorkflowId
+                                  ? baseLib.assignments[primaryProject.key]!
+                                  : { workflowId: targetWorkflowId,
                                   openPrAuthority: baseLib.assignments[primaryProject.key]?.openPrAuthority },
                               },
                             });
@@ -5133,7 +5189,24 @@ function FactoryWorkspace(props: {
           </FactorySlideover>
         ) : null}
 
-        {props.overlay === "policy" && effectiveAutopilotProject ? (
+        {/* Keep one modal mounted across project controls so its original opener survives. */}
+        {props.overlay === "launch" && api ? (
+          <FactorySlideover title="PR Late setup" titleId="factory-launch-title" onClose={props.closeOverlay}>
+            <FactoryLaunchSetup api={api} projects={props.pickerProjects} initialProjectKey={launchProjectKey}
+              items={localItems} snippets={workflowLibrary?.snippets ?? []}
+              onSaved={(saved) => {
+                if (saved.tracked) props.onMarkProjectTracked(saved.projectKey);
+                else props.onMarkProjectUntracked(saved.projectKey);
+                setWorkflowLibraryRefreshNonce((n) => n + 1);
+                setLocalRefreshNonce((n) => n + 1);
+                setAutopilotRefreshNonce((n) => n + 1);
+              }}
+              onPolicy={(key) => {
+                setInitialPolicySection("mode");
+                props.openPolicyOverlay(key);
+              }} />
+          </FactorySlideover>
+        ) : props.overlay === "policy" && effectiveAutopilotProject ? (
           <FactorySlideover
             title="Autopilot"
             titleId="factory-policy-title"
@@ -5172,6 +5245,7 @@ function FactoryWorkspace(props: {
             <FactoryLocalAutopilotPanel
               projects={props.projects}
               selectedProject={effectiveAutopilotProject}
+              onLaunchSetup={api?.factoryProjectSetup ? () => openLaunchSetup(effectiveAutopilotProject.key) : undefined}
               initialSection={initialPolicySection}
               selectedPrNumber={activeDrawerItem?.projectKey === effectiveAutopilotProject.key
                 ? activeDrawerItem.row.pr?.number

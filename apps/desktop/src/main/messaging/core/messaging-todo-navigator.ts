@@ -56,6 +56,7 @@ export type MessagingTodoSubmode =
   | "access"
   | "work_mode"
   | "placement"
+  | "review"
   | "full_access_confirm";
 
 export type MessagingTodoDraftConfig = {
@@ -1368,7 +1369,7 @@ export function buildTodoRetiredIntent(params: {
     },
     targetSurface: params.targetSurface ?? params.binding.todoSurface ?? params.binding.pinnedTodoSurface,
     status: "idle",
-    text: params.text ?? "To-dos: all open to-dos resolved.",
+    text: params.text ?? "To-dos: none ready for action.",
     actions: [],
   };
 }

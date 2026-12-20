@@ -72,12 +72,12 @@ it("bounds hostile labels and keeps user content out of snapshots", () => {
   for (let i = 0; i < 1000; i++) {
     const method = "secret-" + i;
     recordEnvelopeMethod(session, { ...envelope, method }, "sent");
-    selectPwf3Method(method, "routed", "pwf3_lite");
+    selectPwf3Method(method, "routed", "pwf3_ws");
   }
   selectPwf3Method("lane4", "direct", "legacy", "upgrade_required");
   const snapshot = snapshotPwf3Telemetry();
   expect(snapshot.innerMethods).toEqual({ "sent/routed/other": 1000 });
-  expect(snapshot.selections).toEqual({ "pwf3_lite/routed/other": 1000, "legacy/direct/lane4": 1 });
+  expect(snapshot.selections).toEqual({ "pwf3_ws/routed/other": 1000, "legacy/direct/lane4": 1 });
   expect(snapshot.fallbacks).toEqual({ upgrade_required: 1 });
   expect(JSON.stringify(snapshot)).not.toContain("secret");
   resetPwf3Telemetry();
@@ -97,14 +97,14 @@ it("counts successful Lane 4 and Lane 5 writes and excludes rejected writes", as
   const interrupted = client.sendStream({ ...frame, lane: 4 });
   client.close();
   await expect(interrupted).rejects.toThrow("interrupted");
-  expect(snapshotPwf3Telemetry().sentBytes).toEqual({ lane4: 64, blob_chunk: 64 });
-  expect(snapshotPwf3Telemetry().emissions).toEqual({ lane4: 1, blob_chunk: 1 });
+  expect(snapshotPwf3Telemetry().sentBytes).toEqual({ lane4: 64, lane5: 64 });
+  expect(snapshotPwf3Telemetry().emissions).toEqual({ lane4: 1, lane5: 1 });
 });
 
 it("distinguishes a first-hop relay from a local delivery before the router increments hopCount", () => {
   const session = { peer: envelope.sourceInstanceId, sessionBindingId: Buffer.alloc(32),
     signal: new AbortController().signal } as Session;
-  const link = new EnvelopeLink(session, [], { onEnvelope: vi.fn() }, undefined, undefined, "secret-local");
+  const link = new EnvelopeLink(session, [], { onEnvelope: vi.fn() }, undefined, "secret-local");
   link.client.startReceiving!();
   link.deliver(envelope, 100);
   link.deliver({ ...envelope, targetInstanceId: "secret-local" }, 100);
@@ -220,4 +220,25 @@ it("measures the final encoded budget when queue time shrinks the CBOR integer",
   complete();
   expect(snapshotPwf3Telemetry().sentBytes["collection.read"])
     .toBe(16 + encodeCbor(tuple("collection.read", 200, directory, undefined, tuple(route.destination, route.path, 1))).length);
+});
+
+function observe() {
+  let frames!: FrameObserver;
+  const session = { peer: "owner", observeFrames(observer: FrameObserver) { frames = observer; } } as Session;
+  observePwf3Session(session);
+  return { frames, session };
+}
+
+it("accounts for bulk frames independently of embedded federation traffic", () => {
+  const { frames } = observe();
+  for (const [type, bytes] of [[1, 64], [2, 512], [2, 128], [4, 24]] as const) {
+    frames.sent(5, type, bytes);
+    frames.received(5, 3, 24);
+  }
+  expect(snapshotPwf3Telemetry()).toMatchObject({
+    emissions: { lane5: 1 }, sentBytes: { lane5: 728 }, receivedBytes: { lane5: 96 },
+  });
+  const { emissions, innerMethods } = snapshotPwf3Telemetry();
+  expect(emissions).toEqual({ lane5: 1 });
+  expect(innerMethods).toEqual({});
 });

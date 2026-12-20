@@ -20,6 +20,8 @@ export type ForgePrToolContext = {
   privateRoots: readonly string[];
   defaultMergeMethod: () => "merge" | "squash" | "rebase";
   assertCanMerge?: (repository: ForgeRepository, number: number) => void;
+  /** Re-read enrollment after admission. The returned synchronous fence runs at dispatch. */
+  prepareCreate?: (repository: ForgeRepository, head: string) => Promise<() => void>;
   stackCatalogs?: readonly GhStackCatalog[];
   signal?: AbortSignal;
 };

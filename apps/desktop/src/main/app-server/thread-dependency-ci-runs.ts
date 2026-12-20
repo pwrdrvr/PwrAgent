@@ -151,7 +151,7 @@ export async function readGithubRunGates(get: CiRunGet, ref: CiRunRef, now: numb
   };
 }
 
-function githubRunPath(ref: CiRunRef): string {
+export function githubRunPath(ref: CiRunRef): string {
   return `repos/${encodeURIComponent(ref.repository.owner)}/${encodeURIComponent(ref.repository.repo)}/actions/runs/${ref.runId}`;
 }
 

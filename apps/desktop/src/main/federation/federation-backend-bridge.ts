@@ -1,3 +1,5 @@
+import type { CommandTag, Dispatch, DomainRead, Lookup, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
+import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import {
   pickFederatedForkThreadIngress,
@@ -932,6 +934,21 @@ function authenticateScheduledTurnOrigin<
   };
 }
 
+function authenticateClaudeReviewSource(
+  backend: StartReviewRequest["backend"],
+  runMode: StartReviewRequest["runMode"],
+  source: StartReviewRequest["messagingSource"],
+  sourceInstanceId: string,
+): NonNullable<StartReviewRequest["messagingSource"]> {
+  if (backend !== "claude" || runMode !== "claude-code-review"
+    || typeof source?.ownerId !== "string" || !source.ownerId
+    || typeof source.requestId !== "string" || !source.requestId
+    || (source.instanceId !== undefined && source.instanceId !== sourceInstanceId)) {
+    throw new Error("The messaging contact's permissions could not be preserved for this review.");
+  }
+  return { ...source, instanceId: sourceInstanceId };
+}
+
 /** What a viewer hears when the owning instance cannot unlock and remove a worktree. */
 export const REMOVE_LOCKED_WORKTREES_UNSUPPORTED_MESSAGE =
   "Update PwrAgent on the owning instance to unlock and remove this worktree.";
@@ -1036,6 +1053,10 @@ export function additionalFederationBackendCapabilities(
   if (origin?.kind === "messaging" || origin?.causalMessagingSource
     || (envelope.method === FEDERATION_BACKEND_METHODS.materializeDirectoryLaunchpad && origin?.causalMessagingAmbiguous)
     || envelope.method === FEDERATION_BACKEND_METHODS.startMessagingClaudeReview) required.push("messaging_route");
+  if (envelope.method === FEDERATION_BACKEND_METHODS.createMessagingReviewTodo
+    && (envelope.params as CreateScheduledThreadActionRequest | undefined)?.review?.runMode === "claude-code-review") {
+    required.push("turn_control", "messaging_route");
+  }
   if (envelope.method === FEDERATION_BACKEND_METHODS.updateSubthreadOrder
     && (envelope.params as UpdateSubthreadOrderRequest | undefined)?.archivePromotion) required.push("archive_subthread_promotion_v1");
   if (envelope.method === FEDERATION_BACKEND_METHODS.submitTurnRequest
@@ -2293,16 +2314,9 @@ export function registerFederationBackendHandlers(params: {
     FEDERATION_BACKEND_METHODS.startMessagingClaudeReview,
     async (envelope) => {
       const request = envelope.params as StartReviewRequest;
-      const source = request.messagingSource;
-      if (request.backend !== "claude" || request.runMode !== "claude-code-review"
-        || typeof source?.ownerId !== "string" || !source.ownerId
-        || typeof source.requestId !== "string" || !source.requestId
-        || (source.instanceId !== undefined && source.instanceId !== envelope.sourceInstanceId)) {
-        throw new Error("The messaging contact's permissions could not be preserved for this review.");
-      }
       return await params.backend.startReview({
         ...request,
-        messagingSource: { ...source, instanceId: envelope.sourceInstanceId },
+        messagingSource: authenticateClaudeReviewSource(request.backend, request.runMode, request.messagingSource, envelope.sourceInstanceId),
       });
     },
   );
@@ -2315,19 +2329,21 @@ export function registerFederationBackendHandlers(params: {
       ),
   );
   params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.createScheduledThreadAction,
+    FEDERATION_BACKEND_METHODS.createMessagingReviewTodo,
     async (envelope) => {
       const request = envelope.params as CreateScheduledThreadActionRequest;
-      return await params.backend.createScheduledThreadAction(
-        authenticateScheduledTurnOrigin({
-          request,
-          resolveSourceInstance: params.resolveSourceInstance,
-          sourceInstanceId: envelope.sourceInstanceId,
-        }),
-      );
+      const review = request.review;
+      if (request.kind !== "review" || request.origin !== "messaging" || !review?.todo?.id) {
+        throw new Error("A messaging review to-do is required.");
+      }
+      const messagingSource = review.runMode === "claude-code-review" || review.messagingSource !== undefined
+        ? authenticateClaudeReviewSource(request.backend, review.runMode, review.messagingSource, envelope.sourceInstanceId)
+        : undefined;
+      return await params.backend.createScheduledThreadAction({ ...request, review: { ...review, messagingSource } });
     },
   );
   for (const method of [
+    FEDERATION_BACKEND_METHODS.createScheduledThreadAction,
     FEDERATION_BACKEND_METHODS.createScheduledPullRequestReview,
     FEDERATION_BACKEND_METHODS.createScheduledExtendedReview,
   ]) {
@@ -2335,6 +2351,9 @@ export function registerFederationBackendHandlers(params: {
       method,
       async (envelope) => {
         const request = envelope.params as CreateScheduledThreadActionRequest;
+        if (request.review?.messagingSource !== undefined || (request.origin === "messaging" && request.review?.todo)) {
+          throw new Error("Use the messaging review to-do route to preserve admission and contact permissions.");
+        }
         return await params.backend.createScheduledThreadAction(
           authenticateScheduledTurnOrigin({
             request,
@@ -3070,6 +3089,18 @@ function singleFlightRpcKey(method: string, params: unknown): string {
   });
 }
 
+// Keep the discriminant correlated with the selector, target and typed
+// input. Outpost-only operations never belong to the desktop surface.
+export type DesktopCommand = {
+  [K in Exclude<CommandTag, `outpost.${string}`>]: Omit<Extract<Dispatch, { tag: K }>, "owner" | "payloadHash">
+}[Exclude<CommandTag, `outpost.${string}`>];
+
+export interface DesktopDomainClient {
+  read<Q extends DomainRead>(query: Q, signal?: AbortSignal): Promise<QueryResult<Q["tag"]>>;
+  dispatch(command: DesktopCommand, signal?: AbortSignal): Promise<Receipt>;
+  receipt(lookup: Lookup, signal?: AbortSignal): Promise<Receipt>;
+}
+
 export class FederationRemoteBackendClient implements FederationBackendOperations {
   private readonly pendingThreadReads = new Map<string, Promise<AppServerReadThreadResponse>>();
   constructor(
@@ -3081,7 +3112,28 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       | Promise<AppServerReadThreadResponse> = (response) => response,
     private readonly prepareTurnInput?: PrepareOutgoingFederationTurnInput,
     private readonly senderInstanceId?: () => FederationInstanceId,
+    private readonly desktop?: () => DesktopDomainClient | undefined,
   ) {}
+
+  // Resolve for every invocation. A window can survive migration, revocation
+  // and reconnection. Only the standalone transport has no native domain.
+  private requireDesktop() {
+    const client = this.desktop?.();
+    if (!client) throw new Error("This operation requires PWF3.");
+    return client;
+  }
+
+  async readDesktop<Q extends DomainRead>(query: Q, signal?: AbortSignal) {
+    return this.requireDesktop().read(query, signal);
+  }
+
+  async dispatchDesktop(command: DesktopCommand, signal?: AbortSignal) {
+    return this.requireDesktop().dispatch(command, signal);
+  }
+
+  async desktopReceipt(lookup: Lookup, signal?: AbortSignal) {
+    return this.requireDesktop().receipt(lookup, signal);
+  }
 
   async remoteProject(request: RemoteProjectRequest): Promise<RemoteProjectResult> {
     return await this.rpc.request<RemoteProjectResult>({
@@ -4094,6 +4146,18 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     request: CreateScheduledThreadActionRequest,
   ): Promise<ScheduledThreadActionMutationResponse> {
     if (request.review?.runMode !== undefined) await this.assertReviewModeOwner(request.backend);
+    if (request.origin === "messaging" && request.review?.todo) {
+      try {
+        return await this.rpc.request<ScheduledThreadActionMutationResponse>({
+          method: FEDERATION_BACKEND_METHODS.createMessagingReviewTodo, params: request,
+        });
+      } catch (error) {
+        if (hasFederationErrorCode(error, "method_not_found")) {
+          throw new Error("Update PwrAgent on the owning instance to admit messaging review to-dos and preserve contact permissions.", { cause: error });
+        }
+        throw error;
+      }
+    }
     const route = request.review ? federationReviewRoute(request.review) : "review";
     return await withExtendedReviewOwner(route, async () => await this.rpc.request<ScheduledThreadActionMutationResponse>({
       // A distinct route makes older owners fail closed instead of treating

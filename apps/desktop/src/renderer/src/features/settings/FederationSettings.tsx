@@ -91,6 +91,7 @@ type FederationSettingsProps = {
   snapshot: DesktopSettingsSnapshot;
   /** Section slug from the Settings nav (`FEDERATION_NAV_SECTIONS`). */
   focusSectionId?: string;
+  onEditSharing?: (id: string) => void;
   onOpenInvites?: () => void;
 };
 
@@ -1044,7 +1045,7 @@ export function FederationSettings(props: FederationSettingsProps) {
       <CloudflareSetup
         pairingSession={pairingSession}
         edgePolicyRevision={edgePolicyRevision}
-        phones={(enabled, checking, repair) => <ConnectSetup api={props.desktopApi} enabled={enabled} checking={checking} repair={repair} pairRef={pairPhone} />}
+        phones={options => <ConnectSetup {...options} api={props.desktopApi} pairRef={pairPhone} />}
         onPair={() => pairPhone.current?.()}
         api={props.desktopApi}
         // The saved listener, not the form's unsaved edits: Create writes
@@ -2227,6 +2228,7 @@ export function FederationSettings(props: FederationSettingsProps) {
       </SettingsSection>
 
       <OutpostModelProxiesSettings
+        onEditSharing={props.onEditSharing}
         desktopApi={props.desktopApi}
         snapshot={props.snapshot}
         peers={effectiveHealth.peers}

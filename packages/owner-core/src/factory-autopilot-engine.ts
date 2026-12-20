@@ -270,6 +270,7 @@ export type FactoryRunEvent =
   }
   | {
     kind: "conditional_merge_updated";
+    expectedGate?: Pick<FactoryConditionalMergeGate, "id" | "status" | "updatedAt" | "turnId"> | null;
     gate: FactoryConditionalMergeGate;
     at: number;
   }
@@ -2072,57 +2073,18 @@ export function reduceFactoryRun(
     }
 
     case "conditional_merge_updated": {
-      next.conditionalMergeGate = structuredClone(event.gate);
-      if (event.gate.status === "merged") {
-        next.prLifecycle = "merged";
-        next.stage = "land";
-        next.status = "completed";
-        next.activeRole = undefined;
-        next.blockerKind = undefined;
-        next.blockerReason = undefined;
-        pushStep({
-          id: `conditional-merged:${event.gate.id}`,
-          stage: "land",
-          kind: "client_merged",
-          status: "done",
-          title: `Merged #${event.gate.prNumber} after conditional gate`,
-          detail: event.gate.reason ?? `Merged commit ${(event.gate.targetHeadOid ?? event.gate.initialHeadOid ?? "").slice(0, 7)} after follow-up, review, and CI passed.`,
-          evidenceRef: event.gate.targetHeadOid ?? event.gate.initialHeadOid,
-          startedAt: event.at,
-          completedAt: event.at,
-        });
-      } else if (event.gate.status === "queued") {
-        next.stage = "land";
-        next.status = "active";
-        next.blockerKind = undefined;
-        next.blockerReason = undefined;
-        pushStep({
-          id: `conditional-queued:${event.gate.id}`,
-          stage: "land",
-          kind: "client_merge_queued",
-          status: "done",
-          title: `Admitted #${event.gate.prNumber} to merge queue`,
-          detail: event.gate.reason ?? `Admitted commit ${(event.gate.targetHeadOid ?? event.gate.initialHeadOid ?? "").slice(0, 7)} to GitHub merge queue.`,
-          evidenceRef: event.gate.targetHeadOid ?? event.gate.initialHeadOid,
-          startedAt: event.at,
-          completedAt: event.at,
-        });
-      } else if (event.gate.status === "aborted") {
-        next.status = "needs_you";
-        next.blockerKind = "enqueue_failed";
-        next.blockerReason = event.gate.reason ?? "Conditional auto-merge aborted";
-        pushStep({
-          id: `conditional-aborted:${event.gate.id}`,
-          stage: "land",
-          kind: "client_merge_cancelled",
-          status: "gate",
-          title: `Parked conditional merge for #${event.gate.prNumber}`,
-          detail: event.gate.reason ?? "Conditional auto-merge aborted and raised a Project to-do decision card.",
-          evidenceRef: event.gate.targetHeadOid ?? event.gate.initialHeadOid,
-          startedAt: event.at,
-          completedAt: event.at,
-        });
+      if (event.expectedGate !== undefined && (event.expectedGate?.id !== current.conditionalMergeGate?.id
+        || event.expectedGate?.status !== current.conditionalMergeGate?.status
+        || event.expectedGate?.turnId !== current.conditionalMergeGate?.turnId
+        || event.expectedGate?.updatedAt !== current.conditionalMergeGate?.updatedAt)) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
       }
+      if (event.gate.status === "merging" && (isStopped() || next.review.pendingComments?.length || next.review.openBlockers)) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      next.conditionalMergeGate = structuredClone(event.gate);
+      if (isStopped() && event.gate.status === "aborted") return finalize(current, next, effects, observeEntries, event.at);
+      recordConditionalMergeOutcome(next, event, pushStep);
       return finalize(current, next, effects, observeEntries, event.at);
     }
 
@@ -2134,6 +2096,63 @@ export function reduceFactoryRun(
       next.spendUsd = normalized;
       return finalize(current, next, effects, observeEntries, event.at);
     }
+  }
+}
+
+function recordConditionalMergeOutcome(
+  next: FactoryRun,
+  event: Extract<FactoryRunEvent, { kind: "conditional_merge_updated" }>,
+  pushStep: (step: FactoryRunStep) => void,
+): void {
+  if (event.gate.status === "merged") {
+    next.prLifecycle = "merged";
+    next.stage = "land";
+    next.status = "completed";
+    next.activeRole = undefined;
+    next.blockerKind = undefined;
+    next.blockerReason = undefined;
+    pushStep({
+      id: `conditional-merged:${event.gate.id}`,
+      stage: "land",
+      kind: "client_merged",
+      status: "done",
+      title: `Merged #${event.gate.prNumber} after conditional gate`,
+      detail: event.gate.reason ?? `Merged commit ${(event.gate.targetHeadOid ?? event.gate.initialHeadOid ?? "").slice(0, 7)} after follow-up, review, and CI passed.`,
+      evidenceRef: event.gate.targetHeadOid ?? event.gate.initialHeadOid,
+      startedAt: event.at,
+      completedAt: event.at,
+    });
+  } else if (event.gate.status === "queued") {
+    next.stage = "land";
+    next.status = "active";
+    next.blockerKind = undefined;
+    next.blockerReason = undefined;
+    pushStep({
+      id: `conditional-queued:${event.gate.id}`,
+      stage: "land",
+      kind: "client_merge_queued",
+      status: "done",
+      title: `Admitted #${event.gate.prNumber} to merge queue`,
+      detail: event.gate.reason ?? `Admitted commit ${(event.gate.targetHeadOid ?? event.gate.initialHeadOid ?? "").slice(0, 7)} to GitHub merge queue.`,
+      evidenceRef: event.gate.targetHeadOid ?? event.gate.initialHeadOid,
+      startedAt: event.at,
+      completedAt: event.at,
+    });
+  } else if (event.gate.status === "aborted") {
+    next.status = "needs_you";
+    next.blockerKind = "enqueue_failed";
+    next.blockerReason = event.gate.reason ?? "Conditional auto-merge aborted";
+    pushStep({
+      id: `conditional-aborted:${event.gate.id}`,
+      stage: "land",
+      kind: "client_merge_cancelled",
+      status: "gate",
+      title: `Parked conditional merge for #${event.gate.prNumber}`,
+      detail: event.gate.reason ?? "Conditional auto-merge aborted and raised a Project to-do decision card.",
+      evidenceRef: event.gate.targetHeadOid ?? event.gate.initialHeadOid,
+      startedAt: event.at,
+      completedAt: event.at,
+    });
   }
 }
 

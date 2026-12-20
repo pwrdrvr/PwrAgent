@@ -69,8 +69,9 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
   // action projections, app update notices, targeted managed membership,
   // subthread lookup indexes, pin mount tokens, lifetime automation cost,
   // transcript accounting indexes, pending ACP compaction storage, Factory
-  // workflow tables (review coverage verdicts too), the active merge-hold
-  // lookup, active notice protection, Factory owner device name, turn routing,
+  // workflow tables (including review coverage and launch spend), script
+  // service tables, the active merge-hold lookup, active notice protection,
+  // Factory owner device name, turn routing,
   // workflow setup, bindings, event rules and action journal, cache-read
   // reporting, automation savings, Dreaming correction indexes,
   // the callback handle lookup index, and the PWF3 command log.
@@ -94,6 +95,9 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.tbl_name !== "factory_review_coverage_verdicts"
     && row.tbl_name !== "factory_queue_snoozes"
     && row.tbl_name !== "factory_workflow_runs"
+    && row.tbl_name !== "factory_launch_days"
+    && row.tbl_name !== "factory_launch_threads"
+    && row.tbl_name !== "factory_launch_spend"
     && row.tbl_name !== "factory_thread_continuations"
     && row.tbl_name !== "factory_standing_grants"
     && row.tbl_name !== "factory_standing_jobs"
@@ -129,6 +133,9 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.tbl_name !== "script_versions"
     && row.tbl_name !== "script_kv"
     && row.tbl_name !== "script_runs"
+    && row.tbl_name !== "script_apis"
+    && row.tbl_name !== "script_objects"
+    && row.tbl_name !== "script_object_leases"
     && row.tbl_name !== "thread_compaction_recovery_guards"
     && row.tbl_name !== "thread_automatic_wake_guards"
     && row.tbl_name !== "thread_automatic_wake_admissions"
@@ -185,6 +192,9 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.name !== "idx_threads_subthread_parent"
     && row.name !== "remote_thread_pin_mount_insert"
     && row.name !== "remote_thread_pin_mount_update"
+    && row.name !== "navigation_unread_baseline_threads"
+    && row.name !== "navigation_unread_startup_creations"
+    && row.name !== "index_navigation_unread_baseline"
   ).map(row => {
     switch (row.name) {
       case "app_runtime_instances":

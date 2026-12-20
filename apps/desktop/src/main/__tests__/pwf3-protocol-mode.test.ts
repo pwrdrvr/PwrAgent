@@ -77,7 +77,7 @@ vi.mock("../app-server/backend-registry", () => ({
     materializeDirectoryLaunchpad: async (_request: unknown, options: { resolveInput: () => Promise<unknown[]> }) => {
       const input = await options.resolveInput();
       expect(input).toEqual([{ type: "text", text: expect.stringMatching(/^Start/) }]);
-      return { backend: "codex", threadId: "file-child", workMode: "worktree" };
+      return { backend: "codex", threadId: "file-child", executionMode: "default", workMode: "worktree" };
     },
     assertProjectAcceptsThreadMessage: () => {},
     getLocalFilePrivateStorageRoots: () => [],
@@ -695,10 +695,11 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     created({ backend: "codex", threadId: "created" });
     const recovered = new ThreadOrigins(join(mocks.profile, "state/pwf3/thread-origins"));
     const mutation = { ...start, method: "backend.renameThread", params: { backend: "codex", threadId: "created" } };
-    expect(recovered.get("codex", "created")).toBe("client_one");
+    expect(recovered.get("codex", "created")).toBeUndefined();
     expect(() => recovered.authorize(owner, mutation, "turn_control")).not.toThrow();
-    expect(() => recovered.authorize(navigation, mutation, "turn_control")).toThrow();
+    expect(() => recovered.authorize(owner, { ...mutation, params: { backend: "codex", threadId: "thread_one" } }, "turn_control")).not.toThrow();
     expect(() => recovered.authorize(owner, { ...mutation, params: { link_origin: "client_one" } })).toThrow();
+    expect(() => recovered.authorize(owner, { ...mutation, params: { linkOriginId: "client_one" } })).toThrow();
     const beforeRename = navigation.directory!.seq;
     const subscription = {
       current: { state: 0, rangeRev: new Uint8Array(32), resumeSeq: beforeRename },
@@ -721,13 +722,13 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     expect.soft(navigation.directory?.peers.get("gateway_one")?.statusFlags).toBe(1);
     const data = Buffer.alloc(512 * 1024, 17);
     const sha256 = createHash("sha256").update(data).digest("hex");
-    await client.client.sendEnvelopeWithBackpressure!({
+    await expect(client.client.sendEnvelopeWithBackpressure!({
       id: "test_blob", sourceInstanceId: "client_one", targetInstanceId: "gateway_one",
       protocolVersion: 1, createdAt: Date.now(), transferId: "blob_one", kind: "blob_chunk",
       chunkIndex: 0, chunkCount: 1, totalSize: data.length, sha256, name: "proof.bin", inputType: "localFile", data,
-    });
-    const persisted = readFileSync(join(mocks.profile, "state/federation-turn-inputs/client_one", sha256, "proof.bin"));
-    expect(persisted.equals(data)).toBe(true);
+    })).rejects.toThrow("native resource");
+    expect(() => readFileSync(join(mocks.profile, "state/federation-turn-inputs/client_one", sha256, "proof.bin")))
+      .toThrow(expect.objectContaining({ code: "ENOENT" }));
     const thread = { backend: "codex" as const, threadId: "thread_one" };
     const terminal = client.remotePty({ scope: "remote", instanceId: "gateway_one" });
     const events = vi.fn();

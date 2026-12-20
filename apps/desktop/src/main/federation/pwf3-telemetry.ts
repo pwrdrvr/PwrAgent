@@ -2,12 +2,13 @@ import { Pwf3ProfileId } from "@pwragent/shared/contracts/pwf3";
 import type { FrameObserver, Session } from "@pwragent/federation/pwf3-transport/session";
 import type { FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 
-type Carrier = "pwf3_ws" | "pwf3_lite" | "legacy";
+type Carrier = "pwf3_ws" | "legacy";
 type Route = "direct" | "routed";
 type Fallback = "unavailable" | "upgrade_required" | "closed";
 const known = new Set([
-  "federation.envelope", "backend.readThread", "blob_chunk", "collection.read", "collection.subscribe",
+  "federation.envelope", "backend.readThread", "collection.read", "collection.subscribe",
   "resource.prepare", "resource.open", "resource.status", "resource.commit", "resource.abort",
+  "domain.read", "command.dispatch", "command.receipt", "events.subscribe", "thread.subscribe",
   "relay.tcp", "relay.pty", "lane4", "lane5", "rpc", "thread.readPage",
   "backend.searchNavigationThreads", "backend.listThreads", "backend.startThread", "backend.renameThread",
   "navigation.read", "navigation/invalidated", "response", "error",
@@ -68,22 +69,39 @@ const observer: FrameObserver = {
   },
   sent(lane, frameType, size, method) {
     if (lane !== 2 && lane !== 4 && lane !== 5) return;
-    const name = lane === 4 ? "lane4" : lane === 5 ? "blob_chunk" : label(method ?? "rpc");
+    const name = lane === 4 ? "lane4" : lane === 5 ? "lane5" : label(method ?? "rpc");
     add(counts.sentBytes, name, size);
     if (lane === 4 || frameType === 1) add(counts.emissions, name);
   },
   received(lane, frameType, size, error) {
     if (lane !== 2 && lane !== 4 && lane !== 5) return;
-    add(counts.receivedBytes, lane === 4 ? "lane4" : lane === 5 ? "blob_chunk" : "rpc", size);
+    add(counts.receivedBytes, lane === 4 ? "lane4" : lane === 5 ? "lane5" : "rpc", size);
     if (error !== undefined) add(counts.outcomes, String(error));
     else if (lane === 2 && frameType === 2) add(counts.outcomes, "ok");
   },
 };
 
-export function observePwf3Session(session: Session) {
+export function observePwf3Session(session: Session, extraObserver?: FrameObserver) {
   for (const id of Object.values(Pwf3ProfileId)) {
     const version = session.profiles?.get(id);
     if (version) add(counts.profiles, id + "/" + (version === 1 ? "1" : "other"));
   }
-  session.observeFrames?.(observer);
+  if (!extraObserver) {
+    session.observeFrames?.(observer);
+    return;
+  }
+  session.observeFrames?.({
+    selected(method, routed) {
+      observer.selected(method, routed);
+      extraObserver.selected(method, routed);
+    },
+    sent(lane, frameType, size, method, meta) {
+      observer.sent(lane, frameType, size, method, meta);
+      extraObserver.sent(lane, frameType, size, method, meta);
+    },
+    received(lane, frameType, size, error, meta) {
+      observer.received(lane, frameType, size, error, meta);
+      extraObserver.received(lane, frameType, size, error, meta);
+    },
+  });
 }

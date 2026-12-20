@@ -1,6 +1,5 @@
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
-import { Pwf3Codec } from "../../pwf3/codec";
 import { Mux } from "../mux";
 import { fields } from "../session";
 
@@ -46,26 +45,29 @@ it("agrees with eligible streams under credit changes and cancellation", () => {
   });
 });
 
-// Count visits to stored frames, independent of JS engine timing or array optimizations.
+// Count map lookups/scans during cancellation, independent of JS engine timing.
 function cancellationWork(n: number) {
   const mux = new Mux();
-  let reads = 0;
-  const decode = Pwf3Codec.decode;
-  const spy = vi.spyOn(Pwf3Codec, "decode").mockImplementation(bytes => {
-    const result = decode(bytes);
-    if (result.ok) {
-      const id = result.value.streamId;
-      Object.defineProperty(result.value, "streamId", { get() { reads++; return id; } });
-    }
-    return result;
+  for (let i = 1; i <= n; i++) mux.push(request(i), 0);
+  let ops = 0;
+  const get = Map.prototype.get;
+  const values = Map.prototype.values;
+  const getSpy = vi.spyOn(Map.prototype, "get").mockImplementation(function (this: Map<unknown, unknown>, key: unknown) {
+    ops++;
+    return get.call(this, key);
+  });
+  const valuesSpy = vi.spyOn(Map.prototype, "values").mockImplementation(function (this: Map<unknown, unknown>) {
+    ops += this.size;
+    return values.call(this);
   });
   try {
-    for (let i = 1; i <= n; i++) mux.push(request(i), 0);
     for (let i = n; i >= 1; i--) expect(mux.cancelQueued(i)).toBe(true);
     expect(mux.take()).toBeUndefined();
-    return reads;
+    expect(ops).toBeGreaterThanOrEqual(n);
+    return ops;
   } finally {
-    spy.mockRestore();
+    getSpy.mockRestore();
+    valuesSpy.mockRestore();
   }
 }
 

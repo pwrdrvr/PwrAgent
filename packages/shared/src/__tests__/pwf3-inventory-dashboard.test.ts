@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { Pwf3CollectionId as Id, WireErrorCode as E, type DetCbor } from "../contracts/pwf3";
-import { authorizePwf3Operation, PeerRole, validatePwf3Response } from "../contracts/pwf3-registry";
+import { authorizePwf3Operation, PeerRole, validatePwf3Response, validatePwf3StreamItem } from "../contracts/pwf3-registry";
 import { SchemaError } from "../contracts/pwf3-schema";
 
 // Wire maps as ConnectReads writes them: positional, undefined slots omitted.
@@ -81,6 +81,45 @@ describe("THREAD_LIST inventory projection", () => {
     expect(items[0]!.reviews).toHaveLength(8);
     for (const state of ["checking", "complete"]) accepts(inventoryScope, page([], tuple(state)));
     accepts(inventoryScope, page([]));
+    validatePwf3Response("collection.read", read(inventoryScope), page([], tuple("complete", "Studio")), 256n, 3);
+    for (const name of ["", "a".repeat(65), "bad\u202ename"]) {
+      expect(() => validatePwf3Response("collection.read", read(inventoryScope),
+        page([], tuple("complete", name)), 256n, 3)).toThrow(SchemaError);
+    }
+  });
+
+  it.each([undefined, 2, 3])("allows names only on direct v3 inventory reads and batches (version %s)", version => {
+    const named = page([], tuple("complete", "Studio"));
+    const batch = tuple(1, 2, 3, [named], undefined, 1);
+    for (const scope of [inventoryScope, exact]) {
+      const request = read(scope);
+      const sub = tuple(1, "collection", request, tuple(1, 2));
+      const response = () => validatePwf3Response("collection.read", request, named, 256n, version);
+      const event = () => validatePwf3StreamItem("events.subscribe", sub, batch, 256n, version);
+      if (version === 3 && scope === inventoryScope) {
+        expect(response).not.toThrow();
+        expect(event).not.toThrow();
+      } else {
+        expect(response).toThrow(SchemaError);
+        expect(event).toThrow(SchemaError);
+      }
+      sub.set(5, tuple("owner", ["viewer"], 1));
+      expect(event).toThrow(SchemaError);
+    }
+  });
+
+  it("requires v4 for selected forge verification and rejects verification subscriptions", () => {
+    const scope = new Map(exact).set(4, tuple("github.com", "pwrdrvr", "PwrAgnt", 5592));
+    const request = tuple(Id.THREAD_LIST, scope, undefined, 1);
+    const support = (v: number) => ({ profiles: new Map([[1, v]]), coreFeatureBits: 256n });
+    expect(authorizePwf3Operation(PeerRole.client, support(3), 1n, "collection.read", request)).toBe(E.ERR_PROFILE_UNSUPPORTED);
+    expect(authorizePwf3Operation(PeerRole.client, support(4), 1n, "collection.read", request)).toBeUndefined();
+    expect(authorizePwf3Operation(PeerRole.client, support(4), 1n, "events.subscribe",
+      tuple(1, "collection", request, tuple(1, 2)))).toBe(E.ERR_INVALID_REQUEST);
+    const result = page([inventoryRow({ 21: [review()], 22: 1 })], tuple(123));
+    validatePwf3Response("collection.read", request, result, 256n, 4);
+    expect(() => validatePwf3Response("collection.read", request, result, 256n, 3)).toThrow(SchemaError);
+    rejects(exact, result);
   });
 
   it("accepts minimal rows and reviews", () => {

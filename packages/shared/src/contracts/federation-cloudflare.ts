@@ -71,6 +71,9 @@ export type CloudflareSignInStatus = {
 export type CloudflareSetupRequest =
   | { action: "connect-status" | "connect-unlink" | "connect-retry" | "connect-pair" | "connect-dismiss" }
   | { action: "connect-gateway" }
+  | { action: "connect-owner" | "connect-route-pair" }
+  | { action: "connect-share"; enabled: boolean }
+  | { action: "connect-forward"; key: string; enabled: boolean }
   /**
    * One click from Unavailable to Connect online for a sign-in gateway missing
    * its Access values: sign in if needed, read the values back, then check
@@ -217,8 +220,10 @@ export type CloudflareSetupStatus = {
      */
     compatibility?: { observedAt: number; detail: string };
     hostname?: string;
-    devices?: { key: string; send: boolean }[];
-    invite?: { url: string; nonce: string; expires: number; candidate?: { key: string; code: string } };
+    viaOnly?: boolean;
+    share?: boolean;
+    devices?: { key: string; send: boolean; forward?: boolean }[];
+    invite?: { routed?: boolean; url: string; nonce: string; expires: number; candidate?: { key: string; code: string } };
   };
   /**
    * For a sign-in gateway: the saved Access values phones need that this

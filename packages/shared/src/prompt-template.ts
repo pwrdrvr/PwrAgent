@@ -14,7 +14,7 @@ export type PromptMode = "render" | "skip" | "fallback";
 export type PromptInput =
   | { template: string; vars?: PromptValues; prompt?: never }
   | { prompt: string; template?: never; vars?: never };
-export type PromptSelection = { key: string; scope: PromptScope | "builtin"; version: string };
+export type PromptSelection = { project?: string; key: string; scope: PromptScope | "builtin"; version: string };
 export type PromptReceipt = {
   selections: PromptSelection[];
   digest: string;

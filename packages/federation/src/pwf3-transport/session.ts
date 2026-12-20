@@ -1,5 +1,5 @@
 import {
-  PWF3_REKEY_RECORDS, Pwf3CollectionId as Id, Pwf3CoreFeature, Pwf3Flag, Pwf3FrameType,
+  PWF3_HEADER_BYTES, PWF3_REKEY_RECORDS, Pwf3CollectionId as Id, Pwf3CoreFeature, Pwf3Flag, Pwf3FrameType,
   Pwf3ProfileId as Profile, WireErrorCode as E, wireRetryable, type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
 import { PeerRole, route as routeSchema, sessionRole, wireError } from "@pwragent/shared/contracts/pwf3-registry";
@@ -20,11 +20,19 @@ export interface Port {
   close(code: E): void;
 }
 
+export interface FrameMeta {
+  uncompressedBytes?: number;
+  compressed?: boolean;
+  method?: string;
+  error?: E;
+  latencyMs?: number;
+}
+
 // Only transport metadata crosses this boundary. No payload or endpoint identifiers.
 export interface FrameObserver {
   selected(method: string, routed?: boolean): void;
-  sent(lane: number, frameType: number, bytes: number, method?: string): void;
-  received(lane: number, frameType: number, bytes: number, error?: E): void;
+  sent(lane: number, frameType: number, bytes: number, method?: string, meta?: FrameMeta): void;
+  received(lane: number, frameType: number, bytes: number, error?: E, meta?: FrameMeta): void;
 }
 
 export interface Options extends crypto.Negotiation {
@@ -34,6 +42,8 @@ export interface Options extends crypto.Negotiation {
   supportsNative?: (method: string) => boolean;
   /** Only a route-aware desktop handler may accept key 5 on navigation reads. */
   routedNavigation?: boolean;
+  /** Local evidence of a direct Access-verified Connect socket, never a peer declaration. */
+  verifiedConnectIngress?: boolean;
   /** Desktop direct streams use the same opener parity as relay bindings. */
   directionalStreams?: boolean;
   /** Separate ceiling for reverse calls into the initiator. Defaults to no access. */
@@ -79,6 +89,27 @@ function rpcRule(method: DetCbor | undefined, params: DetCbor | undefined) {
   return collection ? [collection[0], collection[1], 1] as const : base;
 }
 
+function boundMethodLabel(value: unknown): string {
+  return typeof value === "string" && (methods.has(value) || registeredMethod(value)) ? value : "other";
+}
+
+function uncompressedFrameSize(frame: Pwf3Frame): number {
+  return PWF3_HEADER_BYTES + (frame.route ? frame.route.length : 0) + frame.payload.length;
+}
+
+function extractSubResetError(payload: Uint8Array): E | undefined {
+  const decoded = decodeCbor(payload);
+  if (!decoded.ok || !(decoded.value instanceof Map)) return undefined;
+  const code = decoded.value.get(3);
+  return typeof code === "number" && Number.isInteger(code) ? (code as E) : undefined;
+}
+
+function extractInboundRpcMethod(payload: Uint8Array): string | undefined {
+  const decoded = decodeCbor(payload);
+  if (!decoded.ok || !(decoded.value instanceof Map)) return undefined;
+  return boundMethodLabel(decoded.value.get(1));
+}
+
 const blobScope = 512n;
 // The mux recognizes reverse relay IDs. Keep reverse direct bindings in a
 // separate internal mask so dropping the forward grant leaves them intact.
@@ -90,6 +121,7 @@ function isPublication({ lane, frameType }: Pwf3Frame) {
 }
 
 function dataScope({ lane, frameType }: Pwf3Frame) {
+  if (lane === 4 && frameType === Pwf3FrameType.RealtimeIo.CONNECT) return 0n;
   if (lane === 4) return frameType <= 2 || frameType === 6 ? 64n : 128n;
   if (lane === 5) return blobScope;
   return lane === 3 || (lane === 1 && frameType === 8) ? 1n : 0n;
@@ -97,9 +129,13 @@ function dataScope({ lane, frameType }: Pwf3Frame) {
 
 function budget(frame: Pwf3Frame, elapsed: number) {
   const map = body(frame);
-  const left = uint(map.get(2)) - Math.ceil(elapsed);
+  const spent = Math.ceil(elapsed);
+  const left = uint(map.get(2)) - spent;
+  if (spent <= 0) {
+    return { left, changed: false, method: map.get(1), frame };
+  }
   map.set(2, Math.max(left, 0));
-  return { left, method: map.get(1), frame: { ...frame, payload: encodeCbor(map) } };
+  return { left, changed: true, method: map.get(1), frame: { ...frame, payload: encodeCbor(map) } };
 }
 
 function responseValid(call: NativeCall, frame: Pwf3Frame) {
@@ -133,11 +169,14 @@ export class Session {
   private rxEpoch = 0;
   private expected = 0n;
   private partial?: { parts: Buffer[]; remaining: number };
-  private readonly codec = { zstd: false };
+  private readonly codec = { zstd: false, compress: true };
   private mux = new Mux(this.codec);
   private lastRequestId = 0;
   private allocatedId = 0;
   private observer?: FrameObserver;
+  // WINDOW_UPDATE returns encoded bytes, which can span multiple writes.
+  // Keep only boundaries and callbacks, never the output buffers.
+  private readonly realtimeCredit = new Map<number, Set<{ remaining: number; done?: () => void }>>();
 
   observeFrames(observer: FrameObserver) {
     this.observer = observer;
@@ -166,7 +205,9 @@ export class Session {
   private readonly dataTasks = new Map<bigint, AbortController>();
   private readonly reverseTasks = new Map<bigint, AbortController>();
   private lifetime = new AbortController();
-  private pendingRpc = new Map<number, { remove: () => void; required: bigint; native?: NativeCall }>();
+  private pendingRpc = new Map<number, {
+    remove: () => void; required: bigint; native?: NativeCall; startedAt: number; method: string;
+  }>();
   private timer: ReturnType<typeof setInterval>;
   private selected = 0n;
   private localGrant = 0n;
@@ -186,9 +227,23 @@ export class Session {
     if (this.client) port.write(crypto.encodeClientInit(this.client.init), () => {});
   }
 
+  private connectFrame?: (frame: Pwf3Frame) => void | Promise<void>;
+  private connectNarrowed?: () => void;
+
+  bindConnect(receive: (frame: Pwf3Frame) => void | Promise<void>, narrowed: () => void) {
+    if (!this.profiles?.has(Profile.CONNECT) || this.connectFrame) throw protocol;
+    this.connectFrame = receive;
+    this.connectNarrowed = narrowed;
+  }
+
   get signal() { return this.lifetime.signal; }
   get localId() { return this.options.identity.id; }
   get peer() { return this.keys?.peer.id; }
+  get authenticatedConnectIngress() {
+    if (!this.options.verifiedConnectIngress || this.client || this.closed || !this.keys) return false;
+    const { peer } = this.keys;
+    return peer.id === "device-" + Buffer.from(peer.key).toString("base64url");
+  }
   get sessionBindingId() { return this.keys?.sessionBindingId; }
   get features() { return this.selected; }
   get peerRole() { return this.remoteRole; }
@@ -308,6 +363,7 @@ export class Session {
     this.mux.discardRevoked(lost, local, transfer);
     if (!transfer) this.mux.discardRevoked(lost << reverseMaskShift);
     this.subscriptions.revoke(local, lost);
+    this.connectNarrowed?.();
     const tasks = transfer ? this.dataTasks : this.reverseTasks;
     for (const [scope, task] of tasks) {
       if (scope & lost) {
@@ -338,6 +394,7 @@ export class Session {
     this.rx?.zeroize();
     this.keys?.zeroize();
     this.lifetime.abort();
+    this.realtimeCredit.clear();
     this.subscriptions.close();
     for (const { task } of this.running.values()) task.abort();
     for (const task of this.dataTasks.values()) task.abort();
@@ -377,7 +434,7 @@ export class Session {
       const common = new Map<number, number>();
       for (const [id, version] of init.profiles) {
         const local = profiles.get(id);
-        if (local && id <= Profile.RESOURCE_CHECKOUTS) common.set(id, Math.min(local, version));
+        if (local && id <= Profile.CONNECT) common.set(id, Math.min(local, version));
       }
       this.selected = features & init.features & 511n;
       this.server = crypto.respond(identity, init, {
@@ -442,7 +499,9 @@ export class Session {
       signal.removeEventListener("abort", cancel);
       this.pendingRpc.delete(streamId);
     };
-    this.pendingRpc.set(streamId, { remove, required, native });
+    this.pendingRpc.set(streamId, {
+      remove, required, native, startedAt: this.options.now(), method: boundMethodLabel(method),
+    });
     this.send({ lane: 2, frameType: 1, streamId, flags: 0, payload });
   }
 
@@ -467,7 +526,7 @@ export class Session {
 
   // Await each write before pulling the next chunk. The mux owns the credit
   // decision, so competing producers cannot race on a stale readiness check.
-  sendStream(frame: Pwf3Frame): Promise<void> {
+  sendStream(frame: Pwf3Frame, consumed?: () => void): Promise<void> {
     return new Promise((resolve, reject) => {
       if (this.closed || !this.remoteRole || !(frame.lane === 4 || frame.lane === 5 || isPublication(frame)
         || (frame.lane === 2 && frame.frameType === 5))) throw new Error("Invalid stream send");
@@ -478,7 +537,8 @@ export class Session {
         else reject(new Error("PWF3 stream interrupted"));
       };
       this.lifetime.signal.addEventListener("abort", closed, { once: true });
-      this.enqueue(frame, undefined, complete);
+      if (consumed && frame.lane !== 4) throw new Error("Consumption callback requires a realtime stream");
+      this.enqueue(frame, undefined, complete, consumed);
     });
   }
 
@@ -520,13 +580,15 @@ export class Session {
     this.enqueue(frame, eventCollection);
   }
 
-  private enqueue(frame: Pwf3Frame, eventCollection?: number, complete?: (sent: boolean) => void) {
+  private enqueue(frame: Pwf3Frame, eventCollection?: number, complete?: (sent: boolean) => void, consumed?: () => void) {
     if (this.closed || !this.tx) return complete?.(false);
     try {
       if (!this.remoteRole && frame.lane !== 1) throw protocol;
       let required = dataScope(frame);
       let lifetime: AbortSignal | undefined;
-      if (frame.lane === 4 && (!this.realtimeAllowed(required)
+      if (frame.lane === 4 && frame.frameType === Pwf3FrameType.RealtimeIo.CONNECT) {
+        if (!this.connectFrame || frame.streamId !== 1) throw protocol;
+      } else if (frame.lane === 4 && (!this.realtimeAllowed(required)
         || this.streamSignal(required, frame.streamId).aborted)) return complete?.(false);
       if (frame.lane === 3) {
         const map = body(frame);
@@ -579,12 +641,13 @@ export class Session {
       if (frame.lane === 4 && this.options.directionalStreams && frame.streamId && !(frame.streamId % 2) && !reverseRelay(frame.streamId)) {
         required <<= reverseMaskShift;
       }
-      this.mux.push(frame, this.options.now(), required, lifetime ? sent => {
+      const now = this.options.now();
+      this.mux.push(frame, now, required, lifetime ? sent => {
         // Cancellation can expose a smaller frame that already has credit.
         if (!sent) this.scheduleFlush();
         complete?.(sent);
-      } : complete, lifetime);
-      this.flush();
+      } : complete, lifetime, consumed);
+      this.flush(now);
     } catch (error) {
       this.close(error === flow ? flow : protocol);
     }
@@ -614,28 +677,64 @@ export class Session {
     this.send(control(6, lane, stream, delta));
   }
 
-  private flush() {
+  private flush(now = this.options.now()) {
     if (this.closed || this.writing || !this.tx) return;
     const item = this.mux.take();
     if (!item) return;
     const { frame } = item;
+    let encodedFrame = frame;
     let bytes = item.bytes;
     let method: string | undefined;
     if (frame.lane === 2 && frame.frameType === 1) {
-      const updated = budget(frame, this.options.now() - item.queued);
+      const updated = budget(frame, now - item.queued);
       if (updated.left <= 0) {
         this.pendingRpc.get(frame.streamId)?.remove();
         this.dispatchError(frame.streamId, E.ERR_DEADLINE_EXCEEDED);
         this.scheduleFlush();
         return;
       }
-      bytes = unwrap(Pwf3Codec.encode(updated.frame, this.codec));
-      method = typeof updated.method === "string" && (methods.has(updated.method) || registeredMethod(updated.method)) ? updated.method : "other";
+      if (updated.changed) {
+        encodedFrame = updated.frame;
+        bytes = unwrap(Pwf3Codec.encode(updated.frame, this.codec));
+        if (bytes.length > item.bytes.length && !this.mux.credit.allows(frame.lane, frame.streamId, bytes.length)) {
+          this.mux.requeueFront({
+            ...item,
+            frame: updated.frame,
+            bytes,
+            queued: now,
+            retained: Math.max(bytes.length, updated.frame.payload.length + PWF3_HEADER_BYTES + (updated.frame.route?.length ?? 0)),
+          });
+          this.scheduleFlush();
+          return;
+        }
+      }
+      method = boundMethodLabel(updated.method);
+    }
+    let sentMeta: FrameMeta | undefined;
+    if (this.observer) {
+      let error: E | undefined;
+      if (frame.lane === 2 && frame.frameType === 3) {
+        const decoded = decodeWireError(frame.payload);
+        error = decoded.ok ? decoded.value.code : E.ERR_PROTOCOL_VIOLATION;
+      } else if (frame.lane === 3 && frame.frameType === Pwf3FrameType.EventStream.SUB_RESET) {
+        error = extractSubResetError(frame.payload);
+      }
+      sentMeta = {
+        uncompressedBytes: uncompressedFrameSize(encodedFrame),
+        compressed: bytes.length >= PWF3_HEADER_BYTES && (bytes[6] & Pwf3Flag.COMPRESSED_ZSTD) !== 0,
+        ...(method ? { method } : {}),
+        ...(error !== undefined ? { error } : {}),
+      };
     }
     if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, bytes.length);
+    if (frame.lane === 4) {
+      const queue = this.realtimeCredit.get(frame.streamId) ?? new Set();
+      queue.add({ remaining: bytes.length, done: item.consumed });
+      this.realtimeCredit.set(frame.streamId, queue);
+    }
     this.writing = true;
     // Hold the time-based rotation decision stable across a segmented frame.
-    this.frameTime = this.options.now();
+    this.frameTime = now;
     const records: Buffer[] = [];
     for (let offset = 0; offset < bytes.length; offset += 65535) {
       const next = (this.txEpoch + 1) & 255;
@@ -650,7 +749,7 @@ export class Session {
       if (record) this.port.write(record, write);
       else {
         this.writing = false;
-        this.observer?.sent(frame.lane, frame.frameType, size, method);
+        this.observer?.sent(frame.lane, frame.frameType, size, method, sentMeta);
         item.complete?.(true);
         this.scheduleFlush();
       }
@@ -695,12 +794,36 @@ export class Session {
       }
       const frame = unwrap(Pwf3Codec.decode(data, this.codec));
       if (!this.remoteRole && (frame.lane !== 1 || frame.frameType !== Pwf3FrameType.Control.SESSION_ROLE)) throw protocol;
-      if (frame.lane === 1) this.onControl(frame);
-      else {
+      if (frame.lane === 1) {
+        if (this.observer && frame.frameType === Pwf3FrameType.Control.PEER_DIR_DELTA) {
+          this.observer.received(frame.lane, frame.frameType, data.length, undefined, {
+            uncompressedBytes: uncompressedFrameSize(frame),
+            compressed: (frame.flags & Pwf3Flag.COMPRESSED_ZSTD) !== 0,
+          });
+        }
+        this.onControl(frame);
+      } else {
         if (this.observer) {
-          const error = frame.lane === 2 && frame.frameType === 3 ? decodeWireError(frame.payload) : undefined;
-          this.observer.received(frame.lane, frame.frameType, data.length,
-            error && (error.ok ? error.value.code : E.ERR_PROTOCOL_VIOLATION));
+          const wireErr = frame.lane === 2 && frame.frameType === 3 ? decodeWireError(frame.payload) : undefined;
+          const error = wireErr
+            ? (wireErr.ok ? wireErr.value.code : E.ERR_PROTOCOL_VIOLATION)
+            : frame.lane === 3 && frame.frameType === Pwf3FrameType.EventStream.SUB_RESET
+              ? extractSubResetError(frame.payload)
+              : undefined;
+          const pending = frame.lane === 2 && (frame.frameType === 2 || frame.frameType === 3)
+            ? this.pendingRpc.get(frame.streamId)
+            : undefined;
+          const method = frame.lane === 2 && frame.frameType === 1
+            ? extractInboundRpcMethod(frame.payload)
+            : pending?.method;
+          const latencyMs = pending ? Math.max(0, this.options.now() - pending.startedAt) : undefined;
+          this.observer.received(frame.lane, frame.frameType, data.length, error, {
+            uncompressedBytes: uncompressedFrameSize(frame),
+            compressed: (frame.flags & Pwf3Flag.COMPRESSED_ZSTD) !== 0,
+            ...(method ? { method } : {}),
+            ...(error !== undefined ? { error } : {}),
+            ...(latencyMs !== undefined ? { latencyMs } : {}),
+          });
         }
         this.deliver(frame, data.length);
       }
@@ -730,10 +853,28 @@ export class Session {
         if (first !== this.ping) throw protocol;
         this.ping = undefined;
         break;
-      case 6:
-        this.mux.credit.change(uint(first), uint(map.get(2)), -uint(map.get(3)));
+      case 6: {
+        const lane = uint(first);
+        const stream = uint(map.get(2));
+        let delta = uint(map.get(3));
+        this.mux.credit.change(lane, stream, -delta);
+        const queue = lane === 4 && this.realtimeCredit.get(stream);
+        if (queue) {
+          for (const write of queue) {
+            if (delta < write.remaining) {
+              write.remaining -= delta;
+              break;
+            }
+            delta -= write.remaining;
+            queue.delete(write);
+            write.done?.();
+            if (!delta) break;
+          }
+          if (!queue.size) this.realtimeCredit.delete(stream);
+        }
         this.flush();
         break;
+      }
       case 7:
         if (first !== ((this.rxEpoch + 1) & 255)) throw protocol;
         this.rxEpoch = first;
@@ -842,6 +983,10 @@ export class Session {
   private async dispatch(frame: Pwf3Frame) {
     const { lane, streamId, frameType } = frame;
     if (lane !== 2) {
+      if (lane === 4 && frameType === Pwf3FrameType.RealtimeIo.CONNECT) {
+        if (!this.connectFrame || streamId !== 1 || frame.route || frame.flags) throw protocol;
+        return this.connectFrame(frame);
+      }
       const scope = dataScope(frame);
       if (lane === 5) {
         const binding = this.bulk.get(streamId);

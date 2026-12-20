@@ -864,6 +864,14 @@ describe("federation thread-services IPC cancellation", () => {
     ]);
   });
 
+  it.each(["watch", "list", "connect"] as const)("expects the shared inventory error for a concurrent %s", async (kind) => {
+    await replayModel([
+      { kind: "watch", viewId: "v1", threadId: "t1", remote: true },
+      { kind, viewId: "v1", threadId: "t1", remote: true },
+      { kind: "resolveList", pick: 0, outcome: "error" },
+    ]);
+  });
+
   it("never throws stale-view errors from superseded watches or lets stale completions mutate a newer view", async () => {
     await fc.assert(
       fc.asyncProperty(

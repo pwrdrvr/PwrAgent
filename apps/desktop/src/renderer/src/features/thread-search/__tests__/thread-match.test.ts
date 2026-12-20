@@ -221,4 +221,43 @@ describe("Agent matches", () => {
       "title_token_overlap",
     ]);
   });
+
+  it("preserves federation identity on remote Agent threads and deduplicates against remote backend hits", () => {
+    const ref = buildFederatedThreadRef({
+      backend: "codex",
+      instanceId: "pwr_m2_max",
+      threadId: "agent-remote",
+    });
+    const remoteAgent = thread({
+      id: "agent-remote",
+      title: "Remote Jeeves",
+      agent: agentThread.agent,
+      federation: { ref, instanceLabel: "M2 Max" },
+    });
+    const merged = mergeMatches(response(), "Jeeves", [remoteAgent]);
+    expect(merged.results).toHaveLength(1);
+    expect(merged.results[0]?.identityKey).toBe(federatedThreadIdentityKey(ref));
+    expect(merged.results[0]?.federation?.ref).toEqual(ref);
+
+    const existingRemote: ThreadSearchResult = {
+      backend: "codex",
+      threadId: "agent-remote",
+      identityKey: federatedThreadIdentityKey(ref),
+      title: "Remote Jeeves",
+      linkedDirectories: [],
+      source: "codex",
+      federation: { ref, instanceLabel: "M2 Max" },
+      score: 0.7,
+      confidence: "medium",
+      matchReasons: [{ kind: "title_token_overlap" }],
+      snippets: [],
+    };
+    const deduped = mergeMatches(response([existingRemote]), "Jeeves", [remoteAgent]);
+    expect(deduped.results).toHaveLength(1);
+    expect(deduped.results[0]?.identityKey).toBe(federatedThreadIdentityKey(ref));
+    expect(deduped.results[0]?.matchReasons.map((r) => r.kind)).toEqual([
+      "agent_match",
+      "title_token_overlap",
+    ]);
+  });
 });

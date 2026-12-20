@@ -39,11 +39,12 @@ function bindingSummary(setup: WorkflowPreview, project?: string) {
   return "Enabled · " + (included ? "Includes this project" : "Excludes this project");
 }
 
-export function WorkflowCatalog({ catalog, open, actor, request, project }: {
+export function WorkflowCatalog({ catalog, open, actor, request, project, canCopy }: {
   actor: WorkflowDesktopRequest["actor"];
   request: NonNullable<DesktopApi["workflow"]>;
   project?: string;
   catalog: WorkflowEntry[];
+  canCopy: boolean;
   open: (target: WorkflowTarget) => void;
 }) {
   const [status, setStatus] = useState<Record<string, WorkflowPreview | null>>({});
@@ -87,14 +88,14 @@ export function WorkflowCatalog({ catalog, open, actor, request, project }: {
             <button type="button" className="wf-primary" onClick={() => open({
               slug, action: setup?.priorBinding && !setup.priorForge ? "triggers" : "use", event,
             })}>{action}</button>
-            <button type="button" onClick={() => open({ slug, action: "copy", event })}>Copy template</button>
+            <button type="button" disabled={!canCopy} onClick={() => open({ slug, action: "copy", event })}>Copy template</button>
             <button type="button" onClick={() => open({ slug, action: "inspect", event })}>Inspect</button>
           </div>
         </article>;
       })}
     </div>
     <h3>Custom workflows</h3>
-    {!custom.length && <p>Copies and workflows created by Agents appear here.</p>}
+    {!custom.length && <p>Create a workflow or copy a template to edit the steps.</p>}
     {custom.map(({ slug, version }) => <article className="wf-tools wf-custom" aria-label={slug} key={slug}>
       <button type="button" onClick={() => open({ slug, action: "inspect" })}>{slug} · v{version}</button>
       <button type="button" onClick={() => open({ slug, action: "use" })}>Set up</button>
@@ -102,7 +103,8 @@ export function WorkflowCatalog({ catalog, open, actor, request, project }: {
   </>;
 }
 
-export function WorkflowCopy({ graph, busy, copy, cancel, catalog }: {
+export function WorkflowCopy({ graph, busy, blocked, copy, cancel, catalog }: {
+  blocked?: boolean;
   catalog: WorkflowEntry[];
   graph: WorkflowGraph; busy: boolean; copy: (slug: string) => void; cancel: () => void;
 }) {
@@ -111,7 +113,7 @@ export function WorkflowCopy({ graph, busy, copy, cancel, catalog }: {
   const valid = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(slug) && !["constructor", "prototype"].includes(slug);
   return <form className="wf-copy" onSubmit={event => {
     event.preventDefault();
-    if (!busy && !conflict && valid) copy(slug);
+    if (!busy && !blocked && !conflict && valid) copy(slug);
   }}>
     <h3>Copy {graph.slug} · v{graph.version}</h3>
     <p>The new definition starts at v1 with no Agent settings or triggers.</p>
@@ -120,7 +122,7 @@ export function WorkflowCopy({ graph, busy, copy, cancel, catalog }: {
         <input value={slug} onChange={event => setSlug(event.target.value)} maxLength={80}
           required pattern={"[a-zA-Z0-9][a-zA-Z0-9_\\-]*"} disabled={busy} />
       </label>
-      <button type="submit" className="wf-primary" disabled={busy || !valid || conflict}>Create copy</button>
+      <button type="submit" className="wf-primary" disabled={busy || blocked || !valid || conflict}>Create copy</button>
       <button type="button" disabled={busy} onClick={cancel}>Cancel copy</button>
     </div>
     {conflict && <p role="alert">That name is already in use.</p>}

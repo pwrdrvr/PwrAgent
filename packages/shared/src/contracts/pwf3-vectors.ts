@@ -29,6 +29,38 @@ const delta = {
 };
 const metadata = { length: 0n, name: "notes.txt", mediaType: "text/plain", purpose: "threadFile" } as const;
 const owner = "o";
+// Lane 3 change streams, independent of the original RFC fixture set.
+// Keep the integer-key layouts explicit for other implementations.
+export const changeVectors = [
+  { topic: "operator", scope: { owner }, event: { owner, kind: "questions", thread },
+    wire: [[1, owner], [2, "questions"], [3, new Map([[1, "t"], [2, "codex"]])]] },
+  { topic: "notifications", scope: { owner }, event: { owner, kind: "updated" },
+    wire: [[1, owner], [2, "updated"]] },
+  { topic: "factory", scope: { owner, projectKey: "p" }, event: { owner, projectKey: "p", kind: "prStates" },
+    wire: [[1, owner], [2, "p"], [3, "prStates"]] },
+  { topic: "checkout", scope: { owner, resourceId: "r" }, event: { owner, resourceId: "r", kind: "status" },
+    wire: [[1, owner], [2, "r"], [3, "status"]] },
+] as const;
+// Additional Lane 2 layouts, separate from the immutable RFC examples.
+export const workspacePageVectors = [
+  { kind: "model-inventory", key: 8, fields: {
+    modelGroups: [{ backend: "codex", model: "m", modelMigrationRevision: "r", threadCount: 2, fastThreadCount: 1 }],
+  } },
+  { kind: "directory-index", key: 9, fields: { rangeUnchanged: { start: 10, count: 20 }, nextCursor: "next" } },
+  { kind: "directory-index", key: 5, fields: {
+    metadata: { counts: { total: 4, active: 0, unread: 1, review: 0, threadStates: { waiting: 3, "active-local": 0 } },
+      coverage: { state: "complete" } },
+  } },
+] as const;
+
+export const mediaSelectorVectors = [
+  { selector: { turnId: "u", itemId: "image" }, wire: [[1, "u"], [2, "image"]] },
+  { selector: { url: "u", kind: "image" }, wire: [[3, "u"], [4, "image"]] },
+] as const;
+export const filePushVector = {
+  tag: "file.push", owner, requestId: "push", target: { owner }, createdAtMs: 1n, payloadHash: zero,
+  typedInput: { ref: { ...metadata, owner, transferId: "f", purpose: "filePush", lifetime: 900n, digest: zero } },
+} as const satisfies Dispatch;
 const callerScope = "phone:device-k";
 const git = getPwf3Operation("events.subscribe", "git")!;
 const summary = {
