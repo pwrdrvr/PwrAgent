@@ -40,7 +40,8 @@ function readDelta(event: AgentEvent, params: Record<string, unknown>): Delta | 
     || !params.delta.length || (event.notification.method !== "item/agentMessage/delta" && params.delta.length > MAX_CHARS)
     || (event.notification.method !== "item/agentMessage/delta" && "startedAtMs" in params)
     || Object.keys(params).some((key) => !deltaFields.has(key))
-    || Object.keys(event).some((key) => key !== "notification" && key !== "backend" && key !== "federationTarget")) return;
+    || Object.keys(event).some((key) => key !== "notification" && key !== "backend" && key !== "federationTarget"
+      && !(key === "navigationDirectoryScope" && event.notification.method === "item/agentMessage/delta"))) return;
   // Extra provider metadata (including approval request IDs) must survive as
   // its own event. Plan notifications can identify their item by a nested id.
   const item = params.item as Record<string, unknown> | null | undefined;
@@ -50,7 +51,7 @@ function readDelta(event: AgentEvent, params: Record<string, unknown>): Delta | 
   const bytes = params.bytes;
   if (bytes !== undefined && (typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes < 0)) return;
   const identity = JSON.stringify([
-    event.federationTarget?.scope, event.notification.method, params.turnId, params.itemId,
+    event.federationTarget?.scope, event.navigationDirectoryScope, event.notification.method, params.turnId, params.itemId,
     item?.id, item?.type, params.phase, params.stream, params.contentIndex, params.summaryIndex, params.startedAtMs, bytes !== undefined,
   ]);
   return { identity, text: params.delta, bytes };

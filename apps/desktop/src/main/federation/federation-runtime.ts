@@ -10252,7 +10252,13 @@ export class DesktopFederationRuntime {
         threadSelection: requestedThreadSelection,
         viaPeerId: sourcePeerId,
       };
-      this.relayedEventSubscriptions.get(key)?.delivery?.close();
+      const previous = this.relayedEventSubscriptions.get(key);
+      if (previous?.viaPeerId === sourcePeerId && !previous.eventStream && !eventStream
+        && previous.eventClasses.has("transcript") && relayedSubscription.eventClasses.has("transcript")
+        && equalFederationThreadSelections(selectionForEventClass(previous, "transcript"),
+          selectionForEventClass(relayedSubscription, "transcript"))) {
+        relayedSubscription.delivery = previous.delivery;
+      } else previous?.delivery?.close();
       if (allowedClasses.length > 0) {
         this.relayedEventSubscriptions.set(key, relayedSubscription);
       } else {
@@ -10288,27 +10294,31 @@ export class DesktopFederationRuntime {
       || allowedClasses.some((eventClass) => !equalFederationThreadSelections(
         selectionForEventClass(previous, eventClass), selectionForEventClass(nextSelection, eventClass))));
     const planStepChanges = eventStream?.planStepChanges === true;
-    const retainedStream = previous?.viaPeerId === sourcePeerId && previous.planStepChanges === planStepChanges
+    const retainedStream = eventStream && previous?.viaPeerId === sourcePeerId && previous.planStepChanges === planStepChanges
       && sameDetailInterests && sidebarInterestsChanged
       ? previous.stream : undefined;
     const oldTranscript = previous?.eventClasses.has("transcript") ? selectionForEventClass(previous, "transcript") : undefined;
     const nextTranscript = nextSelection.eventClasses.has("transcript") ? selectionForEventClass(nextSelection, "transcript") : undefined;
+    // An unsequenced subscriber has no gap recovery. Its queued frames still
+    // belong to it when only non-transcript interests change on the same link.
+    const continuous = !!retainedStream || (!eventStream && previous?.viaPeerId === sourcePeerId
+      && !previous.stream && !!oldTranscript && equalFederationThreadSelections(oldTranscript, nextTranscript));
     // Finish affected frames under their original recipients and epoch, including
     // pre-subscription bytes buffered for a different viewer of a newly selected thread.
-    if (!retainedStream && (oldTranscript?.kind === "all" || nextTranscript?.kind === "all")) {
+    if (!continuous && (oldTranscript?.kind === "all" || nextTranscript?.kind === "all")) {
       this.ownerText?.flush();
       this.localEventStream.flush();
-    } else if (!retainedStream) {
+    } else if (!continuous) {
       this.flushTranscriptSelection(oldTranscript);
       this.flushTranscriptSelection(nextTranscript);
     }
-    if (!retainedStream) previous?.delivery?.close();
+    if (!continuous) previous?.delivery?.close();
     if (oldTranscript) this.transcriptSubscribers.update(subscriberInstanceId, oldTranscript, false);
     if (nextTranscript) this.transcriptSubscribers.update(subscriberInstanceId, nextTranscript, true);
     this.updateSubscriberRoute(subscriberInstanceId, previous?.viaPeerId, allowedClasses.length ? sourcePeerId : undefined);
     if (allowedClasses.length > 0) {
       this.incomingEventSubscriptions.set(subscriberInstanceId, {
-        delivery: retainedStream ? previous?.delivery : undefined,
+        delivery: continuous ? previous?.delivery : undefined,
         fileChangeDeltaParts: eventStream?.fileChangeDeltaParts === true,
         planStepChanges,
         ...(eventStream && allowedClasses.includes("transcript") ? {

@@ -196,6 +196,26 @@ it("drains the old relay before moving a viewer and removes only viewers still u
   expect(deliveries.get("staying")).toEqual(["ax", "ay"]);
 });
 
+it("preserves unsequenced queued text through a sidebar-only change", () => {
+  const { owner, subscribe, emit } = fixture();
+  subscribe("peer", ["a"]);
+  const pending: (() => unknown)[] = [];
+  owner.router.getConnection("peer")!.sendEnvelope = (envelope, hooks) => {
+    if (!hooks) return;
+    hooks.onQueued?.();
+    pending.push(() => hooks.beforeWrite?.(envelope));
+  };
+  emit("a", "first");
+  owner.localEventStream.flush();
+  emit("a", "tail");
+  owner.applyEventSubscription({ id: "s", kind: "notification", method: "federation.eventSubscription",
+    params: { eventClasses: ["transcript", "navigation"], threadSelection: { kind: "threads", threads: [{ backend: "codex", threadId: "a" }] } },
+    createdAt: 1, protocolVersion: 1, sourceInstanceId: "peer", targetInstanceId: "owner",
+  }, "peer");
+  owner.localEventStream.flush();
+  expect(pending.map(write => write())).toMatchObject(["first", "tail"].map(delta => ({ params: { notification: { params: { delta } } } })));
+});
+
 it("reauthorizes dirty text at dispatch and exposes a bounded gap under pressure", () => {
   const { owner, subscribe, emit } = fixture();
   subscribe("peer", ["a"]);

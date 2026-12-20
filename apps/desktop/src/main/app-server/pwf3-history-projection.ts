@@ -28,7 +28,7 @@ export interface HistorySnapshot {
   readonly length: number;
   readonly previousCursor?: string;
   indexOf(turnId: string): number;
-  at(index: number): { turnId: string; items: IndexedSegments };
+  at(index: number): { turnId: string; items: IndexedSegments; revision?: string };
 }
 export type CaptureHistory = (thread: ThreadKey, signal: AbortSignal, latestLimit?: number) => Promise<HistorySnapshot | undefined>;
 
@@ -82,6 +82,7 @@ interface Position {
 
 interface Gap extends Position {
   latestLimit?: number;
+  revision?: string;
   turnId: string;
   start: number;
   end: number;
@@ -131,8 +132,18 @@ export class HistoryProjection {
       && position.index < view.length;
     let index = view.length;
     if (gap) {
-      if (!matches(gap) || gap.expires <= this.now()) return failure(E.ERR_CURSOR_EXPIRED);
-      index = gap.index + 1;
+      if (gap.expires <= this.now()) return failure(E.ERR_CURSOR_EXPIRED);
+      if (matches(gap)) index = gap.index + 1;
+      else {
+        // Expanding an unchanged suffix moves its absolute positions. Only
+        // a matching owner cursor and exact turn revision may rebase a gap.
+        if (!gap.revision || gap.snapshot.epoch !== snapshot.epoch || gap.snapshot.seq !== snapshot.seq) {
+          return failure(E.ERR_CURSOR_EXPIRED);
+        }
+        const at = view.indexOf(gap.turnId);
+        if (at < 0 || view.at(at).revision !== gap.revision) return failure(E.ERR_CURSOR_EXPIRED);
+        index = at + 1;
+      }
     } else if (beforeTurnId !== undefined) {
       const hint = this.anchors.get(beforeTurnId);
       index = hint && matches(hint) && view.at(hint.index).turnId === beforeTurnId
@@ -142,7 +153,7 @@ export class HistoryProjection {
 
     let remaining = 252 * 1024;
     while (index > 0 && window.turns.length < limit) {
-      const { turnId, items } = view.at(index - 1);
+      const { turnId, items, revision } = view.at(index - 1);
       if (gap && gap.turnId !== turnId) return failure(E.ERR_CURSOR_EXPIRED);
       if (window.turns.length && items.length > this.segmentLimit) break;
       remaining -= 24 + Buffer.byteLength(turnId);
@@ -174,7 +185,7 @@ export class HistoryProjection {
         const token = randomBytes(24);
         if (this.gaps.size >= 256) this.gaps.delete(this.gaps.keys().next().value!);
         this.gaps.set(token.toString("hex"), {
-          latestLimit, thread: { ...thread }, turnId, index, snapshotId: view.snapshotId, snapshot: { ...snapshot },
+          latestLimit, thread: { ...thread }, turnId, index, revision, snapshotId: view.snapshotId, snapshot: { ...snapshot },
           start: left, end: right, expires: this.now() + 300_000,
         });
         window.gapCursor = token;

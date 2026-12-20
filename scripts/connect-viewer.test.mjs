@@ -568,11 +568,13 @@ it("applies contiguous native message bytes once and invalidates a bad offset", 
   try {
     const apply = vi.fn(() => true);
     peer.viewer.followText(peer.page, apply);
-    for (const [seq, offset, text] of [[0, 0, "λ"], [0, 0, "λ"], [1, 2, "😀"], [2, 3, "late"]]) {
+    for (const [seq, offset, text] of [[0, 0, "λ"], [0, 0, "λ"], [1, 2, "😀"], [2, 3, "late"], [3, 7, "again"], [4, 12, "more"]]) {
       const part = tuple("item", "assistant", text, "message", offset);
       peer.send(message(3, 1, 1, seq, seq + 1, [tuple("turn", [part])], undefined, 1));
     }
     peer.send(frame(1, 3, 1));
+    const sent = peer.rx.receive(await peer.take());
+    expect(sent).toEqual(message(3, 4, 1));
     expect(peer.rx.receive(await peer.take())[7]).toBe(4);
     expect(apply.mock.calls).toEqual([["item", "λ", true], ["item", "😀", false]]);
     expect(peer.changed).toHaveBeenCalledOnce();

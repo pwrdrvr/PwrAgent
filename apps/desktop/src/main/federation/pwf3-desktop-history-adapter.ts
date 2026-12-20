@@ -123,7 +123,8 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
         if (previous.epoch === snapshot.epoch && previous.seq === snapshot.seq && cached.expires > Date.now()) {
           cache.set(key, cached);
           retained += cached.bytes;
-          if (!cached.view.previousCursor || (limit && cached.view.length >= limit)) return cached.view;
+          // The oldest retained turn can still straddle a provider page.
+          if (!cached.view.previousCursor || (limit && cached.view.length > limit)) return cached.view;
           suffix = cached;
         }
       }
@@ -147,11 +148,14 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
       // Read only through the requested latest window. Keep the opaque
       // provider continuation separate from the viewer turn anchor.
       const ids = new Set<string>();
+      // Entry-paged providers need a lookbehind to prove the oldest requested
+      // turn is complete. A cached suffix may itself start mid-turn.
+      let pageLimit = limit && Math.min(200, limit + 1);
       let before = suffix?.view.previousCursor;
       if (suffix) expires = Math.min(expires, suffix.expires);
       do {
         const page: AppServerReadThreadResponse = await pending(options.registry.readThread({
-          backend, threadId, before, ...(limit && { limit }), includeTurns: true, includeAccounting: false,
+          backend, threadId, before, ...(pageLimit && { limit: pageLimit }), includeTurns: true, includeAccounting: false,
           viewOnly: true, preserveAutomaticArchive: true, countsAsActivity: false,
         }), signal);
         signal.throwIfAborted();
@@ -164,10 +168,26 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
         before = pagination.previousCursor;
         if (!before || seen.has(before)) conflict();
         seen.add(before);
-        if (limit) {
-          for (const item of pages.at(-1)!) ids.add(item.turn?.id ?? item.id);
-          if (ids.size + (suffix?.view.length ?? 0) >= limit) break;
-          if (pages.length >= limit + 1) conflict();
+        if (limit && pageLimit) {
+          const pageEntries = pages.at(-1)!;
+          let complete = false;
+          for (let i = pageEntries.length - 1; i >= 0; i--) {
+            const item = pageEntries[i]!;
+            const id = item.turn?.id ?? item.id;
+            if (ids.has(id) || (suffix && suffix.view.indexOf(id) >= 0)) continue;
+            if (ids.size + (suffix?.view.length ?? 0) >= limit) {
+              complete = true;
+              break;
+            }
+            ids.add(id);
+          }
+          if (complete) break;
+          // A long turn may span many entry pages. Refuse a runaway walk
+          // instead of returning a partial turn with an unusable anchor.
+          if (pages.length >= limit + 512) conflict();
+          // Grow the entry budget when a provider paginates within a turn.
+          // Do not reread one tiny page per fragment of a long response.
+          pageLimit = Math.min(200, pageLimit * 2);
         }
       } while (before);
 
@@ -215,14 +235,18 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
       const positions = new Map<string, number>();
       const digest = createHash("sha256");
       let bytes = 0;
-      const turns = Array.from(grouped, ([turnId, items], index) => {
-        positions.set(turnId, index);
-        const turn = { turnId, items: historySegments(items) };
-        const encoded = JSON.stringify(turn, (key, value) =>
+      function indexTurn(turnId: string, items: readonly HistorySegment[]) {
+        const segments = historySegments(items);
+        const encoded = JSON.stringify({ turnId, items: segments }, (key, value) =>
           key === "lifetime" ? undefined : typeof value === "bigint" ? String(value) : value);
-        digest.update(encoded);
+        const revision = createHash("sha256").update(encoded).digest("hex");
+        digest.update(revision);
         bytes += 128 + 2 * encoded.length;
-        return turn;
+        return { turnId, items: segments, revision };
+      }
+      const turns: ReturnType<HistorySnapshot["at"]>[] = Array.from(grouped, ([turnId, items], index) => {
+        positions.set(turnId, index);
+        return indexTurn(turnId, items);
       });
       if (suffix) {
         bytes += suffix.bytes;
@@ -232,7 +256,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
           const position = positions.get(turn.turnId);
           if (position !== undefined) {
             const older = turns[position]!;
-            older.items = historySegments([...older.items, ...turn.items]);
+            turns[position] = indexTurn(older.turnId, [...older.items, ...turn.items]);
           } else {
             positions.set(turn.turnId, turns.length);
             turns.push(turn);

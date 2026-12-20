@@ -131,6 +131,19 @@ it.each(methods)("merges adjacent %s chunks until the first chunk's deadline", (
   expect(time.timers.size).toBe(0);
 });
 
+it("batches equal directory scopes without crossing a scope change", () => {
+  const frames: AgentEvent[] = [];
+  const time = clock();
+  const subject = new StreamingDeltaCoalescer(event => frames.push(event), time.schedule);
+  for (const key of ["a", "a", "b"]) {
+    subject.push({ ...delta(methods[0], key), navigationDirectoryScope: { version: 1, directoryKeys: [key] } });
+  }
+  time.advance(50);
+  expect(frames).toEqual(["a", "b"].map(key => ({
+    ...delta(methods[0], key === "a" ? "aa" : "b"), navigationDirectoryScope: { version: 1, directoryKeys: [key] },
+  })));
+});
+
 it("keeps phase, output stream and request metadata and adds byte counts only for compatible chunks", () => {
   const frames: AgentEvent[] = [];
   const time = clock();

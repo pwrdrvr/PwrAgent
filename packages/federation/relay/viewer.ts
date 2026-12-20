@@ -470,6 +470,12 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
             changed(method === "thread.subscribe");
           } else if (decision === "apply") {
             if (!appendText?.(body)) {
+              // Stop the failed text binding before recovery. Late batches
+              // cannot keep superseding a slower replacement history read.
+              if (appendText) {
+                send(3, 4, 0, tuple(subscription));
+                feed = undefined;
+              }
               currentPage = appendText = undefined;
               changed(method === "thread.subscribe");
             }
@@ -594,7 +600,14 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         const selection = history ? !params.has(3) && !params.has(4)
           : method === "collection.read" && fields(params.get(2)).get(1) === "lens" && !params.has(3);
         const revision = selection ? ++generation : undefined;
-        if (selection) currentPage = appendText = undefined;
+        if (selection) {
+          // Invalidation-only readers can also have an outstanding feed.
+          if (feed?.get(2) === "thread" && !currentPage) {
+            send(3, 4, 0, tuple(subscription));
+            feed = undefined;
+          }
+          currentPage = appendText = undefined;
+        }
         const id = ++stream;
         const deadline = 10000;
         const phoneRead = "sign" in pair && (method === "collection.read" || method === "thread.history");

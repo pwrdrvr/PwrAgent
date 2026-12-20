@@ -295,6 +295,16 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     });
     return {
       ...registration,
+      baseline(view: HistorySnapshot, turnId?: string) {
+        const dirty = transcripts?.stream.pendingText(scope.backend, scope.threadId);
+        if (!window.needsBaseline(view, active ?? dirty?.turnId ?? turnId, dirty)) return;
+        const cursor = log.current;
+        return () => {
+          const next = transcripts?.stream.pendingText(scope.backend, scope.threadId);
+          return cursor.epoch === log.current.epoch && cursor.seq === log.current.seq
+            && dirty?.itemId === next?.itemId && dirty?.turnId === next?.turnId && dirty?.delta === next?.delta;
+        };
+      },
       capture(view: HistorySnapshot, turnId?: string) {
         const dirty = transcripts?.stream.pendingText(scope.backend, scope.threadId);
         active ??= dirty?.turnId ?? turnId;

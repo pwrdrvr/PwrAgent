@@ -35,6 +35,43 @@ function setup() {
   return { cursor, readThread, host, ...host("viewer")! };
 }
 
+it("reads through an entry-paged turn boundary before advertising its anchor", async () => {
+  const { capture, readThread } = setup();
+  const answer = response("t", "prompt");
+  const prompt = response("t", "older");
+  prompt.replay.entries = [{ type: "message", role: "user", text: "ask", id: "q", turn: { id: "t" } }];
+  readThread.mockImplementation(async ({ before }) => !before ? answer : before === "prompt" ? prompt : response("older"));
+  const projection = new HistoryProjection(capture);
+  expect(await projection.read({ thread, limit: 1 }, signal)).toMatchObject({ ok: true, value: {
+    earlierTurnId: "t", turns: [{ turnId: "t", items: [{ content: "ask" }, { content: "needle" }] }],
+  } });
+  expect(await projection.read({ thread, limit: 1, beforeTurnId: "t" }, signal)).toMatchObject({
+    ok: true, value: { turns: [{ turnId: "older" }] },
+  });
+});
+
+it("keeps the same gap across a larger cached history window", async () => {
+  const { capture, readThread, cursor } = setup();
+  readThread.mockImplementation(async ({ before }) => {
+    if (before) return response(before, before === "a" ? undefined : "a");
+    const page = response("c", "b");
+    page.replay.entries = ["first", "inside", "last"].map(id => ({
+      type: "message", role: "assistant", text: id, id, turn: { id: "c" },
+    }));
+    return page;
+  });
+  const projection = new HistoryProjection(capture, undefined, 2);
+  const first = await projection.read({ thread, limit: 1 }, signal);
+  if (!first.ok || !first.value.gapCursor) throw new Error("expected interior gap");
+  const request = { thread, limit: 1, gapCursor: first.value.gapCursor };
+  const fill = await projection.read(request, signal);
+  expect(fill).toMatchObject({ ok: true, value: { turns: [{ items: [{ content: "inside" }] }] } });
+  await projection.read({ thread, limit: 3 }, signal);
+  expect(await projection.read(request, signal)).toEqual(fill);
+  cursor.seq++;
+  expect(await projection.read(request, signal)).toMatchObject({ ok: false, error: { code: E.ERR_CURSOR_EXPIRED } });
+});
+
 it("captures a single replay generation and indexes oldest first", async () => {
   const { cursor, capture, readThread } = setup();
   const snapshot = await capture(thread, signal);

@@ -46,6 +46,15 @@ export class TranscriptWindow {
     return offset;
   }
 
+  // Without a witnessed turn start, the page may have been sampled anywhere
+  // inside the first batch. Never infer that cut from the text of that page.
+  needsBaseline(view: HistorySnapshot, turnId?: string, pending?: Pending) {
+    if (this.observedStart || this.captured || !turnId || (!this.items.size && !pending)) return false;
+    const index = view.indexOf(turnId);
+    return index >= 0 && view.at(index).items.some(item => item.role === "assistant" && item.origin === "message"
+      && (this.items.has(item.itemId) || pending?.itemId === item.itemId));
+  }
+
   capture(view: HistorySnapshot, snapshot: ReplayCursor, turnId?: string, pending?: Pending): HistorySnapshot {
     if (!turnId) return { ...view, snapshot };
     const position = view.indexOf(turnId);
@@ -60,24 +69,31 @@ export class TranscriptWindow {
     }
     // A first read can join an already-running turn. Seed its byte offsets
     // exactly once. Subsequent reads never advance a live cursor.
+    const seeds = new Map<string, string>();
     for (const [id, parts] of provider) {
       const live = this.items.get(id);
       if (live && (this.observedStart || this.captured)) continue;
       let text = parts.join("");
-      if (pending?.itemId === id) {
-        if (this.observedStart) text = "";
-        else if (text.endsWith(pending.delta)) text = text.slice(0, -pending.delta.length);
-        else if (pending.delta.startsWith(text)) text = "";
+      const dirty = pending?.itemId === id ? pending.delta : "";
+      if (dirty && (this.observedStart || this.captured)) text = "";
+      else if (live || dirty) {
+        // The owner took this baseline after the observed bytes and checked
+        // that the feed did not advance. Subtract only the unpublished tail.
+        if (live && !live.chunks) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+        const committed = live?.chunks?.join("") ?? "";
+        const observed = committed + dirty;
+        if (text.endsWith(observed)) text = text.slice(0, text.length - dirty.length);
+        else {
+          // A lagging provider can precede the entire run. If even a partial
+          // overlap is possible, require a new cut instead of guessing.
+          if (text && observed.includes(text.at(-1)!)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          text += committed;
+        }
       }
-      // Joining an already active turn can race a flush during the first
-      // provider read. No reader has installed the new epoch yet. Preserve
-      // the older prefix whether the page already includes the flush or not.
-      if (live) {
-        if (!live.chunks) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-        const suffix = live.chunks.join("");
-        if (!text.endsWith(suffix)) text += suffix;
-        this.forget(id);
-      }
+      seeds.set(id, text);
+    }
+    for (const [id, text] of seeds) {
+      this.forget(id);
       this.append(id, text);
     }
     this.captured = true;

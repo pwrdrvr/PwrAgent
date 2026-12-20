@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { ownerCapabilities, subscribeLocalTranscript } from "../app-server/owner-capabilities";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
@@ -149,7 +150,8 @@ it("opens the live window without walking cold provider pages", async () => {
   });
   const response = await client.history.read({ thread, limit: 1 }, 5000, new AbortController().signal);
   expect(response).toMatchObject({ ok: true, value: { earlierTurnId: "64", turns: [{ turnId: "64" }] } });
-  expect(reads).toHaveBeenCalledOnce();
+  // This provider ignores the requested lookbehind and returns one entry.
+  expect(reads.mock.calls.map(([request]) => request.before)).toEqual([undefined, "63"]);
 });
 
 it("retires a pending routed generation on a grant loss even after restoration", async () => {
@@ -188,6 +190,59 @@ it.each(["earlier", "earlierλ"])("preserves a pre-existing message when the fir
   ownerCapabilities(owner.desktop.registry).transcripts.stream.flush();
   gate.resolve();
   expect(await read).toMatchObject({ ok: true, value: { turns: [{ items: [{ content: "earlierλ" }] }] } });
+});
+
+it.each([
+  { flushed: false, prefix: "earlierλ", batch: "λβ", final: "earlierλβ" },
+  { flushed: true, prefix: "earlierλ", batch: "λβ", final: "earlierλβ" },
+  { flushed: true, prefix: "earlierλλ", batch: "λλ", final: "earlierλλλ" },
+])("joins across partial provider overlap ($prefix, $batch, flushed $flushed)", async ({ flushed, prefix, batch, final }) => {
+  const { client, owner } = await network(false);
+  const read = owner.desktop.registry.readThread.bind(owner.desktop.registry);
+  const gate = Promise.withResolvers<void>();
+  const page = (value: string) => ({ id: "i", type: "message", text: value, role: "assistant", turn: { id: "active" } });
+  owner.entries.push(page(prefix));
+  const reads = vi.spyOn(owner.desktop.registry, "readThread").mockImplementationOnce(async request => {
+    await gate.promise;
+    const partial = structuredClone(await read(request));
+    owner.entries[owner.entries.length - 1] = page(final);
+    return partial;
+  });
+  const installed = vi.fn(), changed = vi.fn(), failed = vi.fn();
+  const sub = client.subscribeThread(thread, changed, failed, installed);
+  const opening = sub.resume();
+  await drain();
+  const stream = ownerCapabilities(owner.desktop.registry).transcripts.stream;
+  for (const listener of owner.listeners) void listener(text(batch));
+  if (flushed) stream.flush();
+  gate.resolve();
+  await opening;
+  await drain();
+  for (const listener of owner.listeners) void listener(text("!"));
+  stream.flush();
+  await drain();
+  sub.suspend();
+  expect(failed).not.toHaveBeenCalled();
+  let result = installed.mock.calls[0]![0].turns.at(-1).items[0].content;
+  for (const [turn] of changed.mock.calls) for (const item of turn.items) {
+    expect(item.offset).toBe(Buffer.byteLength(result));
+    result += item.content;
+  }
+  expect(result).toBe(final + "!");
+  expect(reads).toHaveBeenCalledTimes(2);
+});
+
+it("expires a second racing baseline instead of publishing an uncertain prefix", async () => {
+  const { client, owner } = await network(true);
+  owner.entries.push({ id: "i", type: "message", text: "partial", role: "assistant", turn: { id: "active" } });
+  const read = owner.desktop.registry.readThread.bind(owner.desktop.registry);
+  const reads = vi.spyOn(owner.desktop.registry, "readThread").mockImplementation(async request => {
+    for (const listener of owner.listeners) void listener(text("λ"));
+    return read(request);
+  });
+  const result = await client.history.read({ thread, limit: 1 }, 5000, new AbortController().signal);
+  expect(result).toMatchObject({ ok: false, error: { code: E.ERR_CURSOR_EXPIRED } });
+  expect(reads).toHaveBeenCalledTimes(2);
 });
 
 it("uses the provider's corrected message after item completion", async () => {
