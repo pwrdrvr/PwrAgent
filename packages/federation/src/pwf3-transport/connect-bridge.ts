@@ -51,6 +51,17 @@ function end(circuit: Circuit) {
 // One instance per desktop runtime. Only a phone ingress can request
 // forwarding. A peer can terminate a circuit locally but never transit it.
 export class ConnectBridge {
+  private readonly summaryListeners = new Set<() => void>();
+
+  onSummaryPolicyChanged(listener: () => void) {
+    this.summaryListeners.add(listener);
+    return () => { this.summaryListeners.delete(listener); };
+  }
+
+  private checkSummaries() {
+    for (const listener of this.summaryListeners) listener();
+  }
+
   private peers = new Set<Link>();
   private phones = new Set<Link>();
   private local?: Local;
@@ -101,6 +112,7 @@ export class ConnectBridge {
     links.add(link);
     session.signal.addEventListener("abort", () => {
       links.delete(link);
+      if (summaries) this.checkSummaries();
       for (const circuit of link.outgoing.values()) end(circuit);
       for (const entry of link.incoming.values()) entry.session.close();
       this.publish();
@@ -113,6 +125,7 @@ export class ConnectBridge {
     }, () => this.refresh());
     if (links === this.phones) this.publish([link]);
     else this.advertise(link, this.local?.offer());
+    if (summaries) this.checkSummaries();
   }
 
   private available(phone: Link, owner: Link) {
@@ -155,6 +168,7 @@ export class ConnectBridge {
   }
 
   refresh() {
+    this.checkSummaries();
     const offer = this.local?.offer();
     for (const peer of this.peers) this.advertise(peer, offer);
     this.publish();

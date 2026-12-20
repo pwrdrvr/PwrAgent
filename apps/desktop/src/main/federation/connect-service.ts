@@ -422,6 +422,14 @@ class ManagedConnect {
       },
     };
     const bridge = runtime.connectBridge;
+    const stopPolicy = bridge?.onSummaryPolicyChanged(() => reads.refreshDashboard());
+    const stopRemote = runtime.onRemoteBackendEvent(event => {
+      const target = event.federationTarget;
+      if (target?.scope !== "remote") return;
+      const { method, params } = event.notification;
+      if (method === "federation/eventStream/changed" || method === "item/completed"
+        || navigationQueryEventRequiresRefresh(method, params)) reads.invalidateRemote(target.instanceId);
+    });
     const attach = (target: Awaited<ReturnType<typeof protectedGateway>>) => {
       const ingress = new AbortController();
       const lifetime = AbortSignal.any([signal, ingress.signal]);
@@ -500,6 +508,9 @@ class ManagedConnect {
     }, 2000);
     signal.addEventListener("abort", () => {
       unsubscribe();
+      stopRemote();
+      stopPolicy?.();
+      reads.dispose();
       stopLabels();
       clearInterval(timer);
       clearTimeout(pending);

@@ -4,6 +4,7 @@ import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { encodeCollectionPage } from "@pwragent/federation/pwf3/budget-encoder";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import { record, seq, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import type { DashboardHistory } from "./connect-dashboard-history";
 import {
   Pwf3PeerRole, Pwf3ProfileId as Profile, WireErrorCode as E,
   type CollectionRead, type CollectionResponse, type DetCbor, type Pwf3IpcResult,
@@ -57,32 +58,48 @@ function allowed(phone: Session) {
 // Only retain the position in each owner's stable page. A continuation
 // must revalidate the owners before any summary can be delivered again.
 export class ConnectDashboard {
-  private readonly checkpoints = new Map<Session, Checkpoint>();
-  private busy = false;
+  private readonly checkpoints = new Map<Session | DashboardHistory, Checkpoint>();
+  private reading = false;
+
+  get busy() { return this.reading; }
 
   constructor(private readonly gateway: DashboardGateway,
     private readonly local: (phone: Session, cursor: Uint8Array | undefined, signal: AbortSignal) => Promise<Result>) {}
 
-  close(phone: Session) {
+  binding(phone: Session) {
+    if (!allowed(phone)) return;
+    const owners = this.gateway.owners(phone);
+    const local = this.gateway.local();
+    if (owners && local && !owners.has(local)) return { owners, local, grants: phone.receiveScopes };
+  }
+
+  matches(phone: Session, binding: { owners: Readers; local: string; grants: bigint }) {
+    return allowed(phone) && phone.receiveScopes === binding.grants
+      && this.gateway.local() === binding.local && sameLinks(binding.owners, this.gateway.owners(phone));
+  }
+
+  close(phone: Session | DashboardHistory) {
     clearTimeout(this.checkpoints.get(phone)?.timer);
     this.checkpoints.delete(phone);
   }
 
-  async read(phone: Session, request: CollectionRead, signal: AbortSignal, capture: (bytes: Uint8Array) => void): Promise<Result> {
+  async read(phone: Session, request: CollectionRead, signal: AbortSignal, capture: (bytes: Uint8Array) => void,
+    history?: DashboardHistory): Promise<Result> {
     if (!allowed(phone)) return failure(E.ERR_SCOPE_DENIED);
     if (this.busy) return failure(E.ERR_OVERLOADED_BUSY);
     const grants = phone.receiveScopes;
     const local = this.gateway.local();
     const owners = this.gateway.owners(phone);
     if (!owners || !local || owners.has(local)) return failure(E.ERR_SCOPE_DENIED);
-    const prior = request.cursor ? this.checkpoints.get(phone) : undefined;
+    const key = history ?? phone;
+    const prior = request.cursor ? this.checkpoints.get(key) : undefined;
     if (request.cursor && (!prior || prior.grants !== grants || prior.expires <= performance.now() || !prior.token.equals(request.cursor)
       || !sameLinks(prior.owners, owners) || !prior.positions.has(local))) return failure(E.ERR_CURSOR_EXPIRED);
     const ids = [local, ...owners.keys()];
     const results = new Map<string, Result>();
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(), 4500);
-    const upstream = AbortSignal.any([deadline.signal, signal]);
+    const upstream = AbortSignal.any(history ? [deadline.signal, signal, history.signal] : [deadline.signal, signal]);
     let next = 0;
     const worker = async () => {
       while (next < ids.length && !upstream.aborted && allowed(phone)) {
@@ -97,15 +114,15 @@ export class ConnectDashboard {
         }
       }
     };
-    this.busy = true;
+    this.reading = true;
     try {
       await Promise.all(Array.from({ length: Math.min(4, ids.length) }, worker));
       signal.throwIfAborted();
-      if (!allowed(phone) || grants !== phone.receiveScopes || local !== this.gateway.local() || !sameLinks(owners, this.gateway.owners(phone))) {
-        this.close(phone);
+      if (history?.signal.aborted || !this.matches(phone, { grants, local, owners })) {
+        this.close(key);
         return failure(E.ERR_SCOPE_DENIED);
       }
-      if (prior && (prior.expires <= performance.now() || this.checkpoints.get(phone) !== prior)) {
+      if (prior && (prior.expires <= performance.now() || this.checkpoints.get(key) !== prior)) {
         return failure(E.ERR_CURSOR_EXPIRED);
       }
       const pages = new Map<string, Page>();
@@ -117,21 +134,24 @@ export class ConnectDashboard {
           if (result.error.code === E.ERR_CURSOR_EXPIRED) return failure(E.ERR_CURSOR_EXPIRED);
           // No owner identity or count before a successful authorization.
           const code = result.error.code;
-          if (code !== E.ERR_SCOPE_DENIED && code !== E.ERR_AUTH_FAILED && code !== E.ERR_PEER_REVOKED) partial = true;
+          if (code !== E.ERR_SCOPE_DENIED && code !== E.ERR_AUTH_FAILED && code !== E.ERR_PEER_REVOKED) {
+            if (history?.includedOwner(id)) return failure(E.ERR_CURSOR_EXPIRED);
+            partial = true;
+          } else if (history?.includedOwner(id)) return failure(E.ERR_SCOPE_DENIED);
           continue;
         }
         if (result.value.kind !== "Page") return failure(E.ERR_INVALID_REQUEST);
         pages.set(id, result.value);
       }
-      return this.merge(phone, owners, local, pages, partial, request.page_limit ?? 50, prior, capture);
+      return this.merge(phone, owners, local, pages, partial, request.page_limit ?? 50, prior, capture, history);
     } finally {
       clearTimeout(timer);
-      this.busy = false;
+      this.reading = false;
     }
   }
 
   private merge(phone: Session, owners: Readers, local: string, pages: Map<string, Page>, partial: boolean,
-    limit: number, prior: Checkpoint | undefined, capture: (bytes: Uint8Array) => void): Result {
+    limit: number, prior: Checkpoint | undefined, capture: (bytes: Uint8Array) => void, history?: DashboardHistory): Result {
     const coverage: DetCbor[] = [];
     const digest = createHash("sha256");
     const positions = new Map<string, Position>();
@@ -166,6 +186,7 @@ export class ConnectDashboard {
     let page!: Page;
     const token = randomBytes(32);
     const metadata = tuple(coverage, 90);
+    const cursor = history?.log.current;
     const encoded = encodeCollectionPage(items, count => {
       items.length = count;
       for (const { owner } of rows.slice(0, count)) positions.get(owner)!.offset++;
@@ -183,19 +204,26 @@ export class ConnectDashboard {
       for (const { owner, backend, id } of rows.slice(0, count)) range.update(encodeCbor([owner, backend, id]));
       page = {
         kind: "Page", items, metadata, collection_rev: rev,
-        resume_epoch: rev.readBigUInt64BE(), resume_seq: 0n, range_rev: range.digest(),
+        resume_epoch: cursor?.epoch ?? rev.readBigUInt64BE(), resume_seq: cursor?.seq ?? 0n, range_rev: range.digest(),
         baseline_token: randomBytes(16), next_cursor: more ? token : undefined,
       };
       return page;
     }, limit, metadata);
     if (!encoded.ok) return encoded;
-    this.close(phone);
+    const key = history ?? phone;
+    if (history && !prior) {
+      // An unchanged background read must not replace the continuation
+      // already held by the phone, including a later page's checkpoint.
+      if (history.revision?.equals(rev)) return { ok: true, value: page };
+      if (!history.install(page, encoded.value.bytes.length)) return failure(E.ERR_CURSOR_EXPIRED);
+    }
+    this.close(key);
     if (page.next_cursor) {
       if (this.checkpoints.size >= 8) this.close(this.checkpoints.keys().next().value!);
       const timer = setTimeout(() => {
-        if (this.checkpoints.get(phone)?.token === token) this.close(phone);
+        if (this.checkpoints.get(key)?.token === token) this.close(key);
       }, 90000).unref();
-      this.checkpoints.set(phone, { token, grants: phone.receiveScopes, owners, rev, positions, expires: performance.now() + 90000, timer });
+      this.checkpoints.set(key, { token, grants: phone.receiveScopes, owners, rev, positions, expires: performance.now() + 90000, timer });
     }
     capture(encoded.value.bytes);
     return { ok: true, value: page };
