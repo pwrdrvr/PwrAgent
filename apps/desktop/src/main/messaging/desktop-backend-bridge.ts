@@ -754,6 +754,7 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
   }): Promise<AppServerThreadStatus | undefined> {
     const response = await this.readThread({
       ...request,
+      allowProviderWake: false,
       includeTurns: false,
       limit: 0,
     });
@@ -811,6 +812,7 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
   }): Promise<MessagingLastAssistantReply | undefined> {
     const response = await this.readThread({
       ...request,
+      ...(request.countsAsActivity === false ? { allowProviderWake: false } : {}),
       limit: 20,
     });
     const entryReply = findLastAssistantEntryReply(response.replay);
@@ -1585,6 +1587,7 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
     federationTarget?: FederationTarget;
     threadId: string;
     countsAsActivity?: boolean;
+    allowProviderWake?: boolean;
     includeTurns?: boolean;
     limit?: number;
   }) {

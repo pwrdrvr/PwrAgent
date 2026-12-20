@@ -8181,7 +8181,12 @@ export class DesktopBackendRegistry {
       throw new Error(`ACP session not found: ${request.threadId}`);
     }
 
-    const providerReplay = await this.acpBackend.readReplay(backend, request.threadId);
+    const allowProviderWake = request.allowProviderWake !== false && request.includeTurns !== false;
+    const providerReplay = await this.acpBackend.readReplay(
+      backend,
+      request.threadId,
+      { allowProviderWake },
+    );
     const replay = pageNormalizedReplay(providerReplay, { ...request, backend });
     const lastError = latestReplayError(request.includeTurns === false ? providerReplay : replay);
     const overlay = await this.overlayStore.getThreadOverlayState({
@@ -28944,7 +28949,10 @@ export class DesktopBackendRegistry {
       // Search uses the whole in-memory transcript. Background sampling needs only a page.
       ? await this.claudeBackend.readThread(threadId, bounded ? { limit } : undefined)
       : isAcpBackendId(backend)
-        ? pageNormalizedReplay(await this.acpBackend.readReplay(backend, threadId), request)
+        ? pageNormalizedReplay(
+            await this.acpBackend.readReplay(backend, threadId, { allowProviderWake: false }),
+            request,
+          )
         : await this.withCodexThreadClient(threadId,
           async (client) => await client.readThread({ threadId, limit }), undefined, false);
     return { backend, threadId, fetchedAt: Date.now(), replay };

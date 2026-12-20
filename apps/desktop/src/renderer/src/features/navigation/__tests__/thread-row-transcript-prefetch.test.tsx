@@ -14,10 +14,13 @@ const thread: NavigationThreadSummary = {
   linkedDirectories: [],
 };
 
-function renderRow(onPrefetchTranscript = vi.fn()) {
+function renderRow(
+  onPrefetchTranscript = vi.fn(),
+  rowThread: NavigationThreadSummary = thread,
+) {
   const view = render(
     <ThreadRow
-      thread={thread}
+      thread={rowThread}
       onPrefetchTranscript={onPrefetchTranscript}
       onSelectThread={vi.fn()}
       onOpenContextMenu={vi.fn()}
@@ -87,6 +90,19 @@ describe("ThreadRow transcript read-ahead", () => {
     fireEvent.mouseEnter(row);
     unmount();
     act(() => { vi.advanceTimersByTime(500); });
+    expect(onPrefetchTranscript).not.toHaveBeenCalled();
+  });
+
+  it("does not hover-prefetch or pointerdown-prefetch ACP thread rows", () => {
+    const acpThread: NavigationThreadSummary = {
+      ...thread,
+      id: "01a286a5-3c61-7e83-9890-8b8a3f490195",
+      source: "acp:grok",
+    };
+    const { row, onPrefetchTranscript } = renderRow(vi.fn(), acpThread);
+    fireEvent.mouseEnter(row);
+    act(() => { vi.advanceTimersByTime(500); });
+    fireEvent.pointerDown(row, { button: 0 });
     expect(onPrefetchTranscript).not.toHaveBeenCalled();
   });
 });

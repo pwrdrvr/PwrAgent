@@ -34,6 +34,7 @@ export const FEDERATION_THREAD_READ_REQUEST_POLICY = {
   threadId: "forward",
   display: "forward",
   countsAsActivity: "forward",
+  allowProviderWake: "forward",
   readReason: "forward",
   includeTurns: "forward",
   includeAccounting: "forward",

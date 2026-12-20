@@ -135,3 +135,72 @@ it("keeps a read-ahead transcript live, so a thread opened mid-turn shows what i
     view.unmount();
   }
 });
+
+it("never speculatively prefetches ACP threads, while still reading them when explicitly selected", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.constantFrom("acp:grok" as const, "acp:antigravity" as const, "acp:opencode" as const),
+      fc.boolean(),
+      async (acpSource, isRemote) => {
+        const reads: Array<{ backend: string | undefined; threadId: string }> = [];
+        const acpThread: NavigationThreadSummary = {
+          ...thread(`acp-${acpSource}`),
+          source: acpSource,
+          ...(isRemote
+            ? {
+                federation: {
+                  instanceLabel: "Peer 1",
+                  peerStatus: "connected",
+                  ref: {
+                    target: { scope: "remote", instanceId: "peer-1" },
+                    backend: acpSource,
+                    threadId: `acp-${acpSource}`,
+                  },
+                },
+              }
+            : {}),
+        };
+        const desktopApi: DesktopApi = {
+          onAgentEvent: () => () => undefined,
+          readThread: async ({ backend, threadId }) => {
+            reads.push({ backend, threadId });
+            return {
+              ...readResponse(threadId),
+              backend: backend ?? "claude",
+            };
+          },
+        };
+        const view = renderHook(
+          ({ selected }) => useThreadSessionState({ desktopApi, thread: selected }),
+          { initialProps: { selected: thread(SELECTED) } },
+        );
+        try {
+          await act(async () => {});
+          expect(reads).toEqual([{ backend: "claude", threadId: SELECTED }]);
+
+          act(() => view.result.current.prefetch(acpThread));
+          await act(async () => {});
+          expect(reads).toEqual([{ backend: "claude", threadId: SELECTED }]);
+
+          // Opening the ACP thread explicitly still reads it normally.
+          view.rerender({ selected: acpThread });
+          await act(async () => {});
+          expect(reads).toEqual([
+            { backend: "claude", threadId: SELECTED },
+            { backend: acpSource, threadId: acpThread.id },
+          ]);
+        } finally {
+          view.unmount();
+        }
+      },
+    ),
+    {
+      numRuns: 5,
+      examples: [
+        ["acp:grok", false],
+        ["acp:antigravity", false],
+        ["acp:grok", true],
+      ],
+    },
+  );
+});

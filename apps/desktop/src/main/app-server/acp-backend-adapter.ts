@@ -3258,10 +3258,12 @@ export class AcpBackendAdapter {
   async readReplay(
     backend: AcpBackendId,
     sessionId: string,
+    options?: { allowProviderWake?: boolean },
   ): Promise<AppServerThreadReplay> {
+    const allowProviderWake = options?.allowProviderWake !== false;
     const timing: AcpReplayReadTiming = { startedAt: performance.now() };
     try {
-      return await this.readReplayTimed(backend, sessionId, timing);
+      return await this.readReplayTimed(backend, sessionId, timing, allowProviderWake);
     } finally {
       // The adjacent acp_session_replay_source line names where the replay
       // came from; a provider load also logs acp_session_load_timing.
@@ -3283,6 +3285,7 @@ export class AcpBackendAdapter {
     backend: AcpBackendId,
     sessionId: string,
     timing: AcpReplayReadTiming,
+    allowProviderWake = true,
   ): Promise<AppServerThreadReplay> {
     this.replayKit ??= await loadAcpReplayKit();
     if (usesMultiSlotAccess(backend, this.options.runtimePolicy)) {
@@ -3290,20 +3293,22 @@ export class AcpBackendAdapter {
       return await this.environmentClientLocks.run(JSON.stringify([backend, sessionId]), async () => {
         timing.lockWaitMs = Math.round(performance.now() - lockRequestedAt);
         const session = this.getSession(backend, sessionId);
-        if (!session || session.archivedAt) return await this.readReplayFromClient(backend, sessionId, undefined, false, timing);
+        if (!session || session.archivedAt || !allowProviderWake) {
+          return await this.readReplayFromClient(backend, sessionId, undefined, false, timing, allowProviderWake);
+        }
         try {
           const owner = this.findSessionOwner(backend, sessionId);
           const clientStartedAt = performance.now();
           using lease = await this.acquireMultiSlotClientForSessionLocked(session);
           const { client } = lease;
           timing.clientMs = Math.round(performance.now() - clientStartedAt);
-          return await this.readReplayFromClient(backend, sessionId, client, owner?.client !== client, timing);
+          return await this.readReplayFromClient(backend, sessionId, client, owner?.client !== client, timing, allowProviderWake);
         } catch (error) {
           return this.loadFailureReplayOrRolloutFallback({ backend, error, session });
         }
       });
     }
-    return await this.readReplayFromClient(backend, sessionId, undefined, false, timing);
+    return await this.readReplayFromClient(backend, sessionId, undefined, false, timing, allowProviderWake);
   }
 
   private async readReplayFromClient(
@@ -3312,6 +3317,7 @@ export class AcpBackendAdapter {
     selectedClient?: AcpRuntimeClient,
     cold = false,
     timing?: AcpReplayReadTiming,
+    allowProviderWake = true,
   ): Promise<AppServerThreadReplay> {
     const session = this.getSession(backend, sessionId);
     if (session?.backendId === "acp:antigravity" && session.archivedAt) {
@@ -3353,6 +3359,9 @@ export class AcpBackendAdapter {
         replay.entries.length === 0 &&
         canLoad
       ) {
+        if (!allowProviderWake) {
+          return this.readRolloutReplay(session, "rollout-passive-no-wake");
+        }
         try {
           const replay = await cachedClient.loadSession(session);
           return this.providerReplayOrRolloutFallback({
@@ -3413,6 +3422,9 @@ export class AcpBackendAdapter {
       )
     ) {
       return this.readRolloutReplay(session, "rollout-session-load-unsupported");
+    }
+    if (!allowProviderWake) {
+      return this.readRolloutReplay(session, "rollout-passive-no-wake");
     }
     const spawnStartedAt = performance.now();
     const client = await this.getClient(backend, session.executionMode);
