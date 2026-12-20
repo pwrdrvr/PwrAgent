@@ -15,6 +15,48 @@
       "pluginName": "Prometheus"
     }
   ],
+  "templating": {
+    "list": [
+      {
+        "name": "service",
+        "label": "Service",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": "label_values(pwragent_event_loop_lag_milliseconds{job=~\"pwragent[.](desktop|headless)\"}, job)",
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": "pwragent[.](desktop|headless)",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "instance",
+        "label": "Process instance",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": "label_values(pwragent_event_loop_lag_milliseconds{job=~\"$service\"}, instance)",
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".+",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
   "panels": [
     {
       "id": 1,
@@ -33,7 +75,13 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "{__name__=~\"process_memory_usage_bytes|v8js_memory_heap_used_bytes\"}"
+          "expr": "process_memory_usage_bytes{job=~\"$service\",instance=~\"$instance\"}",
+          "legendFormat": "RSS \u00b7 {{job}} \u00b7 {{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "v8js_memory_heap_used_bytes{job=~\"$service\",instance=~\"$instance\"}",
+          "legendFormat": "Heap \u00b7 {{job}} \u00b7 {{instance}}"
         }
       ],
       "fieldConfig": {
@@ -60,7 +108,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "pwragent_event_loop_lag_milliseconds"
+          "expr": "pwragent_event_loop_lag_milliseconds{job=~\"$service\",instance=~\"$instance\"}",
+          "legendFormat": "Peak lag \u00b7 {{job}} \u00b7 {{instance}}"
         }
       ],
       "fieldConfig": {
@@ -87,7 +136,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (operation,result) (rate(pwragent_operation_duration_milliseconds_count[$__rate_interval]))"
+          "expr": "sum by (job,instance,operation,result) (rate(pwragent_operation_duration_milliseconds_count{job=~\"$service\",instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{operation}} \u00b7 {{result}} \u00b7 {{job}} \u00b7 {{instance}}"
         }
       ],
       "fieldConfig": {
@@ -114,7 +164,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (operation,le) (rate(pwragent_operation_duration_milliseconds_bucket[$__rate_interval])))"
+          "expr": "histogram_quantile(0.95, sum by (job,instance,operation,result,le) (rate(pwragent_operation_duration_milliseconds_bucket{job=~\"$service\",instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "{{operation}} \u00b7 {{result}} \u00b7 {{job}} \u00b7 {{instance}}"
         }
       ],
       "fieldConfig": {
@@ -141,7 +192,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (reason) (rate(pwragent_federation_refusals_total[$__rate_interval]))"
+          "expr": "sum by (job,instance,reason) (rate(pwragent_federation_refusals_total{job=~\"$service\",instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{reason}} \u00b7 {{job}} \u00b7 {{instance}}"
         }
       ],
       "fieldConfig": {
@@ -168,7 +220,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (operation) (rate(pwragent_refresh_bytes_total[$__rate_interval]))"
+          "expr": "rate(pwragent_refresh_bytes_total{job=~\"$service\",instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "{{operation}} \u00b7 {{trigger}} \u00b7 {{job}} \u00b7 {{instance}}"
         }
       ],
       "fieldConfig": {
@@ -176,7 +229,8 @@
           "unit": "Bps"
         },
         "overrides": []
-      }
+      },
+      "description": "JSON bytes per second at each refresh layer. A single page can appear at multiple layers. Do not add them to estimate network traffic."
     },
     {
       "id": 7,
@@ -195,7 +249,18 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "rate({__name__=~\"pwragent_renderer_(commits|paints|long_tasks)_total\"}[$__rate_interval])"
+          "expr": "rate(pwragent_renderer_commits_total{job=~\"$service\",instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "Commits \u00b7 {{job}} \u00b7 {{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(pwragent_renderer_paints_total{job=~\"$service\",instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "Paints \u00b7 {{job}} \u00b7 {{instance}}"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(pwragent_renderer_long_tasks_total{job=~\"$service\",instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "Long tasks \u00b7 {{job}} \u00b7 {{instance}}"
         }
       ],
       "fieldConfig": {
@@ -222,12 +287,80 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "pwragent_renderer_retained_bytes"
+          "expr": "pwragent_renderer_retained_bytes{job=~\"$service\",instance=~\"$instance\"}",
+          "legendFormat": "Estimated size \u00b7 {{job}} \u00b7 {{instance}}"
         }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "bytes"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Mean renderer duration",
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(pwragent_renderer_commit_duration_milliseconds_total{job=~\"$service\",instance=~\"$instance\"}[$__rate_interval]) / (rate(pwragent_renderer_commits_total{job=~\"$service\",instance=~\"$instance\"}[$__rate_interval]) > 0)",
+          "legendFormat": "Commits \u00b7 {{job}} \u00b7 {{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(pwragent_renderer_paint_duration_milliseconds_total{job=~\"$service\",instance=~\"$instance\"}[$__rate_interval]) / (rate(pwragent_renderer_paints_total{job=~\"$service\",instance=~\"$instance\"}[$__rate_interval]) > 0)",
+          "legendFormat": "Paints \u00b7 {{job}} \u00b7 {{instance}}"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(pwragent_renderer_long_task_duration_milliseconds_total{job=~\"$service\",instance=~\"$instance\"}[$__rate_interval]) / (rate(pwragent_renderer_long_tasks_total{job=~\"$service\",instance=~\"$instance\"}[$__rate_interval]) > 0)",
+          "legendFormat": "Long tasks \u00b7 {{job}} \u00b7 {{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "description": "Commits run from render start to layout effect. Paint latency ends at the next animation frame callback. Long tasks include the whole window. No events means no average."
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Refresh rows per second",
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(pwragent_refresh_rows_total{job=~\"$service\",instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "{{operation}} \u00b7 {{trigger}} \u00b7 {{job}} \u00b7 {{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: rows/s"
         },
         "overrides": []
       }
