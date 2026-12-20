@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { OwnerDirectory, type DirectoryRow, type DirectorySink } from "@pwragent/owner-core/owner-directory";
 import { directorySummary } from "./pwf3-directory";
-import { LegacyDirectoryReceiver, directoryDelta, directoryPage as FEDERATION_PEER_DIRECTORY_PAGE_METHOD } from "./legacy-directory";
+import { LegacyDirectoryReceivers, type LegacyPeer, directoryDelta, directoryPage as FEDERATION_PEER_DIRECTORY_PAGE_METHOD } from "./legacy-directory";
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
 import { TranscriptDelivery } from "./transcript-delivery";
 import { FederationCoordinator } from "./federation-coordinator";
@@ -1618,10 +1618,11 @@ export class DesktopFederationRuntime {
 
   // Only a directory received from the enrolled upstream gateway may vouch for a sibling.
   private readonly checkoutMembers = new Set<string>();
+  private checkoutDirectorySource?: FederationRouterConnection;
   private checkoutGatewayDirectory = new Map<string, FederationPeerSummary>();
 
   private checkoutRoster?: {
-    gateway?: string; authFailed: boolean; externalVersion: number;
+    gateway?: string; binding?: FederationRouterConnection; authFailed: boolean; externalVersion: number;
     peers: ReadonlyMap<string, "connected" | "disconnected">;
   };
 
@@ -1637,7 +1638,7 @@ export class DesktopFederationRuntime {
     if (id === gateway && this.lastConnectionFailureKind === "auth") return;
     if (direct) return direct.resourceCheckoutProtocol === 2 ? "connected" : undefined;
     if (id === gateway) return "disconnected";
-    if (upstream && upstream.resourceCheckoutProtocol === 2 && sibling?.status === "connected") {
+    if (upstream && upstream === this.checkoutDirectorySource && upstream.resourceCheckoutProtocol === 2 && sibling?.status === "connected") {
       return sibling.resourceCheckoutProtocol === 2 ? "connected" : undefined;
     }
     if (enrolled || sibling?.resourceCheckoutProtocol === 2 || sibling?.status === "disconnected" && this.checkoutMembers.has(id)) return "disconnected";
@@ -1661,7 +1662,8 @@ export class DesktopFederationRuntime {
     // Another process sharing the profile can revoke an enrollment. Local changes invalidate at their source.
     const externalVersion = isAppStateInitialized() ? desktopFederationState.externalChangeVersion() : 0;
     const cached = this.checkoutRoster;
-    if (cached && cached.gateway === gateway && cached.authFailed === authFailed && cached.externalVersion === externalVersion) {
+    const binding = gateway ? this.router?.getConnection(gateway) : undefined;
+    if (cached && cached.gateway === gateway && cached.binding === binding && cached.authFailed === authFailed && cached.externalVersion === externalVersion) {
       return cached.peers;
     }
     const peers = new Map<string, "connected" | "disconnected">();
@@ -1674,7 +1676,7 @@ export class DesktopFederationRuntime {
       const status = this.checkoutPeerState(id, this.router?.getConnection(id), enrolled.get(id), gateway);
       if (status) peers.set(id, status);
     }
-    this.checkoutRoster = { gateway, authFailed, externalVersion, peers };
+    this.checkoutRoster = { gateway, binding, authFailed, externalVersion, peers };
     return peers;
   }
 
@@ -2102,10 +2104,13 @@ export class DesktopFederationRuntime {
   private readonly rpcByPeer = new Map<FederationInstanceId, FederationRpcEndpoint>();
   private directory = new OwnerDirectory();
   private readonly directorySenders = new WeakMap<FederationRouterConnection, ReturnType<typeof LegacyV2Engine.directory>>();
-  private readonly pendingTerminalRecovery = new Map<string, { peer: string; session: string; via: string }>();
+  private readonly pendingTerminalRecovery = new Map<string, {
+    peer: string; session: string; via: string; timer: ReturnType<typeof setTimeout>;
+  }>();
   private readonly routeRevisions = new Map<string, { link: FederationRouterConnection; upstream?: string; revision: string }>();
+  private readonly advertisedRevision = new WeakMap<FederationPeerSummary, string>();
   private readonly advertisedSupport = new WeakMap<FederationPeerSummary, PeerDirectoryEntry>();
-  private readonly peerDirectoryReceivers = new Map<string, LegacyDirectoryReceiver>();
+  private readonly peerDirectoryReceivers = new LegacyDirectoryReceivers();
   private readonly arrangementBootstrap = new FederationMergeBootstrap<StarMapArrangementEntry>();
   private readonly arrangementBootstrapCursors = new Map<string, FederationBootstrapCursor>();
   private readonly turnInputAttachmentReceiver =
@@ -2859,7 +2864,7 @@ export class DesktopFederationRuntime {
     this.remoteThreadSummaryCache = undefined;
     this.directory.dispose();
     this.routeRevisions.clear();
-    this.pendingTerminalRecovery.clear();
+    for (const key of this.pendingTerminalRecovery.keys()) this.dropTerminalRecovery(key);
     this.peerDirectoryReceivers.clear();
     this.arrangementBootstrap.invalidate();
     this.arrangementBootstrapCursors.clear();
@@ -2899,6 +2904,7 @@ export class DesktopFederationRuntime {
     this.gatewayUrl = undefined;
     this.checkoutRoster = undefined;
     this.checkoutMembers.clear();
+    this.checkoutDirectorySource = undefined;
     this.checkoutGatewayDirectory.clear();
     this.gatewayInstanceId = undefined;
     this.configuredEndpoints = [];
@@ -3786,7 +3792,7 @@ export class DesktopFederationRuntime {
       if (role === "contained") port?.retire();
       else if (this.isAuthorizedPeerDirectorySource(peerId)) port?.start();
     }
-    if (role === "contained") this.peerDirectoryReceivers.delete(peerId);
+    if (role === "contained") this.retireDirectoryBinding(peerId);
     if (this.router?.getConnection(peerId)) this.sendEnvelopeToTarget(peerId, { id: randomUUID(), kind: "notification",
       method: FEDERATION_PEER_ROLE_CHANGED_METHOD, params: { role }, protocolVersion: FEDERATION_PROTOCOL_VERSION,
       sourceInstanceId: this.ensureLocalInstanceId(), targetInstanceId: peerId, createdAt: Date.now() });
@@ -6619,7 +6625,10 @@ export class DesktopFederationRuntime {
             }),
             directory: peer => this.buildPeerDirectory(peer),
             canPublishDirectory: () => this.canOriginateNotification(FEDERATION_PEER_DIRECTORY_PAGE_METHOD),
-            publishedDirectory: principal => this.directory.snapshot(peer => peer.id === localInstanceId || this.visibleTo(peer, principal)),
+            publishedDirectory: principal => {
+              const gateway = this.configuredGatewayInstanceId();
+              return this.directory.snapshot(peer => peer.id === localInstanceId || this.visibleTo(peer, principal, gateway));
+            },
             installDirectory: (peer, rows, removes) => this.installNativeDirectory(peer, rows, removes),
             todos: async thread => (await localThreadTodoOperations.listTodos({
               backend: thread.source, threadId: thread.id, status: "all",
@@ -7297,8 +7306,7 @@ export class DesktopFederationRuntime {
     const replacingGateway = this.router?.getConnection(gatewayInstanceId) !== undefined;
     this.client = client;
     this.pwf3Observability.syncConnectionGauges();
-    this.checkoutRoster = undefined;
-    this.peerDirectoryReceivers.delete(gatewayInstanceId);
+    this.retireDirectoryBinding(gatewayInstanceId);
     this.flushSubscriptionsForRoute(gatewayInstanceId);
     this.router?.registerConnection({
       peerId: gatewayInstanceId,
@@ -7742,8 +7750,7 @@ export class DesktopFederationRuntime {
         disconnectReason: "Federation relay peer reconnected.",
       });
     }
-    this.checkoutRoster = undefined;
-    this.peerDirectoryReceivers.delete(connection.peerId);
+    this.retireDirectoryBinding(connection.peerId);
     this.flushSubscriptionsForRoute(connection.peerId);
     this.router?.registerConnection({
       peerId: connection.peerId,
@@ -7847,16 +7854,12 @@ export class DesktopFederationRuntime {
     this.services?.disconnect(peerId);
     this.serviceForwarder.disconnectPeer(peerId);
     this.shutdown.disconnected(peerId);
-    for (const [key, pending] of this.pendingTerminalRecovery) {
-      if (pending.via === peerId || pending.peer === peerId) this.pendingTerminalRecovery.delete(key);
-    }
+    this.retireDirectoryBinding(peerId);
     this.receivedEventStreams.delete(peerId);
     this.desiredEventStreamIds.delete(peerId);
     this.sentNavigationSubscriptions.delete(peerId);
     this.directory.forget(peerId);
-    this.peerDirectoryReceivers.delete(peerId);
     this.removeEventSubscriptionsForPeer(peerId);
-    this.checkoutRoster = undefined;
     this.router?.unregisterConnection(peerId);
     this.application?.refreshNative();
     this.connectBridge.refresh();
@@ -7879,7 +7882,24 @@ export class DesktopFederationRuntime {
     this.disconnectRelayedPeer(peerId, "Federation route changed.");
   }
 
+  private retireDirectoryBinding(peerId: string) {
+    this.checkoutRoster = undefined;
+    if (peerId === this.gatewayInstanceId) this.checkoutDirectorySource = undefined;
+    this.peerDirectoryReceivers.delete(peerId);
+    for (const [key, pending] of this.pendingTerminalRecovery) {
+      if (pending.via === peerId || pending.peer === peerId) this.dropTerminalRecovery(key);
+    }
+  }
+
+  private dropTerminalRecovery(key: string) {
+    clearTimeout(this.pendingTerminalRecovery.get(key)?.timer);
+    this.pendingTerminalRecovery.delete(key);
+  }
+
   private disconnectRelayedPeer(peerId: FederationInstanceId, reason?: string): void {
+    for (const [key, pending] of this.pendingTerminalRecovery) {
+      if (pending.peer === peerId) this.dropTerminalRecovery(key);
+    }
     if (this.router?.getConnection(peerId)) return;
     this.receivedEventStreams.delete(peerId);
     this.desiredEventStreamIds.delete(peerId);
@@ -8205,14 +8225,17 @@ export class DesktopFederationRuntime {
       if (sourcePeerId !== originInstanceId && this.router?.getConnection(sourcePeerId)?.wireVersion === 3
         && !this.router.getConnection(originInstanceId) && !this.remotePeerRoutes.has(originInstanceId)) {
         if (session.length <= 512 && this.pendingTerminalRecovery.size < 256) {
-          this.pendingTerminalRecovery.set(JSON.stringify([originInstanceId, session]), {
-            peer: originInstanceId, session, via: sourcePeerId,
-          });
+          const key = JSON.stringify([originInstanceId, session]);
+          if (!this.pendingTerminalRecovery.has(key)) {
+            // Match the PTY reconnect grace. Duplicates cannot extend it.
+            const timer = setTimeout(() => this.dropTerminalRecovery(key), 10_000);
+            this.pendingTerminalRecovery.set(key, { peer: originInstanceId, session, via: sourcePeerId, timer });
+          }
         }
       } else this.restoreTerminal(originInstanceId, session);
     }
     if (event.kind === "exit" && typeof event.params?.sessionId === "string") {
-      this.pendingTerminalRecovery.delete(JSON.stringify([originInstanceId, event.params.sessionId]));
+      this.dropTerminalRecovery(JSON.stringify([originInstanceId, event.params.sessionId]));
       this.application?.terminalExited(originInstanceId, event.params.sessionId, "viewer");
     }
     for (const listener of this.remotePtyEventListeners) {
@@ -8723,13 +8746,15 @@ export class DesktopFederationRuntime {
       return summary;
     })();
     const peers: FederationPeerSummary[] = [selfSummary];
-    for (const peer of visiblePeers) if (this.visibleTo(peer, recipientPeerId)) peers.push(peer);
+    if (!visiblePeers.length) return peers;
+    const gateway = this.configuredGatewayInstanceId();
+    for (const peer of visiblePeers) if (this.visibleTo(peer, recipientPeerId, gateway)) peers.push(peer);
     return peers;
   }
 
-  private visibleTo(peer: FederationPeerSummary, recipient: string) {
+  private visibleTo(peer: FederationPeerSummary, recipient: string, gateway: string | undefined) {
     if (peer.id === recipient) return false;
-    if (recipient === this.configuredGatewayInstanceId() && peer.status !== "connected") return false;
+    if (recipient === gateway && peer.status !== "connected") return false;
     const direct = this.router?.getConnection(peer.id);
     const via = direct ? peer.id : this.remotePeerRoutes.get(peer.id);
     if (via && this.router?.getConnection(recipient) && !this.router.sameWireVersion(recipient, via)) return false;
@@ -8764,7 +8789,7 @@ export class DesktopFederationRuntime {
       // An upstream reconnect inside one coalescing window can leave
       // every label and route id identical while replacing all bindings.
       const link = via && this.router?.getConnection(via);
-      const upstream = remote?.desktop?.routeRevision;
+      const upstream = advertised && this.advertisedRevision.get(advertised);
       let routeRevision: string | undefined;
       if (link && peer.status === "connected") {
         stale.delete(peer.id);
@@ -8785,13 +8810,14 @@ export class DesktopFederationRuntime {
     if (!this.canOriginateNotification(FEDERATION_PEER_DIRECTORY_PAGE_METHOD)) return;
     const local = this.ensureLocalInstanceId();
     const encoded = new Map<string, Uint8Array>();
+    const gateway = this.configuredGatewayInstanceId();
     for (const connection of this.router?.listConnections() ?? []) {
       const principal = connection.peerId;
       if (this.isPeerLocallyRevoked(principal)) continue;
       const port = connection.wireVersion === 3 ? this.application?.directoryPort(principal) : undefined;
       yield FederationCoordinator.directory({
         principal, binding: connection,
-        visible: row => row.peer.id === local || this.visibleTo(row.peer, principal),
+        visible: row => row.peer.id === local || this.visibleTo(row.peer, principal, gateway),
         failed(error) {
           log.warn("Could not publish Federation peer directory", error);
           connection.disconnectSlowReader?.();
@@ -8874,21 +8900,19 @@ export class DesktopFederationRuntime {
     if (sourcePeerId === undefined) {
       this.syntheticPeerDirectorySources.add(source);
     }
-    let receiver = this.peerDirectoryReceivers.get(source);
-    if (!receiver) {
-      receiver = new LegacyDirectoryReceiver();
-      this.peerDirectoryReceivers.set(source, receiver);
-    }
-    const change = receiver.receive(envelope, this.router?.getConnection(source));
+    const change = this.peerDirectoryReceivers.receive(source, envelope, this.router?.getConnection(source));
     if (change) this.installDirectory(source, change.peers, change.removes, sourcePeerId, storedById);
     return true;
   }
 
-  private installDirectory(source: string, peers: FederationPeerSummary[], removes?: readonly string[],
+  private installDirectory(source: string, peers: LegacyPeer[], removes?: readonly string[],
     sourcePeerId?: string, storedById?: ReadonlyMap<string, FederationPeerSummary>, native?: readonly PeerDirectoryEntry[]) {
     if (sourcePeerId && sourcePeerId === this.gatewayInstanceId) {
       this.checkoutRoster = undefined;
-      if (!removes) this.checkoutGatewayDirectory.clear();
+      if (!removes) {
+        this.checkoutGatewayDirectory.clear();
+        this.checkoutDirectorySource = this.router?.getConnection(sourcePeerId);
+      }
       for (const id of removes ?? []) {
         this.checkoutGatewayDirectory.delete(id);
         this.checkoutMembers.delete(id);
@@ -8933,9 +8957,16 @@ export class DesktopFederationRuntime {
         if (!sourceHasSplitHorizon && this.router?.getConnection(peer.id)) continue;
         if (!sourceHasSplitHorizon && this.isLegacyEchoedPeer(peer, source, now, storedById)) continue;
       }
-      const entry = { ...peer, canRevoke: false };
+      const { routeRevision, ...summary } = peer;
+      const entry = { ...summary, canRevoke: false };
+      const revision = native ? native[index].desktop?.routeRevision : sourceConnection?.peerDirectoryDelta && routeRevision;
+      if (typeof revision === "string" && revision.length <= 64) this.advertisedRevision.set(entry, revision);
       if (native) this.advertisedSupport.set(entry, native[index]);
       sourceEntries.set(peer.id, entry);
+    }
+    for (const [key, pending] of this.pendingTerminalRecovery) {
+      if (pending.via !== source || (changedIds && !changedIds.has(pending.peer))) continue;
+      if (sourceEntries.get(pending.peer)?.status !== "connected") this.dropTerminalRecovery(key);
     }
     this.remotePeerDirectoriesBySource.set(source, sourceEntries);
     this.reconcileRemotePeerDirectory({
@@ -9015,6 +9046,8 @@ export class DesktopFederationRuntime {
           lastActivityAt: candidate.lastActivityAt ?? previous?.lastActivityAt,
           canRevoke: false,
         };
+        const revision = this.advertisedRevision.get(candidate);
+        if (revision !== undefined) this.advertisedRevision.set(selected, revision);
         const hints = this.advertisedSupport.get(candidate);
         if (hints) this.advertisedSupport.set(selected, hints);
         nextPeers.set(peerId, selected);
@@ -9045,8 +9078,8 @@ export class DesktopFederationRuntime {
       const nextRoute = nextRoutes.get(peerId);
       const previousHints = previous && this.advertisedSupport.get(previous);
       const hints = this.advertisedSupport.get(peer);
-      const replaced = previousHints?.desktop?.routeRevision !== hints?.desktop?.routeRevision;
-      if (!isDeepStrictEqual(previous, peer) || !isDeepStrictEqual(previousHints, hints)) directoryChanged = true;
+      const replaced = (previous && this.advertisedRevision.get(previous)) !== this.advertisedRevision.get(peer);
+      if (replaced || !isDeepStrictEqual(previous, peer) || !isDeepStrictEqual(previousHints, hints)) directoryChanged = true;
       if (replaced) nativeGrantsChanged = true;
       if (!nativeGrantsChanged && (!previous
         || previousRoutes.get(peerId) !== nextRoute
@@ -10163,7 +10196,7 @@ export class DesktopFederationRuntime {
     const changed = new Set(ids);
     for (const [key, pending] of this.pendingTerminalRecovery) {
       if (!changed.has(pending.peer)) continue;
-      this.pendingTerminalRecovery.delete(key);
+      this.dropTerminalRecovery(key);
       if (this.remotePeerRoutes.get(pending.peer) === pending.via) this.restoreTerminal(pending.peer, pending.session);
     }
     for (const peerId of changed) {

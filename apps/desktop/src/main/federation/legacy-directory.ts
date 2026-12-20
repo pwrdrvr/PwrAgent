@@ -1,13 +1,20 @@
 import { randomUUID } from "node:crypto";
 import { FEDERATION_PROTOCOL_VERSION, type FederationPeerSummary, type FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 import type { FederationRouterConnection } from "./federation-router";
-import { FederationReplacementReceiver, replacementPages, type FederationReplacementPage } from "./federation-replacement-pages";
+import { FederationReplacementReceiver, replacementPages, STAGING_TTL_MS, type FederationReplacementPage } from "./federation-replacement-pages";
+import type { DirectoryRow } from "@pwragent/owner-core/owner-directory";
 import type { DirectoryEngine } from "./federation-coordinator";
 
 export const directoryPage = "federation.peerDirectoryPage";
 export const directoryDelta = "federation.peerDirectoryDelta";
 
-type Delta = { epoch: string; base: number; seq: number; upserts: FederationPeerSummary[]; removes: string[] };
+export type LegacyPeer = FederationPeerSummary & { routeRevision?: string };
+
+function entry(row: DirectoryRow): LegacyPeer {
+  return row.routeRevision ? { ...row.peer, routeRevision: row.routeRevision } : row.peer;
+}
+
+type Delta = { epoch: string; base: number; seq: number; upserts: LegacyPeer[]; removes: string[] };
 
 // The hello requests a snapshot and ordered changes for this socket. An
 // older peer only knows replacement pages. Never send both representations.
@@ -36,13 +43,13 @@ export function legacyDirectory(local: string, connection: FederationRouterConne
       if (!connection.peerDirectoryDelta || change.initial) {
         epoch = randomUUID();
         seq = 0;
-        for (const page of replacementPages(Array.from(snapshot(), row => row.peer))) {
+        for (const page of replacementPages(Array.from(snapshot(), row => connection.peerDirectoryDelta ? entry(row) : row.peer))) {
           send(directoryPage, connection.peerDirectoryDelta ? { ...page, generation: epoch } : page);
         }
         return;
       }
       // Match the legacy page budget, including space for the envelope.
-      const parts = [...change.upserts.map(row => row.peer), ...change.removes];
+      const parts = [...change.upserts.map(entry), ...change.removes];
       for (const page of replacementPages(parts)) {
         const delta: Delta = { epoch, base: seq, seq: ++seq, upserts: [], removes: [] };
         for (const item of page.entries) {
@@ -56,14 +63,14 @@ export function legacyDirectory(local: string, connection: FederationRouterConne
 }
 
 export class LegacyDirectoryReceiver {
-  private readonly receiver = new FederationReplacementReceiver<FederationPeerSummary>();
+  readonly pages = new FederationReplacementReceiver<LegacyPeer>();
   private epoch?: string;
   private seq = 0;
 
   receive(envelope: Extract<FederationProtocolEnvelope, { kind: "notification" }>, connection?: FederationRouterConnection) {
     if (envelope.method === directoryPage) {
-      const page = envelope.params as FederationReplacementPage<FederationPeerSummary>;
-      const peers = this.receiver.accept(page);
+      const page = envelope.params as FederationReplacementPage<LegacyPeer>;
+      const peers = this.pages.accept(page);
       if (!peers) return;
       this.epoch = page.generation;
       this.seq = 0;
@@ -85,5 +92,51 @@ export class LegacyDirectoryReceiver {
     if (delta.seq <= this.seq) return;
     this.seq = delta.seq;
     return { peers: delta.upserts, removes: delta.removes };
+  }
+}
+
+// Keep cursor state for every source. Only incomplete snapshots consume
+// a staging slot, with a deadline fixed by the first page of a generation.
+export class LegacyDirectoryReceivers {
+  private readonly receivers = new Map<string, LegacyDirectoryReceiver>();
+  private readonly staging = new Map<string, ReturnType<typeof setTimeout>>();
+
+  private release(source: string) {
+    clearTimeout(this.staging.get(source));
+    this.staging.delete(source);
+    this.receivers.get(source)?.pages.discardPending();
+  }
+
+  delete(source: string) {
+    this.release(source);
+    this.receivers.delete(source);
+  }
+
+  clear() {
+    for (const source of this.staging.keys()) this.release(source);
+    this.receivers.clear();
+  }
+
+  receive(source: string, envelope: Extract<FederationProtocolEnvelope, { kind: "notification" }>,
+    connection?: FederationRouterConnection) {
+    let receiver = this.receivers.get(source);
+    if (!receiver) {
+      receiver = new LegacyDirectoryReceiver();
+      this.receivers.set(source, receiver);
+    }
+    const before = receiver.pages.pendingGeneration;
+    try {
+      return receiver.receive(envelope, connection);
+    } finally {
+      const after = receiver.pages.pendingGeneration;
+      if (before !== after) {
+        clearTimeout(this.staging.get(source));
+        this.staging.delete(source);
+        if (after !== undefined) {
+          if (this.staging.size >= 4) this.release(this.staging.keys().next().value!);
+          this.staging.set(source, setTimeout(() => this.release(source), STAGING_TTL_MS));
+        }
+      }
+    }
   }
 }

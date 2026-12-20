@@ -105,3 +105,40 @@ it("bounds a stalled snapshot by frame count and retires buffered edits on cance
     bridge.dispose();
   }
 });
+
+it.each(["recover", "retire", "exhaust"])("keeps the session alive across busy directory reads, %s", async outcome => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  const { signal } = controller;
+  const close = vi.fn();
+  const install = vi.fn();
+  const session = { peer: "gateway", signal, directorySignal: signal, close } as unknown as Session;
+  const bridge = new Pwf3NavigationBridge(session, new NavigationQueryPool(), new LiveCollections(), () => 1, undefined, undefined, {
+    canServe: () => false, canReceive: () => true, install,
+  });
+  const metadata = new Uint8Array(32);
+  const read = vi.spyOn(bridge, "read").mockResolvedValue({
+    ok: false, error: { code: WireErrorCode.ERR_OVERLOADED_BUSY, retryable: true, retry_after_ms: 150 },
+  });
+  try {
+    bridge.startDirectory();
+    await vi.advanceTimersByTimeAsync(149);
+    expect(read).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+    if (outcome === "retire") bridge.retireDirectory();
+    if (outcome === "recover") read.mockResolvedValue({
+      ok: true, value: { kind: "Page", items: [peerRow(row(1))], resume_epoch: 5n, resume_seq: 1n,
+        collection_rev: metadata, range_rev: metadata, baseline_token: metadata },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(read).toHaveBeenCalledTimes(outcome === "retire" ? 1 : 2);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(read.mock.calls.length).toBeLessThanOrEqual(4);
+    expect(install).toHaveBeenCalledTimes(outcome === "recover" ? 1 : 0);
+    expect(close).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    bridge.dispose();
+    vi.useRealTimers();
+  }
+});

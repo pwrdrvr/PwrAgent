@@ -1,6 +1,6 @@
 export const REPLACEMENT_MAX_BYTES = 16 * 1024 * 1024;
 export const REPLACEMENT_MAX_PAGES = 256;
-const STAGING_TTL_MS = 10_000;
+export const STAGING_TTL_MS = 10_000;
 
 export type FederationReplacementPage<T> = {
   generation: string;
@@ -20,6 +20,14 @@ export class FederationReplacementReceiver<T> {
     entries: T[];
   };
   private completed?: string;
+
+  get pendingGeneration() {
+    return this.pending?.generation;
+  }
+
+  discardPending() {
+    this.pending = undefined;
+  }
 
   clear(): void {
     this.pending = undefined;

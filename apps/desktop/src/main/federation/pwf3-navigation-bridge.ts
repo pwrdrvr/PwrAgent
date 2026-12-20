@@ -46,6 +46,7 @@ export class Pwf3NavigationBridge {
   private queuedBytes = 0;
   private queuedFrames = 0;
   private generation = 0;
+  private recoveryLifetime = new AbortController();
   private readonly seeded = new AbortController();
   private receiving = false;
   private interested = false;
@@ -111,6 +112,7 @@ export class Pwf3NavigationBridge {
 
   dispose() {
     this.disposed = true;
+    this.recoveryLifetime.abort();
     this.seeded.abort();
     this.pinned = undefined;
     this.directory = undefined;
@@ -268,6 +270,8 @@ export class Pwf3NavigationBridge {
 
   retireDirectory() {
     this.generation++;
+    this.recoveryLifetime.abort();
+    this.recoveryLifetime = new AbortController();
     this.receiving = false;
     this.directory = undefined;
   }
@@ -281,18 +285,37 @@ export class Pwf3NavigationBridge {
     });
   }
 
-  private async resync(signal: AbortSignal, generation = this.generation) {
+  private async resync(parent: AbortSignal, generation = this.generation) {
+    const signal = AbortSignal.any([parent, this.recoveryLifetime.signal]);
     const peers = new Map<string, PeerDirectoryEntry>();
     let cursor: Uint8Array | undefined;
     let sequence: bigint | undefined;
     let epoch: bigint | undefined;
     const deadline = performance.now() + 5000;
-    for (let index = 0; index < 256; index++) {
+    let retries = 0;
+    for (let index = 0; index < 256;) {
       if (generation !== this.generation || signal.aborted || this.disposed || this.binding && !this.binding.canReceive()) return;
       const result = await this.read({ collection_id: Id.PEER_DIRECTORY, scope_params: tuple("visible"), cursor, page_limit: 200 },
         Math.ceil(deadline - performance.now()), signal);
       if (generation !== this.generation || signal.aborted || this.disposed || this.binding && !this.binding.canReceive()) return;
-      if (!result.ok && result.error.code === WireErrorCode.ERR_SCOPE_DENIED) {
+      if (!result.ok && result.error.retryable && result.error.code !== WireErrorCode.ERR_SCOPE_DENIED) {
+        // A busy peer should only stall this interest. Retry the same
+        // cursor within the original snapshot deadline, including on gaps.
+        const delay = Math.max(1, result.error.retry_after_ms ?? 100);
+        if (retries++ < 3 && performance.now() + delay < deadline) {
+          await new Promise<void>(resolve => {
+            const finish = () => {
+              clearTimeout(timer);
+              signal.removeEventListener("abort", finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, delay);
+            signal.addEventListener("abort", finish, { once: true });
+          });
+          continue;
+        }
+      }
+      if (!result.ok && (result.error.code === WireErrorCode.ERR_SCOPE_DENIED || result.error.retryable)) {
         if (this.directory) this.binding?.install([]);
         this.retireDirectory();
         return;
@@ -309,6 +332,7 @@ export class Pwf3NavigationBridge {
         if (peers.has(peer.peerId)) throw new Error("Duplicate directory identity");
         peers.set(peer.peerId, peer);
       }
+      index++;
       cursor = page.next_cursor;
       if (!cursor) {
         this.binding?.install([...peers.values()]);

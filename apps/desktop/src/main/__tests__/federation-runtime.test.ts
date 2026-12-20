@@ -1665,6 +1665,11 @@ describe("DesktopFederationRuntime", () => {
       announce("gateway", { resourceCheckoutProtocol: 2, permissionRole: "full" });
       expect(runtime.resourceCheckoutPeerConnected("owner")).toBe(true);
       expect(runtime.resourceCheckoutPeers().get("owner")).toBe("connected");
+      harness.router.registerConnection({ ...createConnection({ peerId: "gateway" }), resourceCheckoutProtocol: 2 });
+      expect(runtime.resourceCheckoutPeerConnected("owner")).toBe(false);
+      expect(runtime.resourceCheckoutPeers().get("owner")).toBe("disconnected");
+      announce("gateway", { resourceCheckoutProtocol: 2, permissionRole: "full" });
+      expect(runtime.resourceCheckoutPeerConnected("owner")).toBe(true);
       announce("gateway", { status: "disconnected", permissionRole: "full" });
       expect(runtime.resourceCheckoutPeers(["owner"]).get("owner")).toBe("disconnected");
       expect(runtime.resourceCheckoutPeerConnected("owner")).toBe(false);
@@ -3749,6 +3754,7 @@ describe("DesktopFederationRuntime", () => {
     });
     runtime.setEventSubscriptions("renderer:7", [{ sourceInstanceId: "owner_one", eventClasses: ["navigation"] }]);
     const subscriptions = () => sent.filter(frame => frame.kind === "notification" && frame.method === "federation.eventSubscription");
+    expect(subscriptions()).toEqual([]);
     for (const generation of ["first", "duplicate"]) {
       runtime.applyPeerDirectory({
         id: generation, kind: "notification", method: "federation.peerDirectoryPage",
@@ -3757,7 +3763,9 @@ describe("DesktopFederationRuntime", () => {
         }] },
         protocolVersion: FEDERATION_PROTOCOL_VERSION, sourceInstanceId: "gateway_one", targetInstanceId: "viewer_one", createdAt: 1,
       }, "gateway_one");
-      expect(subscriptions()).toHaveLength(1);
+      expect(subscriptions()).toMatchObject([{
+        targetInstanceId: "owner_one", params: { eventClasses: ["navigation"] },
+      }]);
     }
   });
 
