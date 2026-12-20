@@ -4,6 +4,7 @@ import { expect, it } from "vitest";
 import { ThreadTodoStore } from "@pwragent/sqlite-storage/thread-todo-store";
 import type { SetThreadTodoItemCheckedRequest } from "@pwragent/shared/contracts/thread-todos";
 import type { MessagingInboundCallbackEvent, MessagingSurfaceIntent } from "@pwragent/messaging-interface";
+import { MessagingActivityLog } from "../storage/messaging-activity-log";
 import { ThreadTodoService } from "../thread-todos/thread-todo-service";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { createTempStateDb } from "./sqlite-test-utils";
@@ -16,6 +17,8 @@ it("budgets messaging blocker inspection and explicit completion including repla
   const { tempDir } = createTempStateDb("messaging-prerequisite-budget-");
   const h = await messagingInboundHarness({ dbPath: path.join(tempDir, "state.db") });
   try {
+    const activity = new MessagingActivityLog(h.db);
+    h.controllerOptions.activityLog = () => activity;
     const store = new ThreadTodoStore(h.db);
     let clock = 10000;
     const service = new ThreadTodoService({ store, now: () => ++clock });
