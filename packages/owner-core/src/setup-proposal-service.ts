@@ -98,13 +98,17 @@ export function createSetupProposalService(ports: SetupPorts): {
     return owner;
   }
 
-  function publish(record: SetupRecord, proposal: SetupProposal, enqueueReport = false) {
-    requireOwner(record);
-    const next = { ...record, proposal, sequence: record.sequence + 1 };
-    if (!store.write(next, enqueueReport)) throw new Error("Setup changed or another application is in progress.");
+  function notify() {
     for (const listener of listeners) {
       try { listener(); } catch { /* A closed window cannot interrupt the owner transaction. */ }
     }
+  }
+
+  function publish(record: SetupRecord, proposal: SetupProposal, enqueueReport = false, changed = notify) {
+    requireOwner(record);
+    const next = { ...record, proposal, sequence: record.sequence + 1 };
+    if (!store.write(next, enqueueReport)) throw new SetupChanged("Setup changed or another application is in progress.");
+    changed();
     return next;
   }
 
@@ -120,24 +124,35 @@ export function createSetupProposalService(ports: SetupPorts): {
     return record;
   }
 
-  async function finish(record: SetupRecord, changes: Partial<SetupProposal>) {
+  async function finish(record: SetupRecord, changes: Partial<SetupProposal>, changed = notify) {
     // The terminal CAS and its delivery intent must survive or roll back together.
-    const terminal = publish({ ...record, applyingPid: undefined }, { ...record.proposal, ...changes }, true);
+    const terminal = publish({ ...record, applyingPid: undefined }, { ...record.proposal, ...changes }, true, changed);
     const { proposal } = terminal;
     try {
       await ports.resume(structuredClone(proposal));
     } catch {
-      return publish(terminal, {
-        ...proposal, deliveryFailed: true,
-      }).proposal;
+      return publish(terminal, { ...proposal, deliveryFailed: true }, false, changed).proposal;
     }
     const latest = store.get(proposal.id)?.proposal;
     return latest?.version === proposal.version ? latest : proposal;
   }
 
-  async function observed(record: SetupRecord) {
+  async function observed(record: SetupRecord, changed = notify) {
     const p = record.proposal;
-    if (open(p) && expired(p)) return finish(record, { status: "expired" });
+    // Two observers can see the same abandoned application before either
+    // worker lookup completes. Only the CAS winner may queue its report.
+    async function reconcile(changes: Partial<SetupProposal>) {
+      try {
+        return await finish(record, changes, changed);
+      } catch (error) {
+        if (!(error instanceof SetupChanged)) throw error;
+        const winner = read(p.id);
+        if (winner.sequence <= record.sequence) throw error;
+        return winner.proposal;
+      }
+    }
+
+    if (open(p) && expired(p)) return reconcile({ status: "expired" });
     if (p.status === "applying" && record.applyingPid && !ports.alive(record.applyingPid)) {
       // The write may have committed before the crash. Never repeat it on recovery.
       if (!p.agent) {
@@ -145,12 +160,12 @@ export function createSetupProposalService(ports: SetupPorts): {
           await ports.candidate(p.origin, p.plan.projectKey);
         } catch (error) {
           if (error instanceof SetupBootstrapUncertain) {
-            return finish(record, { status: "failed", bootstrapUncertain: true, reason: error.message });
+            return reconcile({ status: "failed", bootstrapUncertain: true, reason: error.message });
           }
           throw error;
         }
       }
-      return finish(record, { status: "failed", reason: "Setup was interrupted. Read current settings before approving again." });
+      return reconcile({ status: "failed", reason: "Setup was interrupted. Read current settings before approving again." });
     }
     return p;
   }
@@ -324,12 +339,26 @@ export function createSetupProposalService(ports: SetupPorts): {
       async list() {
         const owner = ports.owner();
         if (!owner) return [];
-        return Promise.all(store.list().filter(row => row.machineId === owner.machineId
-          && row.proposal.plan.instanceId === owner.instanceId).map(observed));
+        // Every subscriber rebuilds a projection. Invalidate it once for
+        // the entire recovery sweep, including partial progress on error.
+        let dirty = false;
+        try {
+          const rows = store.list().filter(row => row.machineId === owner.machineId
+            && row.proposal.plan.instanceId === owner.instanceId);
+          const results = await Promise.allSettled(rows.map(row => observed(row, () => { dirty = true; })));
+          if (!isDeepStrictEqual(owner, ports.owner())) return [];
+          return results.map(result => {
+            if (result.status === "rejected") throw result.reason;
+            return result.value;
+          });
+        } finally {
+          if (dirty) notify();
+        }
       },
       decide,
     },
   };
 }
 
+class SetupChanged extends Error {}
 class Stale extends Error {}
