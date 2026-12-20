@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import type { WorkflowPin } from "@pwragent/shared/workflow-setup";
 import { StateDb } from "../src/main/state/state-db";
 import { SqliteOverlayStore } from "../src/main/storage/overlay-store-sqlite";
@@ -165,6 +166,35 @@ for (const theme of ["dark", "light"] as const) {
       await button("Refresh").click();
       await button("Setup").click();
       await expect(crates).toHaveValue("11");
+
+      // An external PR must surface a held destination without replacing
+      // the unsaved form, even when Automations is showing another section.
+      await crates.fill("12");
+      if (theme === "light") {
+        await page.getByRole("navigation", { name: "Automation navigation" })
+          .getByRole("button", { name: "Agents", exact: true }).click();
+        await expect(browser).toBeHidden();
+      }
+      const prKey = "github.com/owner/orchard#7";
+      await app.window.evaluate(async key => {
+        const api = (window as Window & { pwragent?: DesktopApi }).pwragent!;
+        await api.openAutomationsWindow!({ section: "workflows", prKey: key });
+      }, prKey);
+      const held = page.getByText("Save or discard the current edits to open #7 · orchard.", { exact: true });
+      await expect(held).toBeVisible();
+      await expect(crates).toHaveValue("12");
+      await expect(browser.getByTitle(prKey)).toHaveCount(0);
+      const capture = process.env.PWRAGENT_FACTORY_OWNER_CAPTURE_DIR;
+      if (capture) await page.screenshot({ path: path.join(capture, "held-" + theme + ".png") });
+      await button("Discard edits").click();
+      // The manual input from the earlier run is a second independent draft.
+      await expect(browser.getByText("Unsaved changes in Triggers", { exact: true })).toBeVisible();
+      await expect(held).toBeVisible();
+      await button("Triggers").click();
+      await button("Discard edits").click();
+      await expect(browser.getByTitle(prKey)).toBeVisible();
+      await expect(held).toHaveCount(0);
+      if (capture) await page.screenshot({ path: path.join(capture, "destination-" + theme + ".png") });
     } finally {
       await app.close();
     }
