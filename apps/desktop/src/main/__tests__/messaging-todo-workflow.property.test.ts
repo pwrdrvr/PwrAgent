@@ -24,6 +24,7 @@ import { PERMISSIVE_CAPABILITY_PROFILE } from "@pwragent/messaging-interface/tes
 import { MessagingController } from "../messaging/core/messaging-controller";
 import { messagingModules } from "./fixtures/messaging-controller-modules";
 import type { MessagingAdapter, MessagingBackendBridge } from "../messaging/core/messaging-adapter";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { MessagingStore } from "../messaging/core/messaging-store";
 import {
   buildTodoFullAccessConfirmIntent,
@@ -256,10 +257,26 @@ function makeBackends(): BackendSummary[] {
   ];
 }
 
+function scheduledBoundary<T extends object>(target: T, schedule?: <V>(value: Promise<V>, label: string) => Promise<V>, prefix = "store"): T {
+  if (!schedule) return target;
+  return new Proxy(target, {
+    get(object, key) {
+      const member = Reflect.get(object, key);
+      if (typeof member !== "function") return member;
+      return (...args: unknown[]) => {
+        const result: unknown = Reflect.apply(member, object, args);
+        return result instanceof Promise ? schedule(result, `${prefix}.${String(key)}`) : result;
+      };
+    },
+  });
+}
+
 async function createPlatformHarness(options: {
   platform: SupportedPlatform;
   initialTodos?: ThreadTodo[];
   failPrerequisite?: boolean;
+  schedule?: <V>(value: Promise<V>, label: string) => Promise<V>;
+  now?: () => number;
   extraBindingsCount?: number;
   deliverDelayMs?: number;
   runActionDelayMs?: number;
@@ -268,7 +285,8 @@ async function createPlatformHarness(options: {
 }) {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `pwragent-todo-mbt-${options.platform}-`));
   tempDirs.push(tempDir);
-  const store = new MessagingStore(path.join(tempDir, "messaging-state.json"));
+  const rawStore = new MessagingStore(path.join(tempDir, "messaging-state.json"));
+  const store = scheduledBoundary(rawStore, options.schedule);
   const profile = ALL_PLATFORM_PROFILES[options.platform];
   const channel: MessagingChannelRef = {
     channel: options.platform,
@@ -472,11 +490,11 @@ async function createPlatformHarness(options: {
   }
 
   const controller = new MessagingController({
-    adapter,
+    adapter: scheduledBoundary(adapter, options.schedule, "provider"),
     authorizedActorIds: ["actor-a", "actor-b"],
-    backend,
+    backend: scheduledBoundary(backend, options.schedule, "owner"),
     channel: options.platform,
-    now: () => ++clock,
+    now: options.now ?? (() => ++clock),
     store,
     fullAccessControls: {
       allowEscalation: true,
@@ -523,6 +541,7 @@ async function createPlatformHarness(options: {
     profile,
     runActionCalls,
     store,
+    rawStore,
     get listThreadTodosCount() {
       return listThreadTodosCount;
     },
@@ -1150,4 +1169,47 @@ it("returns from blocker acknowledgement and resumes automatic refresh after eve
     expect(refreshed?.kind === "status" && refreshed.text).toContain(todo.title);
     expect(h.runActionCalls).toHaveLength(0);
   }
+});
+
+async function replayRevokedAcknowledgement(scheduler: fc.Scheduler, clockJump: number): Promise<void> {
+  const clock = createSimulatedClock(10_000);
+  let scheduling = false;
+  const todo = makeTodo({ id: "revoked-ack", action: { type: "start_thread", prompt: "Work" },
+    items: [{ id: "clone", text: "Clone repository", checked: false, prerequisite: true }] });
+  try {
+    const h = await createPlatformHarness({ platform: "telegram", initialTodos: [todo], now: clock.now,
+      schedule: (value, label) => scheduling ? scheduler.schedule(value, label) : value });
+    await h.controller.handleInboundEvent(h.makeCommand("todos"));
+    await h.controller.handleInboundEvent(h.makeCallback("todo:blockers", { todoId: todo.id }));
+    const view = h.delivered.at(-1);
+    if (view?.kind !== "status") throw new Error("Expected blocker view");
+    const ack = view.actions?.find((action) => action.id === "todo:item:complete");
+    expect(ack).toBeDefined();
+    const reads = h.listThreadTodosCount;
+    scheduling = true;
+    let done = false;
+    const pending = h.controller.handleInboundEvent(h.makeCallback("todo:item:complete", ack!.value as Record<string, unknown>))
+      .finally(() => { done = true; });
+    // Revocation commits while the owner's read response is still in flight.
+    await drainSchedulerUntil(scheduler, () => h.listThreadTodosCount > reads);
+    clock.jump(clockJump);
+    await h.rawStore.revokeBinding({ bindingId: h.binding.id, revokedAt: clock.now() });
+    await drainSchedulerUntil(scheduler, () => done);
+    await pending;
+    expect(todo.items?.[0]?.checked).toBe(false);
+    expect(h.runActionCalls).toHaveLength(0);
+    h.controller.dispose();
+  } finally {
+    clock.restore();
+  }
+}
+
+it("pinned DST: revoking a binding while its acknowledgement read is in flight prevents checkbox mutation", async () => {
+  await replayRevokedAcknowledgement(fc.schedulerFor(Array.from({ length: 100 }, (_, index) => index + 1)), -100);
+});
+
+it("DST: fences delayed acknowledgements after binding revocation across clock jumps", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.integer({ min: -500, max: 500 }), replayRevokedAcknowledgement), {
+    numRuns: dstRunCount(5),
+  });
 });

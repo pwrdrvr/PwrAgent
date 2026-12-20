@@ -743,6 +743,11 @@ export class MessagingTodoWorkflow {
       return;
     }
     const { todos } = await this.listOpenTodosForBinding(binding);
+    // The owner read may outlive an unbind or conversation rebind.
+    if (await this.isBindingRevoked(binding.id)) {
+      this.clearRevokedBindingState(binding.id);
+      return;
+    }
     const target = resolveTodoCallbackTarget(todos, todoId);
     if (target.stale) {
       await this.deliverStaleTodoNotice(binding, event);
