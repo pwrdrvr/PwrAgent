@@ -175,3 +175,62 @@ it("retains each prerequisite when a single grant has multiple blocking reasons"
   expect(screen.getByRole("article")).toHaveTextContent("Jev account unavailable");
   expect(screen.getByRole("article")).toHaveTextContent("Owner unavailable");
 });
+
+it("offers only refresh and dismissal when stale and keeps the readback on dismissal", () => {
+  const decide = vi.fn();
+  const stale: SetupProposal = {
+    ...proposal, status: "stale", selfApprovalRefused: true,
+    outcome: { status: "stale", readback: [{ setting: "tracking", value: "external" }], remaining: [] },
+  };
+  const view = render(<SetupProposalCard proposal={stale} busy={false} decide={decide} />);
+  expect(screen.getByText("Settings changed since this was proposed.")).toBeVisible();
+  expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["Refresh proposal", "Deny"]);
+  expect(screen.getByText("Refresh proposal")).toHaveClass("button--primary");
+  fireEvent.click(screen.getByText("Deny"));
+  expect(decide).toHaveBeenCalledWith({ id: "setup", version: 3, action: "deny" });
+  view.rerender(<SetupProposalCard proposal={{ ...stale, status: "denied" }} busy={false} decide={decide} />);
+  expect(screen.getByLabelText("Actual settings")).toHaveTextContent("external");
+  expect(screen.queryByText("No changes made.")).toBeNull();
+  expect(screen.getByText(/New Setup Agent \(not created\)/)).toBeVisible();
+  expect(screen.queryByText(/Only you can approve/)).toBeNull();
+});
+
+it("maps remaining grants to failed settings and keeps unapproved gaps out of the readback", () => {
+  const partial: SetupProposal = {
+    ...proposal, status: "partial", approvedGrants: ["track_project", "open_ready_pr"],
+    outcome: {
+      status: "partial", readback: [{ setting: "tracking", value: true }, { setting: "publish", value: false }],
+      remaining: [{ grant: "open_ready_pr", reason: "Denied by policy" }, { grant: "route_jev", reason: "No route" }],
+    },
+  };
+  const view = render(<SetupProposalCard proposal={partial} busy={false} decide={vi.fn()} />);
+  const actual = screen.getByLabelText("Actual settings");
+  expect(actual).toHaveTextContent("WasEffective now");
+  expect(actual).toHaveTextContent("Not applied · Denied by policy");
+  expect(actual).not.toHaveTextContent("No route");
+  expect(screen.getByText("No route")).toBeVisible();
+  expect(screen.getByText("Propose remaining changes")).toBeEnabled();
+  expect(screen.queryByText("Proposed")).toBeNull();
+  view.rerender(<SetupProposalCard proposal={{ ...partial, approvedGrants: ["track_project"] }} busy={false} decide={vi.fn()} />);
+  expect(screen.getByRole("status")).toHaveTextContent("Applied");
+  expect(actual).not.toHaveTextContent("Not applied");
+  expect(screen.getByText("Denied by policy")).toBeVisible();
+});
+
+it("shows project and machine scope and only offers refresh after expiry", () => {
+  const item: SetupProposal = { ...proposal, selfApprovalRefused: true, status: "blocked",
+    plan: { ...proposal.plan, projectKey: "directory:/work/Editor", instanceLabel: "Office" } };
+  const view = render(<SetupProposalCard proposal={item} busy={false} decide={vi.fn()} />);
+  expect(screen.getByText("Editor").getAttribute("data-tooltip")).toContain("/work/Editor");
+  expect(screen.getByText("Editor").getAttribute("data-tooltip")).toContain("setup");
+  expect(screen.getByText("Editor").getAttribute("data-tooltip")).toContain("Office");
+  expect(screen.getByRole("status")).toHaveTextContent("Missing prerequisite");
+  expect(screen.getByText("Not included")).toBeVisible();
+  expect(screen.getByText("You’re raising")).toBeVisible();
+  expect(screen.getByLabelText("Reason for denial")).toHaveAttribute("placeholder", "Reason (optional)");
+  expect(screen.queryByText("Refresh proposal")).toBeNull();
+  view.rerender(<SetupProposalCard proposal={{ ...item, status: "expired" }} busy={false} decide={vi.fn()} />);
+  expect(screen.queryByText(/Only you can approve/)).toBeNull();
+  expect(screen.getByText("Refresh proposal")).toHaveClass("button--primary");
+  expect(screen.getByText(/New Setup Agent \(not created\)/)).toBeVisible();
+});

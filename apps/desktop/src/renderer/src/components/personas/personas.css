@@ -222,3 +222,29 @@
     display: block;
   }
 }
+
+.persona-card.transcript-request .persona-warn {
+  padding: 8px 10px;
+  border: none;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--status-warning) 12%, var(--bg-panel));
+}
+
+.persona-actions input {
+  background: var(--bg-panel-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font: inherit;
+}
+
+.persona-actions input::placeholder, .persona-repository {
+  color: var(--text-muted);
+}
+
+.persona-diff code > span {
+  display: block;
+  font-family: var(--font-sans);
+  color: var(--text-secondary);
+}

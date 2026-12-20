@@ -9,7 +9,7 @@ export type PanelProps = {
 };
 
 const labels = {
-  pending: "Pending", applying: "Applying", applied: "Applied", partial: "Partial",
+  pending: "Pending", applying: "Applying…", applied: "Applied", partial: "Partial",
   denied: "Denied", stale: "Stale", expired: "Expired", failed: "Failed", blocked: "Missing prerequisite",
 };
 
@@ -28,8 +28,12 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
   const [expanded, setExpanded] = useState(false);
   const [excluded, setExcluded] = useState<FactorySetupGrant[]>([]);
   const expired = expiresAt <= Date.now();
-  const pending = proposal.status === "pending" || proposal.status === "blocked";
-  const status = pending && expired ? "expired" : proposal.status;
+  const status = expired && (proposal.status === "pending" || proposal.status === "blocked")
+    ? "expired" : proposal.status;
+  const pending = status === "pending" || status === "blocked";
+  const projectPath = plan.projectKey.replace(/^directory:/, "");
+  const projectName = projectPath.split(/[\/]/).filter(Boolean).at(-1) ?? projectPath;
+  const scope = [projectPath, plan.instanceLabel || plan.instanceId, id].join("\n");
   const blocked = new Map<FactorySetupGrant, Set<string>>();
   for (const { grant, reason } of plan.prerequisites) {
     const reasons = blocked.get(grant) ?? new Set<string>();
@@ -41,58 +45,93 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
     if (canApprove && Date.now() < expiresAt) decide?.({ id, version, action: "approve", grants });
   }
   function deny() {
-    if (pending && !expired && !busy) decide?.({ id, version, action: "deny", ...(reason.trim() ? { reason: reason.trim() } : {}) });
+    if ((pending || status === "stale") && !busy) decide?.({ id, version, action: "deny", ...(pending && reason.trim() ? { reason: reason.trim() } : {}) });
   }
   const readback = outcome?.readback ?? [];
-  const applied = status === "applied" && readback.length > 0;
-  const before = new Map(plan.changes.map((change) => [change.setting, change.before]));
-  const rows: { setting: string; before: unknown; after: unknown; grant?: FactorySetupGrant }[] = applied ? readback.map(({ setting, value }) => ({
-    setting, before: before.get(setting), after: value,
-  })) : plan.changes;
+  const actual = status === "applied" || status === "partial" || readback.length > 0;
+  const approved = new Set(proposal.approvedGrants);
+  const remaining = outcome?.remaining ?? [];
+  const gapsOnly = status === "partial" && remaining.length > 0
+    && remaining.every((entry) => !approved.has(entry.grant));
+  const displayStatus = gapsOnly ? "applied" : status;
+  const changes = new Map(plan.changes.map((change) => [change.setting, change]));
+  const failures = new Map<FactorySetupGrant, Set<string>>();
+  const omissions = new Set<string>();
+  for (const entry of plan.prerequisites) {
+    if (actual || !plan.changes.some((change) => change.grant === entry.grant)) omissions.add(entry.reason);
+  }
+  for (const { grant, reason } of remaining) {
+    if (status === "partial" && approved.has(grant) && plan.changes.some((change) => change.grant === grant)) {
+      const reasons = failures.get(grant) ?? new Set<string>();
+      failures.set(grant, reasons.add(reason));
+    } else {
+      omissions.add(reason);
+    }
+  }
+  const observed = new Map(readback.map(({ setting, value }) => [setting, value]));
+  // Keep a failed setting visible even if the owner could not read its value.
+  const settings = actual ? new Set(observed.keys()) : new Set(changes.keys());
+  for (const change of plan.changes) {
+    if (failures.has(change.grant)) settings.add(change.setting);
+  }
   const raises = plan.changes.filter((item) => grants.includes(item.grant)
     && (item.grant === "open_ready_pr" || item.grant === "repair_push" || item.grant === "semi_auto"));
   return (
     <article className="transcript-request persona-card" aria-label="Setup proposal"
-      data-kind="setup-proposal" data-status={status}>
+      data-kind="setup-proposal" data-status={displayStatus}>
       <header className="persona-row">
-        <strong>Setup proposal · Configure PwrAgnt on this machine</strong>
+        <strong>Setup proposal · Configure PwrAgent on this machine</strong>
         {version > 1 && <span className="chip">v{version}</span>}
-        <span role="status">{status === "applying" && <span className="pending-spinner" />}
+        <span className="persona-row" role="status">{status === "applying" && <span className="pending-spinner" />}
           {status === "denied" ? "Denied by you" + (proposal.reason ? " · " + proposal.reason : "")
-            : applied ? "Applied · read back" : labels[status]}
+            : displayStatus === "applied" && readback.length ? "Applied · read back" : labels[displayStatus]}
         </span>
       </header>
       <footer className="persona-actions">
-        {proposal.selfApprovalRefused && <div className="persona-warn">{SELF_APPROVAL_WARNING}</div>}
+        {proposal.selfApprovalRefused && (pending || status === "stale") && <div className="persona-warn">{SELF_APPROVAL_WARNING}</div>}
         {decide && <div className="persona-row">
-          {(pending || status === "stale") && status !== "expired" && <>
+          {(status === "stale" || status === "expired") &&
+            <button className="button button--primary" disabled={busy}
+              onClick={() => decide({ id, version, action: "refresh" })}>Refresh proposal</button>}
+          {status === "stale" && <button className="button button--secondary" disabled={busy} onClick={deny}>Deny</button>}
+          {pending && <>
             <button className="button button--primary" disabled={!canApprove} onClick={approve}>Approve</button>
             <button className="button button--secondary" aria-expanded={expanded}
               onClick={() => setExpanded(!expanded)}>Review each</button>
-            <button className="button button--secondary" disabled={busy || !pending} onClick={deny}>Deny</button>
-            {pending && <input aria-label="Reason for denial" maxLength={512} placeholder="Reason for denial (optional)"
-              value={reason} onChange={(event) => setReason(event.target.value)} />}
+            <button className="button button--secondary" disabled={busy} onClick={deny}>Deny</button>
+            <input aria-label="Reason for denial" maxLength={512} placeholder="Reason (optional)"
+              value={reason} onChange={(event) => setReason(event.target.value)} />
           </>}
-          {["expired", "stale", "blocked", "partial"].includes(status) &&
+          {status === "partial" &&
             <button className="button button--secondary" disabled={busy}
-              onClick={() => decide({ id, version, action: "refresh" })}>{status === "partial"
-                ? "Propose remaining changes" : "Refresh proposal"}</button>}
+              onClick={() => decide({ id, version, action: "refresh" })}>Propose remaining changes</button>}
           {status === "failed" && <button className="button button--secondary" disabled={busy}
             onClick={() => decide({ id, version, action: "retry" })}>Retry</button>}
         </div>}
       </footer>
       <div className="persona-body">
-        {status === "denied" && <div>No changes made.</div>}
+        {status === "denied" && !readback.length && <div>No changes made.</div>}
+        {status === "stale" && <div>Settings changed since this was proposed.</div>}
         {proposal.deliveryFailed && <div className="persona-warn">Couldn't post this result to the origin thread.</div>}
-        <div>Who applies it · {agent ? agent.name + " · Existing Agent" : "New Setup Agent (created if you approve)"}</div>
-        <div>{plan.instanceId} · {plan.projectKey} {plan.repositoryKey && "· " + plan.repositoryKey}</div>
-        {pending && !expired && <div>Approve to apply these changes once. Expires {new Date(expiresAt).toLocaleString()}</div>}
-        <section aria-label={applied ? "Actual settings" : "Changes"}>
-          <strong>{applied ? "Actual settings" : "Changes"}</strong>
-          <div className="persona-diff persona-head"><span>Setting</span><span>{applied ? "Was" : "Now"}</span>
-            <span>{applied ? "Effective now" : "Proposed"}</span></div>
-          {rows.map(({ setting, before: previous, after, grant }) => {
-            const blocker = grant && blocked.get(grant);
+        <div>Who applies it · {agent ? agent.name + " · Existing Agent"
+          : status === "denied" || status === "expired" ? "New Setup Agent (not created)"
+            : "New Setup Agent (created if you approve)"}</div>
+        <div className="persona-row">
+          <span className="tooltip-target" data-tooltip={scope} data-tooltip-format="identifier">{projectName}</span>
+          {plan.repositoryKey && <span className="persona-repository">{plan.repositoryKey}</span>}
+        </div>
+        {pending && <div>Approve to apply these changes once. Expires {new Date(expiresAt).toLocaleString(undefined, {
+          dateStyle: "short", timeStyle: "short",
+        })}</div>}
+        <section aria-label={actual ? "Actual settings" : "Changes"}>
+          <strong>Changes</strong>
+          <div className="persona-diff persona-head"><span>Setting</span><span>{actual ? "Was" : "Now"}</span>
+            <span>{actual ? "Effective now" : "Proposed"}</span></div>
+          {Array.from(settings, (setting) => {
+            const change = changes.get(setting);
+            const grant = change?.grant;
+            const blocker = !actual && grant && blocked.get(grant);
+            const failure = grant && failures.get(grant);
             return <div key={setting} className="persona-diff" data-blocked={Boolean(blocker)}>
               <label>
                 {expanded && grant && decide && pending && !expired && <input type="checkbox"
@@ -102,8 +141,10 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
                 <code>{setting}</code>
                 {blocker && Array.from(blocker, (reason) => <span key={reason}>Blocked · {reason}</span>)}
               </label>
-              <code>{applied && !before.has(setting) ? "—" : valueText(previous)}</code>
-              <code>{valueText(after)}</code>
+              <code>{change ? valueText(change.before) : "—"}</code>
+              <code>{actual ? observed.has(setting) ? valueText(observed.get(setting)) : "—" : valueText(change?.after)}
+                {failure && Array.from(failure, (message) => <span key={message}>Not applied · {message}</span>)}
+              </code>
             </div>;
           })}
           {plan.info?.map(({ setting, value }, i) => <div key={i}>{setting} · {value}</div>)}
@@ -115,14 +156,8 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
         </div>}
         <strong>Not included</strong>
         <div>Unlinked branches aren’t picked up. Only branches a thread worked on.</div>
-        {plan.prerequisites.filter((entry) => applied || !plan.changes.some((change) => change.grant === entry.grant))
-          .map(({ reason }, i) => <div key={i}>{reason}</div>)}
-        {status !== "denied" && proposal.reason && <div>{proposal.reason}</div>}
-        {outcome && !applied && readback.length > 0 && <section aria-label="Actual settings">
-          <strong>Actual settings</strong>
-          {readback.map(({ setting, value }) => <div key={setting}><code>{setting} · {valueText(value)}</code></div>)}
-        </section>}
-        {outcome?.remaining.map(({ reason }, i) => <div key={i}>{reason}</div>)}
+        {Array.from(omissions, (message) => <div key={message}>{message}</div>)}
+        {status !== "denied" && status !== "stale" && proposal.reason && <div>{proposal.reason}</div>}
         {error && <div role="alert">{error}</div>}
         {onOpenThread && <button className="button button--secondary"
           onClick={() => onOpenThread(origin.backend, origin.threadId)}>Open thread</button>}
