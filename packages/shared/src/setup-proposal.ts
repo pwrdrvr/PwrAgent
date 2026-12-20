@@ -57,6 +57,8 @@ export interface SetupProposal extends SetupDiscovery {
   outcome?: FactorySetupOutcome;
   reason?: string;
   deliveryFailed?: boolean;
+  deliveryUncertain?: boolean;
+  bootstrapUncertain?: boolean;
   dismissedFrom?: "stale" | "failed";
   selfApprovalRefused?: boolean;
 }

@@ -14,7 +14,14 @@ const capture = process.env.PWRAGENT_FACTORY_OWNER_CAPTURE_DIR;
 
 const previews = ["applying", "applied", "partial", "expired", "stale", "failed"] as const;
 
-function launchProposal(status?: typeof previews[number]) {
+const uncertain = {
+  "applied-uncertain": { status: "applied", deliveryUncertain: true },
+  "failed-bootstrap": { status: "failed", bootstrapUncertain: true },
+  "failed-combined": { status: "failed", bootstrapUncertain: true, deliveryUncertain: true, deliveryFailed: true },
+  "denied-combined": { status: "denied", deliveryFailed: true, deliveryUncertain: true },
+} as const;
+
+function launchProposal(status?: typeof previews[number] | "denied", flags?: typeof uncertain[keyof typeof uncertain]) {
   return launchElectronApp({
     windowSize: { width: 1440, height: capture ? 2250 : 940 },
     appearance: { theme: status === "failed" ? "light" : "dark" },
@@ -66,7 +73,7 @@ function launchProposal(status?: typeof previews[number]) {
         expect(store.write({
           ...record, sequence: record.sequence + 1, applyingPid: status === "applying" ? process.pid : undefined,
           proposal: {
-            ...proposal, status, expiresAt: status === "expired" ? Date.now() - 1 : proposal.expiresAt,
+            ...proposal, ...flags, status, expiresAt: status === "expired" ? Date.now() - 1 : proposal.expiresAt,
             agent: approved ? { backend: "codex", threadId: "fixture-agent", name: "Setup Agent" } : null,
             approvedGrants: approved ? ["pr_late", "open_ready_pr"] : [],
             reason: status === "failed" ? "Unable to verify setup." : status === "stale" ? "Settings changed." : undefined,
@@ -87,6 +94,19 @@ function launchProposal(status?: typeof previews[number]) {
 }
 
 if (capture) {
+  for (const [name, flags] of Object.entries(uncertain)) test("inspect stored recovery " + name, async () => {
+    const app = await launchProposal(flags.status, flags);
+    try {
+      const card = app.window.getByRole("article", { name: "Setup proposal" });
+      await expect(card).toHaveAttribute("data-status", flags.status);
+      await expect(card.getByText(/A Setup Agent may have been created/)).toHaveCount("bootstrapUncertain" in flags ? 1 : 0);
+      await expect(card.getByText(/This result may not have reached/)).toHaveCount(name === "applied-uncertain" ? 1 : 0);
+      await expect(card.getByText(/Couldn’t post this result/)).toHaveCount("deliveryFailed" in flags ? 1 : 0);
+      await card.screenshot({ path: path.join(capture, name + ".png") });
+    } finally {
+      await app.close();
+    }
+  });
   for (const status of previews) test("inspect stored setup proposal " + status, async () => {
     const app = await launchProposal(status);
     try {
