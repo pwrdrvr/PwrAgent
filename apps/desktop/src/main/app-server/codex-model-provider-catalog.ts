@@ -325,6 +325,22 @@ export class CodexModelProviderCatalog {
       .map((provider) => this.catalogState(provider));
   }
 
+  /** A synced Outpost may have no ACP probe yet. Project only current
+   * declarations and their matching reads, never gateway URLs or keys. */
+  openCodeOutpostModels(providers: readonly CodexModelProviderSettings[]): BackendModelOption[] {
+    return providers.flatMap((provider) => {
+      if (!provider.managedByGateway || !providerRunsOnHarness(provider, "opencode")) return [];
+      const discovered = this.currentRead(provider)?.discovery?.models ?? [];
+      const ids = new Set([...(provider.models ?? []), ...discovered.map((model) => model.id)]);
+      return [...ids].map((id) => ({
+        id: provider.id + "/" + id,
+        label: id,
+        providerId: provider.id,
+        providerLabel: provider.name,
+      }));
+    });
+  }
+
   /**
    * Cached catalog states for an explicit provider list without filtering to
    * Codex-only providers, so OpenCode's summary can read discovery and test

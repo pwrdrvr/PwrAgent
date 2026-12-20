@@ -98,7 +98,7 @@ export class Pwf3NavigationBridge {
     return this.rpc.read(this.session, request, budget, signal, route);
   }
 
-  async readConnect(phone: Session, limit: number, cursor: Uint8Array | undefined, signal: AbortSignal) {
+  async readConnect(phone: Session, limit: number, cursor: Uint8Array | undefined, signal: AbortSignal, knownRev?: Uint8Array) {
     const link = this.session;
     const allowed = () => {
       phone.refresh();
@@ -114,6 +114,7 @@ export class Pwf3NavigationBridge {
     const result = await this.rpc.read(link, {
       collection_id: Id.THREAD_LIST, scope_params: tuple("connect-owner", "summary", link.peer, device),
       page_limit: limit, cursor,
+      known_rev: !cursor && (link.profiles?.get(Profile.CONNECT) ?? 0) >= 3 ? knownRev : undefined,
     }, 5000, AbortSignal.any([signal, phone.signal]));
     // A cancelled upstream read leaves coverage incomplete. Only a lost
     // grant may turn the result into an authorization refusal.

@@ -577,6 +577,7 @@ export type { ComposerReviewSetup } from "./useReviewCardStart";
 export type ComposerProps = {
   readTranscriptEntries?: () => readonly AppServerThreadEntry[];
   codexSkillProfiles?: readonly CodexSkillProfile[];
+  onOpenProviderSettings?: (focus?: string) => void;
   onOpenCodexSkillProfiles?: () => void;
   activeTurnConfirmed?: boolean;
   activeTurnId?: string;
@@ -16477,6 +16478,7 @@ function useComposerController(props: ComposerProps) {
           }, { keepFocus: true }),
         },
       } : {}),
+      onOpenProviderSettings: filesystemFederationTarget?.scope !== "remote" ? props.onOpenProviderSettings : undefined,
       ...(modelMenuFootnote ? { footnote: modelMenuFootnote } : {}),
       ...(providerChoices && props.launchpad ? {
         search: {

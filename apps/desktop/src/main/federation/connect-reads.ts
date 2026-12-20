@@ -70,10 +70,10 @@ export class ConnectReads {
   private readonly aggregate?: DashboardStreams;
 
   constructor(private readonly owner: Owner) {
-    if (owner.gateway) this.aggregate = new DashboardStreams(new ConnectDashboard(owner.gateway, async (session, cursor, signal) => {
+    if (owner.gateway) this.aggregate = new DashboardStreams(new ConnectDashboard(owner.gateway, async (session, cursor, signal, knownRev) => {
       const index = await this.inventory(signal);
       return this.collections.read("local:" + session.peer, {
-        collection_id: Id.THREAD_LIST, scope_params: inventoryScope, cursor, page_limit: 50,
+        collection_id: Id.THREAD_LIST, scope_params: inventoryScope, cursor, page_limit: 50, known_rev: knownRev,
       }, { ...deniedSources, [Id.THREAD_LIST]: () => this.dashboard(index, session) });
     }));
   }

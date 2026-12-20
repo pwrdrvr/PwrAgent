@@ -148,7 +148,12 @@ for (const held of [false, true]) {
 
 test("keyboard focus reveals a clipped merge hold without leaving the chip", async ({ page }) => {
   await page.goto("/pr-chip-draft-bar.html");
-  await page.evaluate(() => window.prChipDraftBar.renderOpenPullRequest(true));
+  await page.evaluate(async () => {
+    window.prChipDraftBar.renderOpenPullRequest(true);
+    // The card is positioned from the chip's first focused rectangle.
+    // A late font swap moves its anchor and dismisses the nested tooltip.
+    await document.fonts.ready;
+  });
   await page.keyboard.press("Tab");
   const chip = page.getByRole("button", { name: /Open ExampleOrg/ });
   await expect(chip).toBeFocused();

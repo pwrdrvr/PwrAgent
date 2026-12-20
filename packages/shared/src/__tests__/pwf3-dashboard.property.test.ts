@@ -174,11 +174,32 @@ it("restricts the one-shot owner leg to a negotiated, read-authorized gateway", 
   }
   const check = (params: DetCbor) => authorizePwf3Operation(PeerRole.dual,
     { profiles: new Map([[1, 4], [13, 2]]), coreFeatureBits: CORE_NATIVE }, 8191n, "collection.read", params);
-  for (const bad of [tuple(1, leg, undefined, 51), tuple(1, leg, undefined, 1, undefined, rev),
+  for (const bad of [tuple(1, leg, undefined, 51),
     tuple(1, tuple("connect-owner", "summary", owner)), tuple(1, tuple("connect-owner", "summary", owner, rev.slice(1)))]) {
     expect(check(bad)).toBe(E.ERR_INVALID_REQUEST);
   }
   const result = page([summary], tuple("complete"));
   expect(() => validatePwf3Response("collection.read", query, result, CORE_NATIVE, 1)).not.toThrow();
   expect(() => validatePwf3Response("collection.read", query, page([qualified], coverage), CORE_NATIVE, 1)).toThrow(SchemaError);
+});
+
+it("negotiates conditional summary heads only on the authorized v3 owner leg", () => {
+  const leg = tuple("connect-owner", "summary", owner, rev);
+  const query = tuple(1, leg, undefined, 50, undefined, rev);
+  const support = (version: number) => ({ profiles: new Map([[1, 3], [13, version]]), coreFeatureBits: CORE_NATIVE });
+  const check = (request: DetCbor, version = 3, mask = 3n) =>
+    authorizePwf3Operation(PeerRole.dual, support(version), mask, "collection.read", request);
+  expect(check(query, 2)).toBe(E.ERR_PROFILE_UNSUPPORTED);
+  expect(check(query, 3, 1n)).toBe(E.ERR_SCOPE_DENIED);
+  expect(check(query)).toBeUndefined();
+  expect(check(new Map(query).set(3, rev))).toBe(E.ERR_INVALID_REQUEST);
+  expect(check(new Map(read).set(6, rev))).toBe(E.ERR_INVALID_REQUEST);
+  const same = tuple(1, rev, cursor).set(10, tuple("complete"));
+  const validate = (request: DetCbor, response: DetCbor) =>
+    validatePwf3Response("collection.read", request, response, CORE_NATIVE, 3);
+  expect(() => validate(query, same)).not.toThrow();
+  expect(() => validate(query, page([summary], tuple("complete")).set(2, rev.map(() => 1)))).not.toThrow();
+  expect(() => validate(query, new Map(same).set(2, rev.map(() => 1)))).toThrow(SchemaError);
+  expect(() => validate(query, tuple(1, rev, cursor))).toThrow(SchemaError);
+  expect(() => validate(tuple(1, leg, undefined, 50), same)).toThrow(SchemaError);
 });
