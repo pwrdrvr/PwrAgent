@@ -104,9 +104,14 @@ export class NativeSubscriptionClient<S, T> {
         // Only transport failures preserve continuity. Retry an invalid
         // request once, replenishing that allowance only on real progress.
         this.invalid = reason !== E.ERR_PEER_DISCONNECTED && reason !== E.ERR_PEER_OFFLINE;
-        const missingLog = topic === "thread" && reason === E.ERR_RESOURCE_NOT_FOUND;
-        if (reason === E.ERR_CURSOR_EXPIRED || ((reason === E.ERR_INVALID_REQUEST || missingLog) && !recoveringInvalid)) {
-          void this.open(session, recoveringInvalid || reason === E.ERR_INVALID_REQUEST || missingLog);
+        // A command feed is installed by an authorized lookup on the
+        // current ingress. A new gateway may have no producer for this
+        // cursor. Reinstall once, with no reset loop before progress.
+        const missingLog = (topic === "thread" || topic === "command") && reason === E.ERR_RESOURCE_NOT_FOUND;
+        const retryOnce = reason === E.ERR_INVALID_REQUEST || missingLog
+          || (topic === "command" && reason === E.ERR_CURSOR_EXPIRED);
+        if (retryOnce ? !recoveringInvalid : reason === E.ERR_CURSOR_EXPIRED) {
+          void this.open(session, recoveringInvalid || retryOnce);
         } else {
           this.suspend();
           this.view.failed(reason);

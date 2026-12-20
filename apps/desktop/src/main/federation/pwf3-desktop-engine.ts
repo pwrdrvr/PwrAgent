@@ -901,10 +901,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       const desktopHistory = (session?.profiles?.get(2) ?? 0) >= 4
         && (session?.peer === peer || (host.routedThreadsVersion?.(peer) ?? 0) >= 4);
       return desktopClient(app, peer, digests, desktopHistory, session && (session.profiles?.get(2) ?? 0) >= 3
-        ? () => {
-          if (session !== ingress(peer) || session.signal.aborted) throw new CommandError(E.ERR_PEER_DISCONNECTED);
-          if ((session.peerReceiveScopes & durableFileGrants) !== durableFileGrants) throw new CommandError(E.ERR_SCOPE_DENIED);
-          return session;
+        ? (phase = "staging") => {
+          const current = ingress(peer);
+          if (!current || current.signal.aborted || (phase === "staging" && current !== session)) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+          if ((current.profiles?.get(2) ?? 0) < 3 || (current.peerReceiveScopes & durableFileGrants) !== durableFileGrants) {
+            throw new CommandError(E.ERR_SCOPE_DENIED);
+          }
+          return current;
         } : undefined, async (request, load) => {
         const link = ingress(peer);
         if (!link || link.signal.aborted) throw new CommandError(E.ERR_PEER_DISCONNECTED);
@@ -944,7 +947,7 @@ type ChangeInterest = {
     : K extends "checkout" ? { resourceId: string } : object)
 }[keyof SubscriptionChange];
 
-function desktopClient(app: Application, peer: string, digests: SubmissionDigests, desktopHistory: boolean, fileSession: (() => Session) | undefined, shareRead: ShareRead) {
+function desktopClient(app: Application, peer: string, digests: SubmissionDigests, desktopHistory: boolean, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead) {
   const domain = app.domain(peer);
   const history = app.history(peer);
   const navigation = app.navigation(peer) ?? app.reader(peer);
@@ -1113,6 +1116,15 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
           if (!long || found.value.state === "completed" || found.value.result) return found.value;
           await waitForReceipt(delay, undefined, { signal: active });
         }
+      }
+      // Wire retryability applies to recovery reads. A lost dispatch
+      // response without matching evidence is not permission to repeat it.
+      const code = result.error.code;
+      if (code === E.ERR_PEER_DISCONNECTED || code === E.ERR_PEER_OFFLINE || code === E.ERR_DEADLINE_EXCEEDED
+        || code === E.ERR_INTERNAL || code === E.ERR_STORAGE_IO || code === E.ERR_BACKEND_UNAVAILABLE) {
+        throw Object.assign(new Error("PWF3 command outcome unknown (" + code + "). Check the original receipt before retrying."), {
+          code, requestId: request.requestId, uncertain: true, retryable: false,
+        });
       }
       throw Object.assign(new Error("PWF3 command failed (" + result.error.code + ")"), result.error, { requestId: request.requestId });
     },
@@ -1868,7 +1880,10 @@ async function submitFiles(client: Client, submission: Input<"submitTurnRequest"
   if (createdAt + DURABLE_TURN_REQUEST_RETENTION_MS <= Date.now()) throw new DurableTurnRequestError("request_expired");
   const key = { ...identity(request), id };
   const record = client.digests.startKey(client.peer, id);
-  const signal = AbortSignal.any([session.signal, AbortSignal.timeout(60000)]);
+  // Staging belongs to this link. Once dispatched, the RPC reports link
+  // loss and may look up the receipt on a new link within the same deadline.
+  const deadline = AbortSignal.timeout(60000);
+  const signal = AbortSignal.any([session.signal, deadline]);
   const result = await client.digests.run(record, payloadHash, async () => {
     const saved = await client.digests.readStart(record, client.digests.key(durableLookup(client, key, "turn.start")));
     client.fileSession?.();
@@ -1896,14 +1911,14 @@ async function submitFiles(client: Client, submission: Input<"submitTurnRequest"
       };
       if (!saved) await client.digests.save(record, payloadHash, command);
       client.fileSession?.();
-      return await client.command(command, signal);
+      return await client.command(command, deadline);
     } catch (error) {
       const cleanup = AbortSignal.timeout(5000);
       await Promise.allSettled(resources.map(ref => client.resources.releaseUpload(ref, cleanup)));
       throw error;
     }
   });
-  client.fileSession?.();
+  client.fileSession?.("delivery");
   if (result.tag !== "turn.start" || !result.target.durableFiles
     || Buffer.from(result.payloadHash).toString("hex") !== payloadHash) throw new DurableTurnRequestError("request_conflict");
   const receipt = durableReceipt(result, payloadHash);

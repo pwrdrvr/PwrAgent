@@ -1,6 +1,7 @@
 import { bindOwnerTurnInbox } from "../../federation/owner-turn-inbox";
 import { SqliteDurableTurnRequestStore } from "../../storage/durable-turn-request-store";
 import { FEDERATION_BACKEND_METHOD_CAPABILITIES } from "@pwragent/federation/federation-backend-methods";
+import { federationEnvelopeCodec as codec } from "@pwragent/federation/federation-transport";
 import { FederationRouter } from "@pwragent/federation/federation-router";
 import { registerFederationBackendHandlers, additionalFederationBackendCapabilities, FederationRemoteBackendClient } from "../../federation/federation-backend-bridge";
 import { ownerCapabilities } from "../../app-server/owner-capabilities";
@@ -37,7 +38,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     return queued ? { status: "queued", entry } : { status: "started", turnId: "next", entry };
   });
   const renameThread = vi.fn();
-  const legacy = vi.fn(() => { throw new Error("Unexpected legacy traffic"); });
+  const legacy = vi.fn((_request?: unknown) => { throw new Error("Unexpected legacy traffic"); });
   const close: (() => void)[] = [];
   onTestFinished(() => {
     for (const dispose of close) dispose();
@@ -175,6 +176,9 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
 
   type Node = ReturnType<typeof node>;
   async function link(a: Node, b: Node) {
+    let capture: ((deliver: () => void) => void) | undefined;
+    let dispatch: number | undefined;
+    const receive = vi.fn((envelope: FederationProtocolEnvelope): void => legacy(envelope));
     let transport: ReturnType<NonNullable<Node["carrier"]["adaptClient"]>> | undefined;
     function connect(here: Node, there: Node, remote: () => Session, dial = false) {
       here.routes.set(there.identity.id, there.identity.id);
@@ -183,7 +187,14 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       const pin = !grants ? there.identity : dial ? { ...trusted, scopes: grants.pinScopes } : trusted;
       return new Session({
         pause() {}, resume() {}, close() {},
-        write(data, done) { queueMicrotask(() => { remote().receive(data); done(); }); },
+        write(data, done) {
+          const deliver = () => { remote().receive(data); done(); };
+          if (!dial && capture) {
+            const hold = capture;
+            capture = undefined;
+            hold(deliver);
+          } else queueMicrotask(deliver);
+        },
       }, {
         ...here.carrier,
         ...(ownerThreadsVersion && here === owner && { profiles: new Map(here.carrier.profiles).set(2, ownerThreadsVersion) }),
@@ -192,11 +203,15 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
         async handle(frame, abort, session) {
           observe?.(here.identity.id, there.identity.id, frame);
           if (frame.lane === 3) methods.push(here.identity.id + ":" + frame.frameType);
-          if (frame.lane === 2 && frame.frameType === 1) methods.push(String(body(frame.payload).get(1)));
+          if (frame.lane === 2 && frame.frameType === 1) {
+            const method = String(body(frame.payload).get(1));
+            if (!dial && method === "command.dispatch") dispatch = frame.streamId;
+            methods.push(method);
+          }
           await here.carrier.handle(frame, abort, session);
         },
         ready(session) {
-          if (dial) transport = here.carrier.adaptClient!(session, { onEnvelope: legacy });
+          if (dial) transport = here.carrier.adaptClient!(session, { onEnvelope: receive });
           here.carrier.ready!(session);
         },
       }, dial ? there.identity : undefined);
@@ -204,7 +219,25 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const server: Session = connect(b, a, () => client);
     const client: Session = connect(a, b, () => server, true);
     await new Promise<void>(resolve => setImmediate(resolve));
-    return { server, client, transport: transport!, pin: a.identity, send: vi.spyOn(client, "sendStream") };
+    // Hold the encrypted dispatch reply on the final wire, after forwarding
+    // and authorization. Let staging, probes and all other RPCs run normally.
+    function holdReply() {
+      const held = Promise.withResolvers<() => void>();
+      const send = server.send.bind(server);
+      const spy = vi.spyOn(server, "send").mockImplementation((frame, collection) => {
+        if (frame.lane === 2 && frame.frameType === 2 && frame.streamId === dispatch) {
+          spy.mockRestore();
+          capture = held.resolve;
+        }
+        send(frame, collection);
+      });
+      return held.promise;
+    }
+    function disconnect() {
+      client.close();
+      server.close();
+    }
+    return { server, client, receive, holdReply, disconnect, transport: transport!, pin: a.identity, send: vi.spyOn(client, "sendStream") };
   }
   const viewer = node("viewer");
   const owner = node("owner");
@@ -215,21 +248,31 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     viewer.routes.set("owner", "gateway");
     owner.routes.set("viewer", "gateway");
   }
+  async function alternate(id: string) {
+    const relay = gateway?.identity.id === id ? gateway : node(id);
+    const last = await link(relay, owner);
+    const first = await link(viewer, relay);
+    function select() {
+      viewer.routes.set("owner", id);
+      owner.routes.set("viewer", id);
+    }
+    return { first, last, relay, select };
+  }
   const native = () => viewer.engine.client("owner");
   const openBackend = () => new DesktopRemoteBackend(native, () => [], new FederationRpcEndpoint({
     localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: legacy,
   }), async response => response);
   resetPwf3Telemetry();
-  return { db, reconnect: () => link(viewer, gateway ?? owner), backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
+  return { db, alternate, reconnect: () => link(viewer, gateway ?? owner), backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
 }
 
 type Graph = Awaited<ReturnType<typeof network>>;
 
-export function legacyClient({ owner, last, gateway }: Graph, embedded: boolean,
-  transform?: ConstructorParameters<typeof FederationRemoteBackendClient>[1]) {
-  const sourcePeerId = gateway ? "gateway" : "viewer";
+export function legacyClient({ owner, first, last, gateway }: Graph, embedded: boolean,
+  transform?: ConstructorParameters<typeof FederationRemoteBackendClient>[1], relayBothWays = false) {
+  const sourcePeerId = gateway?.identity.id ?? "viewer";
   const router = new FederationRouter({
-    localInstanceId: "owner", trustedRelayPeerId: "gateway",
+    localInstanceId: "owner", trustedRelayPeerId: gateway?.identity.id,
     methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
     additionalRequiredCapabilities: additionalFederationBackendCapabilities,
     authorizeRequest: owner.engine.authorizeEnvelope,
@@ -238,23 +281,55 @@ export function legacyClient({ owner, last, gateway }: Graph, embedded: boolean,
   const deliver = (envelope: FederationProtocolEnvelope) => {
     void router.routeEnvelope({ envelope, sourcePeerId });
   };
+  const relay = relayBothWays && gateway ? new FederationRouter({ localInstanceId: sourcePeerId }) : undefined;
+  const wireVersion = embedded ? 3 : 1;
+  const copy = (envelope: FederationProtocolEnvelope) => codec.decodeEnvelope(codec.encodeEnvelope(envelope))!;
+  const forward = (sourcePeerId: string, envelope: FederationProtocolEnvelope) => {
+    void relay!.routeEnvelope({ sourcePeerId, envelope });
+  };
   const rpc = new FederationRpcEndpoint({
     localInstanceId: "viewer", remoteInstanceId: "owner",
     sendEnvelope(envelope) {
+      if (relay) return embedded ? first.transport.sendEnvelope(envelope) : forward("viewer", copy(envelope));
       const request = gateway ? { ...envelope, hopCount: 1 } : envelope;
       if (!embedded) return deliver(request);
       owner.receiveEnvelope.mockImplementationOnce(deliver);
       last.transport.sendEnvelope(request);
     },
   });
+  if (relay && gateway) {
+    relay.registerConnection({
+      peerId: "owner", capabilities: gateway.caps, wireVersion,
+      sendEnvelope: envelope => embedded ? last.transport.sendEnvelope(envelope) : deliver(copy(envelope)),
+    });
+    relay.registerConnection({
+      peerId: "viewer", capabilities: gateway.caps, wireVersion,
+      sendEnvelope(envelope) {
+        if (embedded) gateway.connections.get("viewer")!.sendEnvelope(envelope);
+        else rpc.receiveEnvelope(copy(envelope));
+      },
+    });
+    if (embedded) {
+      gateway.receiveEnvelope.mockImplementation(envelope => forward("viewer", envelope));
+      owner.receiveEnvelope.mockImplementation(deliver);
+      last.receive.mockImplementation(envelope => forward("owner", envelope));
+      first.receive.mockImplementation(envelope => { rpc.receiveEnvelope(envelope); });
+      last.transport.startReceiving();
+      first.transport.startReceiving();
+    }
+  }
   router.registerConnection({
-    peerId: sourcePeerId, capabilities, wireVersion: embedded ? 3 : 1,
-    sendEnvelope: envelope => { rpc.receiveEnvelope(envelope); },
+    peerId: sourcePeerId, capabilities, wireVersion,
+    sendEnvelope(envelope) {
+      if (!relay) rpc.receiveEnvelope(envelope);
+      else if (embedded) owner.connections.get(sourcePeerId)!.sendEnvelope(envelope);
+      else forward("owner", copy(envelope));
+    },
   });
   registerFederationBackendHandlers({
     router, backend: owner.desktop.backend as Parameters<typeof registerFederationBackendHandlers>[0]["backend"],
     ownerHost: () => ownerCapabilities(owner.desktop.registry), envelopeAuthority: owner.engine.envelopeAuthority,
     durableTurnRequests: owner.desktop.durableTurns,
   });
-  return { engine: new FederationRemoteBackendClient(rpc, transform), capabilities, router, rpc };
+  return { engine: new FederationRemoteBackendClient(rpc, transform), capabilities, router, rpc, relay };
 }

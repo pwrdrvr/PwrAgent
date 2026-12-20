@@ -98,11 +98,27 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     return { source, grants, caps, direct, onward, role: transit ? PeerRole.client : session.peerRole };
   }
 
+  // Wire masks alone cannot express the desktop capabilities required
+  // by these commands. Check both the original viewer and ingress peer
+  // on every hop, including receipt lookup and subscription delivery.
+  function permitsCommand(current: NonNullable<ReturnType<typeof access>>, command: Lookup) {
+    if (command.tag === "thread.rename") {
+      return [current.direct, current.caps].every(caps => caps.includes("turn_control") && caps.includes("thread_navigation"));
+    }
+    if (command.tag === "turn.start" && command.target.durableFiles) {
+      return [current.direct, current.caps].every(caps => caps.includes("turn_control")
+        && caps.includes("turn_input_blobs") && caps.includes("durable_turn_requests_v1"));
+    }
+    return true;
+  }
+
   const server = new NativeSubscriptionServer({
     localId: local,
     authorize(session, path, target) {
       const current = access(session, path, target.owner);
-      if (current) return { caller: current.source, grants: current.grants };
+      // events.subscribe validates command scopes with the receipt lookup schema.
+      if (!current || (target.topic === "command" && !permitsCommand(current, target.scope as Lookup))) return;
+      return { caller: current.source, grants: current.grants };
     },
     routes(target) {
       const session = next(target);
@@ -196,10 +212,8 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
             const reviewed = call.method !== "domain.read" && call.request.tag === "todo.action";
             const current = access(link, path, target, reviewed);
             if (!current || (authorized && !authorized())) return;
-            const files = call.method !== "domain.read" && call.request.tag === "turn.start" && call.request.target.durableFiles;
-            function permitted(access: NonNullable<typeof current>) {
-              return !files || [access.direct, access.caps].every(caps => caps.includes("turn_control")
-                && caps.includes("turn_input_blobs") && caps.includes("durable_turn_requests_v1"));
+            function permitted(live: NonNullable<typeof current>) {
+              return call.method === "domain.read" || permitsCommand(live, call.request);
             }
             if (!permitted(current)) return;
             const rechecking = authorized !== undefined;

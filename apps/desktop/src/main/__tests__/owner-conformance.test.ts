@@ -18,6 +18,7 @@ import type { OwnerFixtures } from "../../test-setup/owner-conformance-fixtures"
 import type { AgentEvent, InterruptTurnRequest } from "@pwragent/shared/contracts/agent";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { FEDERATION_INVITE_VERSION, type FederationCapability } from "@pwragent/shared/contracts/federation";
+import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { registryModules } from "../app-server/backend-registry-wiring";
 import {
@@ -250,7 +251,9 @@ async function openDesktopOwner(options: DesktopOwnerFixtureOptions, signal: Abo
     isQueued: async receipt => registry.hasQueuedTurn(receipt),
     steer: request => backend.controlActiveTurn!({ ...request, operation: "steer" }),
   });
-  registerFederationBackendHandlers({ router, backend, durableTurnRequests });
+  // Match startOwnerServices binding for this profile. The process-wide
+  // local backend would re-enter rename with a different owner identity.
+  registerFederationBackendHandlers({ router, backend, durableTurnRequests, ownerHost: () => ownerCapabilities(registry) });
   const routes = new Set<Promise<unknown>>();
   let closing: Promise<void> | undefined;
   const closed = new Error("Desktop conformance owner closed");
