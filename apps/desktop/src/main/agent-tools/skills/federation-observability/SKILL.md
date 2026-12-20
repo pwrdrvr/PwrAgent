@@ -1,6 +1,6 @@
 ---
 name: federation-observability
-description: Use for app health, SQLite, renderer and refresh traces or troubleshooting Federation or PWF3 traffic, bandwidth spikes, protocol versions, compression, resets, or enabling live OTLP charts (Aspire Dashboard or Grafana LGTM). Not when simply listing machines or delegating remote work.
+description: Use when checking app health, SQLite, renderer metrics or refresh traces, troubleshooting Federation or PWF3 traffic, bandwidth spikes, protocol versions, compression or resets, or enabling live OTLP charts in Aspire Dashboard or Grafana LGTM. Not when simply listing machines or delegating remote work.
 ---
 
 # App health, refreshes and Federation traffic
