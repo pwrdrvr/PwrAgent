@@ -31,6 +31,23 @@ describe("ThreadTodoService", () => {
   let events: ThreadTodosChangedEvent[];
   let previousMetrics: string | undefined;
 
+  it("rechecks the prerequisite inside the write transaction after a concurrent edit", () => {
+    const store = new ThreadTodoStore(db);
+    const service = new ThreadTodoService({ store, now: () => clock, newId: () => `todo-${++ids}` });
+    const { todo } = service.add({ ...THREAD, input: { title: "Start fixture",
+      prerequisites: ["Clone repository"], action: { type: "start_thread", prompt: "Work" } } });
+    const item = todo.items![0]!;
+    const transaction = store.transaction.bind(store);
+    const spy = vi.spyOn(store, "transaction").mockImplementationOnce((run) => transaction(() => {
+      store.setItems({ id: todo.id, items: [{ ...item, text: "Obtain approval" }], now: ++clock });
+      return run();
+    }));
+    expect(() => service.setItemsChecked({ id: todo.id, check: [item.id], uncheck: [],
+      prerequisiteAcknowledgement: { text: item.text, updatedAt: todo.updatedAt } })).toThrow("This prerequisite changed");
+    expect(service.get(todo.id)?.items?.[0]?.checked).toBe(false);
+    spy.mockRestore();
+  });
+
   it("only a viewer holding the reviewed revision can complete a cross-instance start", async () => {
     const service = createService();
     const input = { key: "proposal", title: "Proposal", action: { type: "start_thread" as const, prompt: "Inspect" } };

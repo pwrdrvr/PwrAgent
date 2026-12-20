@@ -259,6 +259,7 @@ function makeBackends(): BackendSummary[] {
 async function createPlatformHarness(options: {
   platform: SupportedPlatform;
   initialTodos?: ThreadTodo[];
+  failPrerequisite?: boolean;
   extraBindingsCount?: number;
   deliverDelayMs?: number;
   runActionDelayMs?: number;
@@ -395,6 +396,15 @@ async function createPlatformHarness(options: {
       const found = todos.find((todo) => todo.id === req.id);
       if (!found) throw new Error("Not found");
       found.status = req.status;
+      found.updatedAt = ++clock;
+      return { todo: { ...found } };
+    }),
+    setThreadTodoItemChecked: vi.fn(async (req) => {
+      if (options.failPrerequisite) throw new Error("Prerequisite save failed");
+      const found = todos.find((todo) => todo.id === req.id);
+      const item = found?.items?.find((entry) => entry.id === req.itemId);
+      if (!found || !item) throw new Error("Not found");
+      item.checked = req.checked;
       found.updatedAt = ++clock;
       return { todo: { ...found } };
     }),
@@ -1046,4 +1056,63 @@ describe("messaging todo navigator MBT, 6-platform contract & scaling probes", (
       { numRuns: Number(process.env.MBT_RUNS ?? 12) },
     );
   });
+});
+
+it("requires explicit current prerequisite acknowledgement before exposing Start Thread", async () => {
+  const todo = makeTodo({ id: "blocked-start", action: { type: "start_thread", prompt: "Work" },
+    items: [{ id: "clone", text: "Clone the repository", checked: false, prerequisite: true }] });
+  const h = await createPlatformHarness({ platform: "telegram", initialTodos: [todo] });
+  await h.controller.handleInboundEvent(h.makeCommand("todos"));
+  await h.controller.handleInboundEvent(h.makeCallback("todo:blockers", { todoId: todo.id }));
+  const inspect = h.delivered.at(-1);
+  expect(inspect?.kind).toBe("status");
+  if (inspect?.kind !== "status") throw new Error("Expected prerequisite inspection");
+  expect(inspect.text).toContain("Clone the repository");
+  const ack = inspect.actions?.find((a) => a.id === "todo:item:complete");
+  expect(ack?.label).toBe("I completed this prerequisite");
+  expect(todo.items?.[0]?.checked).toBe(false);
+  await h.controller.handleInboundEvent(h.makeCallback("todo:dispatch:start_thread", { todoId: todo.id }));
+  expect(h.runActionCalls).toHaveLength(0);
+  await h.controller.handleInboundEvent(h.makeCallback("todo:item:complete", ack?.value as Record<string, unknown>));
+  expect(todo.items?.[0]?.checked).toBe(true);
+  const ready = h.delivered.at(-1);
+  expect(ready?.kind === "status" && ready.actions?.[0]?.id).toBe("todo:dispatch:start_thread");
+  // Once legitimately satisfied, duplicate Starts still use the existing guard.
+  await Promise.all([1, 2].map(() => h.controller.handleInboundEvent(
+    h.makeCallback("todo:dispatch:start_thread", { todoId: todo.id }),
+  )));
+  await messagingModules(h.controller).todos.waitForInFlightDispatches();
+  expect(h.runActionCalls).toHaveLength(1);
+  todo.status = "open";
+  // A stale acknowledgement cannot check a replacement requirement.
+  todo.items = [{ id: "replacement", text: "Obtain approval", checked: false, prerequisite: true }];
+  await h.controller.handleInboundEvent(h.makeCallback("todo:item:complete", ack?.value as Record<string, unknown>));
+  expect(todo.items[0]?.checked).toBe(false);
+  expect(h.runActionCalls).toHaveLength(1);
+});
+
+it("preserves blockers on failed acknowledgement and traverses every blocker on all providers", async () => {
+  for (const platform of Object.keys(ALL_PLATFORM_PROFILES) as SupportedPlatform[]) {
+    const todo = makeTodo({ id: "multi", action: { type: "start_thread", prompt: "Work" }, items: [
+      { id: "first", text: "First requirement", checked: false, prerequisite: true },
+      { id: "second", text: "Second requirement", checked: false, prerequisite: true },
+    ] });
+    const h = await createPlatformHarness({ platform, initialTodos: [todo], failPrerequisite: true });
+    await h.controller.handleInboundEvent(h.makeCommand("todos"));
+    await h.controller.handleInboundEvent(h.makeCallback("todo:blockers", { todoId: todo.id }));
+    const first = h.delivered.at(-1);
+    if (first?.kind !== "status") throw new Error("Expected blocker");
+    assertIntentMeetsPlatformContract(platform, h.profile, first);
+    const next = first.actions?.find((a) => a.id === "todo:blockers");
+    await h.controller.handleInboundEvent(h.makeCallback("todo:blockers", next?.value as Record<string, unknown>));
+    const second = h.delivered.at(-1);
+    if (second?.kind !== "status") throw new Error("Expected second blocker");
+    assertIntentMeetsPlatformContract(platform, h.profile, second);
+    expect(second.text).toContain("Second requirement");
+    const ack = second.actions?.find((a) => a.id === "todo:item:complete");
+    await h.controller.handleInboundEvent(h.makeCallback("todo:item:complete", ack?.value as Record<string, unknown>));
+    expect(todo.items?.every((item) => !item.checked)).toBe(true);
+    expect(h.runActionCalls).toHaveLength(0);
+    expect(h.delivered.some((i) => i.kind === "error")).toBe(true);
+  }
 });

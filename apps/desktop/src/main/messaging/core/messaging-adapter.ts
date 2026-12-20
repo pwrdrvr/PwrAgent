@@ -85,6 +85,7 @@ import type {
   ResolveThreadTodoRequest,
   RunThreadTodoActionRequest,
   SetThreadTodoAccessRequest,
+  SetThreadTodoItemCheckedRequest,
   ThreadTodoMutationResponse,
 } from "@pwragent/shared/contracts/thread-todos";
 import type {
@@ -395,6 +396,9 @@ export type MessagingBackendBridge = {
   ): Promise<ThreadTodoMutationResponse>;
   runThreadTodoAction?(
     request: RunThreadTodoActionRequest,
+  ): Promise<ThreadTodoMutationResponse>;
+  setThreadTodoItemChecked?(
+    request: SetThreadTodoItemCheckedRequest,
   ): Promise<ThreadTodoMutationResponse>;
   setThreadTodoAccess?(
     request: SetThreadTodoAccessRequest,

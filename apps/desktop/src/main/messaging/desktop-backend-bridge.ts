@@ -110,6 +110,7 @@ import type {
   ResolveThreadTodoRequest,
   RunThreadTodoActionRequest,
   SetThreadTodoAccessRequest,
+  SetThreadTodoItemCheckedRequest,
   ThreadTodoMutationResponse,
 } from "@pwragent/shared/contracts/thread-todos";
 import type {
@@ -1427,6 +1428,20 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
     }
     const { localThreadTodoOperations } = await import("../thread-todos/thread-todo-operations");
     return await localThreadTodoOperations.runAction(request);
+  }
+
+  async setThreadTodoItemChecked(
+    request: SetThreadTodoItemCheckedRequest,
+  ): Promise<ThreadTodoMutationResponse> {
+    if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
+      if (!this.federation?.requestThreadTodoOperation) {
+        throw new Error("Remote prerequisite updates are not available.");
+      }
+      const { federationTarget, ...remoteRequest } = request;
+      return await this.federation.requestThreadTodoOperation(federationTarget, "setItemChecked", remoteRequest);
+    }
+    const { localThreadTodoOperations } = await import("../thread-todos/thread-todo-operations");
+    return localThreadTodoOperations.setItemChecked(request);
   }
 
   async setThreadTodoAccess(
