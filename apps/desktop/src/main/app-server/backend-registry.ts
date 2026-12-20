@@ -702,7 +702,7 @@ import {
 } from "../agent-tools/agent-tool-router";
 import { buildTokenMiserToolDefinitions } from "../agent-tools/token-miser-agent-tools";
 import { buildFileOutlineTool } from "../agent-tools/file-outline-tool";
-import { allowsForgeHint, buildPwrAgentCapabilityOrientation, CAPABILITY_PROMPT_TOOLS, CREATE_JOB_MONITOR, FILE_OUTLINE } from "../agent-tools/pwragent-capability-orientation";
+import { allowsForgeHint, buildPwrAgentCapabilityOrientation, CAPABILITY_PROMPT_TOOLS, CREATE_JOB_MONITOR, FILE_OUTLINE, SETUP_DISCOVER } from "../agent-tools/pwragent-capability-orientation";
 import { codexSkillIndex } from "../agent-tools/pwragent-workflow-skills";
 import { VOICE_MANAGER_AGENT_NAME } from "../../shared/native-voice";
 import {
@@ -3529,7 +3529,7 @@ export class DesktopBackendRegistry {
   setSetupProposals(requester: SetupProposalRequester | null): void {
     this.setupProposals = requester ? {
       requester,
-      readThread: caller => this.getCachedThreadSummary(caller),
+      readThread: caller => this.getCachedNavigationThread(caller),
     } : undefined;
   }
 
@@ -22350,7 +22350,7 @@ export class DesktopBackendRegistry {
       (name) => isAgentToolAdvertisedLocally(name)
         && allowsForgeHint(name, forgePolicy)
         && (mcp || catalog?.includes(name) === true)
-        && (name !== "setup_discover" || !!this.setupProposals)
+        && (name !== SETUP_DISCOVER || !!this.setupProposals)
         && (name !== FILE_OUTLINE || this.fileOutlineEnabled)
         && (name !== CREATE_JOB_MONITOR || monitor === true),
       search ? "codex" : "codexDirect",

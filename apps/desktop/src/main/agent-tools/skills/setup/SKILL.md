@@ -1,6 +1,6 @@
 ---
 name: setup
-description: Configure PwrAgent on this machine once. Use when asked to set up project automation or check a Setup Proposal. Not when running an individual Factory item.
+description: Configure PwrAgent on this machine once. Use when asked to “configure this for me”, configure PwrAgnt or a named project, set up automation or check a Setup Proposal. Not when running an individual Factory item.
 ---
 
 # Configure PwrAgent on this machine

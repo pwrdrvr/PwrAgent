@@ -87,7 +87,7 @@ export type ResolvedAgentToolCatalog = {
 
 type McpLookupCatalog = Pick<ResolvedAgentToolCatalog, "id" | "router">;
 let forgeDeclarations: ReturnType<typeof buildForgeToolDefinitions> | undefined;
-let parentDeclarations: McpLookupCatalog[] | undefined;
+let orchestrationDeclarations: McpLookupCatalog | undefined;
 
 // Ordinary parent threads only. The wiring selects managed review and
 // monitor catalogs first. Keep outline dispatch in its owning RBAC catalog.
@@ -107,15 +107,14 @@ export function resolveParentMcpLookup(
     forgeDeclarations ??= buildForgeToolDefinitions({}).filter(({ name }) => forgeEntryPoints.includes(name));
     const visible = forgePolicy ? forgeDeclarations.filter(({ name }) => allowsForgeHint(name, forgePolicy)) : forgeDeclarations;
     if (visible.length) catalogs.push({ id: "forge", router: new AgentToolRouter(visible) });
-    parentDeclarations ??= [
-      { id: "app_management", router: new AgentToolRouter([buildPwrAgentToolGuideDefinition()]) },
-      { id: "thread_orchestration", router: new AgentToolRouter([
-        ...buildPwrAgentThreadOrchestrationToolDefinitions(undefined),
-        ...buildPwrAgentTaskMonitorToolDefinitions(undefined, "parent"),
-      ]) },
-    ];
-    catalogs.push(...parentDeclarations);
-    if (setupProposals) catalogs.push({ id: "app_management", router: new AgentToolRouter(setupTools(setupProposals)) });
+    catalogs.push({ id: "app_management", router: new AgentToolRouter([
+      buildPwrAgentToolGuideDefinition(), ...setupTools(setupProposals),
+    ]) });
+    orchestrationDeclarations ??= { id: "thread_orchestration", router: new AgentToolRouter([
+      ...buildPwrAgentThreadOrchestrationToolDefinitions(undefined),
+      ...buildPwrAgentTaskMonitorToolDefinitions(undefined, "parent"),
+    ]) };
+    catalogs.push(orchestrationDeclarations);
   }
   return catalogs;
 }

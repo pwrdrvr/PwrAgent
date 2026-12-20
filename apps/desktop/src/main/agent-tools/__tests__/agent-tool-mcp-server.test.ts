@@ -408,6 +408,45 @@ describe("AgentToolMcpServer", () => {
     }
   });
 
+  it("discovers setup through scoped ACP search and checks the caller again on dispatch", async () => {
+    const actor = { backend: "acp:qwen", threadId: "ordinary", turnId: "turn" } as const;
+    const projectKey = "directory:/repo";
+    const discover = vi.fn(async () => ({
+      agent: null,
+      plan: { projectKey, instanceId: "fixture", revision: "1", head: "abc", changes: [], requiredGrants: [], prerequisites: [] },
+    }));
+    const request = vi.fn();
+    const setupProposals = {
+      requester: { discover, request, status: vi.fn() },
+      readThread: () => ({ linkedDirectories: [{ path: "/repo", id: "repo", label: "repo", kind: "local" as const }] }),
+    };
+    const server = new AgentToolMcpServer({
+      resolveCatalogs: (_, scope) => scope
+        ? resolveParentMcpLookup(scope, undefined, undefined, setupProposals)
+        : resolveAgentToolCatalogs({ setupProposals }),
+      resolveCallContext: () => actor,
+      authorizeToolCall: ({ tool }) => tool === "setup_request" ? "Tool outside assigned role" : null,
+    });
+    openServers.push(server);
+    const registration = await server.registerClient({ ...actor, stdioFallback: true });
+    const client = await connectClient(registration);
+    try {
+      expect(await registration.readCapabilityOrientation?.()).toContain("setup_discover");
+      const invoke = (toolName: string, args = {}) => client.callTool({
+        name: "call_pwragent_tool", arguments: { toolName, arguments: args },
+      });
+      for (const name of ["setup_discover", "setup_request", "setup_status"]) {
+        const result = await client.callTool({ name: "tool_search", arguments: { query: name, limit: 1 } });
+        expect(result.structuredContent).toMatchObject({ tools: [expect.objectContaining({ name })] });
+      }
+      expect((await invoke("setup_discover")).structuredContent).toMatchObject({ agent: null, plan: { projectKey } });
+      expect(discover.mock.calls).toEqual([[actor, projectKey]]);
+      expect((await invoke("setup_request", { projectKey })).isError).toBe(true);
+      expect((await invoke("setup_approve")).isError).toBe(true);
+      expect(request).not.toHaveBeenCalled();
+    } finally { await client.close(); }
+  });
+
   it("lets an ACP stdio client read its own review details while refusing review mutations", async () => {
     const dispatch = vi.fn<AgentToolDefinition["dispatch"]>(() => agentToolSuccess({
       reviews: [{ items: [{ title: "Use the selected folder", body: "The parent folder resolves a different README." }] }],

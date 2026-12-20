@@ -12,7 +12,7 @@ export type SetupProposalBridge = {
 
 const projectKey = {
   type: "string", minLength: 1, maxLength: 512, pattern: "^directory:.+",
-  description: "Exact linked directory:… project key. Omit to discover a single linked project.",
+  description: "Exact linked directory:… key. Optional for discovery when only one project is linked.",
 };
 const proposalId = {
   type: "string", pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
@@ -22,7 +22,7 @@ const operations = {
   setup_discover: "Inspect how to configure PwrAgent on this machine, including settings changes, prerequisites and the Agent candidate (possibly none). Read only.",
   setup_request: "Request one Setup Proposal for operator review from this thread. Does not approve, grant access or apply settings.",
   setup_status: "Read this thread's Setup Proposal status and actual settings readback by proposal ID.",
-} as const;
+} as const satisfies Record<`setup_${keyof SetupProposalRequester}`, string>;
 
 export function setupTools(bridge?: SetupProposalBridge): AgentToolDefinition[] {
   if (!bridge) return [];
@@ -43,9 +43,10 @@ export function setupTools(bridge?: SetupProposalBridge): AgentToolDefinition[] 
         }
         const { backend, threadId, turnId } = context;
         const caller = { backend, threadId, turnId };
-        const value = Object.hasOwn(args, field) ? args[field] : undefined;
+        const provided = Object.hasOwn(args, field);
+        const value = provided ? args[field] : undefined;
         if (Object.keys(args).some(key => key !== field)
-          || ((required || Object.hasOwn(args, field)) && (typeof value !== "string" || !value || value !== value.trim()))) {
+          || ((required || provided) && (typeof value !== "string" || !value || value !== value.trim()))) {
           return agentToolFailure({ code: "invalid_arguments", message: "Expected only " + field + "." });
         }
         try {
@@ -57,7 +58,10 @@ export function setupTools(bridge?: SetupProposalBridge): AgentToolDefinition[] 
           }
           // Use the owning checkout, never a worktree CWD, a role, or the first of several links.
           const links = bridge.readThread(caller)?.linkedDirectories ?? [];
-          const keys = new Set(links.filter(link => link.path).map(link => "directory:" + link.path));
+          const keys = new Set<string>();
+          for (const { path } of links) {
+            if (path) keys.add("directory:" + path);
+          }
           const key = value ?? (keys.size === 1 ? keys.values().next().value : undefined);
           if (typeof key !== "string" || key.length > projectKey.maxLength || !keys.has(key)) {
             return agentToolFailure({
