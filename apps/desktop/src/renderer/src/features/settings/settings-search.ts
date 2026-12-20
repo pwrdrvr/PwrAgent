@@ -144,6 +144,9 @@ export function buildSettingsSearchItems(input: SettingsSearchCorpusInput): Sett
         id: `page:${section.id}:${page.sub}`,
         kind: "page",
         label: page.label,
+        ...(section.id === "models" && page.sub === "model-providers"
+          ? { keywords: ["OpenRouter", "Ollama", "LM Studio", "base URL", "custom endpoint", "OpenAI-compatible", "Outpost model", "third-party"] }
+          : {}),
         path: [section.label],
         target: { section: section.id, sub: page.sub },
       });

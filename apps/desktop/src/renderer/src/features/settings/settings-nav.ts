@@ -266,6 +266,7 @@ export function settingsNavPages(
         }))
       : [];
     return [
+      { key: "model-providers", label: "Model providers", sub: "model-providers", group: "Third-party models" },
       { key: "codex", label: "Codex", sub: "codex", group: harnesses },
       { key: "claude", label: "Claude", sub: "claude", group: harnesses },
       ...displayOrderedAcpEntries(context.acpEntries).map((entry): SettingsNavPage => ({

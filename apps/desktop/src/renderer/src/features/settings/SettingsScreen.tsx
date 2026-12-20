@@ -613,6 +613,9 @@ export function SettingsScreen(props: {
       const agents = new Map(acpCatalog.entries.map((entry) => [entry.registryId, entry]));
       const apiKeysNav = snapshot ? apiKeysNavSummary(snapshot) : undefined;
       return pages.map((page): SettingsNavChild => {
+        if (page.key === "model-providers") {
+          return { ...page, chip: String(snapshot?.models.codex.providers?.length ?? 0) };
+        }
         if (page.key === "codex") {
           return { ...page, dot: codex?.dot, ...(codex?.navChip ? { chip: codex.navChip } : {}) };
         }
@@ -1685,6 +1688,7 @@ function SettingsSectionBody(props: {
   if (props.section === "federation") {
     return (
       <FederationSettings
+        onEditSharing={(id) => props.onOpenRoute("models", "model-providers/sharing/" + id)}
         desktopApi={props.desktopApi}
         focusSectionId={props.sub}
         onOpenInvites={() => props.onOpenRoute("federation", "pairing")}
