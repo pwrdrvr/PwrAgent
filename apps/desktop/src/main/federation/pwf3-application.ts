@@ -519,7 +519,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   }
 
   async function connectTcp(peer: string, leaseId: string, port: number,
-    receive: (bytes: Buffer) => void | Promise<void>, closed?: () => void) {
+    receive: (bytes: Buffer) => void | Promise<void>, closed?: () => void, signal?: AbortSignal) {
     const session = realtime.resolve(peer);
     if (!session || !(session.peerReceiveScopes & 128n) || !host.full(peer)) throw new Error("TCP grant unavailable");
     const { receivers } = get(session);
@@ -529,6 +529,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const grant = session.streamSignal(128n, streamId);
     grant.throwIfAborted();
     const remove = () => {
+      signal?.removeEventListener("abort", interrupt);
       grant.removeEventListener("abort", close);
       return receivers.delete(streamId);
     };
@@ -536,9 +537,18 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       if (grant.aborted) session.retireDirectStream(128n, streamId);
       if (remove()) closed?.();
     };
+    const interrupt = () => {
+      if (!remove()) return;
+      if (session.peer === peer) {
+        session.discardQueuedRealtime(streamId);
+        session.send(tcpClose(streamId));
+      } else realtime.stop(session, streamId);
+    };
     receivers.set(streamId, { receive, close });
+    signal?.addEventListener("abort", interrupt, { once: true });
     grant.addEventListener("abort", close, { once: true });
     try {
+      signal?.throwIfAborted();
       await session.sendStream(tcpOpen(streamId, leaseId, port));
       grant.throwIfAborted();
       if (!receivers.has(streamId)) throw new Error("TCP stream closed");

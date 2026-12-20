@@ -4827,8 +4827,8 @@ export class DesktopFederationRuntime {
         .includes(FEDERATION_SERVICE_V2_CAPABILITY) ? 2 : 1;
       const forward = await this.serviceForwarder.connect(windowId, service, rpc, {
         streams,
-        openTcp: streams === 2 ? async (lease, port, receive, closed) =>
-          this.application?.tryTcp(instanceId, lease, port, receive, closed) : undefined,
+        openTcp: streams === 2 ? async (lease, port, receive, closed, signal) =>
+          this.application?.tryTcp(instanceId, lease, port, receive, closed, signal) : undefined,
       });
       try { assertViewing(); }
       catch (error) { this.serviceForwarder.disconnect(windowId, forward.forwardId); throw error; }

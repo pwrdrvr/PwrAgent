@@ -1225,7 +1225,9 @@ Bind the returned ID to §8.8 control, source and final gateway. Forward bytes u
 
 For relayed PTY and TCP traffic, queue admission reserves space and carrier completion permits another ordered write. Each gateway can pipeline a window of writes. It returns the inbound charge for each frame only when downstream `WINDOW_UPDATE` covers that frame, including its header, or when the binding retires. This also keeps `TCP_OPEN` and `PTY_RESIZE` in the credit order. The finite RPC rule in §4.4 still permits incremental credit on downstream acceptance under backpressure.
 
-The desktop implementation leaves room in each relay window for a terminal frame. An empty `TCP_CLOSE` carries orderly EOF behind preceding bytes. An interruption uses the existing two-byte big-endian reason field with `ERR_CANCELLED` (0x0105). Like `PTY_RESET`, it can interrupt a stalled handler. Older gateways that discard the reason may still serialize closure behind data.
+The desktop scheduler leaves room in each relay window for a terminal frame. On relay links it also reserves 1,152 connection bytes for up to 64 interruptions of 18 bytes each. Outstanding realtime relay data is capped at 1,984 KiB so stalled relay readers alone cannot trigger the 2 MiB socket pause. These scheduling limits preserve the wire windows and the receiver's aggregate backpressure thresholds.
+
+An empty `TCP_CLOSE` carries orderly EOF behind preceding bytes. An interruption uses the existing two-byte big-endian reason field with `ERR_CANCELLED` (0x0105). Like `PTY_RESET`, it can interrupt a stalled handler. Older gateways that discard the reason may still serialize closure behind data.
 
 #### 11.3.1 Connect phone circuits
 

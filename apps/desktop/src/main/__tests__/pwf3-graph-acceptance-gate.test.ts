@@ -1,6 +1,7 @@
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -25,6 +26,7 @@ import type { FederationPtyService, FederationRemotePtyOperations } from "../fed
 import type { FederationServices } from "../federation/federation-services";
 import { bindApplication } from "../federation/pwf3-application";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
+import { FederationServiceForwarder } from "../federation/federation-service-forwarder";
 import { StreamRelay } from "../federation/pwf3-stream-relay";
 
 const C = "device-C";
@@ -244,6 +246,7 @@ function endpoint(id: NodeId, root: string, trace: Trace, services?: Pick<Federa
   const consumedPty = vi.fn();
   const output = vi.fn();
   const resize = vi.fn();
+  const inputBytes = vi.fn();
   let write: Parameters<FederationPtyService["open"]>[2];
   const attach: FederationPtyService["open"] = async (_peer, _request, send) => {
     write = send;
@@ -314,7 +317,7 @@ function endpoint(id: NodeId, root: string, trace: Trace, services?: Pick<Federa
     },
     todos: async () => [], dependencies: async () => [],
     resources: { inbox, download: async () => ({ bytes: preview, name: "file", mediaType: "text/plain" }) },
-    pty: () => ({ open: attach, snapshot: attach, resize } as unknown as FederationPtyService), output, consumedPty,
+    pty: () => ({ open: attach, snapshot: attach, resize, inputBytes } as unknown as FederationPtyService), output, consumedPty,
     historySearch: () => ({
       async capture() {
         const { cursor, state } = log.snapshot();
@@ -324,7 +327,7 @@ function endpoint(id: NodeId, root: string, trace: Trace, services?: Pick<Federa
       async *index() {},
     }),
   });
-  return { id, identity, carrier, routes, app, log, effects, callers, inbox, resize, output, consumedPty,
+  return { id, identity, carrier, routes, app, log, effects, callers, inbox, resize, inputBytes, output, consumedPty,
     emit(seq: number, bytes: Buffer) { write!(shell.sessionId, seq, bytes); },
     change(value: string) { head = value; log.append(event(value)); },
     close() { app.dispose(); db?.close(); },
@@ -585,7 +588,11 @@ it.each([1, 8])("cancels a stalled viewer with %i frames in flight and drops lat
   });
   net.prefer(true);
   const closed = vi.fn();
-  const receive = vi.fn(() => resume.promise);
+  const returned = Promise.withResolvers<void>();
+  const receive = vi.fn(async () => {
+    await resume.promise;
+    returned.resolve();
+  });
   await net.phone.app.connectTcp("A", "lease", 80, receive, closed);
   const hops = route(net, true);
   const viewer = route(net, false)[0]!;
@@ -597,6 +604,11 @@ it.each([1, 8])("cancels a stalled viewer with %i frames in flight and drops lat
   await until(() => closed.mock.calls.length === 1, "cancel across stalled window");
   await until(() => drained(net), "release pending reader");
   resume.resolve();
+  await returned.promise;
+  net.prefer(true);
+  await fenceRoute(net);
+  await until(() => drained(net), "late completion cleanup");
+  expect(closed).toHaveBeenCalledOnce();
   expect(receive).toHaveBeenCalledTimes(1);
   expect(hops.map(debt)).toEqual([0, 0, 0]);
 });
@@ -1213,4 +1225,171 @@ it.each([false, true])("keeps a single owner through gateway loss (indirect firs
   for (const [lane, type] of [[1, 10], [3, 5], [4, 6]]) {
     expect(trace.frames.some(f => f.lane === lane && f.type === type)).toBe(true);
   }
+});
+
+async function fenceRoute(net: Graph) {
+  const status = ok(await net.phone.app.domain("A")!.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal));
+  expect(status.typedState.headShaShort).toBe("head");
+  expect(net.trace.sessions.every(s => !s.signal.aborted)).toBe(true);
+}
+
+it("keeps cancellation readable across five stalled TCP relays", async () => {
+  const start = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const net = await graph({
+    async openRaw() {
+      const stop = Promise.withResolvers<void>();
+      const socket = {
+        async *[Symbol.asyncIterator]() {
+          await start.promise;
+          for (let i = 0; i < 8; i++) yield Buffer.alloc(64 * KiB - 16, i);
+          await stop.promise;
+        },
+      };
+      return { socket, check() {}, close: stop.resolve } as unknown as Awaited<ReturnType<FederationServices["openRaw"]>>;
+    },
+  });
+  net.prefer(true);
+  const closed = vi.fn();
+  await Promise.all(Array.from({ length: 5 }, (_, i) =>
+    net.phone.app.connectTcp("A", "slow" + i, 80, () => resume.promise, closed)));
+  const viewer = route(net, false)[0]!;
+  const hops = route(net, true);
+  start.resolve();
+  try {
+    await until(() => viewer["pending"] >= 31 * 64 * KiB, "aggregate stall");
+    await fenceRoute(net);
+    expect(viewer["paused"]).toBe(false);
+    expect(hops.map(debt)).toEqual(Array(3).fill(31 * 64 * KiB));
+    net.g1.routes.delete("A");
+    net.g1.app.refreshNative();
+    await until(() => closed.mock.calls.length === 5 && drained(net), "all cancellations");
+  } finally {
+    resume.resolve();
+  }
+});
+
+it("credits routed PTY resize and input only at each owner consumption boundary", async () => {
+  const net = await graph();
+  net.prefer(true);
+  const { pty } = contract(net.phone, net.a);
+  await pty.open(size);
+  const hops = route(net, false);
+  const owner = route(net, true)[0]!;
+  const resize = Promise.withResolvers<void>();
+  const input = Promise.withResolvers<void>();
+  const handle = owner["options"].handle.bind(owner["options"]);
+  const hook = vi.spyOn(owner["options"], "handle").mockImplementation(async (frame, abort, session) => {
+    if (frame.lane === 4) await (frame.frameType === 2 ? resize.promise : input.promise);
+    await handle(frame, abort, session);
+  });
+  try {
+    await pty.resize({ ...terminal, cols: 120, rows: 30 });
+    await pty.input({ ...terminal, dataBase64: Buffer.from("abc").toString("base64") });
+    await until(() => owner["inbound"]["lanes"].get(4) === 20 + 19, "resize and input at owner");
+    await fenceRoute(net);
+    expect(hops.map(debt)).toEqual([39, 39, 39]);
+    expect(net.a.resize).not.toHaveBeenCalled();
+    resize.resolve();
+    await until(() => hops.every(s => debt(s) === 19), "resize consumed");
+    expect(net.a.resize).toHaveBeenCalledOnce();
+    expect(net.a.inputBytes).not.toHaveBeenCalled();
+    input.resolve();
+    await until(() => hops.every(s => !debt(s)), "input consumed");
+    expect(net.a.inputBytes).toHaveBeenCalledOnce();
+  } finally {
+    resize.resolve();
+    input.resolve();
+    hook.mockRestore();
+  }
+  await pty.close(terminal);
+  await until(() => drained(net), "PTY cleanup");
+});
+
+it("refunds once when downstream credit beats forwarding carrier completion", async () => {
+  const start = Promise.withResolvers<void>();
+  const end = Promise.withResolvers<void>();
+  const net = await graph({
+    async openRaw() {
+      const socket = {
+        async *[Symbol.asyncIterator]() {
+          await start.promise;
+          yield Buffer.of(1);
+          await end.promise;
+        },
+      };
+      return { socket, check() {}, close: end.resolve } as unknown as Awaited<ReturnType<FederationServices["openRaw"]>>;
+    },
+  });
+  net.prefer(true);
+  const hops = route(net, true);
+  const receive = vi.fn();
+  const stream = await net.phone.app.connectTcp("A", "lease", 80, receive);
+  await until(() => route(net, false).every(s => !debt(s)), "open consumed");
+  const port = hops[2]!["port"];
+  const write = port.write.bind(port);
+  const held = Promise.withResolvers<() => void>();
+  vi.spyOn(port, "write").mockImplementationOnce((bytes, complete) => write(bytes, () => held.resolve(complete)));
+  start.resolve();
+  const release = await held.promise;
+  await until(() => receive.mock.calls.length === 1 && !debt(hops[2]!), "early downstream credit");
+  expect(hops.map(debt)).toEqual([17, 17, 0]);
+  release();
+  await until(() => hops.every(s => !debt(s)), "upstream refund");
+  await fenceRoute(net);
+  expect(net.trace.sessions.every(s => !s["heldCredit"].size)).toBe(true);
+  expect(hops.map(debt)).toEqual([0, 0, 0]);
+  await stream.close();
+  await until(() => drained(net), "early receipt cleanup");
+});
+
+it.each([
+  { length: 1, reset: true },
+  { length: 1024 * KiB, reset: true },
+  { length: 1, reset: false },
+])("distinguishes viewer socket reset=$reset from EOF after $length bytes", async ({ length, reset }) => {
+  const done = Promise.withResolvers<void>();
+  const writing = Promise.withResolvers<() => void>();
+  const net = await graph({
+    async openRaw() {
+      const socket = {
+        [Symbol.asyncIterator]: () => idleSocket(done.promise),
+        write(_bytes: Uint8Array, complete: () => void) { writing.resolve(complete); },
+      };
+      return { socket, check() {}, close: done.resolve } as unknown as Awaited<ReturnType<FederationServices["openRaw"]>>;
+    },
+  });
+  net.prefer(true);
+  const forwarder = new FederationServiceForwarder();
+  onTestFinished(() => forwarder.dispose());
+  const view = await forwarder.connect(1, {
+    backend: "codex", threadId: "fixture", ownerInstanceId: "A", ownerSessionId: "session", serviceId: "service",
+    name: "test", protocol: "tcp", address: "127.0.0.1", port: 80, description: "", createdAt: 1, expiresAt: Date.now() + 60000,
+  }, { request: async <T>() => ({ leaseId: "lease" }) as T }, {
+    openTcp: (...args) => net.phone.app.connectTcp("A", ...args),
+  });
+  const client = createConnection(view.localPort, "127.0.0.1");
+  client.on("error", () => {});
+  onTestFinished(() => { client.destroy(); });
+  client.write(Buffer.alloc(length));
+  const complete = await writing.promise;
+  const source = route(net, false)[0]!;
+  if (length > 1) await until(() => source["mux"]["lanes"][4]!.count === 1, "waiting for stream credit");
+  const forward = forwarder["forwards"].get(view.forwardId)!;
+  const [socket] = forward.sockets;
+  try {
+    if (reset) {
+      socket!.destroy(new Error("viewer reset"));
+      await until(() => !forward.sockets.size && drained(net), "reset while owner write stalled");
+    } else {
+      client.end();
+      const owner = route(net, true)[0]!;
+      await until(() => owner["inbound"]["lanes"].get(4) === 17 + 16, "ordered EOF at owner");
+      expect(owner["tcpRelays"].size).toBe(1);
+    }
+    await fenceRoute(net);
+  } finally {
+    complete();
+  }
+  await until(() => drained(net), "viewer socket cleanup");
 });

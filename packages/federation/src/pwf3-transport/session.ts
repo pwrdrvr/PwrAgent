@@ -10,7 +10,7 @@ import * as crypto from "../pwf3-crypto/index";
 import { decodeCbor, encodeCbor } from "../pwf3/cbor";
 import { Pwf3Codec, decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
 import { collectionRule } from "../pwf3-navigation/policy";
-import { ConsumedCredit, Credit, flow, Mux, protocol, reverseRelay, unwrap } from "./mux";
+import { ConsumedCredit, Credit, flow, Mux, protocol, receivePauseBytes, reverseRelay, unwrap } from "./mux";
 
 type Keys = ReturnType<ReturnType<typeof crypto.initiate>["accept"]>["session"];
 export interface Port {
@@ -472,6 +472,7 @@ export class Session {
       this.port.write(crypto.encodeServerAccept(this.server.reply), () => {});
       return;
     }
+    if (this.selected & Pwf3CoreFeature.CORE_STREAM_RELAY) this.mux.enableRelays();
     this.codec.zstd = (this.selected & Pwf3CoreFeature.CORE_ZSTD) !== 0n;
     const { c2s, s2c } = this.keys;
     this.frameTime = this.options.now();
@@ -734,7 +735,8 @@ export class Session {
       if (updated.changed) {
         encodedFrame = updated.frame;
         bytes = unwrap(Pwf3Codec.encode(updated.frame, this.codec));
-        if (bytes.length > item.bytes.length && !this.mux.credit.allows(frame.lane, frame.streamId, bytes.length)) {
+        if (bytes.length > item.bytes.length && (bytes.length > this.mux.dataAvailable
+          || !this.mux.credit.allows(frame.lane, frame.streamId, bytes.length))) {
           this.mux.requeueFront({
             ...item,
             frame: updated.frame,
@@ -956,7 +958,7 @@ export class Session {
     this.inbound.change(lane, streamId, size);
     const retained = Math.max(size, frame.payload.length);
     this.pending += retained;
-    if (!this.paused && this.pending >= 2097152) {
+    if (!this.paused && this.pending >= receivePauseBytes) {
       this.paused = true;
       this.port.pause();
     }
