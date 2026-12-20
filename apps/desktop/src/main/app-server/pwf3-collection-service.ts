@@ -45,10 +45,10 @@ export function retainRanks(key: symbol, ranks: Float64Array) {
   if (backingBytes <= MAX_PWF3_PROJECTION_BYTES) retainProjection(key, { ranks, backingBytes, seq: 0n });
 }
 
-export function retainProjection(key: symbol, projection: Pwf3CollectionProjection | RankBacking) {
+export function retainProjection(key: symbol, projection: Pwf3CollectionProjection | RankBacking): boolean {
   if (projection.backingBytes > MAX_PWF3_PROJECTION_BYTES) throw new RangeError("Invalid collection backing size");
   const previous = retainedProjections.get(key);
-  if (previous && previous.seq > projection.seq) return;
+  if (previous && previous.seq > projection.seq) return false;
   if (previous) {
     retainedProjections.delete(key);
     retainedBytes -= previous.backingBytes;
@@ -61,6 +61,7 @@ export function retainProjection(key: symbol, projection: Pwf3CollectionProjecti
   }
   retainedProjections.set(key, projection);
   retainedBytes += projection.backingBytes;
+  return true;
 }
 
 // Page items start at depth 2. Delta inserts are nested one level deeper

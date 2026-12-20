@@ -469,9 +469,12 @@ function queueProjection(owner: AuthorizedInventory, thread: NavigationThreadSum
   });
   if (read !== "manifest" || previous && readRetainedProjection(previous.slot)) {
     const slot = previous?.slot ?? Symbol();
-    retainProjection(slot, result);
-    handles.set(key, { slot, generation });
-    if (handles.size > 256) handles.delete(handles.keys().next().value!);
+    // A delayed description can observe a new generation with an older sequence.
+    // Advance the handle only if the matching rows won the same retention decision.
+    if (retainProjection(slot, result)) {
+      handles.set(key, { slot, generation });
+      if (handles.size > 256) handles.delete(handles.keys().next().value!);
+    }
   }
   return { ...result };
 }

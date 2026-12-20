@@ -1162,6 +1162,35 @@ it("fences native FIFO reads on grant withdrawal during the inventory await", as
   expect(queue).not.toHaveBeenCalled();
 });
 
+it("does not renew a stale FIFO when an earlier description finishes after a queue change", async () => {
+  const snapshot = { directories: [], threads: [
+    { id: "same", source: "codex", title: "same", titleSource: "explicit", linkedDirectories: [], inbox: { inInbox: true } },
+  ] } as NavigationQueryIndex;
+  const delayed = Promise.withResolvers<NavigationQueryIndex>();
+  const load = vi.fn(async () => snapshot).mockReturnValueOnce(delayed.promise);
+  let generation = Symbol();
+  const rows = vi.fn(() => queueRows(3));
+  const owner = new LiveCollections({
+    index: load, peers: () => [], todos: async () => [], dependencies: async () => [],
+    queue: rows, queueGeneration: () => generation,
+  });
+  const read = async (cursor?: Uint8Array) => {
+    const bytes = encodeCbor(requestMap({ ...summary, page_limit: 1, cursor }));
+    const result = await readCollectionIpc(owner, getDesktopNavigationQueryPool(), bytes);
+    return result.ok ? decodeCollectionResponse(result.value) : result;
+  };
+  const description = owner.describe({ thread: ref, viewOnly: true }, new AbortController().signal);
+  expect(load).toHaveBeenCalledOnce();
+  const page = await read();
+  if (!page.ok || page.value.kind !== "Page" || !page.value.next_cursor) throw new Error("Missing cursor");
+  generation = Symbol();
+  rows.mockReturnValue([]);
+  delayed.resolve(snapshot);
+  expect((await description).header.manifest.get(Id.THREAD_QUEUE)?.count).toBe(0);
+  expect(await read(page.value.next_cursor)).toMatchObject({ ok: false, error: { code: E.ERR_CURSOR_EXPIRED } });
+  expect(rows).toHaveBeenCalledTimes(2);
+});
+
 it("pools local queue byte IPC and expires an earlier session's cursor on the same FIFO", async () => {
   const snapshot = { directories: [], threads: [
     { id: "same", source: "codex", title: "same", titleSource: "explicit", linkedDirectories: [], inbox: { inInbox: true } },
