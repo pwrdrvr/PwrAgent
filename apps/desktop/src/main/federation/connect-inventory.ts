@@ -67,9 +67,16 @@ function projectLookup(index: Inventory): ProjectLookup {
   const foldedProjects = new Map<string, string>();
   for (const directory of index.directories) {
     if (directory.kind === "unlinked" || directory.localAvailability === "unconfigured") continue;
-    const label = formatDirectoryDisplayLabel(directory);
+    const isWorkspace = directory.kind === "workspace"
+      || Boolean(directory.path && classifyDirectory({
+        id: directory.key,
+        path: directory.path,
+        label: directory.label,
+        kind: "local",
+      }).kind === "workspace");
+    const label = isWorkspace ? SCRATCH_WORKSPACE_LABEL : formatDirectoryDisplayLabel(directory);
     if (!label) continue;
-    if (directory.kind === "workspace") {
+    if (isWorkspace) {
       for (const key of directory.threadKeys) workspaceByThreadKey.set(key, label);
     } else if (directory.checkoutPaths) {
       for (const key of directory.threadKeys) checkoutByThreadKey.set(key, label);
@@ -99,23 +106,22 @@ function projectLookup(index: Inventory): ProjectLookup {
 function resolveProjectLabel(thread: NavigationThreadSummary, index: Inventory): string | undefined {
   if (thread.checkoutProject?.label) return thread.checkoutProject.label;
   const lookup = index.directories.length ? projectLookup(index) : undefined;
-  const threadKey = lookup ? buildThreadIdentityKey(thread.source, thread.id) : undefined;
-  const workspaceLabel = threadKey ? lookup?.workspaceByThreadKey.get(threadKey) : undefined;
-  if (workspaceLabel) return workspaceLabel;
-  const primary = thread.linkedDirectories?.[0];
-  const classified = primary ? classifyDirectory(primary) : undefined;
-  if (classified?.kind === "workspace") return SCRATCH_WORKSPACE_LABEL;
-  if (lookup && threadKey) {
-    const ownerLabel = lookup.checkoutByThreadKey.get(threadKey)
+  if (lookup) {
+    const threadKey = buildThreadIdentityKey(thread.source, thread.id);
+    const ownerLabel = lookup.workspaceByThreadKey.get(threadKey)
+      ?? lookup.checkoutByThreadKey.get(threadKey)
       ?? lookup.directoryByThreadKey.get(threadKey);
     if (ownerLabel) return ownerLabel;
-    if (primary && classified) {
-      const aliased = lookup.caseProjects.get(classified.key)
-        ?? lookup.foldedProjects.get(`directory:${canonicalizeNavigationPath(primary.path)}`);
-      if (aliased) return aliased;
-    }
   }
-  return classified?.label;
+  const primary = thread.linkedDirectories?.[0];
+  if (!primary) return undefined;
+  const classified = classifyDirectory(primary);
+  if (lookup && classified.kind !== "workspace") {
+    const aliased = lookup.caseProjects.get(classified.key)
+      ?? lookup.foldedProjects.get(`directory:${canonicalizeNavigationPath(primary.path)}`);
+    if (aliased) return aliased;
+  }
+  return classified.label;
 }
 
 export const inventoryScope = tuple("lens", "summary", tuple("inventory"));

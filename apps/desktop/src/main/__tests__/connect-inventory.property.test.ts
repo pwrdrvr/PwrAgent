@@ -1,5 +1,5 @@
 import * as fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
   NavigationDirectorySummary,
   NavigationThreadSummary,
@@ -502,6 +502,49 @@ describe("connect-inventory project labels", () => {
     expect(threadRow(scratchThread, index, 1_700_000_000_000, "list").get(20)).toBe(SCRATCH_WORKSPACE_LABEL);
   });
 
+  it("respects the owner directory summary for multi-linked sibling-profile scratch + repo threads", () => {
+    const multiLinkedSiblingScratch = makeThread({
+      id: "sibling-scratch-plus-repo",
+      updatedAt: 20,
+      linkedDirectories: [
+        makeDirectory({
+          path: "/Users/alice/.pwragent/projects/2026-06-14-edb7d3",
+          label: "2026-06-14-edb7d3",
+          kind: "local",
+        }),
+        makeDirectory({
+          path: "/Users/alice/code/RealRepo",
+          label: "RealRepo",
+          kind: "local",
+        }),
+      ],
+    });
+    const standaloneSiblingScratch = makeThread({
+      id: "sibling-scratch-only",
+      updatedAt: 10,
+      linkedDirectories: [
+        makeDirectory({
+          path: "/Users/alice/.pwragent/projects/2026-08-02-434618",
+          label: "2026-08-02-434618",
+          kind: "local",
+        }),
+      ],
+    });
+    const directories = buildDirectorySummaries({
+      threads: [multiLinkedSiblingScratch, standaloneSiblingScratch],
+      workspaceRoots: ["/Users/alice/.pwragent/profiles/dev/projects"],
+    });
+    const index = createNavigationQuerySnapshot({
+      directories,
+      threads: [multiLinkedSiblingScratch, standaloneSiblingScratch],
+      evaluatedAt: 1_700_000_000_000,
+    });
+
+    expect(threadRow(multiLinkedSiblingScratch, index, 1_700_000_000_000, "list").get(20)).toBe("RealRepo");
+    expect(threadRow(multiLinkedSiblingScratch, index, 1_700_000_000_000, "exact").get(20)).toBe("RealRepo");
+    expect(threadRow(standaloneSiblingScratch, index, 1_700_000_000_000, "list").get(20)).toBe(SCRATCH_WORKSPACE_LABEL);
+  });
+
   it("property: every scratch checkout collapses to SCRATCH_WORKSPACE_LABEL and never leaks raw hash labels", () => {
     fc.assert(
       fc.property(
@@ -748,6 +791,7 @@ describe("connect-inventory project labels", () => {
     type Action =
       | { kind: "toggle-grouping" }
       | { kind: "add-scratch"; folder: string }
+      | { kind: "flush-live" }
       | { kind: "read-list" }
       | { kind: "read-exact"; index: number }
       | { kind: "read-gateway" };
@@ -755,6 +799,7 @@ describe("connect-inventory project labels", () => {
     const actionArb: fc.Arbitrary<Action> = fc.oneof(
       fc.constant({ kind: "toggle-grouping" as const }),
       fc.record({ kind: fc.constant("add-scratch" as const), folder: scratchFolderArb }),
+      fc.constant({ kind: "flush-live" as const }),
       fc.constant({ kind: "read-list" as const }),
       fc.record({ kind: fc.constant("read-exact" as const), index: fc.integer({ min: 0, max: 3 }) }),
       fc.constant({ kind: "read-gateway" as const }),
@@ -767,6 +812,8 @@ describe("connect-inventory project labels", () => {
         async (scheduler, actions) => {
           const customScratchRoot = "/Volumes/Work/custom-scratch";
           let grouped = false;
+          let subscriberGrouped = false;
+          let subscriberThreadCount = 2;
           let tick = 100;
           const localThreads: NavigationThreadSummary[] = [
             makeThread({
@@ -854,25 +901,33 @@ describe("connect-inventory project labels", () => {
             },
           });
 
+          vi.useFakeTimers({
+            toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "performance"],
+          });
           const life = new AbortController();
-          const replies: Pwf3Frame[] = [];
           let nextStreamId = 1;
-          const phone = {
-            peer: "device-dst",
-            localId: "local-owner",
-            signal: life.signal,
-            send: (frame: Pwf3Frame) => { replies.push(frame); },
-            sendStream: async (frame: Pwf3Frame) => { replies.push(frame); },
-            refresh() {},
-            role: PeerRole.owner,
-            peerRole: PeerRole.client,
-            authenticatedConnectIngress: true,
-            features: CORE_NATIVE,
-            profiles: new Map([[1, 3], [13, 2]]),
-            receiveScopes: 3n,
-          } as unknown as Session;
+          const makeSession = (peer: string) => {
+            const frames: Pwf3Frame[] = [];
+            const session = {
+              peer,
+              localId: "local-owner",
+              signal: life.signal,
+              send: (frame: Pwf3Frame) => { frames.push(frame); },
+              sendStream: async (frame: Pwf3Frame) => { frames.push(frame); },
+              refresh() {},
+              role: PeerRole.owner,
+              peerRole: PeerRole.client,
+              authenticatedConnectIngress: true,
+              features: CORE_NATIVE,
+              profiles: new Map([[1, 3], [13, 2]]),
+              receiveScopes: 3n,
+            } as unknown as Session;
+            return { session, frames };
+          };
+          const subscriber = makeSession("device-dst-sub");
+          const reader = makeSession("device-dst-reader");
 
-          const callCollection = async (scope: ReturnType<typeof tuple>) => {
+          const callCollection = async (target: typeof subscriber, scope: ReturnType<typeof tuple>) => {
             const streamId = nextStreamId++;
             let done = false;
             const pending = reads.handle({
@@ -881,14 +936,31 @@ describe("connect-inventory project labels", () => {
               frameType: 1,
               flags: 0,
               payload: fields("collection.read", 10_000, tuple(Id.THREAD_LIST, scope, undefined, 50)),
-            }, life.signal, phone).finally(() => { done = true; });
+            }, life.signal, target.session).finally(() => { done = true; });
             await drainSchedulerUntil(scheduler, () => done);
             await pending;
-            const reply = replies.find((frame) => frame.lane === 2 && frame.streamId === streamId);
+            const reply = target.frames.find((frame) => frame.lane === 2 && frame.streamId === streamId);
             if (!reply) throw new Error(`Missing reply for stream ${streamId}`);
             const decoded = decodeCollectionResponse(reply.payload.subarray(2));
             if (!decoded.ok || decoded.value.kind !== "Page") throw new Error("Expected Page response");
             return decoded.value;
+          };
+
+          const flushSubscriberUpdate = async () => {
+            const before = subscriber.frames.filter(
+              (frame) => frame.frameType === Pwf3FrameType.EventStream.EVENT_BATCH,
+            ).length;
+            vi.advanceTimersByTime(150);
+            await drainSchedulerUntil(
+              scheduler,
+              () => subscriber.frames.filter(
+                (frame) => frame.frameType === Pwf3FrameType.EventStream.EVENT_BATCH,
+              ).length > before,
+            );
+            const batchFrame = subscriber.frames
+              .filter((frame) => frame.frameType === Pwf3FrameType.EventStream.EVENT_BATCH)
+              .at(-1)!;
+            return decodeValue(eventBatch(dashboardChange), eventFields(batchFrame));
           };
 
           const expectedLabelFor = (id: string, isGrouped: boolean): string => {
@@ -897,8 +969,8 @@ describe("connect-inventory project labels", () => {
           };
 
           try {
-            // Open a live gateway dashboard subscription so we also verify EVENT_BATCH projectLabel updates.
-            const initial = await callCollection(tuple("gateway", "summary"));
+            // Open a live gateway dashboard subscription on a dedicated session so head reads never drop it.
+            const initial = await callCollection(subscriber, tuple("gateway", "summary"));
             expect(initial.items).toHaveLength(3);
             const openFrame = eventFrame(
               Pwf3FrameType.EventStream.SUB_OPEN,
@@ -909,7 +981,7 @@ describe("connect-inventory project labels", () => {
                 resume: { epoch: initial.resume_epoch!, seq: initial.resume_seq },
               }),
             );
-            await reads.handle(openFrame, life.signal, phone);
+            await reads.handle(openFrame, life.signal, subscriber.session);
 
             for (const action of actions) {
               if (action.kind === "toggle-grouping") {
@@ -929,8 +1001,22 @@ describe("connect-inventory project labels", () => {
                 }));
                 localIndex = buildSnapshot(localThreads, grouped);
                 reads.invalidate();
+              } else if (action.kind === "flush-live") {
+                if (grouped !== subscriberGrouped || localThreads.length !== subscriberThreadCount) {
+                  const batch = await flushSubscriberUpdate();
+                  const upserts = batch.events.flatMap((event) => event.upserts);
+                  if (grouped !== subscriberGrouped) {
+                    const memberUpsert = upserts.find((item) => item.summary.threadId === "local-member");
+                    expect(memberUpsert?.summary.projectLabel).toBe(expectedLabelFor("local-member", grouped));
+                  }
+                  for (const upsert of upserts) {
+                    expect(upsert.summary.projectLabel).toBe(expectedLabelFor(upsert.summary.threadId, grouped));
+                  }
+                  subscriberGrouped = grouped;
+                  subscriberThreadCount = localThreads.length;
+                }
               } else if (action.kind === "read-list") {
-                const page = await callCollection(inventoryScope);
+                const page = await callCollection(reader, inventoryScope);
                 for (const raw of page.items) {
                   const row = record(raw);
                   const id = String(row.get(1));
@@ -938,11 +1024,11 @@ describe("connect-inventory project labels", () => {
                 }
               } else if (action.kind === "read-exact") {
                 const target = localThreads[action.index % localThreads.length]!;
-                const page = await callCollection(tuple("exact", "summary", tuple(target.id, target.source)));
+                const page = await callCollection(reader, tuple("exact", "summary", tuple(target.id, target.source)));
                 const row = record(page.items[0]);
                 expect(row.get(20)).toBe(expectedLabelFor(target.id, grouped));
               } else {
-                const page = await callCollection(tuple("gateway", "summary"));
+                const page = await callCollection(reader, tuple("gateway", "summary"));
                 for (const raw of page.items) {
                   const entry = record(raw);
                   const row = record(entry.get(2));
@@ -952,32 +1038,51 @@ describe("connect-inventory project labels", () => {
               }
             }
 
-            // Final consistency check: toggle grouping once more, force a fresh gateway read, and assert every row matches.
-            grouped = !grouped;
+            // Final consistency check: flip grouping relative to subscriber's last installed baseline and
+            // add a scratch thread, then advance fake timers past the 100ms coalescer and assert the live
+            // subscriber receives non-vacuous EVENT_BATCH upserts for both.
+            grouped = !subscriberGrouped;
+            const finalScratchId = `local-scratch-final-${localThreads.length}`;
+            localThreads.push(makeThread({
+              id: finalScratchId,
+              updatedAt: tick++,
+              linkedDirectories: [makeDirectory({
+                path: "/Users/alice/.pwragent/projects/2026-09-10-abcdef",
+                label: "2026-09-10-abcdef",
+                kind: "local",
+              })],
+            }));
             localIndex = buildSnapshot(localThreads, grouped);
             reads.invalidate();
-            const finalGateway = await callCollection(tuple("gateway", "summary"));
+
+            const batch = await flushSubscriberUpdate();
+            const eventBatches = subscriber.frames.filter(
+              (frame) => frame.frameType === Pwf3FrameType.EventStream.EVENT_BATCH,
+            );
+            expect(eventBatches.length).toBeGreaterThan(0);
+
+            const upserts = batch.events.flatMap((event) => event.upserts);
+            const scratchUpsert = upserts.find((item) => item.summary.threadId === finalScratchId);
+            expect(scratchUpsert?.summary.projectLabel).toBe(SCRATCH_WORKSPACE_LABEL);
+            const memberUpsert = upserts.find((item) => item.summary.threadId === "local-member");
+            expect(memberUpsert?.summary.projectLabel).toBe(expectedLabelFor("local-member", grouped));
+            for (const upsert of upserts) {
+              expect(upsert.summary.projectLabel).toBe(expectedLabelFor(upsert.summary.threadId, grouped));
+            }
+
+            const finalGateway = await callCollection(reader, tuple("gateway", "summary"));
             for (const raw of finalGateway.items) {
               const entry = record(raw);
               const row = record(entry.get(2));
               const id = String(row.get(1));
               expect(row.get(20)).toBe(expectedLabelFor(id, grouped));
             }
-            const eventBatches = replies.filter((frame) => frame.frameType === Pwf3FrameType.EventStream.EVENT_BATCH);
-            for (const batchFrame of eventBatches) {
-              const batch = decodeValue(eventBatch(dashboardChange), eventFields(batchFrame));
-              for (const event of batch.events) {
-                for (const upsert of event.upserts) {
-                  if (upsert.summary.threadId.includes("scratch")) {
-                    expect(upsert.summary.projectLabel).toBe(SCRATCH_WORKSPACE_LABEL);
-                  }
-                }
-              }
-            }
           } finally {
             life.abort();
-            reads.closed(phone);
+            reads.closed(subscriber.session);
+            reads.closed(reader.session);
             reads.dispose();
+            vi.useRealTimers();
           }
         },
       ),
