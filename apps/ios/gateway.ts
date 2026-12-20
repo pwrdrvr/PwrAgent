@@ -116,6 +116,7 @@ export function dashboardBatch(host: Computer, window: GatewayWindow, batch: Fie
 export function gatewaySession(host: Computer, viewer: Viewer, port: {
   active(): boolean;
   retained(): GatewayWindow | undefined;
+  invalidate(): void;
   publish(view: GatewayWindow): void;
   fail(error: unknown): void;
 }) {
@@ -123,6 +124,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
   let generation = 0;
   let live = false;
   let reading = false;
+  let refreshRequested = false;
   let rebuilding = false;
   let depth = 1;
 
@@ -135,8 +137,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
         if (!active()) return;
         if (resuming && port.retained()?.epoch !== epoch) return rebuild();
         live = true;
-        port.publish(view!);
-        void repair();
+        advance();
       },
       batch(batch) {
         if (!active()) return;
@@ -146,35 +147,63 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
           // Rebuild from the head on a discontinuous or unresolvable batch.
           return rebuild();
         }
-        if (live) {
-          port.publish(view);
-          void repair();
-        }
+        advance();
       },
       reset(error) {
         if (!active()) return;
-        if (error.code === WireErrorCode.ERR_CURSOR_EXPIRED) rebuild();
+        if (error.code === WireErrorCode.ERR_SCOPE_DENIED) invalidate(error);
+        else if (error.code === WireErrorCode.ERR_CURSOR_EXPIRED) rebuild();
         else port.fail(error);
       },
     });
   }
 
+  function invalidate(error: ReadError) {
+    // A binding change can reach the stream or an outstanding continuation
+    // first. Fence the other response and never reuse the old projection.
+    port.invalidate();
+    view = undefined;
+    depth = 1;
+    if ((viewer.scopes & 3) !== 3 || rebuilding) return port.fail(error);
+    rebuild();
+  }
+
   function rebuild() {
     if (rebuilding) return port.fail(new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED));
     rebuilding = true;
-    void load();
+    generation++;
+    live = false;
+    if (reading) refreshRequested = true;
+    else void load();
   }
 
-  async function repair() {
-    if (!live || !view || reading) return;
-    // A head ACK is not a successful repair until the loaded range is
-    // restored. Otherwise repeated cursor expiry loops on the next page.
-    if (view.next && view.depth < depth) await load(view.next);
-    else rebuilding = false;
+  function advance() {
+    if (reading || !port.active()) return;
+    if (live && view) {
+      // Keep the committed range and its applied cursor intact until the
+      // replacement reaches the prior depth or the end of the collection.
+      if (!view.next || view.depth >= depth) {
+        rebuilding = false;
+        depth = view.depth;
+        port.publish(view);
+      } else if (!refreshRequested) {
+        void load(view.next);
+      }
+    }
+    if (refreshRequested) {
+      refreshRequested = false;
+      void load();
+    }
   }
 
   async function load(cursor?: string | Uint8Array) {
-    if (!port.active() || reading && (cursor || !live)) return;
+    if (!port.active()) return;
+    if (reading) {
+      // Coalesce refreshes during an append. A pending head already
+      // satisfies a manual refresh. Never compete with our own read.
+      if (!cursor && live) refreshRequested = true;
+      return;
+    }
     if (cursor && (!live || cursor !== view?.next)) return;
     if (!cursor) {
       generation++;
@@ -188,22 +217,19 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
       const page = await viewer.read("collection.read", tuple(1, tuple("gateway", "summary"), cursor, 50));
       if (!port.active() || current !== generation || prior && prior !== view) return;
       view = dashboardPage(host, page, prior);
-      if (!prior) {
-        reading = false;
-        follow(view);
-      } else {
-        depth = Math.max(depth, view.depth);
-        port.publish(view);
-      }
+      if (!prior) follow(view);
     } catch (error) {
-      if (current === generation && port.active()) {
-        if (prior && error instanceof ReadError && error.code === WireErrorCode.ERR_CURSOR_EXPIRED) {
-          if (prior === view) rebuild();
-        } else port.fail(error);
-      }
+      if (!port.active()) return;
+      if (error instanceof ReadError && (error.code === WireErrorCode.ERR_AUTH_FAILED
+        || error.code === WireErrorCode.ERR_PEER_REVOKED)) return port.fail(error);
+      if (current !== generation) return;
+      if (prior && error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED) invalidate(error);
+      else if (prior && error instanceof ReadError && error.code === WireErrorCode.ERR_CURSOR_EXPIRED) {
+        if (prior === view) rebuild();
+      } else port.fail(error);
     } finally {
-      if (generation === current) reading = false;
-      if (port.active()) void repair();
+      reading = false;
+      advance();
     }
   }
 

@@ -1000,6 +1000,183 @@ it("stages a replay until its target and drops a late page superseded by an upda
   expect(main.textContent).not.toContain("Stale");
 });
 
+function dashboardFixture() {
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const meta = tuple([tuple("local", "included"), tuple("remote", "included")], 90, "local");
+  const row = (id, title, time, owner = "local") => tuple(owner, tuple(id, undefined, undefined, title, undefined, 1, undefined, time)
+    .set(17, "codex").set(18, "recent").set(19, false));
+  const revision = seq => new Uint8Array(32).fill(seq);
+  const next = Uint8Array.of(1);
+  const snapshot = (seq, rows, more = false) => tuple(3, revision(seq), tuple(9, seq),
+    undefined, undefined, rows, more ? next : undefined).set(10, meta);
+  function change(seq, rows, more = false) {
+    const order = rows.map(item => tuple(item.get(1), "codex", item.get(2).get(1)));
+    const update = tuple(revision(seq), order, rows, meta, more ? next : undefined);
+    follow.mock.calls.at(-1)[1].batch(tuple(1, seq - 1, seq, [update], undefined, 9));
+  }
+  const more = () => Array.from(document.querySelectorAll("#main button")).find(b => b.textContent.includes("More threads")).click();
+  return { follow, row, snapshot, change, more };
+}
+
+it.each([true, false])("purges a refused view before rechecking gateway access once (allowed=%s)", async allowed => {
+  const { follow, row, snapshot } = dashboardFixture();
+  const replacement = Promise.withResolvers();
+  const page = vi.fn(() => replacement.promise).mockReturnValueOnce(snapshot(0, [row("a", "Remote", 1, "remote")]));
+  const { main, tick, opened } = await phone({ page, followDashboard: follow });
+  const refusal = new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+  expect(main.textContent).toContain("Remote");
+  follow.mock.calls[0][1].reset(refusal);
+  expect(main.querySelector(".thread")).toBeNull();
+  await tick();
+  expect(page).toHaveBeenCalledTimes(2);
+  if (allowed) replacement.resolve(snapshot(1, [row("b", "Local", 1)]).set(10, tuple([tuple("local", "included")], 90, "local")));
+  else replacement.reject(refusal);
+  await tick(31000);
+  expect(opened).toEqual([ownerId]);
+  expect(page).toHaveBeenCalledTimes(2);
+  expect(main.textContent.includes("Local")).toBe(allowed);
+  expect(main.textContent).not.toContain("Remote");
+  expect(follow).toHaveBeenCalledTimes(allowed ? 2 : 1);
+});
+
+it.each([true, false])("purges once if contributor loss races a page denial (reset first=%s)", async resetFirst => {
+  const { follow, row, snapshot, more } = dashboardFixture();
+  const late = Promise.withResolvers();
+  const page = vi.fn(() => snapshot(1, [row("b", "Replacement", 1)]))
+    .mockReturnValueOnce(snapshot(0, [row("a", "Old", 2, "remote")], true))
+    .mockReturnValueOnce(late.promise);
+  const { main, tick } = await phone({ page, followDashboard: follow });
+  const feed = follow.mock.calls[0][1];
+  more();
+  await tick();
+  const refusal = new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+  if (resetFirst) feed.reset(refusal);
+  expect(page).toHaveBeenCalledTimes(2);
+  late.reject(refusal);
+  await tick();
+  if (!resetFirst) feed.reset(refusal);
+  await tick();
+  expect(page).toHaveBeenCalledTimes(3);
+  expect(main.textContent).toContain("Replacement");
+  expect(main.textContent).not.toContain("Old");
+});
+
+it.each(["update", "resume", "expiry", "failure"])("keeps a complete applied range while repairing after %s", async cause => {
+  const { follow, row, snapshot, change, more } = dashboardFixture();
+  const old = row("a", "Original", 3), fresh = row("a", "Updated", 4), tail = row("b", "Anchor", 1);
+  const pending = Promise.withResolvers();
+  let repair = false;
+  const page = vi.fn((_, cursor) => cursor ? (repair ? pending.promise : snapshot(0, [tail]))
+    : repair ? snapshot(1, [fresh], true) : snapshot(0, [old], true));
+  const { main, tick, disconnect } = await phone({ page, followDashboard: follow });
+  more();
+  await tick();
+  repair = true;
+  if (cause === "resume") {
+    follow.mockImplementationOnce(() => {});
+    disconnect(ownerId);
+    await tick(3100);
+  }
+  const anchor = main.querySelectorAll(".thread")[1];
+  expect(anchor.textContent).toContain("Anchor");
+  if (cause === "expiry") follow.mock.calls[0][1].reset(new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED));
+  else change(1, [fresh], true);
+  if (cause === "resume") follow.mock.calls[1][1].ready();
+  await tick();
+  expect(main.querySelectorAll(".thread")[1]).toBe(anchor);
+  expect(main.textContent).toContain("Original");
+  if (cause === "failure") pending.reject(new Error("offline"));
+  else pending.resolve(snapshot(1, [tail]));
+  await tick();
+  expect(main.querySelectorAll(".thread")[1]).toBe(anchor);
+  expect(main.textContent).toContain(cause === "failure" ? "Original" : "Updated");
+  if (cause === "failure") {
+    await tick(3100);
+    expect(follow.mock.calls.at(-1)[0]).toEqual(tuple(9n, 0n));
+  }
+});
+
+it("keeps an open review on a later page mounted during a stalled repair", async () => {
+  const { follow, row, snapshot, change, more } = dashboardFixture();
+  const review = tuple("github.com", "org", "repo", 7, "Review on page two", "passing", "open");
+  const tail = row("0", "Tail", 1);
+  tail.get(2).set(21, [review]);
+  const pending = Promise.withResolvers();
+  let repair = false;
+  const { main, tick } = await phone({ followDashboard: follow, navigation: 4, reviews: [review],
+    page(result, cursor, _, key) {
+      if (key) return result.set(10, tuple(100));
+      if (cursor) return repair ? pending.promise : snapshot(0, [tail]);
+      return snapshot(0, [row("a", "Original", 2)], true);
+    } });
+  more();
+  await tick();
+  document.querySelector("#tabs button:nth-child(3)").click();
+  main.querySelector(".review").click();
+  await tick();
+  const detail = main.querySelector("h1");
+  expect(detail.textContent).toContain("Review on page two");
+  repair = true;
+  change(1, [row("a", "Updated", 3)], true);
+  await tick();
+  expect(main.querySelector("h1")).toBe(detail);
+  pending.resolve(snapshot(1, [tail]));
+  await tick();
+  expect(main.querySelector("h1")).toBe(detail);
+});
+
+it("keeps a verified review across unrelated revisions until the local baseline changes", async () => {
+  const { follow, row, snapshot, change } = dashboardFixture();
+  const pr = tuple("github.com", "org", "repo", 7, "Repair", "passing", "open");
+  const local = row("0", "Local", 3);
+  local.get(2).set(21, [pr]);
+  const { main, tick } = await phone({ navigation: 4, followDashboard: follow, page(result, _, id, review) {
+    if (!review) return snapshot(0, [local]);
+    result.get(6)[0].set(21, [new Map(pr).set(7, "merged")]);
+    return result.set(10, tuple(100));
+  } });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  main.querySelector(".review").click();
+  await tick();
+  document.getElementById("back").click();
+  expect(main.textContent).toContain("merged");
+  const remote = row("0", "Remote", 1, "remote");
+  remote.get(2).set(21, [new Map(pr).set(6, "failing")]);
+  change(1, [local, remote]);
+  expect(main.textContent).toContain("merged");
+  document.getElementById("refresh").click();
+  await tick();
+  expect(main.textContent).toContain("merged");
+  const newer = row("0", "Local", 4);
+  newer.get(2).set(21, [new Map(pr).set(6, "failing")]);
+  change(1, [newer]);
+  expect(main.textContent).not.toContain("merged");
+  expect(main.textContent).toContain("Last check unknown");
+});
+
+it("coalesces manual refreshes behind a pending continuation and restores the resulting depth", async () => {
+  const { follow, row, snapshot, more } = dashboardFixture();
+  const pending = Promise.withResolvers();
+  const log = [];
+  let active = 0, peak = 0;
+  const { main, tick } = await phone({ followDashboard: follow, async page(_, cursor) {
+    log.push(cursor);
+    peak = Math.max(peak, ++active);
+    if (log.length === 2) await pending.promise;
+    active--;
+    return cursor ? snapshot(0, [row("b", "Tail", 1)]) : snapshot(0, [row("a", "Head", 2)], true);
+  } });
+  more();
+  for (let i = 0; i < 5; i++) document.getElementById("refresh").click();
+  await tick();
+  expect(log).toEqual([0, 1]);
+  pending.resolve();
+  await tick();
+  expect(log).toEqual([0, 1, 0, 1]);
+  expect(peak).toBe(1);
+  expect(main.textContent).toContain("Tail");
+});
+
 it("bounds repair when a continuation keeps expiring after the replacement head", async () => {
   const meta = tuple([tuple("local", "included")], 90, "local");
   const head = tuple("local", tuple("first", undefined, undefined, "First", undefined, 1, undefined, 2)

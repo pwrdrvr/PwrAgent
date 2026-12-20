@@ -967,6 +967,17 @@ function reviewDetail(item: Work, pr: Review, state: Verification, observed: num
   return thread;
 }
 
+// Replaying the inventory that preceded a check cannot supersede it.
+// Only a changed local baseline invalidates the dated result.
+function reconcileReviews(owner: Owner, item: Work) {
+  if (item.remote || !owner.observations.size) return;
+  for (const link of item.reviews) {
+    const key = reviewKey(link);
+    const prior = owner.observations.get(key);
+    if (prior && prior.baseline !== reviewBaseline(link)) owner.observations.delete(key);
+  }
+}
+
 function armExpiry(owner: Owner, deadline: number | undefined, render: () => void) {
   clearTimeout(owner.expiry);
   if (deadline === undefined) return;
@@ -997,6 +1008,15 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
     owner.available = undefined;
     let stopped = false, dirty = false;
     let appending = false, refreshRequested = false;
+    function purgeProjection() {
+      clearTimeout(owner.expiry);
+      dashboard.purge(host);
+      owner.window = owner.next = undefined;
+      owner.items.clear();
+      owner.observations.clear();
+      owner.updated = owner.coverage = undefined;
+      owner.depth = 0;
+    }
     function offline(state: Owner["state"] = "Offline") {
       if (signal.aborted || stopped) return;
       stopped = true;
@@ -1005,16 +1025,10 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
       owner.viewer = owner.next = owner.pending = undefined;
       owner.busy = false;
       owner.issue = owner.load = owner.deny = undefined;
-      if (state === "Offline") armExpiry(owner, dashboard.detach(host), render);
-      else {
-        clearTimeout(owner.expiry);
-        dashboard.purge(host);
-        owner.window = undefined;
-        owner.items.clear();
-        owner.updated = owner.coverage = undefined;
-        owner.depth = 0;
-      }
-      owner.observations.clear();
+      if (state === "Offline") {
+        owner.observations.clear();
+        armExpiry(owner, dashboard.detach(host), render);
+      } else purgeProjection();
       owner.state = state;
       socket?.close();
       changedRoutes();
@@ -1105,15 +1119,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
         owner.depth = cursor ? owner.depth + 1 : depth;
         owner.issue = undefined;
         for (const item of incoming) {
-          // Replaying the inventory that preceded a check cannot supersede
-          // it. A changed live status invalidates the whole dated result.
-          if (owner.observations.size) {
-            for (const link of item.reviews) {
-              const key = reviewKey(link);
-              const prior = owner.observations.get(key);
-              if (prior && prior.baseline !== reviewBaseline(link)) owner.observations.delete(key);
-            }
-          }
+          reconcileReviews(owner, item);
           owner.items.set(route(host, item), item);
         }
         owner.next = next;
@@ -1192,6 +1198,11 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
         const session = gatewaySession(host, viewer, {
           active: () => !stopped && !signal.aborted && owner.viewer === viewer,
           retained: () => dashboard.range(host).window,
+          invalidate() {
+            purgeProjection();
+            owner.state = "Catching up";
+            render();
+          },
           fail: error => offline(accessDenied(error) ? "Access removed" : "Offline"),
           publish(view) {
             const name = safeName(view.name);
@@ -1200,7 +1211,9 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
               refreshNames();
               void saveLocal(host).catch(storageFailure);
             }
-            if (owner.window?.revision !== view.revision) owner.observations.clear();
+            if (owner.observations.size) {
+              for (const item of view.items.values()) reconcileReviews(owner, item);
+            }
             owner.window = view;
             owner.items = view.items;
             owner.depth = view.depth;

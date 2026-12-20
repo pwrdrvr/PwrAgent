@@ -113,10 +113,11 @@ export class DashboardStreams {
     if (this.aggregate.busy) return failure(E.ERR_OVERLOADED_BUSY);
     if (prior) this.drop(prior);
     if (this.views.size >= 8) {
-      // Prefer the earliest grace deadline. Keep insertion order for ties
-      // and for the fallback when all eight phones are still attached.
+      // Evict only detached views. Resetting a live subscriber here would
+      // make it rebuild immediately and displace the next subscriber.
       const oldest = [...this.views.values()].reduce((a, b) =>
         (b.expires ?? Infinity) < (a.expires ?? Infinity) ? b : a);
+      if (oldest.expires === undefined) return failure(E.ERR_OVERLOADED_BUSY);
       this.drop(oldest);
     }
     const view: View = { device, phone, request, binding, dirty: false, history: new DashboardHistory() };
