@@ -255,3 +255,49 @@ it("allows a failed result to be dismissed without asserting that nothing change
     busy={false} decide={decide} />);
   expect(screen.queryByText("No changes made.")).toBeNull();
 });
+
+const deliveryFailure = "Couldn’t post this result to the origin thread.";
+const uncertainDelivery = "This result may not have reached the origin thread. It wasn’t sent again, to avoid a duplicate.";
+const uncertainAgent = "A Setup Agent may have been created but wasn’t confirmed. No second one was started.";
+const checkBeforeRetry = uncertainAgent + " Check your threads before you retry.";
+
+it.each([
+  { status: "applied", flags: { deliveryUncertain: true }, rows: [uncertainDelivery] },
+  { status: "failed", flags: { bootstrapUncertain: true }, rows: [checkBeforeRetry] },
+  { status: "failed", flags: { deliveryFailed: true, deliveryUncertain: true, bootstrapUncertain: true },
+    rows: [deliveryFailure, checkBeforeRetry] },
+  { status: "denied", flags: { deliveryFailed: true, deliveryUncertain: true }, rows: [deliveryFailure] },
+  { status: "denied", flags: { bootstrapUncertain: true }, rows: [uncertainAgent] },
+  { status: "applying", flags: { deliveryUncertain: true, bootstrapUncertain: true },
+    rows: [uncertainDelivery, uncertainAgent] },
+] as const)("preserves $status and readback while showing $flags in order", ({ status, flags, rows }) => {
+  const item: SetupProposal = {
+    ...proposal, status,
+    outcome: { status: status === "applied" ? "applied" : "failed",
+      readback: [{ setting: "tracking", value: "observed" }], remaining: [] },
+  };
+  const decide = vi.fn();
+  const view = render(<SetupProposalCard proposal={item} busy={false} decide={decide} />);
+  const article = screen.getByRole("article");
+  const header = article.querySelector("header")!.outerHTML;
+  const footer = article.querySelector("footer")!.outerHTML;
+  const readback = screen.getByLabelText("Actual settings").textContent;
+  view.rerender(<SetupProposalCard proposal={{ ...item, ...flags }} busy={false} decide={decide} />);
+  expect(article).toHaveAttribute("data-status", status);
+  expect(article.querySelector("header")!.outerHTML).toBe(header);
+  expect(article.querySelector("footer")!.outerHTML).toBe(footer);
+  expect(screen.getByLabelText("Actual settings").textContent).toBe(readback);
+  const warnings = article.querySelectorAll(".persona-body > .persona-warning-row");
+  expect(Array.from(warnings, (row) => row.textContent)).toEqual(rows);
+  expect(warnings[rows.length - 1].nextElementSibling).toBe(screen.getByText(/^Who applies it/));
+  if ("bootstrapUncertain" in flags) {
+    expect(screen.getByText("Who applies it · New Setup Agent (not confirmed)")).toBeVisible();
+  }
+});
+
+it("keeps a confirmed Agent identity ahead of an uncertain bootstrap flag", () => {
+  const agent = { ...proposal.origin, name: "Known agent" };
+  render(<SetupProposalCard proposal={{ ...proposal, agent, bootstrapUncertain: true }} busy={false} />);
+  expect(screen.getByText("Who applies it · Known agent · Existing Agent")).toBeVisible();
+  expect(screen.queryByText(/A Setup Agent may have been created/)).toBeNull();
+});

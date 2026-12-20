@@ -31,6 +31,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
   const expired = expiresAt <= Date.now();
   const status = expired && (proposal.status === "pending" || proposal.status === "blocked")
     ? "expired" : proposal.status;
+  const unconfirmedAgent = !agent && proposal.bootstrapUncertain;
   const pending = status === "pending" || status === "blocked";
   const projectPath = plan.projectKey.replace(/^directory:/, "");
   const projectName = projectPath.split(/[\\/]/).filter(Boolean).at(-1) ?? projectPath;
@@ -130,8 +131,19 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
           {[proposal.reason, !proposal.dismissedFrom && !readback.length && "No changes made."].filter(Boolean).join(" · ")}
         </div>}
         {status === "stale" && <div>Settings changed since this was proposed.</div>}
-        {proposal.deliveryFailed && <PersonaWarning>Couldn’t post this result to the origin thread.</PersonaWarning>}
+        {proposal.deliveryFailed
+          ? <PersonaWarning>Couldn’t post this result to the origin thread.</PersonaWarning>
+          : proposal.deliveryUncertain && (
+            <PersonaWarning>This result may not have reached the origin thread. It wasn’t sent again, to avoid a duplicate.</PersonaWarning>
+          )}
+        {unconfirmedAgent && (
+          <PersonaWarning>
+            A Setup Agent may have been created but wasn’t confirmed. No second one was started.
+            {status === "failed" && " Check your threads before you retry."}
+          </PersonaWarning>
+        )}
         <div>Who applies it · {agent ? agent.name + " · Existing Agent"
+          : unconfirmedAgent ? "New Setup Agent (not confirmed)"
           : status === "failed" || proposal.dismissedFrom || status === "applying" ? "New Setup Agent"
           : status === "denied" || status === "expired" ? "New Setup Agent (not created)"
             : "New Setup Agent (created if you approve)"}</div>
