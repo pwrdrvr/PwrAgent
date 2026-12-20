@@ -42,6 +42,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
     blocked.set(grant, reasons.add(reason));
   }
   const grants = plan.requiredGrants.filter((grant) => !blocked.has(grant) && !excluded.includes(grant));
+  const fullyBlocked = status === "blocked" && !plan.requiredGrants.some((grant) => !blocked.has(grant));
   const canApprove = pending && !expired && !busy && (grants.length > 0 || !plan.requiredGrants.length);
   function approve() {
     if (canApprove && Date.now() < expiresAt) decide?.({ id, version, action: "approve", grants });
@@ -104,12 +105,15 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
         {status === "failed" && <PersonaWarning>Couldn’t apply: {failureMessage}</PersonaWarning>}
         {proposal.selfApprovalRefused && pending && <PersonaWarning>{SELF_APPROVAL_WARNING}</PersonaWarning>}
         {decide && <div className="persona-row">
-          {(status === "stale" || status === "expired") &&
+          {(status === "stale" || status === "expired" || fullyBlocked) &&
             <button className="button button--primary" disabled={busy}
               onClick={() => decide({ id, version, action: "refresh" })}>Refresh proposal</button>}
           {status === "stale" && <button className="button button--secondary" disabled={busy} onClick={deny}>Deny</button>}
           {pending && <>
-            <button className="button button--primary" disabled={!canApprove} onClick={approve}>Approve</button>
+            {!fullyBlocked && <button className="button button--primary" disabled={!canApprove} onClick={approve}>Approve</button>}
+            {status === "blocked" && !fullyBlocked &&
+              <button className="button button--secondary" disabled={busy}
+                onClick={() => decide({ id, version, action: "refresh" })}>Refresh proposal</button>}
             <button className="button button--secondary" aria-expanded={expanded} aria-pressed={expanded}
               onClick={() => setExpanded(!expanded)}>Review each</button>
             <button className="button button--secondary" disabled={busy} onClick={deny}>Deny</button>

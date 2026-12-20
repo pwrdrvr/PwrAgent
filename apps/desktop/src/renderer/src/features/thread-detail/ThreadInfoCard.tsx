@@ -252,7 +252,8 @@ export function ThreadInfoCard(props: {
         <div className="pr-status-card__section">
           <span className="pr-status-card__section-title">Agent</span>
           {(!link.instanceId || threadLinkNamesThisMachine(link, localInstanceId)) && !readRendererFederationTarget() && (
-            <ThreadGrants key={JSON.stringify([link.backend, link.threadId])} backend={link.backend} threadId={link.threadId} />
+            <ThreadGrants key={JSON.stringify([link.backend, link.threadId])} backend={link.backend} threadId={link.threadId}
+              executionMode={facts?.executionMode} />
           )}
           <div className="pr-status-card__row">
             <span className="pr-status-card__row-label">Provider</span>

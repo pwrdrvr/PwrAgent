@@ -218,7 +218,7 @@ it("maps remaining grants to failed settings and keeps unapproved gaps out of th
   expect(screen.getByText("openPrAuthority, publish · Denied by policy")).toBeVisible();
 });
 
-it("shows project and machine scope and only offers refresh after expiry", () => {
+it("keeps refresh secondary for partly blocked cards and primary after expiry", () => {
   const item: SetupProposal = { ...proposal, selfApprovalRefused: true, status: "blocked",
     plan: { ...proposal.plan, projectKey: "directory:/work/Editor", instanceLabel: "Office" } };
   const view = render(<SetupProposalCard proposal={item} busy={false} decide={vi.fn()} />);
@@ -229,7 +229,10 @@ it("shows project and machine scope and only offers refresh after expiry", () =>
   expect(screen.getByText("Not included")).toBeVisible();
   expect(screen.getByText("You’re raising")).toBeVisible();
   expect(screen.getByLabelText("Reason for denial")).toHaveAttribute("placeholder", "Reason (optional)");
-  expect(screen.queryByText("Refresh proposal")).toBeNull();
+  expect(screen.getAllByRole("button").map((button) => button.textContent))
+    .toEqual(["Approve", "Refresh proposal", "Review each", "Deny"]);
+  expect(screen.getByText("Approve")).toHaveClass("button--primary");
+  expect(screen.getByText("Refresh proposal")).toHaveClass("button--secondary");
   view.rerender(<SetupProposalCard proposal={{ ...item, status: "expired" }} busy={false} decide={vi.fn()} />);
   expect(screen.queryByText(/Only you can approve/)).toBeNull();
   expect(screen.getByText("Refresh proposal")).toHaveClass("button--primary");
@@ -300,4 +303,36 @@ it("keeps a confirmed Agent identity ahead of an uncertain bootstrap flag", () =
   render(<SetupProposalCard proposal={{ ...proposal, agent, bootstrapUncertain: true }} busy={false} />);
   expect(screen.getByText("Who applies it · Known agent · Existing Agent")).toBeVisible();
   expect(screen.queryByText(/A Setup Agent may have been created/)).toBeNull();
+});
+
+it("can request a fresh version even when no grant is currently eligible", () => {
+  const decide = vi.fn();
+  const blocked: SetupProposal = {
+    ...proposal, status: "blocked",
+    plan: { ...proposal.plan, requiredGrants: ["route_jev"],
+      changes: proposal.plan.changes.filter((item) => item.grant === "route_jev") },
+  };
+  const view = render(<SetupProposalCard proposal={blocked} busy={false} decide={decide} />);
+  expect(screen.getAllByRole("button").map((button) => button.textContent))
+    .toEqual(["Refresh proposal", "Review each", "Deny"]);
+  expect(screen.getByText("Refresh proposal")).toHaveClass("button--primary");
+  fireEvent.click(screen.getByRole("button", { name: "Refresh proposal" }));
+  expect(decide).toHaveBeenCalledExactlyOnceWith({ id: blocked.id, version: blocked.version, action: "refresh" });
+  view.rerender(<SetupProposalCard proposal={blocked} busy decide={decide} />);
+  expect(screen.getByText("Refresh proposal")).toBeDisabled();
+  view.rerender(<SetupProposalCard proposal={{ ...blocked, version: 4 }} busy={false} decide={decide} />);
+  expect(screen.getByText("v4")).toBeVisible();
+  expect(screen.getByRole("status")).toHaveTextContent("Missing prerequisite");
+  expect(screen.getByText("Refresh proposal")).toBeEnabled();
+});
+
+it("keeps the accepted worker identity distinct from grants when approval expires", () => {
+  const item: SetupProposal = {
+    ...proposal, status: "expired", approvedGrants: [], agent: { ...proposal.origin, name: "Late worker" },
+  };
+  render(<SetupProposalCard proposal={item} busy={false} decide={vi.fn()} />);
+  expect(screen.getByRole("status")).toHaveTextContent("Expired");
+  expect(screen.getByText("Who applies it · Late worker · Existing Agent")).toBeVisible();
+  expect(screen.queryByText(/not created/)).toBeNull();
+  expect(screen.queryByText("Approve")).toBeNull();
 });
