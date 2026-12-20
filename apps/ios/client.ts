@@ -1433,12 +1433,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (signal.aborted || revision !== version) return;
       const rows = transcriptItems(page.get(1));
       if (header) title.textContent = thread.title = String(header.get(4) || "Untitled thread");
+      const messages = new Map<string, HTMLElement>();
       const incoming = rows.map(item => {
         const row = fields(item);
         const role = String(row.get(2));
         const node = element("article", "", role === "user" ? "user" : "");
         node.append(element("small", connectAuthor(role, row.get(4))), document.createTextNode(String(row.get(3))));
         node.dataset.key = String(row.get(1));
+        if (role === "assistant") messages.set(node.dataset.key, node);
         return node;
       });
       // A cursor extends the current view. Never detach or walk all the
@@ -1455,6 +1457,25 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
       content.prepend(pageNodes);
       if (!displayed.size) content.append(element("p", "No messages yet."));
+      if (!cursor && !dirty) session.followText(page, (id, text, fresh) => {
+        if (signal.aborted || session !== viewer || selected !== thread || stale || denied) return false;
+        const bottom = content.scrollHeight - content.scrollTop - content.clientHeight < 70;
+        let node = messages.get(id);
+        if (fresh) {
+          if (displayed.has(id)) return false;
+          if (!displayed.size) content.querySelector("p")?.remove();
+          node = element("article", "");
+          node.append(element("small", connectAuthor("assistant", "message")));
+          node.dataset.key = id;
+          messages.set(id, node);
+          displayed.add(id);
+          content.append(node);
+        }
+        if (!node) return false;
+        node.append(text);
+        if (bottom) content.scrollTop = content.scrollHeight;
+        return true;
+      });
       const next = page.get(2) as Cursor | undefined;
       if (next) {
         more = button("Earlier messages", () => void load(next));

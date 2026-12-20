@@ -1,6 +1,6 @@
 import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import type { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
-import type { FederationProtocolEngine, TurnEngine } from "../federation/federation-coordinator";
+import { FederationCoordinator, type FederationProtocolEngine, type TurnEngine } from "../federation/federation-coordinator";
 import { getDesktopNavigationQueryStore } from "./navigation-query-store";
 import { isExplicitSettledPrRequest, navigationPullRequestProjection } from "./navigation-query-source";
 import { createOwnerCapabilitiesHost, OwnerNavigationService, type SidebarContext, type SidebarSource, type OwnerCapabilitiesHost } from "@pwragent/owner-core/owner-capabilities";
@@ -24,7 +24,7 @@ export function localSidebarContext(owner: string, signal?: AbortSignal, deadlin
   return { owner, principal: owner, route: [owner], signal, deadlineAt, current: () => ({ navigation: true, git: true }) };
 }
 
-type Registry = Pick<DesktopBackendRegistry, "renameThread">;
+type Registry = Pick<DesktopBackendRegistry, "renameThread"> & Partial<Pick<DesktopBackendRegistry, "onEvent">>;
 const hosts = new WeakMap<Registry, OwnerCapabilitiesHost>();
 
 // Desktop and headless share a registry lifetime. Do not start federation or
@@ -36,6 +36,13 @@ export function ownerCapabilities(registry: Registry): OwnerCapabilitiesHost {
     hosts.set(registry, host);
   }
   return host;
+}
+
+export function subscribeLocalTranscript(registry: Registry, deliver: Parameters<typeof FederationCoordinator.subscribeTranscript>[1]["deliver"]) {
+  return FederationCoordinator.subscribeTranscript(ownerCapabilities(registry).transcripts, {
+    interested: () => true,
+    deliver,
+  });
 }
 
 export function localEngine(owner: string, host: OwnerCapabilitiesHost, source?: SidebarSource, ports?: {

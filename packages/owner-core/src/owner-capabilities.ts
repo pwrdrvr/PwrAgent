@@ -1,3 +1,4 @@
+import { OwnerTranscripts, type TranscriptSource } from "./owner-transcripts";
 import type { NavigationQueueProjection, ThreadQueuedTurnSummary, NavigationQueryPage, NavigationQueryRequest, NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import { projectNavigationQuery, type NavigationQueryIndex, type NavigationQueryMaterialization } from "./navigation-query-projection";
 import type { RenameThreadRequest, RenameThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
@@ -263,6 +264,7 @@ export class OwnerTurns {
 }
 
 export interface OwnerCapabilitiesHost {
+  readonly transcripts: OwnerTranscripts;
   readonly turns: OwnerTurns;
   readonly navigation: OwnerNavigationService;
   readonly threads: OwnerThreadService;
@@ -270,7 +272,7 @@ export interface OwnerCapabilitiesHost {
 
 export function createOwnerCapabilitiesHost(port: {
   renameThread(request: RenameThread): Promise<RenameThreadResponse>;
-}, navigation: OwnerNavigationService): OwnerCapabilitiesHost {
+} & Partial<TranscriptSource>, navigation: OwnerNavigationService): OwnerCapabilitiesHost {
   function authorizeRename(context: OwnerOperationContext, target: Thread) {
     context.signal?.throwIfAborted();
     if (context.deadlineAt !== undefined && context.deadlineAt <= Date.now()) {
@@ -286,6 +288,7 @@ export function createOwnerCapabilitiesHost(port: {
 
   return {
     navigation,
+    transcripts: new OwnerTranscripts(port.onEvent ? { onEvent: listener => port.onEvent!(listener) } : undefined),
     turns: new OwnerTurns(),
     threads: {
       authorizeRename,

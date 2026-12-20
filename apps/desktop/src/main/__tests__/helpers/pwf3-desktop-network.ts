@@ -156,6 +156,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       const name = createHash("sha256").update(JSON.stringify([thread.backend, thread.threadId])).digest("hex");
       writeFileSync(join(root, local, name), "viewer");
     }
+    const connections = new Map<string, Parameters<Host["connected"]>[0]>();
     const receiveEnvelope = vi.fn((_envelope: FederationProtocolEnvelope): void => legacy());
     const inheritedOrigin = vi.fn((_actor: string, _via: string): string | undefined => undefined);
     const engine = bindDesktopEngine(policy, carrier, {
@@ -163,12 +164,12 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       full: () => true, capabilities: () => caps, permissions: () => permissions,
       routing: { local, next: peer => routes.get(peer), revoked: () => false,
         source: (peer, via) => routes.get(peer) === via ? sourceCapabilities.get(peer) ?? caps : undefined },
-      callbacks: () => ({ onEnvelope: receiveEnvelope }), connected() {}, disconnected() {},
+      callbacks: () => ({ onEnvelope: receiveEnvelope }), connected(connection) { connections.set(connection.peerId, connection); }, disconnected() {},
       todos: async () => [], dependencies: async () => [],
       services: () => services, pty: () => pty, output: vi.fn(),
     });
     close.push(() => engine.dispose());
-    return { identity, pem, engine, inheritedOrigin, receiveEnvelope, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, sourceCapabilities, permissions, listeners, caps, entries, turnViewers, turnStore, reads };
+    return { identity, pem, engine, inheritedOrigin, connections, receiveEnvelope, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, sourceCapabilities, permissions, listeners, caps, entries, turnViewers, turnStore, reads };
   }
 
   type Node = ReturnType<typeof node>;

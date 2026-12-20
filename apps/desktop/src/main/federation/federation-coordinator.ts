@@ -1,3 +1,4 @@
+import type { OwnerTranscripts, TranscriptSink } from "@pwragent/owner-core/owner-transcripts";
 import { isRemoteFederationTarget, type FederationRemoteTarget, type FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { NavigationQueueProjection, NavigationQueueProjectionRequest, FederationNavigationPageRequest, FederationNavigationPageResult, NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
@@ -28,6 +29,12 @@ export interface FederationProtocolEngine {
 // Selection ends before execution. A refusal or failure from the selected
 // engine cannot trigger another attempt via a different protocol.
 export class FederationCoordinator {
+  // Inbound streams bind once per engine, not once per viewer. Each
+  // adapter indexes its authenticated interests and owns wire translation.
+  static subscribeTranscript(host: OwnerTranscripts, engine: TranscriptSink) {
+    return host.subscribe(engine);
+  }
+
   static select(target: FederationTarget | undefined, ports: {
     local(): FederationProtocolEngine;
     remote(target: FederationRemoteTarget): { protocolEngine(): FederationProtocolEngine };

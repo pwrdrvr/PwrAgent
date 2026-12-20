@@ -104,8 +104,9 @@ export class NativeSubscriptionClient<S, T> {
         // Only transport failures preserve continuity. Retry an invalid
         // request once, replenishing that allowance only on real progress.
         this.invalid = reason !== E.ERR_PEER_DISCONNECTED && reason !== E.ERR_PEER_OFFLINE;
-        if (reason === E.ERR_CURSOR_EXPIRED || (reason === E.ERR_INVALID_REQUEST && !recoveringInvalid)) {
-          void this.open(session, recoveringInvalid || reason === E.ERR_INVALID_REQUEST);
+        const missingLog = topic === "thread" && reason === E.ERR_RESOURCE_NOT_FOUND;
+        if (reason === E.ERR_CURSOR_EXPIRED || ((reason === E.ERR_INVALID_REQUEST || missingLog) && !recoveringInvalid)) {
+          void this.open(session, recoveringInvalid || reason === E.ERR_INVALID_REQUEST || missingLog);
         } else {
           this.suspend();
           this.view.failed(reason);

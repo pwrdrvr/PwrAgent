@@ -66,6 +66,7 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
     }
     return "";
   } } } };
+  let append;
   openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline, grantReduced) => {
     opens++;
     failures.set(_host.id, offline);
@@ -75,7 +76,7 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
       grantReduced(scopes, offline);
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
-    return active = { navigation, offers, openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === "office" ? 3 : 7, read: async (method, args) => {
+    return active = { followText(_page, apply) { append = apply; }, navigation, offers, openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === "office" ? 3 : 7, read: async (method, args) => {
       const exact = method === "collection.read" && args.get(2).get(1) === "exact";
       const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
       calls.push([_host.id, method, target.get(1), target.get(2)]);
@@ -90,7 +91,7 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
       const list = method === "collection.read";
       const rows = Array.from({ length: multiple ? 1 : width }, (_, i) => {
         const id = String((list ? cursor : -cursor) * (width - 1) + i);
-        if (!list) return tuple(id, "assistant", id);
+        if (!list) return tuple(id, "assistant", id, "message", 0);
         const row = tuple(id, undefined, undefined, "Thread " + id);
         if (updated) row.set(8, updated);
         row.set(17, "codex");
@@ -115,7 +116,7 @@ async function phone({ device = "AA", extra = [], label = "Owner", navigation = 
   await tick();
   const main = document.getElementById("main");
   await tick();
-  return { main, tick, reads, calls, opened, downgrade: scopes => downgrade(scopes), disconnect: id => failures.get(id)(), invalidate: (id = "owner") => changes.get(id)(), opens: () => opens };
+  return { main, tick, reads, calls, append: (...args) => append(...args), opened, downgrade: scopes => downgrade(scopes), disconnect: id => failures.get(id)(), invalidate: (id = "owner") => changes.get(id)(), opens: () => opens };
 }
 
 it.each([1, 2, 4])("uses one gateway socket for %i independently paired owners with colliding IDs", async count => {
@@ -1049,4 +1050,18 @@ it("refreshes age in place without a network read and stops the clock on exit", 
   row.click();
   await tick(120000);
   expect(row.textContent).toContain("2m");
+});
+
+it("appends a live answer without reloading history or replacing its existing nodes", async () => {
+  const { main, tick, reads, append } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  const previous = main.querySelector("article");
+  const count = reads.length;
+  expect(append("new", "λ", true)).toBe(true);
+  expect(append("new", "😀", false)).toBe(true);
+  await tick(1000);
+  expect(main.querySelector("article")).toBe(previous);
+  expect(main.lastElementChild.textContent).toContain("λ😀");
+  expect(reads).toHaveLength(count);
 });

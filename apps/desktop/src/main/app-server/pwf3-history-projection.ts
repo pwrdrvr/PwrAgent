@@ -26,10 +26,11 @@ export interface HistorySnapshot {
   readonly snapshotId: string;
   readonly snapshot: ReplayCursor;
   readonly length: number;
+  readonly previousCursor?: string;
   indexOf(turnId: string): number;
   at(index: number): { turnId: string; items: IndexedSegments };
 }
-export type CaptureHistory = (thread: ThreadKey, signal: AbortSignal) => Promise<HistorySnapshot | undefined>;
+export type CaptureHistory = (thread: ThreadKey, signal: AbortSignal, latestLimit?: number) => Promise<HistorySnapshot | undefined>;
 
 // Normalize once when indexing a turn. Offsets within text are UTF-8 bytes.
 // Replayed segments retain the first occurrence of each (turn, item, offset).
@@ -80,6 +81,7 @@ interface Position {
 }
 
 interface Gap extends Position {
+  latestLimit?: number;
   turnId: string;
   start: number;
   end: number;
@@ -117,7 +119,8 @@ export class HistoryProjection {
     const gap = gapCursor && this.gaps.get(Buffer.from(gapCursor).toString("hex"));
     if (gapCursor && (!gap || gap.thread.threadId !== thread.threadId || gap.thread.backend !== thread.backend
       || gap.expires <= this.now())) return failure(E.ERR_CURSOR_EXPIRED);
-    const view = await this.capture(thread, signal);
+    const latestLimit = gap ? gap.latestLimit : beforeTurnId === undefined ? limit : undefined;
+    const view = await this.capture(thread, signal, latestLimit);
     if (signal.aborted) return failure(E.ERR_CANCELLED);
     if (!view) return failure(gap ? E.ERR_CURSOR_EXPIRED : E.ERR_RESOURCE_NOT_FOUND);
     const snapshot = { ...view.snapshot };
@@ -171,7 +174,7 @@ export class HistoryProjection {
         const token = randomBytes(24);
         if (this.gaps.size >= 256) this.gaps.delete(this.gaps.keys().next().value!);
         this.gaps.set(token.toString("hex"), {
-          thread: { ...thread }, turnId, index, snapshotId: view.snapshotId, snapshot: { ...snapshot },
+          latestLimit, thread: { ...thread }, turnId, index, snapshotId: view.snapshotId, snapshot: { ...snapshot },
           start: left, end: right, expires: this.now() + 300_000,
         });
         window.gapCursor = token;
@@ -180,7 +183,7 @@ export class HistoryProjection {
       if (gap) break;
     }
     window.turns.reverse();
-    if (!gap && index > 0) {
+    if (!gap && (index > 0 || view.previousCursor)) {
       const anchor = window.turns[0]!.turnId;
       window.earlierTurnId = anchor;
       this.anchors.delete(anchor);

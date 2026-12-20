@@ -1,3 +1,4 @@
+import type { TranscriptSink } from "@pwragent/owner-core/owner-transcripts";
 import { randomUUID } from "node:crypto";
 import type { RenameThread } from "@pwragent/owner-core/owner-capabilities";
 import type { Dispatch, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
@@ -10,6 +11,17 @@ import type { FederationProtocolEngine, TurnEngine } from "./federation-coordina
 type RenameCommand = Omit<Extract<Dispatch, { tag: "thread.rename" }>, "owner" | "payloadHash">;
 
 export class Pwf3Engine implements FederationProtocolEngine {
+  static transcript(watched: (backend: string, threadId: string) => boolean, deliver: TranscriptSink["deliver"]): TranscriptSink {
+    return {
+      interested(event) {
+        const { params } = event.notification;
+        return !event.federationLocalOnly && !event.federationTarget && "threadId" in params
+          && typeof params.threadId === "string" && watched(event.backend, params.threadId);
+      },
+      deliver,
+    };
+  }
+
   constructor(private readonly client: { dispatch?(command: RenameCommand): Promise<Receipt>; peer?: string; navigation?: Reader },
     private readonly defaultPageSize = 50, private readonly turnPort?: TurnEngine) {}
 

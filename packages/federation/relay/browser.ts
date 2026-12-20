@@ -122,7 +122,10 @@ function displayHost(host: Machine) {
   let retry: ReturnType<typeof setTimeout>;
   let renewal: ReturnType<typeof setTimeout>;
   let stale: ReturnType<typeof setTimeout>;
+  let recovery: ReturnType<typeof setTimeout> | undefined;
+  let latest = false;
   signal.addEventListener("abort", () => {
+    clearTimeout(recovery);
     clearTimeout(retry);
     clearTimeout(renewal);
     clearTimeout(stale);
@@ -130,6 +133,9 @@ function displayHost(host: Machine) {
 
   async function load(next?: Uint8Array | string) {
     if (!viewer || signal.aborted) return;
+    clearTimeout(recovery);
+    recovery = undefined;
+    latest = !next;
     if (!next) reset(selected?.title ?? host.label);
     const generation = ++display;
     const thread = selected;
@@ -146,13 +152,16 @@ function displayHost(host: Machine) {
       check(Array.isArray(rows));
       if (thread && header) title.textContent = thread.title = String(header.get(4) || "Untitled thread");
       const fragment = new DocumentFragment();
+      const messages = new Map<string, HTMLElement>();
       for (const item of rows) {
         const row = fields(item);
         if (thread) {
           const role = String(row.get(2));
           const article = element("article");
           if (role === "user") article.className = "user";
-          article.append(element("strong", connectAuthor(role, row.get(4))), element("p", String(row.get(3))));
+          const text = element("p", String(row.get(3)));
+          if (role === "assistant") messages.set(String(row.get(1)), text);
+          article.append(element("strong", connectAuthor(role, row.get(4))), text);
           fragment.append(article);
         } else {
           const id = row.get(1), backend = row.get(17);
@@ -171,6 +180,21 @@ function displayHost(host: Machine) {
       if (thread) content.prepend(fragment);
       else content.append(fragment);
       if (!content.childElementCount) content.append(element("p", thread ? "No messages yet." : "No local threads."));
+      if (thread && !next) viewer.followText(page, (id, text, fresh) => {
+        if (selected !== thread || signal.aborted) return false;
+        let target = messages.get(id);
+        if (fresh) {
+          if (!rows.length && !messages.size) content.replaceChildren();
+          const article = element("article");
+          target = element("p");
+          messages.set(id, target);
+          article.append(element("strong", connectAuthor("assistant", "message")), target);
+          content.append(article);
+        }
+        if (!target) return false;
+        target.append(text);
+        return true;
+      });
       const cursor = page.get(thread ? 2 : 7);
       more.hidden = !cursor;
       more.disabled = false;
@@ -204,7 +228,14 @@ function displayHost(host: Machine) {
     if (signal.aborted) return;
     status.textContent = "Connecting to " + host.label + "…";
     try {
-      viewer = await openViewer(host, pair, signal, () => { update.hidden = false; }, offline,
+      viewer = await openViewer(host, pair, signal, refreshThread => {
+        update.hidden = false;
+        // Reinstall an invalidated live page. Leave older history in place
+        // while the reader is paging back, and bound repeated reset traffic.
+        if (refreshThread && selected && latest && !recovery) {
+          recovery = setTimeout(() => { void load(); }, 400);
+        }
+      }, offline,
         (_scopes, close) => close());
       attempts = 0;
       await load();

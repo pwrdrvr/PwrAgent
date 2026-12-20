@@ -1,3 +1,4 @@
+import { subscribeLocalTranscript } from "./app-server/owner-capabilities";
 import { embeddingAgentTool } from "./agent-tools/pwragent-embeddings-tool";
 import { createOwnerEmbeddingRuntime } from "./embeddings/embedding-runtime";
 import { installManagedEmbeddingArtifacts, readManagedEmbeddingArtifacts } from "./embeddings/managed-embedding-artifacts";
@@ -3438,9 +3439,7 @@ export function wireOwnerRendererEvents(): void {
   getDesktopFederationRuntime().setEnvironmentSetupProgressPublisher(
     (event) => host.renderer.environmentSetupProgress(event),
   );
-  unsubscribeRegistryEvents = registry.onEvent((event) => {
-    host.renderer.agentEvent(event);
-  });
+  unsubscribeRegistryEvents = subscribeLocalTranscript(registry, (event, flushed) => host.renderer.agentEvent(event, flushed));
 
 }
 

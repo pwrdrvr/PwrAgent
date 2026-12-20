@@ -2,7 +2,7 @@ import {
   PWF3_MAGIC, PWF3_PRE_AUTH_BYTES, PWF3_REKEY_RECORDS, Pwf3CoreFeature, Pwf3FrameType, Pwf3PeerRole, WireErrorCode,
   type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
-import { reset, sessionRole, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem } from "@pwragent/shared/contracts/pwf3-registry";
+import { replayCursor, replayDecision, reset, sessionRole, type ReplayCursor, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { assemble, packetValue, unpackPacket, writeRecord, type Offer, type Packet } from "../src/pwf3-transport/connect-channel";
@@ -110,14 +110,21 @@ export function transcriptItems(turns: DetCbor | undefined) {
   for (const turn of turns) {
     const items = fields(turn).get(2);
     check(Array.isArray(items));
+    let previous: Fields | undefined;
+    let end = 0;
     for (const value of items) {
       const item = fields(value);
       const text = item.get(3);
-      check(typeof text === "string");
-      const previous = result.at(-1);
-      if (previous && previous.get(1) === item.get(1) && item.get(5) === String(previous.get(3)).length) {
+      const offset = item.get(5);
+      check(typeof text === "string" && typeof offset === "number");
+      if (previous && previous.get(1) === item.get(1) && previous.get(2) === item.get(2)
+        && previous.get(4) === item.get(4) && offset === end) {
         previous.set(3, String(previous.get(3)) + text);
-      } else result.push(new Map(item));
+      } else {
+        previous = new Map(item);
+        result.push(previous);
+      }
+      end = offset + encoder.encode(text).length;
     }
   }
   return result;
@@ -275,7 +282,7 @@ function browserSocket(hostname: string) {
 // The viewer subscribes to one invalidation feed and has at most eight
 // bounded reads in flight. Serialize WebCrypto so counters cannot race.
 export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdentity, signal: AbortSignal,
-  changed: () => void, disconnected: () => void, grantReduced?: (scopes: number, close: () => void) => void) {
+  changed: (refreshThread?: boolean) => void, disconnected: () => void, grantReduced?: (scopes: number, close: () => void) => void) {
   check(host.protocol === 3 && host.provisioned && hostId.test(host.id) && connectKey.test(host.key)
     && ("sign" in pair || host.hostname.startsWith("pwa-" + host.id + "."))
     && /^[a-z0-9.-]+$/.test(host.hostname));
@@ -285,6 +292,10 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   let subscription = 0;
   let feed: Fields | undefined;
   let acknowledged = false;
+  let applied: ReplayCursor | undefined;
+  let generation = 0;
+  let currentPage: Fields | undefined;
+  let appendText: ((batch: Fields) => boolean) | undefined;
   let established = false;
   let stopped = false;
   let keys: Awaited<ReturnType<typeof handshake.accept>> | undefined;
@@ -302,6 +313,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   function close() {
     if (stopped) return;
     stopped = true;
+    currentPage = appendText = feed = undefined;
     keys = undefined;
     signal.removeEventListener("abort", close);
     clearTimeout(timer);
@@ -438,17 +450,31 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         const method = feed.get(2) === "thread" ? "thread.subscribe" : "events.subscribe";
         if (type === 5) {
           const { reasonCode } = decodeValue(reset, body);
-          check(reasonCode === WireErrorCode.ERR_CURSOR_EXPIRED);
-          feed = undefined;
-          changed();
+          check(reasonCode === WireErrorCode.ERR_CURSOR_EXPIRED
+            || (method === "thread.subscribe" && reasonCode === WireErrorCode.ERR_RESOURCE_NOT_FOUND));
+          currentPage = appendText = feed = undefined;
+          changed(method === "thread.subscribe");
         } else if (type === 3) {
           check(!acknowledged);
           validatePwf3Response(method, feed, body);
           acknowledged = true;
         } else {
           check(acknowledged && type === 1);
-          validatePwf3StreamItem(method, feed, body, Pwf3CoreFeature.CORE_NATIVE, keys.navigation);
-          changed();
+          const batch = validatePwf3StreamItem(method, feed, body, Pwf3CoreFeature.CORE_NATIVE, keys.navigation) as {
+            epoch: bigint; baseSeq: bigint; newSeq: bigint;
+          };
+          const decision = replayDecision(applied, batch);
+          if (decision === "reset") {
+            send(3, 4, 0, tuple(subscription));
+            currentPage = appendText = feed = undefined;
+            changed(method === "thread.subscribe");
+          } else if (decision === "apply") {
+            if (!appendText?.(body)) {
+              currentPage = appendText = undefined;
+              changed(method === "thread.subscribe");
+            }
+            applied = { epoch: batch.epoch, seq: batch.newSeq };
+          }
         }
       }
     } else {
@@ -527,10 +553,48 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       return socket;
     },
     get scopes() { return keys?.scopes ?? 0; },
+    // Bind only after the matching page is installed. Until then a change
+    // invalidates the read instead of appending to a previous selection.
+    followText(page: Fields, append: (id: string, text: string, fresh: boolean) => boolean) {
+      if (!feed || currentPage !== page || stopped || page.has(3)) return;
+      const turns = page.get(1);
+      check(Array.isArray(turns));
+      const last = turns.length ? fields(turns.at(-1)) : undefined;
+      let turnId = last?.get(1);
+      const offsets = new Map<string, number>();
+      if (last) {
+        for (const row of transcriptItems([last])) {
+          if (row.get(2) === "assistant") offsets.set(String(row.get(1)), encoder.encode(String(row.get(3))).length);
+        }
+      }
+      appendText = body => {
+        const events = body.get(4);
+        if (!Array.isArray(events) || events.length !== 1) return false;
+        const turn = fields(events[0]);
+        const items = turn.get(2);
+        if (turn.has(3) || !Array.isArray(items) || items.length !== 1 || (keys!.scopes & 3) !== 3) return false;
+        const item = fields(items[0]);
+        const id = String(item.get(1)), text = item.get(3);
+        if (typeof text !== "string" || item.get(2) !== "assistant" || item.get(4) !== "message") return false;
+        const sameTurn = turnId === turn.get(1);
+        const previous = sameTurn ? offsets.get(id) : undefined;
+        const offset = previous ?? 0;
+        if (item.get(5) !== offset || !append(id, text, previous === undefined)) return false;
+        if (!sameTurn) offsets.clear();
+        turnId = turn.get(1);
+        offsets.set(id, offset + encoder.encode(text).length);
+        return true;
+      };
+    },
     read(method: string, params: Fields) {
       return new Promise<Fields>((resolve, reject) => {
         check(!stopped && pending.size < 8);
         validatePwf3Request(method, params);
+        const history = method === "thread.history";
+        const selection = history ? !params.has(3) && !params.has(4)
+          : method === "collection.read" && fields(params.get(2)).get(1) === "lens" && !params.has(3);
+        const revision = selection ? ++generation : undefined;
+        if (selection) currentPage = appendText = undefined;
         const id = ++stream;
         const deadline = 10000;
         const phoneRead = "sign" in pair && (method === "collection.read" || method === "thread.history");
@@ -555,8 +619,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           if (!reply) return reject(error ?? new Error("Disconnected"));
           try {
             validatePwf3Response(method, params, reply, Pwf3CoreFeature.CORE_NATIVE, keys?.navigation);
-            const history = method === "thread.history";
-            if ((history || (method === "collection.read" && fields(params.get(2)).get(1) === "lens")) && !params.has(3)) {
+            if (revision === generation) {
+              applied = decodeValue(replayCursor, reply.get(history ? 4 : 3)!);
+              currentPage = history ? reply : undefined;
               // Subscribe to exactly the snapshot we received. A missed
               // change between read and subscription forces an explicit reset.
               if (feed) send(3, 4, 0, tuple(subscription));

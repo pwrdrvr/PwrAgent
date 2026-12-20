@@ -2,7 +2,7 @@ import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { pack, unpackPacket } from "../packages/federation/src/pwf3-transport/connect-channel";
 import { expect, it, vi } from "vitest";
 import { PWF3_MAGIC, WireErrorCode } from "../packages/shared/src/contracts/pwf3";
-import { inventory, openViewer, tuple } from "../packages/federation/relay/viewer";
+import { inventory, openViewer, transcriptItems, tuple } from "../packages/federation/relay/viewer";
 import { ConnectBridge } from "../packages/federation/src/pwf3-transport/connect-bridge";
 import { phoneOptions } from "../packages/federation/src/pwf3-transport/connect-host";
 import { Session, fields } from "../packages/federation/src/pwf3-transport/session";
@@ -216,11 +216,11 @@ async function connect(grantReduced) {
   const response = message(2, 2, tuple([], undefined, undefined, snapshot));
   response.writeUInt32BE(1, 8);
   send(response);
-  await history;
+  const page = await history;
   expect(rx.receive(await take())).toEqual(message(3, 2, 1, "thread", target, snapshot));
   expect(rx.receive(await take())[7]).toBe(6);
   send(message(3, 3, 1, snapshot));
-  return { changed, closed, sent, send, tx, rx, take, close() { viewer.close(); tx.zeroize(); rx.zeroize(); } };
+  return { viewer, page, changed, closed, sent, send, tx, rx, take, close() { viewer.close(); tx.zeroize(); rx.zeroize(); } };
 }
 
 function update(index, size = 1) {
@@ -543,4 +543,38 @@ it.each([2, 4, 8])("bounds forwarded work with %i owners across withdrawal and l
   expect(phone.writes).toHaveLength(retired);
   expect(phone.writes.at(-1).offers).toEqual([]);
   life.abort();
+});
+
+it("ignores a duplicate transcript batch and retires a gapped feed before late frames", async () => {
+  const peer = await connect();
+  try {
+    for (const index of [0, 0, 2, 1]) peer.send(update(index));
+    peer.send(frame(1, 3, 1));
+    let type;
+    do { type = peer.rx.receive(await peer.take())[7]; } while (type !== 4);
+    expect(peer.changed).toHaveBeenCalledTimes(2);
+    expect(peer.changed).toHaveBeenLastCalledWith(true);
+  } finally { peer.close(); }
+});
+
+it("joins UTF-8 offsets within a turn and never across turns", () => {
+  const part = (text, offset) => tuple("i", "assistant", text, "message", offset);
+  const rows = transcriptItems([tuple("a", [part("λ", 0), part("😀", 2)]), tuple("b", [part("!", 0)])]);
+  expect(rows.map(row => row.get(3))).toEqual(["λ😀", "!"]);
+});
+
+it("applies contiguous native message bytes once and invalidates a bad offset", async () => {
+  const peer = await connect();
+  try {
+    const apply = vi.fn(() => true);
+    peer.viewer.followText(peer.page, apply);
+    for (const [seq, offset, text] of [[0, 0, "λ"], [0, 0, "λ"], [1, 2, "😀"], [2, 3, "late"]]) {
+      const part = tuple("item", "assistant", text, "message", offset);
+      peer.send(message(3, 1, 1, seq, seq + 1, [tuple("turn", [part])], undefined, 1));
+    }
+    peer.send(frame(1, 3, 1));
+    expect(peer.rx.receive(await peer.take())[7]).toBe(4);
+    expect(apply.mock.calls).toEqual([["item", "λ", true], ["item", "😀", false]]);
+    expect(peer.changed).toHaveBeenCalledOnce();
+  } finally { peer.close(); }
 });

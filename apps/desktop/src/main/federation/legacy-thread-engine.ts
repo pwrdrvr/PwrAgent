@@ -1,3 +1,5 @@
+import type { TranscriptSink } from "@pwragent/owner-core/owner-transcripts";
+import type { TranscriptSubscribers } from "./transcript-subscribers";
 import { FEDERATION_BACKEND_METHODS } from "@pwragent/federation/federation-backend-methods";
 import type { FederationRouter } from "@pwragent/federation/federation-router";
 import type { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
@@ -25,6 +27,13 @@ export function singleFlightRpcKey(method: string, params: unknown): string {
 }
 
 export class LegacyV2Engine implements FederationProtocolEngine {
+  static transcript(index: TranscriptSubscribers, deliver: TranscriptSink["deliver"]): TranscriptSink {
+    return {
+      interested: event => !event.federationLocalOnly && !event.federationTarget && index.wantsDelta(event),
+      deliver,
+    };
+  }
+
   constructor(private readonly rpc: FederationRpcEndpoint,
     private readonly prepare?: (input: Parameters<TurnEngine["start"]>[0]["input"]) => Promise<FederationWireTurnInputItem[]>) {}
 

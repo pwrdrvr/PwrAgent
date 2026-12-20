@@ -1,3 +1,4 @@
+import { TranscriptDelivery } from "./transcript-delivery";
 import { FederationCoordinator } from "./federation-coordinator";
 import { LegacyV2Engine } from "./legacy-thread-engine";
 import { Pwf3Engine } from "./pwf3-thread-engine";
@@ -1055,6 +1056,7 @@ type FederationEventSubscriptionNotification = {
 };
 
 type IncomingEventSubscription = {
+  delivery?: TranscriptDelivery;
   fileChangeDeltaParts?: boolean;
   planStepChanges?: boolean;
   stream?: { epoch: string; sequence: number; accounting: FederationAccountingStream };
@@ -2282,6 +2284,7 @@ export class DesktopFederationRuntime {
   >();
   private readonly subscribersViaRelay = new Map<FederationInstanceId, Set<FederationInstanceId>>();
   private readonly transcriptSubscribers = new TranscriptSubscribers();
+  private ownerText?: ReturnType<typeof ownerCapabilities>["transcripts"]["stream"];
   private readonly localEventStream = new StreamingDeltaCoalescer((event) => this.broadcastLocalBackendEvent(event));
   private unsubscribeLocalBackendEvents?: () => void;
   private readonly restarts = new FederationRestartCoalescer(() => this.restartNow());
@@ -2790,6 +2793,7 @@ export class DesktopFederationRuntime {
     this.reviewedStarts = new AbortController();
     this.stopping = true;
     const cloneDrain = this.remoteProjectService?.drainClones();
+    this.ownerText?.flush();
     this.localEventStream.flush();
     this.blobLifetime.abort(new Error("Federation stopped."));
     this.parked = false;
@@ -2838,6 +2842,7 @@ export class DesktopFederationRuntime {
     this.signInExpiryTimer = undefined;
     this.unsubscribeLocalBackendEvents?.();
     this.unsubscribeLocalBackendEvents = undefined;
+    this.ownerText?.flush();
     this.localEventStream.flush();
     this.unsubscribeDurableTurnEvents?.();
     this.unsubscribeDurableTurnEvents = undefined;
@@ -7277,6 +7282,7 @@ export class DesktopFederationRuntime {
       capabilities: client.capabilities,
       wireVersion: client.wireVersion,
       streamBarrier: client.streamBarrier,
+      disconnectSlowReader: () => client.close(),
       pwf3ThreadFiles: client.pwf3ThreadFiles,
       peerDirectoryPaging: client.peerDirectoryPaging,
       resourceCheckoutProtocol: client.resourceCheckoutProtocol,
@@ -7722,6 +7728,7 @@ export class DesktopFederationRuntime {
       relaySupported: connection.relaySupported ?? connection.capabilities.includes("gateway_relay"),
       wireVersion: connection.wireVersion,
       streamBarrier: connection.streamBarrier,
+      disconnectSlowReader: () => connection.close(),
       pwf3ThreadFiles: connection.pwf3ThreadFiles,
       peerDirectoryPaging: connection.peerDirectoryPaging,
       resourceCheckoutProtocol: connection.resourceCheckoutProtocol,
@@ -10245,6 +10252,7 @@ export class DesktopFederationRuntime {
         threadSelection: requestedThreadSelection,
         viaPeerId: sourcePeerId,
       };
+      this.relayedEventSubscriptions.get(key)?.delivery?.close();
       if (allowedClasses.length > 0) {
         this.relayedEventSubscriptions.set(key, relayedSubscription);
       } else {
@@ -10287,17 +10295,20 @@ export class DesktopFederationRuntime {
     const nextTranscript = nextSelection.eventClasses.has("transcript") ? selectionForEventClass(nextSelection, "transcript") : undefined;
     // Finish affected frames under their original recipients and epoch, including
     // pre-subscription bytes buffered for a different viewer of a newly selected thread.
-    if (oldTranscript?.kind === "all" || nextTranscript?.kind === "all") {
+    if (!retainedStream && (oldTranscript?.kind === "all" || nextTranscript?.kind === "all")) {
+      this.ownerText?.flush();
       this.localEventStream.flush();
-    } else {
+    } else if (!retainedStream) {
       this.flushTranscriptSelection(oldTranscript);
       this.flushTranscriptSelection(nextTranscript);
     }
+    if (!retainedStream) previous?.delivery?.close();
     if (oldTranscript) this.transcriptSubscribers.update(subscriberInstanceId, oldTranscript, false);
     if (nextTranscript) this.transcriptSubscribers.update(subscriberInstanceId, nextTranscript, true);
     this.updateSubscriberRoute(subscriberInstanceId, previous?.viaPeerId, allowedClasses.length ? sourcePeerId : undefined);
     if (allowedClasses.length > 0) {
       this.incomingEventSubscriptions.set(subscriberInstanceId, {
+        delivery: retainedStream ? previous?.delivery : undefined,
         fileChangeDeltaParts: eventStream?.fileChangeDeltaParts === true,
         planStepChanges,
         ...(eventStream && allowedClasses.includes("transcript") ? {
@@ -10323,7 +10334,7 @@ export class DesktopFederationRuntime {
         && previous.eventClasses.has("navigation") && nextSelection.eventClasses.has("navigation")
         && federationThreadSelectionIncludes(selectionForEventClass(previous, "navigation"), selectionForEventClass(nextSelection, "navigation"))
         ? { epoch: previous.stream.epoch, sequence: previous.stream.sequence } : undefined;
-      this.sendEnvelopeToEventSubscriber(subscriberInstanceId, {
+      this.router?.sendToPeer(sourcePeerId, {
         id: `federation-stream:${randomUUID()}`,
         kind: "notification",
         method: FEDERATION_EVENT_STREAM_METHOD,
@@ -10409,16 +10420,29 @@ export class DesktopFederationRuntime {
     ) {
       return false;
     }
-    return this.router?.sendToPeer(subscription.viaPeerId, {
-      ...envelope,
-      hopCount: hopCount + 1,
-    }) ?? false;
+    const forwarded = { ...envelope, hopCount: hopCount + 1 };
+    if (eventClass === "transcript" && envelope.kind === "notification" && envelope.method === FEDERATION_BACKEND_EVENT_METHOD) {
+      const connection = this.router.getConnection(subscription.viaPeerId);
+      if (!connection) return false;
+      const delivery = subscription.delivery ??= new TranscriptDelivery(connection);
+      delivery.send(forwarded, !!subscription.eventStream, () =>
+        this.router?.getConnection(subscription.viaPeerId) === connection
+        && eventClassAllowedByCapabilities(eventClass, connection.capabilities));
+      return true;
+    }
+    return this.router.sendToPeer(subscription.viaPeerId, forwarded);
   }
 
   private flushTranscriptSelection(selection?: FederationThreadSelection): void {
-    if (selection?.kind === "all") this.localEventStream.flush();
+    if (selection?.kind === "all") {
+      this.ownerText?.flush();
+      this.localEventStream.flush();
+    }
     else if (selection) {
-      for (const { backend, threadId } of selection.threads) this.localEventStream.flushLocalThread(backend, threadId);
+      for (const { backend, threadId } of selection.threads) {
+        this.ownerText?.flushLocalThread(backend, threadId);
+        this.localEventStream.flushLocalThread(backend, threadId);
+      }
     }
   }
 
@@ -10446,6 +10470,8 @@ export class DesktopFederationRuntime {
     for (const id of this.subscribersForRoute(peerId)) {
       const sub = this.incomingEventSubscriptions.get(id)!;
       if (sub.eventClasses.has("transcript")) this.flushTranscriptSelection(selectionForEventClass(sub, "transcript"));
+      sub.delivery?.close();
+      sub.delivery = undefined;
     }
   }
 
@@ -10458,6 +10484,7 @@ export class DesktopFederationRuntime {
         this.flushTranscriptSelection(selection);
         this.transcriptSubscribers.update(id, selection, false);
       }
+      subscription.delivery?.close();
       this.updateSubscriberRoute(id, subscription.viaPeerId);
       removedDirectoryWatcher ||= subscription.eventClasses.has("directory_set");
       this.incomingEventSubscriptions.delete(id);
@@ -10469,6 +10496,7 @@ export class DesktopFederationRuntime {
           eventClasses: new Set(),
           threadSelection: { kind: "threads", threads: [] },
         });
+        subscription.delivery?.close();
         this.relayedEventSubscriptions.delete(key);
         continue;
       }
@@ -10477,6 +10505,7 @@ export class DesktopFederationRuntime {
           eventClasses: new Set(),
           threadSelection: { kind: "threads", threads: [] },
         });
+        subscription.delivery?.close();
         this.relayedEventSubscriptions.delete(key);
       }
     }
@@ -10629,17 +10658,22 @@ export class DesktopFederationRuntime {
     return false;
   }
 
-  private subscribeLocalBackendEvents(): void {
+  private subscribeLocalBackendEvents(registry = getDesktopBackendRegistry()): void {
     this.unsubscribeLocalBackendEvents?.();
-    this.unsubscribeLocalBackendEvents = getDesktopBackendRegistry().onEvent((event) => {
-      this.forwardLocalBackendEvent(event);
-    });
+    const { transcripts } = ownerCapabilities(registry);
+    this.ownerText = transcripts.stream;
+    const off = FederationCoordinator.subscribeTranscript(transcripts,
+      LegacyV2Engine.transcript(this.transcriptSubscribers, (event, flushed) => this.forwardLocalBackendEvent(event, flushed)));
+    this.unsubscribeLocalBackendEvents = () => {
+      off();
+      this.ownerText = undefined;
+    };
   }
 
-  private forwardLocalBackendEvent(event: AgentEvent): void {
+  private forwardLocalBackendEvent(event: AgentEvent, ownerFlushed = false): void {
     if (!this.router || !this.incomingEventSubscriptions.size) return;
     if (isStreamingDeltaMethod(event.notification.method) && !this.transcriptSubscribers.wantsDelta(event)) return;
-    this.localEventStream.push(event);
+    this.localEventStream.push(event, true, ownerFlushed);
   }
 
   private broadcastLocalBackendEvent(
@@ -10685,6 +10719,13 @@ export class DesktopFederationRuntime {
       const subscription = this.incomingEventSubscriptions.get(subscriberInstanceId);
       if (!subscription) continue;
       if (!subscription.eventClasses.has(eventClass)) continue;
+      if (streaming) {
+        const via = this.router.getConnection(subscription.viaPeerId);
+        if (!via?.capabilities.includes("event_subscriptions")
+          || (subscription.viaPeerId === subscriberInstanceId
+            ? !eventClassAllowedByCapabilities(eventClass, via.capabilities)
+            : subscription.viaPeerId !== this.gatewayInstanceId && !via.capabilities.includes("gateway_relay"))) continue;
+      }
       // Deltas go only to a viewer that follows them: a capable one on a
       // direct connection, or one whose `todo_feed` subscription reached us.
       // A gateway that predates them would not relay them as navigation
@@ -10728,7 +10769,8 @@ export class DesktopFederationRuntime {
         : unsequencedFederationEventPayload(event);
       const id = `federation-event:${randomUUID()}`;
       const owner = this.ensureLocalInstanceId();
-      this.sendEnvelopeToEventSubscriber(subscriberInstanceId, {
+      if (this.incomingEventSubscriptions.get(subscriberInstanceId) !== subscription) return;
+      const envelope: FederationProtocolEnvelope = {
         id,
         kind: "notification",
         method: FEDERATION_BACKEND_EVENT_METHOD,
@@ -10737,7 +10779,21 @@ export class DesktopFederationRuntime {
         sourceInstanceId: owner,
         targetInstanceId: subscriberInstanceId,
         createdAt: Date.now(),
-      });
+      };
+      if (federationEventClassForMethod(event.notification.method) === "transcript") {
+        const via = subscription.viaPeerId;
+        const connection = this.router?.getConnection(via);
+        if (!connection) return;
+        const delivery = subscription.delivery ??= new TranscriptDelivery(connection);
+        delivery.send(envelope, !!subscription.stream, () =>
+          this.router?.getConnection(via) === connection
+          && this.incomingEventSubscriptions.get(subscriberInstanceId)?.delivery === delivery
+          && connection.capabilities.includes("event_subscriptions")
+          && (via === subscriberInstanceId ? connection.capabilities.includes("thread_detail")
+            : via === this.gatewayInstanceId || connection.capabilities.includes("gateway_relay")));
+      } else {
+        this.sendEnvelopeToEventSubscriber(subscriberInstanceId, envelope);
+      }
       listingDiagnostics.recordLaunchDelivery("send", event, owner, subscriberInstanceId, id);
     } catch {
       // Connection teardown clears the subscription. A route that vanished

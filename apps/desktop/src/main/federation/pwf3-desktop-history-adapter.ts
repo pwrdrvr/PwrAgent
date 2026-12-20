@@ -11,7 +11,7 @@ import type { NativeHost } from "./pwf3-native-application";
 
 interface Options {
   media?: ReturnType<typeof desktopHistoryMedia>;
-  registry: Pick<DesktopBackendRegistry, "readThread">;
+  registry: Pick<DesktopBackendRegistry, "readThread"> & Partial<Pick<DesktopBackendRegistry, "getActiveTurnForThread">>;
   // The owner journal must advance on every transcript change, including
   // resets. Capture both sides of asynchronous provider pagination.
   cursor(thread: ThreadKey): ReplayCursor;
@@ -62,7 +62,9 @@ function concurrentCaptures() {
     result: Promise<HistorySnapshot | undefined>;
     readers: number;
   }>();
-  return async (key: string, signal: AbortSignal, build: (signal: AbortSignal) => Promise<HistorySnapshot | undefined>) => {
+  return async (key: string, signal: AbortSignal, limit: number | undefined, build: (signal: AbortSignal) => Promise<HistorySnapshot | undefined>) => {
+    // A whole-history capture already in progress satisfies a smaller read.
+    if (limit && !active.has(key)) key += ":" + limit;
     let entry = active.get(key);
     if (!entry) {
       const controller = new AbortController();
@@ -102,7 +104,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
   }
   return viewer => {
     if (!viewer) return;
-    async function observe(thread: ThreadKey, signal: AbortSignal, history: boolean, projectKey?: string) {
+    async function observe(thread: ThreadKey, signal: AbortSignal, history: boolean, projectKey?: string, limit?: number) {
       signal.throwIfAborted();
       const { backend, threadId } = thread;
       const visible = () => options.visible(viewer, thread, projectKey);
@@ -110,19 +112,24 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
       const snapshot = { ...options.cursor(thread) };
       const media = history && options.media?.canRead(viewer, thread) ? options.media : undefined;
       const key = projectKey === undefined ? JSON.stringify([viewer, backend, threadId, !!media]) : undefined;
-      const cached = key && cache.get(key);
+      // Assistant batches advance the replay log, independently of the
+      // cold-history index. A new live feed must never seed from its cache.
+      const live = key && options.registry.getActiveTurnForThread?.({ backend, threadId });
+      const cached = !live && key && cache.get(key);
+      let suffix: { view: HistorySnapshot; bytes: number; expires: number } | undefined;
       if (cached) {
         remove(key);
         const previous = cached.view.snapshot;
         if (previous.epoch === snapshot.epoch && previous.seq === snapshot.seq && cached.expires > Date.now()) {
           cache.set(key, cached);
           retained += cached.bytes;
-          return cached.view;
+          if (!cached.view.previousCursor || (limit && cached.view.length >= limit)) return cached.view;
+          suffix = cached;
         }
       }
-      const build = (signal: AbortSignal) => read({ backend, threadId }, snapshot, signal, visible, media, key);
+      const build = (signal: AbortSignal) => read({ backend, threadId }, snapshot, signal, visible, media, key, limit, suffix || undefined);
       if (!key) return build(signal);
-      const result = await share(JSON.stringify([key, String(snapshot.epoch), String(snapshot.seq)]), signal, build);
+      const result = await share(JSON.stringify([key, String(snapshot.epoch), String(snapshot.seq)]), signal, limit, build);
       signal.throwIfAborted();
       if (!visible() || (media && !media.canRead(viewer, thread))) return;
       const latest = options.cursor(thread);
@@ -131,15 +138,20 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
     }
 
     async function read(thread: { backend: AppServerBackendKind; threadId: string }, snapshot: ReplayCursor,
-      signal: AbortSignal, visible: () => boolean, media: Options["media"], key?: string) {
+      signal: AbortSignal, visible: () => boolean, media: Options["media"], key?: string, limit?: number,
+      suffix?: { view: HistorySnapshot; bytes: number; expires: number }) {
       const { backend, threadId } = thread;
       let expires = Date.now() + 300000;
       const pages: AppServerThreadEntry[][] = [];
       const seen = new Set<string>();
-      let before: string | undefined;
+      // Read only through the requested latest window. Keep the opaque
+      // provider continuation separate from the viewer turn anchor.
+      const ids = new Set<string>();
+      let before = suffix?.view.previousCursor;
+      if (suffix) expires = Math.min(expires, suffix.expires);
       do {
         const page: AppServerReadThreadResponse = await pending(options.registry.readThread({
-          backend, threadId, before, includeTurns: true, includeAccounting: false,
+          backend, threadId, before, ...(limit && { limit }), includeTurns: true, includeAccounting: false,
           viewOnly: true, preserveAutomaticArchive: true, countsAsActivity: false,
         }), signal);
         signal.throwIfAborted();
@@ -148,10 +160,15 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
         if (current.epoch !== snapshot.epoch || current.seq !== snapshot.seq) conflict();
         const { entries, messages, pagination } = page.replay;
         pages.push(entries.length ? entries : messages.map(message => ({ ...message, type: "message" })));
-        if (!pagination.hasPreviousPage) break;
+        if (!pagination.hasPreviousPage) { before = undefined; break; }
         before = pagination.previousCursor;
         if (!before || seen.has(before)) conflict();
         seen.add(before);
+        if (limit) {
+          for (const item of pages.at(-1)!) ids.add(item.turn?.id ?? item.id);
+          if (ids.size + (suffix?.view.length ?? 0) >= limit) break;
+          if (pages.length >= limit + 1) conflict();
+        }
       } while (before);
 
       const resolve = media?.capture(viewer, thread);
@@ -207,9 +224,24 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
         bytes += 128 + 2 * encoded.length;
         return turn;
       });
+      if (suffix) {
+        bytes += suffix.bytes;
+        digest.update(suffix.view.snapshotId);
+        for (let i = 0; i < suffix.view.length; i++) {
+          const turn = suffix.view.at(i);
+          const position = positions.get(turn.turnId);
+          if (position !== undefined) {
+            const older = turns[position]!;
+            older.items = historySegments([...older.items, ...turn.items]);
+          } else {
+            positions.set(turn.turnId, turns.length);
+            turns.push(turn);
+          }
+        }
+      }
       const snapshotId = digest.digest("hex");
       const view: HistorySnapshot = {
-        snapshot, snapshotId, length: turns.length,
+        snapshot, snapshotId, length: turns.length, previousCursor: before,
         indexOf: (turnId: string) => positions.get(turnId) ?? -1,
         at: (index: number) => turns[index]!,
       };
@@ -223,7 +255,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
     }
 
     return {
-      capture: (thread, signal) => observe(thread, signal, true),
+      capture: (thread, signal, limit) => observe(thread, signal, true, undefined, limit),
       async *index({ scope, query, limit }, signal) {
         signal.throwIfAborted();
         const project = scope.kind === "project" ? scope.projectKey : undefined;

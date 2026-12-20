@@ -1,3 +1,7 @@
+import { TranscriptWindow } from "./pwf3-transcript-window";
+import { OwnerTranscripts } from "@pwragent/owner-core/owner-transcripts";
+import { FederationCoordinator } from "./federation-coordinator";
+import { Pwf3Engine } from "./pwf3-thread-engine";
 import { createHash, type Hash } from "node:crypto";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import type { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
@@ -14,7 +18,7 @@ import {
 import { encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
-import { historySegments, type HistoryWindow } from "../app-server/pwf3-history-projection";
+import { historySegments, type HistorySnapshot, type HistoryWindow } from "../app-server/pwf3-history-projection";
 import { getMainLogger } from "../log";
 import type { OwnerQueueEvents } from "../owner-queue-services";
 import type { FederationPtyExitParams } from "./federation-pty-service";
@@ -49,6 +53,7 @@ interface Options {
   // Optional owner bus. The index below visits only viewers that registered
   // the specific projection changed by an owner-local notification.
   registry?: Pick<DesktopBackendRegistry, "onEvent">;
+  transcripts?: OwnerTranscripts;
   // The queue also publishes threadless changes to pending requests and seen marks.
   queueEvents?: Pick<OwnerQueueEvents, "on" | "off">;
   // Include exact interest, thread visibility, caller namespace and live leases.
@@ -68,7 +73,7 @@ function key(viewer: string, target: Target) {
 
 // Register interest at the producer. There is no traversal of connections,
 // threads or even other projections of the same collection on publication.
-export function createDesktopEventPublisher({ owner, server, authorized, registry, queueEvents }: Options) {
+export function createDesktopEventPublisher({ owner, server, authorized, registry, queueEvents, transcripts = registry && new OwnerTranscripts(registry) }: Options) {
   type Capture = {
     lifetime: AbortSignal;
     stopped: AbortController;
@@ -145,6 +150,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       if (feeds.get(id)?.close !== close) return;
       signal.removeEventListener("abort", close);
       if (unindex) unindex();
+      if (target.topic === "thread") transcripts?.forget(target.scope.backend, target.scope.threadId);
       if (target.topic === "factory") {
         const { projectKey } = target.scope;
         const remaining = factoryScopes.get(projectKey)! - 1;
@@ -196,18 +202,18 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
   }
 
   type Change = AgentEvent | HistoryWindow["turns"][number] | "operator" | "notifications" | "thread";
-  function thread(viewer: string, scope: ThreadKey, signal: AbortSignal) {
+  function thread(viewer: string, scope: ThreadKey, signal: AbortSignal, initialTurn?: string) {
     const log = new ReplayLog<HistoryWindow["turns"][number], null>(null, () => null, 128);
-    const offsets = new Map<string, number>();
-    let active: string | undefined;
+    const window = new TranscriptWindow();
+    let active = initialTurn;
     let streamed: Hash | undefined;
     function reset() {
-      offsets.clear();
+      window.clear();
       active = undefined;
       streamed = undefined;
       log.rotate();
     }
-    return install<Change>(viewer, { topic: "thread", scope }, signal, log, change => {
+    const registration = install<Change>(viewer, { topic: "thread", scope }, signal, log, change => {
       // These domains have no transcript payload. Expire only this view and
       // let its owner read refresh the corresponding sensitive snapshots.
       if (typeof change === "string") return log.rotate();
@@ -226,9 +232,9 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         case "turn/started": {
           const { turn } = notification.params;
           if (!turn || typeof turn !== "object" || !("id" in turn) || typeof turn.id !== "string") return reset();
-          if (active === turn.id) return;
+          if (active === turn.id && streamed) return;
           active = turn.id;
-          offsets.clear();
+          window.clear(true);
           streamed = createHash("sha256");
           log.append({ turnId: active, items: [] });
           return;
@@ -241,12 +247,20 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           // would shadow the next real text at that same byte position.
           if (!delta) return;
           streamed?.update(delta);
-          const offset = offsets.get(itemId) ?? 0;
-          offsets.set(itemId, offset + Buffer.byteLength(delta));
+          const offset = window.append(itemId, delta);
           for (const item of historySegments([{ itemId, offset, content: delta, role: "assistant", origin: "message" }])) {
             log.append({ turnId, items: [item] });
           }
           return;
+        }
+        case "item/completed": {
+          const { item, turnId } = notification.params;
+          if (active && turnId && turnId !== active) return;
+          // Completion may replace streamed text. Let the refreshed history
+          // own this one item without discarding other live item offsets.
+          if (!item || typeof item !== "object" || !("id" in item) || typeof item.id !== "string") return reset();
+          window.forget(item.id);
+          return log.rotate();
         }
         case "turn/completed": {
           if (!notification.params.turnId) return reset();
@@ -261,7 +275,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
             if (part.text) (final ??= createHash("sha256")).update(part.text);
           }
           if (final && (!streamed || !streamed.digest().equals(final.digest()))) return reset();
-          offsets.clear();
+          window.clear();
           active = undefined;
           streamed = undefined;
           log.append({ turnId: notification.params.turnId, items: [] });
@@ -279,6 +293,14 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           log.rotate();
       }
     });
+    return {
+      ...registration,
+      capture(view: HistorySnapshot, turnId?: string) {
+        const dirty = transcripts?.stream.pendingText(scope.backend, scope.threadId);
+        active ??= dirty?.turnId ?? turnId;
+        return window.capture(view, log.current, active, dirty?.turnId && dirty.turnId !== active ? undefined : dirty);
+      },
+    };
   }
 
   function publishThread(viewer: string, scope: ThreadKey, value: Change) {
@@ -468,7 +490,9 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     if (viewer !== undefined) publishThread(viewer, t, event);
     else notify(threadKey("thread", t));
   }
-  const unsubscribe = registry?.onEvent(event => agent(event));
+  const unsubscribe = transcripts && FederationCoordinator.subscribeTranscript(transcripts,
+    Pwf3Engine.transcript((backend, threadId) => interests.has(threadKey("thread", { backend, threadId })),
+      event => agent(event)));
   queueEvents?.on("operatorRequestsChanged", queueChanged);
 
   return {

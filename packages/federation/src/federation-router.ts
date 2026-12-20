@@ -52,6 +52,7 @@ export type FederationRouterConnection = {
     envelope: FederationProtocolEnvelope,
     callbacks?: FederationEnvelopeSendCallbacks,
   ) => void;
+  disconnectSlowReader?: () => void;
   cancelEnvelope?: (envelopeId: string) => boolean;
   sendEnvelopeWithBackpressure?: (
     envelope: FederationProtocolEnvelope,

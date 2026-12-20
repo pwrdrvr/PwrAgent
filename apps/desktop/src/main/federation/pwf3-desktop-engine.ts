@@ -170,8 +170,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const projections = createDesktopHistoryAdapter({ registry, cursor, visible, media: desktopHistoryMedia(owner, access) });
   // Install a viewer-specific producer before the read. Keep the history
   // index's invalidation cursor separate from the subscription replay log.
-  type Feed = ReturnType<ReturnType<typeof createDesktopEventPublisher>["thread"]>;
-  type Producer = Feed & { users: number };
+  type ThreadFeed = ReturnType<ReturnType<typeof createDesktopEventPublisher>["thread"]>;
+  type Feed = Pick<ThreadFeed, "cursor" | "close">;
+  type Producer = ThreadFeed & { users: number };
   type Producers = { all: Map<string, Producer>; idle: Set<string> };
   const feeds = new Map<string, Producers>();
   // Only idle replay logs enter the eviction queue. Captures and subscribers
@@ -207,9 +208,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (seen.size === request.limit) return;
         }
       },
-      async capture(thread, signal) {
+      async capture(thread, signal, latestLimit) {
         const link = ingress(viewer);
-        if (!link || !visible(viewer, thread)) return;
+        if (!link || !visible(viewer, thread) || !isAppServerBackendKind(thread.backend)) return;
         if (sessions.get(viewer) !== link) {
           for (const old of feeds.get(viewer)?.all.values() ?? []) old.close();
           feeds.delete(viewer);
@@ -224,16 +225,18 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         const id = key(thread.backend, thread.threadId);
         const group = feeds.get(viewer) ?? { all: new Map<string, Producer>(), idle: new Set<string>() };
         feeds.set(viewer, group);
-        const feed = group.all.get(id) ?? { ...publisher.thread(viewer, thread, link.signal), users: 0 };
+        const active = registry.getActiveTurnForThread?.({ backend: thread.backend, threadId: thread.threadId })?.turnId;
+        const feed = group.all.get(id) ?? { ...publisher.thread(viewer, thread, link.signal, active), users: 0 };
         group.all.set(id, feed);
         const release = retain(group, id, feed);
         try {
           const snapshot = feed.cursor();
-          const result = await source.capture(thread, signal);
-          if (link.signal.aborted || group.all.get(id) !== feed || !result) return;
-          const current = feed.cursor();
-          if (current.epoch !== snapshot.epoch || current.seq !== snapshot.seq) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-          return { ...result, snapshot };
+          const result = await source.capture(thread, signal, latestLimit);
+          signal.throwIfAborted();
+          if (link.signal.aborted || ingress(viewer) !== link || group.all.get(id) !== feed || !result
+            || !visible(viewer, thread) || !isAppServerBackendKind(thread.backend)) return;
+          if (feed.cursor().epoch !== snapshot.epoch) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          return feed.capture(result, active);
         } finally {
           release();
         }
@@ -618,7 +621,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     return client;
   };
   const unsubscribe = registry.onEvent(({ backend, notification, federationTarget }) => {
-    if (federationTarget) return;
+    // Active assistant text is overlaid from the committed window. It
+    // cannot invalidate a slow provider read on every keystroke.
+    if (federationTarget || notification.method === "item/agentMessage/delta") return;
     if (!desktop.durableTurns && notification.method === "thread/turnQueue/updated") {
       const { threadId, queueEntryId, status, turnId } = notification.params;
       if (typeof queueEntryId === "string" && typeof threadId === "string" && typeof status === "string") {
@@ -632,7 +637,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     }
   });
   const publisher = createDesktopEventPublisher({
-    owner, registry,
+    owner, transcripts: ownerCapabilities(registry).transcripts,
     server: {
       register(viewer, target, source) {
         const unregister = app.subscriptions.register(viewer, target, {
@@ -677,7 +682,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     authorized(viewer, target) {
       const caps = capabilities(viewer);
       switch (target.topic) {
-        case "thread": return visible(viewer, target.scope);
+        case "thread": return sessions.get(viewer) === ingress(viewer) && caps.includes("thread_detail")
+          && isAppServerBackendKind(target.scope.backend) && !!target.scope.threadId;
         case "collection": return caps.includes("thread_navigation");
         case "research": return caps.includes("thread_research");
         case "command": return target.scope.owner === owner && caps.length > 0
@@ -854,6 +860,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     refreshNative() {
       pending.clear();
       app.refreshNative();
+      // A routed viewer can lose authority while the gateway link stays
+      // alive. Its cached snapshot and unpublished bytes belong to the old
+      // grant even when the exact same route is later restored.
+      for (const [viewer, link] of sessions) {
+        if (ingress(viewer) === link && (link.receiveScopes & 3n) === 3n
+          && capabilities(viewer).includes("thread_detail")) continue;
+        for (const feed of feeds.get(viewer)?.all.values() ?? []) feed.close();
+      }
     },
     client(peer: string) {
       // Test transport identity before authorization. A denied native call
@@ -978,13 +992,16 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
         },
       });
     },
-    subscribeThread(thread: ThreadKey, changed: (turn: HistoryWindow["turns"][number]) => void, failed: (error: unknown) => void) {
+    subscribeThread(thread: ThreadKey, changed: (turn: HistoryWindow["turns"][number]) => void, failed: (error: unknown) => void,
+      install?: (page: HistoryWindow) => void) {
       return app.subscriptions.create<null, HistoryWindow["turns"][number]>({
         owner: peer, topic: "thread", scope: thread, failed,
         async read(signal) {
           const current = app.history(peer);
           if (!current) throw new CommandError(E.ERR_PEER_DISCONNECTED);
           const page = unwrap(await current.read({ thread, limit: 1 }, 5000, signal));
+          signal.throwIfAborted();
+          install?.(structuredClone(page));
           return { cursor: page.snapshot, state: null };
         },
         apply(_state, batch) {
