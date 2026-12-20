@@ -6,6 +6,7 @@ import type { AppServerFileInputItem, AppServerTurnInputItem } from "@pwragent/s
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { Dispatch, Lookup, Receipt, ResourceRef } from "@pwragent/shared/contracts/pwf3-registry";
 import type { OwnerContext } from "../app-server/pwf3-domain-dispatch";
+import { portableDurableFileName } from "./federation-turn-input-attachments";
 import { local, nativeTurnContext } from "./pwf3-desktop-domain-adapter";
 
 type FileKind = NonNullable<Extract<Dispatch, { tag: "turn.start" }>["typedInput"]["durableFiles"]>["kinds"][number];
@@ -36,7 +37,8 @@ export function durableFileLayout({ request, callerScope }: FederationSubmitDura
       kinds.push(item.name === undefined ? "image" : "namedImage");
     } else return;
   }
-  if (files.length && files.length <= 8 && Buffer.byteLength(text) <= 32768) {
+  if (files.length && files.length <= 8 && Buffer.byteLength(text) <= 32768
+    && files.every(file => portableDurableFileName(file.name))) {
     return { text, files, kinds, ...(textIndex >= 0 && { textIndex }) };
   }
 }

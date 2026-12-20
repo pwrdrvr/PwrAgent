@@ -413,6 +413,7 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
     thread: ThreadKey;
     queuedCommand: boolean;
     observed: boolean;
+    startedTurnId: string | undefined;
     timer: NodeJS.Timeout;
   }>();
   let unsubscribe: (() => void) | undefined;
@@ -425,7 +426,7 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
     }
   }
   return async <T extends { status: string }>(work: CommandWork, thread: ThreadKey, queuedCommand: boolean,
-    submit: () => Promise<T>): Promise<T> => {
+    submit: () => Promise<T>) => {
     unsubscribe ??= registry.onEvent(({ backend, federationTarget, notification }) => {
       if (federationTarget || notification.method !== "thread/turnQueue/updated") return;
       const { queueEntryId, threadId, status, turnId, terminalStatus } = notification.params;
@@ -436,6 +437,7 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
       const result = item.queuedCommand ? { queueEntryId } : turnId ? { turnId } : undefined;
       try {
         if (status === "started" && turnId) {
+          item.startedTurnId = turnId;
           update(item.work, { state: "dispatched", result });
         } else if (status === "failed") {
           // As in DurableTurnRequestService, a lost submission ACK cannot
@@ -458,12 +460,12 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
       }
     });
     const timer = setTimeout(() => forget(work.workId), DURABLE_TURN_REQUEST_RETENTION_MS).unref();
-    const item = { work, thread, queuedCommand, observed: false, timer };
+    const item = { work, thread, queuedCommand, observed: false, startedTurnId: undefined, timer };
     pending.set(work.workId, item);
     try {
       const result = await submit();
       if (result.status === "busy") forget(work.workId);
-      return result;
+      return { result, progress: item };
     } catch (error) {
       // Validation may throw before enqueue. Conversely an overlay write can
       // throw after admission, when the registry still owns the queued work.
@@ -628,7 +630,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         // The idle path forwards the queue entry directly, unlike submitTurn
         // which translates queueEntryId and takes the source separately.
         const entry = { ...settings, ...target, messageOrigin, input: items, origin, id: work.workId, turnInputSource };
-        const result = await track(work, target, false, () => run(() => registry.submitTurnIfIdle(entry)));
+        const { result } = await track(work, target, false, () => run(() => registry.submitTurnIfIdle(entry)));
         if (result.status === "busy") return failed;
         accepted(result.turnId);
         if (turnInputSource === "federation") {
@@ -636,10 +638,10 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         }
         return { state: "dispatched", result: { turnId: result.turnId } };
       }
-      const result = await track(work, target, false, () => run(() => registry.submitTurn({
+      const { result, progress } = await track(work, target, false, () => run(() => registry.submitTurn({
         ...settings, ...target, messageOrigin, input: items, origin: message.boundedStart ? "manual" : origin, queueEntryId: work.workId,
       }, turnInputSource)));
-      accepted(result.status === "queued" ? undefined : result.turnId);
+      accepted(result.status === "queued" ? progress.startedTurnId : result.turnId);
       return result.status === "queued" ? { state: "accepted" }
         : { state: "dispatched", result: { turnId: result.turnId } };
     },
@@ -648,7 +650,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       const items = await input(context, target, message);
       const { input: _text, resources: _refs, messageOrigin: claimed, ...settings } = message;
       const { turnInputSource, messageOrigin } = attribution(context, claimed);
-      const result = await track(work, target, true, () => registry.submitTurn({
+      const { result } = await track(work, target, true, () => registry.submitTurn({
         ...settings, ...target, messageOrigin, input: items, origin: turnInputSource === "federation" ? "manual" : "automation", queueEntryId: work.workId,
       }, turnInputSource));
       return { state: result.status === "queued" ? "accepted" : "dispatched", result: { queueEntryId: result.entry.id } };

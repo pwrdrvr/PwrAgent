@@ -784,13 +784,17 @@ export async function prepareDesktopTurnInput(
   return prepareBatch(files, text.join("\n"), signal);
 }
 
+export function portableDurableFileName(name: string): boolean {
+  return !!name && sanitizeTurnAttachmentName(name, "") === name;
+}
+
 // V1 identity includes the exact base64 and file metadata. Avoid image
 // normalization and temporary paths, which would change the caller's hash.
 export function prepareDurableFiles(input: readonly AppServerFileInputItem[], text: string, signal: AbortSignal) {
   return prepareBatch(input.map(item => {
     const bytes = decodeBase64File(item);
     if (bytes.toString("base64") !== item.data || (item.sizeBytes !== undefined && item.sizeBytes !== bytes.length)
-      || !item.name || sanitizeTurnAttachmentName(item.name, "") !== item.name || item.mimeType === THREAD_FILE_MIME) {
+      || !portableDurableFileName(item.name) || item.mimeType === THREAD_FILE_MIME) {
       throw new Error("Invalid durable file");
     }
     return { bytes, purpose: "turnInput", name: item.name, mediaType: item.mimeType };

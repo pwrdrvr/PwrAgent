@@ -146,8 +146,8 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       },
       receiveAttachment: received,
     } as unknown as Host["desktop"];
-    const binding = bindOwnerTurnInbox(local, desktop.registry, {}, turnViewers,
-      new SqliteDurableTurnRequestStore(db), () => undefined);
+    const turnStore = new SqliteDurableTurnRequestStore(db);
+    const binding = bindOwnerTurnInbox(local, desktop.registry, {}, turnViewers, turnStore, () => undefined);
     desktop.durableTurns = binding.service;
     close.push(binding.unsubscribe);
     // The viewer created this thread before switching to a gateway.
@@ -168,7 +168,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       services: () => services, pty: () => pty, output: vi.fn(),
     });
     close.push(() => engine.dispose());
-    return { identity, pem, engine, inheritedOrigin, receiveEnvelope, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, sourceCapabilities, permissions, listeners, caps, entries, turnViewers, reads };
+    return { identity, pem, engine, inheritedOrigin, receiveEnvelope, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, sourceCapabilities, permissions, listeners, caps, entries, turnViewers, turnStore, reads };
   }
 
   type Node = ReturnType<typeof node>;

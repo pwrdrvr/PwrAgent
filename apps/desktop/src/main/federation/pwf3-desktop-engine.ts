@@ -1703,10 +1703,14 @@ class SubmissionDigests {
     return digest([owner, tag, target, requestId, request.callerScope]);
   }
 
-  // Like the owner inbox, a file submission occupies the caller's ID
-  // across all targets. A changed thread must reach the same conflict fence.
-  fileKey(owner: string, id: string) {
+  // Unscoped durable starts share one caller ID across targets and input
+  // representations. Keep the existing file key and read older text keys.
+  startKey(owner: string, id: string) {
     return digest([owner, "turn.start.files", id]);
+  }
+
+  async readStart(record: string, textKey: string) {
+    return await this.read(record) ?? this.read(textKey);
   }
 
   async read(id: string) {
@@ -1775,9 +1779,10 @@ async function readReceipt(client: Client, key: RequestKey, tag: TurnReceipt["ta
 }
 
 async function recoverDurable(client: Client, request: RequestKey, tag: TurnReceipt["tag"]) {
-  const files = tag === "turn.start" && request.callerScope === undefined
-    ? await client.digests.read(client.digests.fileKey(client.peer, request.id)) : undefined;
-  const saved = files ?? await client.digests.read(client.digests.key(durableLookup(client, request, tag)));
+  const key = client.digests.key(durableLookup(client, request, tag));
+  const saved = tag === "turn.start" && request.callerScope === undefined
+    ? await client.digests.readStart(client.digests.startKey(client.peer, request.id), key)
+    : await client.digests.read(key);
   // The full owner service admits richer submissions and owns their lookup.
   if (!saved) return undefined;
   if (saved.files) {
@@ -1819,17 +1824,22 @@ async function submitFiles(client: Client, submission: Input<"submitTurnRequest"
     || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) throw new DurableTurnRequestError("request_invalid");
   if (createdAt + DURABLE_TURN_REQUEST_RETENTION_MS <= Date.now()) throw new DurableTurnRequestError("request_expired");
   const key = { ...identity(request), id };
-  const record = client.digests.fileKey(client.peer, id);
+  const record = client.digests.startKey(client.peer, id);
   const signal = AbortSignal.any([session.signal, AbortSignal.timeout(60000)]);
   const result = await client.digests.run(record, payloadHash, async () => {
-    const saved = await client.digests.read(record);
+    const saved = await client.digests.readStart(record, client.digests.key(durableLookup(client, key, "turn.start")));
     client.fileSession?.();
-    if (saved && saved.hash !== payloadHash) throw new DurableTurnRequestError("request_conflict");
+    if (saved && (!saved.files || saved.hash !== payloadHash)) throw new DurableTurnRequestError("request_conflict");
     // A gateway can negotiate v3 on its inbound link while its next hop
     // still speaks v2. Verify the end-to-end lookup before reserving bytes.
     if (saved || session.peer !== client.peer) {
       const prior = await fileReceipt(client, key);
-      if (prior) return prior;
+      if (prior) {
+        if (Buffer.from(prior.payloadHash).toString("hex") !== payloadHash) throw new DurableTurnRequestError("request_conflict");
+        // A committed admission can survive a crash before claim. Only this
+        // state needs the original payload again. A queued ACK has a result.
+        if (prior.state !== "accepted" || prior.result) return prior;
+      }
     }
     const { text, files, ...durableFiles } = layout;
     const staged = prepareDurableFiles(files, text, signal);
@@ -1906,10 +1916,12 @@ async function submitDurable(client: Client, submission: Durable) {
       ...(request.factoryBuilderIsolation && { factoryBuilderIsolation: request.factoryBuilderIsolation }),
     } };
   try {
-    const record = client.digests.key(command);
+    const key = client.digests.key(command);
+    const shared = command.tag === "turn.start" && callerScope === undefined;
+    const record = shared ? client.digests.startKey(client.peer, id) : key;
     const result = await client.digests.run(record, payloadHash, async () => {
-      const saved = await client.digests.read(record);
-      if (saved && saved.hash !== payloadHash) throw new DurableTurnRequestError("request_conflict");
+      const saved = shared ? await client.digests.readStart(record, key) : await client.digests.read(record);
+      if (saved && (saved.files || saved.hash !== payloadHash)) throw new DurableTurnRequestError("request_conflict");
       if (!saved) await client.digests.save(record, payloadHash, command);
       return client.command(command);
     });

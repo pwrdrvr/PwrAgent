@@ -1,4 +1,5 @@
 import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
+import { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -1258,21 +1259,105 @@ it.each([false, true])("allows role: full peers to operate on locally created th
   expect(legacy).not.toHaveBeenCalled();
 });
 
-function durableFile(data = bytes) {
+function durableFile(data = bytes, name = "a.bin") {
   const clientRequest = { id: "61d449db-b067-4e51-a408-a5a9763767df", createdAt: Date.now(), version: 1 as const, payloadHash: "" };
   const request = { ...thread, input: [
-    { type: "file" as const, name: "a.bin", mimeType: "application/octet-stream", data: data.toString("base64") },
+    { type: "file" as const, name, mimeType: "application/octet-stream", data: data.toString("base64") },
     { type: "text" as const, text: "Inspect" },
   ] };
   clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest("owner", { clientRequest, request })).digest("hex");
   return { clientRequest, request };
 }
 
+it("resumes an unclaimed file admission after reconnect and dispatches only once", async () => {
+  const { backend, owner, submitTurn, reconnect, openBackend } = await network(true);
+  const submission = durableFile();
+  const key = { ...thread, id: submission.clientRequest.id };
+  // Roll back the claim transaction after the admission itself has committed.
+  vi.spyOn(owner.turnStore, "write").mockImplementationOnce(() => { throw new Error("lost claim"); });
+  // The transport recovers the committed admission by lookup after the error.
+  expect((await backend.submitTurnRequest(submission)).state).toBe("accepted");
+  expect(submitTurn).not.toHaveBeenCalled();
+  await reconnect();
+  const before = await openBackend().getTurnRequest(key);
+  expect(before?.state).toBe("accepted");
+  expect(before?.result).toBeUndefined();
+  const resumed = await openBackend().submitTurnRequest(submission);
+  expect(resumed).toMatchObject({ state: "dispatched", queueEntryId: before!.queueEntryId, result: { turnId: "next" } });
+  expect(await backend.submitTurnRequest(submission)).toEqual(resumed);
+  expect(submitTurn).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])("attributes the started turn when start beats a queued ACK (durable file %s)", async file => {
+  const { backend, owner, submitTurn } = await network(true, true);
+  const accepted = vi.spyOn(owner.turnViewers, "accepted");
+  submitTurn.mockImplementationOnce(async ({ queueEntryId }) => {
+    for (const listener of owner.listeners) {
+      await listener({ backend: "codex", notification: { method: "thread/turnQueue/updated", params: {
+        threadId: thread.threadId, origin: "manual", queueEntryId: queueEntryId!, status: "started", turnId: "early",
+      } } });
+    }
+    return { status: "queued", entry: { ...thread, id: queueEntryId } };
+  });
+  const submission = durableFile();
+  const send = () => file ? backend.submitTurnRequest(submission)
+    : backend.startTurn({ ...thread, queueEntryId: "early-request", input: [{ type: "text", text: "start" }] });
+  await send();
+  await send();
+  expect(submitTurn).toHaveBeenCalledOnce();
+  expect(accepted).toHaveBeenCalledOnce();
+  expect(owner.turnViewers.viewers({ ...thread, turnId: "early" })).toEqual(["viewer"]);
+});
+
+it.each(["résumé.pdf", "a".repeat(161)])("preserves nonportable file name %s inline on v3", async name => {
+  const graph = await network(false);
+  const { rpc, capabilities } = legacyClient(graph, true);
+  capabilities.push("durable_turn_requests_v1", "turn_input_blobs");
+  const backend = new DesktopRemoteBackend(() => graph.viewer.engine.client("owner"), () => [], rpc);
+  const submission = durableFile(bytes, name);
+  const receipt = await backend.submitTurnRequest(submission);
+  expect(receipt.payloadHash).toBe(submission.clientRequest.payloadHash);
+  expect(await backend.getTurnRequest({ ...thread, id: receipt.id })).toEqual(receipt);
+  expect(graph.methods).not.toContain("resource.prepare");
+  expect(graph.submitTurn).toHaveBeenCalledOnce();
+  expect(graph.submitTurn.mock.calls[0]![0].input).toEqual(submission.request.input);
+});
+
+it.each([false, true])("a conflicting submission cannot shadow the original receipt (file first %s)", async fileFirst => {
+  const { backend, reconnect, openBackend, submitTurn, methods } = await network(false);
+  const file = durableFile();
+  const text = { clientRequest: { ...file.clientRequest }, request: { ...thread, input: [{ type: "text" as const, text: "first" }] } };
+  text.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest("owner", text)).digest("hex");
+  const original = await backend.submitTurnRequest(fileFirst ? file : text);
+  await expect(backend.submitTurnRequest(fileFirst ? text : file)).rejects.toThrow();
+  await reconnect();
+  expect(await openBackend().getTurnRequest({ ...thread, id: original.id })).toEqual(original);
+  expect(submitTurn).toHaveBeenCalledOnce();
+  expect(methods.filter(method => method === "resource.prepare")).toHaveLength(Number(fileFirst));
+});
+
 it.each([false, true])("shares one durable attachment upload, claim and receipt through reconnect (gateway %s)", async routed => {
   const { backend, openBackend, methods, submitTurn, legacy, reconnect, owner } = await network(routed);
   const submission = durableFile(Buffer.alloc(33001, 42));
   const key = { ...thread, id: submission.clientRequest.id };
   const published = vi.spyOn(owner.turnViewers, "accepted");
+  const queue = new ThreadTurnQueue({
+    startTurn: async () => ({ ...thread, turnId: "next" }),
+    onLifecycle: async event => {
+      if (event.type !== "started") return;
+      for (const listener of owner.listeners) {
+        await listener({ backend: event.entry.backend, notification: { method: "thread/turnQueue/updated", params: {
+          threadId: event.entry.threadId, origin: "manual", queueEntryId: event.entry.id, status: event.type, turnId: event.turnId,
+        } } });
+      }
+    },
+  });
+  onTestFinished(() => queue.close());
+  submitTurn.mockImplementation(async ({ queueEntryId }) => {
+    const result = await queue.submit({ ...thread, id: queueEntryId, origin: "manual", input: submission.request.input });
+    if (result.status !== "started") throw new Error("Expected immediate queue start");
+    return { ...result, entry: { ...thread, id: result.entry.id } };
+  });
   const { writes, result } = await measureSqliteWrites(() => Promise.all([
     backend.submitTurnRequest(submission), openBackend().submitTurnRequest(submission),
   ]));
@@ -1361,10 +1446,13 @@ it("releases a failed durable attachment batch before restaging the same immutab
 });
 
 it("keeps a durable attachment queued until the owner confirms start and publishes each change once", async () => {
-  const { backend, owner, client, submitTurn } = await network(true, true);
+  const { backend, owner, client, submitTurn, methods } = await network(true, true);
   const request = durableFile();
   const receipt = await backend.submitTurnRequest(request);
   expect(receipt).toMatchObject({ state: "accepted", result: { queueStatus: "queued" } });
+  const uploads = methods.filter(method => method === "resource.prepare").length;
+  expect(await backend.submitTurnRequest(request)).toEqual(receipt);
+  expect(methods.filter(method => method === "resource.prepare")).toHaveLength(uploads);
   const observed: string[] = [];
   const failed = vi.fn();
   const watch = client.subscribeCommand({ tag: "turn.start", requestId: receipt.id, owner: "owner",

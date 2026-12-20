@@ -95,14 +95,16 @@ export function bindOwnerTurnInbox(owner: string, registry: DesktopBackendRegist
         sourceInstanceId,
         resolveSourceInstance,
       });
-      const response = await startOwnerTurn(registry, {
+      return startOwnerTurn(registry, {
         ...request,
         messageOrigin,
       }, sourceInstanceId === owner ? "unknown"
         : federationTurnInputSource(sourceInstanceId, messageOrigin, true));
+    },
+    onTurnAccepted: (scope, response) => {
+      const [, sourceInstanceId] = caller(scope);
       viewers.accepted(sourceInstanceId, { backend: response.backend, threadId: response.threadId },
         startTurnInputOutcome(response));
-      return response;
     },
     isQueued: async (receipt) => registry.hasQueuedTurn(receipt),
     steer: async (request, scope) => {

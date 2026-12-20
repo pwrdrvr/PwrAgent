@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   canonicalDurableTurnRequest,
   canonicalDurableSteerRequest,
@@ -86,6 +87,7 @@ export class DurableTurnRequestService {
     /** Refuse steer work before claiming it, while preserving completed replays. */
     admitSteer?: (request: DurableSteerPayload, scope: string) => Promise<void>;
     dispatch: (request: DurableTurnPayload & { queueEntryId: string }, scope: string) => Promise<StartTurnResponse>;
+    onTurnAccepted?: (scope: string, response: StartTurnResponse) => void;
     steer?: (request: DurableSteerPayload & { requestId: string }, scope: string) => Promise<ControlActiveTurnResponse>;
     isQueued?: (receipt: DurableTurnReceipt) => Promise<boolean>;
     now?: () => number;
@@ -241,7 +243,7 @@ export class DurableTurnRequestService {
             : "queueStatus" in result && result.queueStatus === "queued" ? "accepted" : "dispatched";
         // A late queue ACK cannot advance a projection already confirmed
         // by an earlier start/terminal event in this same dispatch.
-        if (current.requiresBlobGrant && current.state === state && current.result === result) return current;
+        if (current.requiresBlobGrant && current.state === state && isDeepStrictEqual(current.result, result)) return current;
         const receipt = {
           ...current, result,
           state,
@@ -250,6 +252,9 @@ export class DurableTurnRequestService {
         this.write(scope, receipt);
         return receipt;
       });
+      // Only the claimant attributes the input. An early start may already
+      // have replaced the queue entry in the committed projection.
+      if (!("operation" in settled) && settled.result) this.options.onTurnAccepted?.(scope, settled.result);
       // Shutdown may have retired a committed queued acceptance before the
       // dispatch promise settled. Do not acknowledge a FIFO that no longer exists.
       return await this.reconcile(scope, settled);
