@@ -175,7 +175,7 @@ function fixture(options: {
   const threads = [{ source: "codex", id: "agent-1", agent: { name: "Reviewer" } }] as NavigationThreadSummary[];
   const api = { workflow: request, listAutomations: async () => ({ automations: [] }) } as unknown as DesktopApi;
   const destination = (prKey?: string) => <AutomationsScreen desktopApi={api} threads={threads}
-    destination={{ section: "workflows", prKey }} />;
+    agents={<div>Agent directory</div>} destination={{ section: "workflows", prKey }} />;
   const view = render(options.window ? destination(options.prKey) : <WorkflowBrowser desktopApi={{} as DesktopApi} request={request} threads={threads} prKey={options.prKey} project={options.project}
     onOpenPrompts={options.onOpenPrompts} onOpenAgent={options.onOpenAgent}
     directories={[{ kind: "directory", label: "Example", path: "/src/Example" },
@@ -218,17 +218,25 @@ it("does not substitute a different linked run when refresh loses the selection"
   expect(screen.queryByText("Prepare release notes")).toBeNull();
 });
 
-it("holds the incoming PR outside the active scope while the setup draft is dirty", async () => {
+it.each(["Workflows", "Agents"])("shows the held PR beside the intact setup draft from %s", async origin => {
   const request = fixture({ window: true, runs: true, custom: customVersion() });
   fireEvent.click(await screen.findByRole("button", { name: "Set up" }));
   fireEvent.change(await screen.findByLabelText("Resolver template"), { target: { value: "unsaved" } });
+  if (origin === "Agents") {
+    fireEvent.click(button("Agents"));
+    expect(screen.getByText("Agent directory").closest("[hidden]")).toBeNull();
+  }
   const key = "github.com/owner/repo#7";
+  const notice = "Save or discard the current edits to open #7 · repo.";
   request.visit(key);
+  expect(screen.getByText(notice).closest("[hidden]")).toBeNull();
+  expect(button("Workflows").getAttribute("aria-current")).toBe("page");
   expect(screen.queryByTitle(key)).toBeNull();
   expect((screen.getByLabelText("Resolver template") as HTMLInputElement).value).toBe("unsaved");
   expect(request.mock.calls.some(([r]) => r.operation === "workflow_pr_runs")).toBe(false);
   fireEvent.click(button("Discard edits"));
   await screen.findByTitle(key);
+  expect(screen.queryByText(notice)).toBeNull();
   await screen.findByText("Prepare release notes");
 });
 

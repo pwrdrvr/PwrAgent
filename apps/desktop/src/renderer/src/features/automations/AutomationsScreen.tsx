@@ -102,7 +102,11 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
     // Each IPC delivery is a distinct visit, even for the same PR. Keep
     // the old browser and heading together until its draft guard releases.
     if (!target || appliedDestination.current === target) return;
-    if (target.section === "workflows" && workflowLocked) return;
+    if (target.section === "workflows" && workflowLocked) {
+      setAgents(false);
+      setWorkflows(true);
+      return;
+    }
     appliedDestination.current = target;
     if (target.section === "scripts") {
       openScriptWorkbench();
@@ -283,6 +287,8 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
 
         {visitedWorkflows && props.desktopApi?.workflow && <div className="automations-main" hidden={!workflows}>
           <WorkflowBrowser key={workflowVisit} onLockedChange={setWorkflowLocked}
+            heldDestination={workflowLocked && props.destination?.section === "workflows" && props.destination !== workflowTarget
+              ? props.destination : undefined}
             desktopApi={props.desktopApi} request={props.desktopApi.workflow} threads={props.threads}
             setupTarget={workflowTarget?.setup} headSha={workflowTarget?.headSha} onOpenTurn={props.onOpenWorkflowTurn}
             directories={props.directories} prKey={workflowTarget?.prKey} project={workflowTarget?.project} onOpenPrompts={props.onOpenPrompts}

@@ -18,7 +18,7 @@ import { WorkflowStepDetails, TurnLink, WorkflowTask, stepMode, type TaskRequest
 import { ReceiptDisclosure } from "./ReceiptDisclosure";
 import { Identity, ReceiptAction, ReceiptNavigation, RunIdentity, RunLinks, type OpenTurn } from "./WorkflowReceiptLinks";
 import { linkedRun, readRunPage, type ReceiptStep } from "./receipt-links";
-import type { WorkflowSetupTarget } from "./workflow-navigation";
+import type { WorkflowDestination, WorkflowSetupTarget } from "./workflow-navigation";
 import { WorkflowWebhook, type EndpointRequest } from "./WorkflowWebhook";
 import { WorkflowRead } from "./workflow-draft";
 import type { WorkflowProjects } from "./WorkflowProjects";
@@ -64,8 +64,13 @@ function StepCost({ charge, request }: { charge: StepAccounting; request?: TaskR
   </div>;
 }
 
-export function WorkflowBrowser({ desktopApi, onLockedChange, request, threads, directories, project, onOpenPrompts, onOpenAgent, onOpenTurn, onOpenFactory, prKey, headSha, setupTarget }: WorkflowProjects & {
+function prFilterLabel(prKey: string) {
+  return prKey.replace(/^.*\/([^/]+)#(\d+)$/, "#$2 · $1");
+}
+
+export function WorkflowBrowser({ desktopApi, heldDestination, onLockedChange, request, threads, directories, project, onOpenPrompts, onOpenAgent, onOpenTurn, onOpenFactory, prKey, headSha, setupTarget }: WorkflowProjects & {
   setupTarget?: WorkflowSetupTarget;
+  heldDestination?: WorkflowDestination;
   onLockedChange?: (locked: boolean) => void;
   headSha?: string;
   onOpenTurn?: OpenTurn;
@@ -188,11 +193,14 @@ export function WorkflowBrowser({ desktopApi, onLockedChange, request, threads, 
     open({ slug: graph.slug, action: "inspect", event: target?.event ?? (target && stockEvent(target.slug)) });
   };
   if (prKey && !links && !linkError && !error) return <p role="status">Loading pull request runs…</p>;
+  const pendingName = heldDestination
+    ? heldDestination.prKey ? prFilterLabel(heldDestination.prKey) : heldDestination.setup?.slug ?? "Workflows"
+    : setupTarget && applied.current !== setupTarget ? setupTarget.slug : undefined;
   return <section className="wf" aria-label="Workflow browser">
-    {setupTarget && locked && applied.current !== setupTarget && <p role="status">Save or discard the current edits to open {setupTarget.slug}.</p>}
+    {locked && pendingName && <p role="status">Save or discard the current edits to open {pendingName}.</p>}
     {target && catalog && !entry && <p role="alert">This workflow is unavailable.</p>}
     {prKey && <div className="wf-tools">
-      <span title={prKey}>{prKey.replace(/^.*\/([^/]+)#(\d+)$/, "#$2 · $1")} · {workflowCount(links?.length ?? 0, "run")}</span>
+      <span title={prKey}>{prFilterLabel(prKey)} · {workflowCount(links?.length ?? 0, "run")}</span>
       {draftEntry && <span>Save or discard edits to switch runs.</span>}
       {linkError && <span role="alert">Couldn’t load pull request runs. Refresh to try again.</span>}
       {headSha && <Identity label="PR rail head" value={headSha} />}
