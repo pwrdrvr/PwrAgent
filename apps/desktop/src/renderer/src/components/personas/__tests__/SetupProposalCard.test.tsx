@@ -62,3 +62,29 @@ it("ignores stale snapshots and serializes duplicate mirror clicks", async () =>
   expect(decide).toHaveBeenCalledTimes(1);
   unsubscribe();
 });
+
+it("expires both the approval and its notice without waiting for another IPC event", async () => {
+  vi.useFakeTimers();
+  const store = setupStore({
+    listSetupProposals: async () => [{ ...proposal, expiresAt: Date.now() + 100 }],
+  } as unknown as DesktopApi);
+  const unsubscribe = store.subscribe(() => {});
+  try {
+    await vi.advanceTimersByTimeAsync(99);
+    expect(store.snapshot().proposals?.[0].status).toBe("pending");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.snapshot().proposals?.[0].status).toBe("expired");
+  } finally {
+    unsubscribe();
+    vi.useRealTimers();
+  }
+});
+
+it("renders owner readback instead of repeating proposed settings", () => {
+  render(<SetupProposalCard proposal={{
+    ...proposal, status: "applied",
+    outcome: { status: "applied", remaining: [], readback: [{ setting: "tracking", value: "effective" }] },
+  }} busy={false} decide={vi.fn()} />);
+  expect(screen.getByLabelText("Actual settings")).toHaveTextContent('false"effective"');
+  expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+});

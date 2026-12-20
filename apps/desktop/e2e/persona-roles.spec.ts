@@ -26,6 +26,13 @@ test("manage a role without granting tools or dispatching a worker", async () =>
     await form.getByLabel("Description").fill("Fixture only");
     await button("Create role").click();
     await expect(panel.getByText(/None. Workers can’t call/)).toBeVisible();
+    await app.electronApp.evaluate(({ BrowserWindow }) => {
+      BrowserWindow.getAllWindows().find(item => item.webContents.getURL().includes("#automations?"))!.setSize(560, 600);
+    });
+    await button("‹ Agents").click();
+    await panel.getByRole("button", { name: /Fixture reviewer/ }).click();
+    await expect(button("‹ Agents")).toBeVisible();
+    expect(await panel.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
     await button("Pause").click();
     await button("Resume").click();
     await button("Duplicate").click();

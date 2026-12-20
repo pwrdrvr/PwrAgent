@@ -17,6 +17,22 @@ export function setupStore(api: DesktopApi) {
   const listeners = new Set<() => void>();
   let unsubscribe: (() => void) | undefined;
   let generation = 0;
+  let expiration: ReturnType<typeof setTimeout> | undefined;
+  function updateProposals(items: SetupProposal[]) {
+    clearTimeout(expiration);
+    const now = Date.now();
+    let next = Infinity;
+    const proposals = items.map((item): SetupProposal => {
+      if (item.status !== "pending" && item.status !== "blocked") return item;
+      if (item.expiresAt <= now) return { ...item, status: "expired" };
+      next = Math.min(next, item.expiresAt);
+      return item;
+    });
+    if (Number.isFinite(next) && listeners.size) {
+      expiration = setTimeout(() => updateProposals(proposals), Math.min(next - now, 2_147_483_647));
+    }
+    publish({ proposals });
+  }
   function publish(patch: Partial<Snapshot>) {
     state = { ...state, ...patch };
     listeners.forEach((listener) => listener());
@@ -25,14 +41,17 @@ export function setupStore(api: DesktopApi) {
     const request = ++generation;
     try {
       const proposals = await api.listSetupProposals!();
-      if (generation === request) publish({ proposals, error: undefined });
+      if (generation === request) {
+        state = { ...state, error: undefined };
+        updateProposals(proposals);
+      }
     } catch (error) {
       if (generation === request) publish({ error: String(error) });
     }
   }
   return {
     snapshot: () => state,
-    subscribe(listener: () => void) {
+    subscribe(this: void, listener: () => void) {
       listeners.add(listener);
       if (listeners.size === 1) {
         unsubscribe = api.onSetupProposalsChanged?.(refresh);
@@ -42,12 +61,13 @@ export function setupStore(api: DesktopApi) {
         listeners.delete(listener);
         if (!listeners.size) {
           generation++;
+          clearTimeout(expiration);
           unsubscribe?.();
         }
       };
     },
     refresh,
-    async decide(input: SetupProposalDecision) {
+    async decide(this: void, input: SetupProposalDecision) {
       const { id, version } = input;
       if (!api.decideSetupProposal || state.error || state.busy.has(id)
         || !state.proposals?.some((item) => item.id === id && item.version === version)) return;

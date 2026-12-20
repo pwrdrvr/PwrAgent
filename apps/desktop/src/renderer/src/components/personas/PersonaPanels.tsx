@@ -33,12 +33,12 @@ function Worker({ worker, role, onOpenThread }: PanelProps & { worker: PersonaWo
   return <div className="persona-worker">
     <div className="persona-row">
       {role && <strong>Worker · {role.name}</strong>}
-      {worker.agentName && <AgentThreadChip />}
+      {worker.agentName && <><AgentThreadChip /> {worker.agentName}</>}
       {worker.fullAccess && <span className="chip"><TerminalIcon size={14} /> Full access</span>}
     </div>
     <div>{worker.name} · {worker.status} · {worker.projectKey ?? "All projects"}</div>
     <EffectiveGrants grants={worker.grants} />
-    {worker.blockedReason && <div>{worker.blockedReason}</div>}
+    {worker.blockedReason && <div className="persona-warn">{worker.blockedReason}</div>}
     <button className="button button--secondary" onClick={() => onOpenThread(worker.backend, worker.threadId)}>Open thread</button>
   </div>;
 }
@@ -62,7 +62,7 @@ function DeleteMenu({ remove }: { remove: () => void }) {
 
 function summary(role: AssignedAgent, directory: PersonaDirectory) {
   return [role.mode === "singleton" ? "Standing" : "Per task", role.projectKey ?? "All projects",
-    role.paused && "Paused", directory.queueDepth[role.id] !== undefined && "Queue " + directory.queueDepth[role.id]]
+    role.mode === "singleton" && directory.queueDepth[role.id] !== undefined && "Queue " + directory.queueDepth[role.id]]
     .filter(Boolean).join(" · ");
 }
 
@@ -85,7 +85,7 @@ function RoleDetails({ role, directory, index, disabled, mutate, edit, onOpenThr
   return <article className="persona-card">
     <strong>{role.name}</strong>
     <div>{role.description}</div>
-    <div>{summary(role, directory)}</div>
+    <div>{summary(role, directory)} {role.paused && <span className="chip">Paused</span>}</div>
     {!disabled && <div className="persona-row">
       <button className="button button--secondary" onClick={() => mutate({
         ...identity, action: role.paused ? "resume" : "pause",
@@ -110,7 +110,9 @@ function RoleDetails({ role, directory, index, disabled, mutate, edit, onOpenThr
     </div>}
     <strong>Runs as</strong>
     <div>{role.defaultBackend} · {role.defaultModel} · {role.defaultReasoningEffort}
-      {unavailable ? <span className="chip persona-warn">Unavailable</span> : null}
+      {unavailable ? <span className="chip persona-warn">Unavailable</span>
+        : backend?.available && models?.some((item) => item.id === role.defaultModel)
+          ? <span className="chip">Available</span> : null}
     </div>
     {workers.slice(0, role.mode === "singleton" ? 1 : 5).map((worker) => <div key={workerKey(worker)}>
       <Worker worker={worker} role={role} onOpenThread={onOpenThread} />
@@ -129,6 +131,7 @@ function RoleDetails({ role, directory, index, disabled, mutate, edit, onOpenThr
 
 export function AgentsPanel({ onOpenThread }: PanelProps) {
   const { directory, busy, error, refresh, mutate, editable } = usePersonaDirectory();
+  const [fullOnly, setFullOnly] = useState(false);
   const [selected, setSelected] = useState<string>();
   const [draft, setDraft] = useState<RoleDraft>();
   const index = useMemo(() => directory && indexDirectory(directory), [directory]);
@@ -153,11 +156,15 @@ export function AgentsPanel({ onOpenThread }: PanelProps) {
         </div>
         {roles.map((item) => <button key={item.id} className="persona-role" disabled={busy || Boolean(draft)}
           aria-pressed={item === role} onClick={() => setSelected(item.id)}>
-          <strong>{item.name}</strong>
+          <strong>{item.name} {item.paused && <span className="chip">Paused</span>}</strong>
           <span>{summary(item, directory)}</span>
         </button>)}
-        {index.unassigned.some((worker) => worker.agentName) && <strong>Agent threads</strong>}
-        {index.unassigned.filter((worker) => worker.agentName).map((worker) =>
+        <strong>Agent threads</strong>
+        <div className="persona-row" role="group" aria-label="Agent thread filters">
+          <button className="button button--secondary" aria-pressed={!fullOnly} onClick={() => setFullOnly(false)}>All</button>
+          <button className="button button--secondary" aria-pressed={fullOnly} onClick={() => setFullOnly(true)}>Full access</button>
+        </div>
+        {index.unassigned.filter((worker) => worker.agentName && (!fullOnly || worker.fullAccess)).map((worker) =>
           <Worker key={workerKey(worker)} worker={worker} onOpenThread={onOpenThread} />)}
       </div>
       <div className="persona-detail">

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { TaskThread } from "@pwragent/shared/assigned-agents";
 import type { FactorySetupGrant, SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
 import { useSetupProposals } from "../../lib/useSetupProposals";
@@ -27,23 +27,12 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
   const [reason, setReason] = useState("");
   const [expanded, setExpanded] = useState(false);
   const [excluded, setExcluded] = useState<FactorySetupGrant[]>([]);
-  const [expired, setExpired] = useState(() => expiresAt <= Date.now());
+  const expired = expiresAt <= Date.now();
   const pending = proposal.status === "pending" || proposal.status === "blocked";
-  useEffect(() => {
-    if (!pending || expired) return;
-    let timer: ReturnType<typeof setTimeout>;
-    function tick() {
-      const remaining = expiresAt - Date.now();
-      if (remaining <= 0) setExpired(true);
-      else timer = setTimeout(tick, Math.min(remaining, 2_147_483_647));
-    }
-    tick();
-    return () => clearTimeout(timer);
-  }, [pending, expired, expiresAt]);
   const status = pending && expired ? "expired" : proposal.status;
   const blocked = new Set(plan.prerequisites.map((entry) => entry.grant));
   const grants = plan.requiredGrants.filter((grant) => !blocked.has(grant) && !excluded.includes(grant));
-  const canApprove = pending && !expired && !busy && grants.length > 0;
+  const canApprove = pending && !expired && !busy && (grants.length > 0 || !plan.requiredGrants.length);
   function approve() {
     if (canApprove && Date.now() < expiresAt) decide?.({ id, version, action: "approve", grants });
   }
@@ -70,8 +59,8 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
       </header>
       <div>Who applies it · {agent ? agent.name + " · Existing Agent" : "New Setup Agent (created if you approve)"}</div>
       <div>{plan.instanceId} · {plan.projectKey} {plan.repositoryKey && "· " + plan.repositoryKey}</div>
-      {pending && <div>Approve to apply these changes once. Expires {new Date(expiresAt).toLocaleString()}</div>}
-      <div>Grants · <code>{plan.requiredGrants.join(", ")}</code></div>
+      {pending && !expired && <div>Approve to apply these changes once. Expires {new Date(expiresAt).toLocaleString()}</div>}
+      <div>Grants · <code>{plan.requiredGrants.join(", ") || "None"}</code></div>
       <section aria-label={applied ? "Actual settings" : "Changes"}>
         <strong>{applied ? "Actual settings" : "Changes"}</strong>
         <div className="persona-diff persona-head"><span>Setting</span><span>{applied ? "Was" : "Now"}</span>
@@ -113,7 +102,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
             ))}
           </div>}
           <button className="button button--secondary" disabled={busy || !pending} onClick={deny}>Deny</button>
-          {pending && <input aria-label="Reason for denial" placeholder="Reason for denial (optional)"
+          {pending && <input aria-label="Reason for denial" maxLength={512} placeholder="Reason for denial (optional)"
             value={reason} onChange={(event) => setReason(event.target.value)} />}
         </>}
         {["expired", "stale", "blocked", "partial"].includes(status) &&

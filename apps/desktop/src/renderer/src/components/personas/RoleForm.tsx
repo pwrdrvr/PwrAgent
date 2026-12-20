@@ -51,7 +51,7 @@ export function RoleForm({ draft, directory, busy, save, cancel }: {
   const models = catalog?.models ?? [];
   const selected = models.find((item) => item.id === model);
   const efforts = selected?.reasoningEfforts ?? catalog?.reasoningEfforts ?? [];
-  const valid = name && description && (edit || (slug && !collision && model));
+  const valid = name && description && (edit || (/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(slug) && !collision && model && effort));
   const label = edit ? "Edit role" : "Create role";
   function changeName(value: string) {
     set("name", value.slice(0, 60));
@@ -69,7 +69,6 @@ export function RoleForm({ draft, directory, busy, save, cancel }: {
           name, description, slug, mode, scope: project ? "project" : "profile",
           ...(project ? { projectKey: project } : {}),
           defaultBackend: backend, defaultModel: model, defaultReasoningEffort: effort,
-          ...(role?.instructionsTemplateId ? { instructionsTemplateId: role.instructionsTemplateId } : {}),
           toolAllowlist: [],
         } });
       }}>
@@ -79,12 +78,12 @@ export function RoleForm({ draft, directory, busy, save, cancel }: {
         options={directory.presets.map((item) => ({ value: item.id, label: item.name }))}
         onChange={(id) => changeName(directory.presets.find((item) => item.id === id)?.name ?? "")} />}
       <label>Name<input required maxLength={60} value={values.name} onChange={(e) => changeName(e.target.value)} /></label>
-      <label>Slug<input required readOnly={edit} value={slug} onChange={(e) => {
+      <label>Slug<input required maxLength={80} readOnly={edit} value={slug} onChange={(e) => {
         setManual(true);
         set("slug", e.target.value);
       }} /></label>
       {collision && <div role="alert">Slug in use in {project || "All projects"}</div>}
-      <label>Description<textarea required rows={3} value={values.description}
+      <label>Description<textarea required maxLength={2048} rows={3} value={values.description}
         onChange={(e) => set("description", e.target.value)} /></label>
       {edit ? <>
         <div>{mode === "singleton" ? "Standing" : "Per task"} · {project || "All projects"}</div>
@@ -101,6 +100,7 @@ export function RoleForm({ draft, directory, busy, save, cancel }: {
         <Select aria-label="Scope" value={project} onChange={(value) => set("project", value)}
           options={[{ value: "", label: "All projects" }, ...directory.projects.map((value) => ({ value, label: value }))]} />
         <strong>Runs as</strong>
+        {!model && <div role="status">Choose an available backend and model.</div>}
         <Select aria-label="Backend" value={backend} placeholder={backend}
           options={directory.backends.filter((item) => item.available).map((item) => ({ value: item.kind, label: item.label }))}
           onChange={(value) => {
@@ -109,20 +109,19 @@ export function RoleForm({ draft, directory, busy, save, cancel }: {
             const options = directory.backends.find((item) => item.kind === value)?.launchpadOptions;
             const next = options?.models?.find((item) => item.current) ?? options?.models?.[0];
             set("model", next?.id ?? "");
-            set("effort", next?.defaultReasoningEffort ?? next?.reasoningEfforts?.[0] ?? options?.reasoningEfforts?.[0] ?? "");
+            set("effort", next?.defaultReasoningEffort ?? next?.reasoningEfforts?.[0] ?? options?.reasoningEfforts?.[0] ?? directory.defaults.defaultReasoningEffort);
           }} />
         <Select aria-label="Model" value={model} placeholder={model || "Choose model"}
           options={models.map((item) => ({ value: item.id, label: item.label ?? item.id }))}
           onChange={(value) => {
             set("model", value);
             const next = models.find((item) => item.id === value);
-            set("effort", next?.defaultReasoningEffort ?? next?.reasoningEfforts?.[0] ?? catalog?.reasoningEfforts?.[0] ?? "");
+            set("effort", next?.defaultReasoningEffort ?? next?.reasoningEfforts?.[0] ?? catalog?.reasoningEfforts?.[0] ?? directory.defaults.defaultReasoningEffort);
           }} />
         <Select aria-label="Reasoning" value={effort} placeholder={effort || "Default"}
           options={efforts.map((value) => ({ value, label: value }))} onChange={(value) => set("effort", value)} />
-        {role?.instructionsTemplateId && <div>Instructions template · {role.instructionsTemplateId}</div>}
         <div>Authority: none. Ask from any thread, then approve the proposal.</div>
-        {duplicate && <div>Grants aren’t copied.</div>}
+        {duplicate && <div>The tool allowlist isn’t copied.</div>}
       </>}
       <div className="persona-row">
         {discard ? <>

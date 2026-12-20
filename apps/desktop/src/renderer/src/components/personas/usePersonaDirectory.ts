@@ -22,14 +22,15 @@ export function usePersonaDirectory() {
       if (serial.current === request) setError(String(failure));
     }
   }, [api]);
+  const invalidate = useCallback(() => { serial.current++; }, []);
   useEffect(() => {
     void refresh();
     window.addEventListener("focus", refresh);
     return () => {
-      serial.current++;
+      invalidate();
       window.removeEventListener("focus", refresh);
     };
-  }, [refresh]);
+  }, [refresh, invalidate]);
   async function mutate(input: PersonaMutation) {
     if (!api?.mutatePersona || mutating.current) return;
     mutating.current = true;
