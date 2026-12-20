@@ -544,8 +544,9 @@ describe("Claude SDK backend", () => {
     }
   });
 
-  it.skipIf(process.platform !== "darwin")("keeps a connected native server across Claude catalog edits until close", async () => {
-    const setMcpServers = vi.fn().mockResolvedValue({ added: [], removed: [], errors: {} });
+  it.skipIf(process.platform !== "darwin")("keeps the native MCP server when an optional server fails during startup", async () => {
+    const setMcpServers = vi.fn().mockResolvedValue({ added: [], removed: [], errors: {} })
+      .mockResolvedValueOnce({ added: ["pwragent"], removed: [], errors: { other: "fixture connection refused" } });
     const mcpServerStatus = vi.fn().mockResolvedValue([{ name: "pwragent", status: "connected" }]);
     const f = await fixture(async function* (_options, prompt) {
       yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;

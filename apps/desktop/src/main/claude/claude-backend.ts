@@ -470,10 +470,9 @@ const CLAUDE_MCP_STARTUP_TIMEOUT_MS = 30_000;
 async function configureClaudeStartupMcp(
   query: Query,
   servers: NonNullable<Options["mcpServers"]>,
-  initialize: boolean,
-  signal: AbortSignal,
-  timeoutMs: number,
-  verifyOwnedConnection = false,
+  { initialize, signal, timeoutMs, threadId, verifyOwnedConnection = false }: {
+    initialize: boolean; signal: AbortSignal; timeoutMs: number; threadId: string; verifyOwnedConnection?: boolean;
+  },
 ): Promise<void> {
   const timer = new AbortController();
   const waitSignal = AbortSignal.any([signal, timer.signal]);
@@ -491,8 +490,18 @@ async function configureClaudeStartupMcp(
           const result = await query.setMcpServers(servers).catch((error: unknown) => {
             throw new Error("Claude Code could not attach the MCP servers. Check the connections and try again.", { cause: error });
           });
-          if (Object.keys(result.errors).length > 0) {
-            throw new Error("Claude Code refused one or more MCP servers. Check the connections and try again.");
+          waitSignal.throwIfAborted();
+          const failedServers = Object.keys(servers).filter((name) => Object.hasOwn(result.errors, name));
+          if (failedServers.length > 0) {
+            // SDK error text can contain credentials or server configuration.
+            claudeBackendLog.warn("Claude could not connect to some MCP servers during startup", {
+              threadId, serverNames: failedServers.slice(0, 20), failedServerCount: failedServers.length,
+            });
+          }
+          // The SDK has already applied the other servers. Keep the native
+          // PwrAgent connection check and fallback specific to its own server.
+          if (failedServers.includes(PWRAGENT_TOOL_NAMESPACE)) {
+            throw new Error("Claude Code could not connect to PwrAgent's MCP server. Try again.");
           }
         }
         if (verifyOwnedConnection) {
@@ -2309,15 +2318,17 @@ export class ClaudeBackend {
       try {
         // The SDK buffers the prompt during initialize, so its query object
         // alone is not proof that Claude can accept the first message.
-        const mcpTimeout = this.options.mcpStartupTimeoutMs ?? CLAUDE_MCP_STARTUP_TIMEOUT_MS;
+        const mcpStartup = {
+          threadId, signal: controller.signal, timeoutMs: this.options.mcpStartupTimeoutMs ?? CLAUDE_MCP_STARTUP_TIMEOUT_MS,
+        };
         if (initialMcpServers && Object.keys(initialMcpServers).length > 0 && (initializeMcp || !registerOwnedMcp)) {
-          await configureClaudeStartupMcp(current.query, initialMcpServers, initializeMcp, controller.signal, mcpTimeout);
+          await configureClaudeStartupMcp(current.query, initialMcpServers, { ...mcpStartup, initialize: initializeMcp });
         }
         if (registerOwnedMcp && config.mcpServers) {
           // Deliver the owned server only after the SDK's actual local child
           // has been pinned. Modern initialize still delivers other servers.
           if (!initializeMcp || !Object.keys(initialMcpServers ?? {}).length) {
-            await configureClaudeStartupMcp(current.query, {}, true, controller.signal, mcpTimeout);
+            await configureClaudeStartupMcp(current.query, {}, { ...mcpStartup, initialize: true });
           }
           const child = ownedChild;
           const registration = child ? await registerOwnedMcp(child, () => !controller.signal.aborted
@@ -2326,7 +2337,7 @@ export class ClaudeBackend {
             try {
               await configureClaudeStartupMcp(current.query, {
                 ...config.mcpServers, [PWRAGENT_TOOL_NAMESPACE]: registration.server,
-              }, false, controller.signal, mcpTimeout, true);
+              }, { ...mcpStartup, initialize: false, verifyOwnedConnection: true });
               current.ownedMcp = registration;
               current.onClosed.push(registration.revoke);
             } catch {
@@ -2335,7 +2346,7 @@ export class ClaudeBackend {
             }
           }
           if (!current.ownedMcp) {
-            await configureClaudeStartupMcp(current.query, config.mcpServers, false, controller.signal, mcpTimeout);
+            await configureClaudeStartupMcp(current.query, config.mcpServers, { ...mcpStartup, initialize: false });
           }
         }
         if (config.jobMonitorCreationEnabled !== undefined) {
