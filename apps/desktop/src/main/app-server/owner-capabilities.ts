@@ -1,5 +1,6 @@
 import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
-import type { FederationProtocolEngine } from "../federation/federation-coordinator";
+import type { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
+import type { FederationProtocolEngine, TurnEngine } from "../federation/federation-coordinator";
 import { getDesktopNavigationQueryStore } from "./navigation-query-store";
 import { isExplicitSettledPrRequest, navigationPullRequestProjection } from "./navigation-query-source";
 import { createOwnerCapabilitiesHost, OwnerNavigationService, type SidebarContext, type SidebarSource, type OwnerCapabilitiesHost } from "@pwragent/owner-core/owner-capabilities";
@@ -37,8 +38,31 @@ export function ownerCapabilities(registry: Registry): OwnerCapabilitiesHost {
   return host;
 }
 
-export function localEngine(owner: string, host: OwnerCapabilitiesHost, source?: SidebarSource): FederationProtocolEngine {
+export function localEngine(owner: string, host: OwnerCapabilitiesHost, source?: SidebarSource, ports?: {
+  inbox?: DurableTurnRequestService;
+  start?: TurnEngine["start"];
+  nativePayloadHash?: string;
+}): FederationProtocolEngine {
+  const context = (delegatedNamespace?: string) => ({
+    owner, principal: owner, route: [owner], delegatedNamespace, allows: () => true,
+    current: () => ({ control: true, durable: true, attachments: true }),
+  });
   return {
+    turns: {
+      async start(request) {
+        const start = ports?.start;
+        if (!start) throw new Error("Missing local turn port");
+        return host.turns.start(context(), request, () => start(request));
+      },
+      async submit(request) {
+        if (!ports?.inbox) throw new Error("Missing local inbox");
+        return host.turns.submit(context(request.callerScope), ports.inbox, request, ports.nativePayloadHash);
+      },
+      async get(request) {
+        if (!ports?.inbox) throw new Error("Missing local inbox");
+        return host.turns.get(context(request.callerScope), ports.inbox, request);
+      },
+    },
     sidebar: (request, options) => {
       if (!source) throw new Error("Missing local sidebar source");
       return host.navigation.sidebar(localSidebarContext(owner, options?.signal, options?.deadlineAt), request, source);

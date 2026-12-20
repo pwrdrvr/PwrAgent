@@ -546,7 +546,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 
 This section describes the desktop compatibility transport. The desktop still uses this encoding for thread files during the native rollout. The resource contract in §8.7 supersedes it when the resource methods are implemented.
 
-**1.6.x production offer.** The desktop host offers `0x1a8` (`CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL`, `CORE_STREAM_RELAY` and `CORE_NATIVE`) and version 1 of profiles 1 through 13 except for profile 2 (THREADS_CORE), which offers version 2. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
+**1.6.x production offer.** The desktop host offers `0x1a8` (`CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL`, `CORE_STREAM_RELAY` and `CORE_NATIVE`) and version 1 of profiles 1 through 13 except for profile 2 (THREADS_CORE), which offers version 3 and negotiates earlier versions. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
 
 **Route admission.** Profile key `0x0002` offers version 2 (DetCBOR singleton profile map `a1 02 02`). Apply §6.2 independently on every hop. The selected version MUST be ≥2 and the live grant MUST include `SCOPE_BLOB_WRITE` (bit 9, mask `0x0200`) for both file data and the subsequent references. The owner must advertise `turn_input_blobs` and each receiving router requires that capability from its incoming peer. Normal origin, relay, target and turn authorization still apply. Recheck the current grant after renewal. Peer directory advertisements cannot substitute for session negotiation.
 
@@ -617,6 +617,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 2 THREADS_CORE | — | 3 | `thread.subscribe` | R→O | transcript scope → §8.5 stream |
 | Topic's profile | — | source mask | `events.subscribe` | R→O/G | §8.5 typed topic → stream |
 | 2 THREADS_CORE | — | 1, 3 or 4 / 4, 7 or 8 | Q / D | R→O | thread metadata or sensitive read / operate, submit or manage (§8.6) |
+| 2 THREADS_CORE v3 | — | 519 | D | durable inline turn files and their receipts (§8.6) |
 | 2 THREADS_CORE v2 | 6 for resume | 256 / 512 | `resource.prepare`, `resource.open`, `resource.commit`, `resource.abort`, `resource.status` | R→O | §8.7 download / upload and Lane 5 |
 | 3 THREAD_TODOS | — | 1 / 8 | `collection.read`, Q / D | R→O | todos and reviews / mutations |
 | 4 THREAD_DEPENDENCIES | — | 1 / 8 | `collection.read` / D | R→O | edges / mutations |
@@ -885,6 +886,10 @@ Receipt  = {1: requestId, 2: owner, 3: payloadHash, 4: state, 5: acceptedAtMs,
             6: updatedAtMs, 7: expiresAtMs, 8?: queueEntryId, 9?: result,
             10?: outcome, 11: tag, 12: target, 13: snapshot (ReplayCursor)}
 ```
+
+**Desktop V1 durable file variant (THREADS_CORE v3).** Append optional true `durableFiles` to the turn.start target for both submit and lookup. Append a corresponding optional record to typedInput with key 1 optional zero-based text position and key 2 ordered kinds (1–8 entries, each file, sizedFile, image or namedImage). Supply exactly one committed turnInput ref per kind and at most one text item. Omitted text position requires empty input. An unnamed image uses resource name `image`. Only queue policy queue, optional model, clientUserMessageId and new_turn delivery are supported. No Factory or delegated target. Every hop requires mask 519, turn_control, durable_turn_requests_v1 and turn_input_blobs, including receipt reads. Select compatibility before staging for an older first hop or a different V1 input shape. Probe a routed v3 lookup before upload and refuse an unsupported onward link.
+
+For this variant alone, Dispatch and Receipt carry the V1 canonical SHA-256 digest. The owner verifies the bytes and reconstructs the ordered canonical request, including names, media types, optional sizes, createdAt and destination, before checking its hash and 64 KiB limit in the existing durable inbox. Transfer IDs and temporary paths never enter the digest. Retain the attachment grant and advance the receipt revision in each existing state commit. A lost reply permits lookup only. A queued receipt keeps its queue identity until independent owner evidence of a turn start.
 
 IDs and tags are nonempty text, times u64. Target is a ThreadKey or registered owner, project, service or allocation selector. `command.dispatch` takes Dispatch and returns Receipt. `command.receipt` takes Lookup and returns the same record under the same grants. Both responses include key 13 captured atomically with the returned receipt state in the command topic's log (§8.5). This read metadata is excluded from the payload hash. Bind the outer idempotency key to requestId. Hash the canonical map of keys 1, 2, 6 and 7 with SHA-256 (32 bytes), including preconditions and committed refs. Keep the original payload hash and lookup semantics for retained pre-cutover receipts.
 

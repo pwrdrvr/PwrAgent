@@ -5,13 +5,18 @@ import type { NavigationQueueProjectionRequest, FederationNavigationPageRequest,
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { Pwf3DesktopNavigation, type Reader } from "./pwf3-desktop-navigation";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
-import type { FederationProtocolEngine } from "./federation-coordinator";
+import type { FederationProtocolEngine, TurnEngine } from "./federation-coordinator";
 
 type RenameCommand = Omit<Extract<Dispatch, { tag: "thread.rename" }>, "owner" | "payloadHash">;
 
 export class Pwf3Engine implements FederationProtocolEngine {
   constructor(private readonly client: { dispatch?(command: RenameCommand): Promise<Receipt>; peer?: string; navigation?: Reader },
-    private readonly defaultPageSize = 50) {}
+    private readonly defaultPageSize = 50, private readonly turnPort?: TurnEngine) {}
+
+  get turns(): TurnEngine {
+    if (!this.turnPort) throw Object.assign(new Error("Turns unavailable"), { code: WireErrorCode.ERR_UPGRADE_REQUIRED });
+    return this.turnPort;
+  }
 
   async sidebar(request: FederationNavigationPageRequest, options?: FederationRpcRequestOptions) {
     const { peer, navigation } = this.client;

@@ -1868,10 +1868,19 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         return value;
       };
       const request = submission("Invented durable queued input");
+      request.request.input.push({ type: "file", name: "test.bin", mimeType: "application/octet-stream", data: "AP8M6w==" });
+      request.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest(host.ownerInstanceId, request)).digest("hex");
       const receipts = await Promise.all(Array.from({ length: 8 }, () => runtime.submitDurableTurnRequest("mobile:device", request, target)));
       const receipt = receipts[0]!;
       expect(receipts.every(result => result.queueEntryId === receipt.queueEntryId)).toBe(true);
       expect(receipt).toMatchObject({ state: "accepted", result: { queueStatus: "queued", queueEntryId: receipt.queueEntryId } });
+      const queued = await host.client.readQueuedTurn({ ...identity, queueEntryId: receipt.queueEntryId });
+      expect(queued.input, host.name).toEqual([request.request.input[0], expect.objectContaining({
+        type: "localFile", name: "test.bin", mimeType: "application/octet-stream", sizeBytes: 4,
+      })]);
+      const file = queued.input[1];
+      if (file?.type !== "localFile") throw new Error("Missing owner attachment");
+      expect(readFileSync(file.path)).toEqual(Buffer.from([0, 255, 12, 235]));
       const lookup = { ...identity, id: request.clientRequest.id };
       expect(await runtime.getDurableTurnRequest("other-device", lookup, target)).toBeNull();
       expect((await host.client.getNavigationQueueProjection({ protocol: 2, ref: identity })).entries.map(entry => entry.queueEntryId)).toEqual([receipt.queueEntryId]);

@@ -68,7 +68,6 @@ import { appendFederationRefusalAudit } from "@pwragent/federation/federation-re
 import { containedFederationNotificationAllowed } from "@pwragent/federation/federation-backend-methods";
 import { FEDERATION_MEMBER_ROLE_DECLARE_METHOD, FEDERATION_PEER_ROLE_METHOD, FEDERATION_PEER_ROLE_CHANGED_METHOD, FEDERATION_PROBE_ROUTE_METHOD } from "@pwragent/federation/federation-backend-methods";
 import {
-  resolveDurableFederationCallerOrigin,
   resolveFederatedCallerOrigin,
 } from "@pwragent/shared/provider-automation-policy";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
@@ -599,14 +598,13 @@ import { getDesktopSettingsService } from "../settings/desktop-settings-singleto
 import { isAppStateInitialized } from "../storage/desktop-runtime-storage";
 import { desktopFederationState, createFederationStorage, createDurableTurnRequestStorage, type FederationStorage } from "../storage/desktop-federation-storage";
 import { DurableTurnRequestService, DurableTurnRequestError } from "@pwragent/owner-core/durable-turn-request-service";
-import { durableFederationCallerScope, authenticateMessageOrigin, federationTurnInputSource } from "./federation-backend-bridge";
+import { bindOwnerTurnInbox, startOwnerTurn } from "./owner-turn-inbox";
+import { durableFederationCallerScope } from "./federation-backend-bridge";
 import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import {
   TurnInputViewers,
   mountCreatedThreadOnTurnViewers,
   type CreatedThreadPublication,
-  startTurnInputOutcome,
-  steerInputOutcome,
   type CreatedThread,
 } from "./turn-input-viewers";
 import { FACTORY_BUILDER_ISOLATION } from "@pwragent/shared/contracts/durable-turn-requests";
@@ -1825,7 +1823,9 @@ export class DesktopFederationRuntime {
       this.assertDurableTurnPeer(target);
       return this.remoteBackend(target).submitTurnRequest({ ...request, callerScope });
     }
-    return this.durableTurnRequestService().submit(durableFederationCallerScope(this.ensureLocalInstanceId(), callerScope), request, nativePayloadHash);
+    return localEngine(this.ensureLocalInstanceId(), ownerCapabilities(getDesktopBackendRegistry()), undefined, {
+      inbox: this.durableTurnRequestService(), nativePayloadHash,
+    }).turns.submit({ ...request, callerScope });
   }
 
   async getDurableTurnRequest(
@@ -1837,7 +1837,9 @@ export class DesktopFederationRuntime {
       this.assertDurableTurnPeer(target);
       return this.remoteBackend(target).getTurnRequest({ ...request, callerScope });
     }
-    return this.durableTurnRequestService().get(durableFederationCallerScope(this.ensureLocalInstanceId(), callerScope), request);
+    return localEngine(this.ensureLocalInstanceId(), ownerCapabilities(getDesktopBackendRegistry()), undefined, {
+      inbox: this.durableTurnRequestService(),
+    }).turns.get({ ...request, callerScope });
   }
 
   async submitDurableSteerRequest(
@@ -1900,85 +1902,11 @@ export class DesktopFederationRuntime {
 
   private durableTurnRequestService(): DurableTurnRequestService {
     if (!this.durableTurnRequests) {
-      const backend = localBackendOperations();
-      this.durableTurnRequests = new DurableTurnRequestService({
-        storage: createDurableTurnRequestStorage(),
-        ownerInstanceId: this.ensureLocalInstanceId(),
-        admitTurn: async (request, scope) => {
-          const parsedScope = JSON.parse(scope) as string[];
-          const sourceInstanceId = parsedScope[1]!;
-          const callerScope = parsedScope[2];
-          const messageOrigin = authenticateMessageOrigin({
-            messageOrigin: request.messageOrigin,
-            sourceInstanceId,
-            resolveSourceInstance: (instanceId) => this.resolveThreadMessageOriginInstance(instanceId),
-          });
-          assertDesktopProviderAutomationAllowed({
-            provider: request.backend,
-            callerOrigin: resolveDurableFederationCallerOrigin({
-              callerScope,
-              messageOrigin,
-            }),
-          });
-          if (getOwnerHostServices().runtimePolicy?.codexOpenAiProviderEnabled === false) {
-            await getDesktopBackendRegistry().assertThreadCodexInferenceAvailable(request);
-          }
-        },
-        admitSteer: async (request, scope) => {
-          const parsedScope = JSON.parse(scope) as string[];
-          const callerScope = parsedScope[2];
-          assertDesktopProviderAutomationAllowed({
-            provider: request.backend,
-            callerOrigin: resolveDurableFederationCallerOrigin({ callerScope }),
-          });
-        },
-        authorize: async (_scope, request) => {
-          const thread = await getDesktopBackendRegistry().resolveThread(
-            { backend: request.backend, threadId: request.threadId },
-            "durable-turn-ownership",
-          );
-          if (!thread) throw new DurableTurnRequestError("request_destination_unavailable");
-        },
-        dispatch: async (request, scope) => {
-          const parsedScope = JSON.parse(scope) as string[];
-          const sourceInstanceId = parsedScope[1]!;
-          const messageOrigin = authenticateMessageOrigin({
-            messageOrigin: request.messageOrigin,
-            sourceInstanceId,
-            resolveSourceInstance: (instanceId) => this.resolveThreadMessageOriginInstance(instanceId),
-          });
-          const response = await backend.startTurn({
-            ...request,
-            messageOrigin,
-          }, sourceInstanceId === this.ensureLocalInstanceId() ? "unknown"
-            : federationTurnInputSource(sourceInstanceId, messageOrigin, true));
-          this.turnViewers.accepted(sourceInstanceId, { backend: response.backend, threadId: response.threadId },
-            startTurnInputOutcome(response));
-          return response;
-        },
-        isQueued: async (receipt) => getDesktopBackendRegistry().hasQueuedTurn(receipt),
-        steer: async (request, scope) => {
-          const parsedScope = JSON.parse(scope) as string[];
-          const sourceInstanceId = parsedScope[1]!;
-          const response = await backend.controlActiveTurn!({
-            ...request,
-            operation: "steer",
-          });
-          this.turnViewers.accepted(sourceInstanceId,
-            { backend: response.backend, threadId: response.threadId }, steerInputOutcome(response));
-          return response;
-        },
-      });
-      const service = this.durableTurnRequests;
-      this.unsubscribeDurableTurnEvents = getDesktopBackendRegistry().onEvent((event) => {
-        if (event.notification.method === "thread/turnQueue/updated") {
-          const params = event.notification.params as {
-            threadId: string; queueEntryId: string; status: string; turnId?: string; terminalStatus?: string;
-          };
-          service.observeQueueEvent({ backend: event.backend, ...params });
-          this.turnViewers.queueEntryChanged({ backend: event.backend, ...params });
-        }
-      });
+      const binding = bindOwnerTurnInbox(this.ensureLocalInstanceId(), getDesktopBackendRegistry(),
+        localBackendOperations(), this.turnViewers, createDurableTurnRequestStorage(),
+        id => this.resolveThreadMessageOriginInstance(id));
+      this.durableTurnRequests = binding.service;
+      this.unsubscribeDurableTurnEvents = binding.unsubscribe;
     }
     return this.durableTurnRequests;
   }
@@ -6603,6 +6531,7 @@ export class DesktopFederationRuntime {
             },
             allowThreadManage: peer => this.nativeManagePeers().has(peer),
             desktop: {
+              durableTurns: this.durableTurnRequestService(),
               registry: getDesktopBackendRegistry(),
               backend: localBackendOperations(() => this.receiverPermissions()),
               reviews: localThreadTodoOperations,
@@ -11925,38 +11854,7 @@ function localBackendOperations(
       request: FederationStartTurnRequest,
       turnInputSource?: TurnInputSource,
     ): Promise<StartTurnResponse> {
-      // A peer agent's message into a paused project here is refused, as a
-      // local agent's is; a remote operator's composer is not.
-      getDesktopBackendRegistry().assertProjectAcceptsThreadMessage(request);
-      assertDesktopProviderAutomationAllowed({
-        provider: request.backend,
-        callerOrigin: resolveFederatedCallerOrigin(request.messageOrigin),
-      });
-      const submitted = await getDesktopBackendRegistry().submitTurn({
-        ...request,
-        origin: "manual",
-      }, turnInputSource);
-      const turnError = submitted.status === "started"
-        ? getDesktopBackendRegistry().getTurnError(request.backend, request.threadId, submitted.turnId) : undefined;
-      return submitted.status === "started"
-        ? {
-            ...(turnError ? { turnError } : {}),
-            backend: submitted.entry.backend,
-            threadId: submitted.entry.threadId,
-            turnId: submitted.turnId,
-            queueStatus: "started",
-            queueEntryId: submitted.entry.id,
-          }
-        : {
-            backend: submitted.entry.backend,
-            threadId: submitted.entry.threadId,
-            turnId: submitted.entry.id,
-            queueStatus: "queued",
-            queueEntryId: submitted.entry.id,
-            position: submitted.position,
-            ...(submitted.sendPosition === undefined ? {} : { sendPosition: submitted.sendPosition }),
-            ...(submitted.queueBlocker ? { queueBlocker: submitted.queueBlocker } : {}),
-          };
+      return startOwnerTurn(getDesktopBackendRegistry(), request, turnInputSource);
     },
     async replaceQueuedMessage(request) {
       getDesktopBackendRegistry().assertProjectAcceptsThreadMessage(request);

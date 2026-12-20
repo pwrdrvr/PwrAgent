@@ -196,13 +196,19 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
             const reviewed = call.method !== "domain.read" && call.request.tag === "todo.action";
             const current = access(link, path, target, reviewed);
             if (!current || (authorized && !authorized())) return;
+            const files = call.method !== "domain.read" && call.request.tag === "turn.start" && call.request.target.durableFiles;
+            function permitted(access: NonNullable<typeof current>) {
+              return !files || [access.direct, access.caps].every(caps => caps.includes("turn_control")
+                && caps.includes("turn_input_blobs") && caps.includes("durable_turn_requests_v1"));
+            }
+            if (!permitted(current)) return;
             const rechecking = authorized !== undefined;
             const { source, grants, role, onward } = current;
             const required = call.method === "command.receipt" ? grants & (route?.effectiveScopeMask ?? grants)
               : call.operation.requiredGrantScopes;
             authorized = () => {
               const live = access(link, path, target, reviewed);
-              return !!live && live.onward === onward && !(required & ~live.grants);
+              return !!live && permitted(live) && live.onward === onward && !(required & ~live.grants);
             };
             // Device IDs are key-bound by enrollment. Only a verified transit
             // path may attest a namespace on behalf of another origin.
@@ -231,7 +237,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
                 // The in-flight lookup pins all grants above. Later receipt reads
                 // check the saved command's requirements against this live mask.
                 const live = access(link, path, target, reviewed);
-                if (!live || live.onward !== onward) return;
+                if (!live || !permitted(live) || live.onward !== onward) return;
                 const remaining = effective & live.grants;
                 if (dispatchGrants & ~remaining) return;
                 const lostThreadAccess = full && (effective & Pwf3GrantScope.SCOPE_THREAD_OPERATE)

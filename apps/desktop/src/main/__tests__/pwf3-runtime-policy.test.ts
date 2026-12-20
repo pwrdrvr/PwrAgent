@@ -62,7 +62,7 @@ it.each(["safeStorage", "file-key"] as const)("requires encrypted %s storage, pe
       } while (queue.length);
       expect(client.features).toBe(0x1a9n);
       expect(client.peerRole).toBe(4);
-      expect(client.profiles).toEqual(new Map(Array.from({ length: 13 }, (_, i) => [i + 1, i === 1 ? 2 : 1])));
+      expect(client.profiles).toEqual(new Map(Array.from({ length: 13 }, (_, i) => [i + 1, i === 1 ? 3 : 1])));
       expect(server.peer).toBe("viewer");
       client.request(1, "thread.describe", 1000, tuple(tuple("t", "codex"), true), client.signal);
       do {

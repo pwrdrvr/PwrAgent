@@ -1,7 +1,8 @@
+import { bindOwnerTurnInbox } from "../../federation/owner-turn-inbox";
+import { SqliteDurableTurnRequestStore } from "../../storage/durable-turn-request-store";
 import { FEDERATION_BACKEND_METHOD_CAPABILITIES } from "@pwragent/federation/federation-backend-methods";
 import { FederationRouter } from "@pwragent/federation/federation-router";
-import { FederationRemoteBackendClient } from "../../federation/federation-backend-bridge";
-import { registerLegacyThreads } from "../../federation/legacy-thread-engine";
+import { registerFederationBackendHandlers, additionalFederationBackendCapabilities, FederationRemoteBackendClient } from "../../federation/federation-backend-bridge";
 import { ownerCapabilities } from "../../app-server/owner-capabilities";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { createHash, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
@@ -25,13 +26,16 @@ import { resetPwf3Telemetry } from "../../federation/pwf3-telemetry";
 type Host = Parameters<typeof bindDesktopEngine>[2];
 const thread = { backend: "codex", threadId: "t" } as const;
 export async function network(routed: boolean, queued = false, factoryGrant?: boolean,
-  observe?: (receiver: string, sender: string, frame: Pwf3Frame) => void) {
+  observe?: (receiver: string, sender: string, frame: Pwf3Frame) => void, ownerThreadsVersion?: number) {
   const root = mkdtempSync(join(tmpdir(), "pwf3-engine-"));
   const db = StateDb.open(join(root, "db"));
   attachSqliteWriteMetrics({ db: db.raw, dbPath: db.raw.name });
   const methods: string[] = [];
   const received = vi.fn(async () => true);
-  const submitTurn = vi.fn(async (_request: { input: { text: string; data: string }[] }) => queued ? { status: "queued" } : { status: "started", turnId: "next" });
+  const submitTurn = vi.fn(async (request: { input: { text: string; data: string }[]; queueEntryId?: string }) => {
+    const entry = { ...thread, id: request.queueEntryId };
+    return queued ? { status: "queued", entry } : { status: "started", turnId: "next", entry };
+  });
   const renameThread = vi.fn();
   const legacy = vi.fn(() => { throw new Error("Unexpected legacy traffic"); });
   const close: (() => void)[] = [];
@@ -50,7 +54,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const key = createPublicKey(privateKey).export({ type: "spki", format: "der" }).subarray(-32);
     const identity = { id: local, scopes: 4095n, key, sign: (data: Uint8Array) => sign(null, data, privateKey) };
     const caps: FederationCapability[] = [
-      "gateway_relay", "thread_navigation", "thread_detail", "turn_control", "remote_project_management_v1",
+      "durable_turn_requests_v1", "gateway_relay", "thread_navigation", "thread_detail", "turn_control", "remote_project_management_v1",
       "federated_search", "turn_input_blobs", "messaging_route", "messaging_files", "file_pull", "file_push",
     ];
     if (factoryGrant !== undefined && (local === "owner" || factoryGrant)) caps.push("factory_federation_v2");
@@ -123,6 +127,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       push: { directory: () => join(root, local, "downloads"), onCompleted: vi.fn() },
       inbox: join(root, local, "inbox"), store: new SqliteCommandReceiptStore(db),
       registry: {
+        assertProjectAcceptsThreadMessage: vi.fn(), getTurnError: vi.fn(), hasQueuedTurn: async () => queued,
         getLocalFilePrivateStorageRoots: () => [],
         describeThreadMcpConnections: async () => ({ connections: [{ connectionId: "conn", displayName: "Local" }] }),
         accessAgentMemorySettings: async () => ({ content: "memory", revision: "rev" }),
@@ -141,6 +146,10 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       },
       receiveAttachment: received,
     } as unknown as Host["desktop"];
+    const binding = bindOwnerTurnInbox(local, desktop.registry, {}, turnViewers,
+      new SqliteDurableTurnRequestStore(db), () => undefined);
+    desktop.durableTurns = binding.service;
+    close.push(binding.unsubscribe);
     // The viewer created this thread before switching to a gateway.
     if (local === "owner") {
       mkdirSync(join(root, local));
@@ -174,7 +183,9 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
         pause() {}, resume() {}, close() {},
         write(data, done) { queueMicrotask(() => { remote().receive(data); done(); }); },
       }, {
-        ...here.carrier, identity: here.identity, pins: () => [pin],
+        ...here.carrier,
+        ...(ownerThreadsVersion && here === owner && { profiles: new Map(here.carrier.profiles).set(2, ownerThreadsVersion) }),
+        identity: here.identity, pins: () => [pin],
         scopes: dial && grants ? grants.requestScopes : here.carrier.scopes, receiveScopes: here.carrier.receiveScopes,
         async handle(frame, abort, session) {
           observe?.(here.identity.id, there.identity.id, frame);
@@ -217,6 +228,7 @@ export function legacyClient({ owner, last, gateway }: Graph, embedded: boolean)
   const router = new FederationRouter({
     localInstanceId: "owner", trustedRelayPeerId: "gateway",
     methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
+    additionalRequiredCapabilities: additionalFederationBackendCapabilities,
     authorizeRequest: owner.engine.authorizeEnvelope,
   });
   const capabilities: FederationCapability[] = ["turn_control"];
@@ -236,6 +248,10 @@ export function legacyClient({ owner, last, gateway }: Graph, embedded: boolean)
     peerId: sourcePeerId, capabilities, wireVersion: embedded ? 3 : 1,
     sendEnvelope: envelope => { rpc.receiveEnvelope(envelope); },
   });
-  registerLegacyThreads(router, () => ownerCapabilities(owner.desktop.registry), owner.engine.envelopeAuthority);
-  return { engine: new FederationRemoteBackendClient(rpc), capabilities, router };
+  registerFederationBackendHandlers({
+    router, backend: owner.desktop.backend as Parameters<typeof registerFederationBackendHandlers>[0]["backend"],
+    ownerHost: () => ownerCapabilities(owner.desktop.registry), envelopeAuthority: owner.engine.envelopeAuthority,
+    durableTurnRequests: owner.desktop.durableTurns,
+  });
+  return { engine: new FederationRemoteBackendClient(rpc), capabilities, router, rpc };
 }

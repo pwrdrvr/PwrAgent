@@ -10,9 +10,13 @@ type Handler = (envelope: { sourceInstanceId: string; params: unknown }) => Prom
 /** Captures each registered handler; every other router call is inert. */
 function captureHandlers(): { router: never; handlers: Map<string, Handler> } {
   const handlers = new Map<string, Handler>();
+  const link = { capabilities: ["turn_control"] };
   const router = new Proxy({}, {
     get: (_target, property) => property === "registerHandler"
-      ? (method: string, handler: Handler) => handlers.set(method, handler)
+      ? (method: string, handler: (request: Parameters<Handler>[0], peer: string) => Promise<unknown>) =>
+        handlers.set(method, request => handler(request, request.sourceInstanceId))
+      : property === "getConnection" ? () => link
+      : property === "localInstanceId" ? "owner"
       : () => undefined,
   });
   return { router: router as never, handlers };

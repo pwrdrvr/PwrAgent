@@ -705,6 +705,9 @@ function buildCommands() {
       before: integer(1, Number.MAX_SAFE_INTEGER), worktreePath: text(4096, 1), repository: text(140, 1),
     })),
     factoryBuilderIsolation: opt(lit(FACTORY_BUILDER_ISOLATION)),
+    durableFiles: opt(row({
+      textIndex: opt(integer(0, 8)), kinds: array(one("file", "sizedFile", "image", "namedImage"), 8, 1),
+    })),
   });
   const pushedFile = row({ path: text(4096, 1), sizeBytes: u32, sha256: text(64, 64) });
   const receiveHandoff = command(2, Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
@@ -783,7 +786,7 @@ function buildCommands() {
     "thread.parent": manage(threadKey, row({ parent: opt(threadKey), revision })),
     "thread.order": manage(threadKey, order),
     "thread.collapse": manage(threadKey, flag),
-    "turn.start": submit(row({ threadId: id, backend: id, factoryAdmission: opt(lit(true)) }), turnInput, row({ turnId: id })),
+    "turn.start": submit(row({ threadId: id, backend: id, factoryAdmission: opt(lit(true)), durableFiles: opt(lit(true)) }), turnInput, row({ turnId: id })),
     "turn.steer": submit(threadKey, row({
       ...message, ...expected, fallback: one("none", "queue", "start"), delivery: opt(one("next", "now")),
       messageOrigin: opt(attribution), mountCreatedThreads: opt(lit(false)),
@@ -1233,6 +1236,9 @@ function buildRegistry() {
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
     function factoryGate(target: object) {
+      if (tag === "turn.start" && "durableFiles" in target) {
+        return { profileVersion: 3, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_BLOB_WRITE };
+      }
       return tag === "turn.start" && "factoryAdmission" in target ? {
         requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_FACTORY_OPERATE,
         additionalProfiles: [[8, 1]] as const,
@@ -1240,6 +1246,9 @@ function buildRegistry() {
     }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
       const gate = factoryGate(v.target);
+      if (tag === "turn.start" && "durableFiles" in v.typedInput) {
+        return { profileVersion: 3, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_BLOB_WRITE };
+      }
       if (!attached(v.typedInput)) return gate ?? {};
       return {
         requiredGrantScopes: (gate?.requiredGrantScopes ?? mask) | 512n | (profileId === 7 ? 1n : 0n),

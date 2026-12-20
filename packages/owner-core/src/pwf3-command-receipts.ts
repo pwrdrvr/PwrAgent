@@ -147,6 +147,8 @@ export class CommandReceipts {
     for (const old of request.tag === "turn.steer" ? [steer, scope] : [scope, steer]) {
       const row = this.store.readLegacy(old, request.requestId);
       if (!row || BigInt(row.expiresAt) <= now) continue;
+      // Marked rows require the authenticated durable attachment lookup.
+      if (row.requiresBlobGrant) throw new CommandError(E.ERR_SCOPE_DENIED);
       // V1 hashed a different submission format. A copied digest cannot
       // prove the submitted native body. Only a Lookup may read this row.
       if (hash) throw new CommandError(E.ERR_CONFLICT);

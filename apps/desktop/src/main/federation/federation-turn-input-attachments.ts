@@ -781,11 +781,29 @@ export async function prepareDesktopTurnInput(
       files.push({ purpose: "turnInput" as const, name, bytes, mediaType });
     }
   }
+  return prepareBatch(files, text.join("\n"), signal);
+}
+
+// V1 identity includes the exact base64 and file metadata. Avoid image
+// normalization and temporary paths, which would change the caller's hash.
+export function prepareDurableFiles(input: readonly AppServerFileInputItem[], text: string, signal: AbortSignal) {
+  return prepareBatch(input.map(item => {
+    const bytes = decodeBase64File(item);
+    if (bytes.toString("base64") !== item.data || (item.sizeBytes !== undefined && item.sizeBytes !== bytes.length)
+      || !item.name || sanitizeTurnAttachmentName(item.name, "") !== item.name || item.mimeType === THREAD_FILE_MIME) {
+      throw new Error("Invalid durable file");
+    }
+    return { bytes, purpose: "turnInput", name: item.name, mediaType: item.mimeType };
+  }), text, signal);
+}
+
+function prepareBatch(files: { bytes: Buffer; purpose: "turnInput" | "threadFile"; name: string; mediaType: string }[],
+  input: string, signal: AbortSignal) {
   const batch = files.map(({ bytes, ...file }) => ({
     bytes, meta: { ...file, length: BigInt(bytes.length), digest: createHash("sha256").update(bytes).digest() },
   }));
   return {
-    input: text.join("\n"),
+    input,
     fingerprints: batch.map(({ meta }) => [meta.purpose, meta.name, meta.mediaType, meta.digest.toString("hex")]),
     async upload(rpc: Pick<import("./pwf3-resource-rpc").ResourceRpc, "prepare" | "upload" | "commit" | "status" | "releaseUpload">,
       owner: string, thread: import("@pwragent/shared/contracts/pwf3-registry").ThreadKey | string) {

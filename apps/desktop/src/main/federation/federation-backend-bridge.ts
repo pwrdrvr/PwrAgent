@@ -1,7 +1,9 @@
 import { Pwf3Engine } from "./pwf3-thread-engine";
+import { assertPortableTurnInput } from "@pwragent/owner-core/owner-capabilities";
+import type { TurnEngine } from "./federation-coordinator";
 import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { FederationCoordinator, type FederationProtocolEngine } from "./federation-coordinator";
-import { singleFlightRpcKey, LegacyV2Engine, registerLegacyThreads, type EnvelopeAuthority } from "./legacy-thread-engine";
+import { singleFlightRpcKey, LegacyV2Engine, legacyTurnContext, registerLegacyThreads, type EnvelopeAuthority } from "./legacy-thread-engine";
 import type { CommandTag, Dispatch, DomainRead, Lookup, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
@@ -483,7 +485,7 @@ import type {
   DurableSteerReceipt,
   FederationSubmitDurableSteerRequest,
 } from "@pwragent/shared/contracts/durable-turn-requests";
-import { DurableTurnRequestError, type DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
+import type { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
 
 export const FEDERATION_RESPONSE_BYTE_BUDGET =
   FEDERATION_MAX_FRAME_BYTES - 64 * 1024;
@@ -839,22 +841,6 @@ function parseTurnAssistantReplyRequest(
     ...(request.itemId ? { itemId: request.itemId } : {}),
     text: request.text,
   };
-}
-
-function assertDurableFederationTurnInput(input: unknown): void {
-  if (!Array.isArray(input)) throw new DurableTurnRequestError("request_invalid");
-  for (const item of input) {
-    if (!item || typeof item !== "object"
-      || item.type === "localImage" || item.type === "localFile") {
-      throw new DurableTurnRequestError("request_invalid");
-    }
-    if (item.type === "image") {
-      let protocol: string;
-      try { protocol = new URL(item.url).protocol; }
-      catch { throw new DurableTurnRequestError("request_invalid"); }
-      if (protocol === "file:") throw new DurableTurnRequestError("request_invalid");
-    }
-  }
 }
 
 export type FederationRefreshThreadPullRequestsRequest =
@@ -1565,20 +1551,20 @@ export function registerFederationBackendHandlers(params: {
       // Bookkeeping for a later mount must never fail the accepted input.
     }
   };
+  const turns = () => (params.ownerHost?.() ?? ownerCapabilities(params.backend)).turns;
   if (params.durableTurnRequests) {
     const service = params.durableTurnRequests;
-    params.router.registerHandler(FEDERATION_BACKEND_METHODS.submitTurnRequest, async (envelope) => {
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.submitTurnRequest, async (envelope, peer) => {
       const request = envelope.params as FederationSubmitDurableTurnRequest;
-      assertDurableFederationTurnInput(request?.request?.input);
-      return service.submit(durableFederationCallerScope(envelope.sourceInstanceId, request?.callerScope), request);
+      return turns().submit(legacyTurnContext(params, envelope, peer, request?.callerScope), service, request);
     });
-    params.router.registerHandler(FEDERATION_BACKEND_METHODS.getTurnRequest, async (envelope) => {
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.getTurnRequest, async (envelope, peer) => {
       const request = envelope.params as FederationGetDurableTurnRequest;
-      return service.get(durableFederationCallerScope(envelope.sourceInstanceId, request?.callerScope), request);
+      return turns().get(legacyTurnContext(params, envelope, peer, request?.callerScope), service, request);
     });
     params.router.registerHandler(FEDERATION_BACKEND_METHODS.submitSteerRequest, async (envelope) => {
       const request = envelope.params as FederationSubmitDurableSteerRequest;
-      assertDurableFederationTurnInput(request?.request?.input);
+      assertPortableTurnInput(request?.request?.input);
       return service.submitSteer(durableFederationCallerScope(envelope.sourceInstanceId, request?.callerScope), request);
     });
     params.router.registerHandler(FEDERATION_BACKEND_METHODS.getSteerRequest, async (envelope) => {
@@ -2194,7 +2180,8 @@ export function registerFederationBackendHandlers(params: {
   );
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.startTurn,
-    async (envelope) => {
+    async (envelope, peer) => {
+      const context = legacyTurnContext(params, envelope, peer);
       const rawRequest = envelope.params as Omit<
         FederationStartTurnRequest,
         "input"
@@ -2204,16 +2191,17 @@ export function registerFederationBackendHandlers(params: {
         resolveSourceInstance: params.resolveSourceInstance,
         sourceInstanceId: envelope.sourceInstanceId,
       });
+      turns().authorize(context, rawRequest);
       const input = await resolveFederationTurnInput(
         params.resolveTurnInput,
         rawRequest?.input,
         envelope.sourceInstanceId,
       );
       const request = pickFederatedStartTurnIngress(rawRequest, input, messageOrigin);
-      const response = await params.backend.startTurn(
+      const response = await turns().start(context, request, () => params.backend.startTurn(
         request,
         federationTurnInputSource(envelope.sourceInstanceId, messageOrigin, true),
-      );
+      ));
       if (rawRequest.mountCreatedThreads !== false) {
         turnInputAccepted(envelope.sourceInstanceId, { backend: response.backend, threadId: response.threadId },
           startTurnInputOutcome(response));
@@ -3092,13 +3080,21 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     private readonly desktop?: () => DesktopDomainClient | undefined,
   ) {}
 
+  protected nativeTurns(_client: DesktopDomainClient, _legacy: TurnEngine): TurnEngine | undefined {
+    return undefined;
+  }
+
   private engines() {
+    const legacy = () => new LegacyV2Engine(this.rpc, async input => {
+      const items = this.qualifyThreadLinks(input);
+      return this.prepareTurnInput ? this.prepareTurnInput(items) : items;
+    });
     return {
       native: () => {
         const client = this.desktop?.();
-        return client && new Pwf3Engine(client, 100);
+        return client && new Pwf3Engine(client, 100, this.nativeTurns(client, legacy().turns));
       },
-      legacy: () => new LegacyV2Engine(this.rpc),
+      legacy,
     };
   }
 
@@ -3957,23 +3953,15 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   async startTurn(
     request: FederationStartTurnRequest & { mountCreatedThreads?: false },
   ): Promise<StartTurnResponse> {
-    const qualified = this.qualifyThreadLinks(request.input);
-    const input = this.prepareTurnInput
-      ? await this.prepareTurnInput(qualified)
-      : qualified;
-    return await this.rpc.request<StartTurnResponse>({
-      method: FEDERATION_BACKEND_METHODS.startTurn,
-      params: { ...request, input },
-    });
+    return this.protocolEngine().turns.start(request);
   }
 
   async submitTurnRequest(request: FederationSubmitDurableTurnRequest): Promise<DurableTurnReceipt> {
-    // Do not transform attachments: the canonical wire request must stay stable.
-    return this.rpc.request({ method: FEDERATION_BACKEND_METHODS.submitTurnRequest, params: request });
+    return this.protocolEngine().turns.submit(request);
   }
 
   async getTurnRequest(request: FederationGetDurableTurnRequest): Promise<DurableTurnReceipt | null> {
-    return this.rpc.request({ method: FEDERATION_BACKEND_METHODS.getTurnRequest, params: request });
+    return this.protocolEngine().turns.get(request);
   }
 
   async submitSteerRequest(request: FederationSubmitDurableSteerRequest): Promise<DurableSteerReceipt> {

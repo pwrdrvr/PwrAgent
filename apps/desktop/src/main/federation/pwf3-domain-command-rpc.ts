@@ -21,7 +21,9 @@ type DomainRoute = CollectionRoute & { delegatedCaller?: string };
 
 export interface DomainServer {
   local: string;
-  owner?: Pick<DomainDispatcher, "read" | "dispatch" | "receipt">;
+  owner?: Pick<DomainDispatcher, "read" | "dispatch"> & {
+    receipt(lookup: Lookup, context: OwnerContext): Receipt | Promise<Receipt>;
+  };
   // Verify the live reverse route, enrollment and target policy on this
   // pinned session. Derive the namespace from the ingress pin or an
   // authorized transit gateway's attestation, never from request.callerScope.
@@ -157,7 +159,7 @@ export class DomainCommandRpc {
           ...context, route: route?.path ?? [context.authenticatedOrigin], deadlineAt: Date.now() + budget, signal,
         }) };
       case "command.receipt":
-        return { ok: true, value: server.owner.receipt(call.request, context) };
+        return { ok: true, value: await server.owner.receipt(call.request, context) };
     }
   }
 

@@ -1,6 +1,8 @@
 import type { NavigationQueueProjection, ThreadQueuedTurnSummary, NavigationQueryPage, NavigationQueryRequest, NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import { projectNavigationQuery, type NavigationQueryIndex, type NavigationQueryMaterialization } from "./navigation-query-projection";
 import type { RenameThreadRequest, RenameThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
+import { durableFederationCallerScope, DurableTurnRequestError, type SubmitDurableTurnRequest, type GetDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
+import type { DurableTurnRequestService } from "./durable-turn-request-service";
 import type { ThreadAuthority } from "./thread-origin";
 
 type Thread = Pick<RenameThreadRequest, "backend" | "threadId">;
@@ -201,7 +203,67 @@ export class OwnerNavigationService {
   }
 }
 
+export interface TurnContext extends OwnerContext {
+  current(): { control: boolean; durable: boolean; attachments: boolean } | undefined;
+  allows(target: Thread): boolean;
+}
+
+export function assertPortableTurnInput(input: SubmitDurableTurnRequest["request"]["input"]) {
+  if (!Array.isArray(input)) throw new DurableTurnRequestError("request_invalid");
+  for (const item of input) {
+    if (!item || typeof item !== "object" || item.type === "localImage" || item.type === "localFile"
+      || (item.type as string) === "federationBlob") throw new DurableTurnRequestError("request_invalid");
+    if (item.type === "image") {
+      let protocol: string;
+      try { protocol = new URL(item.url).protocol; }
+      catch { throw new DurableTurnRequestError("request_invalid"); }
+      if (protocol === "file:") throw new DurableTurnRequestError("request_invalid");
+    }
+  }
+}
+
+export class OwnerTurns {
+  authorize(context: TurnContext, target: Thread, durable = false, attachments = false) {
+    context.signal?.throwIfAborted();
+    if (context.deadlineAt !== undefined && context.deadlineAt <= Date.now()) {
+      throw new OwnerOperationError("deadline", "Turn deadline expired");
+    }
+    const access = context.current();
+    if (!context.owner || !context.principal || context.route[0] !== context.principal || !access?.control
+      || (durable && !access.durable) || (attachments && !access.attachments)) {
+      throw new OwnerOperationError("denied", "Turn is not permitted");
+    }
+    if (!context.allows(target)) throw new OwnerOperationError("origin", "Thread origin mismatch");
+  }
+
+  start<T>(context: TurnContext, target: Thread, submit: () => Promise<T>) {
+    this.authorize(context, target);
+    return submit();
+  }
+
+  async submit(context: TurnContext, inbox: DurableTurnRequestService, submission: SubmitDurableTurnRequest,
+    nativePayloadHash?: string, requireAttachments = false) {
+    if (!submission?.request) throw new DurableTurnRequestError("request_invalid");
+    const check = (attached = false) => this.authorize(context, submission.request, true, requireAttachments || attached);
+    check();
+    if (context.principal !== context.owner) assertPortableTurnInput(submission.request?.input);
+    const scope = durableFederationCallerScope(context.principal, context.delegatedNamespace);
+    const result = await inbox.submit(scope, submission, nativePayloadHash, { check, requireAttachments });
+    check(result.requiresBlobGrant);
+    return result;
+  }
+
+  async get(context: TurnContext, inbox: DurableTurnRequestService, request: GetDurableTurnRequest) {
+    const check = (attached = false) => this.authorize(context, request, true, attached);
+    check();
+    const result = await inbox.get(durableFederationCallerScope(context.principal, context.delegatedNamespace), request, check);
+    check(result?.requiresBlobGrant);
+    return result;
+  }
+}
+
 export interface OwnerCapabilitiesHost {
+  readonly turns: OwnerTurns;
   readonly navigation: OwnerNavigationService;
   readonly threads: OwnerThreadService;
 }
@@ -224,6 +286,7 @@ export function createOwnerCapabilitiesHost(port: {
 
   return {
     navigation,
+    turns: new OwnerTurns(),
     threads: {
       authorizeRename,
       async rename(context, { backend = "codex", threadId, name, expectedName }) {

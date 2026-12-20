@@ -578,6 +578,20 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const { threads, canControl } = access.bridge.threadAccess(request.sourceInstanceId);
     return {
       threads, grants: { renameThread: canControl },
+      turnGrants() {
+        const { session, bridge } = access;
+        const state = sessions.get(session);
+        if (!state || byPeer.get(source) !== session || session.signal.aborted) return;
+        const direct = host.capabilities(source, state.upstream);
+        const principal = request.sourceInstanceId;
+        const caps = principal === source ? direct : host.routing?.source(principal, source);
+        if (!direct || !caps) return;
+        return {
+          control: !!(session.receiveScopes & 4n) && bridge.threadAccess(principal).canControl,
+          durable: direct.includes("durable_turn_requests_v1") && caps.includes("durable_turn_requests_v1"),
+          attachments: !!(session.receiveScopes & 512n) && direct.includes("turn_input_blobs") && caps.includes("turn_input_blobs"),
+        };
+      },
       origin: ({ backend, threadId }) => origins.get(backend, threadId),
       signal: access.session.signal,
     };
