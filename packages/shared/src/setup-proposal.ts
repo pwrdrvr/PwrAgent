@@ -45,6 +45,9 @@ export interface SetupProposal extends SetupDiscovery {
   id: string;
   version: number;
   origin: SetupThread;
+  originTitle?: string;
+  readbackAt?: number;
+  authority?: "one-shot";
   createdAt: number;
   expiresAt: number;
   status: "pending" | "applying" | "applied" | "partial" | "denied" | "stale" | "expired" | "failed" | "blocked";

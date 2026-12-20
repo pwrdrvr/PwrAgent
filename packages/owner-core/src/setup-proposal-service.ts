@@ -1,0 +1,273 @@
+import { randomUUID } from "node:crypto";
+import { isAbsolute } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import {
+  factorySetupGrants,
+  type FactorySetupGrant, type FactorySetupOutcome, type FactorySetupPlan, type SetupCaller,
+  type SetupProposal, type SetupProposalDecision, type SetupProposalOperator, type SetupProposalRequester,
+  type SetupThread,
+} from "@pwragent/shared/setup-proposal";
+
+type Candidate = NonNullable<SetupProposal["agent"]> & { stamp: string };
+export interface SetupRecord {
+  proposal: SetupProposal;
+  machineId: string;
+  turnId?: string;
+  stamp?: string;
+  sequence: number;
+  applyingPid?: number;
+}
+
+export interface SetupStore {
+  get(id: string): SetupRecord | undefined;
+  list(): SetupRecord[];
+  latest(origin: SetupThread, project: string, turnId?: string): SetupRecord | undefined;
+  /** Compare-and-set. Only one applying receipt per project, including across hosts. */
+  write(record: SetupRecord): boolean;
+}
+
+export interface SetupPorts {
+  store: SetupStore;
+  now(): number;
+  alive(pid: number): boolean;
+  owner(): { instanceId: string; machineId: string } | undefined;
+  origin(thread: SetupThread, project: string, turnId?: string): { title?: string } | undefined;
+  candidate(origin: SetupThread, project: string): Promise<Candidate | null>;
+  create(origin: SetupThread, project: string, turnId?: string): Promise<SetupThread>;
+  inspect(thread: SetupThread, project: string): Promise<Candidate | null>;
+  plan(project: string): Promise<FactorySetupPlan>;
+  apply(plan: FactorySetupPlan, grants: readonly FactorySetupGrant[], authorize: () => Promise<void>): Promise<FactorySetupOutcome>;
+  resume(proposal: SetupProposal): Promise<void>;
+}
+
+function same(a: SetupThread, b: SetupThread) {
+  return a.backend === b.backend && a.threadId === b.threadId;
+}
+
+function identity(caller: SetupCaller): SetupThread {
+  if (!caller || !isAppServerBackendKind(caller.backend) || !caller.threadId?.trim()) {
+    throw new Error("A local requesting thread is required.");
+  }
+  return { backend: caller.backend, threadId: caller.threadId };
+}
+
+function open(p: SetupProposal) {
+  return p.status === "pending" || p.status === "blocked";
+}
+
+function agentRef(agent: Candidate | null) {
+  return agent && { backend: agent.backend, threadId: agent.threadId, name: agent.name };
+}
+
+// Compare the same representation before and after a SQLite round trip.
+function jsonPlan(plan: FactorySetupPlan): FactorySetupPlan {
+  return JSON.parse(JSON.stringify(plan)) as FactorySetupPlan;
+}
+
+function checkPlan(plan: FactorySetupPlan, project: string) {
+  if (plan.projectKey !== project || !plan.head || !plan.revision
+    || new Set(plan.requiredGrants).size !== plan.requiredGrants.length
+    || plan.requiredGrants.some(grant => !factorySetupGrants.includes(grant))
+    || plan.changes.some(change => !plan.requiredGrants.includes(change.grant))) {
+    throw new Error("Invalid Factory setup scope or grant set.");
+  }
+}
+
+export function createSetupProposalService(ports: SetupPorts): {
+  requester: SetupProposalRequester;
+  operator: SetupProposalOperator;
+} {
+  const { store } = ports;
+  const listeners = new Set<() => void>();
+  function requireOwner(record?: SetupRecord) {
+    const owner = ports.owner();
+    if (!owner || (record && (owner.machineId !== record.machineId || owner.instanceId !== record.proposal.plan.instanceId))) {
+      throw new Error("Setup requires the original local Factory owner.");
+    }
+    return owner;
+  }
+
+  function publish(record: SetupRecord, proposal: SetupProposal) {
+    requireOwner(record);
+    const next = { ...record, proposal, sequence: record.sequence + 1 };
+    if (!store.write(next)) throw new Error("Setup changed or another application is in progress.");
+    for (const listener of listeners) {
+      try { listener(); } catch { /* A closed window cannot interrupt the owner transaction. */ }
+    }
+    return next;
+  }
+
+  function expired(p: SetupProposal) {
+    const now = ports.now();
+    return now < p.createdAt || now >= p.expiresAt;
+  }
+
+  function read(id: string) {
+    const record = store.get(id);
+    if (!record) throw new Error("Unknown setup proposal.");
+    requireOwner(record);
+    return record;
+  }
+
+  async function finish(record: SetupRecord, changes: Partial<SetupProposal>) {
+    const terminal = publish({ ...record, applyingPid: undefined }, { ...record.proposal, ...changes });
+    const { proposal } = terminal;
+    // Claim the terminal transition before queueing. A replay cannot send a second turn.
+    try {
+      await ports.resume(structuredClone(proposal));
+    } catch {
+      return publish(terminal, {
+        ...proposal, reason: [proposal.reason, "Automatic thread delivery failed. Check setup_status."].filter(Boolean).join(" "),
+      }).proposal;
+    }
+    return proposal;
+  }
+
+  async function observed(record: SetupRecord) {
+    const p = record.proposal;
+    if (open(p) && expired(p)) return finish(record, { status: "expired" });
+    if (p.status === "applying" && record.applyingPid && !ports.alive(record.applyingPid)) {
+      // The write may have committed before the crash. Never repeat it on recovery.
+      return finish(record, { status: "failed", reason: "Setup was interrupted. Read current settings before approving again." });
+    }
+    return p;
+  }
+
+  async function prepare(caller: SetupCaller, project: string, previous?: SetupRecord): Promise<SetupRecord> {
+    const origin = identity(caller);
+    const owner = requireOwner(previous);
+    if (!project.startsWith("directory:") || !isAbsolute(project.slice(10)) || project.length > 512
+      || !ports.origin(origin, project, caller.turnId)) throw new Error("Select an exact linked local project.");
+    const plan = jsonPlan(await ports.plan(project));
+    checkPlan(plan, project);
+    const candidate = await ports.candidate(origin, project);
+    const source = ports.origin(origin, project, caller.turnId);
+    if (!source || candidate && same(candidate, origin) || owner.instanceId !== plan.instanceId
+      || !isDeepStrictEqual(owner, requireOwner(previous))) throw new Error("Setup origin or owner changed.");
+    const createdAt = ports.now();
+    return {
+      sequence: previous?.sequence ?? 0,
+      turnId: previous?.turnId ?? caller.turnId,
+      machineId: owner.machineId,
+      stamp: candidate?.stamp,
+      proposal: {
+        id: previous?.proposal.id ?? randomUUID(), version: (previous?.proposal.version ?? 0) + 1,
+        origin, originTitle: source.title, agent: agentRef(candidate), plan, createdAt,
+        expiresAt: createdAt + 15 * 60_000, authority: "one-shot", approvedGrants: [],
+        status: plan.prerequisites.length ? "blocked" : "pending",
+      },
+    };
+  }
+
+  async function request(caller: SetupCaller, project: string) {
+    const origin = identity(caller);
+    requireOwner();
+    if (!ports.origin(origin, project, caller.turnId)) throw new Error("Unknown setup origin.");
+    const existing = () => {
+      const last = store.latest(origin, project, caller.turnId);
+      if (last && (open(last.proposal) || last.proposal.status === "applying" || last.turnId === caller.turnId)) {
+        requireOwner(last);
+        return observed(last);
+      }
+    };
+    const prior = existing();
+    if (prior) return prior;
+    const record = await prepare(caller, project);
+    return existing() ?? publish(record, record.proposal).proposal;
+  }
+
+  async function decide(input: SetupProposalDecision) {
+    let record = read(input.id);
+    let p = await observed(record);
+    if (p !== record.proposal) return p;
+    if (p.version !== input.version) throw new Error("Proposal version changed.");
+    if (input.action === "refresh" || input.action === "retry") {
+      if (input.action === "retry" ? p.status !== "failed" : !["partial", "stale", "expired", "blocked"].includes(p.status)) {
+        throw new Error("Proposal cannot be refreshed.");
+      }
+      const next = await prepare(p.origin, p.plan.projectKey, record);
+      return publish(next, next.proposal).proposal;
+    }
+    if (!open(p)) return p;
+    if (input.action === "deny") {
+      return finish(record, { status: "denied", reason: input.reason?.trim().slice(0, 512) || "Denied by operator." });
+    }
+    if (input.action !== "approve" || !Array.isArray(input.grants)
+      || new Set(input.grants).size !== input.grants.length
+      || input.grants.some(grant => !p.plan.requiredGrants.includes(grant))) throw new Error("Invalid setup grants.");
+    const grants = input.grants.filter(grant => !p.plan.prerequisites.some(blocker => blocker.grant === grant));
+    if (!grants.length && p.plan.requiredGrants.length) throw new Error("Select at least one unblocked grant.");
+    record = publish({ ...record, applyingPid: process.pid }, { ...p, status: "applying", approvedGrants: grants });
+    p = record.proposal;
+    const project = p.plan.projectKey;
+    const current = () => {
+      requireOwner(record);
+      if (expired(p) || !ports.origin(p.origin, project) || read(p.id).sequence !== record.sequence) {
+        throw new Stale();
+      }
+    };
+    const authorize = async () => {
+      if (!p.agent || same(p.agent, p.origin)) throw new Stale();
+      const candidate = await ports.inspect(p.agent, project);
+      if (!candidate || !same(candidate, p.agent) || candidate.name !== p.agent.name
+        || !record.stamp || candidate.stamp !== record.stamp) throw new Stale();
+      current();
+    };
+    let result: Partial<SetupProposal>;
+    try {
+      current();
+      if (!isDeepStrictEqual(jsonPlan(await ports.plan(project)), p.plan)) throw new Stale();
+      if (grants.length && !p.agent) {
+        if (await ports.candidate(p.origin, project)) throw new Stale();
+        current();
+        const created = await ports.create(p.origin, project, record.turnId);
+        if (same(created, p.origin)) throw new Stale();
+        const agent = await ports.inspect(created, project);
+        if (!agent || !same(agent, created)) throw new Stale();
+        current();
+        record = publish({ ...record, stamp: agent.stamp }, { ...p, agent: agentRef(agent) });
+        p = record.proposal;
+      }
+      if (grants.length) await authorize();
+      current();
+      const outcome = await ports.apply(p.plan, grants, authorize);
+      result = { status: outcome.status, outcome, readbackAt: ports.now() };
+    } catch (error) {
+      result = expired(p) ? { status: "expired" }
+        : error instanceof Stale ? { status: "stale", reason: "Scope, settings or Agent changed." }
+          : { status: "failed", reason: "Unable to verify setup. Check current settings before retrying." };
+    }
+    return finish(record, result);
+  }
+
+  return {
+    requester: {
+      async discover(caller, project) {
+        const { agent, plan } = (await prepare(caller, project)).proposal;
+        return { agent, plan };
+      },
+      request,
+      async status(caller, id) {
+        const record = read(id);
+        if (!same(identity(caller), record.proposal.origin)) throw new Error("Wrong setup origin.");
+        return open(record.proposal) && expired(record.proposal) ? { ...record.proposal, status: "expired" } : record.proposal;
+      },
+    },
+    operator: {
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      async list() {
+        const owner = ports.owner();
+        if (!owner) return [];
+        return Promise.all(store.list().filter(row => row.machineId === owner.machineId
+          && row.proposal.plan.instanceId === owner.instanceId).map(observed));
+      },
+      decide,
+    },
+  };
+}
+
+class Stale extends Error {}
