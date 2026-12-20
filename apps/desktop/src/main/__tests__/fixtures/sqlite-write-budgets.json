@@ -1,6 +1,6 @@
 {
   "messaging-todo-blocker-replay": {"commits": 6, "note": "Stale acknowledgement rechecks and refreshes; no repeated prerequisite write.", "observedWalBytes": 65920, "rowsChanged": 6, "statements": 6},
-  "messaging-todo-blocker-complete": {"commits": 6, "note": "One human prerequisite acknowledgement, audit and navigator refresh; no start.", "observedWalBytes": 74160, "rowsChanged": 6, "statements": 6},
+  "messaging-todo-blocker-complete": {"commits": 7, "note": "One human prerequisite acknowledgement, audit, blocker pending-intent cleanup and navigator refresh; no start.", "observedWalBytes": 90640, "rowsChanged": 7, "statements": 7},
   "messaging-todo-blocker-inspect": {"commits": 6, "note": "One explicit blocker inspection; no timer or streamed-event writes.", "observedWalBytes": 82400, "rowsChanged": 6, "statements": 6},
   "messaging-review-todo-immediate-start": {"commits": 3, "note": "Admit and claim one review, then release the reservation and complete the to-do in one transaction.", "observedWalBytes": 70040, "rowsChanged": 4, "statements": 4},
   "messaging-review-todo-admission": {"commits": 3, "note": "One operator dispatch creates, claims and queues the scheduled review. The source to-do resolves only when the review starts.", "observedWalBytes": 61800, "rowsChanged": 3, "statements": 3},

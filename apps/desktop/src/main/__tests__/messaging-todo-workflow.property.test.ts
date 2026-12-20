@@ -1108,11 +1108,46 @@ it("preserves blockers on failed acknowledgement and traverses every blocker on 
     const second = h.delivered.at(-1);
     if (second?.kind !== "status") throw new Error("Expected second blocker");
     assertIntentMeetsPlatformContract(platform, h.profile, second);
+    expect(h.discardedLineUpdates).toEqual([]);
+    if (h.profile.text.supportsMessageEdit === false) {
+      expect(first.delivery?.mode).toBe("present");
+      expect(first.targetSurface).toBeUndefined();
+      expect(second.delivery?.mode).toBe("present");
+      expect(second.targetSurface).toBeUndefined();
+    }
     expect(second.text).toContain("Second requirement");
     const ack = second.actions?.find((a) => a.id === "todo:item:complete");
     await h.controller.handleInboundEvent(h.makeCallback("todo:item:complete", ack?.value as Record<string, unknown>));
     expect(todo.items?.every((item) => !item.checked)).toBe(true);
     expect(h.runActionCalls).toHaveLength(0);
     expect(h.delivered.some((i) => i.kind === "error")).toBe(true);
+  }
+});
+
+it("returns from blocker acknowledgement and resumes automatic refresh after every outcome", async () => {
+  for (const outcome of ["success", "failed", "stale", "removed"] as const) {
+    const todo = makeTodo({ id: "return-from-blocker", action: { type: "start_thread", prompt: "Work" },
+      items: [{ id: "clone", text: "Clone repository", checked: false, prerequisite: true }] });
+    const h = await createPlatformHarness({ platform: "telegram", initialTodos: [todo], failPrerequisite: outcome === "failed" });
+    await h.controller.handleInboundEvent(h.makeCommand("todos"));
+    await h.controller.handleInboundEvent(h.makeCallback("todo:blockers", { todoId: todo.id }));
+    const inspect = h.delivered.at(-1);
+    if (inspect?.kind !== "status") throw new Error("Expected blocker view");
+    const ack = inspect.actions?.find((a) => a.id === "todo:item:complete");
+    const pending = await h.store.findActivePendingIntentForChannel({ actorId: "actor-a", channel: h.channel, now: 0 });
+    expect(pending).toBeDefined();
+    if (outcome === "stale") todo.updatedAt += 1;
+    if (outcome === "removed") h.setTodos([]);
+    await h.controller.handleInboundEvent(h.makeCallback("todo:item:complete", ack?.value as Record<string, unknown>));
+    expect(await h.store.getPendingIntent(pending!.id, { now: 0 })).toBeUndefined();
+    if (outcome === "removed") continue;
+    todo.title = `Updated after ${outcome}`;
+    todo.updatedAt += 1;
+    const deliveredBefore = h.delivered.length;
+    await h.controller.handleThreadTodosChanged({ backend: "codex", threadId: "thread-1", at: 30_000 });
+    expect(h.delivered.length).toBeGreaterThan(deliveredBefore);
+    const refreshed = h.delivered.at(-1);
+    expect(refreshed?.kind === "status" && refreshed.text).toContain(todo.title);
+    expect(h.runActionCalls).toHaveLength(0);
   }
 });

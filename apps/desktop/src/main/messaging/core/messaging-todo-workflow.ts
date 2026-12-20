@@ -739,14 +739,14 @@ export class MessagingTodoWorkflow {
   ): Promise<void> {
     const todoId = readStringValue(event.value, "todoId");
     if (todoId && ["starting", "unknown"].includes(this.getLaunchRecord(binding.id, todoId)?.status ?? "")) {
-      await this.syncBindingNavigator(binding, { automatic: false, event });
+      await this.returnFromBlockerView(binding, event);
       return;
     }
     const { todos } = await this.listOpenTodosForBinding(binding);
     const target = resolveTodoCallbackTarget(todos, todoId);
     if (target.stale) {
       await this.deliverStaleTodoNotice(binding, event);
-      await this.syncBindingNavigator(binding, { automatic: false, event });
+      await this.returnFromBlockerView(binding, event);
       return;
     }
     const { todo } = target;
@@ -777,16 +777,17 @@ export class MessagingTodoWorkflow {
           await this.deliverTodoActionError(binding, event, error instanceof Error ? error.message : String(error));
         }
       }
-      await this.syncBindingNavigator(binding, { automatic: false, event });
+      await this.returnFromBlockerView(binding, event);
       return;
     }
     if (!item) {
-      await this.syncBindingNavigator(binding, { automatic: false, event });
+      await this.returnFromBlockerView(binding, event);
       return;
     }
     const eligible = todo.action?.type === "start_thread" && item.prerequisite
       && Boolean(this.context.backend.setThreadTodoItemChecked);
     const next = blocking[(blocking.indexOf(item) + 1) % blocking.length]!;
+    const canEditInPlace = this.context.capabilityProfile.text.supportsMessageEdit !== false;
     await this.deliverSubmodeLocked(binding, event, todo.id, "blockers", (current) => ({
       id: this.context.host().newIntentId("todo-blocker"), kind: "status",
       bindingId: current.id, createdAt: this.context.now(), status: "idle",
@@ -797,8 +798,10 @@ export class MessagingTodoWorkflow {
           ? "Complete this requirement first. Acknowledge only after you have completed it. This does not start the thread."
           : "Complete this requirement in the desktop To-dos panel, then Refresh.",
       ].join("\n\n"),
-      delivery: { mode: current.todoSurface ? "update" : "present", fallback: "present_new", replaceMarkup: true },
-      targetSurface: current.todoSurface,
+      delivery: canEditInPlace
+        ? { mode: current.todoSurface ? "update" : "present", fallback: "present_new", replaceMarkup: true }
+        : { mode: "present", fallback: "present_new" },
+      targetSurface: canEditInPlace ? current.todoSurface : undefined,
       actions: applyActionCapabilityLimits([
         ...(eligible ? [{ id: "todo:item:complete", label: "I completed this prerequisite",
           style: "primary" as const, priority: 1,
@@ -808,6 +811,22 @@ export class MessagingTodoWorkflow {
         { id: "todo:refresh", label: "Back / Refresh", priority: 3, value: { todoId: todo.id } },
       ], this.context.capabilityProfile),
     }));
+  }
+
+  private async returnFromBlockerView(
+    binding: MessagingBindingRecord,
+    event: MessagingInboundCallbackEvent,
+  ): Promise<void> {
+    await this.renderLock.run(binding.id, async () => {
+      if (this.getNavigatorState(binding.id).activeSubmode !== "blockers") return;
+      await this.clearActivePendingIntent(binding.id);
+      this.stateByBindingId.set(binding.id, {
+        ...this.getNavigatorState(binding.id),
+        activeSubmode: undefined,
+        lastRenderedFingerprint: undefined,
+      });
+    });
+    await this.syncBindingNavigator(binding, { automatic: false, event });
   }
 
   private async handleLifecycleAction(

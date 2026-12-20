@@ -44,7 +44,7 @@ it("budgets messaging blocker inspection and explicit completion including repla
     expect(ack).toBeDefined();
     const complete = await measureSqliteWrites(() => click("todo:item:complete", ack!.value));
     expectSqliteWriteBudget({ scenario: "messaging-todo-blocker-complete", writes: complete.writes,
-      note: "One human prerequisite acknowledgement, audit and navigator refresh; no start." });
+      note: "One human prerequisite acknowledgement, audit, blocker pending-intent cleanup and navigator refresh; no start." });
     expect(service.get(todo.id)?.items?.[0]?.checked).toBe(true);
     const replay = await measureSqliteWrites(() => click("todo:item:complete", ack!.value));
     expectSqliteWriteBudget({ scenario: "messaging-todo-blocker-replay", writes: replay.writes,
