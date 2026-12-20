@@ -1,0 +1,41 @@
+import type { AgentDefinition, AssignedAgent, TaskThread } from "./assigned-agents";
+
+export type PersonaWorker = TaskThread & {
+  name: string;
+  status: string;
+  projectKey?: string;
+  fullAccess: boolean;
+  agentName?: string;
+  roleId?: string;
+  grants: string[];
+  blockedReason?: string;
+};
+
+export type PersonaRelationship = {
+  roleId?: string;
+  worker?: TaskThread;
+  kind: "delegates" | "workflow" | "automation" | "route";
+  label: string;
+};
+
+/** Read model only. The role store and the owner remain authoritative. */
+export type PersonaDirectory = {
+  instanceId: string;
+  machine: string;
+  defaults: Pick<AssignedAgent, "defaultBackend" | "defaultModel" | "defaultReasoningEffort">;
+  roles: AssignedAgent[];
+  workers: PersonaWorker[];
+  projects: string[];
+  relationships: PersonaRelationship[];
+};
+
+export type PersonaMutation =
+  | { action: "create"; definition: AgentDefinition }
+  | {
+    action: "edit" | "pause" | "resume" | "remove" | "revoke";
+    id: string;
+    updatedAt: number;
+    name?: string;
+    description?: string;
+    grant?: string;
+  };
