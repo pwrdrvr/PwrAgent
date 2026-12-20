@@ -2,6 +2,10 @@ import { HistoryProjection } from "../app-server/pwf3-history-projection";
 import { expect, it, vi } from "vitest";
 import type { AppServerReadThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { decodeCbor, encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
+import { vectors } from "@pwragent/shared/contracts/pwf3-vectors";
+import { historyWindow } from "@pwragent/shared/contracts/pwf3-registry";
+import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { searchProjection } from "../app-server/pwf3-search-projection";
 import { createDesktopHistoryAdapter } from "../federation/pwf3-desktop-history-adapter";
 
@@ -395,4 +399,16 @@ it("keeps a small latest window readable across an oversized boundary", async ()
   });
   expect(await projection.read({ ...request, beforeTurnId: "latest" }, signal))
     .toMatchObject({ ok: false, error: { code: E.ERR_ITEM_TOO_LARGE } });
+});
+
+it("emits the cross-language desktop window, keeping message text outside its entry header", async () => {
+  const { capture, readThread, cursor } = setup();
+  Object.assign(cursor, { epoch: 7n, seq: 9n });
+  const page = response("turn");
+  page.replay.entries = [{ type: "message", id: "i", role: "assistant", text: "a", phase: "final", turn: { id: "turn" } }];
+  readThread.mockResolvedValue(page);
+  const result = await new HistoryProjection(capture).read({ thread, limit: 1, desktop: true }, signal);
+  if (!result.ok) throw new Error("history read failed");
+  const example = vectors({ encodeCbor, decodeCbor }, revision).find(v => v.name === "thread.history.window")!;
+  expect(encodeCbor(encodeValue(historyWindow, result.value))).toEqual(encodeCbor(encodeValue(example.schema, example.expected)));
 });

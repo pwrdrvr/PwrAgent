@@ -192,7 +192,10 @@ async function run() {
       const ipc = await app.readRemoteCollectionIpc(app.encodeCbor(app.requestMap(scoped)),
         read => runtime.readPwf3Collection(target(id), read));
       const result = ipc.ok ? app.decodeCollectionResponse(ipc.value) : ipc;
-      return result.ok ? { ok: true, count: result.value.items?.length, seq: Number(result.value.resume_seq) } : result;
+      return result.ok ? {
+        ok: true, count: result.value.items?.length, seq: Number(result.value.resume_seq),
+        firstKeys: result.value.items?.[0] instanceof Map ? [...result.value.items[0].keys()] : undefined,
+      } : result;
     },
   };
   process.on("message", async request => {

@@ -66,9 +66,11 @@ function negotiatedDirectory(session: Session) {
     && !!(session.features & Pwf3CoreFeature.CORE_PEER_DIR_DELTA);
 }
 
-function entry(peer: FederationPeerSummary) {
-  return { peerId: peer.id, displayName: peer.label, domainProfiles: new Map<number, number>(),
-    coreFeatures: 0n, statusFlags: peer.status === "connected" ? 1 : 0 };
+function portableEntry(source: FederationPeerSummary | DirectoryRow) {
+  const { peer, profiles, features } = "peer" in source ? source
+    : { peer: source, profiles: new Map<number, number>(), features: 0n };
+  return { peerId: peer.id, displayName: peer.label, domainProfiles: profiles,
+    coreFeatures: features, statusFlags: peer.status === "connected" ? 1 : 0 };
 }
 
 // Clearing rawOutput makes the PTY service fall back to envelope delivery.
@@ -155,8 +157,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       const viewer = prior && prior.mask === mask && prior.grants.size === grants.size && capabilities.every(cap => prior.grants.has(cap))
         ? prior : {
           grants, mask,
+          // The final link negotiates its own directory. A routed read has
+          // no end-to-end NAVIGATION version, so keep the portable keys.
           owner: collections(source, capabilities, () => host.publishedDirectory && negotiatedDirectory(session)
-            ? host.publishedDirectory(source).map(nativeEntry) : host.directory(source).map(entry), revisions, undefined,
+            ? host.publishedDirectory(source).map(portableEntry) : host.directory(source).map(portableEntry), revisions, undefined,
             () => !!(mask & session.receiveScopes & 16n) && !!session.profiles?.get(5), session),
         };
       viewers.delete(source);
@@ -450,7 +454,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       },
     },
       capabilities && host.resourceCheckoutProtocol(peer, !!callbacks), host.routing?.local);
-    const inventory = () => capabilities ? host.directory(peer).map(entry) : [];
+    const inventory = () => capabilities ? host.directory(peer).map(portableEntry) : [];
     if (byPeer.has(peer)) directoryEpoch = randomBytes(8).readBigUInt64BE();
     const directory = new PeerDirectoryPublisher(directoryEpoch);
     const owner = collections(peer, capabilities, inventory, undefined, !!callbacks,
@@ -931,7 +935,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       for (const row of peers) {
         const old = previous.get(row.id);
         if (old?.displayName !== row.label || old.statusFlags !== (row.status === "connected" ? 1 : 0)) {
-          directory.change(entry(row));
+          directory.change(portableEntry(row));
         }
         previous.delete(row.id);
       }

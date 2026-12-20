@@ -100,7 +100,7 @@ const support = {
 };
 const client = PeerRole.client;
 
-it("pins identical JSON for Swift and TypeScript, including the RFC byte examples", () => {
+it("pins application JSON and RFC bytes with the shared test codec", () => {
   expect(JSON.parse(goldenJson(codec, sha256))).toEqual(fixture);
   expect(examples.map(v => v.name)).toEqual(fixture.positive.map(v => v.name));
   for (const { name, schema, expected } of examples) {
@@ -463,6 +463,12 @@ it("admits every registered variant, then denies missing profiles, grants and cl
     expect(authorize(missing, grant, responder), key).toBe(E.ERR_PROFILE_UNSUPPORTED);
     const roundTrip = encodeValue(op.requestSchema, validatePwf3Request(op.method, wire));
     expect(hex(encodeCbor(roundTrip)), key).toBe(hex(encodeCbor(wire)));
+    if (op.variant !== undefined) {
+      const field = op.method === "events.subscribe" || op.method === "thread.subscribe" ? 2 : 1;
+      expect(wire.get(field), key).toBe(op.variant);
+      const unknown = new Map(wire).set(field, typeof op.variant === "string" ? "unregistered" : 65535);
+      expect(authorizePwf3Operation(client, support, grant, op.method, unknown, responder), key).toBe(E.ERR_INVALID_REQUEST);
+    }
     wire.set(999, 0);
     expect(authorize(support.profiles, grant, responder), key).toBe(E.ERR_INVALID_REQUEST);
   }

@@ -703,6 +703,228 @@
         },
         "reasonCode": 1025
       }
+    },
+    {
+      "name": "domain.read.git.status",
+      "hex": "a2016a6769742e73746174757302a1016164",
+      "expected": {
+        "tag": "git.status",
+        "selector": {
+          "dirId": "d"
+        }
+      }
+    },
+    {
+      "name": "command.dispatch.thread.rename",
+      "hex": "a7016d7468726561642e72656e616d6502616f03617204010558205969eeefbab7d215ce51835e653781f0ebad03d2b2cff37a236fd67e897fd65206a20161740265636f64657807a2016852c3a973756dc3a902634f6c64",
+      "expected": {
+        "owner": "o",
+        "requestId": "r",
+        "createdAtMs": {
+          "uint64": "1"
+        },
+        "payloadHash": {
+          "bytes": "5969eeefbab7d215ce51835e653781f0ebad03d2b2cff37a236fd67e897fd652"
+        },
+        "tag": "thread.rename",
+        "target": {
+          "threadId": "t",
+          "backend": "codex"
+        },
+        "typedInput": {
+          "title": "Résumé",
+          "expectedName": "Old"
+        }
+      }
+    },
+    {
+      "name": "command.dispatch.files",
+      "hex": "a7016a7475726e2e737461727402616f03617204010558206a3b8a59512c3d75985796d974207f65654d75d73ef14037ae5c55eac8fe159f06a30161740265636f64657804f507a40162476f0281a8016166025820e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855030004696e6f7465732e747874056a746578742f706c61696e06616f0719038408697475726e496e7075740365717565756516a2010002816466696c65",
+      "expected": {
+        "owner": "o",
+        "requestId": "r",
+        "createdAtMs": {
+          "uint64": "1"
+        },
+        "payloadHash": {
+          "bytes": "6a3b8a59512c3d75985796d974207f65654d75d73ef14037ae5c55eac8fe159f"
+        },
+        "tag": "turn.start",
+        "target": {
+          "threadId": "t",
+          "backend": "codex",
+          "durableFiles": true
+        },
+        "typedInput": {
+          "input": "Go",
+          "resources": [
+            {
+              "length": {
+                "uint64": "0"
+              },
+              "name": "notes.txt",
+              "mediaType": "text/plain",
+              "purpose": "turnInput",
+              "digest": {
+                "bytes": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              "transferId": "f",
+              "owner": "o",
+              "lifetime": {
+                "uint64": "900"
+              }
+            }
+          ],
+          "queuePolicy": "queue",
+          "durableFiles": {
+            "textIndex": 0,
+            "kinds": [
+              "file"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "command.receipt.files",
+      "hex": "a4016a7475726e2e737461727402616f03617204a30161740265636f64657804f5",
+      "expected": {
+        "tag": "turn.start",
+        "owner": "o",
+        "requestId": "r",
+        "target": {
+          "threadId": "t",
+          "backend": "codex",
+          "durableFiles": true
+        }
+      }
+    },
+    {
+      "name": "thread.history.desktop",
+      "hex": "a301a20161740265636f646578020105f5",
+      "expected": {
+        "thread": {
+          "threadId": "t",
+          "backend": "codex"
+        },
+        "limit": 1,
+        "desktop": true
+      }
+    },
+    {
+      "name": "thread.history.window",
+      "hex": "a20181a201647475726e0282a60161690264746f6f6c036004676465736b746f70051a8000000006582d00000029a60461690569617373697374616e7406600c676d6573736167650d6566696e616c0ea102647475726ea50161690269617373697374616e7403616104676d657373616765050004a201070209",
+      "expected": {
+        "turns": [
+          {
+            "turnId": "turn",
+            "items": [
+              {
+                "itemId": "i",
+                "role": "tool",
+                "content": "",
+                "origin": "desktop",
+                "offset": 2147483648,
+                "entry": {
+                  "bytes": "00000029a60461690569617373697374616e7406600c676d6573736167650d6566696e616c0ea102647475726e"
+                }
+              },
+              {
+                "itemId": "i",
+                "role": "assistant",
+                "content": "a",
+                "origin": "message",
+                "offset": 0
+              }
+            ]
+          }
+        ],
+        "snapshot": {
+          "epoch": {
+            "uint64": "7"
+          },
+          "seq": {
+            "uint64": "9"
+          }
+        }
+      }
+    },
+    {
+      "name": "directory.delta",
+      "hex": "a501070209030a0481a6016170026450656572031901a804a201020204050106a301646475616c0269636f6e6e656374656403816c7475726e5f636f6e74726f6c0581636f6c64",
+      "expected": {
+        "epoch": {
+          "uint64": "7"
+        },
+        "baseSeq": {
+          "uint64": "9"
+        },
+        "newSeq": {
+          "uint64": "10"
+        },
+        "removes": [
+          "old"
+        ],
+        "upserts": [
+          {
+            "peerId": "p",
+            "displayName": "Peer",
+            "coreFeatures": {
+              "uint64": "424"
+            },
+            "domainProfiles": {
+              "map": [
+                [
+                  1,
+                  2
+                ],
+                [
+                  2,
+                  4
+                ]
+              ]
+            },
+            "statusFlags": 1,
+            "desktop": {
+              "role": "dual",
+              "status": "connected",
+              "capabilities": [
+                "turn_control"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "operator.batch",
+      "hex": "a501010209030a0482a301616f02697175657374696f6e7303a20161740265636f646578a201616f02647365656e0607",
+      "expected": {
+        "subId": 1,
+        "epoch": {
+          "uint64": "7"
+        },
+        "baseSeq": {
+          "uint64": "9"
+        },
+        "newSeq": {
+          "uint64": "10"
+        },
+        "events": [
+          {
+            "owner": "o",
+            "kind": "questions",
+            "thread": {
+              "threadId": "t",
+              "backend": "codex"
+            }
+          },
+          {
+            "owner": "o",
+            "kind": "seen"
+          }
+        ]
+      }
     }
   ],
   "negative": [
@@ -740,6 +962,30 @@
       "name": "overflow",
       "schema": "collection.Delta",
       "hex": "a70104025820000000000000000000000000000000000000000000000000000000000000000003a20107020104582000000000000000000000000000000000000000000000000000000000000000000550000000000000000000000000000000000681820100081b0000000100000000",
+      "error": 1028
+    },
+    {
+      "name": "unknownDeltaOp",
+      "schema": "collection.Delta",
+      "hex": "a70104025820000000000000000000000000000000000000000000000000000000000000000003a20107020104582000000000000000000000000000000000000000000000000000000000000000000550000000000000000000000000000000000681820300081affffffff",
+      "error": 1028
+    },
+    {
+      "name": "unknownLastEvent",
+      "schema": "operator.batch",
+      "hex": "a501010209030a0482a301616f02697175657374696f6e7303a20161740265636f646578a201616f02646e6f70650607",
+      "error": 1028
+    },
+    {
+      "name": "malformedLastEvent",
+      "schema": "operator.batch",
+      "hex": "a501010209030a0482a301616f02697175657374696f6e7303a20161740265636f646578a102647365656e0607",
+      "error": 1028
+    },
+    {
+      "name": "unknownFileKind",
+      "schema": "command.dispatch.files",
+      "hex": "a7016a7475726e2e737461727402616f03617204010558206a3b8a59512c3d75985796d974207f65654d75d73ef14037ae5c55eac8fe159f06a30161740265636f64657804f507a40162476f0281a8016166025820e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855030004696e6f7465732e747874056a746578742f706c61696e06616f0719038408697475726e496e7075740365717565756516a2010002816466616b65",
       "error": 1028
     },
     {

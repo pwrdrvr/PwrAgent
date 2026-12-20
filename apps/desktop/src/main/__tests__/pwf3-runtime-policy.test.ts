@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { FEDERATION_CAPABILITIES, type FederationCapability } from "@pwragent/shared/contracts/federation";
 import { Pwf3GrantScope, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import { authorizeNative } from "@pwragent/federation/pwf3-transport/native-rpc";
 import { decodeWireError } from "@pwragent/federation/pwf3/codec";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
@@ -19,7 +20,11 @@ function pair() {
   };
 }
 
-it.each(["safeStorage", "file-key"] as const)("requires encrypted %s storage, persists approved pins and tears down a revoked session", async backend => {
+it.each([
+  ["safeStorage", "current"], ["file-key", "current"],
+  ["file-key", "v1.6.32 client"], ["file-key", "v1.6.32 server"],
+  ["file-key", "v1.6.33 client"], ["file-key", "v1.6.33 server"],
+] as const)("negotiates %s with %s and tears down a revoked session", async (backend, scenario) => {
   const directory = mkdtempSync(join(tmpdir(), "pwf3-policy-"));
   const policy = new ProductionPolicy();
   const keys = pair();
@@ -33,8 +38,9 @@ it.each(["safeStorage", "file-key"] as const)("requires encrypted %s storage, pe
     available = true;
     const config = build()!;
     const viewer = Pwf3IdentityKeyStore.fromPem("viewer", pair().privateKeyPem);
-    await config.pairing.enroll({ ...viewer, name: "viewer", scopes: 65n });
-    expect(build()!.pins()[0]).toMatchObject({ id: "viewer", scopes: 65n });
+    const scopes = scenario === "current" ? 65n : 67n;
+    await config.pairing.enroll({ ...viewer, name: "viewer", scopes });
+    expect(build()!.pins()[0]).toMatchObject({ id: "viewer", scopes });
     await expect(config.pairing.enroll({ ...viewer, name: "viewer", scopes: 1n })).rejects.toThrow();
     const identity = await config.keys.loadOrCreate();
     const close = vi.fn();
@@ -44,25 +50,50 @@ it.each(["safeStorage", "file-key"] as const)("requires encrypted %s storage, pe
         queue.push(() => { remote().receive(bytes); done(); });
       } };
     }
-    const server: Session = new Session(port(() => client), { ...config, identity });
+    // Historical desktop offers. The newer Connect dashboard profile is
+    // outside this branch and must negotiate down independently of history.
+    const published = {
+      profiles: new Map(Array.from({ length: 13 }, (_, i) => [
+        i + 1, i === 1 ? 2 : i === 12 && scenario.startsWith("v1.6.33") ? 3 : 1,
+      ] as const)),
+      features: 0x1a8n, // compression disabled
+    };
+    const server: Session = new Session(port(() => client), {
+      ...config, identity, ...(scenario.endsWith("server") && published),
+    });
     const replies: number[] = [];
     const client: Session = new Session(port(() => server), {
-      ...config,
+      ...config, ...(scenario.endsWith("client") && published),
       async handle(frame) {
         const error = decodeWireError(frame.payload);
         if (error.ok) replies.push(error.value.code);
       },
-      identity: viewer, pins: () => [{ ...identity, scopes: 65n }],
-    }, { ...identity, scopes: 65n });
+      identity: viewer, pins: () => [{ ...identity, scopes }],
+    }, { ...identity, scopes });
     const off = config.subscribePins(() => server.refresh());
     try {
       do {
         while (queue.length) queue.shift()!();
         await Promise.resolve();
       } while (queue.length);
-      expect(client.features).toBe(0x1a9n);
+      const current = scenario === "current";
+      const common = new Map(Array.from({ length: 13 }, (_, i) => [
+        i + 1, i === 1 ? (current ? 4 : 2) : i === 0 && current ? 2 : 1,
+      ] as const));
+      for (const session of [client, server]) {
+        expect(session.features).toBe(current ? 0x1a9n : 0x1a8n);
+        expect(session.profiles).toEqual(common);
+      }
       expect(client.peerRole).toBe(4);
-      expect(client.profiles).toEqual(new Map(Array.from({ length: 13 }, (_, i) => [i + 1, i === 1 ? 4 : i === 0 ? 2 : 1])));
+      const key = tuple("t", "codex");
+      for (const [session, direction] of [[client, "outgoing"], [server, "incoming"]] as const) {
+        expect(authorizeNative(session, direction, "thread.describe", tuple(key, true))).toBeUndefined();
+        // Mixed pairs have transcript access. Current pairs exercise scope narrowing.
+        expect(authorizeNative(session, direction, "thread.history", tuple(key, 1)))
+          .toBe(current ? WireErrorCode.ERR_SCOPE_DENIED : undefined);
+        expect(authorizeNative(session, direction, "thread.history", tuple(key, 1, undefined, undefined, true)))
+          .toBe(current ? WireErrorCode.ERR_SCOPE_DENIED : WireErrorCode.ERR_PROFILE_UNSUPPORTED);
+      }
       expect(server.peer).toBe("viewer");
       client.request(1, "thread.describe", 1000, tuple(tuple("t", "codex"), true), client.signal);
       do {

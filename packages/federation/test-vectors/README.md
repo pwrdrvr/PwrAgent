@@ -1,0 +1,24 @@
+# PWF3 application compatibility checks
+
+Run from the repository root with the repository Node version and CPU budget.
+
+```sh
+pnpm test --maxWorkers=4 pwf3-compatibility.test.ts pwf3-registry.test.ts packages/federation/src/pwf3/__tests__ pwf3-runtime-policy.test.ts pwf3-desktop-history-adapter.test.ts
+swift packages/federation/test-vectors/verify-pwf3-application.swift
+```
+
+## Published baseline
+
+[The shared test](../../shared/src/contracts/__tests__/pwf3-compatibility.test.ts) compares all 433 static registry entries with v1.6.32 (`5d400acd05283ebeddad0c1b556abbfcfba997f3`). That tag and this integration branch's starting point have the same application registry. There are 79 domain reads, 159 dispatches, 159 lookups and 36 other entries. These counts measure wire variants. They say nothing about which operations an owner serves.
+
+The baseline is the JSON result of applying [fingerprints](../../shared/src/contracts/__tests__/pwf3-fingerprints.ts) to the **tag's** exported `pwf3Operations`. To reproduce it, extract the tag's `packages/shared/src` with `git archive` into an ignored scratch directory and import that registry alongside the test helper. The helper imports only types from the working registry. Tests need no Git history. Each SHA-256 digest covers the family, variant, static gates, errors, request, response and stream descriptors including field names, integer keys, optionality, tagged cases and bounds.
+
+The portable comparison removes just the listed optional suffixes without renumbering fields. A second comparison pins the full signatures of the six affected entries. Two additional digests cover the v4 history response and its nested desktop entry. For an intentional extension, inspect the affected descriptors against the tag, pin its negotiated shape separately and add a mixed-version case. Keep the historical file intact. This check detects drift during development and does not establish a wire freeze.
+
+The separate v1.6.33 line extends the thread list and collection subscription with Connect scopes and adds a dashboard subscription. Those newer operations are outside this branch. Session tests use the published offers in both directions with current implementations. They exercise negotiation and admission, without launching historical binaries.
+
+## Executable examples
+
+The [application JSON](../../shared/src/contracts/pwf3-golden-vectors.json) holds 39 valid and 13 invalid or denied examples. Vitest checks the production TypeScript encoder, the shared schema codec, the desktop history projection and two Python producers. The application Python script constructs integer maps and expected errors from fixed inputs, including dispatch hash inputs, independently of JSON field order and the live registry. Swift decodes the same bytes, maps the expected names to explicit positions and checks the negative rules against their positive controls. Run Swift separately on a Swift host. The iOS application uses a TypeScript client behind a Swift shell. The standalone reader does not exercise that app.
+
+The examples cover selected requests, responses and events, including composite anchors, zero and maximum totals, durable files, history, directory metadata and rejection of a bad last event. The static digest cannot inspect callback bodies, negotiated projections selected at runtime or owner policy. Registry admission tests exercise every variant in TypeScript. Independent examples cover a subset of those operations. These checks alone do not prove all RFC §10 scenarios, mobile interoperability or live multi-hop behavior.

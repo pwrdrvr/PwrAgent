@@ -1,9 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
-import { directoryMetadata } from "@pwragent/shared/contracts/pwf3-registry";
+import { directoryMetadata, peerDirDelta, peerSummary } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { PeerDirDelta, PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
 import { CborSizeError, check, encodeCbor } from "../pwf3/cbor";
-import { body, record, seq, string, tuple, uint } from "./wire";
+import { body, seq, tuple } from "./wire";
 import type { DetCbor } from "@pwragent/shared/contracts/pwf3";
 
 export function peerRow(peer: PeerDirectoryEntry) {
@@ -14,21 +14,13 @@ export function peerRow(peer: PeerDirectoryEntry) {
 }
 
 export function readPeer(row: DetCbor): PeerDirectoryEntry {
-  const m = record(row);
-  const domainProfiles = new Map<number, number>();
-  for (const [key, value] of record(m.get(4))) domainProfiles.set(uint(key, 65535), uint(value, 65535));
-  return { peerId: string(m.get(1)), displayName: string(m.get(2)), coreFeatures: seq(m.get(3)),
-    domainProfiles, statusFlags: uint(m.get(5), 65535),
-    ...(m.has(6) && { desktop: decodeValue(directoryMetadata, m.get(6)!) }) };
+  return decodeValue(peerSummary, row);
 }
 
 export function readDelta(payload: Uint8Array): PeerDirDelta {
-  const m = body(payload);
-  const upserts = m.get(4);
-  const removes = m.get(5);
-  check(Array.isArray(upserts) && Array.isArray(removes) && upserts.length + removes.length <= 200);
-  return { epoch: seq(m.get(1)), baseSeq: seq(m.get(2)), newSeq: seq(m.get(3)),
-    upserts: upserts.map(readPeer), removes: removes.map(string) };
+  const delta = decodeValue(peerDirDelta, body(payload));
+  check(delta.upserts.length + delta.removes.length <= 200);
+  return delta;
 }
 
 function unchanged(a: PeerDirectoryEntry, b: PeerDirectoryEntry) {

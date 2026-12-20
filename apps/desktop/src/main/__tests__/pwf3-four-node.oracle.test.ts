@@ -585,7 +585,8 @@ topologyTest("keeps the paired four-node topology on PWF3 through migration, pro
     expect(reads).toBeLessThanOrEqual(2 * advertised.length);
   }
   const beforeRead = await counters();
-  await expect(directoryRead()).resolves.toMatchObject({ ok: true });
+  // B → A → C → D has no end-to-end version for desktop directory metadata.
+  await expect(directoryRead()).resolves.toMatchObject({ ok: true, firstKeys: [1, 2, 3, 4, 5] });
   await assertHops(beforeRead, ["2/collection.read/plain"]);
   await call("D", "holdRead", ids.B);
   const pending = call("B", "cancellableRead", { id: ids.D,

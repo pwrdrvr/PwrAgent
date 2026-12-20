@@ -243,10 +243,14 @@ export const directoryMetadata = row({
   routeRevision: opt(text(64, 1)),
 });
 export type DirectoryMetadata = Infer<typeof directoryMetadata>;
-const peerSummary = row({ peerId: peer, displayName: label, coreFeatures: u64, domainProfiles: profiles, statusFlags: u16, desktop: opt(directoryMetadata) });
-export const peerDirDelta = row({
-  epoch: u64, baseSeq: u64, newSeq: u64, upserts: array(peerSummary, 200), removes: array(peer, 200),
-});
+const peerFields = { peerId: peer, displayName: label, coreFeatures: u64, domainProfiles: profiles, statusFlags: u16 };
+const portablePeer = row(peerFields);
+export const peerSummary = row({ ...peerFields, desktop: opt(directoryMetadata) });
+function directoryDelta<T>(entry: Schema<T>) {
+  return row({ epoch: u64, baseSeq: u64, newSeq: u64, upserts: array(entry, 200), removes: array(peer, 200) });
+}
+const portableDelta = directoryDelta(portablePeer);
+export const peerDirDelta = directoryDelta(peerSummary);
 
 const projection = one("compact", "full");
 function listSelector<const K extends string, T>(kind: K, selector: Schema<T>) {
@@ -1212,6 +1216,8 @@ function buildRegistry() {
             metadata = reviewObservation;
           }
         }
+      } else if (key === Id.PEER_DIRECTORY && (navigationVersion ?? 0) < 2) {
+        projection = portablePeer;
       } else if (key === Id.THREAD_QUEUE) {
         const entry = queueScope.parse(value.scope, "encode", []).value.kind === "entry";
         requiredGrantScopes = entry ? 3n : mask;
@@ -1268,8 +1274,9 @@ function buildRegistry() {
       variant: tag, additionalProfiles,
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
-    function factoryGate(target: object) {
+    function turnGate(target: object) {
       if (tag === "turn.start" && "durableFiles" in target) {
+        if ("factoryAdmission" in target) throw new SchemaError("constraint", ["target"], "non-Factory file target");
         return { profileVersion: 3, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_BLOB_WRITE };
       }
       return tag === "turn.start" && "factoryAdmission" in target ? {
@@ -1278,9 +1285,13 @@ function buildRegistry() {
       } : undefined;
     }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
-      const gate = factoryGate(v.target);
-      if (tag === "turn.start" && "durableFiles" in v.typedInput) {
-        return { profileVersion: 3, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_BLOB_WRITE };
+      const gate = turnGate(v.target);
+      if (tag === "turn.start") {
+        const files = "durableFiles" in v.target;
+        if (files !== ("durableFiles" in v.typedInput)) {
+          throw new SchemaError("constraint", ["typedInput"], "matching durable file markers");
+        }
+        if (files && gate) return gate;
       }
       if (!attached(v.typedInput)) return gate ?? {};
       return {
@@ -1288,7 +1299,7 @@ function buildRegistry() {
         additionalProfiles: [...(gate?.additionalProfiles ?? additionalProfiles), [2, 2]],
       };
     });
-    register("command.receipt", profileId, mask, lookup, receipt, shared, v => factoryGate(v.target) ?? {});
+    register("command.receipt", profileId, mask, lookup, receipt, shared, v => turnGate(v.target) ?? {});
   }
 
   const bulk = { profileVersion: 2 };
@@ -1377,6 +1388,8 @@ function buildRegistry() {
   register("directory", 1, 1n, row({ kind: lit("visible") }), peerDirDelta, {
     lane: 1, streaming: "server_stream", allowedResponderRoles: gateways,
     coreFeatureBits: Feature.CORE_PEER_DIR_DELTA, streamItemSchema: peerDirDelta,
+  }, (_, navigationVersion) => (navigationVersion ?? 0) >= 2 ? {} : {
+    responseSchema: portableDelta, streamItemSchema: portableDelta,
   });
   return variants;
 }

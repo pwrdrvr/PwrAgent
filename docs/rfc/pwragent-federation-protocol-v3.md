@@ -546,7 +546,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 
 This section describes the desktop compatibility transport. The desktop still uses this encoding for thread files during the native rollout. The resource contract in §8.7 supersedes it when the resource methods are implemented.
 
-**1.6.x production offer.** The desktop host offers `0x1a8` (`CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL`, `CORE_STREAM_RELAY` and `CORE_NATIVE`) and version 1 of profiles 1 through 13 except for profile 2 (THREADS_CORE), which offers version 3 and negotiates earlier versions. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
+**1.6.x production offer.** The Phase 1 desktop host offers `0x1a9` by default or `0x1a8` with compression disabled. Both include `CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL`, `CORE_STREAM_RELAY` and `CORE_NATIVE`. Only the former includes `CORE_ZSTD`. The host offers NAVIGATION v2, THREADS_CORE v4 and v1 of profiles 3 through 13. Negotiate each profile down independently. The v1.6.32 desktop offers NAVIGATION v1 and THREADS_CORE v2. The v1.6.33 desktop also offers CONNECT v3, which selects v1 against this host. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
 
 **Route admission.** Profile key `0x0002` offers version 2 (DetCBOR singleton profile map `a1 02 02`). Apply §6.2 independently on every hop. The selected version MUST be ≥2 and the live grant MUST include `SCOPE_BLOB_WRITE` (bit 9, mask `0x0200`) for both file data and the subsequent references. The owner must advertise `turn_input_blobs` and each receiving router requires that capability from its incoming peer. Normal origin, relay, target and turn authorization still apply. Recheck the current grant after renewal. Peer directory advertisements cannot substitute for session negotiation.
 
@@ -845,6 +845,7 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 - Gateways maintain a monotonic `(directory_epoch: u64, seq: u64)` log.
 - Peer joins, leaves, or profile updates emit coalesced (100 ms debounce) `Control 0x08 PEER_DIR_DELTA { epoch, base_seq, new_seq, upserts: PeerSummary[], removes: PeerId[] }` (`O(P)` work per event!).
 - `PeerSummary` carries compact `(peer_id, display_name, core_features: u64, domain_profiles, status_flags: u16)` (~90 B/peer vs. ~2.5 KiB/peer in v1!).
+- The Phase 1 desktop adds optional key 6 (`directoryMetadata`) to PeerSummary on NAVIGATION v2 and later. It uses this directory path only when `CORE_PEER_DIR_DELTA` is also negotiated. A v1 or unversioned projection keeps the five-field record for both pages and deltas. Routed reads carry no end-to-end NAVIGATION version and use that portable record.
 - Only interested, authorized peers receive deltas. Initial sync and epoch or base gaps use a bounded, explicitly requested `PEER_DIRECTORY` snapshot. CollectionResponse key 3 carries the directory epoch and sequence. Atomically install the snapshot and cursor before resuming Control deltas. Exclude PEER_DIRECTORY from Lane 3 collection topics. No periodic replacement broadcast or second legacy publication to the same peer.
 - Directory entries are discovery hints only. Deduplicate by stable owner identity across paths. On route change discard stale support and bindings (§11.3).
 
@@ -1032,6 +1033,8 @@ The [backend registry](../../packages/federation/src/federation-backend-methods.
 ## 10. Canonical Wire & Cross-Implementation Crypto Test Vectors
 
 The TypeScript codec and [Python oracles](../../packages/federation/test-vectors/) cover the pre-freeze fixtures. Vectors 1–5 and 8–9 retain their inputs. Vector 6 carries an epoch-bound cursor. Vectors 7 and 10 below replace the old handshake and dependent record outputs. Vectors 11–15 specify new application cases. Updating executable fixtures and verifying identical bytes, decoded values and failures in desktop TypeScript and iOS Swift are Tier 1 gates.
+
+See [application compatibility checks](../../packages/federation/test-vectors/README.md) for the published baseline, executable positive and negative examples and remaining coverage limits. Frame `6.scalar` preserves the earlier compatibility encoding separately from vector 6.
 
 Identity keys use RFC 8032 Ed25519 test vector 1 (host seed `9d61b19d...cae7f60`, pk `d75a9801...f707511a`) and test vector 2 (viewer seed `4ccd089b...4fb8a6fb`, pk `3d4017c3...2af4660c`).
 

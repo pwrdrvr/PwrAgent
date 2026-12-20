@@ -1,9 +1,10 @@
 import { Pwf3CollectionId as Id, WireErrorCode as E } from "./pwf3";
 import {
   clientInit, collectionResponse, compactRow, CORE_NATIVE, describe, detail, dispatchHashInput,
-  getPwf3Operation, history, historyWindow, PeerRole, reset, resourceRef, sessionRole,
+  getPwf3Operation, history, historyWindow, peerDirDelta, PeerRole, reset, resourceRef, sessionRole,
   type Dispatch, type ResourceRef,
 } from "./pwf3-registry";
+import { desktopEntry } from "./pwf3-history-entry";
 import { encodeCanonical, type CanonicalCodec, type Schema } from "./pwf3-schema";
 
 export function hex(bytes: Uint8Array) {
@@ -147,6 +148,46 @@ export function vectors(codec: CanonicalCodec, sha256: (data: Uint8Array) => Uin
   add("events.subscribe.update", git.streamItemSchema!, { subId: 1, epoch: 7n, baseSeq: 9n, newSeq: 10n, events: [summary] });
   add("events.subscribe.gap", git.streamItemSchema!, { subId: 1, epoch: 7n, baseSeq: 11n, newSeq: 12n, events: [summary] });
   add("events.subscribe.reset", reset, { subId: 1, current: { epoch: 8n, seq: 10n }, reasonCode: E.ERR_CURSOR_EXPIRED });
+  add("domain.read.git.status", request("domain.read", "git.status"), { tag: "git.status", selector: { dirId: "d" } });
+  const identity = { owner, requestId: "r", createdAtMs: 1n, payloadHash: zero };
+  const target = { ...thread, durableFiles: true as const };
+  const commands: Dispatch[] = [
+    { ...identity, tag: "thread.rename", target: thread, typedInput: { title: "Résumé", expectedName: "Old" } },
+    { ...identity, tag: "turn.start", target, typedInput: {
+      input: "Go", resources: [{ ...ref, purpose: "turnInput" }], queuePolicy: "queue",
+      durableFiles: { textIndex: 0, kinds: ["file"] },
+    } },
+  ];
+  for (const command of commands) {
+    const payloadHash = Uint8Array.from(sha256(codec.encodeCbor(dispatchHashInput(command))));
+    add(command.tag === "turn.start" ? "command.dispatch.files" : "command.dispatch.thread.rename",
+      request("command.dispatch", command.tag), { ...command, payloadHash });
+  }
+  add("command.receipt.files", request("command.receipt", "turn.start"), { tag: "turn.start", owner, requestId: "r", target });
+  add("thread.history.desktop", history, { thread, limit: 1, desktop: true });
+  // A short message carries a length-prefixed header in the high offset
+  // range and a separate portable text segment. Pin both in delivery order.
+  const header = encodeCanonical(codec, desktopEntry, {
+    type: "message", id: "i", role: "assistant", text: "", phase: "final", turn: { id: "turn" },
+  });
+  const entry = new Uint8Array(header.length + 4);
+  new DataView(entry.buffer).setUint32(0, header.length);
+  entry.set(header, 4);
+  add("thread.history.window", historyWindow, {
+    turns: [{ turnId: "turn", items: [
+      { itemId: "i", role: "tool", content: "", origin: "desktop", offset: 0x80000000, entry },
+      { ...item, origin: "message" },
+    ] }], snapshot,
+  });
+  add("directory.delta", peerDirDelta, {
+    epoch: 7n, baseSeq: 9n, newSeq: 10n, removes: ["old"],
+    upserts: [{ peerId: "p", displayName: "Peer", coreFeatures: 424n, domainProfiles: new Map([[1, 2], [2, 4]]),
+      statusFlags: 1, desktop: { role: "dual", status: "connected", capabilities: ["turn_control"] } }],
+  });
+  add("operator.batch", getPwf3Operation("events.subscribe", "operator")!.streamItemSchema!, {
+    subId: 1, epoch: 7n, baseSeq: 9n, newSeq: 10n,
+    events: [{ owner, kind: "questions", thread }, { owner, kind: "seen" }],
+  });
   return out;
 }
 
@@ -165,6 +206,14 @@ export function goldenJson(codec: CanonicalCodec, sha256: (data: Uint8Array) => 
     { name: "scalarCursor", schema: "events.subscribe.ack", hex: "a20101020a", error: E.ERR_INVALID_REQUEST },
     { name: "overflow", schema: "collection.Delta",
       hex: find("collection.Delta").slice(0, -10) + "1b0000000100000000", error: E.ERR_INVALID_REQUEST },
+    { name: "unknownDeltaOp", schema: "collection.Delta",
+      hex: find("collection.Delta").replace("0681820100", "0681820300"), error: E.ERR_INVALID_REQUEST },
+    { name: "unknownLastEvent", schema: "operator.batch",
+      hex: find("operator.batch").replace("647365656e", "646e6f7065"), error: E.ERR_INVALID_REQUEST },
+    { name: "malformedLastEvent", schema: "operator.batch",
+      hex: find("operator.batch").replace("a201616f02647365656e", "a102647365656e"), error: E.ERR_INVALID_REQUEST },
+    { name: "unknownFileKind", schema: "command.dispatch.files",
+      hex: find("command.dispatch.files").replace("816466696c65", "816466616b65"), error: E.ERR_INVALID_REQUEST },
     { name: "clientReceive", schema: "SESSION_ROLE.client", hex: "a201010201", error: E.ERR_SCOPE_DENIED },
     ...[["forbiddenDirection", PeerRole.gateway, 1], ["missingGrant", PeerRole.client, 0]].map(
       ([name, role, grants]) => ({
