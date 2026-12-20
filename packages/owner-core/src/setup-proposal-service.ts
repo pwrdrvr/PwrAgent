@@ -199,6 +199,10 @@ export function createSetupProposalService(ports: SetupPorts): {
       const next = await prepare(p.origin, p.plan.projectKey, record);
       return publish(next, next.proposal).proposal;
     }
+    if (input.action === "deny" && p.status === "stale") {
+      // Staleness already woke the origin. Dismiss without replaying that delivery or discarding readback.
+      return publish(record, { ...p, status: "denied", reason: "Proposal out of date" }).proposal;
+    }
     if (!open(p)) return p;
     if (input.action === "deny") {
       return finish(record, { status: "denied", reason: input.reason?.trim().slice(0, 512) || "Denied by operator." });

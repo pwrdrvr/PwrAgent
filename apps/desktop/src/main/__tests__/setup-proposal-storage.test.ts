@@ -35,6 +35,17 @@ it("persists across reopen, excludes racing duplicates and budgets one approved 
     expectSqliteWriteBudget({ scenario: "setup-refusal", note: "One refusal notice per version, including repeated attempts.", writes: refused });
     const row = reopened.get(p.id)!;
     expect(reopened.write({ ...row, proposal: { ...p, id: "race" } })).toBe(false);
+    again.plan.head = "different";
+    expect((await again.operator.decide(approve(p))).status).toBe("stale");
+    const { writes: dismissed } = await measureSqliteWrites(async () => {
+      const deny = { id: p.id, version: p.version, action: "deny" } as const;
+      expect((await again.operator.decide(deny)).status).toBe("denied");
+      expect((await again.operator.decide(deny)).status).toBe("denied");
+      expect((await again.operator.decide(approve(p))).status).toBe("denied");
+    });
+    expect(again.effects.wakes).toHaveLength(1);
+    expect(again.effects.applied).toEqual([]);
+    expectSqliteWriteBudget({ scenario: "setup-stale-dismiss", note: "Dismiss stale setup once without another wake.", writes: dismissed });
     expectSqliteWriteBudget({ scenario: "setup-proposal", note: "One request, operator claim, worker binding and effective outcome.", writes });
   } finally {
     db.close();

@@ -131,7 +131,7 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
   if ("hold" in route) hold("semi_auto", route.hold);
   const requiredGrants = factorySetupGrants.filter((grant) => changes.some((change) => change.grant === grant));
   const plan = {
-    projectKey, instanceId: owner.instanceId, head, changes, requiredGrants, prerequisites,
+    projectKey, instanceId: owner.instanceId, instanceLabel: owner.label, head, changes, requiredGrants, prerequisites,
     info: [
       { setting: "Branch intake", value: "PR Late checks idle local threads for a linked, clean branch ahead of its base. Unlinked branches are excluded." },
       { setting: "Signed commits", value: "Already enforced by the pr-late launch" },

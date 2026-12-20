@@ -11,6 +11,7 @@ export interface FactorySetupPlan {
   info?: { setting: string; value: string }[];
   projectKey: string;
   instanceId: string;
+  instanceLabel?: string;
   repositoryKey?: string;
   revision: string;
   head: string;
