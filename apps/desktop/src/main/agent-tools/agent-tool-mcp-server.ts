@@ -69,6 +69,7 @@ import {
   HANDOFF_TASK,
   FILE_OUTLINE,
   ORIENTED_PWRAGENT_TOOLS,
+  SETUP_DISCOVER,
   READ_TOOL_GUIDE,
 } from "./pwragent-capability-orientation.js";
 import {
@@ -1282,7 +1283,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const gateway = usesManagedAcpHttpCatalog(context);
     if (!gateway) {
       const candidates = catalog ?? await this.resolveMcpTools(context, ORIENTED_PWRAGENT_TOOLS);
-      if (!candidates.some(({ name }) => name === HANDOFF_TASK || name === CREATE_JOB_MONITOR || name === FILE_OUTLINE)) return [];
+      if (!candidates.some(({ name }) => name === HANDOFF_TASK || name === CREATE_JOB_MONITOR || name === FILE_OUTLINE || name === SETUP_DISCOVER)) return [];
     }
     const tools: AgentMcpTool[] = [];
     for (const tool of ACP_MCP_TOOL_DISCOVERY) {

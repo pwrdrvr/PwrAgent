@@ -143,6 +143,8 @@ import {
   changeThreadStartupStage,
   settleThreadStartupStages,
 } from "@pwragent/shared/thread-startup-stages";
+import type { SetupProposalRequester } from "@pwragent/shared/setup-proposal";
+import type { SetupProposalBridge } from "../agent-tools/pwragent-setup-tools";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { TASK_MONITOR_TOOL_NAMESPACE, type TaskMonitorRequest, type TaskMonitorResponse } from "@pwragent/shared/contracts/task-monitor-tools";
 import { type DesktopCheckoutHibernationPolicy } from "@pwragent/shared/checkout-hibernation-policy";
@@ -1710,6 +1712,7 @@ export class DesktopBackendRegistry {
     (entries: readonly ProviderConcurrencyWaitEntry[]) => void
   >;
   private readonly queuedMessageTitler: QueuedMessageTitler;
+  private setupProposals?: SetupProposalBridge;
   private automationInspectionHandler?: AutomationInspectionHandler;
   private readonly routingTools?: RegistryDependencies["routingTools"];
   get turnRouting() { return this.routingTools?.service; }
@@ -3049,6 +3052,7 @@ export class DesktopBackendRegistry {
       get threadTodoHandler() { return current().threadTodoHandler; },
       get fileOutlineTool() { return current().fileOutlineTool; },
       get terminalOutputHandler() { return current().terminalOutputHandler; },
+      get setupProposals() { return current().setupProposals; },
       get assignedAgentHandler() { return current().assignedAgents?.handle; },
       get workflowHandler() { return current().workflowHandler; },
       get scriptHandler() { return current().scriptHandler; },
@@ -3522,6 +3526,13 @@ export class DesktopBackendRegistry {
   };
 
   // Automations need the registry before they can supply their inspection binding.
+  setSetupProposals(requester: SetupProposalRequester | null): void {
+    this.setupProposals = requester ? {
+      requester,
+      readThread: caller => this.getCachedThreadSummary(caller),
+    } : undefined;
+  }
+
   setAutomationInspectionHandler(
     handler: AutomationInspectionHandler | null | undefined,
   ): void {
@@ -12040,6 +12051,7 @@ export class DesktopBackendRegistry {
       appManagementHandler: this.appManagementHandler,
       currentTurnInputSource: this.currentTurnInputSource,
       automationInspectionHandler: this.automationInspectionHandler,
+      setupProposals: this.setupProposals,
       assignedAgentHandler: this.assignedAgents?.handle,
       workflowHandler: this.workflowHandler,
       scriptHandler: this.scriptHandler,
@@ -22338,6 +22350,7 @@ export class DesktopBackendRegistry {
       (name) => isAgentToolAdvertisedLocally(name)
         && allowsForgeHint(name, forgePolicy)
         && (mcp || catalog?.includes(name) === true)
+        && (name !== "setup_discover" || !!this.setupProposals)
         && (name !== FILE_OUTLINE || this.fileOutlineEnabled)
         && (name !== CREATE_JOB_MONITOR || monitor === true),
       search ? "codex" : "codexDirect",
@@ -22368,6 +22381,7 @@ export class DesktopBackendRegistry {
         appManagementAllowed: caller ? await this.canManagePwrAgent(caller, true) : false,
         appManagementHandler: this.appManagementHandler,
         automationInspectionHandler: this.automationInspectionHandler,
+        setupProposals: this.setupProposals,
         assignedAgentHandler: this.assignedAgents?.handle,
         workflowHandler: this.workflowHandler,
         scriptHandler: this.scriptHandler,
@@ -26607,6 +26621,7 @@ export class DesktopBackendRegistry {
         appManagementHandler: this.appManagementHandler,
         currentTurnInputSource: this.currentTurnInputSource,
         automationInspectionHandler: this.automationInspectionHandler,
+        setupProposals: this.setupProposals,
         assignedAgentHandler: this.assignedAgents?.handle,
         workflowHandler: this.workflowHandler,
         scriptHandler: this.scriptHandler,

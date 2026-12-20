@@ -1457,13 +1457,14 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
                 { id: "mcp_connections", router: new AgentToolRouter(buildMcpGatewayToolDefinitions(ports.mcpGatewayTools)) },
                 { id: "forge", router: new AgentToolRouter(ports.buildTaskMonitorForgeToolDefinitions(ports.resolveForgeToolPolicy())) },
               ]
-            : scope ? resolveParentMcpLookup(scope, ports.fileOutlineTool, scope === "orientation" ? ports.resolveForgeToolPolicy() : undefined)
+            : scope ? resolveParentMcpLookup(scope, ports.fileOutlineTool, scope === "orientation" ? ports.resolveForgeToolPolicy() : undefined, ports.setupProposals)
             : resolveAgentToolCatalogs({
               appManagementAllowed: true, // Per-actor discovery is checked below for each MCP request.
               routingTools,
               appManagementHandler: ports.appManagementHandler,
               currentTurnInputSource: ports.currentTurnInputSource,
               automationInspectionHandler: ports.automationInspectionHandler,
+              setupProposals: ports.setupProposals,
               assignedAgentHandler: ports.assignedAgentHandler,
               workflowHandler: ports.workflowHandler,
               scriptHandler: ports.scriptHandler,

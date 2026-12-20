@@ -1,5 +1,6 @@
 import { scriptSdkTool, type ScriptSdkHandler } from "./pwragent-script-sdk-tool";
 import type { AgentToolDefinition } from "./agent-tool-definition";
+import { setupTools, type SetupProposalBridge } from "./pwragent-setup-tools";
 import { assignedAgentTools, type AssignedAgentHandler } from "./pwragent-assigned-agent-tools";
 import { workflowTools, type WorkflowHandler } from "./pwragent-workflow-graph-agent-tools";
 import { scriptTools, type ScriptHandler } from "./pwragent-script-agent-tools";
@@ -94,6 +95,7 @@ export function resolveParentMcpLookup(
   scope: "orientation" | "file_outline",
   fileOutlineTool: import("./agent-tool-definition").AgentToolDefinition | undefined,
   forgePolicy?: ForgeAgentToolPolicy,
+  setupProposals?: SetupProposalBridge,
 ): McpLookupCatalog[] {
   const catalogs: McpLookupCatalog[] = [];
   if (fileOutlineTool) {
@@ -113,6 +115,7 @@ export function resolveParentMcpLookup(
       ]) },
     ];
     catalogs.push(...parentDeclarations);
+    if (setupProposals) catalogs.push({ id: "app_management", router: new AgentToolRouter(setupTools(setupProposals)) });
   }
   return catalogs;
 }
@@ -123,6 +126,7 @@ export function resolveAgentToolCatalogs(params: {
   currentTurnInputSource?: CurrentTurnInputSourceHandler;
   appManagementAllowed?: boolean;
   automationInspectionHandler?: AutomationInspectionHandler;
+  setupProposals?: SetupProposalBridge;
   assignedAgentHandler?: AssignedAgentHandler;
   workflowHandler?: WorkflowHandler;
   scriptHandler?: ScriptHandler;
@@ -175,6 +179,7 @@ export function resolveAgentToolCatalogs(params: {
   ], { unsupportedMessage: "Unsupported PwrAgent automation tool." });
   const automationDynamicTools = automationRouter.buildDynamicToolSpecs();
   const appRouter = new AgentToolRouter([
+    ...setupTools(params.setupProposals),
     ...bound(params.appManagementHandler, buildPwrAgentAppToolDefinitions(params.appManagementHandler, { advertise: params.appManagementAllowed === true })),
     ...(params.routingTools ? buildTurnRoutingTools(params.routingTools) : []),
     buildPwrAgentToolGuideDefinition(),

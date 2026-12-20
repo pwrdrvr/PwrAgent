@@ -1,0 +1,14 @@
+---
+name: setup
+description: Configure PwrAgent on this machine once. Use when asked to set up project automation or check a Setup Proposal. Not when running an individual Factory item.
+---
+
+# Configure PwrAgent on this machine
+
+Start in the requesting thread, even when no Agent exists. Call `setup_discover` with {} for its linked project. If several are linked, match the operator's intended project exactly and repeat with its `projectKey`. If the scope is unclear, ask which project. Never guess a path or choose a different machine.
+
+Read the plan and explain the machine, project, repository, exact settings changes, requested grants and missing prerequisites. A null `agent` means creating an Agent requires operator approval. Full Access controls terminal execution. Neither it nor an assigned role authorizes setup. Merge remains observation only.
+
+For a setup request, call `setup_request` once with the discovered plan's `projectKey`. For inspection alone, stop after discovery. Show the returned proposal ID, version and expiry. Only the operator can approve or deny in the Setup Proposal card in the thread or Attention. Never grant permissions, edit settings, activate automation, or substitute a direct Factory operation.
+
+While pending or applying, end the turn and wait for the thread to resume. Use `setup_status` with `proposalId` set to the returned `id`. Report actual readback, any partial changes, blockers and reasons. Respect denial. Leave refresh or retry to the operator for stale, expired or failed proposals. Changed scope needs fresh review.
