@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { TaskThread } from "@pwragent/shared/assigned-agents";
 import type { FactorySetupGrant, SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
 import { SELF_APPROVAL_WARNING, useSetupProposals } from "../../lib/useSetupProposals";
+import { PendingSpinner } from "../PendingSpinner";
 import { PersonaWarning } from "./PersonaLabels";
 import "./personas.css";
 
@@ -97,7 +98,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
       <header className="persona-row">
         <strong>Setup proposal · Configure PwrAgent on this machine</strong>
         {version > 1 && <span className="chip">v{version}</span>}
-        <span className="persona-row" role="status">{status === "applying" && <span className="pending-spinner" />}
+        <span className="persona-row" role="status">{status === "applying" && <PendingSpinner pairing="paired" />}
           {labels[displayStatus]}
         </span>
       </header>
