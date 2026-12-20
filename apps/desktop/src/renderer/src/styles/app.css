@@ -52084,11 +52084,12 @@ div.composer-error-row__toggle {
 /* The DataTooltipLayer portal. One instance serves every declarative
    `data-tooltip` control in the window, so it has to clear every surface
    such a control can sit in: the composer and transcript, the director voice
-   panel (135), and the full-window Settings and Automations layers (120).
-   That is the 140 layer `.pr-status-card` and `.messaging-status-tooltip` use
-   for the same reason. */
+   panel (135), the full-window Settings and Automations layers (120), and
+   the portalled popover layer (150) of the model settings panel on to-do
+   cards and Settings, whose rail and Recent rows explain themselves in
+   tooltips. At 140 those drew under the panel. */
 .viewport-tooltip.data-tooltip-layer {
-  z-index: 140;
+  z-index: 160;
 }
 
 /* A path from PathWrappingText (lib/path-wrapping-text.tsx). Each segment
@@ -67149,6 +67150,26 @@ button.stepped-bar__tick:focus-visible {
 .model-settings__option:hover .model-settings__quick-detail,
 .model-settings__option:focus-visible .model-settings__quick-detail {
   color: var(--text-secondary);
+}
+
+/* A Recent setting whose provider cannot run now is dimmed like the
+   provider's rail row; its tooltip says why, and it can still be picked.
+   Current is dimmed the same way once such a setting is picked; its check
+   keeps the accent. The meter's lit ticks and the speed bolts are dimmed
+   too: in the open composer panel they are otherwise the accent, so the row
+   read as half available. */
+.model-settings__quick-row.is-unavailable,
+.model-settings__quick-row.is-unavailable .model-settings__pill-provider,
+.model-settings__quick-row.is-unavailable .model-settings__pill-effort,
+.model-settings__quick-row.is-unavailable .model-settings__pill-bolt,
+.model-settings__current-row.is-unavailable,
+.model-settings__current-row.is-unavailable .model-settings__pill-provider,
+.model-settings__current-row.is-unavailable .model-settings__pill-bolt {
+  color: var(--text-muted);
+}
+
+.model-settings__quick-row.is-unavailable .model-settings__meter i.is-on {
+  background: var(--text-muted);
 }
 
 .model-settings__footnote {
