@@ -434,3 +434,26 @@ describe("messaging todo navigator properties", () => {
     );
   });
 });
+
+// A blocked start must retain a useful first action even on a one-button provider.
+it("keeps blocker inspection ahead of configuration at every action budget", () => {
+  for (const maxActions of [1, 2, 5, 10, 20]) {
+    const todo = makeTodo("blocked", { type: "start_thread", prompt: "Work" });
+    todo.items = [{ id: "ready", text: "Clone the repository", checked: false, prerequisite: true }];
+    const intent = buildTodoNavigatorIntent({
+      id: "blocked", binding: makeBinding(), todo, index: 1, total: 3, createdAt: 1,
+      capabilityProfile: { ...PERMISSIVE_CAPABILITY_PROFILE,
+        actions: { ...PERMISSIVE_CAPABILITY_PROFILE.actions!, maxActions } },
+    });
+    expect(intent.actions?.[0]?.id).toBe("todo:blockers");
+    expect(intent.actions?.some((a) => a.id === "todo:dispatch:start_thread")).toBe(false);
+    expect(intent.text).toContain("Start Thread is blocked");
+    todo.items[0]!.checked = true;
+    const ready = buildTodoNavigatorIntent({
+      id: "ready", binding: makeBinding(), todo, index: 1, total: 3, createdAt: 2,
+      capabilityProfile: { ...PERMISSIVE_CAPABILITY_PROFILE,
+        actions: { ...PERMISSIVE_CAPABILITY_PROFILE.actions!, maxActions } },
+    });
+    expect(ready.actions?.[0]?.id).toBe("todo:dispatch:start_thread");
+  }
+});

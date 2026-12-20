@@ -1213,6 +1213,7 @@ export class ThreadTodoService {
    */
   setItemsChecked(params: {
     draftsOnly?: boolean;
+    prerequisiteAcknowledgement?: { text: string; updatedAt: number };
     id: string;
     check: readonly string[];
     uncheck: readonly string[];
@@ -1232,6 +1233,15 @@ export class ThreadTodoService {
     if (unchanged) return before;
     const todo = this.store.transaction(() => {
       const current = this.requireOpen(params.id);
+      if (params.prerequisiteAcknowledgement) {
+        const item = current.items?.find((entry) => entry.id === params.check[0]);
+        if (params.check.length !== 1 || params.uncheck.length !== 0
+          || current.action?.type !== "start_thread" || !item?.prerequisite || item.checked
+          || item.text !== params.prerequisiteAcknowledgement.text
+          || current.updatedAt !== params.prerequisiteAcknowledgement.updatedAt) {
+          throw new ThreadTodoError("conflict", "This prerequisite changed. Refresh and review it again.");
+        }
+      }
       return this.store.setItems({
         id: current.id,
         items: applyItemChecks(current.items ?? [], params.check, params.uncheck),

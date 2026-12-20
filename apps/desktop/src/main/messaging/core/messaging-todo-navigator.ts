@@ -48,6 +48,7 @@ const TODO_ITEM_DISPLAY_LIMIT = 6;
 const TODO_ITEM_TEXT_DISPLAY_MAX = 100;
 
 export type MessagingTodoSubmode =
+  | "blockers"
   | "provider"
   | "model"
   | "reasoning"
@@ -637,7 +638,7 @@ export function buildTodoNavigatorIntent(params: {
   }
   if (blocking.length > 0) {
     lines.push(
-      `Blocked by ${blocking.length} unchecked ${
+      `${todo.action?.type === "start_thread" ? "Start Thread is blocked" : "Blocked"} by ${blocking.length} unchecked ${
         blocking.every((item) => item.prerequisite)
           ? blocking.length === 1 ? "prerequisite" : "prerequisites"
           : blocking.length === 1 ? "step" : "steps"
@@ -733,6 +734,15 @@ function buildTodoNavigatorActions(params: {
       label: "Check status",
       style: "primary",
       fallbackText: "check status",
+      priority: 1,
+      value: baseValue,
+    });
+  } else if (params.blockingCount > 0) {
+    actions.push({
+      id: "todo:blockers",
+      label: `Review blockers (${params.blockingCount})`,
+      style: "primary",
+      fallbackText: "review blockers",
       priority: 1,
       value: baseValue,
     });
