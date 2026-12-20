@@ -13,6 +13,7 @@ struct PwrAgentPhone: App {
       ZStack {
         Color.black.ignoresSafeArea()
         Reader(bridge: bridge)
+          .ignoresSafeArea(.container, edges: .bottom)
         if phase != .active { Color.black.ignoresSafeArea() }
       }
       .preferredColorScheme(.dark)
@@ -139,6 +140,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
     reader.navigationDelegate = self
     reader.isOpaque = false
     reader.scrollView.backgroundColor = .black
+    reader.scrollView.contentInsetAdjustmentBehavior = .never
     view = reader
     reader.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
     return reader

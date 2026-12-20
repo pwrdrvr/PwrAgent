@@ -235,6 +235,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
 
   return {
     load,
+    reading: () => reading,
     start() {
       view = port.retained();
       if (!view) return load();
