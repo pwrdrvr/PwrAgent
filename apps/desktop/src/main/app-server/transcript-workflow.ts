@@ -63,11 +63,24 @@ async function observe(get: CiRunGet, ref: CiRunRef): Promise<TranscriptWorkflow
     || typeof run.head_sha !== "string" || !/^[a-f0-9]{40}$/i.test(run.head_sha) || !safeLabel(run.status)) {
     throw new Error("GitHub did not confirm the workflow run and revision.");
   }
+  let pending: Deployment[] = [];
+  if (run.status === "waiting") {
+    pending = deployments(await get(ref.repository, `${base}/pending_deployments`));
+    // Pending deployments carry no attempt. Bracket them with matching
+    // run observations so a rerun cannot supply another attempt's gates.
+    const latest = object(await get(ref.repository, base));
+    const latestName = object(latest.repository).full_name;
+    if (latest.id !== ref.runId || latest.run_attempt !== attempt || latest.status !== "waiting"
+      || latest.head_sha !== run.head_sha || typeof latestName !== "string"
+      || latestName.toLowerCase() !== repository.toLowerCase()) {
+      throw new Error("The workflow changed while checking deployments. Refresh the run.");
+    }
+  }
   return {
     url: ref.url, repository, runId: ref.runId, attempt, headSha: run.head_sha,
     name: safeLabel(run.name) ? run.name : "Workflow", status: run.status,
     ...(safeLabel(run.conclusion) ? { conclusion: run.conclusion } : {}),
-    deployments: run.status === "waiting" ? deployments(await get(ref.repository, `${base}/pending_deployments`)) : [],
+    deployments: pending,
   };
 }
 
@@ -75,6 +88,8 @@ async function observe(get: CiRunGet, ref: CiRunRef): Promise<TranscriptWorkflow
  * admission and cooldown. Only concurrent requests share an observation. */
 export class TranscriptWorkflowReads {
   private readonly active = new Map<string, Promise<TranscriptWorkflow>>();
+
+  private outstanding = 0;
 
   constructor(private readonly client: Pick<ForgeCiClient, "withCiDeploymentCredential">) {}
 
@@ -85,10 +100,21 @@ export class TranscriptWorkflowReads {
     const key = ref.url.toLowerCase();
     let current = this.active.get(key);
     if (!current) {
-      if (this.active.size >= 8) throw new Error("Too many workflow lookups. Try again shortly.");
-      current = this.client.withCiDeploymentCredential((request) => observe(
-        (repository, path) => request(repository, { path, conditional: true }), ref,
-      )).finally(() => this.active.delete(key));
+      if (this.outstanding >= 8) throw new Error("Too many workflow lookups. Try again shortly.");
+      this.outstanding++;
+      current = this.client.withCiDeploymentCredential(async (request, checkAccount) => {
+        const observation = await observe(
+          (repository, path) => request(repository, { path, conditional: true }), ref,
+        );
+        // Seal this group before resolving the current sign-in. Anyone
+        // arriving during that asynchronous check starts a fresh lookup.
+        this.active.delete(key);
+        await checkAccount();
+        return observation;
+      }).finally(() => {
+        this.outstanding--;
+        if (this.active.get(key) === current) this.active.delete(key);
+      });
       this.active.set(key, current);
     }
     const result = await current;

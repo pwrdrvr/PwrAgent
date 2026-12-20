@@ -402,26 +402,32 @@ export class ForgeCiClient {
 
   /** Bind the preflight and approval to one credential for the life of a card action. */
   withCiDeploymentCredential<T>(
-    review: (request: (repository: ForgeRepository, request: GithubRequest) => Promise<unknown>) => Promise<T>,
+    review: (
+      request: (repository: ForgeRepository, request: GithubRequest) => Promise<unknown>,
+      checkAccount: () => Promise<void>,
+    ) => Promise<T>,
   ): Promise<T> {
     let credential: { host: string; login?: string; token: Promise<string | null> } | undefined;
+    const resolve = async (host: string) => {
+      const login = host === "github.com" ? undefined : getDesktopSettingsService().resolveGithubEnterpriseAccount(host);
+      // The public CLI account has no pinned login. Resolve it at each
+      // admission as before, but never mix sign-ins within a review.
+      const previous = credential;
+      credential ??= { host, login, token: this.readToken(host, true) };
+      if (credential.host !== host || credential.login !== login
+        || (previous && host === "github.com" && await this.readToken(host, true) !== await previous.token)) {
+        throw new ForgeReadError("unauthenticated", "The GitHub account changed during approval. Review the deployment again.");
+      }
+      return await credential.token;
+    };
     return review(async (repository, request) => {
       if (repository.provider !== "github") throw new ForgeReadError("unsupported_provider", "CI deployment review requires GitHub.");
       return await this.admit(repository, undefined, (refund) => this.github(
-        repository, { ...request, enterpriseCi: true }, undefined, async () => {
-          const host = repository.host;
-          const login = host === "github.com" ? undefined : getDesktopSettingsService().resolveGithubEnterpriseAccount(host);
-          // The public CLI account has no pinned login. Resolve it at each
-          // admission as before, but never mix sign-ins within a review.
-          const previous = credential;
-          credential ??= { host, login, token: this.readToken(host, true) };
-          if (credential.host !== host || credential.login !== login
-            || (previous && host === "github.com" && await this.readToken(host, true) !== await previous.token)) {
-            throw new ForgeReadError("unauthenticated", "The GitHub account changed during approval. Review the deployment again.");
-          }
-          return await credential.token;
-        }, "shared", refund,
+        repository, { ...request, enterpriseCi: true }, undefined, () => resolve(repository.host), "shared", refund,
       ), "shared", request.graphql ? "graphql" : request.path);
+    }, async () => {
+      if (!credential) throw new ForgeReadError("unauthenticated", "No GitHub account was verified.");
+      await resolve(credential.host);
     });
   }
 
