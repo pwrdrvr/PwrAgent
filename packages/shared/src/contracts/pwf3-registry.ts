@@ -217,7 +217,33 @@ const queueSummary = row({ ...queueFields, options: opt(queueOptions) });
 const queueEntry = row({ ...queueFields, input: body, resources });
 const todo = row({ id, title: label, status: id, thread: threadKey });
 const edge = row({ id, mode: id, onFailure: id, from: threadKey, to: threadKey });
-const peerSummary = row({ peerId: peer, displayName: label, coreFeatures: u64, domainProfiles: profiles, statusFlags: u16 });
+// NAVIGATION v2 appends desktop routing hints. The compact keys remain
+// unchanged for baseline implementations. None of these fields grant access.
+export const directoryMetadata = row({
+  role: one("gateway", "dual", "client"),
+  status: one("disabled", "listening", "connecting", "handshaking", "connected", "degraded", "rejected", "revoked", "disconnected"),
+  capabilities: array(text(128, 1), 256), permissionRole: opt(one("full", "contained")),
+  protocolVersion: opt(u32), navigationQueryProtocol: opt(lit(2)), resourceCheckoutProtocol: opt(lit(2)),
+  endpoint: opt(text(4096)), profileName: opt(label), celestialIcon: opt(id), notes: opt(text(8192)),
+  receiverPermissions: opt(row({
+    remoteShells: bool, portForwarding: opt(bool), filePush: bool, filePull: opt(bool), filePullOutsideThreadDirectories: opt(bool),
+  })),
+  host: opt(row({
+    appVersion: opt(label), platform: opt(label), osVersion: opt(label), hostname: opt(label), arch: opt(label),
+    cpuCount: opt(u32), cpuModel: opt(label), memoryBytes: opt(u53), diskFreeBytes: opt(u53),
+    machineId: opt(label), virtualMachine: opt(bool),
+    codexSandbox: opt(row({ status: one("ready", "failed"), checkedAt: label, error: opt(text(4096)) })),
+    outpost: opt(row({
+      kind: lit("outpost"), role: lit("remote_agent"), persistence: one("memory_and_disk", "disk_only", "none", "unknown"),
+      retainUntil: opt(u53), threadStorage: lit("owner"), installKind: opt(one("docker", "npm", "unknown")),
+      selfUpdateSupported: opt(bool),
+    })),
+  })),
+  lastConnectedAt: opt(u53), lastActivityAt: opt(u53), revokedAt: opt(u53), unavailableReason: opt(text(4096)),
+  routeRevision: opt(text(64, 1)),
+});
+export type DirectoryMetadata = Infer<typeof directoryMetadata>;
+const peerSummary = row({ peerId: peer, displayName: label, coreFeatures: u64, domainProfiles: profiles, statusFlags: u16, desktop: opt(directoryMetadata) });
 export const peerDirDelta = row({
   epoch: u64, baseSeq: u64, newSeq: u64, upserts: array(peerSummary, 200), removes: array(peer, 200),
 });

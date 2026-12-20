@@ -341,7 +341,10 @@ export class Mux {
   }
 
   discardRevoked(lost: bigint, local?: boolean, transfer = true) {
-    for (const lane of order) {
+    // Control bypasses the credit scheduler, but a queued directory
+    // frame still consumes the publisher's navigation grant.
+    for (const lane of [1, ...order]) {
+      if (lane === 1 && local === false) continue;
       for (const stream of this.lanes[lane]!.streams.values()) {
         for (let link = stream.items.first; link; link = link.next) {
           const { frameType, streamId } = link.value.frame;

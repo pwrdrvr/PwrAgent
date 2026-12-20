@@ -308,6 +308,9 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       cloudflareSignInExpiring?: { endpoint: string };
       pwf3Session?: Session;
       application: ReturnType<typeof bindApplication>;
+      instanceLabel: string;
+      visiblePeers(): { id: string; label: string }[];
+      broadcastPeerDirectory(): void;
       retryHandoffNow: DesktopFederationRuntime["retryHandoffNow"];
       threadServices: DesktopFederationRuntime["threadServices"];
       remoteBackend: DesktopFederationRuntime["remoteBackend"];
@@ -405,6 +408,14 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     expect(client.client.capabilities).not.toContain("pwf3_ready_v1");
     expect(client.pwf3Session).toBeUndefined();
     if (first === "gateway first") {
+      expect(client.client.peerDirectoryDelta).toBe(true);
+      const gatewayLabel = () => client.visiblePeers().find(peer => peer.id === "gateway_one")?.label;
+      gateway.instanceLabel = "Legacy initial";
+      gateway.broadcastPeerDirectory();
+      await vi.waitFor(() => expect(gatewayLabel()).toBe("Legacy initial"));
+      gateway.instanceLabel = "Legacy rename";
+      gateway.broadcastPeerDirectory();
+      await vi.waitFor(() => expect(gatewayLabel()).toBe("Legacy rename"));
       const sourcePath = join(mocks.profile, "legacy.py");
       writeFileSync(sourcePath, "pass");
       const files = await prepareThreadFiles([{ sourcePath }], { allowedRoots: [mocks.profile], privateStorageRoots: [] });
@@ -709,17 +720,14 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     };
     expect(() => navigation.events.open(123, request, subscription)).toThrow();
     await rpc.request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 });
-    gateway.application.update("client_one", [
-      { id: "temporary", label: "Transient", role: "client", status: "connected", capabilities: [] },
-      { id: "gateway_one", label: "Renamed", role: "gateway", status: "disconnected", capabilities: [] },
-    ]);
-    gateway.application.update("client_one", [{
-      id: "gateway_one", label: "Renamed", role: "gateway", status: "connected", capabilities: [],
-    }]);
+    gateway.instanceLabel = "Transient";
+    gateway.broadcastPeerDirectory();
+    gateway.instanceLabel = "Renamed";
+    gateway.broadcastPeerDirectory();
     await vi.waitFor(() => expect(navigation.directory?.peers.get("gateway_one")?.displayName).toBe("Renamed"));
     expect(navigation.directory?.seq).toBe(beforeRename + 1n);
     expect(subscription.current.state).toBe(0);
-    expect.soft(navigation.directory?.peers.has("temporary")).toBe(false);
+    expect.soft(navigation.directory?.peers.has("client_one")).toBe(false);
     expect.soft(navigation.directory?.peers.get("gateway_one")?.statusFlags).toBe(1);
     const data = Buffer.alloc(512 * 1024, 17);
     const sha256 = createHash("sha256").update(data).digest("hex");

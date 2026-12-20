@@ -42,6 +42,7 @@ export type FederationRouterConnection = {
   pwf3ThreadFiles?: Pwf3ThreadFilePolicy;
   streamBarrier?: boolean;
   peerDirectoryPaging?: boolean;
+  peerDirectoryDelta?: boolean;
   navigationQueryProtocol?: 2;
   resourceCheckoutProtocol?: 2;
   peerId: FederationInstanceId;

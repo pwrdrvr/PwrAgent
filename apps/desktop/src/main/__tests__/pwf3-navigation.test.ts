@@ -603,3 +603,21 @@ it.each([Id.THREAD_LIST, Id.PROJECT_DIRS, Id.PEER_DIRECTORY])("rejects unsupport
     p.close();
   }
 });
+
+it("recovers the actual snapshot epoch when late Control traffic belongs to a replaced log", async () => {
+  const publisher = new PeerDirectoryPublisher(42n, [directoryPeer("live")]);
+  const p = await pair(publisher);
+  try {
+    const stale = { lane: 1 as const, frameType: 8, streamId: 0, flags: 0,
+      payload: encodeCbor(tuple(41n, 10n, 11n, [], [])) };
+    await p.clientBridge.handle(stale, new AbortController().signal);
+    expect(p.clientBridge.directory).toEqual(publisher.snapshot());
+    publisher.change(directoryPeer("added"));
+    publisher.flush();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(p.clientBridge.directory).toEqual(publisher.snapshot());
+    expect(p.pages()).toBe(1);
+  } finally {
+    p.close();
+  }
+});

@@ -1,3 +1,4 @@
+import { OwnerDirectory } from "./owner-directory";
 import { OwnerTranscripts, type TranscriptSource } from "./owner-transcripts";
 import type { NavigationQueueProjection, ThreadQueuedTurnSummary, NavigationQueryPage, NavigationQueryRequest, NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import { projectNavigationQuery, type NavigationQueryIndex, type NavigationQueryMaterialization } from "./navigation-query-projection";
@@ -264,6 +265,7 @@ export class OwnerTurns {
 }
 
 export interface OwnerCapabilitiesHost {
+  readonly directory: OwnerDirectory;
   readonly transcripts: OwnerTranscripts;
   readonly turns: OwnerTurns;
   readonly navigation: OwnerNavigationService;
@@ -288,6 +290,7 @@ export function createOwnerCapabilitiesHost(port: {
 
   return {
     navigation,
+    directory: new OwnerDirectory(),
     transcripts: new OwnerTranscripts(port.onEvent ? { onEvent: listener => port.onEvent!(listener) } : undefined),
     turns: new OwnerTurns(),
     threads: {

@@ -1812,7 +1812,8 @@ describe("DesktopFederationRuntime", () => {
       const id = `owner-${i}`;
       router.registerConnection({ peerId: id, capabilities: [capability], sendEnvelope() {} });
       for (const suffix of ["-relayed", "-enrolled"]) {
-        harness.remotePeerDirectory.set(id + suffix, { id: id + suffix, capabilities: [capability] });
+        harness.remotePeerDirectory.set(id + suffix, { id: id + suffix,
+          status: suffix === "-relayed" ? "connected" : "disconnected", capabilities: [capability] });
       }
     }
     const supports = (instanceId: string) => runtime.remoteTargetSupportsCapability({ scope: "remote", instanceId }, capability);
@@ -1828,6 +1829,18 @@ describe("DesktopFederationRuntime", () => {
     expect(getPeer).toHaveBeenCalledTimes(count * 2);
     expect(listPeers).not.toHaveBeenCalled();
     expect(listConnections).not.toHaveBeenCalled();
+  });
+
+  it("retires active grants while retaining an offline enrollment", () => {
+    const runtime = new DesktopFederationRuntime();
+    const harness = runtime as unknown as RuntimeHarness;
+    harness.router = new FederationRouter({ localInstanceId: "viewer" });
+    // The stored status predates transport loss.
+    harness.store = () => ({
+      getPeer: () => ({ label: "offline", status: "connected", capabilities: ["thread_navigation"] }),
+      listPeers: () => [],
+    });
+    expect(runtime.remoteTargetSupportsCapability({ scope: "remote", instanceId: "offline" }, "thread_navigation")).toBe(false);
   });
 
   it("names the peer in offline and upgrade errors while retaining its routing identity", () => {
@@ -1876,6 +1889,7 @@ describe("DesktopFederationRuntime", () => {
   });
 
   it("requires negotiated peer-directory pages and sends an upgrade error instead of a legacy snapshot", () => {
+    vi.useFakeTimers();
     const initialized = vi.spyOn(appState, "isAppStateInitialized").mockReturnValue(true);
     try {
       const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness & {
@@ -1886,7 +1900,8 @@ describe("DesktopFederationRuntime", () => {
       const peers: FederationPeerSummary[] = Array.from({ length: 201 }, (_, index) => ({
         id: `peer-${index}`, label: `Peer ${index}`, role: "client", status: "connected", capabilities: [],
       }));
-      vi.spyOn(runtime, "buildPeerDirectory").mockReturnValue(peers);
+      Object.assign(runtime, { stopping: false, visiblePeers: () => peers.slice(1), configuredGatewayInstanceId: () => undefined });
+      vi.spyOn(runtime, "buildPeerDirectory").mockReturnValue([peers[0]]);
       const paged: FederationProtocolEnvelope[] = [];
       const legacy: FederationProtocolEnvelope[] = [];
       const router = new FederationRouter({ localInstanceId: "gateway_one" });
@@ -1896,6 +1911,7 @@ describe("DesktopFederationRuntime", () => {
         sendEnvelope: (envelope) => { legacy.push(envelope); } });
       runtime.router = router;
       runtime.broadcastPeerDirectory();
+      vi.advanceTimersByTime(100);
       expect(paged).toHaveLength(3);
       expect(paged[0]).toMatchObject({ method: "federation.peerDirectoryPage", params: { index: 0, total: 3 } });
       expect(paged.every((envelope) => Buffer.byteLength(JSON.stringify(envelope)) <= 256 * 1024)).toBe(true);
@@ -1904,6 +1920,7 @@ describe("DesktopFederationRuntime", () => {
       expect(JSON.stringify(legacy[0])).not.toContain("peer-200");
     } finally {
       initialized.mockRestore();
+      vi.useRealTimers();
     }
   });
 
@@ -2797,8 +2814,7 @@ describe("DesktopFederationRuntime", () => {
     const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness;
     runtime.localInstanceId = "viewer_one";
     runtime.router = router;
-    if (modern) runtime.visiblePeers = () => [{ id: "owner_one", label: "Owner", role: "client",
-      status: "connected", capabilities: ["thread_navigation", "event_subscriptions"], navigationQueryProtocol: 2 }];
+    if (modern) router.getConnection("owner_one")!.navigationQueryProtocol = 2;
 
     runtime.setEventSubscriptions("messaging", [{
       sourceInstanceId: "owner_one",
@@ -3719,6 +3735,30 @@ describe("DesktopFederationRuntime", () => {
       { eventClasses: ["navigation"] },
       { eventClasses: ["navigation"] },
     ]);
+  });
+
+  it("subscribes once when the gateway socket opens before the routed owner is advertised", () => {
+    const sent: FederationProtocolEnvelope[] = [];
+    const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness;
+    runtime.localInstanceId = "viewer_one";
+    runtime.gatewayInstanceId = "gateway_one";
+    runtime.router = new FederationRouter({ localInstanceId: "viewer_one" });
+    runtime.router.registerConnection({
+      peerId: "gateway_one", peerDirectoryPaging: true, peerDirectoryDelta: true,
+      capabilities: ["gateway_relay", "event_subscriptions"], sendEnvelope: envelope => sent.push(envelope),
+    });
+    runtime.setEventSubscriptions("renderer:7", [{ sourceInstanceId: "owner_one", eventClasses: ["navigation"] }]);
+    const subscriptions = () => sent.filter(frame => frame.kind === "notification" && frame.method === "federation.eventSubscription");
+    for (const generation of ["first", "duplicate"]) {
+      runtime.applyPeerDirectory({
+        id: generation, kind: "notification", method: "federation.peerDirectoryPage",
+        params: { generation, index: 0, total: 1, entries: [{
+          id: "owner_one", label: "Owner", status: "connected", role: "client", capabilities: ["event_subscriptions"],
+        }] },
+        protocolVersion: FEDERATION_PROTOCOL_VERSION, sourceInstanceId: "gateway_one", targetInstanceId: "viewer_one", createdAt: 1,
+      }, "gateway_one");
+      expect(subscriptions()).toHaveLength(1);
+    }
   });
 
   it("replays retained downstream subscriptions after its upstream reconnects", () => {

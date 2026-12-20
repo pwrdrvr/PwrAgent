@@ -1,3 +1,4 @@
+import { legacyDirectory } from "./legacy-directory";
 import type { TranscriptSink } from "@pwragent/owner-core/owner-transcripts";
 import type { TranscriptSubscribers } from "./transcript-subscribers";
 import { FEDERATION_BACKEND_METHODS } from "@pwragent/federation/federation-backend-methods";
@@ -27,6 +28,8 @@ export function singleFlightRpcKey(method: string, params: unknown): string {
 }
 
 export class LegacyV2Engine implements FederationProtocolEngine {
+  static directory = legacyDirectory;
+
   static transcript(index: TranscriptSubscribers, deliver: TranscriptSink["deliver"]): TranscriptSink {
     return {
       interested: event => !event.federationLocalOnly && !event.federationTarget && index.wantsDelta(event),

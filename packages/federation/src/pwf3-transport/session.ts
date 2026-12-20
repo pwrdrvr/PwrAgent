@@ -498,6 +498,13 @@ export class Session {
     this.send({ lane: 2, frameType: 1, streamId, flags: 0, payload });
   }
 
+  // The receiving viewer depends on the remote grant whichever side
+  // dialed the socket. Inbound sessions reverse the usual data direction.
+  get directorySignal() {
+    if (this.closed || !(this.remoteGrant & 1n)) return AbortSignal.abort();
+    return this.dataSignal(1n, !this.client);
+  }
+
   sendPeerDirDelta(payload: Uint8Array) {
     if (this.features & Pwf3CoreFeature.CORE_PEER_DIR_DELTA) {
       this.send({ lane: 1, frameType: 8, streamId: 0, flags: 0, payload });
@@ -1027,7 +1034,7 @@ export class Session {
         }
         return this.options.handle(frame, signal, this);
       } else if (!(this.scopes & scope)) return this.close(E.ERR_SCOPE_DENIED);
-      return this.options.handle(frame, this.dataSignal(scope), this);
+      return this.options.handle(frame, lane === 1 ? this.directorySignal : this.dataSignal(scope), this);
     }
     if (frameType === 4) return this.cancelReply(streamId);
     if (frameType !== 1) {

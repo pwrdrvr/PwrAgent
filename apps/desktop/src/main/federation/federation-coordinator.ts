@@ -1,3 +1,4 @@
+import type { DirectoryChange, DirectoryRow, DirectorySink } from "@pwragent/owner-core/owner-directory";
 import type { OwnerTranscripts, TranscriptSink } from "@pwragent/owner-core/owner-transcripts";
 import { isRemoteFederationTarget, type FederationRemoteTarget, type FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { NavigationQueueProjection, NavigationQueueProjectionRequest, FederationNavigationPageRequest, FederationNavigationPageResult, NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
@@ -13,6 +14,12 @@ export interface TurnEngine {
   start(request: FederationStartTurnRequest & { mountCreatedThreads?: false }): Promise<StartTurnResponse>;
   submit(request: FederationSubmitDurableTurnRequest): Promise<DurableTurnReceipt>;
   get(request: FederationGetDurableTurnRequest): Promise<DurableTurnReceipt | null>;
+}
+
+// Like transcripts, a directory is bound to a transport lifetime rather
+// than to each backend RPC facade for that peer.
+export interface DirectoryEngine {
+  publish(change: DirectoryChange, snapshot: () => IterableIterator<DirectoryRow>): void;
 }
 
 export interface FederationProtocolEngine {
@@ -31,6 +38,14 @@ export interface FederationProtocolEngine {
 export class FederationCoordinator {
   // Inbound streams bind once per engine, not once per viewer. Each
   // adapter indexes its authenticated interests and owns wire translation.
+  static directory(scope: Omit<DirectorySink, "deliver">, engines: {
+    native(): DirectoryEngine | undefined;
+    legacy(): DirectoryEngine;
+  }): DirectorySink {
+    const engine = engines.native() ?? engines.legacy();
+    return { ...scope, deliver: (change, snapshot) => engine.publish(change, snapshot) };
+  }
+
   static subscribeTranscript(host: OwnerTranscripts, engine: TranscriptSink) {
     return host.subscribe(engine);
   }

@@ -6,11 +6,16 @@ import type { NavigationQueueProjectionRequest, FederationNavigationPageRequest,
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { Pwf3DesktopNavigation, type Reader } from "./pwf3-desktop-navigation";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
-import type { FederationProtocolEngine, TurnEngine } from "./federation-coordinator";
+import type { DirectoryEngine, FederationProtocolEngine, TurnEngine } from "./federation-coordinator";
 
 type RenameCommand = Omit<Extract<Dispatch, { tag: "thread.rename" }>, "owner" | "payloadHash">;
 
 export class Pwf3Engine implements FederationProtocolEngine {
+  static directory(port: { publish(change: Parameters<DirectoryEngine["publish"]>[0], encoded: Map<string, Uint8Array>): void },
+    encoded: Map<string, Uint8Array>): DirectoryEngine {
+    return { publish: change => port.publish(change, encoded) };
+  }
+
   static transcript(watched: (backend: string, threadId: string) => boolean, deliver: TranscriptSink["deliver"]): TranscriptSink {
     return {
       interested(event) {

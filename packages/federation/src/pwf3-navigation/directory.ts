@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
+import { directoryMetadata } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { PeerDirDelta, PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
 import { CborSizeError, check, encodeCbor } from "../pwf3/cbor";
 import { body, record, seq, string, tuple, uint } from "./wire";
@@ -7,7 +10,7 @@ export function peerRow(peer: PeerDirectoryEntry) {
   // DetCBOR decodes safe integers to number irrespective of the source type.
   const features = seq(peer.coreFeatures);
   return tuple(peer.peerId, peer.displayName, features <= Number.MAX_SAFE_INTEGER ? Number(features) : features,
-    peer.domainProfiles, peer.statusFlags);
+    peer.domainProfiles, peer.statusFlags, peer.desktop && encodeValue(directoryMetadata, peer.desktop));
 }
 
 export function readPeer(row: DetCbor): PeerDirectoryEntry {
@@ -15,20 +18,21 @@ export function readPeer(row: DetCbor): PeerDirectoryEntry {
   const domainProfiles = new Map<number, number>();
   for (const [key, value] of record(m.get(4))) domainProfiles.set(uint(key, 65535), uint(value, 65535));
   return { peerId: string(m.get(1)), displayName: string(m.get(2)), coreFeatures: seq(m.get(3)),
-    domainProfiles, statusFlags: uint(m.get(5)) };
+    domainProfiles, statusFlags: uint(m.get(5), 65535),
+    ...(m.has(6) && { desktop: decodeValue(directoryMetadata, m.get(6)!) }) };
 }
 
 export function readDelta(payload: Uint8Array): PeerDirDelta {
   const m = body(payload);
   const upserts = m.get(4);
   const removes = m.get(5);
-  check(Array.isArray(upserts) && Array.isArray(removes));
+  check(Array.isArray(upserts) && Array.isArray(removes) && upserts.length + removes.length <= 200);
   return { epoch: seq(m.get(1)), baseSeq: seq(m.get(2)), newSeq: seq(m.get(3)),
     upserts: upserts.map(readPeer), removes: removes.map(string) };
 }
 
 function unchanged(a: PeerDirectoryEntry, b: PeerDirectoryEntry) {
-  if (a.displayName !== b.displayName || a.statusFlags !== b.statusFlags
+  if (!isDeepStrictEqual(a.desktop, b.desktop) || a.displayName !== b.displayName || a.statusFlags !== b.statusFlags
     || a.coreFeatures !== b.coreFeatures || a.domainProfiles.size !== b.domainProfiles.size) return false;
   for (const [domain, profile] of a.domainProfiles) {
     if (b.domainProfiles.get(domain) !== profile) return false;
@@ -95,14 +99,22 @@ export class PeerDirectoryPublisher {
     this.sinks.clear();
   }
 
-  flush() {
+  // The host already coalesced and authorized these edits. Within a
+  // single flush a row id denotes exactly one immutable owner projection.
+  publish(upserts: readonly PeerDirectoryEntry[], removes: readonly string[], encoded: Map<string, Uint8Array>, interested = true) {
+    for (const peer of upserts) this.pending.set(peer.peerId, peer);
+    for (const id of removes) if (this.peers.has(id)) this.pending.set(id, null);
+    this.flush(encoded, interested);
+  }
+
+  flush(encoded?: Map<string, Uint8Array>, interested = true) {
     clearTimeout(this.timer);
     this.timer = undefined;
     const upserts = [];
     const removes = [];
     for (const [id, peer] of this.pending) {
       if (peer) {
-        upserts.push(peerRow(peer));
+        upserts.push(peer);
         this.peers.set(id, peer);
       } else if (this.peers.delete(id)) removes.push(id);
     }
@@ -110,11 +122,18 @@ export class PeerDirectoryPublisher {
     if (!upserts.length && !removes.length) return;
     const base = this.sequence;
     this.sequence = seq(base + 1n);
+    if (!interested) return;
     // A deliberately skipped sequence forces snapshot recovery for oversized bursts.
+    const key = encoded && JSON.stringify([String(this.epoch), String(base), upserts.map(row => row.peerId), removes]);
+    const shared = key && encoded?.get(key);
+    if (shared) {
+      for (const send of this.sinks) send(shared);
+      return;
+    }
     let payload: Uint8Array | undefined;
     try {
       if (upserts.length + removes.length <= 200) {
-        payload = encodeCbor(tuple(this.epoch, base, this.sequence, upserts, removes));
+        payload = encodeCbor(tuple(this.epoch, base, this.sequence, upserts.map(peerRow), removes));
       }
     } catch (error) {
       if (!(error instanceof CborSizeError)) throw error;
@@ -123,7 +142,7 @@ export class PeerDirectoryPublisher {
       const skipped = this.sequence;
       this.sequence = seq(skipped + 1n);
       payload = encodeCbor(tuple(this.epoch, skipped, this.sequence, [], []));
-    }
+    } else if (key) encoded?.set(key, payload);
     for (const send of this.sinks) send(payload);
   }
 }

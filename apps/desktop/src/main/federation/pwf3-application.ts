@@ -1,3 +1,7 @@
+import { randomBytes } from "node:crypto";
+import type { DirectoryChange, DirectoryRow } from "@pwragent/owner-core/owner-directory";
+import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
+import { nativeEntry } from "./pwf3-directory";
 import { ownerNavigation } from "../app-server/owner-capabilities";
 import { FEDERATION_BACKEND_METHODS } from "@pwragent/federation/federation-backend-methods";
 import type { EnvelopeAuthority } from "./legacy-thread-engine";
@@ -18,7 +22,7 @@ import { CollectionRevisions, LiveCollections } from "../app-server/pwf3-live-co
 import { localAttentionOrder } from "../app-server/pwf3-attention-order";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { readPwf3Selection, readPwf3DetailPage, readPwf3Queue, readPwf3QueueGeneration, readPwf3QueueMode, readPwf3Scheduled, type AuthorizedInventory } from "../app-server/pwf3-owner-projections";
-import { Pwf3CollectionId, Pwf3CoreFeature, WireErrorCode, type CollectionRead, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId, Pwf3CoreFeature, Pwf3GrantScope, Pwf3ProfileId, WireErrorCode, type CollectionRead, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import type { FederationGatewayConnection } from "./federation-transport";
 import type { FederationServices } from "./federation-services";
 import type { FederationPtyService, FederationPtyOpenRequest, FederationPtyCloseRequest, FederationRemotePtyOperations } from "./federation-pty-service";
@@ -45,6 +49,9 @@ interface Host extends NativeHost {
   connected(connection: FederationGatewayConnection): void;
   disconnected(connection: FederationGatewayConnection): void;
   observePwf3Session?(session: Session, direction: "incoming" | "outgoing"): FrameObserver | undefined;
+  canPublishDirectory?(): boolean;
+  publishedDirectory?(principal: string): DirectoryRow[];
+  installDirectory?(peer: string, entries: readonly PeerDirectoryEntry[], removes?: readonly string[]): void;
   directory(peer: string): FederationPeerSummary[];
   callbacks(peer: string): Callbacks;
   permissions(): { remoteShells: boolean; portForwarding: boolean; filePush: boolean };
@@ -52,6 +59,11 @@ interface Host extends NativeHost {
   pty(): FederationPtyService | undefined;
   consumedPty?(peer: string, session: Session, stream: number, id: string, bytes: number): void;
   output(peer: string, id: string, seq: number, bytes: Uint8Array): void;
+}
+
+function negotiatedDirectory(session: Session) {
+  return (session.profiles?.get(Pwf3ProfileId.NAVIGATION) ?? 0) >= 2
+    && !!(session.features & Pwf3CoreFeature.CORE_PEER_DIR_DELTA);
 }
 
 function entry(peer: FederationPeerSummary) {
@@ -73,6 +85,8 @@ const maxRelayViewers = 16;
 
 export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig, host: Host) {
   let disposed = false;
+  // Cohort epoch, rotated before any principal can replace a lost log.
+  let directoryEpoch = randomBytes(8).readBigUInt64BE();
   const terminalKey = (peer: string, id: string) => JSON.stringify([peer, id]);
   const origins = new ThreadOrigins(host.originRoot);
   // The legacy router also serves standalone / connections. Only requests
@@ -141,7 +155,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       const viewer = prior && prior.mask === mask && prior.grants.size === grants.size && capabilities.every(cap => prior.grants.has(cap))
         ? prior : {
           grants, mask,
-          owner: collections(source, capabilities, () => host.directory(source).map(entry), revisions, undefined,
+          owner: collections(source, capabilities, () => host.publishedDirectory && negotiatedDirectory(session)
+            ? host.publishedDirectory(source).map(nativeEntry) : host.directory(source).map(entry), revisions, undefined,
             () => !!(mask & session.receiveScopes & 16n) && !!session.profiles?.get(5), session),
         };
       viewers.delete(source);
@@ -308,7 +323,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   }, streams.blobs);
 
   function collections(peer: string, capabilities: FederationCapability[] | undefined,
-    inventory: () => ReturnType<typeof entry>[], revisions: CollectionRevisions | undefined, upstream: boolean | undefined,
+    inventory: () => PeerDirectoryEntry[], revisions: CollectionRevisions | undefined, upstream: boolean | undefined,
     gitAllowed: () => boolean, session: Session) {
     const requireCapability = (capability: FederationCapability) => {
       if (host.routing?.revoked(peer)) {
@@ -426,13 +441,15 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const link = new EnvelopeLink(session, capabilities ?? [], {
       ...receiver,
       onEnvelope(envelope) {
+        if (session.signal.aborted || byPeer.get(peer) !== session) return;
         if (envelope.kind === "request") ingress.set(envelope, session);
         receiver.onEnvelope?.(envelope);
       },
     },
       capabilities && host.resourceCheckoutProtocol(peer, !!callbacks), host.routing?.local);
     const inventory = () => capabilities ? host.directory(peer).map(entry) : [];
-    const directory = new PeerDirectoryPublisher(BigInt(Date.now()));
+    if (byPeer.has(peer)) directoryEpoch = randomBytes(8).readBigUInt64BE();
+    const directory = new PeerDirectoryPublisher(directoryEpoch);
     const owner = collections(peer, capabilities, inventory, undefined, !!callbacks,
       () => !!(session.receiveScopes & 16n) && !!session.profiles?.get(5), session);
     const upstream = !!callbacks;
@@ -444,8 +461,15 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       if (!host.full(sourceInstanceId) || host.routing?.revoked(sourceInstanceId)) return false;
       return Boolean(host.routing?.source(sourceInstanceId, peer)?.includes("turn_control"));
     };
+    const current = () => !session.signal.aborted && byPeer.get(peer) === session && !host.routing?.revoked(peer)
+      && !!host.capabilities(peer, upstream)?.includes("thread_navigation");
     const navigation = new Pwf3NavigationBridge(session, getDesktopNavigationQueryPool(), owner,
-      () => session.allocateRpcId(), directory, fullThreadAccess);
+      () => session.allocateRpcId(), !host.installDirectory || negotiatedDirectory(session) ? directory : undefined,
+      fullThreadAccess, host.installDirectory && {
+        canServe: () => current() && !!(session.receiveScopes & Pwf3GrantScope.SCOPE_NAV_READ) && host.canPublishDirectory?.() !== false,
+        canReceive: () => current() && negotiatedDirectory(session) && host.full(peer) && !!(session.peerReceiveScopes & Pwf3GrantScope.SCOPE_NAV_READ),
+        install: (rows, removes) => host.installDirectory!(peer, rows, removes),
+      });
     sessions.set(session, { revisions: new CollectionRevisions(), viewers: new Map(), link, navigation, directory,
       tunnels: new Map(), terminals: new Map(),
       outputs: new Map(), viewerStreams: new Map(), ownerStreams: new Map(),
@@ -455,6 +479,14 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       const old = byPeer.get(peer);
       byPeer.set(peer, session);
       old?.close();
+      if (host.installDirectory && negotiatedDirectory(session) && session.peerReceiveScopes & Pwf3GrantScope.SCOPE_NAV_READ) {
+        session.directorySignal.addEventListener("abort", () => {
+          if (!session.signal.aborted && byPeer.get(peer) === session) {
+            navigation.retireDirectory();
+            host.installDirectory!(peer, []);
+          }
+        }, { once: true });
+      }
     }
     const client = { ...link.client, wireVersion: 3 as const };
     const connection = callbacks || !capabilities ? undefined : { ...client, peerId: peer };
@@ -465,6 +497,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       sessions.delete(session);
       if (byPeer.get(peer) === session) byPeer.delete(peer);
       navigation.dispose();
+      directoryEpoch = randomBytes(8).readBigUInt64BE();
       directory.dispose();
       if (connection) host.disconnected(connection);
     }, { once: true });
@@ -478,7 +511,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       if (!grants?.includes("gateway_relay") || !grants.includes("thread_navigation") || !grants.includes("thread_detail")) return 0;
       return grants.includes("turn_control") ? 7 : 3;
     });
-    for (const row of inventory()) directory.change(row);
+
     return client;
   }
 
@@ -563,7 +596,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   function currentDetail(session: Session, principal: string) {
     const hop = session.peer!;
     const state = sessions.get(session);
-    return !!state && !session.signal.aborted && byPeer.get(hop) === session && !!(session.receiveScopes & 1n)
+    return !!state && !session.signal.aborted && byPeer.get(hop) === session && !!(session.receiveScopes & Pwf3GrantScope.SCOPE_NAV_READ)
       && host.full(hop) && !host.routing?.revoked(hop) && !!host.capabilities(hop, state.upstream)?.includes("thread_detail")
       && (principal === hop || (host.full(principal) && !host.routing?.revoked(principal)
         && !!host.routing?.source(principal, hop)?.includes("thread_detail")));
@@ -855,7 +888,29 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         },
       };
     },
+    directorySupport(peer: string) {
+      const session = byPeer.get(peer);
+      if (session && !session.signal.aborted) return { features: session.features, profiles: session.profiles };
+    },
+    directoryPort(peer: string) {
+      const session = byPeer.get(peer);
+      if (!session || !negotiatedDirectory(session)) return;
+      const { directory, navigation, upstream } = get(session);
+      return {
+        start: () => navigation.startDirectory(),
+        retire: () => navigation.retireDirectory(),
+        publish(change: DirectoryChange, encoded: Map<string, Uint8Array>) {
+          if (byPeer.get(peer) !== session || session.signal.aborted || !(session.receiveScopes & Pwf3GrantScope.SCOPE_NAV_READ)
+            || host.routing?.revoked(peer) || !host.capabilities(peer, upstream)?.includes("thread_navigation")) return;
+          directory.publish(change.upserts.map(nativeEntry), change.removes, encoded, navigation.hasInterest);
+          navigation.directoryReady();
+        },
+      };
+    },
+    // Compatibility for hosts which supply only compact projections.
+    // A bound owner publishes exclusively through directoryPort.
     update(peer: string, peers: FederationPeerSummary[]) {
+      if (host.installDirectory) return;
       const session = byPeer.get(peer);
       if (!session) return;
       const { directory } = get(session);

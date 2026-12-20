@@ -144,3 +144,14 @@ it("keeps the oldest fitting request first after cancellations and new arrivals"
   mux.credit.change(5, 1, -1024);
   expect([mux.take()?.frame.streamId, mux.take()?.frame.streamId]).toEqual([1, 6]);
 });
+
+it("retires queued directory publications only when the publisher withdraws navigation", () => {
+  const mux = new Mux();
+  const frame = { lane: 1 as const, frameType: 8, streamId: 0, flags: 0, payload: fields(4n, 0n, 1n, [], []) };
+  mux.push(frame, 0, 1n);
+  mux.discardRevoked(1n, false);
+  expect(mux.take()?.frame.frameType).toBe(8);
+  mux.push(frame, 0, 1n);
+  mux.discardRevoked(1n, true);
+  expect(mux.take()).toBeUndefined();
+});
