@@ -84,6 +84,7 @@ export type ScheduledThreadActionServiceOptions = {
   store: ScheduledThreadActionStorage;
   resolveStartedReviewTodo?: (todo: NonNullable<ScheduledThreadReviewPayload["todo"]>
     & Pick<ScheduledThreadAction, "backend" | "threadId">) => void;
+  validateMessagingReviewTodo?: (todo: Pick<ScheduledThreadAction, "backend" | "threadId"> & { id: string }) => void;
   now?: () => number;
   setTimer?: (
     callback: () => void,
@@ -122,6 +123,7 @@ export function getAgentNotificationCenter(): AgentNotificationCenter | undefine
 export function initializeScheduledThreadActionService(
   registry = getDesktopBackendRegistry(),
   resolveStartedReviewTodo?: ScheduledThreadActionServiceOptions["resolveStartedReviewTodo"],
+  validateMessagingReviewTodo?: ScheduledThreadActionServiceOptions["validateMessagingReviewTodo"],
 ): ScheduledThreadActionService {
   if (!service) {
     // The service is constructed below; the center reads it only once running.
@@ -147,6 +149,7 @@ export function initializeScheduledThreadActionService(
       registry,
       store: getAppScheduledThreadActionStore(),
       resolveStartedReviewTodo,
+      validateMessagingReviewTodo,
       deliverAgentNotification: (action) => center.deliver(action),
       agentNotificationLimits: () => getDesktopSettingsService().resolveAgentNotificationLimits(),
     });
@@ -491,6 +494,14 @@ export class ScheduledThreadActionService {
     if (request.origin === "agent") {
       throw new Error("Agent follow-ups are created with schedule_follow_up.");
     }
+    const reviewTodo = request.origin === "messaging" && request.kind === "review" ? request.review?.todo : undefined;
+    const validateTodo = this.options.validateMessagingReviewTodo;
+    if (reviewTodo && (!validateTodo || typeof reviewTodo.id !== "string" || !reviewTodo.id)) {
+      throw new Error("The owner could not validate this review to-do.");
+    }
+    if (reviewTodo && request.review?.runMode === "claude-code-review" && !request.review.messagingSource) {
+      throw new Error("Claude Code review needs the requesting contact's permissions.");
+    }
     const now = this.now();
     const id = options?.id ?? `scheduled-action:${randomUUID()}`;
     const existing = this.options.store.get(id);
@@ -510,12 +521,18 @@ export class ScheduledThreadActionService {
         review: { ...request.review, target: prepared.target, cwd: prepared.cwd },
       };
     }
-    const action = this.options.store.create({
+    const input = {
       ...request,
       id,
-      origin: request.origin ?? "desktop",
+      origin: request.origin ?? "desktop" as const,
+      scheduledFor: reviewTodo ? now : request.scheduledFor,
       now,
-    });
+    };
+    const action = reviewTodo && validateTodo
+      ? this.options.store.createMessagingReviewTodo(input, reviewTodo.id, () => validateTodo({
+          backend: request.backend, threadId: request.threadId, id: reviewTodo.id,
+        }))
+      : this.options.store.create(input);
     await this.publish(action);
     this.scheduleNextTimer();
     if (action.scheduledFor <= now) {
@@ -764,6 +781,10 @@ export class ScheduledThreadActionService {
       if (action.kind === "review") {
         if (!action.review) {
           throw new Error("Scheduled review payload is missing.");
+        }
+        if (action.origin === "messaging" && action.review.todo
+          && action.review.runMode === "claude-code-review" && !action.review.messagingSource) {
+          throw new Error("Claude Code review needs the requesting contact's permissions.");
         }
         const response = await this.options.registry.submitReview({
           backend: action.backend,

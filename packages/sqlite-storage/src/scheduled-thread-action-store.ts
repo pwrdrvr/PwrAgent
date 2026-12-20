@@ -176,6 +176,32 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     return action;
   }
 
+  createMessagingReviewTodo(
+    input: CreateScheduledThreadActionRecord,
+    todoId: string,
+    validateTodo: () => void,
+  ): ScheduledThreadAction {
+    // Scope an indexed ID range to the source card. Keep distinct attempt IDs
+    // so late queue outcomes cannot update a retry of a failed action.
+    const prefix = `scheduled-action:review-todo:${createHash("sha256").update(todoId).digest("hex")}:`;
+    const latestAttempt = this.stateDb.raw.prepare(`
+      SELECT action_id, status FROM scheduled_thread_actions
+      WHERE action_id >= ? AND action_id < ?
+      ORDER BY action_id DESC
+      LIMIT 1
+    `);
+    return this.stateDb.raw.transaction(() => {
+      validateTodo();
+      const last = latestAttempt.get(prefix, `${prefix}~`) as Pick<ScheduledThreadActionRow, "action_id" | "status"> | undefined;
+      if (last && last.status !== "failed" && last.status !== "cancelled") {
+        throw new Error("A review is already admitted for this to-do.");
+      }
+      const attempt = last ? Number(last.action_id.slice(prefix.length).split(":", 1)[0]) + 1 : 1;
+      const sequence = String(attempt).padStart(12, "0");
+      return this.create({ ...input, id: `${prefix}${sequence}:${input.id.replace(/^scheduled-action:/, "")}` });
+    }).immediate();
+  }
+
   createAgentFollowUp(
     input: CreateScheduledThreadActionRecord,
     maxActive: number,

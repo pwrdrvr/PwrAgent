@@ -1065,6 +1065,16 @@ export class ThreadTodoService {
     this.resolve({ id: todo.id, status: "done", allowOpenItems: params.allowOpenItems });
   }
 
+  validateMessagingReviewTodo(params: { backend: AppServerBackendKind; threadId: string; id: string }): void {
+    const todo = this.findForThread(params);
+    if (todo.status !== "open" || todo.action?.type !== "start_review") {
+      throw new Error("That review to-do is no longer available to start.");
+    }
+    if (threadTodoBlockingItems(todo).length > 0) {
+      throw new Error("Check the remaining required items on the review to-do before starting it.");
+    }
+  }
+
   /** Any card on this owner, by id. */
   get(id: string): ThreadTodo {
     return this.require(id);

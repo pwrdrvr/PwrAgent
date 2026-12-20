@@ -207,9 +207,6 @@ export interface MessagingTodoWorkflowContext {
   readonly host: () => MessagingTodoWorkflowHost;
 }
 
-// Controllers share the owner queue even when it is visible in several chats.
-const reviewAdmissionLock = new PerKeyAsyncLock();
-
 export class MessagingTodoWorkflow {
   private readonly renderLock = new PerKeyAsyncLock();
   private readonly stateByBindingId = new Map<string, MessagingTodoNavigatorState>();
@@ -217,6 +214,7 @@ export class MessagingTodoWorkflow {
   private readonly inFlightAutoSync = new Set<string>();
   private readonly queuedAutoSync = new Set<string>();
   private readonly inFlightDispatches = new Set<string>();
+  private readonly admittingReviewBindings = new Set<string>();
   private readonly launchesByBindingId = new Map<string, Map<string, MessagingTodoLaunchRecord>>();
   private readonly recentCompletedByBindingId = new Map<string, MessagingTodoCompletedLaunchSummary[]>();
   private readonly inFlightLaunchPromises = new Set<Promise<void>>();
@@ -496,11 +494,7 @@ export class MessagingTodoWorkflow {
     }
     this.context.host().rememberHumanMessagingSource(binding, event);
 
-    const state = this.getNavigatorState(binding.id);
-    if (state.activeSubmode === "review" && state.activePendingIntentId
-      && await this.context.store.getPendingIntent(state.activePendingIntentId, { now: this.context.now() })) {
-      return;
-    }
+    if (await this.hasActiveReviewPicker(binding.id)) return;
 
     if (
       actionId === "todo:refresh"
@@ -555,6 +549,9 @@ export class MessagingTodoWorkflow {
         this.clearRevokedBindingState(binding.id);
         return;
       }
+      // The scheduler can publish while create() is still deciding whether
+      // admission succeeds. The submitting callback owns the picker then.
+      if (options.automatic && this.admittingReviewBindings.has(binding.id)) return;
       await this.flushPendingUnpinsUnlocked(currentBinding, options.event);
       let todos: ThreadTodo[];
       let mergeMethods: ThreadTodoMergeMethodPreferences | undefined;
@@ -645,6 +642,7 @@ export class MessagingTodoWorkflow {
     await this.renderLock.run(binding.id, async () => {
       const currentBinding = (await this.context.store.getBinding(binding.id)) ?? binding;
       if (currentBinding.revokedAt) return;
+      if (await this.hasActiveReviewPicker(binding.id)) return;
       await this.flushPendingUnpinsUnlocked(currentBinding, event);
       const { todos, mergeMethods } = await this.listOpenTodosForBinding(currentBinding);
       this.pruneCompletedLaunchStates(currentBinding.id, todos);
@@ -1228,6 +1226,7 @@ export class MessagingTodoWorkflow {
       await this.renderLock.run(binding.id, async () => {
         const current = await this.context.store.getBinding(binding.id);
         if (!current || current.revokedAt) return;
+        if (await this.hasActiveReviewPicker(binding.id)) return;
         const surface = current.todoSurface ?? current.pinnedTodoSurface;
         if (event.sourceSurface && !isSameMessagingSurface(event.sourceSurface, surface)) return;
         const pending = await this.context.host().presentReviewPicker(current, event, {
@@ -1934,9 +1933,9 @@ export class MessagingTodoWorkflow {
       throw new Error("This owner does not support review to-do admission.");
     }
     const { backend, threadId, federationTarget, ...review } = request;
-    const key = JSON.stringify([federationTarget, backend, threadId, todoId]);
-    return await reviewAdmissionLock.run(key, async () => {
-      const { todos } = await this.listOpenTodosForBinding(binding);
+    this.admittingReviewBindings.add(binding.id);
+    try {
+      const { todos } = await this.listOpenTodosForBinding(binding, { requireReviewQueue: true });
       const todo = todos.find((candidate) => candidate.id === todoId);
       if (todo?.action?.type !== "start_review") {
         throw new Error("That review to-do is no longer available to start.");
@@ -1958,7 +1957,9 @@ export class MessagingTodoWorkflow {
         throw new Error(action.errorMessage ?? "The owner could not start the review.");
       }
       return action.status === "started" ? "started" : "scheduled";
-    });
+    } finally {
+      this.admittingReviewBindings.delete(binding.id);
+    }
   }
 
   async finishTodoReviewSetup(
@@ -2979,7 +2980,10 @@ export class MessagingTodoWorkflow {
     }
   }
 
-  private async listOpenTodosForBinding(binding: MessagingBindingRecord): Promise<{
+  private async listOpenTodosForBinding(
+    binding: MessagingBindingRecord,
+    options?: { requireReviewQueue?: boolean },
+  ): Promise<{
     todos: ThreadTodo[];
     mergeMethods?: ThreadTodoMergeMethodPreferences;
   }> {
@@ -2995,16 +2999,21 @@ export class MessagingTodoWorkflow {
     });
     let todos = response.todos.filter((todo) => todo.status === "open");
     if (this.context.backend.listScheduledThreadActions && todos.some((todo) => todo.action?.type === "start_review")) {
-      const { actions } = await this.context.backend.listScheduledThreadActions({
-        backend: binding.backend,
-        threadId: binding.threadId,
-        federationTarget,
-      });
-      const admittedIds = new Set(actions.flatMap((action) =>
-        action.review?.todo && (action.status === "scheduled" || action.status === "dispatching" || action.status === "queued" || action.status === "held")
-          ? [action.review.todo.id] : [],
-      ));
-      todos = todos.filter((todo) => !admittedIds.has(todo.id));
+      try {
+        const { actions } = await this.context.backend.listScheduledThreadActions({
+          backend: binding.backend,
+          threadId: binding.threadId,
+          federationTarget,
+        });
+        const admittedIds = new Set(actions.flatMap((action) =>
+          action.review?.todo && (action.status === "scheduled" || action.status === "dispatching" || action.status === "queued" || action.status === "held")
+            ? [action.review.todo.id] : [],
+        ));
+        todos = todos.filter((todo) => !admittedIds.has(todo.id));
+      } catch (error) {
+        if (options?.requireReviewQueue) throw error;
+        this.context.logger.debug?.("messaging review queue projection unavailable", { bindingId: binding.id, error: String(error) });
+      }
     }
     return { todos, mergeMethods: response.mergeMethods };
   }
@@ -3108,6 +3117,12 @@ export class MessagingTodoWorkflow {
 
   private getNavigatorState(bindingId: string): MessagingTodoNavigatorState {
     return this.stateByBindingId.get(bindingId) ?? createEmptyTodoNavigatorState();
+  }
+
+  private async hasActiveReviewPicker(bindingId: string): Promise<boolean> {
+    const state = this.getNavigatorState(bindingId);
+    return state.activeSubmode === "review" && state.activePendingIntentId !== undefined
+      && Boolean(await this.context.store.getPendingIntent(state.activePendingIntentId, { now: this.context.now() }));
   }
 
   private async deliverStaleTodoNotice(

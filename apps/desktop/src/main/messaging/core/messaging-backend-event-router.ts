@@ -191,8 +191,9 @@ export class MessagingBackendEventRouter {
       );
     }
     const scheduledAction = scheduledActionForBackendEvent(event);
-    if (scheduledAction?.kind === "review" && scheduledAction.review?.todo
-      && scheduledAction.status !== "dispatching") {
+    if (scheduledAction?.kind === "review" && scheduledAction.review?.todo) {
+      if (scheduledAction.status === "dispatching"
+        || (scheduledAction.origin === "messaging" && scheduledAction.status === "scheduled")) return;
       await this.context.host().handleThreadTodosChanged?.({
         backend: event.backend,
         threadId,

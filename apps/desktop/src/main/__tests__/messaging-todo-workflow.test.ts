@@ -25,6 +25,7 @@ import type {
 } from "@pwragent/messaging-interface";
 import { PERMISSIVE_CAPABILITY_PROFILE } from "@pwragent/messaging-interface/testing";
 import { MessagingController } from "../messaging/core/messaging-controller";
+import type { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { messagingModules } from "./fixtures/messaging-controller-modules";
 import type { MessagingAdapter, MessagingBackendBridge } from "../messaging/core/messaging-adapter";
 import { MessagingStore } from "../messaging/core/messaging-store";
@@ -132,6 +133,9 @@ async function createTodoHarness(options: {
   initialTodos?: ThreadTodo[];
   reviewAdmission?: "started" | "queued" | "failed";
   failTodoRetirementOnce?: boolean;
+  rejectSchedulerRead?: boolean;
+  publishBeforeReviewAdmission?: boolean;
+  pauseReviewPicker?: () => Promise<void>;
   supportsPin?: boolean;
   supportsChildTopics?: boolean;
   rbacPolicy?: RbacPolicy;
@@ -234,6 +238,7 @@ async function createTodoHarness(options: {
     capabilityProfile: PERMISSIVE_CAPABILITY_PROFILE,
     deliver: vi.fn(async (intent: MessagingSurfaceIntent): Promise<MessagingDeliveryResult> => {
       delivered.push(intent);
+      if (intent.kind === "review") await options.pauseReviewPicker?.();
       if (failTodoRetirement && intent.id.startsWith("todo-retire:")) {
         failTodoRetirement = false;
         return { channel: channel.channel, deliveredAt: ++clock, outcome: "failed" };
@@ -321,9 +326,10 @@ async function createTodoHarness(options: {
       status: "started" as const,
       response: { backend: req.backend, threadId: req.threadId, reviewThreadId: req.threadId, turnId: "review-turn" },
     })),
-    listScheduledThreadActions: vi.fn(async () => ({
-      actions: scheduledActions.filter((action) => action.status === "queued"),
-    })),
+    listScheduledThreadActions: vi.fn(async () => {
+      if (options.rejectSchedulerRead) throw new Error("scheduled_actions access denied");
+      return { actions: scheduledActions.filter((action) => action.status === "queued" || action.status === "scheduled") };
+    }),
     createScheduledThreadAction: vi.fn(async (request) => {
       const action: ScheduledThreadAction = {
         ...request,
@@ -334,6 +340,16 @@ async function createTodoHarness(options: {
         updatedAt: clock,
       };
       scheduledActions.push(action);
+      if (options.publishBeforeReviewAdmission) {
+        const result = action.status;
+        const publish = async () => await controller.handleBackendEvent({
+          backend: action.backend, notification: { method: "thread/scheduledAction/updated", params: { action } },
+        });
+        action.status = "scheduled";
+        await publish();
+        action.status = result;
+        await publish();
+      }
       if (action.status === "started") {
         todos = todos.map((todo) => todo.id === action.review?.todo?.id ? { ...todo, status: "done" } : todo);
       }
@@ -558,7 +574,7 @@ describe("messaging todo navigator workflow", () => {
 
   it("keeps the picker available on refused admission and restores the to-do on Cancel", async () => {
     const todo = makeTodo({ id: "review", action: { type: "start_review" } });
-    const harness = await createTodoHarness({ initialTodos: [todo], reviewAdmission: "failed" });
+    const harness = await createTodoHarness({ initialTodos: [todo], reviewAdmission: "failed", publishBeforeReviewAdmission: true });
     await harness.controller.handleThreadTodosChanged({ backend: "codex", threadId: "thread-1", at: 6000 });
     const surface = (await harness.store.getBinding(harness.binding.id))?.todoSurface;
     await harness.controller.handleInboundEvent(makeCallbackEvent({
@@ -571,6 +587,46 @@ describe("messaging todo navigator workflow", () => {
     await harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "review:cancel", sourceSurface: surface }));
     expect(harness.delivered.at(-1)).toMatchObject({ kind: "status", targetSurface: surface, text: expect.stringContaining(todo.title) });
     expect(harness.resolveCalls).toHaveLength(0);
+  });
+
+  it("keeps ordinary to-dos actionable when the owner denies scheduler reads", async () => {
+    const review = makeTodo({ id: "review", action: { type: "start_review" } });
+    const next = makeTodo({ id: "next" });
+    const harness = await createTodoHarness({ initialTodos: [review, next], rejectSchedulerRead: true });
+    await harness.controller.handleInboundEvent(makeCommandEvent({ command: "todos" }));
+    await harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "todo:dismiss", value: { todoId: next.id } }));
+    expect(harness.resolveCalls).toEqual([{ id: next.id, status: "dismissed" }]);
+    await harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "todo:dispatch:start_review", value: { todoId: review.id } }));
+    await harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "review:summary:start" }));
+    expect(harness.delivered.at(-1)).toMatchObject({ title: "Review could not start" });
+    expect(harness.scheduledActions).toHaveLength(0);
+  });
+
+  it("ignores old Refresh controls queued behind review picker delivery", async () => {
+    const todo = makeTodo({ id: "review", action: { type: "start_review" } });
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const harness = await createTodoHarness({ initialTodos: [todo], pauseReviewPicker: async () => {
+      entered.resolve();
+      await resume.promise;
+    } });
+    await harness.controller.handleThreadTodosChanged({ backend: "codex", threadId: "thread-1", at: 6000 });
+    const open = harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "todo:dispatch:start_review", value: { todoId: todo.id } }));
+    await entered.promise;
+    const refreshQueued = Promise.withResolvers<void>();
+    const workflow = messagingModules(harness.controller).todos;
+    const { renderLock } = workflow as unknown as { renderLock: PerKeyAsyncLock };
+    const run = renderLock.run.bind(renderLock);
+    vi.spyOn(renderLock, "run").mockImplementationOnce((key, operation) => {
+      const queued = run(key, operation);
+      refreshQueued.resolve();
+      return queued;
+    });
+    const refresh = harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "todo:refresh", value: { todoId: todo.id } }));
+    await refreshQueued.promise;
+    resume.resolve();
+    await Promise.all([open, refresh]);
+    expect(harness.delivered.at(-1)?.kind).toBe("review");
   });
 
   it("rejects a superseded review picker handle even when a newer picker reuses its surface", async () => {
