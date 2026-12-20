@@ -114,7 +114,9 @@ let rejoin: (() => void) | undefined;
 let detailReturnFocus: HTMLElement | undefined;
 let detailReturnKey: string | undefined;
 let detailAnimations: Animation[] = [];
+let pendingPop: ((restoreFocus: boolean) => void) | undefined;
 let dashboardRefresh: (() => void) | undefined;
+let computersSheetSignature = "";
 
 type ActiveDashboard = {
   signal: AbortSignal;
@@ -254,6 +256,14 @@ function stopDetailAnimations() {
   detailAnimations = [];
 }
 
+function flushPendingPop(restoreFocus: boolean) {
+  const finish = pendingPop;
+  if (!finish) return;
+  pendingPop = undefined;
+  stopDetailAnimations();
+  finish(restoreFocus);
+}
+
 function setBaseInert(inert: boolean) {
   (base as HTMLElement & { inert: boolean }).inert = inert;
   if (inert) base.setAttribute("aria-hidden", "true");
@@ -274,6 +284,7 @@ function clearDetailControls() {
 
 function pushView(name: string, previous: () => void, backLabel = "Back") {
   cancelBack();
+  flushPendingPop(false);
   stopDetailAnimations();
   flushDrafts();
   detailLifetime.abort();
@@ -285,6 +296,7 @@ function pushView(name: string, previous: () => void, backLabel = "Back") {
       ? document.activeElement : undefined;
     detailReturnKey = detailReturnFocus?.dataset.key;
   }
+  detailPane.style.pointerEvents = "";
   detailContent.replaceChildren();
   detailContent.scrollTop = 0;
   clearDetailControls();
@@ -310,6 +322,7 @@ function pushView(name: string, previous: () => void, backLabel = "Back") {
 
 function popView(afterPop?: () => void) {
   cancelBack();
+  flushPendingPop(false);
   stopDetailAnimations();
   flushDrafts();
   detailLifetime.abort();
@@ -323,42 +336,50 @@ function popView(afterPop?: () => void) {
   rejoin = activeDashboard ? home : undefined;
   document.body.classList.remove("has-detail");
   setBaseInert(false);
-  const finish = () => {
+  const finish = (restoreFocus: boolean) => {
     detailPane.hidden = true;
+    detailPane.style.pointerEvents = "";
     detailContent.replaceChildren();
-    if (focusTarget?.isConnected && base.contains(focusTarget)) focusTarget.focus({ preventScroll: true });
-    else if (focusKey) {
-      const replacement = [...content.querySelectorAll<HTMLElement>("[data-key]")].find(node => node.dataset.key === focusKey);
-      replacement?.focus({ preventScroll: true });
+    if (restoreFocus) {
+      if (focusTarget?.isConnected && base.contains(focusTarget)) focusTarget.focus({ preventScroll: true });
+      else if (focusKey) {
+        const replacement = [...content.querySelectorAll<HTMLElement>("[data-key]")].find(node => node.dataset.key === focusKey);
+        replacement?.focus({ preventScroll: true });
+      }
     }
     afterPop?.();
   };
   if (!skip && !detailPane.hidden && typeof detailPane.animate === "function") {
+    detailPane.style.pointerEvents = "none";
+    pendingPop = finish;
     if (reducedMotion()) {
       const anim = detailPane.animate([{ opacity: 1 }, { opacity: 0 }], FADE_ANIM);
       detailAnimations = [anim];
       void anim.finished.then(() => {
-        if (!detailAnimations.includes(anim)) return;
+        if (pendingPop !== finish) return;
+        pendingPop = undefined;
         detailAnimations = [];
-        finish();
+        finish(true);
       }, () => {});
     } else {
       const detailAnim = detailPane.animate([{ transform: "translateX(0px)" }, { transform: "translateX(100%)" }], SPRING_ANIM);
       const baseAnim = base.animate([{ transform: "translateX(-30%)" }, { transform: "translateX(0px)" }], SPRING_ANIM);
       detailAnimations = [detailAnim, baseAnim];
       void detailAnim.finished.then(() => {
-        if (!detailAnimations.includes(detailAnim)) return;
+        if (pendingPop !== finish) return;
+        pendingPop = undefined;
         detailAnimations = [];
-        finish();
+        finish(true);
       }, () => {});
     }
     return;
   }
-  finish();
+  finish(true);
 }
 
 function begin(name: string) {
   cancelBack();
+  pendingPop = undefined;
   stopDetailAnimations();
   flushDrafts();
   detailLifetime.abort();
@@ -367,9 +388,11 @@ function begin(name: string) {
   lifetime = new AbortController();
   activeDashboard = undefined;
   dashboardRefresh = undefined;
-  detailReturnFocus = undefined;
+  detailReturnFocus = detailReturnKey = undefined;
+  skipNextPopAnim = false;
   rejoin = undefined;
   detailPane.hidden = true;
+  detailPane.style.pointerEvents = "";
   detailContent.replaceChildren();
   document.body.classList.remove("has-detail");
   setBaseInert(false);
@@ -381,6 +404,7 @@ function begin(name: string) {
   title.textContent = name;
   status.textContent = "";
   status.onclick = null;
+  computersSheetSignature = "";
   byId("page-update").textContent = "";
   return lifetime.signal;
 }
@@ -417,6 +441,7 @@ type Owner = {
   pending?: Pending;
   viewer?: Viewer;
   load?: (cursor?: Cursor) => Promise<void>;
+  reading?: () => boolean;
   busy?: boolean;
   coverage?: "checking" | "degraded";
   depth: number;
@@ -495,15 +520,27 @@ function computerStatusDetail(owner: Owner, owners: Owner[]) {
 }
 
 function renderComputersSheet(owners: Owner[]) {
+  const entries = owners.map(owner => ({
+    name: displayName(owner.host),
+    detail: computerStatusDetail(owner, owners),
+    live: owner.state === "Live",
+  }));
+  const signature = JSON.stringify(entries);
+  if (signature === computersSheetSignature && computersList.childElementCount > 0) return;
+  computersSheetSignature = signature;
   const rows = document.createDocumentFragment();
-  for (const owner of owners) {
+  for (const entry of entries) {
     const row = element("div", "", "computer-row");
-    const detailText = computerStatusDetail(owner, owners);
-    const stateNode = element("small", detailText, owner.state === "Live" ? "computer-status live" : "computer-status warn");
-    row.append(element("strong", displayName(owner.host)), stateNode);
+    const stateNode = element("small", entry.detail, entry.live ? "computer-status live" : "computer-status warn");
+    row.append(element("strong", entry.name), stateNode);
     rows.append(row);
   }
   computersList.replaceChildren(rows);
+}
+
+function loadedLabel(updated: number) {
+  const relative = age(updated);
+  return relative === "Now" ? "Loaded just now" : "Loaded " + relative + " ago";
 }
 
 function openDashboard(returnTo?: ReviewReturn) {
@@ -546,8 +583,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   // Tick only the timestamp text. Keep focus and the current page intact.
   function refreshAges() {
     for (const stamp of content.querySelectorAll<HTMLElement>("[data-loaded]")) {
-      const relative = age(Number(stamp.dataset.loaded));
-      const label = relative === "Now" ? "Loaded just now" : "Loaded " + relative + " ago";
+      const label = loadedLabel(Number(stamp.dataset.loaded));
       if (stamp.textContent !== label) stamp.textContent = label;
     }
     for (const stamp of content.querySelectorAll<HTMLTimeElement>("time[data-updated]")) {
@@ -571,6 +607,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   };
   refresh.onclick = dashboardRefresh;
   status.onclick = () => {
+    flushPendingPop(false);
     if (!document.body.classList.contains("compact") || !detailPane.hidden) return;
     renderComputersSheet(owners);
     computersSheet.showModal();
@@ -693,10 +730,10 @@ function openDashboard(returnTo?: ReviewReturn) {
   }
 
   function loadMore() {
-    let available = 4 - owners.filter(o => o.busy).length;
+    let available = 4 - owners.filter(o => o.busy || o.reading?.()).length;
     for (const owner of owners) {
       if (available <= 0) break;
-      if ((filter && owner.host.id !== filter) || owner.busy || owner.issue || !owner.next || !owner.load) continue;
+      if ((filter && owner.host.id !== filter) || owner.busy || owner.reading?.() || owner.issue || !owner.next || !owner.load) continue;
       available--;
       void owner.load(owner.next);
     }
@@ -876,7 +913,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       const info = element("div", "");
       info.append(element("h2", message));
       if (group.length === 1 && owner.updated) {
-        const stamp = element("small", "");
+        const stamp = element("small", loadedLabel(owner.updated));
         stamp.dataset.loaded = String(owner.updated);
         info.append(stamp);
       }
@@ -1056,7 +1093,7 @@ function openDashboard(returnTo?: ReviewReturn) {
             reviewVersions.set(link, version);
           }
           const { key } = version;
-          const signature = version.signature + JSON.stringify([displayName(item.host), offline]);
+          const signature = version.signature + JSON.stringify([displayName(item.host)]);
           if (seen.has(key)) continue;
           seen.add(key);
           let row = reviewRows.get(key);
@@ -1068,7 +1105,11 @@ function openDashboard(returnTo?: ReviewReturn) {
             const number = (pr.kind === "gitlab" ? "!" : "#") + pr.number;
             const summary = [pr.lifecycle, checks(pr), pr.repo, checkedAt(observation?.observed)];
             const meta = element("small", summary.join(" · "), "row-meta");
-            if (offline) meta.append(" · ", element("span", displayName(item.host), "row-host warn"));
+            if (offline) {
+              const suffix = element("span", " · ", "row-host-wrap");
+              suffix.append(element("span", displayName(item.host), "row-host warn"));
+              meta.append(suffix);
+            }
             row.append(mark, element("span", pr.title || item.title, "row-title"),
               element("span", number, "row-age"), meta);
             row.setAttribute("aria-label", [pr.title || item.title, repository(pr), reviewStatus(pr),
@@ -1076,6 +1117,17 @@ function openDashboard(returnTo?: ReviewReturn) {
             row.dataset.key = key;
             versions.set(row, signature);
             reviewRows.set(key, row);
+          } else {
+            row.classList.toggle("offline", offline);
+            const meta = row.querySelector<HTMLElement>(".row-meta");
+            const existing = meta?.querySelector(".row-host-wrap");
+            if (offline && meta && !existing) {
+              const suffix = element("span", " · ", "row-host-wrap");
+              suffix.append(element("span", displayName(item.host), "row-host warn"));
+              meta.append(suffix);
+            } else if (!offline && existing) {
+              existing.remove();
+            }
           }
           nodes.push(row);
         }
@@ -1122,13 +1174,12 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (current !== node) content.insertBefore(node, current);
       else current = current.nextElementSibling;
     }
-    refreshAges();
     restore?.();
     if (!atEnd()) inEndZone = false;
     restored();
     if (!restoring && detailPane.hidden && (controls.filtered() || scope !== "All" || tab !== "Threads")
       && content.clientHeight > 0 && content.scrollHeight <= content.clientHeight && autoFillWaves < 10
-      && included.some(owner => !owner.busy && !owner.issue && owner.next && owner.load)) {
+      && included.some(owner => !owner.busy && !owner.reading?.() && !owner.issue && owner.next && owner.load)) {
       autoFillWaves++;
       loadMore();
     }
@@ -1182,8 +1233,20 @@ function preservePosition(list: HTMLElement) {
   };
   const visible = visibleTop();
   const old = [...list.querySelectorAll<HTMLElement>("[data-key]")];
-  const first = list.scrollTop ? old.findIndex(row => row.getBoundingClientRect().top >= visible) : -1;
-  const offset = first < 0 ? 0 : old[first]!.getBoundingClientRect().top - visible;
+  let first = -1;
+  let offset = 0;
+  if (list.scrollTop && old.length) {
+    let lo = 0, hi = old.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (old[mid]!.getBoundingClientRect().top >= visible) hi = mid;
+      else lo = mid + 1;
+    }
+    if (lo < old.length) {
+      first = lo;
+      offset = old[first]!.getBoundingClientRect().top - visible;
+    }
+  }
   const scroll = list.scrollTop;
   return () => {
     const current = new Map([...list.querySelectorAll<HTMLElement>("[data-key]")].map(row => [row.dataset.key, row]));
@@ -1375,7 +1438,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
       clearLoadRetry();
       owner.viewer = owner.next = owner.pending = undefined;
       owner.busy = false;
-      owner.issue = owner.load = owner.deny = undefined;
+      owner.issue = owner.load = owner.reading = owner.deny = undefined;
       if (state === "Offline") {
         owner.observations.clear();
         armExpiry(owner, dashboard.detach(host), render);
@@ -1592,6 +1655,7 @@ async function watch(owner: Owner, signal: AbortSignal, render: () => void, gate
           },
         });
         owner.load = session.load;
+        owner.reading = session.reading;
         await session.start();
       } else {
         if (owner.window) {

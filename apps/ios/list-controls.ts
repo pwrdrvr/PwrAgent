@@ -56,8 +56,21 @@ export function listControls(signal: AbortSignal, actions: {
   const options = { signal: listeners.signal };
   const projects = get("projects");
   const highlightHook: { sync?: () => void } = {};
+  let drawerAnim: Animation | undefined;
+  let lastProjectsSignature = "";
+
+  function stopDrawerAnim() {
+    drawerAnim?.cancel();
+    drawerAnim = undefined;
+  }
+
+  function clearProjectsList() {
+    lastProjectsSignature = "";
+    list.replaceChildren();
+  }
 
   function choose(name: string) {
+    stopDrawerAnim();
     drawer.close();
     actions.beforeFilterChange();
     project = name;
@@ -71,10 +84,17 @@ export function listControls(signal: AbortSignal, actions: {
     for (const item of actions.items()) {
       if (item.project) counts.set(item.project, (counts.get(item.project) ?? 0) + 1);
     }
+    const sorted = [...counts.keys()].sort((a, b) => a.localeCompare(b));
+    const signature = JSON.stringify([project, sorted.map(name => [name, counts.get(name)!])]);
+    if (signature === lastProjectsSignature && (list.childElementCount > 0 || !counts.size && list.textContent)) {
+      highlightHook.sync?.();
+      return;
+    }
+    lastProjectsSignature = signature;
     const rows = document.createDocumentFragment();
     const focused = list.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.project : undefined;
     let replacement: HTMLElement | undefined;
-    for (const name of [...counts.keys()].sort((a, b) => a.localeCompare(b))) {
+    for (const name of sorted) {
       const n = counts.get(name)!;
       const row = document.createElement("button");
       row.dataset.project = name;
@@ -96,7 +116,10 @@ export function listControls(signal: AbortSignal, actions: {
   }
 
   function openProjects(animate = true) {
+    bound.cancel();
+    stopDrawerAnim();
     hideSearch();
+    if (drawer.open) drawer.close();
     drawer.classList.remove("preview");
     heading.classList.remove("pill");
     heading.style.removeProperty("--hidden-w");
@@ -104,14 +127,16 @@ export function listControls(signal: AbortSignal, actions: {
     fillProjects();
     drawer.showModal();
     if (animate && typeof drawer.animate === "function") {
-      if (reducedMotion()) drawer.animate([{ opacity: 0 }, { opacity: 1 }], FADE);
-      else drawer.animate([{ transform: "translateX(-100%)" }, { transform: "translateX(0)" }], SPRING);
+      drawerAnim = reducedMotion()
+        ? drawer.animate([{ opacity: 0 }, { opacity: 1 }], FADE)
+        : drawer.animate([{ transform: "translateX(-100%)" }, { transform: "translateX(0)" }], SPRING);
     }
     list.querySelector<HTMLElement>("[aria-current]")?.focus();
   }
 
   function closeDrawerAnimated() {
     if (!drawer.open) return;
+    stopDrawerAnim();
     if (typeof drawer.animate !== "function") {
       drawer.close();
       return;
@@ -119,7 +144,12 @@ export function listControls(signal: AbortSignal, actions: {
     const anim = reducedMotion()
       ? drawer.animate([{ opacity: 1 }, { opacity: 0 }], FADE)
       : drawer.animate([{ transform: "translateX(0)" }, { transform: "translateX(-100%)" }], SPRING);
-    void anim.finished.then(() => { if (drawer.open) drawer.close(); }, () => {});
+    drawerAnim = anim;
+    void anim.finished.then(() => {
+      if (drawerAnim !== anim) return;
+      drawerAnim = undefined;
+      if (drawer.open) drawer.close();
+    }, () => {});
   }
 
   projects.addEventListener("click", () => openProjects(true), options);
@@ -128,15 +158,17 @@ export function listControls(signal: AbortSignal, actions: {
     if (event.target === drawer && event.clientX > drawer.getBoundingClientRect().right) closeDrawerAnimated();
   }, options);
   drawer.addEventListener("close", () => {
+    stopDrawerAnim();
     if (!drawer.open) {
       drawer.classList.remove("preview");
       heading.classList.remove("pill");
       heading.style.removeProperty("--hidden-w");
       heading.textContent = "Projects";
-      list.replaceChildren();
+      clearProjectsList();
     }
   }, options);
   get("settings").addEventListener("click", () => {
+    stopDrawerAnim();
     drawer.close();
     actions.settings();
   }, options);
@@ -177,10 +209,11 @@ export function listControls(signal: AbortSignal, actions: {
     actions.reset();
   }, options);
 
-  const bound = bindDrawer(() => openProjects(false), fillProjects, choose, options);
+  const bound = bindDrawer(() => openProjects(false), fillProjects, choose, clearProjectsList, stopDrawerAnim, options);
   highlightHook.sync = bound.syncHighlight;
   signal.addEventListener("abort", () => {
     bound.cancel();
+    stopDrawerAnim();
     listeners.abort();
     leaveList();
   }, { once: true });
@@ -193,6 +226,8 @@ export function listControls(signal: AbortSignal, actions: {
     }),
     dismiss() {
       bound.cancel();
+      stopDrawerAnim();
+      if (drawer.open) drawer.close();
       hideSearch();
       sheet.close();
       computersSheet.close();
@@ -345,7 +380,7 @@ function trackDrag(surface: HTMLElement, options: AddEventListenerOptions, start
 }
 
 function bindDrawer(open: () => void, fill: () => void, choose: (name: string) => void,
-  options: AddEventListenerOptions) {
+  clearList: () => void, stopExternalAnim: () => void, options: AddEventListenerOptions) {
   const width = () => Math.min(320, Math.round(window.innerWidth * .78));
   const cancels = (velocity: number) => velocity <= -.5;
   const opens = (dx: number, velocity: number) => !cancels(velocity) && (dx >= .4 * width() || (dx > 24 && velocity >= .5));
@@ -422,7 +457,7 @@ function bindDrawer(open: () => void, fill: () => void, choose: (name: string) =
     window.cancelAnimationFrame(scroll);
     if (preview) {
       drawer.open = false;
-      list.replaceChildren();
+      clearList();
     }
     preview = scrubbing = false;
     selectedName = anchorY = lastHighlightY = undefined;
@@ -437,8 +472,10 @@ function bindDrawer(open: () => void, fill: () => void, choose: (name: string) =
   const cancel = trackDrag(get("main"), options, x => x <= 20 && document.body.classList.contains("compact") && !document.body.classList.contains("has-detail"),
     (dx, y, velocity) => {
       stopSettling();
+      stopExternalAnim();
       if (dx <= 0) return reset();
       if (!preview) {
+        if (drawer.open) drawer.close();
         hideSearch();
         preview = true;
         drawer.classList.add("preview");
@@ -513,6 +550,7 @@ function bindDrawer(open: () => void, fill: () => void, choose: (name: string) =
 
   const cancelClose = trackDrag(drawer, options, () => !preview, dx => {
     stopSettling();
+    stopExternalAnim();
     drawer.style.transform = "translateX(" + Math.min(0, dx) + "px)";
   }, (dx, velocity) => {
     const w = width();
@@ -538,7 +576,7 @@ function bindDrawer(open: () => void, fill: () => void, choose: (name: string) =
   }, () => { drawer.style.transform = ""; });
 
   return {
-    cancel: () => { cancel(); cancelClose(); stopSettling(); },
+    cancel: () => { cancel(); cancelClose(); reset(); },
     syncHighlight: () => {
       if (!preview) return;
       applyHighlight();
@@ -599,8 +637,10 @@ export function bindBack(detail: HTMLElement, base: HTMLElement, back: HTMLEleme
             if (!settling.includes(anim)) return;
             settling = [];
             clearStyles();
-            onPop?.(true);
-            back.click();
+            if (!detail.hidden && !back.hidden && back.onclick === action) {
+              onPop?.(true);
+              back.click();
+            }
           }, () => {});
         } else {
           const detailAnim = detail.animate(
@@ -612,8 +652,10 @@ export function bindBack(detail: HTMLElement, base: HTMLElement, back: HTMLEleme
             if (!settling.includes(detailAnim)) return;
             settling = [];
             clearStyles();
-            onPop?.(true);
-            back.click();
+            if (!detail.hidden && !back.hidden && back.onclick === action) {
+              onPop?.(true);
+              back.click();
+            }
           }, () => {});
         }
       } else {

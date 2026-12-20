@@ -29,7 +29,60 @@ function teardown() {
 
 afterEach(teardown);
 
-async function mountPhone({ multiple = false, width = 6, page } = {}) {
+function installWaapiAndStrictDialog(win) {
+  const animations = [];
+  win.HTMLDialogElement.prototype.showModal = function () {
+    if (this.open) {
+      throw new win.DOMException(
+        "Failed to execute 'showModal' on 'HTMLDialogElement': The element already has an 'open' attribute, and therefore cannot be opened modally.",
+        "InvalidStateError",
+      );
+    }
+    this.open = true;
+    this.__modal = true;
+  };
+  win.HTMLDialogElement.prototype.close = function () {
+    if (!this.open) return;
+    this.open = false;
+    this.__modal = false;
+    this.dispatchEvent(new win.Event("close"));
+  };
+  win.HTMLElement.prototype.animate = function () {
+    let resolve, reject;
+    let settled = false;
+    const finished = new Promise((res, rej) => { resolve = res; reject = rej; });
+    finished.catch(() => {});
+    const anim = {
+      target: this,
+      finished,
+      cancel() {
+        if (settled) return;
+        settled = true;
+        reject(new Error("AbortError"));
+      },
+      finish() {
+        if (settled) return;
+        settled = true;
+        resolve(anim);
+      },
+    };
+    animations.push(anim);
+    return anim;
+  };
+  return {
+    animations,
+    finishNext() {
+      const a = animations.shift();
+      a?.finish();
+      return !!a;
+    },
+    finishAll() {
+      while (animations.length) animations.shift().finish();
+    },
+  };
+}
+
+async function mountPhone({ multiple = false, width = 6, page, waapi: enableWaapi = false, reviews = false, scheduleRead } = {}) {
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
   dom = new JSDOM(source("Web/index.html"), { pretendToBeVisual: true });
@@ -37,11 +90,18 @@ async function mountPhone({ multiple = false, width = 6, page } = {}) {
   Object.defineProperty(dom.window, "innerHeight", { configurable: true, value: 812 });
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", dom.window.document);
-  dom.window.HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };
-  dom.window.HTMLDialogElement.prototype.close ??= function () {
-    this.open = false;
-    this.dispatchEvent(new dom.window.Event("close"));
-  };
+  const uncaught = [];
+  dom.window.addEventListener("error", e => { uncaught.push(e.error ?? e.message); e.preventDefault(); });
+  let waapi;
+  if (enableWaapi) {
+    waapi = installWaapiAndStrictDialog(dom.window);
+  } else {
+    dom.window.HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };
+    dom.window.HTMLDialogElement.prototype.close ??= function () {
+      this.open = false;
+      this.dispatchEvent(new dom.window.Event("close"));
+    };
+  }
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
 
   const host = {
@@ -51,6 +111,7 @@ async function mountPhone({ multiple = false, width = 6, page } = {}) {
   const hosts = multiple ? [host, { ...host, label: "Office", key: "B".repeat(43), id: officeId }] : [host];
   const reads = [];
   const changes = new Map();
+  const offlines = new Map();
   let opens = 0;
 
   dom.window.webkit = {
@@ -68,7 +129,14 @@ async function mountPhone({ multiple = false, width = 6, page } = {}) {
 
   openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline) => {
     opens++;
-    changes.set(_host.id, invalidate);
+    if (!changes.has(_host.id)) changes.set(_host.id, new Set());
+    if (!offlines.has(_host.id)) offlines.set(_host.id, new Set());
+    changes.get(_host.id).add(invalidate);
+    offlines.get(_host.id).add(offline);
+    signal.addEventListener("abort", () => {
+      changes.get(_host.id)?.delete(invalidate);
+      offlines.get(_host.id)?.delete(offline);
+    }, { once: true });
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
     return {
       navigation: 4,
@@ -77,6 +145,7 @@ async function mountPhone({ multiple = false, width = 6, page } = {}) {
       close: () => identity.socket.close(),
       scopes: 7,
       read: async (method, args) => {
+        if (scheduleRead) await scheduleRead(_host.id, method);
         const exact = method === "collection.read" && args.get(2).get(1) === "exact";
         const cursor = Number(args.get(3) ?? 0);
         if (exact && args.get(2).get(2) === "compact") {
@@ -95,6 +164,9 @@ async function mountPhone({ multiple = false, width = 6, page } = {}) {
           row.set(17, "codex");
           row.set(18, "recent");
           row.set(20, "Project-" + (i % 3));
+          if (reviews && i < 5) {
+            row.set(21, [tuple("github.com", "org", "repo", i + 1, "PR " + (i + 1), "passing", "open")]);
+          }
           return row;
         });
         const result = new Map([[6, rows], [7, String(cursor + 1)]]);
@@ -109,10 +181,18 @@ async function mountPhone({ multiple = false, width = 6, page } = {}) {
   await tick();
   const main = document.getElementById("main");
   return {
+    dom,
+    waapi,
+    uncaught,
     main,
+    detail: document.getElementById("detail"),
+    drawer: document.getElementById("drawer"),
+    status: document.getElementById("status"),
+    computersSheet: document.getElementById("computers-sheet"),
     tick,
     reads,
-    invalidate: (id = ownerId) => changes.get(id)?.(),
+    invalidate: (id = ownerId) => { for (const fn of changes.get(id) ?? []) fn(); },
+    drop: (id = ownerId, reason) => { for (const fn of offlines.get(id) ?? []) fn(reason); },
     opens: () => opens,
   };
 }
@@ -369,4 +449,270 @@ it("property (Fix 6): removes manual paging/recheck controls, pages automaticall
       expect(main.querySelector(".recovery button")).toBeNull();
     },
   ), { numRuns: 6 });
+});
+
+async function replayDrawerSequence(steps) {
+  teardown();
+  const ui = await mountPhone({ width: 6, waapi: true });
+  let t = 1000;
+  let lastIntent = "closed";
+  for (const step of steps) {
+    if (step === "pull-cancel") {
+      sendPointer(ui.main, "pointerdown", 8, 160, t);
+      t += 200;
+      sendPointer(ui.dom.window, "pointermove", 60, 160, t);
+      t += 20;
+      sendPointer(ui.dom.window, "pointerup", 60, 160, t);
+      lastIntent = "closed";
+    } else if (step === "pull-open") {
+      sendPointer(ui.main, "pointerdown", 8, 160, t);
+      t += 20;
+      sendPointer(ui.dom.window, "pointermove", 220, 160, t);
+      t += 20;
+      sendPointer(ui.dom.window, "pointerup", 220, 160, t);
+      lastIntent = "open";
+    } else if (step === "tap-projects") {
+      document.getElementById("projects").click();
+      lastIntent = "open";
+    } else if (step === "tap-close-drawer") {
+      document.getElementById("close-drawer").click();
+      lastIntent = "closed";
+    } else if (step === "switch-tab") {
+      const tabs = document.querySelectorAll("#tabs button");
+      tabs[1].click();
+      tabs[0].click();
+      expect(ui.drawer.open).toBe(false);
+      expect(ui.drawer.classList.contains("preview")).toBe(false);
+      lastIntent = "closed";
+    } else if (step === "finish-anim") {
+      ui.waapi.finishNext();
+    } else if (step === "finish-all") {
+      ui.waapi.finishAll();
+    }
+    await ui.tick();
+    expect(ui.uncaught).toEqual([]);
+  }
+  ui.waapi.finishAll();
+  await ui.tick();
+  expect(ui.uncaught).toEqual([]);
+  expect(ui.drawer.classList.contains("preview")).toBe(false);
+  expect(ui.drawer.open).toBe(lastIntent === "open");
+}
+
+// Pinned MBT counterexamples caught under real WAAPI + HTMLDialogElement.showModal semantics.
+it("pinned MBT: tapping Projects during a cancelled drawer settle does not throw InvalidStateError", () =>
+  replayDrawerSequence(["pull-cancel", "tap-projects"]));
+
+it("pinned MBT: switching tabs during a cancelled drawer settle tears down preview state", () =>
+  replayDrawerSequence(["pull-cancel", "switch-tab"]));
+
+it("pinned MBT: reopening drawer mid-close animation is not closed by stale animation completion", () =>
+  replayDrawerSequence(["tap-projects", "tap-close-drawer", "tap-projects", "finish-all"]));
+
+it("MBT property: drawer gestures, modal toggles, tab switches, and WAAPI animations preserve invariants", async () => {
+  const ops = fc.array(fc.constantFrom(
+    "pull-cancel", "pull-open", "tap-projects", "tap-close-drawer", "switch-tab", "finish-anim", "finish-all",
+  ), { minLength: 2, maxLength: 10, size: "max" });
+  await fc.assert(fc.asyncProperty(ops, replayDrawerSequence), {
+    numRuns: Number(process.env.MBT_RUNS ?? 10),
+  });
+});
+
+// Pinned DST counterexamples for mid-pop WAAPI interleavings.
+it("pinned DST: tapping coverage button or another thread mid-pop settles cleanly and restores focus", async () => {
+  const ui = await mountPhone({ width: 6, waapi: true });
+  const rows = ui.main.querySelectorAll("button.thread");
+  rows[0].focus();
+  rows[0].click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  await ui.tick();
+
+  // Start pop animation without finishing it yet.
+  document.getElementById("back").click();
+  await ui.tick();
+
+  // Tapping status mid-pop must flush the pop and open the Computers sheet immediately.
+  ui.status.click();
+  await ui.tick();
+  expect(ui.computersSheet.open).toBe(true);
+  ui.computersSheet.close();
+
+  // Push again, start pop, then mid-pop tap row 1 and simulate browser blur on inert base.
+  rows[0].focus();
+  rows[0].click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  document.getElementById("back").click();
+  await ui.tick();
+  rows[1].focus();
+  rows[1].click();
+  rows[1].blur();
+  await ui.tick();
+  ui.waapi.finishAll();
+  await ui.tick();
+  expect(ui.detail.hidden).toBe(false);
+
+  document.getElementById("back").click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  await ui.tick();
+  expect(ui.detail.hidden).toBe(true);
+  expect(document.activeElement).toBe(rows[1]);
+});
+
+// DST scheduler interleaving across real client.ts async read boundaries.
+it("DST property: interleaved reads, transient errors, disconnects, search, and push/pop stay consistent", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.scheduler(),
+    fc.array(fc.constantFrom(
+      "fail-next-page", "scroll-more", "search", "clear", "drop-office", "advance-2s", "open-and-back", "wait-one",
+    ), { minLength: 4, maxLength: 14, size: "max" }),
+    async (scheduler, actions) => {
+      teardown();
+      let failNext = false;
+      const ui = await mountPhone({
+        multiple: true,
+        width: 4,
+        waapi: true,
+        scheduleRead: () => scheduler.schedule(Promise.resolve()),
+        page: (result, cursor) => {
+          if (failNext) {
+            failNext = false;
+            throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+          }
+          if (cursor >= 2) result.delete(7);
+          return result;
+        },
+      });
+      await scheduler.waitAll();
+      await ui.tick();
+      for (const action of actions) {
+        if (action === "fail-next-page") failNext = true;
+        else if (action === "scroll-more") {
+          Object.defineProperties(ui.main, {
+            clientHeight: { configurable: true, value: 400 },
+            scrollHeight: { configurable: true, value: 1200 },
+          });
+          ui.main.scrollTop = 0;
+          ui.main.dispatchEvent(new ui.dom.window.Event("scroll"));
+          ui.main.scrollTop = 800;
+          ui.main.dispatchEvent(new ui.dom.window.Event("scroll"));
+        } else if (action === "search") {
+          const q = document.getElementById("query");
+          q.value = "Thread 5";
+          q.dispatchEvent(new ui.dom.window.Event("input"));
+        } else if (action === "clear") {
+          const clear = document.getElementById("clear-view");
+          if (!clear.hidden) clear.click();
+        } else if (action === "drop-office") {
+          ui.drop(officeId);
+        } else if (action === "advance-2s") {
+          await ui.tick(2100);
+        } else if (action === "open-and-back") {
+          const btn = ui.main.querySelector("button.thread");
+          if (btn && ui.detail.hidden) {
+            btn.click();
+            await ui.tick();
+            document.getElementById("back").click();
+            ui.waapi.finishAll();
+          }
+        } else if (action === "wait-one") {
+          if (scheduler.count() > 0) await scheduler.waitOne();
+        }
+        await ui.tick();
+        expect(ui.uncaught).toEqual([]);
+      }
+      failNext = false;
+      for (let i = 0; i < 6; i++) {
+        await ui.tick(5000);
+        await scheduler.waitAll();
+        await ui.tick();
+      }
+      ui.waapi.finishAll();
+      await ui.tick();
+      expect(ui.uncaught).toEqual([]);
+      expect(ui.detail.hidden).toBe(true);
+      const texts = [...ui.main.querySelectorAll("button")].map(b => b.textContent ?? "");
+      expect(texts.some(t => /More threads|Check for updates/.test(t))).toBe(false);
+    },
+  ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
+// Deterministic scaling regression: bounds layout reads to O(log N) and avoids
+// redundant DOM scans/rebuilds during live update bursts and offline toggles.
+it("scaling: bounds preservePosition layout reads and avoids redundant DOM rebuilds on live updates", async () => {
+  let seq = 0;
+  const n = 120;
+  const ui = await mountPhone({
+    multiple: true,
+    width: n,
+    reviews: true,
+    waapi: true,
+    page: result => {
+      const rows = result.get(6);
+      rows[0].set(4, "Hot " + seq);
+      result.delete(7);
+      return result;
+    },
+  });
+
+  let timeScans = 0;
+  let rectCalls = 0;
+  let projectRebuilds = 0;
+  let computerSheetRebuilds = 0;
+
+  const origQsa = ui.main.querySelectorAll.bind(ui.main);
+  ui.main.querySelectorAll = sel => {
+    if (sel === "time[data-updated]") timeScans++;
+    return origQsa(sel);
+  };
+  const origRect = ui.dom.window.HTMLElement.prototype.getBoundingClientRect;
+  ui.dom.window.HTMLElement.prototype.getBoundingClientRect = function () {
+    if (this.dataset?.key) {
+      rectCalls++;
+      const idx = [...(this.parentElement?.children ?? [])].indexOf(this);
+      return {
+        top: idx * 50 - (ui.main.scrollTop || 0),
+        bottom: (idx + 1) * 50 - (ui.main.scrollTop || 0),
+        left: 0, right: 375, width: 375, height: 50,
+      };
+    }
+    return origRect.call(this);
+  };
+  const projectList = document.getElementById("project-list");
+  const origProjReplace = projectList.replaceChildren.bind(projectList);
+  projectList.replaceChildren = (...args) => { projectRebuilds++; return origProjReplace(...args); };
+
+  const computersList = document.getElementById("computers-list");
+  const origCompReplace = computersList.replaceChildren.bind(computersList);
+  computersList.replaceChildren = (...args) => { computerSheetRebuilds++; return origCompReplace(...args); };
+
+  ui.main.scrollTop = Math.floor(n * 0.75) * 50;
+  document.getElementById("projects").click();
+  ui.waapi.finishAll();
+  ui.computersSheet.open = true;
+
+  for (let u = 0; u < 10; u++) {
+    seq++;
+    ui.invalidate(ownerId);
+    await ui.tick(700);
+  }
+  const projectRebuildsDuringUpdates = projectRebuilds;
+
+  ui.drawer.close();
+  ui.computersSheet.open = false;
+  document.querySelector("#tabs button:nth-child(3)").click();
+  await ui.tick();
+  const reviewBefore = [...ui.main.querySelectorAll(".review")];
+  ui.drop(officeId);
+  await ui.tick();
+  const reviewAfter = [...ui.main.querySelectorAll(".review")];
+  const reviewsRecreated = reviewBefore.filter((node, i) => reviewAfter[i] !== node).length;
+
+  expect(timeScans).toBe(0);
+  expect(projectRebuildsDuringUpdates).toBe(1);
+  expect(computerSheetRebuilds).toBe(1);
+  expect(reviewsRecreated).toBe(0);
+  expect(rectCalls).toBeLessThan(120);
 });
