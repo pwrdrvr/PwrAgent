@@ -4253,6 +4253,14 @@ export class AcpAgentClient {
   }
 
   /**
+   * True while a session/load or resume is in flight for this session.
+   * Mid-load, the in-memory normalizer only holds partial replay data.
+   */
+  isSessionLoading(sessionId: string): boolean {
+    return this.sessionLoadsInFlight.has(sessionId);
+  }
+
+  /**
    * Settles once no session/load or resume of this session is in flight.
    * Mid-load, the normalizer holds only the part of the transcript replayed
    * so far.

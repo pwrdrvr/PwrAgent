@@ -7412,6 +7412,7 @@ class DesktopAppServerService {
             limit,
             viewOnly: true,
             countsAsActivity: false,
+            allowProviderWake: false,
           }).catch(() => undefined);
           return response ? summarizePostReviewTurns(response.replay.messages, since, limit) : [];
         }));
@@ -17188,7 +17189,7 @@ class DesktopAppServerService {
     Promise<(ThreadDependencyPrerequisiteActivity & { latestStatus?: AppServerThreadTurnMetadata["status"] }) | undefined> {
     const registry = getDesktopBackendRegistry();
     const response = await registry.readThread({
-      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, preserveAutomaticArchive: true,
+      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, allowProviderWake: false, preserveAutomaticArchive: true,
     });
     // Entries arrive oldest first; a turn's latest metadata wins.
     const turns = new Map<string, AppServerThreadTurnMetadata>();

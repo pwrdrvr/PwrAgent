@@ -2728,6 +2728,7 @@ wireOwnerRendererEvents();
           backend,
           threadId,
           countsAsActivity: false,
+          allowProviderWake: false,
           preserveAutomaticArchive: true,
         });
         return observeThreadAsDeliveryLoopTaskStatus(taskId, response, readOpts);
@@ -2741,6 +2742,7 @@ wireOwnerRendererEvents();
           backend,
           threadId,
           countsAsActivity: false,
+          allowProviderWake: false,
         });
         return observeThreadAsDeliveryLoopTaskStatus(taskId, response, readOpts);
       },
@@ -2797,6 +2799,7 @@ wireOwnerRendererEvents();
         backend,
         threadId,
         countsAsActivity: false,
+        allowProviderWake: false,
         preserveAutomaticArchive: true,
       }),
     });
@@ -2835,6 +2838,7 @@ wireOwnerRendererEvents();
             backend: parsed.backend ?? "codex",
             threadId: parsed.threadId,
             countsAsActivity: false,
+            allowProviderWake: false,
           });
           return observeOperatorReplyOnThread(
             response,

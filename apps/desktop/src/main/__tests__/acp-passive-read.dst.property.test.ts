@@ -193,6 +193,100 @@ describe("ACP passive-read DST and scaling audit", () => {
     }
   });
 
+  it("does not block passive reads behind an in-flight session/load on an already-initialized client", async () => {
+    const backendId: AcpBackendId = "acp:grok";
+    const agent = buildAgent(backendId);
+    const sessionA = buildSession(backendId, "session-a");
+    const loadStarted = Promise.withResolvers<void>();
+    const loadGate = Promise.withResolvers<void>();
+    let loadingA = false;
+    const waitForSessionLoad = vi.fn(async () => {
+      if (loadingA) await loadGate.promise;
+    });
+    const loadSession = vi.fn(async () => {
+      loadingA = true;
+      loadStarted.resolve();
+      try {
+        await loadGate.promise;
+        return replayWith("provider-session-a", "Full loaded session-a");
+      } finally {
+        loadingA = false;
+      }
+    });
+    const createAcpClient = vi.fn(() => ({
+      initialize: vi.fn(async () => undefined),
+      loadSession,
+      isSessionLoading: (id: string) => id === "session-a" && loadingA,
+      waitForSessionLoad,
+      refreshSession: vi.fn(async () => undefined),
+      // Simulate a partially populated normalizer while session/load is still in flight.
+      readReplay: vi.fn(() =>
+        loadingA ? replayWith("partial-session-a", "Partial mid-load entry") : emptyReplay(),
+      ),
+      supportsSessionLoad: () => true,
+      dispose: vi.fn(async () => undefined),
+    }) as never);
+
+    const adapter = new AcpBackendAdapter({
+      acpAgentStore: {
+        getInstalledAgent: (id) => (id === backendId ? agent : undefined),
+        listInstalledAgents: () => [agent],
+        upsertInstalledAgent: vi.fn(),
+      },
+      acpRolloutStore: {
+        appendUpdate: vi.fn(),
+        readUpdates: vi.fn(() => []),
+        readReplay: vi.fn(() => replayWith("rollout-session-a", "Complete rollout session-a")),
+      },
+      acpSessionStore: {
+        listSessions: () => [sessionA],
+        getSession: (b, id) => (b === backendId && id === "session-a" ? sessionA : undefined),
+        upsertSession: vi.fn(),
+      },
+      captureStores: [],
+      discoverLocalAcpAgents: async () => [],
+      createAcpClient,
+      emit: async () => {},
+      handleServerRequest: async () => ({ decision: "accept" }),
+    });
+
+    try {
+      // Pre-initialize the client (simulating another session already having started Grok).
+      await adapter.getClient(backendId);
+
+      // An explicit open begins session/load and stalls (e.g. awaiting folder trust).
+      const activeOpen = adapter.readReplay(backendId, "session-a");
+      await loadStarted.promise;
+
+      // A passive read for session-a must settle immediately from local rollout,
+      // never waiting on waitForSessionLoad and never returning partial normalizer rows.
+      let passiveSettled = false;
+      const passiveRead = adapter
+        .readReplay(backendId, "session-a", { allowProviderWake: false })
+        .then((result) => {
+          passiveSettled = true;
+          return result;
+        });
+
+      for (let tick = 0; tick < 5 && !passiveSettled; tick += 1) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      expect(passiveSettled).toBe(true);
+      await expect(passiveRead).resolves.toMatchObject({
+        lastAssistantMessage: "Complete rollout session-a",
+      });
+      expect(waitForSessionLoad).toHaveBeenCalledTimes(1); // Only the active open checked it.
+
+      loadGate.resolve();
+      await expect(activeOpen).resolves.toMatchObject({
+        lastAssistantMessage: "Full loaded session-a",
+      });
+    } finally {
+      loadGate.resolve();
+      await adapter.close();
+    }
+  });
+
   it("preserves passive no-wake invariants across arbitrary fc.scheduler async interleavings", async () => {
     await fc.assert(
       fc.asyncProperty(
@@ -229,6 +323,7 @@ describe("ACP passive-read DST and scaling audit", () => {
               await scheduler.schedule(Promise.resolve(), `initialize:${backendId}`);
             }),
             loadSession,
+            isSessionLoading: (sessionId: string) => inFlightLoads.has(sessionId),
             waitForSessionLoad: async (sessionId: string) => {
               await inFlightLoads.get(sessionId);
             },

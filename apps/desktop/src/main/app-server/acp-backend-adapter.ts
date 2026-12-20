@@ -418,6 +418,7 @@ export type AcpRuntimeClient = Pick<
       | "hasRetainableSessions"
       | "listRewindPoints"
       | "isSessionCompacting"
+      | "isSessionLoading"
       | "offersThoughtLevel"
       | "ownsSession"
       | "readProviderStatus"
@@ -3338,7 +3339,7 @@ export class AcpBackendAdapter {
           ? ownerEntry.client
           : undefined
       );
-      if (warmClient) {
+      if (warmClient && warmClient.isSessionLoading?.(sessionId) !== true) {
         const replay = warmClient.readReplay(sessionId);
         if (replay.entries.length > 0 || warmClient.ownsSession?.(sessionId) === true) {
           return replay;
@@ -3373,12 +3374,21 @@ export class AcpBackendAdapter {
     if (timing && !selectedClient) {
       timing.clientMs = Math.round(performance.now() - clientStartedAt);
     }
-    // A prompt or refresh may be loading this session. Its transcript is
-    // partial until that load settles.
-    const loadWaitStartedAt = performance.now();
-    await cachedClient?.waitForSessionLoad?.(sessionId);
-    if (timing && cachedClient?.waitForSessionLoad) {
-      timing.loadWaitMs = Math.round(performance.now() - loadWaitStartedAt);
+    if (allowProviderWake) {
+      // A prompt or refresh may be loading this session. Its transcript is
+      // partial until that load settles.
+      const loadWaitStartedAt = performance.now();
+      await cachedClient?.waitForSessionLoad?.(sessionId);
+      if (timing && cachedClient?.waitForSessionLoad) {
+        timing.loadWaitMs = Math.round(performance.now() - loadWaitStartedAt);
+      }
+    } else if (cachedClient?.isSessionLoading?.(sessionId) === true) {
+      // Passive reads never stall behind an in-flight session/load (which may
+      // wait on slow MCP startup or interactive folder-trust prompts) and must
+      // not expose a partially populated in-memory normalizer.
+      return session
+        ? this.readRolloutReplay(session, "rollout-passive-no-wake")
+        : new AcpSessionReplayNormalizer().replay();
     }
     if (session?.archivedAt) {
       const replay = cachedClient?.readReplay(sessionId);
