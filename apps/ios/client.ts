@@ -1,7 +1,8 @@
 import { WireErrorCode } from "../../packages/shared/src/contracts/pwf3";
-import { ReadError, fields, inventory, openViewer, readHistory, selectedReview, selectedRow, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
+import { ReadError, inventory, openViewer, readHistory, selectedReview, selectedRow, transcriptItems, turnDispatch, tuple, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
-import { connectAuthor, connectKey, hostId } from "../../packages/federation/src/connect";
+import { messageArticle } from "./transcript";
+import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { DashboardState, type Tab } from "./dashboard-state";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
 
@@ -1448,7 +1449,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let pairing = invite;
   const backup = computers.find(item => item.id === host.via && item.hostname);
   let ingressVia = activeRoutes.get(host) ?? (!host.hostname ? backup : undefined);
-  const displayed = new Set<string>();
+  type MessageEntry = { role: string; origin: unknown; text: string; answer: boolean; node: HTMLElement };
+  const displayed = new Map<string, MessageEntry>();
   let more: HTMLButtonElement | undefined;
   const draftKey = (thread: Thread) => route(host, thread);
   const same = (thread: Thread) => selected && draftKey(thread) === draftKey(selected);
@@ -1626,8 +1628,6 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
       throw error;
     }
-    const wasBottom = content.scrollHeight - content.scrollTop - content.clientHeight < 70;
-    const top = content.scrollTop, height = content.scrollHeight;
     try {
       const [header, page] = await Promise.all([
         cursor ? undefined : selectedRow(session, thread, "compact").catch(handleRefusal),
@@ -1636,33 +1636,56 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (signal.aborted || revision !== version) return;
       const rows = transcriptItems(page.get(1));
       if (header) title.textContent = thread.title = String(header.get(4) || "Untitled thread");
-      const incoming = rows.map(item => {
-        const row = fields(item);
-        const role = String(row.get(2));
-        const node = element("article", "", role === "user" ? "user" : "");
-        node.append(element("small", connectAuthor(role, row.get(4))), document.createTextNode(String(row.get(3))));
-        node.dataset.key = String(row.get(1));
-        return node;
-      });
-      // A cursor extends the current view. Never detach or walk all the
-      // previously displayed nodes just to add one page.
-      if (!cursor) clearPage();
-      more?.remove();
-      more = undefined;
-      const pageNodes = document.createDocumentFragment();
-      for (const node of incoming) {
-        const key = node.dataset.key!;
-        if (displayed.has(key)) continue;
-        displayed.add(key);
-        pageNodes.append(node);
+      const lastAnswer = cursor ? -1 : rows.findLastIndex(row =>
+        row.get(2) === "assistant" && row.get(4) !== "automation");
+      const incoming = new Map<string, MessageEntry>();
+      for (const [index, row] of rows.entries()) {
+        const key = String(row.get(1));
+        const previous = displayed.get(key);
+        // A cursor may overlap the newer page. Never replace newer content
+        // with an earlier snapshot or walk the previously loaded history.
+        if ((cursor && previous) || incoming.has(key)) continue;
+        const role = String(row.get(2)), origin = row.get(4), text = String(row.get(3));
+        const answer = index === lastAnswer;
+        if (previous && previous.role === role && previous.origin === origin
+          && previous.text === text && previous.answer === answer) {
+          incoming.set(key, previous);
+        } else {
+          const node = messageArticle(role, origin, text, answer);
+          node.dataset.key = key;
+          incoming.set(key, { role, origin, text, answer, node });
+        }
       }
-      content.prepend(pageNodes);
-      if (!displayed.size) content.append(element("p", "No messages yet."));
+      // Measure immediately before committing the response. The operator
+      // can move or focus a link while the owner is reading history.
+      const top = content.scrollTop, height = content.scrollHeight;
+      const wasBottom = height - top - content.clientHeight < 70;
       const next = page.get(2) as Cursor | undefined;
       if (next) {
-        more = button("Earlier messages", () => void load(next));
-        content.prepend(more);
+        const earlier = () => void load(next);
+        if (more) more.onclick = earlier;
+        else {
+          more = button("Earlier messages", earlier);
+          content.prepend(more);
+        }
+      } else {
+        more?.remove();
+        more = undefined;
       }
+      if (!cursor) {
+        for (const [key, old] of displayed) {
+          if (incoming.get(key) !== old) old.node.remove();
+        }
+        displayed.clear();
+        content.querySelector(":scope > .empty-transcript")?.remove();
+      }
+      let anchor = more ? more.nextSibling : content.firstChild;
+      for (const [key, entry] of incoming) {
+        displayed.set(key, entry);
+        if (entry.node === anchor) anchor = anchor.nextSibling;
+        else content.insertBefore(entry.node, anchor);
+      }
+      if (!displayed.size && !cursor) content.append(element("p", "No messages yet.", "empty-transcript"));
       footer.hidden = (viewer.scopes & 7) !== 7;
       if (!cursor) latest.hidden = true;
       if (!cursor && !dirty) stale = false;

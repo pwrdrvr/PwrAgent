@@ -69,7 +69,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   let drop = () => {};
   const messages = [
     { id: "0", role: "user", origin: { kind: "automation" }, text: "Check the preview." },
-    { id: "1", role: "assistant", text: "The preview is ready. Which screen should we check first?" },
+    { id: "1", role: "assistant", text: "## Preview ready\n\n- **Pairing** verified\n- Review the `catalog` screen\n\n[Read the notes](https://example.org/notes)\n\n```text\nPreview build 24\n```" },
   ];
   const Database = createRequire(resolve("packages/sqlite-storage/package.json"))("better-sqlite3");
   const file = join(dir, "receipts.db");
@@ -322,7 +322,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       if (event === "review" || event === "locked" || event === "storage") capture(event);
       if (event === "routes" || event === "add" || event === "federation") capture(event);
       if (event === "activity") second.invalidate();
-      if (event === "paged") capture("paged");
+      if (event === "paged" || event === "transcript") capture(event);
       if (event === "switch-owner") {
         void rotationStarted.promise.then(() => socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
         return;
@@ -639,9 +639,14 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         if (q("footer").hidden) return;
         if (step === 0 && q("article")) {
           if (q("article small").textContent !== "Automation") return notify("error/message-origin");
+          if (!q("article h2") || !q("article pre code") || !q("article li strong") || !q("article a")
+            || q("#main").scrollWidth > q("#main").clientWidth) return notify("error/transcript");
           step++;
-          editor.value = "Recover this draft.";
-          q("#send").click();
+          const captured = new RealSocket("${endpoint}/test/transcript");
+          captured.onclose = () => {
+            editor.value = "Recover this draft.";
+            q("#send").click();
+          };
         } else if (step === 1 && action("Check delivery")) {
           step++;
           action("Check delivery").click();

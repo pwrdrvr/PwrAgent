@@ -174,6 +174,15 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
 
   func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+    // A transcript link can leave the reader only through a user activation.
+    // Keep remote pages out of the WebView that owns the phone bridge.
+    if webView === view, webView.url == page, action.sourceFrame.isMainFrame,
+      action.navigationType == .linkActivated, let url = action.request.url,
+      url.scheme == "https", url.host?.isEmpty == false, url.user == nil, url.password == nil {
+      decisionHandler(.cancel)
+      UIApplication.shared.open(url)
+      return
+    }
     decisionHandler(action.targetFrame?.isMainFrame == true && action.request.url == page ? .allow : .cancel)
   }
 
