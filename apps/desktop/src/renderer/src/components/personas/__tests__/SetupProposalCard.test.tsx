@@ -1,12 +1,17 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { SetupProposal } from "@pwragent/shared/setup-proposal";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { SetupProposalCard } from "../SetupProposalCard";
-import { setupStore } from "../../../lib/useSetupProposals";
+import { useApprovalNotices } from "../../../features/operator-requests/approval-notices";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { setupStore, useSetupApprovalKeys } from "../../../lib/useSetupProposals";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 const proposal: SetupProposal = {
   id: "setup", version: 3, status: "pending", origin: { backend: "codex", threadId: "origin" },
@@ -87,4 +92,31 @@ it("renders owner readback instead of repeating proposed settings", () => {
   }} busy={false} decide={vi.fn()} />);
   expect(screen.getByLabelText("Actual settings")).toHaveTextContent('false"effective"');
   expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+});
+
+it("mirrors one actionable origin into Attention and Review, then removes both together", async () => {
+  let changed: () => void = () => {};
+  let proposals = [proposal];
+  const openThreadInMainWindow = vi.fn();
+  const listSetupProposals = vi.fn(async () => proposals);
+  vi.stubGlobal("pwragent", {
+    onSetupProposalsChanged(callback: () => void) { changed = callback; return () => {}; },
+    listSetupProposals, openThreadInMainWindow, decideSetupProposal: vi.fn(),
+  });
+  const { result } = renderHook(() => ({
+    keys: useSetupApprovalKeys({ original: true }),
+    notices: useApprovalNotices({ waits: [], onReview: vi.fn(), threadTitleForKey: () => "Origin" }),
+  }));
+  const key = buildThreadIdentityKey("codex", "origin");
+  await waitFor(() => expect(result.current.keys).toEqual({ original: true, [key]: true }));
+  expect(listSetupProposals).toHaveBeenCalledTimes(1);
+  expect(result.current.notices).toHaveLength(1);
+  const actions = result.current.notices[0].actions;
+  expect(actions?.map((action) => action.label)).toEqual(["Review"]);
+  actions?.[0].onClick();
+  expect(openThreadInMainWindow).toHaveBeenCalledWith(proposal.origin);
+  proposals = [{ ...proposal, status: "denied" }];
+  await act(async () => { await changed(); });
+  expect(result.current.keys).toEqual({ original: true });
+  expect(result.current.notices).toHaveLength(0);
 });

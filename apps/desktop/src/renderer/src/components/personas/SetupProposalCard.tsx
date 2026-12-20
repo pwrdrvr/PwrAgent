@@ -30,6 +30,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
   const expired = expiresAt <= Date.now();
   const pending = proposal.status === "pending" || proposal.status === "blocked";
   const status = pending && expired ? "expired" : proposal.status;
+  const reviewed = proposal.approvedGrants.length > 0;
   const blocked = new Set(plan.prerequisites.map((entry) => entry.grant));
   const grants = plan.requiredGrants.filter((grant) => !blocked.has(grant) && !excluded.includes(grant));
   const canApprove = pending && !expired && !busy && (grants.length > 0 || !plan.requiredGrants.length);
@@ -45,8 +46,8 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
   const rows = applied ? readback.map(({ setting, value }) => ({
     setting, before: before.get(setting), after: value,
   })) : plan.changes;
-  const raises = plan.changes.filter((item) =>
-    item.grant === "open_ready_pr" || item.grant === "repair_push" || item.grant === "semi_auto");
+  const raises = plan.changes.filter((item) => !blocked.has(item.grant)
+    && (item.grant === "open_ready_pr" || item.grant === "repair_push" || item.grant === "semi_auto"));
   return (
     <article className="transcript-request persona-card" aria-label="Setup proposal"
       data-kind="setup-proposal" data-status={status}>
@@ -60,13 +61,15 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
       <div>Who applies it · {agent ? agent.name + " · Existing Agent" : "New Setup Agent (created if you approve)"}</div>
       <div>{plan.instanceId} · {plan.projectKey} {plan.repositoryKey && "· " + plan.repositoryKey}</div>
       {pending && !expired && <div>Approve to apply these changes once. Expires {new Date(expiresAt).toLocaleString()}</div>}
-      <div>Grants · <code>{plan.requiredGrants.join(", ") || "None"}</code></div>
+      <div>{reviewed ? "Approved grants" : "Requested grants"} · <code>
+        {(reviewed ? proposal.approvedGrants : plan.requiredGrants).join(", ") || "None"}
+      </code></div>
       <section aria-label={applied ? "Actual settings" : "Changes"}>
         <strong>{applied ? "Actual settings" : "Changes"}</strong>
         <div className="persona-diff persona-head"><span>Setting</span><span>{applied ? "Was" : "Now"}</span>
           <span>{applied ? "Effective now" : "Proposed"}</span></div>
         {rows.map(({ setting, before: previous, after }, i) => <div key={i} className="persona-diff">
-          <code>{setting}</code><code>{applied && !before.has(setting) ? "—" : valueText(previous)}</code>
+          <code>{setting}{!applied && plan.changes[i] && <small> · {plan.changes[i].grant}</small>}</code><code>{applied && !before.has(setting) ? "—" : valueText(previous)}</code>
           <code>{valueText(after)}</code>
         </div>)}
         {plan.info?.map(({ setting, value }, i) => <div key={i}>{setting} · {value}</div>)}
@@ -121,13 +124,13 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
 function SetupList({ origin, onOpenThread }: { origin?: TaskThread } & Partial<PanelProps>) {
   const { store, state, operator } = useSetupProposals();
   if (!state || !store) return onOpenThread ? <p>Approvals unavailable</p> : null;
-  const rows = state.proposals?.filter((item) => origin
-    ? item.origin.backend === origin.backend && item.origin.threadId === origin.threadId
-    : onOpenThread || !["denied", "applied"].includes(item.status));
+  const rows = origin ? state.proposals?.filter((item) =>
+    item.origin.backend === origin.backend && item.origin.threadId === origin.threadId)
+    .sort((a, b) => b.createdAt - a.createdAt) : state.proposals;
   if (!onOpenThread && !rows?.length) return null;
   return (
     <section className={onOpenThread ? "persona-panel" : "persona-inline"}
-      aria-label={onOpenThread ? "Approvals" : origin ? "Thread setup" : "Attention setup"}>
+      aria-label={onOpenThread ? "Approvals" : "Thread setup"}>
       {state.error ? <div role="alert">{state.error}
         <button className="button button--secondary" onClick={store.refresh}>Reload</button>
       </div> : !rows ? "Loading approvals…" : !rows.length ? "No proposals" : null}
