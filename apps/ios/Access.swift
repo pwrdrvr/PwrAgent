@@ -199,13 +199,14 @@ final class Access {
   }()
   private var login: SignIn?
   private var sockets: [String: URLSessionWebSocketTask] = [:]
+  private var opening: Set<String> = []
   private var authTask: Task<Grant?, Error>?
   private var authorizing = false
   private var generation = 0
 
   // Navigation can close a socket while a consumed refresh token is
   // being rotated. Let handle store the replacement before disposal.
-  var idle: Bool { sockets.isEmpty && !authorizing && authTask == nil }
+  var idle: Bool { sockets.isEmpty && opening.isEmpty && !authorizing && authTask == nil }
 
   func dispose() {
     reset()
@@ -217,6 +218,7 @@ final class Access {
     login?.close()
     authTask?.cancel()
     authTask = nil
+    opening.removeAll()
     sockets.values.forEach { $0.cancel() }
     sockets.removeAll()
   }
@@ -360,6 +362,7 @@ final class Access {
     guard let slot = input["slot"], UUID(uuidString: slot) != nil, let action = input["action"],
       let id = input["id"], UUID(uuidString: id) != nil else { throw AccessError.invalid }
     if action == "close" {
+      opening.remove(id)
       sockets.removeValue(forKey: id)?.cancel()
       return ""
     }
@@ -374,13 +377,16 @@ final class Access {
       guard case .data(let data) = try await socket.receive(), data.count <= 65559 else { throw AccessError.invalid }
       return data.base64EncodedString()
     }
-    guard action == "open", sockets[id] == nil, sockets.count < 4, let host = input["host"], let team = input["team"],
+    guard action == "open", sockets[id] == nil, !opening.contains(id), sockets.count + opening.count < 4,
+      let host = input["host"], let team = input["team"],
       host.utf8.count <= 253, host.range(of: #"^(?:[a-z0-9-]+\.)+[a-z]{2,63}$"#, options: .regularExpression) != nil,
       team.range(of: #"^[a-z0-9-]+\.cloudflareaccess\.com$"#, options: .regularExpression) != nil
     else { throw AccessError.invalid }
+    opening.insert(id)
+    defer { opening.remove(id) }
     let version = generation
     let grant = try await authorize(slot: slot, host: host, team: team, interactive: input["interactive"] == "yes", window: window, version: version)
-    guard generation == version else { throw AccessError.cancelled }
+    guard generation == version, opening.remove(id) != nil else { throw AccessError.cancelled }
     guard let grant else { return "sign-in" }
     var request = URLRequest(url: URL(string: "wss://" + host + "/v3/fed/ws")!)
     request.setValue("Bearer " + grant.access, forHTTPHeaderField: "Authorization")

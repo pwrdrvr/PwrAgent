@@ -148,9 +148,17 @@ async function mountPhone({ multiple = false, width = 6, page, waapi: enableWaap
         if (scheduleRead) await scheduleRead(_host.id, method);
         const exact = method === "collection.read" && args.get(2).get(1) === "exact";
         const cursor = Number(args.get(3) ?? 0);
-        if (exact && args.get(2).get(2) === "compact") {
+        if (exact && (args.get(2).get(2) === "compact" || args.get(2).get(2) === "summary")) {
           const key = args.get(2).get(3);
-          return new Map([[6, [tuple(key.get(1), undefined, undefined, "Thread " + key.get(1)).set(17, key.get(2))]]]);
+          const prKey = args.get(2).get(4);
+          const row = tuple(key.get(1), undefined, undefined, "Thread " + key.get(1)).set(17, key.get(2));
+          if (prKey) {
+            const num = Number(prKey.get(4));
+            row.set(21, [tuple("github.com", "org", "repo", num, "PR " + num, "passing", "open")]);
+            const res = new Map([[6, [row]], [10, tuple(Date.now())]]);
+            return page ? await page(res, "review:" + num, _host.id) : res;
+          }
+          return new Map([[6, [row]]]);
         }
         reads.push([_host.id, method, cursor]);
         if (method === "thread.history") {
@@ -715,4 +723,98 @@ it("scaling: bounds preservePosition layout reads and avoids redundant DOM rebui
   expect(computerSheetRebuilds).toBe(1);
   expect(reviewsRecreated).toBe(0);
   expect(rectCalls).toBeLessThan(120);
+});
+
+// Pinned review-fix regression (Finding #2): re-checking a review then visiting
+// its linked thread must still clear reviewView so returning and opening other reviews work.
+it("pinned review fix: re-checking a review then opening its thread keeps Reviews navigation alive", async () => {
+  const ui = await mountPhone({ width: 4, reviews: true, waapi: true });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  await ui.tick();
+
+  // Open PR 1, tap "Check now" (increments selectionId with fresh === false), then open its thread.
+  const reviewButtons = [...ui.main.querySelectorAll("button.review")];
+  reviewButtons[0].click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  const detailMain = document.getElementById("detail-main");
+  const checkNow = [...detailMain.querySelectorAll("button")].find(b => b.textContent === "Check now");
+  expect(checkNow).toBeTruthy();
+  checkNow.click();
+  await ui.tick();
+  const openThread = detailMain.querySelector("button.notice");
+  expect(openThread).toBeTruthy();
+  openThread.click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  expect(ui.detail.hidden).toBe(false);
+
+  // Returning from the thread must reopen PR 1 visibly, and leaving lets the user open PR 2.
+  document.getElementById("back").click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  await ui.tick();
+  expect(ui.detail.hidden).toBe(false);
+  expect(detailMain.textContent).toContain("PR 1");
+
+  document.getElementById("back").click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  await ui.tick();
+  expect(ui.detail.hidden).toBe(true);
+
+  reviewButtons[1].click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  expect(ui.detail.hidden).toBe(false);
+  expect(detailMain.textContent).toContain("PR 2");
+});
+
+// Pinned review-fix regression (Finding #4): tapping another review mid-pop from a
+// review-linked thread must NOT fire the superseded pop's afterPop (reopenReview).
+it("pinned review fix: pushing a new review mid-pop does not run superseded afterPop", async () => {
+  const ui = await mountPhone({ width: 4, reviews: true, waapi: true });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  await ui.tick();
+  const reviewButtons = [...ui.main.querySelectorAll("button.review")];
+
+  // Open PR 1 -> Open its linked thread -> Tap Back (starts pop animation with afterPop = reopenReview(PR 1)).
+  reviewButtons[0].click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  const detailMain = document.getElementById("detail-main");
+  detailMain.querySelector("button.notice").click();
+  await ui.tick();
+  ui.waapi.finishAll();
+
+  document.getElementById("back").click();
+  await ui.tick();
+  // Mid-pop (animation NOT finished): tap PR 2 instead.
+  reviewButtons[1].click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  await ui.tick();
+  expect(ui.detail.hidden).toBe(false);
+  expect(detailMain.textContent).toContain("PR 2");
+  expect(detailMain.textContent).not.toContain("PR 1");
+});
+
+// Pinned review-fix regression (Finding #5): re-attaching a cached thread row after
+// switching tabs or clearing a filter immediately refreshes its relative timestamp.
+it("pinned review fix: re-attaching cached thread rows after tab switch refreshes relative ages", async () => {
+  const ui = await mountPhone({ width: 2 });
+  const row = ui.main.querySelector("button.thread");
+  expect(row.querySelector("time[data-updated]").textContent).toBe("Now");
+
+  // Switch away to Reviews so the cached thread row detaches from #main.
+  document.querySelector("#tabs button:nth-child(3)").click();
+  await ui.tick();
+  expect(row.isConnected).toBe(false);
+
+  // Advance clock by 5 minutes without hitting a 60s interval after return.
+  vi.setSystemTime(Date.now() + 5 * 60_000);
+  document.querySelector("#tabs button:nth-child(1)").click();
+  await ui.tick();
+  expect(row.isConnected).toBe(true);
+  expect(row.querySelector("time[data-updated]").textContent).toBe("5m");
 });

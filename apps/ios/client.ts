@@ -114,7 +114,7 @@ let rejoin: (() => void) | undefined;
 let detailReturnFocus: HTMLElement | undefined;
 let detailReturnKey: string | undefined;
 let detailAnimations: Animation[] = [];
-let pendingPop: ((restoreFocus: boolean) => void) | undefined;
+let pendingPop: ((restoreFocus: boolean, runAfterPop: boolean) => void) | undefined;
 let dashboardRefresh: (() => void) | undefined;
 let computersSheetSignature = "";
 
@@ -256,12 +256,12 @@ function stopDetailAnimations() {
   detailAnimations = [];
 }
 
-function flushPendingPop(restoreFocus: boolean) {
+function flushPendingPop(restoreFocus: boolean, runAfterPop: boolean) {
   const finish = pendingPop;
   if (!finish) return;
   pendingPop = undefined;
   stopDetailAnimations();
-  finish(restoreFocus);
+  finish(restoreFocus, runAfterPop);
 }
 
 function setBaseInert(inert: boolean) {
@@ -284,7 +284,7 @@ function clearDetailControls() {
 
 function pushView(name: string, previous: () => void, backLabel = "Back") {
   cancelBack();
-  flushPendingPop(false);
+  flushPendingPop(false, false);
   stopDetailAnimations();
   flushDrafts();
   detailLifetime.abort();
@@ -322,7 +322,7 @@ function pushView(name: string, previous: () => void, backLabel = "Back") {
 
 function popView(afterPop?: () => void) {
   cancelBack();
-  flushPendingPop(false);
+  flushPendingPop(false, false);
   stopDetailAnimations();
   flushDrafts();
   detailLifetime.abort();
@@ -336,7 +336,7 @@ function popView(afterPop?: () => void) {
   rejoin = activeDashboard ? home : undefined;
   document.body.classList.remove("has-detail");
   setBaseInert(false);
-  const finish = (restoreFocus: boolean) => {
+  const finish = (restoreFocus: boolean, runAfterPop: boolean) => {
     detailPane.hidden = true;
     detailPane.style.pointerEvents = "";
     detailContent.replaceChildren();
@@ -347,7 +347,7 @@ function popView(afterPop?: () => void) {
         replacement?.focus({ preventScroll: true });
       }
     }
-    afterPop?.();
+    if (runAfterPop) afterPop?.();
   };
   if (!skip && !detailPane.hidden && typeof detailPane.animate === "function") {
     detailPane.style.pointerEvents = "none";
@@ -359,7 +359,7 @@ function popView(afterPop?: () => void) {
         if (pendingPop !== finish) return;
         pendingPop = undefined;
         detailAnimations = [];
-        finish(true);
+        finish(true, true);
       }, () => {});
     } else {
       const detailAnim = detailPane.animate([{ transform: "translateX(0px)" }, { transform: "translateX(100%)" }], SPRING_ANIM);
@@ -369,12 +369,12 @@ function popView(afterPop?: () => void) {
         if (pendingPop !== finish) return;
         pendingPop = undefined;
         detailAnimations = [];
-        finish(true);
+        finish(true, true);
       }, () => {});
     }
     return;
   }
-  finish(true);
+  finish(true, true);
 }
 
 function begin(name: string) {
@@ -607,7 +607,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   };
   refresh.onclick = dashboardRefresh;
   status.onclick = () => {
-    flushPendingPop(false);
+    flushPendingPop(false, false);
     if (!document.body.classList.contains("compact") || !detailPane.hidden) return;
     renderComputersSheet(owners);
     computersSheet.showModal();
@@ -782,7 +782,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     if (fresh) {
       const viewSignal = pushView("Review", () => { leaveReview(); }, "‹ Reviews");
       viewSignal.addEventListener("abort", () => {
-        if (request === selectionId) {
+        if (reviewView) {
           reviewView = undefined;
           selectionId++;
         }
@@ -1042,6 +1042,11 @@ function openDashboard(returnTo?: ReviewReturn) {
       } else {
         node.classList.toggle("offline", offline);
         node.querySelector(".row-host")?.classList.toggle("warn", offline);
+        if (!node.isConnected && item.updated) {
+          const stamp = node.querySelector<HTMLTimeElement>("time[data-updated]");
+          const relative = age(item.updated);
+          if (stamp && stamp.textContent !== relative) stamp.textContent = relative;
+        }
       }
       nodes.push(node);
     };
