@@ -207,6 +207,14 @@ export interface MessagingTodoWorkflowContext {
   readonly host: () => MessagingTodoWorkflowHost;
 }
 
+class TodoOwnerReadUnavailable extends Error {}
+
+type TodoNavigatorSyncOptions = {
+  automatic: boolean;
+  event?: MessagingInboundEvent;
+  finishedReviewPickerId?: string;
+};
+
 export class MessagingTodoWorkflow {
   private readonly renderLock = new PerKeyAsyncLock();
   private readonly stateByBindingId = new Map<string, MessagingTodoNavigatorState>();
@@ -427,7 +435,7 @@ export class MessagingTodoWorkflow {
         state: nextState,
         automatic: false,
       });
-    });
+    }).catch((error: unknown) => this.reportUnavailableTodoRead(binding, event, error));
   }
 
   async retireBindingTodo(
@@ -493,7 +501,15 @@ export class MessagingTodoWorkflow {
       return;
     }
     this.context.host().rememberHumanMessagingSource(binding, event);
+    await this.handleBoundTodoCallback(binding, event, actionId)
+      .catch((error: unknown) => this.reportUnavailableTodoRead(binding, event, error));
+  }
 
+  private async handleBoundTodoCallback(
+    binding: MessagingBindingRecord,
+    event: MessagingInboundCallbackEvent,
+    actionId: string,
+  ): Promise<void> {
     if (await this.hasActiveReviewPicker(binding.id)) return;
 
     if (
@@ -540,7 +556,7 @@ export class MessagingTodoWorkflow {
 
   private async syncBindingNavigator(
     binding: MessagingBindingRecord,
-    options: { automatic: boolean; event?: MessagingInboundEvent },
+    options: TodoNavigatorSyncOptions,
   ): Promise<void> {
     await this.renderLock.run(binding.id, async () => {
       const currentBinding = await this.context.store.getBinding(binding.id);
@@ -552,6 +568,14 @@ export class MessagingTodoWorkflow {
       // The scheduler can publish while create() is still deciding whether
       // admission succeeds. The submitting callback owns the picker then.
       if (options.automatic && this.admittingReviewBindings.has(binding.id)) return;
+      if (options.finishedReviewPickerId) {
+        // A replacement picker can finish rendering while cleanup waits here.
+        const state = this.getNavigatorState(binding.id);
+        if (state.activePendingIntentId && state.activePendingIntentId !== options.finishedReviewPickerId) return;
+        if (state.activePendingIntentId === options.finishedReviewPickerId) {
+          this.stateByBindingId.set(binding.id, { ...state, activePendingIntentId: undefined, activeSubmode: undefined });
+        }
+      }
       await this.flushPendingUnpinsUnlocked(currentBinding, options.event);
       let todos: ThreadTodo[];
       let mergeMethods: ThreadTodoMergeMethodPreferences | undefined;
@@ -1967,15 +1991,7 @@ export class MessagingTodoWorkflow {
     event: MessagingInboundEvent,
     pendingIntentId: string,
   ): Promise<void> {
-    const state = this.getNavigatorState(binding.id);
-    if (state.activePendingIntentId === pendingIntentId) {
-      this.stateByBindingId.set(binding.id, {
-        ...state,
-        activePendingIntentId: undefined,
-        activeSubmode: undefined,
-      });
-    }
-    await this.safeSyncBindingNavigator(binding, { automatic: false, event });
+    await this.safeSyncBindingNavigator(binding, { automatic: false, event, finishedReviewPickerId: pendingIntentId });
   }
 
   private async executeSimpleDispatch(
@@ -2967,7 +2983,7 @@ export class MessagingTodoWorkflow {
 
   private async safeSyncBindingNavigator(
     binding: MessagingBindingRecord,
-    options: { automatic: boolean; event?: MessagingInboundEvent },
+    options: TodoNavigatorSyncOptions,
   ): Promise<void> {
     try {
       await this.syncBindingNavigator(binding, options);
@@ -2997,10 +3013,14 @@ export class MessagingTodoWorkflow {
       status: "open",
       ...(federationTarget?.scope === "remote" ? { federationTarget } : {}),
     });
+    if (response.unavailableInstances?.length || response.busyThreads?.length || response.errors?.length) {
+      throw new TodoOwnerReadUnavailable("The thread owner could not return its to-dos. Try again when it is available.");
+    }
     let todos = response.todos.filter((todo) => todo.status === "open");
     if (this.context.backend.listScheduledThreadActions && todos.some((todo) => todo.action?.type === "start_review")) {
       try {
         const { actions } = await this.context.backend.listScheduledThreadActions({
+          kind: "review",
           backend: binding.backend,
           threadId: binding.threadId,
           federationTarget,
@@ -3140,6 +3160,15 @@ export class MessagingTodoWorkflow {
       binding,
       event,
     );
+  }
+
+  private async reportUnavailableTodoRead(
+    binding: MessagingBindingRecord,
+    event: MessagingInboundEvent,
+    error: unknown,
+  ): Promise<void> {
+    if (!(error instanceof TodoOwnerReadUnavailable)) throw error;
+    await this.deliverTodoActionError(binding, event, error.message);
   }
 
   private async deliverTodoActionError(

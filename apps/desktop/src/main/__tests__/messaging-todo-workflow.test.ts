@@ -533,6 +533,7 @@ describe("messaging todo navigator workflow", () => {
     }));
     await refresh();
     expect(harness.delivered.at(-1)).toMatchObject({ text: expect.stringContaining(next.title) });
+    expect(harness.backend.listScheduledThreadActions).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "review" }));
     await open();
     await start();
     expect(harness.scheduledActions).toHaveLength(1);
@@ -602,6 +603,22 @@ describe("messaging todo navigator workflow", () => {
     expect(harness.scheduledActions).toHaveLength(0);
   });
 
+  it("reports an unavailable owner on Refresh and leaves the pinned card in place", async () => {
+    const todo = makeTodo({ id: "review", action: { type: "start_review" } });
+    const harness = await createTodoHarness({ initialTodos: [todo] });
+    await harness.controller.handleThreadTodosChanged({ backend: "codex", threadId: "thread-1", at: 6000 });
+    const surface = (await harness.store.getBinding(harness.binding.id))?.pinnedTodoSurface;
+    expect(surface).toBeDefined();
+    vi.mocked(harness.backend.listThreadTodos!).mockResolvedValueOnce({
+      todos: [], unavailableInstances: [{ instanceId: "peer", label: "Peer", reason: "disconnected" }],
+    });
+    await harness.controller.handleInboundEvent(makeCallbackEvent({
+      actionId: "todo:refresh", sourceSurface: surface, value: { todoId: todo.id },
+    }));
+    expect(harness.delivered.at(-1)).toMatchObject({ kind: "error", recoverable: true });
+    expect((await harness.store.getBinding(harness.binding.id))?.pinnedTodoSurface).toEqual(surface);
+  });
+
   it("ignores old Refresh controls queued behind review picker delivery", async () => {
     const todo = makeTodo({ id: "review", action: { type: "start_review" } });
     const entered = Promise.withResolvers<void>();
@@ -627,6 +644,51 @@ describe("messaging todo navigator workflow", () => {
     resume.resolve();
     await Promise.all([open, refresh]);
     expect(harness.delivered.at(-1)?.kind).toBe("review");
+  });
+
+  it("keeps a replacement picker when the old Cancel reaches the render lock late", async () => {
+    const todo = makeTodo({ id: "review", action: { type: "start_review" } });
+    const replacementEntered = Promise.withResolvers<void>();
+    const replacementMayFinish = Promise.withResolvers<void>();
+    let pauseReplacement = false;
+    const harness = await createTodoHarness({ initialTodos: [todo], pauseReviewPicker: async () => {
+      if (pauseReplacement) {
+        replacementEntered.resolve();
+        await replacementMayFinish.promise;
+      }
+    } });
+    await harness.controller.handleThreadTodosChanged({ backend: "codex", threadId: "thread-1", at: 6000 });
+    const surface = (await harness.store.getBinding(harness.binding.id))?.todoSurface;
+    const open = () => harness.controller.handleInboundEvent(makeCallbackEvent({
+      actionId: "todo:dispatch:start_review", sourceSurface: surface, value: { todoId: todo.id },
+    }));
+    await open();
+
+    const oldPickerDeleted = Promise.withResolvers<void>();
+    const remove = harness.store.deletePendingIntent.bind(harness.store);
+    vi.spyOn(harness.store, "deletePendingIntent").mockImplementationOnce(async (id) => {
+      await remove(id);
+      oldPickerDeleted.resolve();
+      await replacementEntered.promise;
+    });
+    const cancel = harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "review:cancel", sourceSurface: surface }));
+    await oldPickerDeleted.promise;
+    pauseReplacement = true;
+    const replacement = open();
+    await replacementEntered.promise;
+
+    const cancelQueued = Promise.withResolvers<void>();
+    const { renderLock } = messagingModules(harness.controller).todos as unknown as { renderLock: PerKeyAsyncLock };
+    const run = renderLock.run.bind(renderLock);
+    vi.spyOn(renderLock, "run").mockImplementationOnce((key, operation) => {
+      const queued = run(key, operation);
+      cancelQueued.resolve();
+      return queued;
+    });
+    await cancelQueued.promise;
+    replacementMayFinish.resolve();
+    await Promise.all([cancel, replacement]);
+    expect(harness.delivered.at(-1)).toMatchObject({ kind: "review", targetSurface: surface });
   });
 
   it("rejects a superseded review picker handle even when a newer picker reuses its surface", async () => {

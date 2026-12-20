@@ -349,6 +349,7 @@ export type ListScheduledThreadActionsRequest = {
   backend?: AppServerBackendKind;
   federationTarget?: FederationTarget;
   threadId?: ThreadIdentifier;
+  kind?: ScheduledThreadActionKind;
   includeTerminal?: boolean;
   /** Include retained failed actions alongside all active actions. */
   includeFailed?: boolean;

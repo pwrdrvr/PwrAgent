@@ -695,6 +695,10 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
       where.push("thread_id = ?");
       values.push(request.threadId);
     }
+    if (request.kind) {
+      where.push("kind = ?");
+      values.push(request.kind);
+    }
     if (typeof request.terminalUpdatedAfter === "number") {
       const scope = where.length ? " WHERE " + where.join(" AND ") + " AND " : " WHERE ";
       if (request.backend && request.threadId) {
