@@ -185,6 +185,10 @@ export const SidebarThreadCardHost = forwardRef<
   // so the menu hanging from it never points at nothing. `close` closes it.
   const menuRef = useRef<{ close: () => void } | undefined>(undefined);
   bridgeCardRef.current.isPinned = () => menuRef.current !== undefined;
+  // The same, for the card's ⋮ to show its menu open (and drop its tooltip).
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuOpenRef = useRef(menuOpen);
+  menuOpenRef.current = menuOpen;
   const tooltip = useViewportTooltip({
     className: "pr-status-card thread-info-card sidebar-thread-card",
     placement: "beside",
@@ -252,6 +256,7 @@ export const SidebarThreadCardHost = forwardRef<
     // its menu with it.
     const menu = menuRef.current;
     menuRef.current = undefined;
+    setMenuOpen(false);
     menu?.close();
     window.clearTimeout(swapTimerRef.current);
     swapTimerRef.current = undefined;
@@ -270,11 +275,13 @@ export const SidebarThreadCardHost = forwardRef<
   const openMenu = (actions: SidebarThreadCardActions, button: HTMLElement): void => {
     const held: { close: () => void } = { close: () => undefined };
     menuRef.current = held;
+    setMenuOpen(true);
     held.close = actions.openMenu({
       button,
       onClose: () => {
         if (menuRef.current !== held) return;
         menuRef.current = undefined;
+        setMenuOpen(false);
         // The pointer back in the card keeps it; anywhere else, it goes with its menu.
         if (!getElement()?.matches(":hover")) hide();
       },
@@ -295,6 +302,7 @@ export const SidebarThreadCardHost = forwardRef<
         facts={optionsRef.current.rowFacts(thread)}
         actions={actions}
         onOpenMenu={(button) => openMenu(actions, button)}
+        menuOpen={menuOpenRef.current}
         pointedFact={pointedRef.current.row === row ? pointedRef.current.fact : undefined}
         pointedPulse={pointedRef.current.arrivals % 2 ? "odd" : "even"}
         onDone={hide}
@@ -312,7 +320,7 @@ export const SidebarThreadCardHost = forwardRef<
     if (next) update(next, keep ? { keep } : undefined);
     else hide();
   });
-  useEffect(() => { redraw(); }, [props.options, pointed, shown, visible, redraw]);
+  useEffect(() => { redraw(); }, [props.options, pointed, shown, visible, menuOpen, redraw]);
 
   // The row's card is its description while it is up.
   useEffect(() => {
@@ -680,6 +688,7 @@ function SidebarThreadCardContent(props: {
   pointedPulse?: "odd" | "even";
   onDone: () => void;
   onOpenMenu: (button: HTMLElement) => void;
+  menuOpen: boolean;
 }): ReactElement {
   const { thread, threadKey, contextWindows, actions, onDone } = props;
   const effectiveRules = useEffectiveAutoCompactionRules();
@@ -813,6 +822,7 @@ function SidebarThreadCardContent(props: {
           onLayoutChange={props.onLayoutChange}
           onDone={onDone}
           onOpenMenu={props.onOpenMenu}
+          menuOpen={props.menuOpen}
         />
       )}
     />
@@ -847,6 +857,7 @@ function ThreadCardActions(props: {
   onLayoutChange: (keep?: TooltipKeep) => void;
   onDone: () => void;
   onOpenMenu: (button: HTMLElement) => void;
+  menuOpen: boolean;
 }): ReactElement {
   const { actions, onDone } = props;
   const { open, peerTerminal, settle } = actions;
@@ -937,6 +948,7 @@ function ThreadCardActions(props: {
         ) : null}
         <CardIconButton
           label="More thread actions"
+          menu={{ open: props.menuOpen }}
           onClick={(event) => {
             // As the row's ⋮ does: the click that opens the menu must not
             // reach the window, where a click closes it.
@@ -1077,6 +1089,8 @@ function ThreadCardSettleSplit(props: {
 function CardIconButton(props: {
   label: string;
   pressed?: boolean;
+  /** Opens a menu: while it is open, the button says so and drops its tooltip. */
+  menu?: { open: boolean };
   onClick: (event: ReactMouseEvent<HTMLButtonElement>) => void;
   children: ReactElement;
 }): ReactElement {
@@ -1084,8 +1098,9 @@ function CardIconButton(props: {
     <button
       aria-label={props.label}
       {...(props.pressed === undefined ? {} : { "aria-pressed": props.pressed })}
-      className={`sidebar-thread-card__icon tooltip-target${props.pressed ? " is-on" : ""}`}
-      data-tooltip={props.label}
+      {...(props.menu ? { "aria-haspopup": "menu" as const, "aria-expanded": props.menu.open } : {})}
+      className={`sidebar-thread-card__icon tooltip-target${props.pressed || props.menu?.open ? " is-on" : ""}`}
+      data-tooltip={props.menu?.open ? undefined : props.label}
       tabIndex={-1}
       type="button"
       onClick={props.onClick}

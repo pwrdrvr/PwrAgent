@@ -733,6 +733,10 @@ describe("sidebar thread card", () => {
     const menu = screen.getByRole("menu");
     expect({ left: menu.style.left, top: menu.style.top }).toEqual({ left: "500px", top: "632px" });
     expect(menu).toHaveClass("thread-context-menu--over-card");
+    // Its own ⋮ says the menu is open, and its tooltip no longer covers the card.
+    const kebab = within(shown).getByRole("button", { name: "More thread actions", hidden: true });
+    expect(kebab).toHaveAttribute("aria-expanded", "true");
+    expect(kebab).not.toHaveAttribute("data-tooltip");
     expect(row("a").querySelector(".thread-row__overflow-button")).toHaveAttribute("aria-expanded", "false");
 
     // Leaving the card for its menu, pressing in the menu, or crossing
