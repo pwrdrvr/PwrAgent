@@ -645,6 +645,9 @@ export type AcpBackendAdapterOptions = {
     openCodeModelProviders: OpenCodeModelProviderCatalogState[];
     openCodeSkippedKeys: OpenCodeSkippedVaultKey[];
     excludedProviderIds?: readonly string[];
+    outpostModels?: readonly BackendModelOption[];
+    /** On Outposts, only current non-managed providers may use cached ACP rows unchecked. */
+    unproxiedProviderIds?: readonly string[];
   };
   readAntigravityUsage?: typeof readAntigravityUsage;
   antigravityUsageRoot?: string;
@@ -1352,7 +1355,22 @@ export function buildAcpLaunchpadOptions(
 export function filterOpenCodeLaunchpadOptions(
   launchpadOptions: BackendLaunchpadOptions | undefined,
   excludedProviderIds: readonly string[] | undefined,
+  outpostModels?: readonly BackendModelOption[],
+  unproxiedProviderIds?: readonly string[],
 ): BackendLaunchpadOptions | undefined {
+  if (outpostModels?.length || unproxiedProviderIds) {
+    // ACP can still advertise the previous grant until its next probe.
+    // Keep richer probe metadata only for models the current grant offers.
+    const retained = unproxiedProviderIds && new Set(unproxiedProviderIds);
+    const pending = new Map(outpostModels?.map((model) => [model.id, model]));
+    const models = (launchpadOptions?.models ?? []).filter((model) => {
+      if (pending.delete(model.id)) return true;
+      const id = model.providerId ?? openCodeProviderIdOfModel(model.id);
+      return !retained || !id || retained.has(id);
+    });
+    models.push(...pending.values());
+    launchpadOptions = models.length ? { ...launchpadOptions, models } : undefined;
+  }
   if (!launchpadOptions?.models || !excludedProviderIds?.length) {
     return launchpadOptions;
   }
@@ -2107,6 +2125,8 @@ export class AcpBackendAdapter {
         ? filterOpenCodeLaunchpadOptions(
             withStatus.launchpadOptions,
             openCodeCatalog?.excludedProviderIds,
+            openCodeCatalog?.outpostModels,
+            openCodeCatalog?.unproxiedProviderIds,
           )
         : withStatus.launchpadOptions);
       const launchpadOptions = agent.registryId === "opencode"
@@ -3115,10 +3135,15 @@ export class AcpBackendAdapter {
       agent?.registryId,
     );
     if (agent?.registryId === "opencode") {
-      const excluded = this.options.resolveOpenCodeCatalogSummary?.().excludedProviderIds;
+      const catalog = this.options.resolveOpenCodeCatalogSummary?.();
       return this.withOpenCodeImageSupport(
         backend,
-        this.withCustomModels(backend, filterOpenCodeLaunchpadOptions(options, excluded)),
+        this.withCustomModels(backend, filterOpenCodeLaunchpadOptions(
+          options,
+          catalog?.excludedProviderIds,
+          catalog?.outpostModels,
+          catalog?.unproxiedProviderIds,
+        )),
       );
     }
     return this.withCustomModels(backend, options);

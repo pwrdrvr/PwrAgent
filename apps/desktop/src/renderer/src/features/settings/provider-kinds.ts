@@ -81,6 +81,13 @@ export type ProviderKindEntry = {
   description: string;
 };
 
+export const THIRD_PARTY_MODELS = {
+  label: "Third-party models",
+  description: "OpenAI-compatible endpoints for Codex and OpenCode",
+  name: "Model providers",
+  focus: "model-providers",
+};
+
 export const PROVIDER_KINDS: ReadonlyArray<ProviderKindEntry> = [
   {
     kind: "harness",

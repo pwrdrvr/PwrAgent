@@ -172,6 +172,7 @@ export type ModelSettingsPickerProps = {
     entries: () => ModelSettingsSearchEntry[];
     onPick: (entry: ModelSettingsSearchEntry, picker: ModelSettingsPickContext) => void;
   };
+  onOpenProviderSettings?: (focus?: string) => void;
   footnote?: ReactNode;
   onOpenChange?: (open: boolean) => void;
 };
@@ -599,6 +600,18 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
           <span>{props.reset.label}</span>
           {props.reset.detail ? <span className="model-settings__reset-detail">{props.reset.detail}</span> : null}
         </button>
+      ) : null}
+      {props.onOpenProviderSettings ? (
+        <div className="settings-inline-actions">
+          <button type="button" className="button button--ghost" onClick={() => {
+            close();
+            props.onOpenProviderSettings?.("model-providers/add");
+          }}>Add model provider…</button>
+          <button type="button" className="button button--ghost" onClick={() => {
+            close();
+            props.onOpenProviderSettings?.("model-providers");
+          }}>Manage model providers</button>
+        </div>
       ) : null}
       {props.footnote ? <p className="model-settings__footnote">{props.footnote}</p> : null}
     </div>
