@@ -1,4 +1,5 @@
 import CryptoKit
+import Network
 import Security
 import SwiftUI
 import WebKit
@@ -127,10 +128,30 @@ enum Vault {
 private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
   // Each paired owner has independent Access refresh and socket state.
   private var connections: [String: Access] = [:]
+  private let paths = NWPathMonitor()
+  private var lastPath: NWPath?
   private weak var view: WKWebView?
   private var invitation: String?
   private var ready = false
   private var page: URL { Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web")! }
+
+  override init() {
+    super.init()
+    // A satisfied path can still be a handoff between Wi-Fi and cellular.
+    // Pass a hint only. The authenticated viewer tests the actual socket.
+    paths.pathUpdateHandler = { [weak self] path in
+      Task { @MainActor [weak self] in
+        guard let self else { return }
+        let previous = self.lastPath
+        self.lastPath = path
+        guard let previous, previous != path, path.status == .satisfied else { return }
+        self.view?.evaluateJavaScript("window.dispatchEvent(new Event('pwragent-network-change'))")
+      }
+    }
+    paths.start(queue: .main)
+  }
+
+  deinit { paths.cancel() }
 
   func makeView() -> WKWebView {
     let configuration = WKWebViewConfiguration()

@@ -39,9 +39,9 @@ export class DashboardState {
 
   // A reconnect attempt is not evidence of continued access. Only an
   // authorized replacement page starts a new lifetime.
-  detach(host: Computer) {
+  detach(host: Computer, at = Date.now()) {
     const range = this.ranges.get(host);
-    if (range?.depth) range.expires ??= Date.now() + 90000;
+    if (range?.depth) range.expires = Math.min(range.expires ?? Infinity, at + 90000);
     return range?.expires;
   }
 

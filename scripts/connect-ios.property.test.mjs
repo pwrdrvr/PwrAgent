@@ -405,7 +405,7 @@ it("property (Fix 5): browsing a project or searching and clearing restores the 
 
 // Fix 6 (P1): No manual paging/retry controls; automatic paging continues during
 // filters; transient load failures retry automatically with backoff.
-it("property (Fix 6): removes manual paging/recheck controls, pages automatically during filters, and retries transient failures with backoff", async () => {
+it("property (Fix 6): keeps recheck in Filters, pages automatically and retries transient failures with backoff", async () => {
   await fc.assert(fc.asyncProperty(
     fc.constantFrom("project", "search"),
     fc.integer({ min: 1, max: 3 }),
@@ -426,8 +426,9 @@ it("property (Fix 6): removes manual paging/recheck controls, pages automaticall
         },
       });
 
-      // No manual paging or manual recheck buttons anywhere.
-      expect(document.getElementById("recheck")).toBeNull();
+      // Recovery stays automatic. A deliberate recheck belongs in the sheet.
+      expect(document.querySelectorAll("#filter-sheet #recheck")).toHaveLength(1);
+      expect(main.querySelector("#recheck")).toBeNull();
       expect([...document.querySelectorAll("button")].some(b =>
         /More threads|Check for updates/.test(b.textContent ?? ""))).toBe(false);
 
