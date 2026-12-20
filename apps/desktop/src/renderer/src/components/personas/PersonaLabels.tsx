@@ -27,3 +27,7 @@ export function runsAs(directory: PersonaDirectory, role: AssignedAgent) {
   const model = backend?.launchpadOptions?.models?.find((item) => item.id === role.defaultModel);
   return [backend?.label ?? role.defaultBackend, model?.label ?? role.defaultModel, role.defaultReasoningEffort].join(" · ");
 }
+
+export function PersonaWarning({ children }: { children: React.ReactNode }) {
+  return <div className="persona-warning-row">{children}</div>;
+}

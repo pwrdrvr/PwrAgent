@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { TaskThread } from "@pwragent/shared/assigned-agents";
 import type { FactorySetupGrant, SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
 import { SELF_APPROVAL_WARNING, useSetupProposals } from "../../lib/useSetupProposals";
+import { PersonaWarning } from "./PersonaLabels";
 import "./personas.css";
 
 export type PanelProps = {
@@ -90,8 +91,8 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
         </span>
       </header>
       <footer className="persona-actions">
-        {status === "failed" && <div className="persona-warn">Couldn't apply: {failureMessage}</div>}
-        {proposal.selfApprovalRefused && (pending || status === "stale") && <div className="persona-warn">{SELF_APPROVAL_WARNING}</div>}
+        {status === "failed" && <PersonaWarning>Couldn't apply: {failureMessage}</PersonaWarning>}
+        {proposal.selfApprovalRefused && (pending || status === "stale") && <PersonaWarning>{SELF_APPROVAL_WARNING}</PersonaWarning>}
         {decide && <div className="persona-row">
           {(status === "stale" || status === "expired") &&
             <button className="button button--primary" disabled={busy}
@@ -118,7 +119,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
       <div className="persona-body">
         {status === "denied" && !proposal.dismissedFrom && !readback.length && <div>No changes made.</div>}
         {status === "stale" && <div>Settings changed since this was proposed.</div>}
-        {proposal.deliveryFailed && <div className="persona-warn">Couldn't post this result to the origin thread.</div>}
+        {proposal.deliveryFailed && <PersonaWarning>Couldn't post this result to the origin thread.</PersonaWarning>}
         <div>Who applies it · {agent ? agent.name + " · Existing Agent"
           : status === "failed" || proposal.dismissedFrom || status === "applying" ? "New Setup Agent"
           : status === "denied" || status === "expired" ? "New Setup Agent (not created)"

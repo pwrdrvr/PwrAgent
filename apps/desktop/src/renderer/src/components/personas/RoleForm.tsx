@@ -131,7 +131,7 @@ export function RoleForm({ draft, directory, projects, busy, save, cancel }: {
         <Select aria-label="Effort" value={effort} placeholder={effort || "Default"}
           options={efforts.map((value) => ({ value, label: value }))} onChange={(value) => set("effort", value)} />
         <div className="persona-row"><span>Owner tools</span><span className="chip">No owner tools</span></div>
-        <div>Saved as an empty allowlist. Tools are added outside this form.</div>
+        {!duplicate && <div>Saved as an empty allowlist. Tools are added outside this form.</div>}
         {duplicate && <div>The tool allowlist isn’t copied. The copy starts with no owner tools.</div>}
       </>}
       <div className="persona-row">

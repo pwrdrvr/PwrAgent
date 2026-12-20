@@ -1,3 +1,4 @@
+import { ResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { expect, it, vi } from "vitest";
@@ -73,7 +74,10 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     const { threadId } = await registry.startThread({ backend, cwd: nonRepositoryCwd });
     const identity = { backend, threadId } as const;
     const { turnId } = await registry.startTurn({ ...identity, input: [
-      { type: "text", text: "Configure PwrAgnt on this machine once. Use PR Late. Observe merge only." },
+      { type: "text", text: "Configure PwrAgnt on this machine once. On finished local branches with signed commits, "
+        + "run model-based-bug-hunt, ge-deterministic-simulation-testing and ge-scaling-audit, fix, independently "
+        + "review with auto-fix, rebase if needed, verify before opening a single ready PR. Handle CI flakes/regressions "
+        + "and conflicts, route cheap classifications to Jev, keep merge observation-only unless explicitly approved." },
     ] });
     await registry.publishLocalEvent({
       backend, notification: { method: "turn/started", params: { threadId, turnId, turn: { id: turnId } } },
@@ -84,6 +88,14 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     }));
     const call = (name: string, args = {}) => client.callTool({ name, arguments: args, _meta: { threadId } });
     expect(await registry.getThreadAgentMetadata(identity)).toBeUndefined();
+    const tools = (await client.listTools()).tools.map(tool => tool.name).filter(name => name.startsWith("setup_"));
+    expect(tools).toEqual(["setup_discover", "setup_request", "setup_status"]);
+    const uri = "skill://setup/SKILL.md";
+    const manifests = await client.request({ method: "skills/list" }, ResultSchema);
+    expect(manifests.skills).toContainEqual(expect.objectContaining({ uri }));
+    expect((await client.listResources()).resources).toContainEqual(expect.objectContaining({ uri }));
+    const skill = (await client.readResource({ uri })).contents[0];
+    for (const name of tools) expect(skill).toMatchObject({ text: expect.stringContaining(name) });
     expect((await call("setup_discover")).structuredContent).toMatchObject({ agent: null, plan: { projectKey } });
     const request = await call("setup_request", { projectKey });
     const [pending] = await operator.list();

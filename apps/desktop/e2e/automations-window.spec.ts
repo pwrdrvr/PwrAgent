@@ -26,6 +26,7 @@ test("Automations keeps one independent window, selection and normal bounds", as
     await nav.getByRole("button", { name: "Workflows" }).click();
     const workflows = page.getByRole("region", { name: "Workflow browser" });
     await expect(workflows).toBeVisible();
+    await page.mouse.move(10, 10);
     if (capture) await page.screenshot({ path: path.join(capture, "workflows.png") });
     await page.keyboard.press("Escape");
     await expect(workflows).toBeVisible();
@@ -56,6 +57,7 @@ test("Automations keeps one independent window, selection and normal bounds", as
     const reopened = await open();
     await expect(reopened.getByRole("navigation", { name: "Automation navigation" })).toBeVisible();
     expect(await size()).toEqual(before);
+    if (capture) await reopened.screenshot({ path: path.join(capture, "reopened.png") });
   } finally {
     await app.close();
   }

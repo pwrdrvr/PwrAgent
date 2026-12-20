@@ -240,3 +240,17 @@ it("shows the basename for a Windows directory while retaining the full scope to
   render(<SetupProposalCard proposal={{ ...proposal, plan: { ...proposal.plan, projectKey: "directory:" + path } }} busy={false} />);
   expect(screen.getByText("Editor").getAttribute("data-tooltip")).toContain(path);
 });
+
+it("allows a failed result to be dismissed without asserting that nothing changed", () => {
+  const decide = vi.fn();
+  const failed = { ...proposal, status: "failed" as const, reason: "Unable to verify setup." };
+  const view = render(<SetupProposalCard proposal={failed} busy={false} decide={decide} />);
+  expect(screen.getAllByRole("button").map(el => el.textContent)).toEqual(["Retry", "Deny"]);
+  expect(screen.getByText("Retry")).toHaveClass("button--primary");
+  expect(screen.getByText("Couldn't apply: Unable to verify setup.")).toBeVisible();
+  fireEvent.click(screen.getByText("Deny"));
+  expect(decide).toHaveBeenCalledWith({ id: failed.id, version: failed.version, action: "deny" });
+  view.rerender(<SetupProposalCard proposal={{ ...failed, status: "denied", dismissedFrom: "failed" }}
+    busy={false} decide={decide} />);
+  expect(screen.queryByText("No changes made.")).toBeNull();
+});

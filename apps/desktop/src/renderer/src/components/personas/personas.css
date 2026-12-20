@@ -75,6 +75,10 @@
   gap: 4px;
 }
 
+.persona-form .settings-nav__group-label {
+  margin-inline: 0;
+}
+
 .persona-form input, .persona-form textarea {
   min-width: 0;
   padding: 8px;
@@ -132,10 +136,14 @@
 .persona-actions {
   order: 1;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
 }
 
-.persona-actions input {
+.persona-card.transcript-request .persona-row,
+.persona-actions input,
+.persona-actions .button {
+  box-sizing: border-box;
   min-width: 0;
   max-width: 100%;
 }
@@ -189,8 +197,8 @@
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   }
 
-  .persona-diff.persona-head {
-    display: none;
+  .persona-diff.persona-head span:first-child {
+    grid-column: 1 / -1;
   }
 
   .persona-diff label {
@@ -223,7 +231,7 @@
   }
 }
 
-.persona-card.transcript-request .persona-warn {
+.persona-warning-row {
   padding: 8px 10px;
   border: none;
   border-radius: 6px;

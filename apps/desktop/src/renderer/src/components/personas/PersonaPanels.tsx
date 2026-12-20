@@ -7,7 +7,7 @@ import { AgentThreadChip } from "../../features/navigation/AgentThreadChip";
 import { TerminalIcon } from "../../icons";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { indexDirectory, workerKey } from "./directory";
-import { ProjectLabel, projectIndex, runsAs, type ProjectIndex } from "./PersonaLabels";
+import { PersonaWarning, ProjectLabel, projectIndex, runsAs, type ProjectIndex } from "./PersonaLabels";
 import { RoleForm, type RoleDraft } from "./RoleForm";
 import type { PanelProps } from "./SetupProposalCard";
 import { usePersonaDirectory } from "./usePersonaDirectory";
@@ -58,7 +58,8 @@ function Worker({ worker, projects, role, onOpenThread, onBack }: PanelProps & {
       {worker.projectKey && <> · <ProjectLabel projects={projects} projectKey={worker.projectKey} detail /></>}
     </div>
     <EffectiveGrants grants={worker.grants} />
-    {worker.blockedReason && <div className={unavailable ? "persona-unavailable" : "persona-warn"}>{worker.blockedReason}</div>}
+    {worker.blockedReason && (unavailable ? <div className="persona-unavailable">{worker.blockedReason}</div>
+      : <PersonaWarning>{worker.blockedReason}</PersonaWarning>)}
     {!unavailable && <button className="button button--secondary"
       onClick={() => onOpenThread(worker.backend, worker.threadId)}>Open thread</button>}
   </div>;
@@ -180,7 +181,7 @@ export function AgentsPanel({ onOpenThread }: PanelProps) {
     {error && <div role="alert">{error} <button className="button button--secondary" onClick={refresh}>Reload</button></div>}
     {directory && index && projects ? <div className="persona-directory" data-detail={Boolean(role || agent || draft)}>
       <div className="persona-list">
-        <div className="persona-row"><strong className="settings-nav__group-label">Roles · {directory.machine}</strong>
+        <div className="persona-row"><strong className="settings-nav__group-label">Roles {directory.machine}</strong>
           {editable && <button className="button button--primary" disabled={busy || Boolean(draft)}
             onClick={() => {
               setSelected(undefined);
