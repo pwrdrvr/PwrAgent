@@ -6,7 +6,11 @@ import { factoryWorkerGrants } from "../factory/factory-worker-grants";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
-import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
+import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
+import { MockBackendClient } from "./helpers/backend-registry-fixture";
+import { createTempStateDb, openInMemoryStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 const definition: AgentDefinition = {
   name: "Chief of Staff", slug: "chief", description: "", mode: "singleton", scope: "profile",
@@ -62,5 +66,35 @@ it("rejects forged tool access, discards caller bindings and preserves stale pee
     db.close();
     vi.unstubAllEnvs();
     removeTempStateDbDir(tempDir);
+  }
+});
+
+it("applies the current role limit to an existing worker on every tool call", async () => {
+  const db = openInMemoryStateDb();
+  const roles = new AssignedAgentStore(db, () => true);
+  const registry = createDesktopBackendRegistry({
+    codexClient: new MockBackendClient({ threads: [] }),
+    overlayStore: new SqliteOverlayStore(db), threadTitleGenerationService: null,
+  });
+  registry.assignedAgents = new DesktopAssignedAgents(registry, roles);
+  try {
+    const tool = "get_current_turn_input_source";
+    const role = roles.upsert({ ...definition, toolAllowlist: [tool] });
+    roles.bind(role, worker);
+    roles.restrict(worker, [tool]);
+    roles.start({
+      child: { ...worker, turnId: "turn" }, parent: { ...worker, threadId: "parent" },
+      roleId: role.id, agentMode: role.mode, title: role.name, status: "completed", startedAt: 1,
+    });
+    const authorize = () => registry["authorizeAgentToolMcpCall"]({ ...worker, tool, turnId: "turn" });
+    expect(await authorize()).toBeNull();
+    roles.changeRole({ ...role, paused: true }, role);
+    expect(await authorize()).toBe("Tool outside assigned role");
+    const paused = roles.get(role.slug)!;
+    roles.changeRole({ ...paused, paused: false, toolAllowlist: [] }, paused);
+    expect(await authorize()).toBe("Tool outside assigned role");
+  } finally {
+    await registry.close();
+    db.close();
   }
 });

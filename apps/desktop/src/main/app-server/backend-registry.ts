@@ -1738,12 +1738,19 @@ export class DesktopBackendRegistry {
     // Keep navigation projections synchronous. Rebuild on proposal transitions,
     // never once per thread, turn or incoming text fragment.
     let generation = 0;
+    let expiration: ReturnType<typeof setTimeout> | undefined;
     const refresh = () => {
       const revision = ++generation;
       void service.list().then(rows => {
         if (revision !== generation) return;
-        const next = new Set(rows.filter(p => p.status === "pending" || p.status === "blocked")
-          .map(p => buildThreadIdentityKey(p.origin.backend, p.origin.threadId)));
+        const pending = rows.filter(p => p.status === "pending" || p.status === "blocked");
+        const next = new Set(pending.map(p => buildThreadIdentityKey(p.origin.backend, p.origin.threadId)));
+        clearTimeout(expiration);
+        if (pending.length) {
+          const first = pending.reduce((time, item) => Math.min(time, item.expiresAt), Infinity);
+          expiration = setTimeout(refresh, Math.max(1, first - Date.now()));
+          expiration.unref();
+        }
         const previous = this.setupApprovalKeys;
         this.setupApprovalKeys = next;
         for (const key of new Set([...previous, ...next])) {
@@ -1760,7 +1767,7 @@ export class DesktopBackendRegistry {
       }).catch(error => backendRegistryLog.warn("Setup approval projection failed", { error: String(error) }));
     };
     const unsubscribe = service.subscribe(refresh);
-    this.stopSetupObservation = () => { generation++; unsubscribe(); };
+    this.stopSetupObservation = () => { generation++; clearTimeout(expiration); unsubscribe(); };
     refresh();
   }
   workflowHandler?: WorkflowHandler;
@@ -26478,7 +26485,7 @@ export class DesktopBackendRegistry {
   ): Promise<unknown> {
     if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
     if (request.method === "item/tool/call") {
-      const allowed = this.assignedAgents?.store.tools({ backend, threadId: request.params.threadId });
+      const allowed = this.assignedAgents?.store.tools({ backend, threadId: request.params.threadId }, { liveAssignment: true });
       if (allowed && (typeof request.params.tool !== "string" || !allowed.includes(request.params.tool)
         || (request.params.namespace != null && request.params.namespace !== "pwragent"))) {
         return toDynamicToolResponse({ ok: false, code: "forbidden", message: "Tool outside assigned role" });
@@ -27464,7 +27471,7 @@ export class DesktopBackendRegistry {
     if (this.isFactoryBuilderCall(actor.backend, actor) || !this.isLiveDynamicToolCall(actor.backend, actor)) {
       throw new ScriptToolError("CAPABILITY_DENIED");
     }
-    const grants = this.assignedAgents?.store.tools(actor);
+    const grants = this.assignedAgents?.store.tools(actor, { liveAssignment: true });
     const role = grants && new Set(grants);
     const service = this.messagingAgentToolService;
     const origin = await this.readCausalMessagingContext(actor);
@@ -27528,7 +27535,7 @@ export class DesktopBackendRegistry {
     arguments?: unknown;
   }): Promise<string | null> {
     if (this.isFactoryBuilderCall(params.backend, params)) return "Factory builders cannot call owner tools";
-    const allowed = this.assignedAgents?.store.tools(params);
+    const allowed = this.assignedAgents?.store.tools(params, { liveAssignment: true });
     if (allowed && !allowed.includes(params.tool)) return "Tool outside assigned role";
     const refusal = localAgentToolRefusal(params.tool);
     if (refusal) return refusal;
