@@ -57,7 +57,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
   const opened = [], failures = new Map();
   const hosts = multiple ? [host, { ...host, label: "Office", key: "B".repeat(43), id: officeId }] : [host];
   hosts.push(...extra.map(entry => ({ ...host, ...entry })));
-  const reads = [], calls = [];
+  const reads = [], calls = [], probe = vi.fn();
   const changes = new Map();
   let active, downgrade;
   let opens = 0;
@@ -92,7 +92,9 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       grantReduced(scopes, offline);
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
-    return active = { followText(_page, apply) { append = apply; }, navigation, offers, dashboard: !!followDashboard, followDashboard, closeDashboard() {},
+    return active = {
+      followText(_page, apply) { append = apply; },
+      navigation, offers, checkLiveness: probe, dashboard: !!followDashboard, followDashboard, closeDashboard() {},
       openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
       const exact = method === "collection.read" && args.get(2).get(1) === "exact";
       const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
@@ -136,7 +138,14 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
   const detailStatus = document.getElementById("detail-status");
   const detailTitle = document.getElementById("detail-title");
   await tick();
-  return { main, detail, detailStatus, detailTitle, tick, reads, calls, append: (...args) => append(...args), opened, downgrade: scopes => downgrade(scopes), disconnect: (id, error) => { for (const fn of [...(failures.get(id) ?? [])]) fn(error); }, invalidate: (id = ownerId) => { for (const fn of [...(changes.get(id) ?? [])]) fn(); }, opens: () => opens };
+  return {
+    main, detail, detailStatus, detailTitle, tick, reads, calls, opened, probe,
+    append: (...args) => append(...args),
+    downgrade: scopes => downgrade(scopes),
+    disconnect: (id, error) => { for (const fn of [...(failures.get(id) ?? [])]) fn(error); },
+    invalidate: (id = ownerId) => { for (const fn of [...(changes.get(id) ?? [])]) fn(); },
+    opens: () => opens,
+  };
 }
 
 function pageMore(main) {
@@ -1044,6 +1053,251 @@ function dashboardFixture() {
   return { follow, row, snapshot, change, more };
 }
 
+function pathRestored() {
+  window.dispatchEvent(new window.Event("online"));
+  window.dispatchEvent(new window.Event("pwragent-network-change"));
+}
+
+it.each(["before", "during"])("admits one sibling retry for a disconnect %s interactive sign-in", async when => {
+  const { main, detail, tick, opened, disconnect } = await phone({ multiple: true });
+  const bridge = window.webkit.messageHandlers.phone.postMessage;
+  const original = bridge.getMockImplementation();
+  const signing = Promise.withResolvers();
+  bridge.mockImplementation(request => {
+    if (request.action !== "open") return original(request);
+    if (request.interactive === "yes") return signing.promise;
+    return Promise.resolve("sign-in");
+  });
+  main.querySelector("button.thread").click();
+  await tick();
+  const signIn = [...detail.querySelectorAll("button")].find(button => button.textContent === "Sign in");
+  signIn.click();
+  await tick();
+  const interactive = bridge.mock.calls.find(([request]) => request.interactive === "yes")[0];
+  const sibling = interactive.slot === ownerId ? officeId : ownerId;
+  bridge.mockImplementation(original);
+  if (when === "before") disconnect(sibling);
+  visibility(true);
+  if (when === "during") disconnect(sibling);
+  await tick(2000);
+  expect(opened).toHaveLength(2);
+  signing.resolve("ready");
+  await tick();
+  visibility(false);
+  await tick();
+  expect(opened.slice(2)).toEqual([sibling]);
+  await tick(2000);
+  expect(opened).toHaveLength(3);
+});
+
+it("probes the final handoff after a successful early probe, coalescing a burst", async () => {
+  const { probe, tick } = await phone();
+  window.dispatchEvent(new window.Event("online"));
+  expect(probe).toHaveBeenCalledOnce();
+  await tick(300);
+  for (let i = 0; i < 20; i++) window.dispatchEvent(new window.Event("pwragent-network-change"));
+  await tick(200);
+  expect(probe).toHaveBeenCalledTimes(2);
+  await tick(1000);
+  expect(probe).toHaveBeenCalledTimes(2);
+  pathRestored();
+  visibility(true);
+  await tick(500);
+  expect(probe).toHaveBeenCalledTimes(3);
+});
+
+it("checks one live gateway after a short return and a burst of path changes without remounting", async () => {
+  const { follow, row, snapshot } = dashboardFixture();
+  const { main, tick, opened, probe, calls } = await phone({
+    followDashboard: follow, page: () => snapshot(0, [row("a", "Work", 1)]),
+  });
+  const node = main.querySelector(".thread");
+  visibility(true);
+  pathRestored();
+  await tick(4999);
+  expect(probe).not.toHaveBeenCalled();
+  visibility(false);
+  pathRestored();
+  pathRestored();
+  await tick();
+  expect(opened).toEqual([ownerId]);
+  expect(probe).toHaveBeenCalledTimes(1);
+  expect(main.querySelector(".thread")).toBe(node);
+  expect(follow).toHaveBeenCalledOnce();
+  expect(calls).toHaveLength(1);
+});
+
+it("stops background retry on loss during a brief return and resumes the applied cursor once", async () => {
+  const { follow, row, snapshot } = dashboardFixture();
+  const { tick, opened, disconnect, calls } = await phone({
+    followDashboard: follow, page: () => snapshot(0, [row("a", "Work", 1)]),
+  });
+  visibility(true);
+  disconnect(ownerId);
+  await tick(3000);
+  pathRestored();
+  expect(opened).toEqual([ownerId]);
+  visibility(false);
+  pathRestored();
+  await tick(3000);
+  expect(opened).toEqual([ownerId, ownerId]);
+  expect(follow.mock.calls[1][0]).toEqual(tuple(9n, 0n));
+  expect(calls).toHaveLength(1);
+});
+
+it("wakes a disconnected dashboard immediately, coalesces retries and leaves refused owners alone", async () => {
+  const { tick, opened, disconnect, probe } = await phone({ multiple: true });
+  disconnect(officeId);
+  disconnect(ownerId, new ReadError(WireErrorCode.ERR_PEER_REVOKED));
+  pathRestored();
+  pathRestored();
+  await tick();
+  expect(opened).toEqual([ownerId, officeId, officeId]);
+  await tick(30000);
+  expect(opened).toHaveLength(3);
+  expect(probe).not.toHaveBeenCalled();
+});
+
+it("backs off flapping connections until the dashboard has stayed live for ten seconds", async () => {
+  const { tick, disconnect, opens } = await phone();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  const delays = [750, 1500, 3000, 6000, 12000, 22500, 22500];
+  for (const [index, delay] of delays.entries()) {
+    disconnect(ownerId);
+    await tick(delay - 1);
+    expect(opens()).toBe(index + 1);
+    await tick(1);
+    expect(opens()).toBe(index + 2);
+  }
+  await tick(10000);
+  disconnect(ownerId);
+  await tick(750);
+  expect(opens()).toBe(delays.length + 2);
+});
+
+it("permits one prompt reconnect after a silent handoff without clearing accumulated backoff", async () => {
+  const { disconnect, tick, opens, probe } = await phone();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  for (const delay of [750, 1500, 3000, 6000]) {
+    disconnect(ownerId);
+    await tick(delay);
+  }
+  expect(opens()).toBe(5);
+  pathRestored();
+  expect(probe).toHaveBeenCalledOnce();
+  await tick(3000);
+  disconnect(ownerId);
+  await tick(1);
+  expect(opens()).toBe(6);
+  disconnect(ownerId);
+  await tick(9999);
+  expect(opens()).toBe(6);
+});
+
+function openRecheck() {
+  const options = document.getElementById("options");
+  expect(options.closest("[hidden], [inert]")).toBeNull();
+  options.click();
+  const sheet = document.getElementById("filter-sheet");
+  expect(sheet.open).toBe(true);
+  const button = [...sheet.querySelectorAll("button")].find(item => item.textContent === "Recheck dashboard");
+  expect(button).toBeDefined();
+  expect(button.closest("[hidden], [inert]")).toBeNull();
+  return button;
+}
+
+it("shares one visible Filters recheck until the gateway range is applied or aborted", async () => {
+  const { follow, row, snapshot } = dashboardFixture();
+  const { tick, calls, main } = await phone({ followDashboard: follow, page: () => snapshot(0, [row("a", "Work", 1)]) });
+  const check = openRecheck();
+  follow.mockImplementation(() => {});
+  check.click();
+  expect(check.disabled).toBe(true);
+  check.click();
+  await tick();
+  expect(check.disabled).toBe(true);
+  expect(calls).toHaveLength(2);
+  follow.mock.calls.at(-1)[1].ready();
+  await tick();
+  expect(check.disabled).toBe(false);
+  check.click();
+  document.getElementById("close-filters").click();
+  main.querySelector(".thread").click();
+  await tick();
+  expect(check.disabled).toBe(true);
+  visibility(true);
+  await tick();
+  expect(check.disabled).toBe(false);
+});
+
+it("reports one pending transition and settles only after every participating route", async () => {
+  await phone();
+  const { DashboardRecheck } = await import("../apps/ios/connection-supervisor");
+  const lifetime = new AbortController();
+  const connected = { state: "Live", load: vi.fn() };
+  const offline = { state: "Offline", reconnect: vi.fn() };
+  const denied = { state: "Access removed" };
+  const action = new DashboardRecheck(lifetime.signal, [connected, offline, denied]);
+  const transitions = [];
+  const unsubscribe = action.subscribe(value => transitions.push(value));
+  const first = action.run();
+  expect(action.run()).toBe(first);
+  expect(connected.load).toHaveBeenCalledOnce();
+  expect(offline.reconnect).toHaveBeenCalledOnce();
+  action.settle(offline);
+  action.settle(offline);
+  expect(action.pending).toBe(true);
+  action.settle(connected);
+  await first;
+  expect(action.pending).toBe(false);
+  expect(transitions).toEqual([false, true, false]);
+  unsubscribe();
+  const second = action.run();
+  lifetime.abort();
+  await second;
+  expect(transitions).toHaveLength(3);
+  expect(action.pending).toBe(false);
+});
+
+it("allows an explicit recheck after a private reconnect failed during catch-up", async () => {
+  const page = vi.fn(result => result);
+  const { tick, disconnect } = await phone({ page });
+  page.mockRejectedValueOnce(new Error("page unavailable"));
+  disconnect(ownerId);
+  await tick(1000); // After redial, before the automatic page retry.
+  expect(page).toHaveBeenCalledTimes(2);
+  const check = openRecheck();
+  check.click();
+  await tick();
+  expect(page).toHaveBeenCalledTimes(3);
+  expect(check.disabled).toBe(false);
+  await tick(1000);
+  expect(page).toHaveBeenCalledTimes(3);
+});
+
+it("keeps retry admission within the four dashboard dial slots across a simultaneous wake", async () => {
+  const extra = Array.from({ length: 16 }, (_, i) => ({
+    id: computerId(i + 2), label: "Host " + i, key: "B".repeat(43),
+  }));
+  let stall = false;
+  const release = Promise.withResolvers();
+  const { tick, opened, disconnect } = await phone({ extra, width: 1, page: async result => {
+    if (stall) await release.promise;
+    return result;
+  } });
+  stall = true;
+  const initial = opened.slice();
+  expect(initial).toHaveLength(17);
+  for (const id of initial) disconnect(id);
+  pathRestored();
+  await tick(3000);
+  expect(opened).toHaveLength(21);
+  release.resolve();
+  await tick();
+  expect(opened).toHaveLength(34);
+  expect(new Set(opened.slice(17))).toEqual(new Set(initial));
+});
+
 it.each([true, false])("purges a refused view before rechecking gateway access once (allowed=%s)", async allowed => {
   const { follow, row, snapshot } = dashboardFixture();
   const replacement = Promise.withResolvers();
@@ -1241,6 +1495,7 @@ it("ignores a detached dashboard callback and purges late refusals on the curren
   const { main, tick } = await phone({ page, followDashboard: follow });
   expect(follow).toHaveBeenCalledOnce();
   visibility(true);
+  await tick(5000); // A shorter absence keeps the same live feed.
   visibility(false);
   await tick();
   expect(follow).toHaveBeenCalledTimes(2);
@@ -1810,7 +2065,7 @@ it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_AUTH_FAILED, WireErro
     expect(opens()).toBe(2);
   });
 
-it("reconnects a dropped owner once on header refresh and retains the selected filter", async () => {
+it("reconnects a dropped owner immediately from Filters and retains the selected filter", async () => {
   const { main, tick, disconnect, opens } = await phone({ multiple: true });
   const select = document.querySelector("#filters select");
   select.value = officeId;
@@ -1818,7 +2073,9 @@ it("reconnects a dropped owner once on header refresh and retains the selected f
   disconnect(officeId);
   expect(document.getElementById("status").textContent).toContain("Office offline");
   expect(main.querySelectorAll(".thread")).toHaveLength(1);
-  document.getElementById("refresh").click();
+  openRecheck().click();
+  await tick();
+  expect(opens()).toBe(3);
   await tick(5000);
   expect(document.querySelector("#filters select")).toBe(select);
   expect(select.value).toBe(officeId);

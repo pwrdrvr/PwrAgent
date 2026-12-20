@@ -221,6 +221,31 @@ it("keeps the phone session usable after the real owner deadline aborts a read",
   }
 });
 
+it.each([true, false])("shares one encrypted wake probe and bounds silent handoff recovery (alive=%s)", async alive => {
+  const { send, opening, take, closed, rx, sent, disconnected } = await handshake();
+  send(message(1, 11, 2, 7));
+  const viewer = await opening;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  try {
+    const timestamp = Math.floor(performance.now());
+    for (let i = 0; i < 20; i++) viewer.checkLiveness();
+    expect(rx.receive(await take())).toEqual(message(1, 3, timestamp));
+    if (alive) {
+      send(message(1, 4, timestamp));
+      // The response to a later server ping fences processing of our pong.
+      send(message(1, 3, 90));
+      expect(rx.receive(await take())).toEqual(message(1, 4, 90));
+    }
+    vi.advanceTimersByTime(3000);
+    expect(closed).toHaveBeenCalledTimes(alive ? 0 : 1);
+    expect(disconnected).toHaveBeenCalledTimes(alive ? 0 : 1);
+    expect(sent).toHaveLength(0);
+  } finally {
+    viewer.close();
+    vi.useRealTimers();
+  }
+});
+
 it.each(["alive", "silent", WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_AUTH_FAILED, WireErrorCode.ERR_PEER_REVOKED])("shares a probe after concurrent phone read deadlines (%s)", async state => {
   const { send, opening, take, closed, rx, sent, disconnected } = await handshake();
   send(message(1, 11, 2, 7));

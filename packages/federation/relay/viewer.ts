@@ -317,7 +317,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   const channels = new Map<number, { close(): void; receive: ReturnType<typeof assemble> }>();
   const pending = new Map<number, (reply?: Fields, error?: Error) => void>();
   const expired = new Set<number>();
-  let probe: { timestamp: number; timeout: ReturnType<typeof setTimeout> } | undefined;
+  let probe: { timestamp: number; deadline: number; timeout: ReturnType<typeof setTimeout> } | undefined;
   const ready = Promise.withResolvers<void>();
   const timer = setTimeout(close, 15000);
   function close() { stop(); }
@@ -372,6 +372,25 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       await write(keys.tx, bytes);
       outbound--;
     }).catch(close);
+  }
+
+  // Wakeups and timed-out reads share one encrypted challenge. A path
+  // hint is never evidence of authorization or a replacement for replay.
+  function checkLiveness(timeout = 3000) {
+    if (stopped) return;
+    const timestamp = Math.floor(performance.now());
+    const deadline = timestamp + timeout;
+    if (probe) {
+      if (deadline < probe.deadline) {
+        clearTimeout(probe.timeout);
+        probe.deadline = deadline;
+        probe.timeout = setTimeout(close, timeout);
+      }
+      return;
+    }
+    probe = { timestamp, deadline, timeout: setTimeout(close, timeout) };
+    try { send(1, Pwf3FrameType.Control.PING, 0, tuple(probe.timestamp)); }
+    catch { close(); }
   }
 
   async function receive(bytes: Uint8Array<ArrayBuffer>) {
@@ -565,6 +584,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   await ready.promise;
   return {
     close,
+    checkLiveness: () => checkLiveness(),
     get navigation() { return keys?.navigation; },
     get offers() { return offers; },
     get forwarding() { return !!keys?.routes; },
@@ -678,10 +698,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           expired.add(id);
           try {
             send(2, Pwf3FrameType.InteractiveRpc.RPC_CANCEL, id, tuple(WireErrorCode.ERR_CANCELLED));
-            if (!probe) {
-              probe = { timestamp: Math.floor(performance.now()), timeout: setTimeout(close, 20000) };
-              send(1, Pwf3FrameType.Control.PING, 0, tuple(probe.timestamp));
-            }
+            checkLiveness(20000);
           } catch { close(); }
         }, deadline + 5000) : setTimeout(close, deadline);
         pending.set(id, (reply, error) => {

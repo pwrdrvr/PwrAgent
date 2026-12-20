@@ -40,7 +40,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   const capture = (name: string) => {
     // simctl is synchronous. A layout comparison only needs the list and
     // failure evidence; keep the complete diagnostic set for normal runs.
-    if (process.env.PHONE_CAPTURE === "layout" && name !== "trusted" && name !== "threads" && name !== "failure") return;
+    if (process.env.PHONE_CAPTURE === "layout" && !["trusted", "threads", "filters", "failure"].includes(name)) return;
     sim("io", device, "screenshot", resolve(".local/iphone-" + name + ".png"));
   };
   sim("bootstatus", device, "-b");
@@ -328,7 +328,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     if (request.url?.startsWith("/test/")) {
       const event = request.url.slice(6);
       // Closing this socket advances the page. Capture the measured view first.
-      if (event === "trusted") capture(event);
+      if (event === "trusted" || event === "filters") capture(event);
       if (event.startsWith("visible/")) {
         console.log("Threads top (pt) and fully visible rows", event);
         capture("threads");
@@ -580,7 +580,41 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
               capturing = true;
               requestAnimationFrame(() => requestAnimationFrame(() => {
                 const proof = new RealSocket("${endpoint}/test/trusted");
-                proof.onclose = () => { window.trusted = true; capturing = false; };
+                proof.onclose = () => {
+                  const anchor = q("button.thread");
+                  const visibility = hidden => {
+                    Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+                    document.dispatchEvent(new Event("visibilitychange"));
+                  };
+                  visibility(true);
+                  visibility(false);
+                  delete document.hidden;
+                  window.dispatchEvent(new Event("online"));
+                  window.dispatchEvent(new Event("pwragent-network-change"));
+                  if (q("button.thread") !== anchor) return notify("error/wake-remount");
+                  window.trusted = true;
+                  capturing = false;
+                };
+              }));
+              return;
+            }
+            if (!window.checkedFilters) {
+              capturing = true;
+              q("#options").click();
+              requestAnimationFrame(() => requestAnimationFrame(() => {
+                const recheck = q("#filter-sheet[open] #recheck");
+                if (!recheck || recheck.disabled) return notify("error/recheck-missing");
+                const box = recheck.getBoundingClientRect();
+                if (box.height < 44 || box.width < 44 || box.left < 0 || box.right > innerWidth
+                  || document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) !== recheck) {
+                  return notify("error/recheck-hit-target");
+                }
+                const proof = new RealSocket("${endpoint}/test/filters");
+                proof.onclose = () => {
+                  q("#close-filters").click();
+                  window.checkedFilters = true;
+                  capturing = false;
+                };
               }));
               return;
             }
