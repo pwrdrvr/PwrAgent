@@ -1595,10 +1595,16 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     update = undefined;
   }
 
-  let reviewSheet: HTMLDialogElement | undefined;
+  // Authored GitHub and GitLab paths can differ in case from the attachment.
+  // Use the owner's spelling for the exact selector, never the link's.
+  function attached(row: Awaited<ReturnType<typeof selectedRow>>, link: ReviewLink) {
+    return work(host, row).reviews.find(pr => pr.provider === link.provider && pr.number === link.number
+      && pr.org.toLowerCase() === link.org.toLowerCase() && pr.repo.toLowerCase() === link.repo.toLowerCase());
+  }
+  let reviewSheet: { dialog: HTMLDialogElement; check: () => void } | undefined;
   let inFlight: { session: Viewer; key: string; result: ReturnType<typeof selectedReview> } | undefined;
   function dismissReview() {
-    const sheet = reviewSheet;
+    const sheet = reviewSheet?.dialog;
     reviewSheet = undefined;
     sheet?.close();
     sheet?.remove();
@@ -1609,7 +1615,34 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const session = viewer;
     if (reviewSheet || !session || !selected || signal.aborted || !content.contains(trigger)) return;
     const sheet = element("dialog", "", "forge-sheet");
-    reviewSheet = sheet;
+    const thread = selected;
+    const current = () => reviewSheet?.dialog === sheet && session === viewer && !signal.aborted;
+    let checking = false, again = false;
+    // Subscription events include ordinary message activity. Recheck only
+    // the attachment, even when the transcript is scrolled away from live.
+    const checkAttachment = async () => {
+      if (checking) { again = true; return; }
+      checking = true;
+      try {
+        do {
+          again = false;
+          const row = await selectedRow(session, thread, "summary");
+          if (!current()) return;
+          if (!attached(row, link)) {
+            inFlight = undefined;
+            dismissReview();
+            return;
+          }
+        } while (again);
+      } catch (error) {
+        if (!current()) return;
+        if (accessDenied(error)) return denyRead(error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED);
+        dismissReview();
+      } finally {
+        checking = false;
+      }
+    };
+    reviewSheet = { dialog: sheet, check: () => void checkAttachment() };
     sheet.setAttribute("aria-labelledby", "forge-title");
     const heading = element("h2", trigger.textContent!);
     heading.id = "forge-title";
@@ -1624,14 +1657,19 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     external.rel = "noreferrer noopener";
     sheet.append(header, state, body, external);
     sheet.onclose = () => {
-      if (reviewSheet === sheet) reviewSheet = undefined;
+      if (reviewSheet?.dialog === sheet) reviewSheet = undefined;
       sheet.remove();
       if (!reviewSheet && !signal.aborted && trigger.isConnected) trigger.focus({ preventScroll: true });
     };
     document.body.append(sheet);
     sheet.showModal();
     const key = reviewKey(link);
-    const current = () => reviewSheet === sheet && session === viewer && !signal.aborted;
+    const lookup = async () => {
+      const row = await selectedRow(session, thread, "summary");
+      const canonical = attached(row, link);
+      if (!canonical || !reviewSheet || session !== viewer || signal.aborted) return;
+      return session.navigation === 4 ? selectedReview(session, thread, canonical) : { row, observed: undefined };
+    };
     const read = async () => {
       if (!current() || !selected) return;
       body.replaceChildren();
@@ -1642,12 +1680,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
       state.textContent = session.navigation === 4 ? "Checking with the owner…" : "Reading saved review…";
       const pending = inFlight?.session === session ? inFlight
-        : { session, key, result: selectedReview(session, selected, link) };
+        : { session, key, result: lookup() };
       inFlight = pending;
       try {
         const result = await pending.result;
         if (!current()) return;
-        const pr = result && work(host, result.row).reviews.find(row => reviewKey(row) === key);
+        const pr = result && attached(result.row, link);
         if (!pr) {
           state.textContent = "Review unavailable in this thread.";
           return;
@@ -1657,7 +1695,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         body.append(element("h1", pr.title), reviewFacts(pr));
       } catch (error) {
         if (!current()) return;
-        if (accessDenied(error)) return denyRead();
+        if (accessDenied(error)) return denyRead(error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED);
         state.textContent = "Couldn’t load this review.";
         body.append(button("Try again", () => void read()));
       } finally {
@@ -1788,7 +1826,6 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
 
   function changed() {
-    dismissReview();
     if (viewer && (viewer.scopes & 7) !== 7) {
       footer.hidden = true;
       receipt.replaceChildren();
@@ -1802,6 +1839,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (update !== undefined) return;
     update = setTimeout(() => {
       update = undefined;
+      reviewSheet?.check();
       if (content.scrollHeight - content.scrollTop - content.clientHeight > 100) {
         latest.hidden = false;
       } else void load();

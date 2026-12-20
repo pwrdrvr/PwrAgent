@@ -484,10 +484,11 @@ it.each([
   ["gitlab.com", "group/subgroup", "-/merge_requests", "!"],
 ])("reads only a tapped %s review and ignores a closed sheet's answer", async (provider, org, path, mark) => {
   const gate = Promise.withResolvers();
-  const url = "https://" + provider + "/" + org + "/app/" + path + "/42";
+  const url = "https://" + provider + "/" + org.toUpperCase() + "/App/" + path + "/42";
   let lookups = 0;
   const { main, tick, calls, disconnect } = await phone({
     navigation: 4,
+    reviews: [tuple(provider, org, "app", 42, "Saved")],
     history(_cursor, _limit, rows) {
       for (const row of rows) row.set(3, ("[Change](" + url + ") ").repeat(12));
     },
@@ -505,7 +506,7 @@ it.each([
   await tick();
   const chips = main.querySelectorAll("button.forge-chip");
   expect(chips).toHaveLength(36);
-  expect(chips[0].textContent).toContain("app" + mark + "42");
+  expect(chips[0].textContent).toContain("App" + mark + "42");
   expect(lookups).toBe(0);
   chips[0].focus();
   chips[0].click();
@@ -527,6 +528,49 @@ it.each([
   expect(detail.textContent).toContain("Last checked");
   expect(calls.some(([, method]) => method === "command.dispatch")).toBe(false);
   disconnect(ownerId);
+  expect(document.querySelector("dialog")).toBeNull();
+});
+
+it("keeps a sheet through activity during and after verification, until detachment", async () => {
+  const gate = Promise.withResolvers();
+  const reviews = [tuple("github.com", "Acme", "Web", 7, "Attached review")];
+  let checks = 0, summaries = 0;
+  const { main, tick, invalidate } = await phone({
+    navigation: 4, reviews,
+    history(_cursor, _limit, rows) {
+      rows[0].set(3, "https://github.com/Acme/Web/pull/7");
+    },
+    async page(result, _, id, review) {
+      if (!review) summaries++;
+      if (review) {
+        checks++;
+        await gate.promise;
+        result.set(10, tuple(123456));
+      }
+      return result;
+    },
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  main.querySelector("button.forge-chip").click();
+  await tick();
+  const sheet = document.querySelector("dialog");
+  expect(checks).toBe(1);
+  invalidate();
+  await tick(450);
+  expect(document.querySelector("dialog")).toBe(sheet);
+  gate.resolve();
+  await tick();
+  expect(sheet.textContent).toContain("Attached review");
+  const before = summaries;
+  for (let i = 0; i < 50; i++) invalidate();
+  await tick(450);
+  expect(document.querySelector("dialog")).toBe(sheet);
+  expect(summaries - before).toBe(1);
+  expect(checks).toBe(1);
+  reviews.length = 0;
+  invalidate();
+  await tick(450);
   expect(document.querySelector("dialog")).toBeNull();
 });
 
