@@ -147,6 +147,32 @@ it("saves selected Outposts with a Codex provider and never exposes a managed en
   ]));
 });
 
+it.each(["codex", "opencode"] as const)("locks the captured Outpost grant during a %s provider save", async (harness) => {
+  const snapshot = { federation: { memberRole: { value: "full" } } } as DesktopSettingsSnapshot;
+  const { onSave } = renderSettings([refuseless], undefined, undefined, snapshot, undefined, harness);
+  const save = Promise.withResolvers<boolean>();
+  onSave.mockReturnValueOnce(save.promise);
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  const sharing = screen.getByRole("radiogroup", { name: "Share with Outposts" });
+  const radios = within(sharing).getAllByRole("radio");
+  fireEvent.click(within(sharing).getByRole("radio", { name: "Selected" }));
+  const outpost = await screen.findByRole("switch", { name: /Build runner/ });
+  fireEvent.click(outpost);
+  for (const control of [...radios, outpost]) expect(control).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Save and reconnect" }));
+  try {
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.any(Array), [
+      expect.objectContaining({ codexProviderId: refuseless.id, authorizedPeerId: "outpost" }),
+    ]);
+    for (const radio of radios) expect.soft(radio).toBeDisabled();
+    expect.soft(outpost).toBeDisabled();
+  } finally {
+    await act(async () => save.resolve(false));
+  }
+  for (const control of [...radios, outpost]) expect(control).toBeEnabled();
+  expect(outpost).toHaveAttribute("aria-checked", "true");
+});
+
 it("does not clear a legacy key if sharing fails validation", async () => {
   const snapshot = { federation: { memberRole: { value: "full" } } } as DesktopSettingsSnapshot;
   const { onSave, setCodexModelProviderApiKey } = renderSettings([refuseless], undefined, undefined, snapshot);
@@ -1018,8 +1044,8 @@ describe("CodexModelProvidersSettings", () => {
     const onReplaceVaultKey = vi.fn();
     const testCodexModelProvider = vi.fn(async () => ({
       models: { ok: true, count: 14 },
-      responses: { ok: false, model: "refuseless-r2", error: "HTTP 404" },
-      chatCompletions: { ok: true, model: "refuseless-r2", latencyMs: 640, reasoningContent: true },
+      responses: { ok: true, model: "fixture-reasoner", latencyMs: 120 },
+      chatCompletions: { ok: true, model: "fixture-reasoner", latencyMs: 640, reasoningContent: true },
       latencyMs: 212,
     }));
     const openCodeBackend: BackendSummary = {
@@ -1148,12 +1174,13 @@ describe("CodexModelProvidersSettings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
 
-    // Connection test displays /chat/completions and verdict line.
+    // Supporting both protocols must not opt a vault provider into Codex.
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
     await waitFor(() => expect(screen.getByText(/reasoning_content streamed/u)).toBeInTheDocument());
     expect(screen.getByText("/chat/completions")).toBeInTheDocument();
-    expect(screen.getByText(/Works on OpenCode as OC MathOS/u)).toBeInTheDocument();
+    expect(screen.getByText("Works on Codex and OpenCode.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     fireEvent.click(screen.getByRole("radio", { name: "Selected" }));
     fireEvent.click(await screen.findByRole("switch", { name: "Build runner" }));

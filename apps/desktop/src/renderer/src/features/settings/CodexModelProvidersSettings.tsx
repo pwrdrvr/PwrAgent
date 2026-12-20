@@ -823,6 +823,7 @@ const OUTPOST_SHARING_STATES: Record<NonNullable<OutpostModelProxyStatusEntry["p
 
 function ProviderOutposts(props: {
   api: DesktopApi;
+  disabled: boolean;
   federationMode?: "disabled" | "client" | "gateway" | "dual";
   proxy?: OutpostModelProxyConfig;
   sharing: OutpostSharing;
@@ -876,7 +877,8 @@ function ProviderOutposts(props: {
           </>
         )}
         control={(
-          <SegmentedControl label="Share with Outposts" value={mode} disabled={props.sharingBlocked && mode === "off"}
+          <SegmentedControl label="Share with Outposts" value={mode}
+            disabled={props.disabled || (props.sharingBlocked && mode === "off")}
             options={[{ value: "off", label: "Off" }, { value: "selected", label: "Selected" }, { value: "all", label: "All enrolled" }]}
             onChange={(value) => props.onChange({ mode: value, ids })} />
         )}
@@ -907,7 +909,9 @@ function ProviderOutposts(props: {
           <SettingsField key={id} layout="trailing" label={label}
             help={status}
             control={(
-              <SettingsSwitch label={label} disabled={mode === "all" || (props.sharingBlocked && !selected.has(id))} checked={mode === "all" || selected.has(id)}
+              <SettingsSwitch label={label}
+                disabled={props.disabled || mode === "all" || (props.sharingBlocked && !selected.has(id))}
+                checked={mode === "all" || selected.has(id)}
                 onChange={(checked) => props.onChange({ mode, ids: checked ? [...ids, id] : ids.filter((value) => value !== id) })} />
             )}
           />
@@ -1180,6 +1184,7 @@ function ProviderEditor(props: {
       {props.desktopApi?.readFederationHealth && props.snapshot?.federation?.memberRole?.value === "full" ? (
         <ProviderOutposts
           api={props.desktopApi}
+          disabled={props.disabled}
           federationMode={props.snapshot?.federation?.mode?.value}
           proxy={props.linked}
           sharing={sharing}
