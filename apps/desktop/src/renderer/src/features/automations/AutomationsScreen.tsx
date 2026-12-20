@@ -86,6 +86,9 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
   const railTooltip = { onMouseEnter: showRailLabel, onMouseLeave: hide, onFocus: showRailLabel, onBlur: hide };
   const automations = useAutomations(props.desktopApi);
   const [workflowTarget, setWorkflowTarget] = useState(props.workflowTarget);
+  const [workflowVisit, setWorkflowVisit] = useState(0);
+  const [workflowLocked, setWorkflowLocked] = useState(false);
+  const appliedDestination = useRef<AutomationsScreenProps["destination"]>(undefined);
   const [workflows, setWorkflows] = useState(!!props.workflowTarget);
   const [visitedWorkflows, setVisitedWorkflows] = useState(!!props.workflowTarget);
   const [agents, setAgents] = useState(false);
@@ -96,7 +99,11 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
   };
   useEffect(() => {
     const target = props.destination;
-    if (!target) return;
+    // Each IPC delivery is a distinct visit, even for the same PR. Keep
+    // the old browser and heading together until its draft guard releases.
+    if (!target || appliedDestination.current === target) return;
+    if (target.section === "workflows" && workflowLocked) return;
+    appliedDestination.current = target;
     if (target.section === "scripts") {
       openScriptWorkbench();
     } else if (target.section === "agents") {
@@ -106,10 +113,11 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
       setWorkflows(target.section === "workflows");
       if (target.section === "workflows") {
         setVisitedWorkflows(true);
-        if (target.project || target.prKey || target.setup || target.headSha) setWorkflowTarget(target);
+        setWorkflowTarget(target);
+        setWorkflowVisit(visit => visit + 1);
       }
     }
-  }, [props.destination]);
+  }, [props.destination, workflowLocked]);
   // The screen is a two-level stack: the list, and one editor pushed over it.
   // The editor used to open as a panel above the table on the same page, with
   // the breadcrumb and heading unchanged, so the only exit on screen was
@@ -274,7 +282,8 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
         </header>
 
         {visitedWorkflows && props.desktopApi?.workflow && <div className="automations-main" hidden={!workflows}>
-          <WorkflowBrowser desktopApi={props.desktopApi} request={props.desktopApi.workflow} threads={props.threads}
+          <WorkflowBrowser key={workflowVisit} onLockedChange={setWorkflowLocked}
+            desktopApi={props.desktopApi} request={props.desktopApi.workflow} threads={props.threads}
             setupTarget={workflowTarget?.setup} headSha={workflowTarget?.headSha} onOpenTurn={props.onOpenWorkflowTurn}
             directories={props.directories} prKey={workflowTarget?.prKey} project={workflowTarget?.project} onOpenPrompts={props.onOpenPrompts}
             onOpenFactory={props.onOpenFactory} onOpenAgent={props.onOpenWorkflowAgent} />

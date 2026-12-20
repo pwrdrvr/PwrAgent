@@ -7,6 +7,7 @@ import {
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "../../../test/phase-probes";
 import { chooseSelectOption } from "../../../test/select";
+import { AutomationsScreen } from "../../automations/AutomationsScreen";
 import { WorkflowBrowser } from "../WorkflowBrowser";
 
 afterEach(cleanup);
@@ -43,6 +44,8 @@ function fixture(options: {
   onOpenAgent?: () => void;
   runs?: boolean;
   prKey?: string;
+  window?: boolean;
+  linkedId?: string;
   refuseEntry?: boolean;
   task?: "denied" | "unknown" | "unavailable";
   prFails?: boolean;
@@ -103,7 +106,8 @@ function fixture(options: {
           rejectPr = false;
           throw new Error("Lookup failed");
         }
-        return [{ slug: stock.slug, version: 1, id: "run-1", status: "failed", actor: { backend: "codex", threadId: "agent-1" } }];
+        if (args.prKey === "github.com/owner/repo#9") return [];
+        return [{ slug: stock.slug, version: 1, id: options.linkedId ?? (args.prKey === "github.com/owner/repo#8" ? "run-2" : "run-1"), status: "failed", actor: { backend: "codex", threadId: "agent-1" } }];
       case "workflow_runs":
         if (!args.runId && options.second && !retried) return { runs: ["run-1", "run-2"].map(id =>
           ({ slug: stock.slug, version: 1, id, status: "failed", node: "approve", count: 1, micros: 0 })) };
@@ -169,13 +173,64 @@ function fixture(options: {
     }
   });
   const threads = [{ source: "codex", id: "agent-1", agent: { name: "Reviewer" } }] as NavigationThreadSummary[];
-  render(<WorkflowBrowser desktopApi={{} as DesktopApi} request={request} threads={threads} prKey={options.prKey} project={options.project}
+  const api = { workflow: request, listAutomations: async () => ({ automations: [] }) } as unknown as DesktopApi;
+  const destination = (prKey?: string) => <AutomationsScreen desktopApi={api} threads={threads}
+    destination={{ section: "workflows", prKey }} />;
+  const view = render(options.window ? destination(options.prKey) : <WorkflowBrowser desktopApi={{} as DesktopApi} request={request} threads={threads} prKey={options.prKey} project={options.project}
     onOpenPrompts={options.onOpenPrompts} onOpenAgent={options.onOpenAgent}
     directories={[{ kind: "directory", label: "Example", path: "/src/Example" },
       { kind: "unlinked", label: "Unlinked" },
       { kind: "directory", label: "Unmounted", path: "/remote", localAvailability: "unconfigured" }]} />);
-  return request;
+  return Object.assign(request, { visit: (prKey?: string) => view.rerender(destination(prKey)) });
 }
+
+it("keeps the receipt and scope together across refreshes, repeated visits and empty destinations", async () => {
+  const a = "github.com/owner/repo#7";
+  const b = "github.com/owner/repo#8";
+  const request = fixture({ window: true, runs: true, second: true, prKey: a });
+  await screen.findByText("Prepare release notes");
+  fireEvent.click(button("Refresh"));
+  await waitFor(() => expect(request.mock.calls.filter(([r]) => r.operation === "workflow_pr_runs")).toHaveLength(2));
+  request.visit(b);
+  await screen.findByTitle(b);
+  expect(screen.queryByText("Prepare release notes")).toBeNull();
+  await screen.findByRole("button", { name: "Copy Retry of" });
+  chooseSelectOption(screen.getByLabelText("Workflow run"), /run-1/);
+  await screen.findByText("Prepare release notes");
+  request.visit(b);
+  await screen.findByRole("button", { name: "Copy Retry of" });
+  request.visit("github.com/owner/repo#9");
+  await screen.findByText("No accessible workflow runs for this pull request.");
+  expect(screen.queryByLabelText("Workflow run")).toBeNull();
+  request.visit();
+  await screen.findByRole("button", { name: "Inspect" });
+  expect(screen.queryByTitle("github.com/owner/repo#9")).toBeNull();
+});
+
+it("does not substitute a different linked run when refresh loses the selection", async () => {
+  const options = { runs: true, prKey: "github.com/owner/repo#7", linkedId: "run-1" };
+  fixture(options);
+  await screen.findByText("Prepare release notes");
+  options.linkedId = "run-2";
+  fireEvent.click(button("Refresh"));
+  await screen.findByText("Choose an exact run to inspect.");
+  expect(screen.queryByLabelText("Workflow run")).toBeNull();
+  expect(screen.queryByText("Prepare release notes")).toBeNull();
+});
+
+it("holds the incoming PR outside the active scope while the setup draft is dirty", async () => {
+  const request = fixture({ window: true, runs: true, custom: customVersion() });
+  fireEvent.click(await screen.findByRole("button", { name: "Set up" }));
+  fireEvent.change(await screen.findByLabelText("Resolver template"), { target: { value: "unsaved" } });
+  const key = "github.com/owner/repo#7";
+  request.visit(key);
+  expect(screen.queryByTitle(key)).toBeNull();
+  expect((screen.getByLabelText("Resolver template") as HTMLInputElement).value).toBe("unsaved");
+  expect(request.mock.calls.some(([r]) => r.operation === "workflow_pr_runs")).toBe(false);
+  fireEvent.click(button("Discard edits"));
+  await screen.findByTitle(key);
+  await screen.findByText("Prepare release notes");
+});
 
 it("previews and enables exactly the typed setup and linked paths the operator reviewed", async () => {
   const request = fixture();

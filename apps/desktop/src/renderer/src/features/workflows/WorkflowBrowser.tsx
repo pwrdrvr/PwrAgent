@@ -64,8 +64,9 @@ function StepCost({ charge, request }: { charge: StepAccounting; request?: TaskR
   </div>;
 }
 
-export function WorkflowBrowser({ desktopApi, request, threads, directories, project, onOpenPrompts, onOpenAgent, onOpenTurn, onOpenFactory, prKey, headSha, setupTarget }: WorkflowProjects & {
+export function WorkflowBrowser({ desktopApi, onLockedChange, request, threads, directories, project, onOpenPrompts, onOpenAgent, onOpenTurn, onOpenFactory, prKey, headSha, setupTarget }: WorkflowProjects & {
   setupTarget?: WorkflowSetupTarget;
+  onLockedChange?: (locked: boolean) => void;
   headSha?: string;
   onOpenTurn?: OpenTurn;
   onOpenFactory?: (prKey: string) => void;
@@ -92,6 +93,7 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   const [draftEntry, setDraftEntry] = useState<WorkflowEntry>();
   const [creating, setCreating] = useState<WorkflowDesktopRequest["actor"]>();
   const locked = !!draftEntry || !!creating;
+  useEffect(() => onLockedChange?.(locked), [locked, onLockedChange]);
   const [actorKey, setActorKey] = useState("");
   const [runActor, setRunActor] = useState<WorkflowDesktopRequest["actor"]>();
   const [setupRoute, setSetupRoute] = useState<WorkflowSetupTarget>();
@@ -116,6 +118,10 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
   if (linked && !agents.some(option => option.value === actorKey)) {
     agents.push({ label: "Agent · " + linked.backend + " · " + linked.threadId.slice(-8), actor: linked, value: actorKey });
   }
+  // Only the first PR read of this visit may choose a run. A catalog
+  // refresh must not move the operator back from a manually selected run.
+  const initialLookup = useRef(true);
+  const previousLinks = useRef<WorkflowPrRun[] | undefined>(undefined);
   useEffect(() => {
     if (!prKey) return;
     let current = true;
@@ -125,16 +131,27 @@ export function WorkflowBrowser({ desktopApi, request, threads, directories, pro
       setLinkError(false);
       setLinks(rows);
       const link = linkedRun(rows, headSha);
-      if (generation === 0 && link) {
+      const select = initialLookup.current;
+      initialLookup.current = false;
+      if (select && link) {
         setRunActor(link.actor);
         setActorKey(buildThreadIdentityKey(link.actor.backend, link.actor.threadId));
         open({ action: "inspect", slug: link.slug, runId: link.id });
       }
     }, () => {
-      if (current) { setLinks([]); setLinkError(true); }
+      if (current) { initialLookup.current = false; setLinks([]); setLinkError(true); }
     });
     return () => { current = false; };
   }, [prKey, headSha, request, generation]);
+  useEffect(() => {
+    if (locked || linkError || !links) return;
+    const id = target?.runId;
+    if (id && previousLinks.current?.some(row => row.id === id) && !links.some(row => row.id === id)) {
+      open(undefined);
+      setRunActor(undefined);
+    }
+    previousLinks.current = links;
+  }, [links, locked, linkError, target?.runId]);
   const selectedAgent = agents.find(a => a.value === actorKey) ?? (!actorKey && agents.length === 1 ? agents[0] : undefined);
   // Inventory changes must not remount an editor or transfer a draft to
   // another implicit single-Agent selection.
