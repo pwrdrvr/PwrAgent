@@ -213,7 +213,10 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           prs: [{ provider: "gitlab.example.com", org: "mobile", repo: "ios", number: 16, title: "Refine checkout",
             url: "https://gitlab.example.com/mobile/ios/-/merge_requests/16",
             changedFiles: 3, additions: 43, deletions: 6, commitCount: 2, headSha: "1234567890abcdef".repeat(2) + "12345678",
-            baseRefName: "main", headRefName: "checkout", state: "passing" }] },
+            baseRefName: "main", headRefName: "checkout", state: "passing" },
+            { provider: "github.com", org: "example", repo: "catalog", number: 24, title: "Improve the preview",
+              url: "https://github.com/example/catalog/pull/24", state: "passing",
+              headSha: "abcdef1234".repeat(4), baseRefName: "main", headRefName: "preview" }] },
         { id: "b", title: "Run the integration suite", source: "claude", threadStatus: "active",
           inbox: { inInbox: false }, updatedAt, summary: "The first 12 tests passed." },
         // Recent threads give Office a second page outside Attention.
@@ -223,7 +226,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       ],
       approvalRequestThreadKeys: new Set([buildThreadIdentityKey("codex", "a")]),
     }),
-    read: async () => ({ replay: { messages: [{ id: "0", role: "assistant", text: "Read-only office thread." }],
+    read: async () => ({ replay: { messages: [{ id: "0", role: "assistant", text: "Read-only office thread.\n\nThe preview is ready in [the change](https://github.com/example/catalog/pull/24)\n\nRelated issue: https://github.com/example/catalog/issues/9" }],
       pagination: { hasPreviousPage: false } } }),
   });
   const office = createConnectRoute({
@@ -321,6 +324,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       }
       if (event === "review-thread" || event === "review" || event === "locked" || event === "storage") capture(event);
       if (event === "routes" || event === "add" || event === "federation") capture(event);
+      if (event === "forge-links" || event === "forge-sheet") capture(event);
       if (event === "activity") second.invalidate();
       if (event === "paged" || event === "transcript") capture(event);
       if (event === "switch-owner") {
@@ -634,6 +638,25 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
             return;
           }
           (readOnly ? studio : office).click();
+        }
+        if (!window.forgeDone && q("article")?.textContent.includes("Read-only office")) {
+          const chip = q("button.forge-chip");
+          if (!chip || chip.getBoundingClientRect().height < 44 || !q("a.forge-chip")) return notify("error/forge-links");
+          if (!q("dialog")) {
+            capturing = true;
+            const gate = new RealSocket("${endpoint}/test/forge-links");
+            gate.onclose = () => { capturing = false; chip.click(); };
+            return;
+          }
+          const sheet = q("dialog");
+          if (!sheet.querySelector(".facts")) return;
+          if (!sheet.textContent.includes("Improve the preview") || !sheet.textContent.includes("Last checked")
+            || sheet.scrollWidth > sheet.clientWidth || sheet.querySelector("a").href !== "https://github.com/example/catalog/pull/24")
+            return notify("error/forge-sheet");
+          capturing = true;
+          const gate = new RealSocket("${endpoint}/test/forge-sheet");
+          gate.onclose = () => { window.forgeDone = true; capturing = false; sheet.querySelector("button").click(); };
+          return;
         }
         if (!readOnly && q("article")?.textContent.includes("Read-only office")) {
           if (!q("footer").hidden) return notify("error/office-grants");
