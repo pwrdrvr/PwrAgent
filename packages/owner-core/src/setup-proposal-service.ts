@@ -25,7 +25,7 @@ export interface SetupStore {
   list(): SetupRecord[];
   latest(origin: SetupThread, project: string, turnId?: string): SetupRecord | undefined;
   /** Compare-and-set. Only one applying receipt per project, including across hosts. */
-  write(record: SetupRecord): boolean;
+  write(record: SetupRecord, enqueueReport?: boolean): boolean;
 }
 
 export class SetupBootstrapUncertain extends Error {
@@ -98,10 +98,10 @@ export function createSetupProposalService(ports: SetupPorts): {
     return owner;
   }
 
-  function publish(record: SetupRecord, proposal: SetupProposal) {
+  function publish(record: SetupRecord, proposal: SetupProposal, enqueueReport = false) {
     requireOwner(record);
     const next = { ...record, proposal, sequence: record.sequence + 1 };
-    if (!store.write(next)) throw new Error("Setup changed or another application is in progress.");
+    if (!store.write(next, enqueueReport)) throw new Error("Setup changed or another application is in progress.");
     for (const listener of listeners) {
       try { listener(); } catch { /* A closed window cannot interrupt the owner transaction. */ }
     }
@@ -121,9 +121,9 @@ export function createSetupProposalService(ports: SetupPorts): {
   }
 
   async function finish(record: SetupRecord, changes: Partial<SetupProposal>) {
-    const terminal = publish({ ...record, applyingPid: undefined }, { ...record.proposal, ...changes });
+    // The terminal CAS and its delivery intent must survive or roll back together.
+    const terminal = publish({ ...record, applyingPid: undefined }, { ...record.proposal, ...changes }, true);
     const { proposal } = terminal;
-    // Claim the terminal transition before queueing. A replay cannot send a second turn.
     try {
       await ports.resume(structuredClone(proposal));
     } catch {
@@ -131,7 +131,8 @@ export function createSetupProposalService(ports: SetupPorts): {
         ...proposal, deliveryFailed: true,
       }).proposal;
     }
-    return proposal;
+    const latest = store.get(proposal.id)?.proposal;
+    return latest?.version === proposal.version ? latest : proposal;
   }
 
   async function observed(record: SetupRecord) {

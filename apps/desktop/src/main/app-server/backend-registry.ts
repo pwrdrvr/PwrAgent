@@ -1722,6 +1722,7 @@ export class DesktopBackendRegistry {
   private threadTodoHandler?: PwrAgentThreadTodoHandler;
   private terminalOutputHandler?: TerminalOutputToolHandler;
   assignedAgents?: DesktopAssignedAgents;
+  setupReports?: ReturnType<typeof import("../factory/setup-report-delivery").setupReportDelivery>;
   private setupOperator?: import("@pwragent/shared/setup-proposal").SetupProposalOperator;
   private stopSetupObservation?: () => void;
   private setupApprovalKeys = new Set<string>();
@@ -4122,6 +4123,9 @@ export class DesktopBackendRegistry {
     }
     const project = this.resolvePausedThreadProject(wake);
     if (project) {
+      if (queueEntryId.startsWith("setup:") && project.automation.wakeupPolicy === "discard") {
+        throw new ThreadTurnQueueDispatchRefused("This project discards wake-ups while paused.");
+      }
       await this.deliverProjectPausedWakeup({
         ...wake,
         project,
@@ -4131,7 +4135,7 @@ export class DesktopBackendRegistry {
       });
       return;
     }
-    await this.submitTurn({ ...wake, queueEntryId });
+    await this.submitTurn({ ...wake, queueEntryId, ...(queueEntryId.startsWith("setup:") ? { delivery: "new_turn" as const } : {}) });
   }
 
   /**
@@ -4883,6 +4887,10 @@ export class DesktopBackendRegistry {
   private async emitTurnQueueLifecycle(
     event: ThreadTurnQueueLifecycleEvent,
   ): Promise<void> {
+    if ((event.type === "cancelled" || event.type === "failed") && event.entry.id.startsWith("setup:")) {
+      const item = event.entry.input.at(-1);
+      this.setupReports?.cancel(event.entry, item?.type === "text" ? item.text : undefined);
+    }
     if (event.type === "started") {
       this.managedReviewService.rebindDeferredReviewStartsForStartedTurn({
         backend: event.entry.backend,
@@ -8587,9 +8595,41 @@ export class DesktopBackendRegistry {
     return executionMode;
   }
 
+  // Only a persisted, unspent report for this exact local thread may cross
+  // the provider boundary. Replayed queue entries pass the same check.
+  private submitReportOrTurn<T>(
+    entry: Parameters<DesktopBackendRegistry["startTurnNow"]>[0] | undefined,
+    start: () => Promise<T>,
+  ): Promise<T> {
+    if (!entry?.id?.startsWith("setup:")) return start();
+    const item = entry.input.at(-1);
+    const settle = entry.messageOrigin?.kind === "pwragent" && entry.origin === "automation"
+      && this.setupReports?.claim({ backend: entry.backend, threadId: entry.threadId, id: entry.id },
+        item?.type === "text" ? item.text : undefined);
+    if (!settle) throw new ThreadTurnQueueDispatchRefused("Setup result has no matching pending delivery.");
+    return this.submitClaimedReport(start, settle);
+  }
+
+  private async submitClaimedReport<T>(start: () => Promise<T>, settle: (result: "accepted" | "uncertain") => void) {
+    let result: T;
+    try {
+      result = await start();
+    } catch (error) {
+      settle("uncertain");
+      throw error;
+    }
+    try {
+      settle("accepted");
+    } catch (error) {
+      // The durable claim still fences replay after losing an acknowledgement.
+      backendRegistryLog.warn("Could not acknowledge setup report", { error: String(error) });
+    }
+    return result;
+  }
+
   private async startAcpTurn(
     params: Parameters<RegistryHostPorts["startAcpTurn"]>[0],
-    reservedStart?: { executionMode?: ThreadExecutionMode },
+    reservedStart?: { executionMode?: ThreadExecutionMode; report?: Parameters<DesktopBackendRegistry["startTurnNow"]>[0] },
   ): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
     const key = executionModeQueueKey(params.backend, params.threadId);
     return await this.acpSessionPromptLocks.run(
@@ -8621,7 +8661,7 @@ export class DesktopBackendRegistry {
             throw new Error(`${label} cannot apply a lower access mode for one turn. Switch the thread's access mode first.`);
           }
         }
-        return await this.startAcpTurnLocked(params);
+        return await this.startAcpTurnLocked(params, reservedStart?.report);
       },
     );
   }
@@ -8642,6 +8682,7 @@ export class DesktopBackendRegistry {
 
   private async startAcpTurnLocked(
     params: Parameters<RegistryHostPorts["startAcpTurn"]>[0],
+    report?: Parameters<DesktopBackendRegistry["startTurnNow"]>[0],
   ): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
     this.acpBackend.assertQuotaAvailable(params.backend, params.threadId, params.model);
     const promptPayload = await inputToAcpPrompt(params.input, {
@@ -8835,7 +8876,7 @@ export class DesktopBackendRegistry {
     const promptSentAt = Date.now();
     try {
       if (params.factoryPin) await assertFactoryTurnPin(params.factoryPin, params, sessionForTurn.cwd);
-      result = await client.startPrompt({
+      result = await this.submitReportOrTurn(report, async () => client.startPrompt({
         sessionId: params.threadId,
         ...(publishAtDispatch ? { publishStarted } : {}),
         prompt: promptPayload.prompt,
@@ -8847,7 +8888,7 @@ export class DesktopBackendRegistry {
         agentInstructions: providerDeliveredAgentInstructions(overlay?.agent) ?? "",
         ...(overlay?.agent ? { readAgentMemory: () => this.readAgentMemoryContext(params) } : {}),
         ...(params.isCompactCommand ? { isCompactCommand: true } : {}),
-      });
+      }));
     } catch (error) {
       if (error instanceof ThreadTurnQueueDispatchBusy) {
         if (params.managedReviewLedger) {
@@ -15964,7 +16005,7 @@ export class DesktopBackendRegistry {
           try {
             if (factoryPin) await assertFactoryTurnPin(factoryPin, prepared,
               await this.resolveThreadWorkspaceCwd(params.backend, params.threadId));
-            const started = await this.claudeBackend.startTurn({ ...prepared, onSessionClosed: handleSessionClosed });
+            const started = await this.submitReportOrTurn(params, () => this.claudeBackend.startTurn({ ...prepared, onSessionClosed: handleSessionClosed }));
             startedTurnId = started.turnId;
             if (endedTurnIds) {
               if (!endedTurnIds.has(started.turnId)) {
@@ -16117,7 +16158,7 @@ export class DesktopBackendRegistry {
           model: modelSettings.model,
           reasoningEffort: modelSettings.reasoningEffort,
           ...(acpCompactTurn ? { isCompactCommand: true } : {}),
-        }, { executionMode: params.executionMode }),
+        }, { executionMode: params.executionMode, report: params }),
         bindOrigin: (origin, result) => this.bindStartingTurnOrigin(origin, result),
         consumeReviewContexts: () => this.overlayStore.consumeManagedReviewContexts({
           ...identity, entryIds: legacyReviewContextEntryIds,
@@ -16344,7 +16385,9 @@ export class DesktopBackendRegistry {
       retire: (pendingTurnId) => this.retireCodexTurnStart(params, pendingTurnId, startReservation, codexStartObservation),
     });
     const retryableCodexTurnStart: CodexRetryableTurnStart | undefined =
-      params.backend === "codex" && !params.invalidIdRecoveryAttempted && !factoryBuilder && !factoryPin
+      // Generic recovery rebuilds the turn without its queue id. A setup report
+      // may only be submitted through its durable claim.
+      params.backend === "codex" && !params.invalidIdRecoveryAttempted && !factoryBuilder && !factoryPin && !params.id?.startsWith("setup:")
         ? {
             kind: "turn",
             turnId: syntheticStartedTurnId,
@@ -16516,7 +16559,7 @@ export class DesktopBackendRegistry {
                 () => this.threadTurnQueue.getQueuedEntries(params).length > 0,
               ));
             }
-            return await start();
+            return await this.submitReportOrTurn(params, start);
           });
           activeTurnMode = effectiveMode;
           return started;

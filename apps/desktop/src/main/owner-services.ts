@@ -1262,7 +1262,14 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   if (factoryAutopilot) {
     const scheduler = startFactoryInventoryScheduler({
       leaseHeld: () => factoryLeaseHeld() && settings.isForgeEnabled("github"),
-      recoverOwner: () => { factoryProfileOwner.recover(); },
+      recoverOwner: () => {
+        const held = factoryLeaseHeld();
+        factoryProfileOwner.recover();
+        if (!held && factoryLeaseHeld()) {
+          void registry.setupProposalOperator?.list().catch(error =>
+            mainLog.warn("Setup recovery after ownership change failed", { error: String(error) }));
+        }
+      },
       list: async () => {
         const factoryConfig = getDesktopConfigStore().read("factory");
         const launchpads = await getDesktopOverlayStore().listDirectoryLaunchpads();
