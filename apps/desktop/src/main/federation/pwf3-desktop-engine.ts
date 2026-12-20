@@ -49,6 +49,7 @@ import { decodeEntry, installImages, validateImageSlots } from "./pwf3-history-e
 import { fillHistoryTurn } from "./pwf3-history-search-rpc";
 import { createDesktopHistoryAdapter } from "./pwf3-desktop-history-adapter";
 import { setTimeout as waitForReceipt } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { terminalScreen, boundedBody, operatorText, policy as policyState, createDesktopPlatformHandlers, type DesktopPlatformServices } from "./pwf3-desktop-platform-handlers";
 import {
   createDesktopResourceAdapter, desktopFilePush, desktopHistoryMedia, desktopMessagingAttachment, desktopThreadFileInput,
@@ -1015,6 +1016,12 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
           const state = unwrap(await current.receipt(scope, 5000, signal));
           return { cursor: state.snapshot, state };
         },
+        reinstalled(previous, current) {
+          // A rebuilt log can change the cursor without changing the receipt.
+          const { snapshot: _old, ...before } = previous;
+          const { snapshot: _new, ...after } = current;
+          if (!isDeepStrictEqual(before, after)) changed(current);
+        },
         apply(state, batch) {
           for (const receipt of batch.events) changed(receipt);
           return batch.events.at(-1) ?? state;
@@ -1102,6 +1109,8 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
       // route once before dispatch, then recover only by receipt.
       const route = request.tag === "file.push" ? app.domain(peer) : domain;
       if (!route) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+      const abortCode = () => active.reason?.name === "TimeoutError" ? E.ERR_DEADLINE_EXCEEDED : E.ERR_CANCELLED;
+      if (active.aborted) throw new CommandError(abortCode());
       const result = await route.dispatch({ ...request, payloadHash }, budget, active);
       if (result.ok) return result.value;
       if (result.error.retryable && !active.aborted) {
@@ -1114,19 +1123,27 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
           const found = await app.domain(peer)?.receipt(identity, Math.min(5000, remaining), active);
           if (!found?.ok || !Buffer.from(payloadHash).equals(found.value.payloadHash)) break;
           if (!long || found.value.state === "completed" || found.value.result) return found.value;
-          await waitForReceipt(delay, undefined, { signal: active });
+          try {
+            await waitForReceipt(delay, undefined, { signal: active });
+          } catch (error) {
+            if (!active.aborted) throw error;
+            break;
+          }
         }
       }
       // Wire retryability applies to recovery reads. A lost dispatch
       // response without matching evidence is not permission to repeat it.
-      const code = result.error.code;
+      // A local deadline (including time spent staging) aborts the same
+      // RPC signal as explicit cancellation. Only the latter is cancelled.
+      const error = active.aborted ? { code: abortCode(), retryable: false } : result.error;
+      const { code } = error;
       if (code === E.ERR_PEER_DISCONNECTED || code === E.ERR_PEER_OFFLINE || code === E.ERR_DEADLINE_EXCEEDED
         || code === E.ERR_INTERNAL || code === E.ERR_STORAGE_IO || code === E.ERR_BACKEND_UNAVAILABLE) {
         throw Object.assign(new Error("PWF3 command outcome unknown (" + code + "). Check the original receipt before retrying."), {
           code, requestId: request.requestId, uncertain: true, retryable: false,
         });
       }
-      throw Object.assign(new Error("PWF3 command failed (" + result.error.code + ")"), result.error, { requestId: request.requestId });
+      throw Object.assign(new Error("PWF3 command failed (" + code + ")"), error, { requestId: request.requestId });
     },
   };
 }

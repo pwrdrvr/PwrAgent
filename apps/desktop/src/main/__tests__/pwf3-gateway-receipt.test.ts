@@ -346,3 +346,141 @@ it("requires both routed attachment grants without imposing them on text and ord
   expect(text.turnId).toBe("next");
   await expect(backend.setThreadTokenMiser({ ...thread, enabled: null })).resolves.toEqual(thread);
 });
+
+it("keeps a committed file outcome uncertain when its staging deadline wins the RPC race", async () => {
+  const { backend, first, submitTurn, legacy } = await network(true);
+  const held = first.holdReply();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const controller = new AbortController();
+  let staged = false;
+  const spy = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+    if (ms !== 60000 || staged) return timeout(ms);
+    staged = true;
+    return controller.signal;
+  });
+  try {
+    const pending = backend.submitTurnRequest(turn(true));
+    const deliver = await held;
+    expect(submitTurn).toHaveBeenCalledOnce();
+    controller.abort(new DOMException("Staging deadline", "TimeoutError"));
+    deliver();
+    await expect(pending).rejects.toMatchObject({ code: E.ERR_DEADLINE_EXCEEDED, requestId, uncertain: true, retryable: false });
+    expect(await backend.getTurnRequest({ ...thread, id: requestId })).toMatchObject({ state: "dispatched" });
+    expect(submitTurn).toHaveBeenCalledOnce();
+    expect(legacy).not.toHaveBeenCalled();
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it("reports an uncertain long command if the deadline expires during receipt backoff", async () => {
+  const replied = Promise.withResolvers<void>();
+  let recovering = false;
+  const graph = await network(true, false, undefined, (to, from, frame) => {
+    if (recovering && to === "viewer" && from === "backup" && frame.lane === 2 && frame.frameType === 2) {
+      setImmediate(replied.resolve);
+    }
+  });
+  const { owner, backend, first, last, methods } = graph;
+  const next = await graph.alternate("backup");
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const registry = owner.desktop.registry;
+  const create = registry.startThread.bind(registry);
+  const start = vi.spyOn(registry, "startThread").mockImplementationOnce(async request => {
+    started.resolve();
+    await finish.promise;
+    return create(request);
+  });
+  const deadline = new AbortController();
+  const pending = backend.dispatchDesktop({ tag: "thread.create", target: { owner: "owner" },
+    requestId, createdAtMs: BigInt(Date.now()), typedInput: { backend: "codex" } }, deadline.signal);
+  try {
+    await started.promise;
+    recovering = true;
+    next.select();
+    first.disconnect();
+    last.disconnect();
+    await Promise.race([replied.promise, pending]);
+    expect(methods.slice(-2)).toEqual(["command.receipt", "command.receipt"]);
+    deadline.abort(new DOMException("Expired during recovery", "TimeoutError"));
+    await expect(pending).rejects.toMatchObject({ code: E.ERR_DEADLINE_EXCEEDED, requestId, uncertain: true, retryable: false });
+    expect(start).toHaveBeenCalledOnce();
+  } finally {
+    finish.resolve();
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+});
+
+it.each(["file", "rename"])("looks up the committed %s when the live route changes before disconnect", async kind => {
+  const graph = await network(true);
+  const { first, last, backend, viewer, methods, submitTurn, renameThread, legacy } = graph;
+  const next = await graph.alternate("backup");
+  const held = first.holdReply();
+  const pending = kind === "file" ? backend.submitTurnRequest(turn(true)) : backend.dispatchDesktop(rename());
+  const deliver = await held;
+  next.select();
+  viewer.engine.refreshNative();
+  deliver();
+  try {
+    expect(await pending).toMatchObject({ state: kind === "file" ? "dispatched" : "completed" });
+    expect(methods.slice(-2)).toEqual(["command.receipt", "command.receipt"]);
+    expect(methods.filter(method => method === "command.dispatch")).toHaveLength(2);
+    expect(kind === "file" ? submitTurn : renameThread).toHaveBeenCalledOnce();
+    expect(legacy).not.toHaveBeenCalled();
+  } finally {
+    first.disconnect();
+    last.disconnect();
+  }
+});
+
+it("delivers completion during a gateway gap once and stays silent on unchanged reinstallation", async () => {
+  const graph = await network(true, true);
+  const { backend, first, last, client, owner } = graph;
+  const queued = await backend.submitTurnRequest(turn(true));
+  const changed = vi.fn();
+  const failed = vi.fn();
+  const watch = client.subscribeCommand({ tag: "turn.start", target: { ...thread, durableFiles: true },
+    owner: "owner", requestId }, changed, failed);
+  await watch.resume();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(watch.current!.state.state).toBe("accepted");
+  expect(changed).not.toHaveBeenCalled();
+  first.disconnect();
+  last.disconnect();
+  for (const status of ["started", "terminal"]) {
+    owner.desktop.durableTurns!.observeQueueEvent({ ...thread, queueEntryId: queued.queueEntryId,
+      status, turnId: "active", terminalStatus: "turn/completed" });
+  }
+  for (const name of ["backup", "another"]) {
+    const route = await graph.alternate(name);
+    route.select();
+    await watch.resume();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(watch.current!.state.state).toBe("completed");
+    expect(changed).toHaveBeenCalledExactlyOnceWith(watch.current!.state);
+    route.first.disconnect();
+    route.last.disconnect();
+  }
+  watch.suspend();
+});
+
+it("closes a live rename feed on relay navigation revocation even with thread detail", async () => {
+  const { backend, client, gateway } = await network(true);
+  const receipt = await backend.dispatchDesktop(rename());
+  const failed = vi.fn();
+  const changed = vi.fn();
+  const watch = client.subscribeCommand(lookup, changed, failed);
+  await watch.resume();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(watch.current?.state).toMatchObject({ requestId, tag: "thread.rename", state: "completed", snapshot: receipt.snapshot });
+  expect(failed).not.toHaveBeenCalled();
+  const relay = gateway!;
+  expect(relay.caps).toContain("thread_detail");
+  relay.caps.splice(relay.caps.indexOf("thread_navigation"), 1);
+  relay.engine.refreshNative();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(failed).toHaveBeenCalledExactlyOnceWith(E.ERR_SCOPE_DENIED);
+  expect(changed).not.toHaveBeenCalled();
+  watch.suspend();
+});

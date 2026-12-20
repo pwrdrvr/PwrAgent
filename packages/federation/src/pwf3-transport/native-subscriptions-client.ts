@@ -21,6 +21,7 @@ export interface SubscriptionView<S, T> extends SubscriptionTarget {
   // One view belongs to one authenticated caller for its entire lifetime.
   caller: string;
   read(session: Session, signal: AbortSignal): Promise<Snapshot<S>>;
+  reinstalled?(previous: S, current: S): void;
   apply(state: S, batch: Batch<T>): S;
   failed(error: unknown): void;
 }
@@ -66,8 +67,14 @@ export class NativeSubscriptionClient<S, T> {
         const snapshot = await this.view.read(session, AbortSignal.any([signal, session.signal]));
         if (signal.aborted || session.signal.aborted) return;
         encodeValue(replayCursor, snapshot.cursor);
+        const previous = this.applied;
         this.applied = structuredClone(snapshot);
         this.invalid = false;
+        // A reset may recover a newer snapshot without a subsequent batch.
+        if (previous && (previous.cursor.epoch !== snapshot.cursor.epoch || previous.cursor.seq !== snapshot.cursor.seq)) {
+          this.view.reinstalled?.(previous.state, structuredClone(snapshot.state));
+          if (signal.aborted || session.signal.aborted) return;
+        }
       }
       const route = session.peer === owner ? undefined : {
         destination: owner, path: [this.view.caller], effectiveScopeMask: session.peerReceiveScopes,

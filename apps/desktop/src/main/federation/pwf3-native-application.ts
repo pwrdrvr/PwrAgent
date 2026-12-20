@@ -326,20 +326,31 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     const { history, domain } = sessions.get(session)!;
     const route = session.peer === peer ? undefined : { target: peer, path: [local] };
     const allowed = () => next(peer) === session;
-    const guard = async <T>(signal: AbortSignal, read: (active: AbortSignal) => Promise<Pwf3IpcResult<T>>) => {
+    const guard = async <T>(signal: AbortSignal, read: (active: AbortSignal) => Promise<Pwf3IpcResult<T>>,
+      dispatch = false) => {
       if (session.signal.aborted) return failure(session.closeCode ?? E.ERR_PEER_DISCONNECTED);
       if (!allowed()) return failure(E.ERR_SCOPE_DENIED);
       const task = new AbortController();
       // The RPC owns transport closure, including the retryable outcome
       // when a command was accepted but its receipt never arrived.
-      const check = () => { if (!session.signal.aborted && !allowed()) task.abort(); };
+      let retired: E | undefined;
+      const check = () => {
+        if (session.signal.aborted || task.signal.aborted) return;
+        const current = next(peer);
+        if (current === session) return;
+        // Discard the old reply. Only a live replacement permits dispatch
+        // recovery, which performs a separately authorized receipt lookup.
+        retired = dispatch && current ? E.ERR_PEER_DISCONNECTED : E.ERR_SCOPE_DENIED;
+        task.abort();
+      };
       checks.add(check);
       try {
         const result = await read(AbortSignal.any([signal, task.signal]));
         if (!task.signal.aborted && session.signal.aborted) {
           return result.ok ? failure(session.closeCode ?? E.ERR_PEER_DISCONNECTED) : result;
         }
-        return !task.signal.aborted && allowed() ? result : failure(E.ERR_SCOPE_DENIED);
+        check();
+        return retired === undefined ? result : failure(retired);
       } finally {
         checks.delete(check);
       }
@@ -360,7 +371,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
         read: <Q extends DomainRead>(request: Q, budget: number, signal: AbortSignal) =>
           guard(signal, active => domain.read(request, budget, active, route)),
         dispatch: (request: Dispatch, budget: number, signal: AbortSignal) =>
-          guard(signal, active => domain.dispatch(request, budget, active, route)),
+          guard(signal, active => domain.dispatch(request, budget, active, route), true),
         receipt: (request: Lookup, budget: number, signal: AbortSignal) =>
           guard(signal, active => domain.receipt(request, budget, active, route)),
       },
