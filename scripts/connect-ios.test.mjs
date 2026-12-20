@@ -105,7 +105,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       const next = String(cursor + 1);
       if (!list) {
         const limit = args.get(2);
-        await history?.(cursor, limit);
+        await history?.(cursor, limit, rows);
         return tuple(rows.slice(0, limit).map(row => tuple(row.get(1), [row])), next, undefined, tuple(1, 0));
       }
       const result = new Map([[6, rows], [7, next]]);
@@ -445,6 +445,77 @@ it("clears a revoked transcript without a reconnect or a stale reply", async () 
   expect(document.getElementById("status").textContent).toContain("removed access");
   expect(opens()).toBe(2);
   expect(calls.some(([, method]) => method === "command.dispatch")).toBe(false);
+});
+
+it("renders ordinary transcript structure without interpreting markup as executable content", async () => {
+  const { main, tick } = await phone({ history(_cursor, _limit, rows) {
+    rows[0] = tuple("0", "user", "Review handoff\n" + "Detail ".repeat(50), "automation");
+    rows[1] = tuple("1", "user", "<script>alert(1)</script> [bad](javascript:alert) [local](file:///tmp/test)");
+    rows[2].set(3, [
+      "## Result", "1. **Passed**", "2. *Next* with `code`", "", "- [Docs](https://example.org/docs)",
+      "![Chart](https://tracker.example/pixel)", "```html", "<img src=x> **literal**", "```",
+    ].join("\n"));
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  expect(main.querySelector("article h2")?.textContent).toBe("Result");
+  expect(main.querySelector("ol strong")?.textContent).toBe("Passed");
+  expect(main.querySelector("ol em")?.textContent).toBe("Next");
+  expect(main.querySelector("li code")?.textContent).toBe("code");
+  expect(main.querySelector("pre code")?.textContent).toContain("<img src=x> **literal**");
+  expect(main.querySelector("ul a")?.href).toBe("https://example.org/docs");
+  expect(main.querySelectorAll("a")).toHaveLength(1);
+  expect(main.querySelector("script,img,iframe,object")).toBeNull();
+  expect(main.textContent).toContain("<script>alert(1)</script>");
+  expect(main.textContent).toContain("Chart");
+  expect(main.querySelector("details summary")?.textContent).toContain("Automation");
+  expect(main.querySelector("details")?.open).toBe(false);
+  expect(main.querySelector(".latest-answer small")?.textContent).toContain("Latest answer");
+});
+
+it("bounds rich nodes and keeps long or incomplete input readable without fetching it", async () => {
+  const dense = "- **value**\n".repeat(1500);
+  const large = "# " + "x".repeat(40000);
+  const { main, tick } = await phone({ history(_cursor, _limit, rows) {
+    rows[0].set(3, dense);
+    rows[1].set(3, large);
+    rows[2].set(3, "[private](https://user:password@example.org) [bad](data:text/html,x)\n```\nhttps://example.org");
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  const messages = main.querySelectorAll(".message-body");
+  expect(messages[0].textContent).toBe(dense);
+  expect(messages[1].textContent).toBe(large);
+  expect(main.querySelectorAll("article *").length).toBeLessThan(20);
+  expect(main.querySelector("a,img")).toBeNull();
+  expect(main.querySelector("pre code")?.textContent).toBe("https://example.org");
+});
+
+it("replaces only the streamed article and leaves earlier links focused across paging", async () => {
+  let last = "A **partial";
+  const { main, tick, invalidate } = await phone({ history(cursor, _limit, rows) {
+    if (cursor) return;
+    rows[0].set(3, "[Docs](https://example.org/docs)");
+    rows[2].set(3, last);
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  const original = [...main.querySelectorAll("article")];
+  expect(original[2].textContent).toContain("**partial");
+  const link = original[0].querySelector("a");
+  link?.focus();
+  last += " answer**";
+  invalidate();
+  await tick(401);
+  const updated = [...main.querySelectorAll("article")];
+  expect(updated.filter(node => !original.includes(node))).toHaveLength(1);
+  expect(updated[2].querySelector("strong")?.textContent).toBe("partial answer");
+  expect(link).toBeTruthy();
+  expect(document.activeElement).toBe(link);
+  main.firstElementChild.click();
+  await tick();
+  expect(main.querySelectorAll("article")).toHaveLength(5);
+  expect(document.activeElement).toBe(link);
 });
 
 it("keeps the earlier page after a double tap on its cursor", async () => {
