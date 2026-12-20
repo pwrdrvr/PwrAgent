@@ -38,7 +38,7 @@ async function git(cwd: string, args: string[], maxBuffer = 32_768, trim = true)
 
 export async function readFactoryProjectHead(directory: string): Promise<string> {
   const head = await git(directory, ["rev-parse", "--verify", "HEAD^{commit}"]);
-  if (!head || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head)) throw new Error("Cannot verify project HEAD.");
+  if (!head || !isGitObjectId(head)) throw new Error("Cannot verify project HEAD.");
   return head;
 }
 

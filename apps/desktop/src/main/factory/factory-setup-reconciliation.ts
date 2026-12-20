@@ -97,6 +97,9 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
     hold("open_ready_pr", "Enable GitHub on the owning machine. Publication also checks the repository and thread.");
     hold("repair_push", "Enable GitHub on the owning machine before allowing repair pushes.");
   }
+  if (!env.recoveryEnabled) {
+    hold("repair_push", "Check background PR polling, Auto-fix availability and project CI, conflict and hands-off rules.");
+  }
   if (workflow?.steps.length && factoryOpenPrAuthority(workflow.steps.find((step) => step.kind === "open_pr")) !== "auto_ready") {
     hold("open_ready_pr", "The default branch requires operator approval for publication.");
   }
@@ -121,6 +124,16 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
   const requiredGrants = factorySetupGrants.filter((grant) => changes.some((change) => change.grant === grant));
   const plan: FactorySetupPlan = {
     projectKey, instanceId: owner.instanceId, head, changes, requiredGrants, prerequisites,
+    info: [
+      { setting: "Branch intake", value: "PR Late checks idle local threads for a linked, clean branch ahead of its base. Unlinked branches are excluded." },
+      { setting: "Before publication", value: "Run " + FACTORY_PR_LATE_SKILLS.join(", ") + ". Fix findings, review independently with auto-fix, rebase if needed and verify signed commits." },
+      { setting: "Publication", value: "One ready PR requires the effective auto_ready gate and repository and thread forge permission." },
+      { setting: "Attached PR recovery", value: "PR Late handles CI flakes, regressions and conflicts with repair permission. Requires Auto-fix on the winning thread and applicable project rules." },
+      { setting: "Separate workflow", value: "Does not enroll ci-red-triage-and-fix." },
+      { setting: "Jev", value: "Project recovery and risk classifications only. Machine defaults and coding models stay unchanged." },
+      { setting: "Spending", value: "No new spending authority. Changing the decision model requires fresh cost confirmation." },
+      { setting: "Merge", value: "Observation only. No merge authority is granted." },
+    ],
     ...(env.repositoryKey ? { repositoryKey: env.repositoryKey } : {}),
     revision: setupDigest([
       snapshot.revision, head, project.origin, project.policy, project.warnings, env.githubEnabled, decisionRevision,
@@ -133,6 +146,7 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
     effectiveSpendUsd: automation.spendUsd, effectiveTurnMaxUsd: automation.turnMaxUsd ?? null,
     effectiveJevMaxUsd: automation.jevMaxUsd ?? null, effectiveDecisionProvider: "hold" in route ? null : route.provider,
     paused: automation.paused, excludedThreads: automation.excludedThreadRefs.length,
+    projectRecoveryEnabled: env.recoveryEnabled === true, githubEnabled: env.githubEnabled === true,
     eligibleThreads: snapshot.eligibleThreadRefs.length, ownerVerified: env.ownership.complete,
     steps: snapshot.workflow.steps.map((step) => step.kind), skills,
   };
@@ -180,7 +194,7 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
     }
     const project = await ports.readRegisteredPolicy(key);
     if (key !== "directory:" + project.directory) throw new Error("The registered project changed.");
-    const skills = await ports.skills(key).catch(() => []);
+    const skills = await ports.skills(key).catch((): string[] => []);
     const env = await ports.environment(key, project.origin);
     const snapshot = projectSetupSnapshot(key, env, project);
     const head = await ports.head(project.directory);
@@ -206,6 +220,10 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
         assignment: route ? { ...assignment, automation: { ...automation, models: { ...automation.models, decision: before.jev } } }
           : assignment,
       };
+      await authorize?.();
+      if (await ports.head(projectKey.slice("directory:".length)).catch(() => undefined) !== plan.head) {
+        return failure("stale", "Project HEAD changed during approval.");
+      }
       await authorize?.();
       const saved = await ports.save(write).then(() => true, () => false);
       const fresh = await inspect(projectKey).catch(() => undefined);
@@ -233,7 +251,7 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
 export function createDesktopFactorySetupReconciler(service: ReturnType<typeof getDesktopAppServerService>) {
   return createFactorySetupReconciler({
     readRegisteredPolicy: (key) => service.readFactorySetupProject(key),
-    environment: (key, origin) => service.readFactorySetupEnvironment(key, origin),
+    environment: (key, origin) => service.readFactoryReconciliationEnvironment(key, origin),
     head: readFactoryProjectHead,
     skills: async (projectKey) => (await service.listFactoryProjectSkills({ projectKey })).skills.map((skill) => skill.name),
     async save({ projectKey, assignment, revision, decisionRevision, grants }) {
