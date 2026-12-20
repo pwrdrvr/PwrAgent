@@ -134,13 +134,16 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
     projectKey, instanceId: owner.instanceId, head, changes, requiredGrants, prerequisites,
     info: [
       { setting: "Branch intake", value: "PR Late checks idle local threads for a linked, clean branch ahead of its base. Unlinked branches are excluded." },
+      { setting: "Signed commits", value: "Already enforced by the pr-late launch" },
+      { setting: "Included in pr-late", value: "CI repair and conflict recovery" },
       { setting: "Before publication", value: "Run " + FACTORY_PR_LATE_SKILLS.join(", ") + ". Fix findings, review independently with auto-fix, rebase if needed and verify signed commits." },
       { setting: "Publication", value: "One ready PR requires the effective auto_ready gate and repository and thread forge permission." },
       { setting: "Attached PR recovery", value: "PR Late handles CI flakes, regressions and conflicts with repair permission. Requires Auto-fix on the winning thread and applicable project rules." },
       { setting: "Separate workflow", value: "Does not enroll ci-red-triage-and-fix." },
       { setting: "Jev", value: "Project recovery and risk classifications only. Machine defaults and coding models stay unchanged." },
       { setting: "Spending", value: "No new spending authority. Changing the decision model requires fresh cost confirmation." },
-      { setting: "Merge", value: "Observation only. No merge authority is granted." },
+      { setting: "Spend cap", value: automation.spendUsd === undefined ? "Not set" : "$" + automation.spendUsd },
+      ...changes.some(change => change.grant === "observe_merge") ? [] : [{ setting: "Merge", value: "Unchanged: observe" }],
     ],
     ...(env.repositoryKey ? { repositoryKey: env.repositoryKey } : {}),
     revision: setupDigest([

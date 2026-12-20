@@ -30,7 +30,11 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
   const expired = expiresAt <= Date.now();
   const pending = proposal.status === "pending" || proposal.status === "blocked";
   const status = pending && expired ? "expired" : proposal.status;
-  const blocked = new Map(plan.prerequisites.map((entry) => [entry.grant, entry.reason]));
+  const blocked = new Map<FactorySetupGrant, Set<string>>();
+  for (const { grant, reason } of plan.prerequisites) {
+    const reasons = blocked.get(grant) ?? new Set<string>();
+    blocked.set(grant, reasons.add(reason));
+  }
   const grants = plan.requiredGrants.filter((grant) => !blocked.has(grant) && !excluded.includes(grant));
   const canApprove = pending && !expired && !busy && (grants.length > 0 || !plan.requiredGrants.length);
   function approve() {
@@ -96,7 +100,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
                   onChange={() => setExcluded((prev) => prev.includes(grant)
                     ? prev.filter((item) => item !== grant) : [...prev, grant])} />}
                 <code>{setting}</code>
-                {blocker && <span>Blocked · {blocker}</span>}
+                {blocker && Array.from(blocker, (reason) => <span key={reason}>Blocked · {reason}</span>)}
               </label>
               <code>{applied && !before.has(setting) ? "—" : valueText(previous)}</code>
               <code>{valueText(after)}</code>

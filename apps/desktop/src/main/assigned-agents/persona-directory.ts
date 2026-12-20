@@ -83,7 +83,15 @@ export function describeWorkers(input: DirectoryInput): Pick<PersonaDirectory, "
   }
   for (const edge of input.recent) {
     const role = edge.roleId && roles.get(edge.roleId);
-    if (!role) continue;
+    if (!role) {
+      const { backend, threadId } = edge.child;
+      if (edge.workflow && names.has(JSON.stringify([backend, threadId]))) {
+        relationships.push({
+          worker: { backend, threadId }, kind: "workflow", label: edge.workflow.slug + " · " + edge.workflow.nodeId,
+        });
+      }
+      continue;
+    }
     const key = remember(edge.child);
     if (role.mode === "isolated" && !bindings.has(key)) bindings.set(key, role);
     relationships.push({ worker: edge.parent, target: edge.child, kind: "delegates", label: role.name });
@@ -99,12 +107,15 @@ export function describeWorkers(input: DirectoryInput): Pick<PersonaDirectory, "
     const agentName = names.get(key);
     const role = bindings.get(key);
     const fullAccess = summary?.executionMode === "full-access";
-    const blockedReason = role?.paused ? "Role paused" : !summary ? "Thread unavailable"
+    const blockedReason = !summary ? "Thread unavailable" : role?.paused ? "Role paused"
       : !agentName ? "No Agent assigned" : !fullAccess ? "Factory requires Full access"
       : undefined;
+    const linked = summary?.linkedDirectories;
+    const onlyPath = linked?.length === 1 ? linked[0]?.path : undefined;
+    const projectKey = summary?.projectKey ?? (onlyPath ? "directory:" + onlyPath : role?.projectKey);
     workers.push({
       ...ref, agentName, name: summary?.title || ref.threadId, status: summary?.threadStatus ?? "unknown",
-      roleId: role?.id, projectKey: summary?.projectKey ?? role?.projectKey, fullAccess, grants: [], blockedReason,
+      roleId: role?.id, projectKey, fullAccess, grants: [], blockedReason,
     });
   }
   return { workers, relationships };

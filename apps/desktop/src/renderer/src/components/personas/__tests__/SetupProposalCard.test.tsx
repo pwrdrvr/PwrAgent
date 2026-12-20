@@ -3,6 +3,9 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@t
 import { afterEach, expect, it, vi } from "vitest";
 import type { SetupProposal } from "@pwragent/shared/setup-proposal";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
 import { SetupProposalCard } from "../SetupProposalCard";
 import { useApprovalNotices } from "../../../features/operator-requests/approval-notices";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
@@ -154,4 +157,21 @@ it("keeps refusal and delivery notices separate from the operator decision", () 
   expect(screen.getByText("Denied by you · Leave it")).toBeInTheDocument();
   expect(screen.getByText("No changes made.")).toBeInTheDocument();
   expect(screen.getByText("Couldn't post this result to the origin thread.")).toBeInTheDocument();
+});
+
+it("paints the opaque setup panel above the positioned thread watermark", () => {
+  const styles = readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../personas.css"), "utf8");
+  // The watermark precedes this flex item at z-index 0. Both must participate in stacking.
+  expect(styles).toMatch(/\.persona-inline\s*\{[^}]*z-index: 0;/);
+  expect(styles).toMatch(/\.persona-card\.transcript-request\s*\{[^}]*background: var\(--bg-panel\)/);
+});
+
+it("retains each prerequisite when a single grant has multiple blocking reasons", () => {
+  const plan = {
+    ...proposal.plan,
+    prerequisites: [...proposal.plan.prerequisites, { grant: "route_jev" as const, reason: "Owner unavailable" }],
+  };
+  render(<SetupProposalCard proposal={{ ...proposal, plan }} busy={false} />);
+  expect(screen.getByRole("article")).toHaveTextContent("Jev account unavailable");
+  expect(screen.getByRole("article")).toHaveTextContent("Owner unavailable");
 });

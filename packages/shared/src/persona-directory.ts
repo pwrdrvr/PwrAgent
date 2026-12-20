@@ -30,6 +30,7 @@ export type PersonaDirectory = {
   roles: AssignedAgent[];
   workers: PersonaWorker[];
   projects: string[];
+  projectLabels?: Record<string, string>;
   relationships: PersonaRelationship[];
 };
 

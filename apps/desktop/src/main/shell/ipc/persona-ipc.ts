@@ -37,7 +37,8 @@ async function directory(event: IpcMainInvokeEvent, input?: PersonaMutation): Pr
   if (operator(event) !== registry) throw new Error("Owner changed");
   const store = registry.assignedAgents?.store;
   if (!store) throw new Error("Assigned roles unavailable");
-  const keys = projects.filter(project => !project.remoteOnly).map(project => project.key);
+  const localProjects = projects.filter(project => !project.remoteOnly);
+  const keys = localProjects.map(project => project.key);
   let snapshot = store.directory();
   if (input) {
     const change = roleChange(input, snapshot.roles, keys);
@@ -57,6 +58,7 @@ async function directory(event: IpcMainInvokeEvent, input?: PersonaMutation): Pr
   return {
     instanceId: getExistingDesktopFederationRuntime()?.factoryLocalIdentity()?.instanceId ?? "",
     machine: getDesktopConfigStore().read("federation").instanceLabel?.trim() || defaultInstanceLabel(),
+    projectLabels: Object.fromEntries(localProjects.map(project => [project.key, project.label])),
     projects: keys, roles: snapshot.roles, queueDepth: snapshot.queueDepth, backends: catalog.backends,
     presets: manageDesktopAgentPresets({ action: "list" }).map(({ id, name }) => ({ id, name })),
     defaults: {

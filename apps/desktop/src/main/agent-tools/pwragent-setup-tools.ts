@@ -22,7 +22,7 @@ const operations = {
   setup_discover: "Inspect how to configure PwrAgent on this machine, including settings changes, prerequisites and the Agent candidate (possibly none). Read only.",
   setup_request: "Request one Setup Proposal for operator review from this thread. Does not approve, grant access or apply settings.",
   setup_status: "Read this thread's Setup Proposal status and actual settings readback by proposal ID.",
-} as const satisfies Record<`setup_${keyof SetupProposalRequester}`, string>;
+} as const satisfies Record<`setup_${keyof Pick<SetupProposalRequester, "discover" | "request" | "status">}`, string>;
 
 export function setupTools(bridge?: SetupProposalBridge): AgentToolDefinition[] {
   if (!bridge) return [];

@@ -13,6 +13,7 @@
 }
 
 .persona-inline {
+  z-index: 0;
   max-height: 40vh;
 }
 

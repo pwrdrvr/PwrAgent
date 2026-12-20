@@ -98,3 +98,28 @@ it("applies the current role limit to an existing worker on every tool call", as
     db.close();
   }
 });
+
+it("shows workflow lineage for unassigned Agents without turning a task into an Agent or a role", () => {
+  for (const known of [false, true]) {
+    const { workers, relationships } = describeWorkers({
+      roles: [], agents: known ? [{ key: "codex:worker", name: "Inbox Agent" }] : [],
+      recent: [{
+        parent: { ...worker, threadId: "parent" }, child: worker, title: "Triage", status: "completed", startedAt: 1,
+        workflow: { runId: "run", slug: "inbox", nodeId: "triage" },
+      }],
+      automations: [], summary: () => undefined,
+    });
+    expect(workers).toHaveLength(Number(known));
+    expect(relationships).toEqual(known ? [{ worker, kind: "workflow", label: "inbox · triage" }] : []);
+  }
+});
+
+it("keeps thread unavailability visible even when a role is paused", () => {
+  for (const paused of [true, false]) {
+    const { workers } = describeWorkers({
+      roles: [{ ...definition, id: "id", paused, createdAt: 1, updatedAt: 2, activeSingletonThreadRef: worker }],
+      agents: [], recent: [], automations: [], summary: () => undefined,
+    });
+    expect(workers[0]?.blockedReason).toBe("Thread unavailable");
+  }
+});
