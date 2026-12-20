@@ -30,6 +30,8 @@ const OPERATION_DURATION_BOUNDS_MS = [
 
 // Count gauges with unit "1" translate to *_ratio in Prometheus. Describe
 // the counted object instead, and leave units out of duration names.
+const rendererGauges = ["transcripts", "items", "retained_bytes"] as const;
+type WindowGauges = Pick<RendererBatch, typeof rendererGauges[number]>;
 const rendererSignals = {
   commits: ["commits", "{commit}"],
   paints: ["paints", "{paint}"],
@@ -355,14 +357,26 @@ export class Pwf3OtlpExporter {
     if (identity.appVersion) this.appVersion = identity.appVersion;
   }
 
-  private readonly windows = new Map<number, RendererBatch>();
+  private readonly windows = new Map<number, WindowGauges>();
+  private readonly live: WindowGauges = { transcripts: 0, items: 0, retained_bytes: 0 };
   private readonly rendererTotals = new Map<keyof RendererBatch, number>();
 
   renderer(window: number, batch?: RendererBatch): void {
+    if (this.stopped) return;
+    const previous = this.windows.get(window);
+    if (!previous && !batch) return;
+    // The latest snapshot replaces only this window. Heartbeat flushes never
+    // scan inactive windows, and repeated closes cannot subtract twice.
+    const snapshot = previous ?? { transcripts: 0, items: 0, retained_bytes: 0 };
+    for (const key of rendererGauges) {
+      const value = batch?.[key] ?? 0;
+      this.live[key] += value - snapshot[key];
+      snapshot[key] = value;
+    }
     if (!batch) {
       this.windows.delete(window);
     } else {
-      this.windows.set(window, batch);
+      if (!previous) this.windows.set(window, snapshot);
       for (const key of rendererFields) {
         if (key === "transcripts" || key === "items" || key === "retained_bytes") continue;
         this.rendererTotals.set(key, (this.rendererTotals.get(key) ?? 0) + batch[key]);
@@ -519,6 +533,13 @@ export class Pwf3OtlpExporter {
     this.detach = undefined;
     clearInterval(this.heartbeat);
     this.spans.length = 0;
+    // Closed windows cannot signal destruction while the recorder is detached.
+    // Preserve cumulative events, but require fresh snapshots on restart.
+    if (this.windows.size) {
+      this.windows.clear();
+      for (const key of rendererGauges) this.live[key] = 0;
+      this.revision++;
+    }
     this.stopped = true;
     this.stopController.abort();
     this.context.disable();
@@ -779,11 +800,9 @@ export class Pwf3OtlpExporter {
       const gauge = (name: string, unit: string, value: number) => metrics.push({
         name, unit, gauge: { dataPoints: [{ attributes: [], timeUnixNano: nowNano, asInt: String(Math.round(value)) }] },
       });
-      for (const key of ["transcripts", "items", "retained_bytes"] as const) {
-        let total = 0;
-        for (const batch of this.windows.values()) total += batch[key];
+      for (const key of rendererGauges) {
         const [suffix, unit] = rendererSignals[key];
-        gauge("pwragent.renderer." + suffix, unit, total);
+        gauge("pwragent.renderer." + suffix, unit, this.live[key]);
       }
       for (const [key, total] of this.rendererTotals) {
         const [suffix, unit] = rendererSignals[key];

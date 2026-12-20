@@ -133,3 +133,26 @@ it("keeps run statement timing separate from explicit commit and reports a busy 
     db.close();
   }
 });
+
+it.each(["replacement", "restart"])("isolates an open RETURNING iterator across recorder %s", mode => {
+  const db = openInMemoryStateDb();
+  const first = new Pwf3OtlpExporter({ endpoint });
+  const next = mode === "restart" ? first : new Pwf3OtlpExporter({ endpoint });
+  const record = vi.spyOn(next, "recordOperation");
+  try {
+    db.raw.exec("CREATE TABLE sample (id INTEGER PRIMARY KEY)");
+    first.start();
+    const insert = db.raw.prepare("INSERT INTO sample VALUES (?) RETURNING id");
+    const rows = insert.iterate(1);
+    expect(rows.next().done).toBe(false);
+    first.stop();
+    next.start();
+    expect(rows.next().done).toBe(true);
+    insert.get(2);
+    expect(record.mock.calls.map(([name]) => name)).toEqual(["sqlite.write.implicit"]);
+  } finally {
+    first.stop();
+    next.stop();
+    db.close();
+  }
+});

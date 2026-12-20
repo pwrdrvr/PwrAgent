@@ -17,7 +17,11 @@ export interface AppRecorder {
 
 // One active exporter per owner process. Storage never imports the host.
 export let recorder: AppRecorder | undefined;
+// An iterator can outlive a recording, even when the same exporter restarts.
+// A generation fences completion without keeping the exporter alive.
+export let recordingGeneration = 0;
 export function installRecorder(next: AppRecorder): () => void {
+  recordingGeneration++;
   recorder = next;
   notifyRecorderChange();
   return () => {

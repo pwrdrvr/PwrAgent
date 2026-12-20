@@ -1,4 +1,4 @@
-import { recorder, watchRecorder, type Outcome } from "@pwragent/shared/app-observability";
+import { recorder, recordingGeneration, watchRecorder, type Outcome } from "@pwragent/shared/app-observability";
 import fs from "node:fs";
 import path from "node:path";
 import type BetterSqlite3 from "better-sqlite3";
@@ -348,6 +348,7 @@ export function attachSqliteWriteMetrics(params: {
       countAttempt();
       const kind = writeKind();
       const start = kind ? performance.now() : 0;
+      const generation = recordingGeneration;
       let iterator: ReturnType<typeof originalIterate>;
       try {
         iterator = originalIterate(...args);
@@ -360,7 +361,7 @@ export function attachSqliteWriteMetrics(params: {
       const complete = (outcome: Outcome) => {
         if (finished) return;
         finished = true;
-        observeResult(kind, start, outcome);
+        observeResult(generation === recordingGeneration ? kind : undefined, start, outcome);
       };
       const next = iterator.next.bind(iterator);
       iterator.next = () => {
