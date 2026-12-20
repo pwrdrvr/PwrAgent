@@ -11,7 +11,7 @@ it("observes an already-open connection without writing or leaking payloads", as
     endpoint: "http://127.0.0.1:4318",
     monotonicNow: () => mono,
     fetchImpl: async (url, init) => {
-      bodies[new URL(url).pathname] = init.body;
+      bodies[new URL(url).pathname] = init?.body ?? "";
       return { ok: true, status: 200 };
     },
   });
