@@ -2084,6 +2084,12 @@ export type AppServerReadThreadRequest = {
   display?: ThreadDisplayRead;
   /** Timer-driven reads opt out of the Codex idle-recycle activity clock. */
   countsAsActivity?: boolean;
+  /**
+   * When `false`, reading a thread must not spawn a cold provider process or
+   * run a live `session/load` that can start MCP servers or interactive
+   * prompts. Cold ACP sessions serve from memory or local rollout only.
+   */
+  allowProviderWake?: boolean;
   /** Bounded diagnostic attribution; never transcript content. */
   readReason?: "thread-view" | "star-map-card";
   /** Opt into conditional page revalidation. Empty string requests a first revision. */

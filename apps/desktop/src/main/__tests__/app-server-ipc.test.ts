@@ -10057,7 +10057,7 @@ describe("app server ipc", () => {
     expect(getThreadTranscriptImageRoots).not.toHaveBeenCalled();
   });
 
-  it("forwards includeAccounting, readReason, and countsAsActivity through both local and remote readThread paths", async () => {
+  it("forwards includeAccounting, readReason, allowProviderWake, and countsAsActivity through both local and remote readThread paths", async () => {
     const { APP_SERVER_READ_THREAD_CHANNEL } = await import("../../shared/ipc");
     const emptyReplay = {
       entries: [],
@@ -10090,6 +10090,7 @@ describe("app server ipc", () => {
         backend: "codex",
         threadId: "thread-local-policy",
         countsAsActivity: false,
+        allowProviderWake: false,
         readReason: "star-map-card",
         includeAccounting: false,
         viewOnly: true,
@@ -10102,6 +10103,7 @@ describe("app server ipc", () => {
       backend: "codex",
       threadId: "thread-local-policy",
       countsAsActivity: false,
+      allowProviderWake: false,
       readReason: "star-map-card",
       includeAccounting: false,
       viewOnly: true,
@@ -10117,6 +10119,7 @@ describe("app server ipc", () => {
         backend: "codex",
         threadId: "thread-remote-policy",
         countsAsActivity: false,
+        allowProviderWake: false,
         readReason: "star-map-card",
         includeAccounting: false,
         viewOnly: true,
@@ -10131,6 +10134,7 @@ describe("app server ipc", () => {
       backend: "codex",
       threadId: "thread-remote-policy",
       countsAsActivity: false,
+      allowProviderWake: false,
       readReason: "star-map-card",
       includeAccounting: false,
       viewOnly: true,
