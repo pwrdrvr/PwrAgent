@@ -338,6 +338,27 @@ describe("AutomationsScreen", () => {
 });
 
 describe("nav chrome parity with Settings", () => {
+  it("retains the selected Agent and filter across schedule visits without reloading", async () => {
+    const listAutomations = vi.fn(async () => ({ automations: [] }));
+    render(<AutomationsScreen agents={<input aria-label="Filter workers" />}
+      desktopApi={{ listAutomations } as unknown as DesktopApi} threads={[]} />);
+    const nav = within(screen.getByRole("navigation", { name: "Automation navigation" }));
+    await screen.findByText("No automations configured.");
+    const agents = nav.getByRole("button", { name: "Agents" });
+    fireEvent.click(agents);
+    const filter = screen.getByRole("textbox", { name: "Filter workers" });
+    fireEvent.change(filter, { target: { value: "reviewer" } });
+    for (let index = 0; index < 4; ++index) {
+      fireEvent.click(nav.getByRole("button", { name: "All Automations" }));
+      expect(filter).not.toBeVisible();
+      fireEvent.click(agents);
+      expect(agents).toHaveAttribute("aria-current", "page");
+      expect(filter).toBeVisible();
+      expect(filter).toHaveValue("reviewer");
+    }
+    expect(listAutomations).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the breadcrumb and leaves closing to native window chrome", async () => {
     render(
       <AutomationsScreen

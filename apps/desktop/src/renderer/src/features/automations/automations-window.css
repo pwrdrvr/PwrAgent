@@ -2,72 +2,74 @@
   display: flex;
   flex-direction: column;
   height: 100vh;
-  background: var(--surface-main);
+  background: var(--bg-app);
   color: var(--text-primary);
 }
 
-.automations-layout {
-  display: grid;
-  grid-template-columns: 188px minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
-  flex: 1;
-  min-height: 0;
-}
-
-.automations-layout .settings-nav {
-  padding-top: 8px;
-}
-
-.automations-panels,
-.automations-panels > div:not([hidden]) {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  min-width: 0;
-  overflow: auto;
-  flex: 1;
-}
-
-.automations-panels > div > .automations-main {
-  flex: 1;
-}
-
-.automation-tools {
-  display: flex;
-  flex-wrap: wrap;
-  padding: 8px;
-}
-
-.automation-tools .settings-nav__button {
-  width: auto;
-}
-
-.automation-back {
+.automations-screen > [hidden],
+.automations-main > [hidden] {
   display: none;
 }
 
-@media (width < 720px) {
-  .automations-layout {
+.automation-agents {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.automations-window .settings-nav__button,
+.automations-window .settings-nav__new span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (width < 1160px) {
+  .automations-window .automations-table__history .automation-run-history__line {
+    position: static;
+  }
+
+  .automations-window .automations-table {
+    min-width: 0;
+    --automations-header-h: 0px;
+  }
+
+  .automations-window .automations-table__header {
+    display: none;
+  }
+
+  .automations-window .automations-table__row {
+    position: static;
+    grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  }
+}
+
+@media (width < 860px) {
+  :root[data-platform] .automations-window .automations-screen {
+    grid-template-columns: 140px minmax(0, 1fr);
+  }
+}
+
+@media (width < 640px) {
+  :root[data-platform] .automations-window .automations-screen {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
   }
 
-  .automations-layout .settings-nav {
+  .automations-window .settings-nav {
     flex-direction: row;
+    align-items: center;
     flex-wrap: wrap;
+    padding: 8px;
   }
 
-  .automations-layout .settings-nav__button {
-    width: auto;
-  }
-
-  .automations-window .automations-table__header,
-  .automation-crumb {
+  .automations-window .settings-nav__group-label {
     display: none;
   }
 
-  .automation-back {
-    display: inline;
+  .automations-window .settings-nav button {
+    width: auto;
+    margin: 0;
   }
 
   .automations-window .automations-table__row {

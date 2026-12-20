@@ -1090,7 +1090,9 @@ function installApplicationMenu(options?: {
         window.focus();
       },
       openAutomations: () => {
-        showAutomationsWindow({ sourceWindow: BrowserWindow.getFocusedWindow() });
+        const sourceWindow = BrowserWindow.getFocusedWindow();
+        if (sourceWindow && isFederationWindowWebContents(sourceWindow.webContents)) return;
+        showAutomationsWindow({ sourceWindow });
       },
       openDocumentation: async () => {
         await openExternal(PWRAGENT_DOCUMENTATION_URL);

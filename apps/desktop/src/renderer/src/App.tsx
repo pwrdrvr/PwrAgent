@@ -610,7 +610,7 @@ function DesktopAppShell(props: {
     mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard, openWorkflows,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,
     settingsOpenRequest, openSettingsTarget, openSettingsSearch, settingsResumeMemory,
-  } = useMainView(desktopApi);
+  } = useMainView(props.desktopApi);
   const settingsSnapshot = props.settings.snapshot;
   const jumpPaletteSettings = useMemo((): JumpPaletteSettingsSource => ({
     snapshot: settingsSnapshot,
@@ -6108,7 +6108,7 @@ function useMainView(desktopApi?: DesktopApi) {
     }
   }, [mainView]);
   const openWorkflows = useCallback((project?: string, prKey?: string, setup?: WorkflowSetupTarget, headSha?: string) => {
-    void desktopApi?.openAutomationsWindow?.({ project, prKey, setup, headSha });
+    void desktopApi?.openAutomationsWindow?.({ section: "workflows", project, prKey, setup, headSha });
   }, [desktopApi]);
   return { mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard, openWorkflows,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,

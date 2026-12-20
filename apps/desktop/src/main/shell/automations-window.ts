@@ -10,7 +10,7 @@ import {
 } from "./auxiliary-window-chrome";
 import { AGENT_EVENT_CHANNEL, APPEARANCE_CHANGED_EVENT_CHANNEL, SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL,
   AUTOMATIONS_OPEN_CHANNEL } from "../../shared/ipc";
-import type { WorkflowDestination } from "../../shared/automations-window";
+import type { AutomationsDestination } from "../../shared/automations-window";
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolveActiveProfilePath } from "../profile";
 import { themedWindowBackgroundColor } from "./native-appearance";
@@ -21,7 +21,7 @@ import { placementForSourceDisplay, sourceWindowForPlacement, type WindowPlaceme
 let automationsWindow: BrowserWindow | undefined;
 
 let ready = false;
-let pending: WorkflowDestination | undefined;
+let pending: AutomationsDestination | undefined;
 
 function boundsPath() {
   return resolveActiveProfilePath("state/automations-window.json");
@@ -51,7 +51,7 @@ export function automationsWindowReady(sender: Electron.WebContents): void {
   pending = undefined;
 }
 
-export function showAutomationsWindow(source: WindowPlacementSource, destination?: WorkflowDestination): void {
+export function showAutomationsWindow(source: WindowPlacementSource, destination?: AutomationsDestination): void {
   if (automationsWindow && !automationsWindow.isDestroyed()) {
     if (destination) {
       if (ready) automationsWindow.webContents.send(AUTOMATIONS_OPEN_CHANNEL, destination);
@@ -64,8 +64,8 @@ export function showAutomationsWindow(source: WindowPlacementSource, destination
 
   pending = destination;
   ready = false;
-  const width = 1_100;
-  const height = 760;
+  const width = 1_180;
+  const height = 780;
   const appearance = readBootstrapAppearance();
   const window = new BrowserWindow({
     ...placementForSourceDisplay(width, height, source),
@@ -89,8 +89,8 @@ export function showAutomationsWindow(source: WindowPlacementSource, destination
   });
 
   automationsWindow = window;
-  window.webContents.on("did-start-loading", () => {
-    if (automationsWindow === window) ready = false;
+  window.webContents.on("did-start-navigation", (_event, _url, inPlace, mainFrame) => {
+    if (mainFrame && !inPlace && automationsWindow === window) ready = false;
   });
   window.on("close", () => {
     try {
@@ -113,7 +113,8 @@ export function showAutomationsWindow(source: WindowPlacementSource, destination
   ]);
 
   const entry = getRendererEntry();
-  if (entry.kind === "url") void window.loadURL(`${entry.value}#automations`);
-  else void window.loadFile(entry.value, { hash: "automations" });
+  const hash = `automations?section=${encodeURIComponent(destination?.section ?? "automations")}`;
+  if (entry.kind === "url") void window.loadURL(`${entry.value}#${hash}`);
+  else void window.loadFile(entry.value, { hash });
   showAuxiliaryWindowWhenReady(window, sourceWindowForPlacement(source));
 }

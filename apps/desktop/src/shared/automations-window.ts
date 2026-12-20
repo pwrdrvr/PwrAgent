@@ -13,4 +13,8 @@ export type WorkflowDestination = {
   setup?: WorkflowSetupTarget;
 };
 
+export type AutomationsDestination = WorkflowDestination & {
+  section: "agents" | "automations" | "workflows" | "scripts";
+};
+
 export type AutomationsLink = "messaging" | "saved-prompts-stock" | "model-selectors" | { prKey: string };

@@ -52,6 +52,8 @@ import { openScriptWorkbench } from "../scripts/open-script-workbench";
 import { WorkflowBrowser } from "../workflows/WorkflowBrowser";
 
 type AutomationsScreenProps = {
+  agents?: React.ReactNode;
+  destination?: import("../../../../shared/automations-window").AutomationsDestination;
   workflowTarget?: import("../workflows/workflow-navigation").WorkflowDestination;
   onOpenWorkflowTurn?: (turn: NonNullable<import("@pwragent/shared/workflow-setup").WorkflowTaskDetail["turn"]>) => void;
   onOpenPrompts?: (section: "saved-prompts-stock" | "model-selectors") => void;
@@ -72,10 +74,31 @@ type EditorMode =
 
 export function AutomationsScreen(props: AutomationsScreenProps) {
   const automations = useAutomations(props.desktopApi);
+  const [workflowTarget, setWorkflowTarget] = useState(props.workflowTarget);
   const [workflows, setWorkflows] = useState(!!props.workflowTarget);
+  const [visitedWorkflows, setVisitedWorkflows] = useState(!!props.workflowTarget);
+  const [agents, setAgents] = useState(false);
+  const [visitedAgents, setVisitedAgents] = useState(false);
+  const showAgents = () => {
+    setVisitedAgents(true);
+    setAgents(true);
+  };
   useEffect(() => {
-    if (props.workflowTarget) setWorkflows(true);
-  }, [props.workflowTarget]);
+    const target = props.destination;
+    if (!target) return;
+    if (target.section === "scripts") {
+      openScriptWorkbench();
+    } else if (target.section === "agents") {
+      showAgents();
+    } else {
+      setAgents(false);
+      setWorkflows(target.section === "workflows");
+      if (target.section === "workflows") {
+        setVisitedWorkflows(true);
+        if (target.project || target.prKey || target.setup || target.headSha) setWorkflowTarget(target);
+      }
+    }
+  }, [props.destination]);
   // The screen is a two-level stack: the list, and one editor pushed over it.
   // The editor used to open as a panel above the table on the same page, with
   // the breadcrumb and heading unchanged, so the only exit on screen was
@@ -91,6 +114,7 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
     if (!editorMode) {
       listScrollTopRef.current = contentRef.current?.scrollTop ?? 0;
     }
+    setAgents(false);
     setWorkflows(false);
     setEditorMode(mode);
   };
@@ -156,34 +180,40 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
   };
 
   return (
-    <section className="automations-main" aria-label="Automations">
-      <nav className="automation-tools" aria-label="Automation navigation">
-        <button type="button" className="settings-nav__button" onClick={() => openEditor({ kind: "create" })}>
-          New Automation
+    <section className="automations-screen" aria-label="Automations">
+      <nav className="settings-nav" aria-label="Automation navigation">
+        <button className="settings-nav__new tooltip-target" data-tooltip="New Automation"
+          type="button" onClick={() => openEditor({ kind: "create" })}>
+          <span aria-hidden="true" className="settings-nav__new-plus">+</span>
+          <span>New Automation</span>
         </button>
+        {props.agents && <>
+          <p className="settings-nav__group-label">Agents</p>
+          <button aria-current={agents ? "page" : undefined} data-tooltip="Agents"
+            className={"settings-nav__button tooltip-target" + (agents ? " is-active" : "")}
+            type="button" onClick={showAgents}>Agents</button>
+        </>}
+        <p className="settings-nav__group-label">Schedules</p>
         <button
-          aria-current={!workflows ? "page" : undefined}
-          className={"settings-nav__button" + (!workflows ? " is-active" : "")}
+          data-tooltip="All Automations" aria-current={!agents && !workflows ? "page" : undefined}
+          className={"settings-nav__button tooltip-target" + (!agents && !workflows ? " is-active" : "")}
           type="button"
-          onClick={() => { setWorkflows(false); closeEditor(); }}
+          onClick={() => { setAgents(false); setWorkflows(false); closeEditor(); }}
         >
           All Automations
         </button>
         {props.desktopApi?.workflow && !readRendererFederationTarget() && <button
-          aria-current={workflows ? "page" : undefined}
-          className={"settings-nav__button" + (workflows ? " is-active" : "")}
+          data-tooltip="Workflows" aria-current={!agents && workflows ? "page" : undefined}
+          className={"settings-nav__button tooltip-target" + (!agents && workflows ? " is-active" : "")}
           type="button"
-          onClick={() => { closeEditor(); setWorkflows(true); }}
+          onClick={() => { setAgents(false); setVisitedWorkflows(true); setWorkflows(true); }}
         >Workflows</button>}
         {props.desktopApi?.scriptWorkbench && !readRendererFederationTarget() && <button
-          type="button" className="settings-nav__button" onClick={() => openScriptWorkbench()}
+          type="button" className="settings-nav__button tooltip-target" data-tooltip="Scripts" onClick={() => openScriptWorkbench()}
         >Scripts</button>}
-        {workflows && props.workflowTarget?.prKey?.startsWith("github.com/") && props.onOpenFactory && (
-          <button type="button" className="settings-nav__button"
-            onClick={() => props.onOpenFactory?.(props.workflowTarget!.prKey!)}>Open in Factory</button>
-        )}
       </nav>
-      <div className="automations-main">
+      {visitedAgents && <div className="automation-agents" hidden={!agents}>{props.agents}</div>}
+      <div className="automations-main" hidden={agents}>
         <header className="settings-titlebar">
           <div className="settings-titlebar__breadcrumb">
             <span className="settings-titlebar__eyebrow">Automations</span>
@@ -192,14 +222,14 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
             </span>
             {/* The same crumb markup Settings uses for its sub-screens
                 (Settings › AI Providers › Codex). */}
-            {editorOpen ? (
+            {!workflows && editorOpen ? (
               <>
                 <button
                   className="settings-titlebar__crumb"
                   type="button"
                   onClick={closeEditor}
                 >
-                  <span className="automation-back">← Back</span><span className="automation-crumb">All Automations</span>
+                  All Automations
                 </button>
                 <span
                   aria-hidden="true"
@@ -219,6 +249,11 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
             )}
           </div>
           <div className="settings-titlebar__spacer" />
+          {workflows && workflowTarget?.prKey?.startsWith("github.com/") && props.onOpenFactory && (
+            <button type="button" className="context-list__action" onClick={() => {
+              if (workflowTarget.prKey) props.onOpenFactory?.(workflowTarget.prKey);
+            }}>Open in Factory</button>
+          )}
           <MessagingStatusBar
             desktopApi={props.desktopApi}
             onOpenActivity={props.onOpenMessagingActivity}
@@ -226,12 +261,13 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
           />
         </header>
 
-        {workflows && props.desktopApi?.workflow
-          ? <WorkflowBrowser desktopApi={props.desktopApi} request={props.desktopApi.workflow} threads={props.threads}
-            setupTarget={props.workflowTarget?.setup} headSha={props.workflowTarget?.headSha} onOpenTurn={props.onOpenWorkflowTurn}
-            directories={props.directories} prKey={props.workflowTarget?.prKey} project={props.workflowTarget?.project} onOpenPrompts={props.onOpenPrompts}
+        {visitedWorkflows && props.desktopApi?.workflow && <div className="automations-main" hidden={!workflows}>
+          <WorkflowBrowser desktopApi={props.desktopApi} request={props.desktopApi.workflow} threads={props.threads}
+            setupTarget={workflowTarget?.setup} headSha={workflowTarget?.headSha} onOpenTurn={props.onOpenWorkflowTurn}
+            directories={props.directories} prKey={workflowTarget?.prKey} project={workflowTarget?.project} onOpenPrompts={props.onOpenPrompts}
             onOpenAgent={props.onOpenWorkflowAgent} />
-          : <div className="automations-content" ref={contentRef}>
+        </div>}
+        <div className="automations-content" hidden={workflows} ref={contentRef}>
           <div className="automations-toolbar">
             <div>
               {editorMode ? (
@@ -350,7 +386,7 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
               })}
             </div>
           )}
-        </div>}
+        </div>
       </div>
     </section>
   );

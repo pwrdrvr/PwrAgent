@@ -80,8 +80,11 @@ for (const theme of ["dark", "light"] as const) {
       return driver.workflowAgent(input.dbPath, input.tool, input.args);
     }, { driverPath, dbPath: stateDbPathForHomeRoot(app.homeRoot), tool, args });
     try {
-      const page = app.window;
-      await page.getByRole("button", { name: "Open automations" }).first().click();
+      const [page] = await Promise.all([
+        app.electronApp.waitForEvent("window"),
+        app.window.getByRole("button", { name: "Open automations" }).first().click(),
+      ]);
+      await page.waitForURL(/#automations\?/);
       // The Agent edits a private script after pinning it. The native desktop
       // must inspect and run the original version, including its labeled call.
       const publish = (slug: string, source: string, nested = false) => call("script_upsert", {

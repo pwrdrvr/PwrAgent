@@ -195,8 +195,9 @@ export function isLocalResourceCheckoutWebContents(webContents: WebContents): bo
 }
 
 export function isLocalAutomationsWindowWebContents(webContents: WebContents): boolean {
-  return entries.get(webContents)?.kind === WINDOW_KIND_AUTOMATIONS
-    && !entries.get(webContents)?.federationTarget
+  const entry = entries.get(webContents);
+  return entry?.kind === WINDOW_KIND_AUTOMATIONS
+    && entry.federationTarget === undefined
     && !isFederationWindowWebContents(webContents);
 }
 

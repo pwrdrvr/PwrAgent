@@ -3347,12 +3347,12 @@ const desktopApi = Object.freeze({
     request: import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostRequest,
   ): Promise<import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostResponse> =>
     ipcRenderer.invoke(FACTORY_SET_REFINERY_HOST_CHANNEL, request),
-  openAutomationsWindow: (destination?: import("../shared/automations-window").WorkflowDestination): Promise<void> =>
+  openAutomationsWindow: (destination?: import("../shared/automations-window").AutomationsDestination): Promise<void> =>
     ipcRenderer.invoke(AUTOMATIONS_OPEN_CHANNEL, destination),
   openAutomationsLink: (link: import("../shared/automations-window").AutomationsLink): Promise<void> =>
     ipcRenderer.invoke(AUTOMATIONS_LINK_CHANNEL, link),
-  onAutomationsDestination: (callback: (destination: import("../shared/automations-window").WorkflowDestination) => void) => {
-    const listener = (_event: Electron.IpcRendererEvent, destination: import("../shared/automations-window").WorkflowDestination) =>
+  onAutomationsDestination: (callback: (destination: import("../shared/automations-window").AutomationsDestination) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, destination: import("../shared/automations-window").AutomationsDestination) =>
       callback(destination);
     ipcRenderer.on(AUTOMATIONS_OPEN_CHANNEL, listener);
     void ipcRenderer.invoke(AUTOMATIONS_READY_CHANNEL);

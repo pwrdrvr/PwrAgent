@@ -508,7 +508,7 @@ export function FactoryWindow() {
           </div>
           <div className="factory-titlebar-actions">
             {api?.openAutomationsWindow && (
-              <button type="button" className="factory-mode-pill" onClick={() => void api.openAutomationsWindow?.()}>
+              <button type="button" className="factory-mode-pill" onClick={() => void api.openAutomationsWindow?.({ section: "workflows" })}>
                 Automations
               </button>
             )}

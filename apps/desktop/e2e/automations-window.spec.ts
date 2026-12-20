@@ -1,0 +1,59 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
+import { expect, test } from "./fixtures/electron-test";
+import { launchElectronApp } from "./fixtures/electron-app";
+
+test("Automations keeps one independent window, selection and normal bounds", async () => {
+  const app = await launchElectronApp({
+    fixturePath: path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures/smoke/replay.fixture.json"),
+  });
+  const open = async () => {
+    const [page] = await Promise.all([
+      app.electronApp.waitForEvent("window"),
+      app.window.getByRole("button", { name: "Open automations" }).first().click(),
+    ]);
+    await page.waitForURL(/#automations\?section=automations/);
+    return page;
+  };
+  try {
+    const page = await open();
+    const nav = page.getByRole("navigation", { name: "Automation navigation" });
+    await expect(nav.getByRole("button")).toHaveText(["+New Automation", "Agents", "All Automations", "Workflows", "Scripts"]);
+    await expect(app.window.locator("main.app-main")).not.toHaveAttribute("inert");
+    await nav.getByRole("button", { name: "Workflows" }).click();
+    const workflows = page.getByRole("region", { name: "Workflow browser" });
+    await expect(workflows).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(workflows).toBeVisible();
+    await page.evaluate(() => (window as Window & { pwragent?: DesktopApi }).pwragent!.openThreadInMainWindow!({
+      backend: "codex", threadId: "thread-smoke",
+    }));
+    await expect.poll(() => app.window.evaluate(() => document.hasFocus())).toBe(true);
+    await expect(workflows).toBeVisible();
+    await app.window.getByRole("button", { name: "Open automations" }).first().click();
+    await expect.poll(() => page.evaluate(() => document.hasFocus())).toBe(true);
+    expect(app.electronApp.windows().filter(item => item.url().includes("#automations?"))).toEqual([page]);
+    await expect(workflows).toBeVisible();
+    await nav.getByRole("button", { name: "All Automations" }).click();
+    for (const width of [860, 859, 640, 639, 420]) {
+      await app.electronApp.evaluate(({ BrowserWindow }, width) => {
+        BrowserWindow.getAllWindows().find(item => item.webContents.getURL().includes("#automations?"))!.setSize(width, 480);
+      }, width);
+      await expect.poll(() => nav.evaluate(element => ({
+        stacked: getComputedStyle(element).flexDirection === "row",
+        reachable: element.scrollWidth <= element.clientWidth && Array.from(element.querySelectorAll("button"))
+          .every(button => button.getBoundingClientRect().width > 0 && button.getBoundingClientRect().right <= innerWidth),
+      }))).toEqual({ stacked: width < 640, reachable: true });
+    }
+    const size = () => app.electronApp.evaluate(({ BrowserWindow }) =>
+      BrowserWindow.getAllWindows().find(item => item.webContents.getURL().includes("#automations?"))?.getSize());
+    const before = await size();
+    await page.close();
+    const reopened = await open();
+    await expect(reopened.getByRole("navigation", { name: "Automation navigation" })).toBeVisible();
+    expect(await size()).toEqual(before);
+  } finally {
+    await app.close();
+  }
+});

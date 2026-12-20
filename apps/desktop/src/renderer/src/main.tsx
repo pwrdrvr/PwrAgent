@@ -281,7 +281,7 @@ const routes: Array<{
     render: () => <ResourcesWindow />,
   },
   {
-    match: (hash) => hash === "automations",
+    match: (hash) => hash.startsWith("automations?"),
     render: () => <AutomationsWindow />,
   },
   {
