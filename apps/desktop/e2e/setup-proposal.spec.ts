@@ -1,3 +1,4 @@
+import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -7,7 +8,8 @@ import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-stor
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { launchElectronApp } from "./fixtures/electron-app";
 import { expect, test } from "./fixtures/electron-test";
-import { stateDbPathForHomeRoot } from "./fixtures/readme-state-seeding";
+import { applyDesktopSettingsPatch, readDesktopSettingsConfig } from "../src/main/settings/desktop-config";
+import { configTomlPathForHomeRoot, stateDbPathForHomeRoot } from "./fixtures/readme-state-seeding";
 
 const fixturePath = fileURLToPath(new URL("./fixtures/smoke/replay.fixture.json", import.meta.url));
 const capture = process.env.PWRAGENT_FACTORY_OWNER_CAPTURE_DIR;
@@ -34,6 +36,9 @@ function launchProposal(status?: typeof previews[number] | "denied", flags?: typ
       try {
         db.setMeta("federation_instance_id", instanceId);
         await writeFile(path.join(root, ".pwragent", "machine-id"), machineId);
+        if (!status) applyDesktopSettingsPatch(configTomlPathForHomeRoot(root), {
+          factory: { projectTracking: { projectKey: "directory:/fixture", tracked: true } },
+        });
         const forbidden = (): never => { throw new Error("No application in the denial fixture."); };
         const store = new SetupProposalStore(db);
         const service = createSetupProposalService({
@@ -123,6 +128,23 @@ if (capture) {
   });
 }
 
+// Inspect the running profile independently of the service used to seed it.
+function setupEffects(homeRoot: string) {
+  const db = new Database(stateDbPathForHomeRoot(homeRoot), { readonly: true });
+  try {
+    return {
+      agents: db.prepare(`SELECT thread_id FROM threads
+        WHERE json_valid(payload) AND json_type(payload, '$.agent') = 'object' ORDER BY thread_id`).all(),
+      restricted: db.prepare("SELECT backend, thread, tools FROM assigned_threads ORDER BY backend, thread").all(),
+      lineage: db.prepare("SELECT id FROM task_edges WHERE json_extract(metadata, '$.roleSlug') = 'setup-agent' ORDER BY id").all(),
+      reservations: db.prepare("SELECT * FROM setup_bootstrap ORDER BY project").all(),
+      factory: readDesktopSettingsConfig(configTomlPathForHomeRoot(homeRoot)).factory,
+    };
+  } finally {
+    db.close();
+  }
+}
+
 test("review one grouped setup request and decline it in the origin without creating an Agent", async () => {
   const app = await launchProposal();
   try {
@@ -182,6 +204,9 @@ test("review one grouped setup request and decline it in the origin without crea
     await expect(card).not.toContainText("Single ready PR");
     await expect(card.getByRole("button", { name: "Approve", exact: true })).toBeEnabled();
     if (capture) await card.screenshot({ path: path.join(capture, "proposal.png") });
+    const before = setupEffects(app.homeRoot);
+    expect(before.reservations).toEqual([]);
+    expect(before.factory).toBeDefined();
     await card.getByLabel("Reason for denial").fill("Keep current settings");
     await card.getByRole("button", { name: "Deny" }).click();
     await expect(card).toHaveAttribute("data-status", "denied");
@@ -191,6 +216,7 @@ test("review one grouped setup request and decline it in the origin without crea
 
     await expect(card).not.toContainText("setup_status");
     await expect(card.getByRole("button", { name: "Approve" })).toHaveCount(0);
+    expect(setupEffects(app.homeRoot)).toEqual(before);
     if (capture) await card.screenshot({ path: path.join(capture, "denied.png") });
   } finally {
     await app.close();

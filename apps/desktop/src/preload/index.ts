@@ -2844,6 +2844,11 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke("setup-proposals:list"),
   decideSetupProposal: async (input: SetupProposalDecision): Promise<SetupProposal> =>
     await ipcRenderer.invoke("setup-proposals:decide", input),
+  onPersonaDirectoryChanged: (listener: () => void): (() => void) => {
+    const onChange = () => listener();
+    ipcRenderer.on("personas:changed", onChange);
+    return () => { ipcRenderer.removeListener("personas:changed", onChange); };
+  },
   onSetupProposalsChanged: (listener: () => void): (() => void) => {
     const onChange = () => listener();
     ipcRenderer.on("setup-proposals:changed", onChange);

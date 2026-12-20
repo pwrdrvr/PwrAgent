@@ -2873,6 +2873,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   mutatePersona?: (input: PersonaMutation) => Promise<PersonaDirectory>;
   listSetupProposals?: () => Promise<SetupProposal[]>;
   decideSetupProposal?: (input: SetupProposalDecision) => Promise<SetupProposal>;
+  onPersonaDirectoryChanged?: (listener: () => void) => () => void;
   onSetupProposalsChanged?: (listener: () => void) => () => void;
   listSavedPrompts?: (
     request: SavedPromptsListRequest,

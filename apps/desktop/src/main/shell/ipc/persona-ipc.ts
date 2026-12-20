@@ -28,6 +28,12 @@ function operator(event: IpcMainInvokeEvent) {
   return registry;
 }
 
+function invalidate(channel: "personas:changed" | "setup-proposals:changed") {
+  for (const window of BrowserWindow.getAllWindows()) {
+    if (!window.isDestroyed() && local(window.webContents)) window.webContents.send(channel);
+  }
+}
+
 async function directory(event: IpcMainInvokeEvent, input?: PersonaMutation): Promise<PersonaDirectory> {
   const registry = operator(event);
   const [projects, catalog] = await Promise.all([
@@ -43,6 +49,7 @@ async function directory(event: IpcMainInvokeEvent, input?: PersonaMutation): Pr
   if (input) {
     const change = roleChange(input, snapshot.roles, keys);
     store.changeRole(change.definition, change.previous, change.remove);
+    invalidate("personas:changed");
     snapshot = store.directory();
   }
   const backend = catalog.backends.find(entry => entry.available && backendDefaultModel(entry));
@@ -78,11 +85,7 @@ function proposals(event: IpcMainInvokeEvent) {
   if (service !== subscribed) {
     unsubscribe?.();
     subscribed = service;
-    unsubscribe = service.subscribe(() => {
-      for (const window of BrowserWindow.getAllWindows()) {
-        if (!window.isDestroyed() && local(window.webContents)) window.webContents.send("setup-proposals:changed");
-      }
-    });
+    unsubscribe = service.subscribe(() => invalidate("setup-proposals:changed"));
   }
   return service;
 }

@@ -1,6 +1,7 @@
 import { mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { seedProfileOverlayState } from "./fixtures/overlay-state-seeding";
@@ -111,8 +112,19 @@ test("manage a role without granting tools or dispatching a worker", async () =>
     await expect(button("‹ Agents")).toBeVisible();
     expect(await panel.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
     if (capture) await page.screenshot({ path: path.join(capture, "narrow.png") });
+    // A role mutation in Automations must invalidate the main window's
+    // grant projection without requiring the operator to reopen Thread Info.
+    await app.window.evaluate(() => {
+      const api = (window as Window & { pwragent?: DesktopApi }).pwragent!;
+      document.body.dataset.roleChanges = "0";
+      api.onPersonaDirectoryChanged!(() => {
+        document.body.dataset.roleChanges = String(Number(document.body.dataset.roleChanges) + 1);
+      });
+    });
     await button("Pause").click();
+    await expect(app.window.locator("body")).toHaveAttribute("data-role-changes", "1");
     await button("Resume").click();
+    await expect(app.window.locator("body")).toHaveAttribute("data-role-changes", "2");
     await app.electronApp.evaluate(({ BrowserWindow }) => {
       BrowserWindow.getAllWindows().find(item => item.webContents.getURL().includes("#automations?"))!.setSize(1180, 1040);
     });
