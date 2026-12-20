@@ -15,6 +15,7 @@ export interface SetupRecord {
   machineId: string;
   turnId?: string;
   stamp?: string;
+  originStamp?: string;
   sequence: number;
   applyingPid?: number;
 }
@@ -32,7 +33,7 @@ export interface SetupPorts {
   now(): number;
   alive(pid: number): boolean;
   owner(): { instanceId: string; machineId: string } | undefined;
-  origin(thread: SetupThread, project: string, turnId?: string): { title?: string } | undefined;
+  origin(thread: SetupThread, project: string, turnId?: string): { title?: string; stamp?: string } | undefined;
   candidate(origin: SetupThread, project: string): Promise<Candidate | null>;
   create(origin: SetupThread, project: string, turnId?: string): Promise<SetupThread>;
   inspect(thread: SetupThread, project: string): Promise<Candidate | null>;
@@ -151,6 +152,7 @@ export function createSetupProposalService(ports: SetupPorts): {
       turnId: previous?.turnId ?? caller.turnId,
       machineId: owner.machineId,
       stamp: candidate?.stamp,
+      originStamp: source.stamp,
       proposal: {
         id: previous?.proposal.id ?? randomUUID(), version: (previous?.proposal.version ?? 0) + 1,
         origin, originTitle: source.title, agent: agentRef(candidate), plan, createdAt,
@@ -204,14 +206,17 @@ export function createSetupProposalService(ports: SetupPorts): {
     if (input.action !== "approve" || !Array.isArray(input.grants)
       || new Set(input.grants).size !== input.grants.length
       || input.grants.some(grant => !p.plan.requiredGrants.includes(grant))) throw new Error("Invalid setup grants.");
-    const grants = input.grants.filter(grant => !p.plan.prerequisites.some(blocker => blocker.grant === grant));
+    const grants = p.plan.requiredGrants.filter(grant =>
+      input.grants.includes(grant) && !p.plan.prerequisites.some(blocker => blocker.grant === grant));
     if (!grants.length && p.plan.requiredGrants.length) throw new Error("Select at least one unblocked grant.");
-    record = publish({ ...record, applyingPid: process.pid }, { ...p, status: "applying", approvedGrants: grants });
+    record = publish({ ...record, applyingPid: process.pid }, { ...p, status: "applying" });
     p = record.proposal;
     const project = p.plan.projectKey;
     const current = () => {
       requireOwner(record);
-      if (expired(p) || !ports.origin(p.origin, project) || read(p.id).sequence !== record.sequence) {
+      const origin = ports.origin(p.origin, project);
+      if (expired(p) || !origin || origin.stamp !== record.originStamp
+        || JSON.stringify(read(p.id)) !== JSON.stringify(record)) {
         throw new Stale();
       }
     };
@@ -234,12 +239,16 @@ export function createSetupProposalService(ports: SetupPorts): {
         const agent = await ports.inspect(created, project);
         if (!agent || !same(agent, created)) throw new Stale();
         current();
-        record = publish({ ...record, stamp: agent.stamp }, { ...p, agent: agentRef(agent) });
+        record = publish({ ...record, stamp: agent.stamp }, { ...p, agent: agentRef(agent), approvedGrants: grants });
+        p = record.proposal;
+      } else if (grants.length) {
+        await authorize();
+        record = publish(record, { ...p, approvedGrants: grants });
         p = record.proposal;
       }
       if (grants.length) await authorize();
       current();
-      const outcome = await ports.apply(p.plan, grants, authorize);
+      const outcome = await ports.apply(structuredClone(p.plan), [...grants], authorize);
       result = { status: outcome.status, outcome, readbackAt: ports.now() };
     } catch (error) {
       result = expired(p) ? { status: "expired" }

@@ -102,3 +102,47 @@ it("replay cost stays independent of competing reads", async () => {
     expect(f.effects.wakes).toHaveLength(1);
   }
 });
+
+it("rechecks stored grant identity immediately before a write, even if the sequence is unchanged", async () => {
+  const f = fixture();
+  const p = await f.requester.request(caller, project);
+  const get = f.ports.store.get.bind(f.ports.store);
+  const apply = f.ports.apply;
+  f.ports.apply = (...args) => {
+    f.ports.store.get = id => {
+      const row = get(id);
+      if (row) row.proposal.approvedGrants = ["route_jev"];
+      return row;
+    };
+    return apply(...args);
+  };
+  expect((await f.operator.decide(approve(p))).status).toBe("stale");
+  expect(f.effects.applied).toEqual([]);
+});
+
+it("never issues a grant for a superseded plan or a blocked item", async () => {
+  const f = fixture();
+  f.plan.prerequisites.push({ grant: "route_jev", reason: "missing" });
+  const p = await f.requester.request(caller, project);
+  expect(p.status).toBe("blocked");
+  await expect(f.operator.decide(approve(p, ["route_jev"]))).rejects.toThrow();
+  f.plan.head = "def";
+  expect((await f.operator.decide(approve(p))).approvedGrants).toEqual([]);
+  const next = await f.operator.decide({ ...approve(p), action: "refresh" });
+  const partial = await f.operator.decide(approve(next, next.plan.requiredGrants));
+  expect(partial.status).toBe("partial");
+  expect(partial.approvedGrants).toEqual(["pr_late"]);
+  expect(f.effects.applied).toEqual([["pr_late"]]);
+});
+
+it("keeps a denied decision terminal when the origin cannot accept its wakeup", async () => {
+  const f = fixture();
+  f.ports.resume = async () => { throw new Error("offline"); };
+  const p = await f.requester.request(caller, project);
+  const denied = await f.operator.decide({ id: p.id, version: p.version, action: "deny", reason: "No changes" });
+  expect(denied.reason).toContain("No changes");
+  expect(denied.reason).toContain("delivery failed");
+  expect(await f.operator.decide(approve(p))).toEqual(denied);
+  expect(f.effects.applied).toEqual([]);
+  expect(f.effects.created).toBe(0);
+});

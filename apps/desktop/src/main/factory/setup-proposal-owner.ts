@@ -76,7 +76,8 @@ export function desktopSetupProposals(
     apply: (plan, grants, authorize) => reconciler.apply(plan, grants, authorize),
     origin(thread, project, turnId) {
       if (turnId && registry.getActiveTurnForThread(thread)?.turnId !== turnId) return;
-      return local(thread, project);
+      const row = local(thread, project);
+      return row && { title: row.title, stamp: JSON.stringify([row.model, row.reasoningEffort]) };
     },
     async candidate(origin, project) {
       for (const thread of store.agents()) {
