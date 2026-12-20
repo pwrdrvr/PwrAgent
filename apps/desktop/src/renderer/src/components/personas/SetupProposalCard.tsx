@@ -32,7 +32,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
     ? "expired" : proposal.status;
   const pending = status === "pending" || status === "blocked";
   const projectPath = plan.projectKey.replace(/^directory:/, "");
-  const projectName = projectPath.split(/[\/]/).filter(Boolean).at(-1) ?? projectPath;
+  const projectName = projectPath.split(/[\\/]/).filter(Boolean).at(-1) ?? projectPath;
   const scope = [projectPath, plan.instanceLabel || plan.instanceId, id].join("\n");
   const blocked = new Map<FactorySetupGrant, Set<string>>();
   for (const { grant, reason } of plan.prerequisites) {

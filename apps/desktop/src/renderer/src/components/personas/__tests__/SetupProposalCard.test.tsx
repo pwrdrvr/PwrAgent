@@ -234,3 +234,9 @@ it("shows project and machine scope and only offers refresh after expiry", () =>
   expect(screen.getByText("Refresh proposal")).toHaveClass("button--primary");
   expect(screen.getByText(/New Setup Agent \(not created\)/)).toBeVisible();
 });
+
+it("shows the basename for a Windows directory while retaining the full scope tooltip", () => {
+  const path = String.raw`C:\Projects\Editor`;
+  render(<SetupProposalCard proposal={{ ...proposal, plan: { ...proposal.plan, projectKey: "directory:" + path } }} busy={false} />);
+  expect(screen.getByText("Editor").getAttribute("data-tooltip")).toContain(path);
+});
