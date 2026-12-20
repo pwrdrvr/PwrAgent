@@ -1,5 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
-import { installRecorder, type Operation, type Outcome } from "@pwragent/shared/app-observability";
+import { installRecorder, type Operation, type Outcome, type Refresh } from "@pwragent/shared/app-observability";
 import { getMainLogger } from "../log";
 
 export const PWF3_OTLP_ENDPOINT_ENV = "PWRAGENT_FEDERATION_OTLP_ENDPOINT";
@@ -319,15 +320,61 @@ export class Pwf3OtlpExporter {
   private stalls = 0;
   private lag = 0;
 
-  recordOperation(name: Operation, elapsedMs: number, result: Outcome): void {
-    const attributes = () => [kvString("operation", name), kvString("result", result)];
-    this.addHistogram(this.operations, name + result, elapsedMs, attributes, () => [], "other");
-    this.revision++;
-    if (this.spans.length >= 512 || (elapsedMs < 10 && result === "ok" && Math.random() >= 1 / 256)) return;
-    const end = this.now();
-    this.spans.push({
-      traceId: randomBytes(16).toString("hex"),
+  private readonly context = new AsyncLocalStorage<{
+    traceId: string;
+    spanId: string;
+    children: object[];
+  }>();
+  private readonly rows = new Map<string, CounterEntry>();
+  private readonly bytes = new Map<string, CounterEntry>();
+
+  async refresh<T>(name: Refresh, trigger: string | undefined, load: () => Promise<T>, sentAt?: number): Promise<T> {
+    const parent = this.context.getStore();
+    const context = {
+      traceId: parent?.traceId ?? randomBytes(16).toString("hex"),
       spanId: randomBytes(8).toString("hex"),
+      children: parent?.children ?? [],
+    };
+    const start = performance.now();
+    const reason = trigger && ["user", "scheduled", "post-turn", "demand", "refresh", "continuation",
+      "rebaseline", "pins", "renderer", "owner", "remote"].includes(trigger) ? trigger : "other";
+    let outcome: Outcome = "error";
+    try {
+      const value = await this.context.run(context, load);
+      outcome = "ok";
+      try {
+        const record = value as Record<string, unknown> | undefined;
+        const rows = Array.isArray(value) ? value : [record?.entries, record?.threads, record?.prs,
+          record?.projects, record?.observations].find(Array.isArray);
+        const attrs = () => [kvString("operation", name), kvString("trigger", reason)];
+        this.addCounter(this.rows, name + reason, rows?.length ?? 0, attrs, () => [], "other");
+        this.addCounter(this.bytes, name + reason, Buffer.byteLength(JSON.stringify(value) ?? ""), attrs, () => [], "other");
+      } catch {
+        // Non-JSON results must still reach their caller.
+      }
+      return value;
+    } finally {
+      const elapsed = performance.now() - start;
+      const end = this.now();
+      const queued = typeof sentAt === "number" && sentAt <= end && sentAt >= end - 300_000;
+      this.recordOperation(name, queued ? end - sentAt : elapsed, outcome, reason, context, end);
+    }
+  }
+
+  recordOperation(name: Operation, elapsedMs: number, result: Outcome, reason?: string,
+    current?: { traceId: string; spanId: string; children: object[] }, end = this.now()): void {
+    const attributes = () => [kvString("operation", name), kvString("result", result),
+      ...(reason ? [kvString("trigger", reason)] : [])];
+    this.addHistogram(this.operations, name + result + reason, elapsedMs, attributes, () => [], "other");
+    this.revision++;
+    const parent = this.context.getStore();
+    const children = current?.children ?? parent?.children;
+    if (this.spans.length >= 512 || (parent && parent.children.length >= 64)) return;
+    if (!parent && elapsedMs < 10 && result === "ok" && Math.random() >= 1 / 256) return;
+    const span = {
+      traceId: current?.traceId ?? parent?.traceId ?? randomBytes(16).toString("hex"),
+      spanId: current?.spanId ?? randomBytes(8).toString("hex"),
+      parentSpanId: parent?.spanId,
       name, kind: 1,
       startTimeUnixNano: toNanoString(end - elapsedMs),
       endTimeUnixNano: toNanoString(end),
@@ -335,7 +382,12 @@ export class Pwf3OtlpExporter {
         ? [...attributes(), kvString("db.system.name", "sqlite"), kvString("db.connection", "writer")]
         : attributes(),
       status: { code: result === "ok" ? 0 : 2 },
-    });
+    };
+    if (parent) parent.children.push(span);
+    else {
+      this.spans.push(span);
+      if (children) this.spans.push(...children.slice(0, 512 - this.spans.length));
+    }
   }
 
   start(): void {
@@ -612,6 +664,8 @@ export class Pwf3OtlpExporter {
       });
     };
 
+    pushSum("pwragent.refresh.rows", "{row}", this.rows);
+    pushSum("pwragent.refresh.bytes", "By", this.bytes);
     pushSum("pwragent.federation.wire.bytes", "By", this.wireBytes);
     pushSum("pwragent.federation.uncompressed.bytes", "By", this.uncompressedBytes);
     pushSum("pwragent.federation.frames", "{frame}", this.frames);

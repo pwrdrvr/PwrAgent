@@ -1,3 +1,4 @@
+import { recorder } from "@pwragent/shared/app-observability";
 import { readRetainedTranscriptAudio } from "../../app-server/transcript-audio";
 import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
 import { LiveCollections } from "../../app-server/pwf3-live-collections";
@@ -1061,7 +1062,7 @@ export function registerAppServerIpcHandlers(
     return readCollectionIpc(collections, getDesktopNavigationQueryPool(), bytes);
   });
   ipcMain.removeHandler(OWNER_REQUEST_CHANNEL);
-  ipcMain.handle(OWNER_REQUEST_CHANNEL, async (event, request: OwnerNavigationRequest, consumerId?: string) => {
+  ipcMain.handle(OWNER_REQUEST_CHANNEL, async (event, request: OwnerNavigationRequest, consumerId?: string, sentAt?: number) => {
     const query = request.method === "backend.getNavigationQueryPage" ? request.params : undefined;
     const dispatch = () => withNavigationConsumer(event, consumerId, async (token) => {
       if (request.method !== "backend.getNavigationQueryPage") return ownerNavigationTransport.request(request, token);
@@ -1072,6 +1073,12 @@ export function registerAppServerIpcHandlers(
         && isProjectProofCoordinate(windowProjectProofView) ? { sender: event.sender.id, view: windowProjectProofView } : undefined;
       return windowPageDeltas.encode(token, windowPageBase, page, project);
     });
+    const sink = recorder;
+    if (query && sink) {
+      return sink.refresh("renderer.navigation", "renderer", () =>
+        sink.refresh("ipc.navigation", "renderer", () =>
+          listingDiagnostics.trace("ipc", { ...listingRequestFields(query), sender: event.sender.id }, dispatch)), sentAt);
+    }
     return query
       ? listingDiagnostics.trace("ipc", { ...listingRequestFields(query), sender: event.sender.id }, dispatch)
       : dispatch();

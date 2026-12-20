@@ -1,3 +1,4 @@
+import { recorder } from "@pwragent/shared/app-observability";
 import { retainedPageBudgetDetail } from "@pwragent/shared/contracts/pwf3-domain";
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -586,6 +587,18 @@ export class NavigationQueryStore {
   ) {}
 
   async readPage(params: {
+    loadIndex: () => Promise<NavigationQueryIndex>;
+    pullRequests?: NavigationPullRequestProjection;
+    /** Reuse projected entries and their ordered content digest across sidebar generations. */
+    incremental?: boolean;
+    request: NavigationQueryRequest;
+    scopeKey: string;
+  }): Promise<NavigationQueryPage> {
+    return recorder ? recorder.refresh("owner.navigation", params.request.readReason ?? "demand", () => this.observeReadPage(params))
+      : this.observeReadPage(params);
+  }
+
+  private async observeReadPage(params: {
     loadIndex: () => Promise<NavigationQueryIndex>;
     pullRequests?: NavigationPullRequestProjection;
     /** Reuse projected entries and their ordered content digest across sidebar generations. */

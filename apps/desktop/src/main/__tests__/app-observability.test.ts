@@ -47,3 +47,30 @@ it("observes an already-open connection without writing or leaking payloads", as
     db.close();
   }
 });
+
+it("links nested work across awaits while keeping refresh results and reasons private", async () => {
+  const bodies: Record<string, string> = {};
+  const exporter = new Pwf3OtlpExporter({
+    endpoint: "http://127.0.0.1:4318",
+    fetchImpl: async (url, init) => {
+      bodies[new URL(url).pathname] = init.body;
+      return { ok: true, status: 200 };
+    },
+  });
+  const page = { entries: [{ title: "private title" }] };
+  expect(await exporter.refresh("renderer.navigation", "private reason", () =>
+    exporter.refresh("owner.navigation", "demand", async () => {
+      await Promise.resolve();
+      exporter.recordOperation("sqlite.commit", 20, "ok");
+      return page;
+    }), Date.now() - 100)).toBe(page);
+  await exporter.flush();
+  const spans = JSON.parse(bodies["/v1/traces"]).resourceSpans[0].scopeSpans[0].spans;
+  const find = (name: string) => spans.find((span: { name: string }) => span.name === name);
+  expect(find("sqlite.commit").parentSpanId).toBe(find("owner.navigation").spanId);
+  expect(find("owner.navigation").parentSpanId).toBe(find("renderer.navigation").spanId);
+  expect(find("sqlite.commit").traceId).toBe(find("renderer.navigation").traceId);
+  expect(bodies["/v1/metrics"]).toContain("pwragent.refresh.rows");
+  expect(bodies["/v1/metrics"]).toContain("pwragent.refresh.bytes");
+  expect(JSON.stringify(bodies)).not.toContain("private");
+});
