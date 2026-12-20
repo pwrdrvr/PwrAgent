@@ -536,7 +536,10 @@ function pageForReader(page: NavigationQueryPage, generation: NavigationQueryGen
   if (share && proof) mutable.metadataDependencies = { ...proof, threadKeys: [] };
   const detached = structuredClone(mutable);
   if (share && detached.metadataDependencies) detached.metadataDependencies.threadKeys = keys;
-  return directoryGitProof ? { ...detached, directoryGitProof } : detached;
+  const result = directoryGitProof ? { ...detached, directoryGitProof } : detached;
+  const bytes = recorder?.navigationBytes.get(page);
+  if (bytes !== undefined) recorder?.navigationBytes.set(result, bytes);
+  return result;
 }
 
 function pageBase(params: {
@@ -1243,6 +1246,8 @@ export class NavigationQueryStore {
     if (!page.unchanged && !page.rangeUnchanged && directoryGitProof && fits(serializedBytes({ directoryGitProof }) - 1)) {
       page.directoryGitProof = directoryGitProof;
     }
+    // Preserve the existing wire budget calculation without putting telemetry on the page.
+    recorder?.navigationBytes.set(page, bytes);
   }
 
   private retainGeneration(

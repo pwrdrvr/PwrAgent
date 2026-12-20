@@ -6,6 +6,8 @@ export type Operation = Refresh | "sqlite.begin" | "sqlite.commit" | "sqlite.rol
 export type Outcome = "ok" | "busy" | "error";
 
 export interface AppRecorder {
+  /** Exact JSON size of a navigation snapshot, shared across its delivery layers. */
+  readonly navigationBytes: WeakMap<object, number>;
   refresh<T>(name: Refresh, trigger: string | undefined, load: () => Promise<T>, sentAt?: number): Promise<T>;
   recordOperation(name: Operation, elapsedMs: number, result: Outcome): void;
 }
