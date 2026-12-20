@@ -6,7 +6,7 @@ import type { NavigationQueueProjectionRequest, FederationNavigationPageRequest,
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { Pwf3DesktopNavigation, type Reader } from "./pwf3-desktop-navigation";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
-import type { DirectoryEngine, FederationProtocolEngine, TurnEngine } from "./federation-coordinator";
+import type { DirectoryEngine, FederationProtocolEngine, HistoryEngine, TurnEngine } from "./federation-coordinator";
 
 type RenameCommand = Omit<Extract<Dispatch, { tag: "thread.rename" }>, "owner" | "payloadHash">;
 
@@ -28,7 +28,13 @@ export class Pwf3Engine implements FederationProtocolEngine {
   }
 
   constructor(private readonly client: { dispatch?(command: RenameCommand): Promise<Receipt>; peer?: string; navigation?: Reader },
-    private readonly defaultPageSize = 50, private readonly turnPort?: TurnEngine) {}
+    private readonly defaultPageSize = 50, private readonly turnPort?: TurnEngine,
+    private readonly historyPort?: HistoryEngine) {}
+
+  get history(): HistoryEngine {
+    if (!this.historyPort) throw Object.assign(new Error("History unavailable"), { code: WireErrorCode.ERR_UPGRADE_REQUIRED });
+    return this.historyPort;
+  }
 
   get turns(): TurnEngine {
     if (!this.turnPort) throw Object.assign(new Error("Turns unavailable"), { code: WireErrorCode.ERR_UPGRADE_REQUIRED });

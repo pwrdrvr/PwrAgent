@@ -1,10 +1,11 @@
+import { replayImages } from "./pwf3-history-entry";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, copyFile, link, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
 import { fields } from "@pwragent/federation/pwf3-transport/session";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import type { AppServerThreadEntry, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import { MCP_RESOURCE_IMAGE_MIME_TYPES, parseTranscriptImageUrl } from "@pwragent/shared/transcript-image-sources";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
@@ -37,11 +38,6 @@ type Access = {
 
 function fail(code: E = E.ERR_SCOPE_DENIED): never {
   throw Object.assign(new Error("Desktop resource unavailable"), { code });
-}
-
-export function replayImages(entry: AppServerThreadEntry) {
-  return entry.type === "message" ? entry.parts?.filter(part => part.type === "image") ?? []
-    : entry.type === "activity" ? entry.details.flatMap(detail => detail.images ?? []) : [];
 }
 
 // History carries a stable selector, never a local URL or an open transport

@@ -2142,7 +2142,7 @@ class DesktopAppServerService {
     }
     const backend = request.backend ?? "codex";
     const registry = getDesktopBackendRegistry();
-    const response = await registry.readThread({
+    const response = await localEngine("local", ownerCapabilities(registry)).history({
       ...pickRegistryReadThreadRequest(request),
       backend,
     });

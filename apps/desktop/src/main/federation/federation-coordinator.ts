@@ -1,3 +1,4 @@
+import type { FederationThreadReadData, FederationThreadReadRequest } from "./federation-thread-read";
 import type { DirectoryChange, DirectoryRow, DirectorySink } from "@pwragent/owner-core/owner-directory";
 import type { OwnerTranscripts, TranscriptSink } from "@pwragent/owner-core/owner-transcripts";
 import { isRemoteFederationTarget, type FederationRemoteTarget, type FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -22,7 +23,10 @@ export interface DirectoryEngine {
   publish(change: DirectoryChange, snapshot: () => IterableIterator<DirectoryRow>): void;
 }
 
+export type HistoryEngine = (request: FederationThreadReadRequest) => Promise<FederationThreadReadData>;
+
 export interface FederationProtocolEngine {
+  history: HistoryEngine;
   readonly turns: TurnEngine;
   sidebar(request: FederationNavigationPageRequest,
     options?: FederationRpcRequestOptions): Promise<FederationNavigationPageResult>;

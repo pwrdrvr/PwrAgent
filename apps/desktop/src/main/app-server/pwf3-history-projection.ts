@@ -28,9 +28,14 @@ export interface HistorySnapshot {
   readonly length: number;
   readonly previousCursor?: string;
   indexOf(turnId: string): number;
-  at(index: number): { turnId: string; items: IndexedSegments; revision?: string };
+  at(index: number): { turnId: string; items: IndexedSegments; revision?: string; size?: number };
 }
-export type CaptureHistory = (thread: ThreadKey, signal: AbortSignal, latestLimit?: number) => Promise<HistorySnapshot | undefined>;
+export interface HistorySelection {
+  beforeTurnId?: string;
+  desktop?: boolean;
+  gap?: boolean;
+}
+export type CaptureHistory = (thread: ThreadKey, signal: AbortSignal, latestLimit?: number, selection?: HistorySelection) => Promise<HistorySnapshot | undefined>;
 
 // Normalize once when indexing a turn. Offsets within text are UTF-8 bytes.
 // Replayed segments retain the first occurrence of each (turn, item, offset).
@@ -81,7 +86,9 @@ interface Position {
 }
 
 interface Gap extends Position {
-  latestLimit?: number;
+  latestLimit: number;
+  beforeTurnId?: string;
+  desktop?: true;
   revision?: string;
   turnId: string;
   start: number;
@@ -92,7 +99,7 @@ interface Gap extends Position {
 // Upper bound for the map, five integer keys, text length prefixes and u32.
 // Reserve a separate 4 KiB for the window, cursors and RPC_OK wrapper.
 function cost(item: HistorySegment) {
-  return 32 + Buffer.byteLength(item.itemId) + Buffer.byteLength(item.role) + Buffer.byteLength(item.origin)
+  return 40 + (item.entry?.length ?? 0) + Buffer.byteLength(item.itemId) + Buffer.byteLength(item.role) + Buffer.byteLength(item.origin)
     + (typeof item.content === "string" ? Buffer.byteLength(item.content) : encodeCbor(encodeValue(resourceRef, item.content)).length);
 }
 
@@ -120,8 +127,20 @@ export class HistoryProjection {
     const gap = gapCursor && this.gaps.get(Buffer.from(gapCursor).toString("hex"));
     if (gapCursor && (!gap || gap.thread.threadId !== thread.threadId || gap.thread.backend !== thread.backend
       || gap.expires <= this.now())) return failure(E.ERR_CURSOR_EXPIRED);
-    const latestLimit = gap ? gap.latestLimit : beforeTurnId === undefined ? limit : undefined;
-    const view = await this.capture(thread, signal, latestLimit);
+    if (gap && gap.desktop !== request.desktop) return failure(E.ERR_CURSOR_EXPIRED);
+    const latestLimit = gap ? gap.latestLimit : limit;
+    const anchorId = gap ? gap.beforeTurnId : beforeTurnId;
+    let view: HistorySnapshot | undefined;
+    try {
+      view = await this.capture(thread, signal, latestLimit, {
+        beforeTurnId: anchorId, desktop: request.desktop, gap: !!gap,
+      });
+    } catch (error) {
+      if (signal.aborted) return failure(E.ERR_CANCELLED);
+      if (error instanceof Error && "code" in error
+        && (error.code === E.ERR_ITEM_TOO_LARGE || error.code === E.ERR_OVERLOADED_BUSY)) return failure(error.code);
+      throw error;
+    }
     if (signal.aborted) return failure(E.ERR_CANCELLED);
     if (!view) return failure(gap ? E.ERR_CURSOR_EXPIRED : E.ERR_RESOURCE_NOT_FOUND);
     const snapshot = { ...view.snapshot };
@@ -185,7 +204,7 @@ export class HistoryProjection {
         const token = randomBytes(24);
         if (this.gaps.size >= 256) this.gaps.delete(this.gaps.keys().next().value!);
         this.gaps.set(token.toString("hex"), {
-          latestLimit, thread: { ...thread }, turnId, index, revision, snapshotId: view.snapshotId, snapshot: { ...snapshot },
+          latestLimit, beforeTurnId: anchorId, desktop: request.desktop, thread: { ...thread }, turnId, index, revision, snapshotId: view.snapshotId, snapshot: { ...snapshot },
           start: left, end: right, expires: this.now() + 300_000,
         });
         window.gapCursor = token;

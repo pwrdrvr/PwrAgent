@@ -102,32 +102,9 @@ export class HistorySearchRpc {
       if (page.value.turns.some(t => anchors.has(t.turnId))) return failure(E.ERR_INVALID_REQUEST);
       turn = page.value.turns.find(t => t.turnId === turnId);
     }
-    let cursor = page.value.gapCursor;
-    if (!cursor) {
-      if (turn.gapAfterOffset !== undefined) return failure(E.ERR_INVALID_REQUEST);
-      return { ok: true, value: assistantReply(historySegments(turn.items), request) };
-    }
-    const { snapshot } = page.value;
-    if (turn.gapAfterOffset === undefined || turn.gapAfterOffset < 1 || turn.gapAfterOffset >= turn.items.length) {
-      return failure(E.ERR_INVALID_REQUEST);
-    }
-    const items = turn.items.slice(0, turn.gapAfterOffset);
-    const cursors = new Set<string>();
-    while (cursor) {
-      const key = Buffer.from(cursor).toString("hex");
-      if (cursors.has(key)) return failure(E.ERR_INVALID_REQUEST);
-      cursors.add(key);
-      const fill = await this.read({ thread, limit: 1, gapCursor: cursor }, remainingBudget(started, budget), signal, route);
-      if (!fill.ok) return fill;
-      const { turns, snapshot: current } = fill.value;
-      if (current.epoch !== snapshot.epoch || current.seq !== snapshot.seq) return failure(E.ERR_CURSOR_EXPIRED);
-      const interior = turns[0];
-      if (!interior || interior.turnId !== turnId || !interior.items.length) return failure(E.ERR_INVALID_REQUEST);
-      items.push(...interior.items);
-      cursor = fill.value.gapCursor;
-    }
-    items.push(...turn.items.slice(turn.gapAfterOffset));
-    return { ok: true, value: assistantReply(historySegments(items), request) };
+    const filled = await fillHistoryTurn(page.value, turn, gapCursor =>
+      this.read({ thread, limit: 1, gapCursor }, remainingBudget(started, budget), signal, route));
+    return filled.ok ? { ok: true, value: assistantReply(historySegments(filled.value), request) } : filled;
   }
 
   callStream(request: SearchRequest, budget: number, signal: AbortSignal, consume: ConsumeHit,
@@ -303,4 +280,36 @@ export class HistorySearchRpc {
     check();
     return result.ok ? encodeNativeResponse(call, result.value) : result;
   }
+}
+
+// Both desktop replay and targeted replies splice an interior into the
+// same immutable initial window. Never follow a gap into another turn.
+export async function fillHistoryTurn(page: HistoryWindow, turn: HistoryWindow["turns"][number],
+  read: (gapCursor: Uint8Array) => Promise<HistoryResult>): Promise<Pwf3IpcResult<HistorySegment[]>> {
+  let cursor = page.gapCursor;
+  if (!cursor && turn.gapAfterOffset === undefined) return { ok: true, value: turn.items };
+  const split = turn.gapAfterOffset;
+  if (!cursor || !split || split >= turn.items.length || page.turns.length !== 1) return failure(E.ERR_INVALID_REQUEST);
+  const items = turn.items.slice(0, split);
+  const seen = new Set<string>();
+  let bytes = 0;
+  while (cursor) {
+    const key = Buffer.from(cursor).toString("hex");
+    if (seen.has(key) || seen.size >= 256) return failure(E.ERR_INVALID_REQUEST);
+    seen.add(key);
+    const fill = await read(cursor);
+    if (!fill.ok) return fill;
+    const { turns, snapshot } = fill.value;
+    if (snapshot.epoch !== page.snapshot.epoch || snapshot.seq !== page.snapshot.seq) return failure(E.ERR_CURSOR_EXPIRED);
+    const inside = turns[0];
+    if (turns.length !== 1 || !inside || inside.turnId !== turn.turnId || !inside.items.length) return failure(E.ERR_INVALID_REQUEST);
+    for (const item of inside.items) {
+      bytes += 128 + (item.entry?.length ?? 0) + (typeof item.content === "string" ? 2 * item.content.length : 256);
+      if (bytes > 32 * 1024 * 1024) return failure(E.ERR_ITEM_TOO_LARGE);
+    }
+    items.push(...inside.items);
+    cursor = fill.value.gapCursor;
+  }
+  items.push(...turn.items.slice(split));
+  return { ok: true, value: items };
 }

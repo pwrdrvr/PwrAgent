@@ -2,7 +2,7 @@ import { OwnerDirectory } from "./owner-directory";
 import { OwnerTranscripts, type TranscriptSource } from "./owner-transcripts";
 import type { NavigationQueueProjection, ThreadQueuedTurnSummary, NavigationQueryPage, NavigationQueryRequest, NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import { projectNavigationQuery, type NavigationQueryIndex, type NavigationQueryMaterialization } from "./navigation-query-projection";
-import type { RenameThreadRequest, RenameThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerReadThreadRequest, AppServerReadThreadResponse, RenameThreadRequest, RenameThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 import { durableFederationCallerScope, DurableTurnRequestError, type SubmitDurableTurnRequest, type GetDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
 import type { DurableTurnRequestService } from "./durable-turn-request-service";
 import type { ThreadAuthority } from "./thread-origin";
@@ -264,7 +264,30 @@ export class OwnerTurns {
   }
 }
 
+export interface HistorySource {
+  readThread(request: AppServerReadThreadRequest & { preserveAutomaticArchive?: true }): Promise<AppServerReadThreadResponse>;
+}
+
+// Display reads retain the caller's enrichment policy. Snapshot reads are
+// observations, including every provider continuation during a capture.
+export class OwnerHistory {
+  constructor(private readonly source: HistorySource) {}
+
+  readThread(request: AppServerReadThreadRequest) {
+    const { backend = "codex", federationTarget: _target, ...fields } = request;
+    return this.source.readThread({ ...fields, backend });
+  }
+
+  snapshot(request: Pick<AppServerReadThreadRequest, "backend" | "threadId" | "limit" | "before">) {
+    return this.source.readThread({
+      ...request, includeTurns: true, includeAccounting: false, viewOnly: true,
+      preserveAutomaticArchive: true, countsAsActivity: false,
+    });
+  }
+}
+
 export interface OwnerCapabilitiesHost {
+  readonly history: OwnerHistory;
   readonly directory: OwnerDirectory;
   readonly transcripts: OwnerTranscripts;
   readonly turns: OwnerTurns;
@@ -274,7 +297,7 @@ export interface OwnerCapabilitiesHost {
 
 export function createOwnerCapabilitiesHost(port: {
   renameThread(request: RenameThread): Promise<RenameThreadResponse>;
-} & Partial<TranscriptSource>, navigation: OwnerNavigationService): OwnerCapabilitiesHost {
+} & Partial<TranscriptSource>, navigation: OwnerNavigationService, history: OwnerHistory): OwnerCapabilitiesHost {
   function authorizeRename(context: OwnerOperationContext, target: Thread) {
     context.signal?.throwIfAborted();
     if (context.deadlineAt !== undefined && context.deadlineAt <= Date.now()) {
@@ -290,6 +313,7 @@ export function createOwnerCapabilitiesHost(port: {
 
   return {
     navigation,
+    history,
     directory: new OwnerDirectory(),
     transcripts: new OwnerTranscripts(port.onEvent ? { onEvent: listener => port.onEvent!(listener) } : undefined),
     turns: new OwnerTurns(),

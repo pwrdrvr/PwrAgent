@@ -1,3 +1,4 @@
+import { decodeEntry, entrySegments } from "./pwf3-history-entry";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
@@ -91,6 +92,7 @@ export class TranscriptWindow {
     if (!this.items.size) return { ...view, snapshot };
     const seen = new Set<string>();
     const result: HistorySegment[] = [];
+    const metadata = new Map<string, HistorySegment[]>();
     const add = (itemId: string) => {
       if (seen.has(itemId)) return;
       seen.add(itemId);
@@ -104,10 +106,26 @@ export class TranscriptWindow {
         if (bytes.length < item.offset || (bytes[item.offset] & 0xc0) === 0x80) throw new CommandError(E.ERR_CURSOR_EXPIRED);
         content = bytes.toString("utf8", 0, item.offset);
       }
+      const pieces = metadata.get(itemId);
+      if (pieces) {
+        const message = decodeEntry(turnId, pieces);
+        if (message.type !== "message") throw new CommandError(E.ERR_CURSOR_EXPIRED);
+        // Parts can mirror uncommitted provider text. A live cut admits
+        // only the committed prefix through the very same byte offset.
+        if (message.parts?.some(part => part.type === "text") && content !== provider.get(itemId)?.join("")) {
+          message.parts = [{ type: "text", text: content }, ...message.parts.filter(part => part.type !== "text")];
+          result.push(...entrySegments(message));
+        } else result.push(...pieces);
+      }
       result.push({ role: "assistant", origin: "message", offset: 0, itemId, content });
     };
     for (const item of original) {
-      if (this.items.has(item.itemId) && item.role === "assistant" && typeof item.content === "string") add(item.itemId);
+      if (item.entry && provider.has(item.itemId)) {
+        const pieces = metadata.get(item.itemId) ?? [];
+        pieces.push(item);
+        metadata.set(item.itemId, pieces);
+      } else if (this.items.has(item.itemId) && item.role === "assistant" && typeof item.content === "string") add(item.itemId);
+      else if (provider.has(item.itemId) && !this.items.get(item.itemId)?.offset) continue;
       else result.push(item);
     }
     for (const id of this.items.keys()) add(id);

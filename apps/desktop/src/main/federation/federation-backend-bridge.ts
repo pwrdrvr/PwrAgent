@@ -188,8 +188,7 @@ import type {
 import {
   federationReadThreadDedupKey,
   projectFederationThreadRead,
-  materializeFederationThreadRead,
-  type FederationThreadReadData, type FederationThreadReadRequest, type FederationThreadReadResponse,
+  type FederationThreadReadData, type FederationThreadReadRequest,
 } from "./federation-thread-read";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
 import { projectFederatedLaunchpad } from "@pwragent/shared/contracts/navigation";
@@ -1506,6 +1505,7 @@ export const REMOTE_PROJECT_METHODS = {
 } satisfies Record<RemoteProjectAction, FederationBackendMethod>;
 
 export function registerFederationBackendHandlers(params: {
+  historyPaging?: "entry" | "provider";
   ownerHost?: () => ReturnType<typeof ownerCapabilities>;
   envelopeAuthority?: EnvelopeAuthority;
   detailAuthority?: DetailAuthority;
@@ -1724,34 +1724,11 @@ export function registerFederationBackendHandlers(params: {
     FEDERATION_BACKEND_METHODS.readThread,
     async (envelope) => {
       const request = envelope.params as FederationThreadReadRequest;
-      let response = await params.backend.readThread(request);
-
-      // Federation needs the complete replay to mint reliable cursors for a
-      // backend that does not expose native pagination. Some backends honor
-      // before/limit while still reporting supportsPagination=false, so retry
-      // without those bounds only after the bounded read proves that native
-      // pagination is unavailable.
-      if (
-        request.includeTurns !== false
-        && request.limit !== 0
-        && !response.replay.pagination.supportsPagination
-        && (request.before !== undefined || request.limit !== undefined)
-      ) {
-        const boundedReadDurationMs = response.readDurationMs;
-        const {
-          before: _before,
-          limit: _limit,
-          ...unpagedRequest
-        } = request;
-        response = await params.backend.readThread(unpagedRequest);
-        if (typeof boundedReadDurationMs === "number") {
-          response = {
-            ...response,
-            readDurationMs:
-              boundedReadDurationMs + (response.readDurationMs ?? 0),
-          };
-        }
-      }
+      // The desktop registry owns provider cursors. A host that needs
+      // entry-ID paging declares it at registration, before the only read.
+      const { before: _before, limit: _limit, ...unpaged } = request;
+      const response = await params.backend.readThread(params.historyPaging === "entry"
+        && request.includeTurns !== false && request.limit !== 0 ? unpaged : request);
 
       // Bound non-paginating replays before they reach the federation
       // transport's per-frame receive ceiling.
@@ -3084,7 +3061,11 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return undefined;
   }
 
-  private engines() {
+  protected nativeHistory(_client: DesktopDomainClient): FederationProtocolEngine["history"] | undefined {
+    return undefined;
+  }
+
+  protected engines() {
     const legacy = () => new LegacyV2Engine(this.rpc, async input => {
       const items = this.qualifyThreadLinks(input);
       return this.prepareTurnInput ? this.prepareTurnInput(items) : items;
@@ -3092,7 +3073,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return {
       native: () => {
         const client = this.desktop?.();
-        return client && new Pwf3Engine(client, 100, this.nativeTurns(client, legacy().turns));
+        return client && new Pwf3Engine(client, 100, this.nativeTurns(client, legacy().turns), this.nativeHistory(client));
       },
       legacy,
     };
@@ -3311,10 +3292,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     const key = federationReadThreadDedupKey(request);
     const pending = this.pendingThreadReads.get(key);
     if (pending) return await pending;
-    const read = this.rpc.request<FederationThreadReadResponse>({
-      method: FEDERATION_BACKEND_METHODS.readThread,
-      params: request,
-    }).then((response) => this.transformReadThreadResponse(materializeFederationThreadRead(response)));
+    const read = this.engines().legacy().history(request).then(response => this.transformReadThreadResponse(response));
     // Share concurrent card/window hydration, without caching a settled replay.
     // The RPC layer still owns admission; cap only this deduplication metadata.
     if (this.pendingThreadReads.size < 32) this.pendingThreadReads.set(key, read);

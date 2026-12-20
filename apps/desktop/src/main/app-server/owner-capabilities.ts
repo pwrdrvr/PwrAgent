@@ -3,7 +3,7 @@ import type { DurableTurnRequestService } from "@pwragent/owner-core/durable-tur
 import { FederationCoordinator, type FederationProtocolEngine, type TurnEngine } from "../federation/federation-coordinator";
 import { getDesktopNavigationQueryStore } from "./navigation-query-store";
 import { isExplicitSettledPrRequest, navigationPullRequestProjection } from "./navigation-query-source";
-import { createOwnerCapabilitiesHost, OwnerNavigationService, type SidebarContext, type SidebarSource, type OwnerCapabilitiesHost } from "@pwragent/owner-core/owner-capabilities";
+import { createOwnerCapabilitiesHost, OwnerHistory, OwnerNavigationService, type SidebarContext, type SidebarSource, type OwnerCapabilitiesHost } from "@pwragent/owner-core/owner-capabilities";
 import { getDesktopNavigationDetailService } from "./navigation-detail-service";
 import type { DesktopBackendRegistry } from "./backend-registry";
 
@@ -24,7 +24,24 @@ export function localSidebarContext(owner: string, signal?: AbortSignal, deadlin
   return { owner, principal: owner, route: [owner], signal, deadlineAt, current: () => ({ navigation: true, git: true }) };
 }
 
-type Registry = Pick<DesktopBackendRegistry, "renameThread"> & Partial<Pick<DesktopBackendRegistry, "onEvent">>;
+type Registry = Pick<DesktopBackendRegistry, "renameThread"> & Partial<Pick<DesktopBackendRegistry, "onEvent" | "readThread">>;
+type HistoryPort = Partial<Pick<DesktopBackendRegistry, "readThread">>;
+const histories = new WeakMap<HistoryPort, OwnerHistory>();
+
+export function ownerHistory(registry: HistoryPort) {
+  let service = histories.get(registry);
+  if (!service) {
+    service = new OwnerHistory({
+      readThread(request) {
+        if (!registry.readThread) throw new Error("Missing owner history port");
+        return registry.readThread(request);
+      },
+    });
+    histories.set(registry, service);
+  }
+  return service;
+}
+
 const hosts = new WeakMap<Registry, OwnerCapabilitiesHost>();
 
 // Desktop and headless share a registry lifetime. Do not start federation or
@@ -32,7 +49,7 @@ const hosts = new WeakMap<Registry, OwnerCapabilitiesHost>();
 export function ownerCapabilities(registry: Registry): OwnerCapabilitiesHost {
   let host = hosts.get(registry);
   if (!host) {
-    host = createOwnerCapabilitiesHost(registry, ownerNavigation);
+    host = createOwnerCapabilitiesHost(registry, ownerNavigation, ownerHistory(registry));
     hosts.set(registry, host);
   }
   return host;
@@ -55,6 +72,7 @@ export function localEngine(owner: string, host: OwnerCapabilitiesHost, source?:
     current: () => ({ control: true, durable: true, attachments: true }),
   });
   return {
+    history: request => host.history.readThread(request),
     turns: {
       async start(request) {
         const start = ports?.start;

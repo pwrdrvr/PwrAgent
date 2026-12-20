@@ -389,3 +389,46 @@ it("does not flush another reader's pending text to establish a new baseline", a
     off();
   }
 });
+
+it("keeps pending provider parts out of the rich desktop cut, including repeated suffixes", async () => {
+  const { owner, backend } = await network(true);
+  const emit = (event: AgentEvent) => { for (const listener of owner.listeners) void listener(event); };
+  const stream = ownerCapabilities(owner.desktop.registry).transcripts.stream;
+  await backend.readThread(thread);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  emit(start);
+  emit(text("λ"));
+  owner.entries.push({ id: "i", type: "message", text: "λ", role: "assistant", turn: { id: "active" },
+    parts: [{ type: "text", text: "λ" }] });
+  const read = async () => (await backend.readThread(thread)).replay.entries.filter(entry => entry.id === "i");
+  try {
+    expect(await read()).toEqual([]);
+    stream.flush();
+    emit(text("λ"));
+    owner.entries[1] = { ...message("λλ"), parts: [{ type: "text", text: "λλ" }] };
+    expect(await read()).toMatchObject([{ text: "λ", parts: [{ type: "text", text: "λ" }] }]);
+    stream.flush();
+    expect(await read()).toMatchObject([{ text: "λλ", parts: [{ type: "text", text: "λλ" }] }]);
+  } finally {
+    stream.flush();
+    vi.useRealTimers();
+  }
+});
+
+it("pages before a committed live turn while its provider page still lags", async () => {
+  const { owner, backend } = await network(false);
+  const emit = (event: AgentEvent) => { for (const listener of owner.listeners) void listener(event); };
+  await backend.readThread(thread);
+  emit(start);
+  emit(text("λ"));
+  ownerCapabilities(owner.desktop.registry).transcripts.stream.flush();
+  const latest = await backend.readThread({ ...thread, limit: 1 });
+  expect(latest.replay.entries).toMatchObject([{ id: "i", text: "λ" }]);
+  const before = latest.replay.pagination.previousCursor;
+  expect(before).toBeTruthy();
+  const earlier = await backend.readThread({ ...thread, before, limit: 1 });
+  expect(earlier.replay.entries).toMatchObject([{ id: "msg" }]);
+  expect(earlier.replay.pagination.hasPreviousPage).toBe(false);
+  owner.entries.push({ id: "other", type: "message", role: "user", text: "?", turn: { id: "unknown" } });
+  await expect(backend.readThread({ ...thread, before, limit: 1 })).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+});

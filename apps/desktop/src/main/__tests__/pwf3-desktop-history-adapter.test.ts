@@ -275,3 +275,109 @@ it("reuses a thread index across incremental searches but invalidates on a new r
   expect(consume).toHaveBeenLastCalledWith(expect.objectContaining({ turnId: "replacement" }));
   expect(readThread).toHaveBeenCalledTimes(3);
 });
+
+it("stops after one earlier window and lookbehind even when the provider honors an omitted limit", async () => {
+  const { readThread, capture } = setup();
+  const visits: number[] = [];
+  readThread.mockImplementation(async ({ before, limit }: { before?: string; limit?: number }) => {
+    const end = Number(before ?? 1000);
+    const start = Math.max(0, end - (limit ?? end));
+    visits.push(end - start);
+    const page = response("unused", start ? String(start) : undefined);
+    page.replay.entries = Array.from({ length: end - start }, (_, i) => response(String(start + i)).replay.entries[0]!);
+    return page;
+  });
+  const history = new HistoryProjection(capture);
+  for (const end of [1000, 980, 960]) {
+    const page = await history.read({ thread, limit: 20, ...(end < 1000 && { beforeTurnId: String(end) }) }, signal);
+    expect(page.ok && page.value.turns.map(turn => +turn.turnId)).toEqual(Array.from({ length: 20 }, (_, i) => end - 20 + i));
+    expect(visits.at(-1)).toBeLessThanOrEqual(21);
+  }
+  expect(visits).toHaveLength(3);
+});
+
+it("stops an oversized entry-paged capture before accumulating every provider page", async () => {
+  const { readThread, capture } = setup();
+  const text = "x".repeat(1024 * 1024);
+  readThread.mockImplementation(async ({ before }) => {
+    const n = Number(before ?? 40);
+    const page = response("large", n > 1 ? String(n - 1) : undefined);
+    page.replay.entries = [{ id: String(n), type: "message", role: "assistant", turn: { id: "large" }, text }];
+    return page;
+  });
+  const page = await new HistoryProjection(capture).read({ thread, limit: 1 }, signal);
+  expect({ calls: readThread.mock.calls.length <= 33, ok: page.ok, code: !page.ok && page.error.code })
+    .toEqual({ calls: true, ok: false, code: E.ERR_ITEM_TOO_LARGE });
+});
+
+it("keeps a turnless note between its two surrounding items across entry pages", async () => {
+  const { readThread, capture } = setup();
+  const pages = ["ask", "note", "answer"].map((id, index) => {
+    const page = response(id, index ? String(index) : undefined);
+    page.replay.entries[0]!.turn = id === "note" ? undefined : { id: "turn" };
+    return page;
+  });
+  readThread.mockImplementation(async ({ before }) => pages[Number(before ?? 3) - 1]!);
+  const result = await new HistoryProjection(capture).read({ thread, limit: 1 }, signal);
+  expect(result.ok && result.value.turns.flatMap(turn => turn.items.map(item => item.itemId)))
+    .toEqual(["ask", "note", "answer"]);
+});
+
+it("bounds in-flight rows across viewers and releases the reservation on cancellation", async () => {
+  const entered = Promise.withResolvers<void>();
+  const text = "x".repeat(9 * 1024 * 1024);
+  const host = createDesktopHistoryAdapter({
+    registry: {
+      async readThread({ threadId, before }) {
+        if (before) {
+          entered.resolve();
+          return new Promise<AppServerReadThreadResponse>(() => {});
+        }
+        const page = response("t", threadId === "holding" ? "more" : undefined);
+        page.threadId = threadId;
+        page.replay.entries = [{ type: "reasoning", id: "m", turn: { id: "t" }, summary: ["one"], content: [text] }];
+        return page;
+      },
+    },
+    visible: () => true, cursor: () => ({ epoch: 1n, seq: 0n }),
+  });
+  const controller = new AbortController();
+  const holding = host("a")!.capture({ ...thread, threadId: "holding" }, controller.signal, 1);
+  await entered.promise;
+  const sibling = new HistoryProjection(host("b")!.capture);
+  try {
+    expect(await sibling.read({ thread, limit: 1 }, signal)).toMatchObject({
+      ok: false, error: { code: E.ERR_OVERLOADED_BUSY },
+    });
+  } finally {
+    controller.abort();
+    await expect(holding).rejects.toBe(controller.signal.reason);
+  }
+  expect((await sibling.read({ thread, limit: 1 }, signal)).ok).toBe(true);
+});
+
+it.each([false, true])("bounds cold and prior work on turnless pages (alternating parents %s)", async mixed => {
+  const { readThread, capture } = setup();
+  readThread.mockImplementation(async ({ before }) => {
+    const end = Number(before ?? 160);
+    const start = end - 8;
+    const page = response("unused", start ? String(start) : undefined);
+    page.replay.entries = Array.from({ length: 8 }, (_, i) => {
+      const id = String(start + i);
+      return { type: "message", id, role: "assistant", text: id, turn: mixed && i % 2 ? { id: "t" + id } : undefined };
+    });
+    return page;
+  });
+  const history = new HistoryProjection(capture);
+  let beforeTurnId: string | undefined;
+  for (let end = 160; end; end -= 20) {
+    const page = await history.read({ thread, limit: 20, ...(beforeTurnId && { beforeTurnId }) }, signal);
+    if (!page.ok) throw new Error(JSON.stringify(page.error));
+    expect(page.value.turns.flatMap(turn => turn.items.map(item => +item.itemId)))
+      .toEqual(Array.from({ length: 20 }, (_, i) => end - 20 + i));
+    expect(readThread.mock.calls.length).toBeLessThanOrEqual(3);
+    readThread.mockClear();
+    beforeTurnId = page.value.earlierTurnId;
+    expect(!!beforeTurnId).toBe(end > 20);
+  }
+});

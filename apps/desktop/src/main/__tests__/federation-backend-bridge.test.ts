@@ -2510,7 +2510,7 @@ describe("federation backend bridge", () => {
       capabilities: ["thread_detail"],
       sendEnvelope: (envelope) => replies.push(envelope),
     });
-    registerFederationBackendHandlers({ router, backend });
+    registerFederationBackendHandlers({ router, backend, historyPaging: "entry" });
 
     await router.routeEnvelope({
       sourcePeerId: "viewer_one",
@@ -2577,25 +2577,10 @@ describe("federation backend bridge", () => {
         },
       },
     ]);
-    expect(backend.readThread).toHaveBeenNthCalledWith(1, {
-      backend: "codex",
-      threadId: "thread-1",
-      limit: 2,
-    });
-    expect(backend.readThread).toHaveBeenNthCalledWith(2, {
-      backend: "codex",
-      threadId: "thread-1",
-    });
-    expect(backend.readThread).toHaveBeenNthCalledWith(3, {
-      backend: "codex",
-      threadId: "thread-1",
-      before: "entry-3",
-      limit: 2,
-    });
-    expect(backend.readThread).toHaveBeenNthCalledWith(4, {
-      backend: "codex",
-      threadId: "thread-1",
-    });
+    expect(vi.mocked(backend.readThread).mock.calls).toEqual([
+      [{ backend: "codex", threadId: "thread-1" }],
+      [{ backend: "codex", threadId: "thread-1" }],
+    ]);
   });
 
   it("does not retry a remote messaging status probe as an unbounded transcript read", async () => {
@@ -2681,7 +2666,7 @@ describe("federation backend bridge", () => {
       capabilities: ["thread_detail"],
       sendEnvelope: (envelope) => replies.push(envelope),
     });
-    registerFederationBackendHandlers({ router, backend });
+    registerFederationBackendHandlers({ router, backend, historyPaging: "entry" });
 
     await router.routeEnvelope({
       sourcePeerId: "viewer_one",
@@ -2697,21 +2682,12 @@ describe("federation backend bridge", () => {
       },
     });
 
-    expect(backend.readThread).toHaveBeenNthCalledWith(1, {
-      backend: "codex",
-      threadId: "thread-1",
-      limit: 2,
-    });
-    expect(backend.readThread).toHaveBeenNthCalledWith(2, {
-      backend: "codex",
-      threadId: "thread-1",
-    });
-    expect(backend.readThread).toHaveBeenCalledTimes(2);
+    expect(backend.readThread).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "thread-1" });
     expect(replies[0]).toMatchObject({
       kind: "response",
       requestId: "latest-request",
       result: {
-        readDurationMs: 20,
+        readDurationMs: 3,
         replay: {
           entries: [{ id: "latest-user" }, { id: "latest-assistant" }],
           pagination: {

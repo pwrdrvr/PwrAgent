@@ -1,3 +1,5 @@
+import { localEngine, ownerCapabilities } from "../app-server/owner-capabilities";
+import { readThreadForPeer } from "../federation/federation-owner-thread-reads";
 import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
 import { createHash } from "node:crypto";
@@ -851,10 +853,7 @@ it.each([false, true])("keeps conditional rename and inherited Token Miser nativ
 
 it("never projects reasoning as an assistant reply", async () => {
   const { owner, backend } = await network(false);
-  owner.entries.push({ id: "r", type: "reasoning", summary: ["private"], turn: { id: "old" } });
-  const full = vi.spyOn(FederationRemoteBackendClient.prototype, "readThread")
-    .mockResolvedValue({ ...thread, replay: { entries: owner.entries, lastAssistantMessage: "needle" } } as never);
-  onTestFinished(() => full.mockRestore());
+  owner.entries.push({ id: "r", type: "reasoning", summary: ["private"], content: [], turn: { id: "old" } });
   const replay = (await backend.readThread(thread)).replay;
   expect(replay.lastAssistantMessage).toBe("needle");
   expect(replay.entries?.at(-1)?.type).toBe("reasoning");
@@ -1576,5 +1575,86 @@ it("rechecks the routed durable grant after an asynchronous owner admission chec
   owner.sourceCapabilities.clear();
   expect(await backend.submitTurnRequest(request)).toMatchObject({ state: "dispatched" });
   expect(submitTurn).toHaveBeenCalledOnce();
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("reads rich and turnless history once, retaining parent identities across gaps (gateway %s)", async routed => {
+  const { backend, owner, methods, legacy } = await network(routed);
+  const turn = { id: "old", rootTurnId: "root" };
+  owner.entries.unshift({ type: "message", id: "orphan", role: "user", text: "outside", createdAt: 7 });
+  owner.entries.push(
+    { type: "activity", id: "tools", summary: "ran", turn, itemIds: ["cmd"], details: [
+      { id: "cmd", kind: "command", label: "test", markdown: "🙂".repeat(80000), status: "completed" },
+    ] },
+    { type: "reasoning", id: "r", summary: ["thinking"], content: ["body"], turn },
+  );
+  const read = vi.spyOn(owner.desktop.registry, "readThread");
+  const replay = (await backend.readThread(thread)).replay;
+  expect(replay.entries).toEqual(owner.entries);
+  expect(replay.messages.map(message => message.id)).toEqual(["orphan", "msg"]);
+  expect(methods.filter(method => method === "thread.history").length).toBeGreaterThan(1);
+  expect(read).toHaveBeenCalledOnce();
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it("chooses compatibility before asking a portable-only owner for rich history", async () => {
+  const { backend, methods } = await network(false, false, undefined, undefined, 3);
+  const compat = vi.spyOn(FederationRemoteBackendClient.prototype, "readThread").mockResolvedValue({} as never);
+  onTestFinished(() => compat.mockRestore());
+  await backend.readThread(thread);
+  await backend.protocolEngine().history(thread);
+  expect(methods).not.toContain("thread.history");
+  expect(compat).toHaveBeenCalledTimes(2);
+});
+
+it.each([false, true])("matches owner, compatibility and native history through viewer conversion (embedded %s)", async embedded => {
+  const graph = await network(false);
+  const { owner, backend } = graph;
+  const { registry } = owner.desktop;
+  const entries = [
+    { type: "message" as const, role: "user" as const, id: "q", text: "prompt", turn: { id: "old" } },
+    { type: "activity" as const, id: "a", summary: "work", turn: { id: "old" }, details: [
+      { id: "q", kind: "command" as const, label: "tool", command: { displayCommand: "test", output: "done" } },
+    ] },
+    { type: "message" as const, id: "m", role: "assistant" as const, text: "done", turn: { id: "old" },
+      origin: { kind: "agent" as const }, parts: [{ type: "text" as const, text: "done" }] },
+  ];
+  const read = vi.spyOn(registry, "readThread").mockResolvedValue({
+    ...thread, fetchedAt: 0,
+    replay: { entries, messages: entries.filter(entry => entry.type === "message"), pagination: { supportsPagination: true, hasPreviousPage: false } },
+  });
+  Object.assign(owner.desktop.backend, { readThread: (request: typeof thread) => readThreadForPeer(registry, request) });
+  const { engine, capabilities } = legacyClient(graph, embedded);
+  capabilities.push("thread_detail");
+  const request = { ...thread, limit: 20 };
+  const local = await localEngine("owner", ownerCapabilities(registry)).history(request);
+  const compatibility = await engine.readThread(request);
+  const native = await backend.readThread(request);
+  expect(compatibility.replay.entries).toEqual(local.replay.entries);
+  expect(native.replay.entries).toEqual(local.replay.entries);
+  expect(read.mock.calls.map(([input]) => input.limit)).toEqual([20, 20, 21]);
+  expect(graph.methods).not.toContain("thread.subscribe");
+});
+
+it.each([false, true])("fills the requested window past an oversized earlier turn and keeps a stable anchor (gateway %s)", async routed => {
+  const { backend, owner, legacy } = await network(routed);
+  const entries = Array.from({ length: 8 }, (_, i) => ({
+    type: "message" as const, id: "m" + i, role: "assistant" as const, turn: { id: "t" + i },
+    text: i === 6 ? "a".repeat(550000) : String(i),
+  }));
+  const read = vi.spyOn(owner.desktop.registry, "readThread").mockImplementation(async ({ limit, before }) => {
+    const end = Number(before ?? entries.length);
+    const start = Math.max(0, end - limit!);
+    return { ...thread, fetchedAt: 0, replay: {
+      entries: entries.slice(start, end), messages: [],
+      pagination: { supportsPagination: true, hasPreviousPage: start > 0, previousCursor: String(start) },
+    } };
+  });
+  const first = await backend.readThread({ ...thread, limit: 3 });
+  expect(first.replay.entries).toEqual(entries.slice(5));
+  expect(read).toHaveBeenCalledOnce();
+  const second = await backend.readThread({ ...thread, limit: 3, before: first.replay.pagination.previousCursor });
+  expect(second.replay.entries).toEqual(entries.slice(2, 5));
+  expect(read.mock.calls.map(([input]) => input.before)).toEqual([undefined, "4"]);
   expect(legacy).not.toHaveBeenCalled();
 });

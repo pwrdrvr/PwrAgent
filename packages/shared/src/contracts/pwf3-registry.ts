@@ -359,15 +359,21 @@ export function descriptionFor(request: Infer<typeof describe>) {
 }
 
 export const history = refine(row({
-  thread: threadKey, limit, beforeTurnId: opt(id), gapCursor: opt(cursor),
+  thread: threadKey, limit, beforeTurnId: opt(id), gapCursor: opt(cursor), desktop: opt(lit(true)),
 }), "one history continuation", v => v.beforeTurnId === undefined || v.gapCursor === undefined);
-const segment = row({
+const segment = {
   itemId: id, role: one("user", "assistant", "tool", "system", "developer"),
   content: union(body, resourceRef), origin: id, offset: u32,
+};
+const turn = row({ turnId: id, items: array(row(segment), 512), gapAfterOffset: opt(u32) });
+const desktopTurn = row({
+  turnId: id, items: array(row({ ...segment, entry: opt(bytes(32768, 1)) }), 512), gapAfterOffset: opt(u32),
 });
-const turn = row({ turnId: id, items: array(segment, 512), gapAfterOffset: opt(u32) });
-export const historyWindow = row({
+const portableHistory = row({
   turns: array(turn, 200), earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
+});
+export const historyWindow = row({
+  turns: array(desktopTurn, 200), earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
 });
 
 // §8.9. Each key is a native discriminator. The migration inventory lives
@@ -1228,7 +1234,8 @@ function buildRegistry() {
   }
 
   register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
-  register("thread.history", 2, 3n, history, historyWindow);
+  register("thread.history", 2, 3n, history, portableHistory, {}, request =>
+    request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {});
   register("search.content", 1, 3n,
     row({ scope: tagged("kind", 1, [["thread", threadScope], ["project", row({ kind: lit("project"), projectKey: id, backend: opt(id) })]] as const), query: id, limit }), row({ count: u32 }), {
       streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL,

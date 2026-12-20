@@ -45,6 +45,8 @@ import { createPwf3CommandReceiptStore } from "../storage/desktop-federation-sto
 import { bindApplication } from "./pwf3-application";
 import { createDesktopDomainDispatcher, local, omitUndefinedFields, page as desktopPage, type DesktopServices } from "./pwf3-desktop-domain-adapter";
 import { createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
+import { decodeEntry, installImages } from "./pwf3-history-entry";
+import { fillHistoryTurn } from "./pwf3-history-search-rpc";
 import { createDesktopHistoryAdapter } from "./pwf3-desktop-history-adapter";
 import { setTimeout as waitForReceipt } from "node:timers/promises";
 import { terminalScreen, boundedBody, operatorText, policy as policyState, createDesktopPlatformHandlers, type DesktopPlatformServices } from "./pwf3-desktop-platform-handlers";
@@ -87,6 +89,7 @@ interface Services extends Pick<DesktopServices, "admin" | "recents" | "navigati
 type DesktopHost = Omit<Host, "domain" | "nativeScopes" | "historySearch" | "resources" | "routing" | "permissions"> & {
   routing: NonNullable<Host["routing"]>;
   permissions(): FederationReceiverPermissions & ReturnType<Host["permissions"]>;
+  routedThreadsVersion?(peer: string): number | undefined;
   desktop: Services;
 };
 
@@ -167,12 +170,15 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     cursors.set(id, value);
     return value;
   };
-  const projections = createDesktopHistoryAdapter({ registry, cursor, visible, media: desktopHistoryMedia(owner, access) });
+  const projections = createDesktopHistoryAdapter({ registry, history: ownerCapabilities(registry).history, cursor, visible, media: desktopHistoryMedia(owner, access) });
   // Install a viewer-specific producer before the read. Keep the history
   // index's invalidation cursor separate from the subscription replay log.
   type ThreadFeed = ReturnType<ReturnType<typeof createDesktopEventPublisher>["thread"]>;
   type Feed = Pick<ThreadFeed, "cursor" | "close">;
-  type Producer = ThreadFeed & { users: number };
+  type Producer = ThreadFeed & {
+    users: number;
+    liveEdge?: { epoch: ReplayCursor["epoch"]; turnId: string; previous: string };
+  };
   type Producers = { all: Map<string, Producer>; idle: Set<string> };
   const feeds = new Map<string, Producers>();
   // Only idle replay logs enter the eviction queue. Captures and subscribers
@@ -208,7 +214,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (seen.size === request.limit) return;
         }
       },
-      async capture(thread, signal, latestLimit) {
+      async capture(thread, signal, latestLimit, selection) {
         const link = ingress(viewer);
         if (!link || !visible(viewer, thread) || !isAppServerBackendKind(thread.backend)) return;
         if (sessions.get(viewer) !== link) {
@@ -226,17 +232,35 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         const group = feeds.get(viewer) ?? { all: new Map<string, Producer>(), idle: new Set<string>() };
         feeds.set(viewer, group);
         const active = registry.getActiveTurnForThread?.({ backend: thread.backend, threadId: thread.threadId })?.turnId;
-        const feed = group.all.get(id) ?? { ...publisher.thread(viewer, thread, link.signal, active), users: 0 };
+        const feed: Producer = group.all.get(id) ?? { ...publisher.thread(viewer, thread, link.signal, active), users: 0 };
         group.all.set(id, feed);
         const release = retain(group, id, feed);
         try {
           const snapshot = feed.cursor();
-          const result = await source.capture(thread, signal, latestLimit);
+          const edge = feed.liveEdge?.epoch === snapshot.epoch && feed.liveEdge.turnId === selection?.beforeTurnId
+            ? feed.liveEdge : undefined;
+          const result = edge
+            ? await source.capture(thread, signal, latestLimit && latestLimit + 1, { ...selection, beforeTurnId: undefined })
+            : await source.capture(thread, signal, latestLimit, selection);
           signal.throwIfAborted();
           if (link.signal.aborted || ingress(viewer) !== link || group.all.get(id) !== feed || !result
             || !visible(viewer, thread) || !isAppServerBackendKind(thread.backend)) return;
           if (feed.cursor().epoch !== snapshot.epoch) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-          return feed.capture(result, active);
+          // A prior page cannot establish or advance a live baseline.
+          if (selection?.beforeTurnId) {
+            const prior = { ...result, snapshot: feed.cursor() };
+            if (!edge || prior.indexOf(edge.turnId) >= 0) return prior;
+            // A committed turn can precede its first provider row. Only
+            // reuse the exact predecessor observed at that live cut.
+            if (!prior.length || prior.at(prior.length - 1).turnId !== edge.previous) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+            return { ...prior, indexOf: id => id === edge.turnId ? prior.length : prior.indexOf(id) };
+          }
+          const joined = feed.capture(result, active);
+          if (result.length && joined.length > result.length) {
+            feed.liveEdge = { epoch: snapshot.epoch, turnId: joined.at(result.length).turnId,
+              previous: result.at(result.length - 1).turnId };
+          }
+          return joined;
         } finally {
           release();
         }
@@ -874,7 +898,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       // must never become an envelope request on the same route.
       if (!app.navigation(peer) && !app.reader(peer)) return;
       const session = ingress(peer);
-      return desktopClient(app, peer, digests, session && (session.profiles?.get(2) ?? 0) >= 3
+      const desktopHistory = (session?.profiles?.get(2) ?? 0) >= 4
+        && (session?.peer === peer || (host.routedThreadsVersion?.(peer) ?? 0) >= 4);
+      return desktopClient(app, peer, digests, desktopHistory, session && (session.profiles?.get(2) ?? 0) >= 3
         ? () => {
           if (session !== ingress(peer) || session.signal.aborted) throw new CommandError(E.ERR_PEER_DISCONNECTED);
           if ((session.peerReceiveScopes & durableFileGrants) !== durableFileGrants) throw new CommandError(E.ERR_SCOPE_DENIED);
@@ -918,14 +944,14 @@ type ChangeInterest = {
     : K extends "checkout" ? { resourceId: string } : object)
 }[keyof SubscriptionChange];
 
-function desktopClient(app: Application, peer: string, digests: SubmissionDigests, fileSession: (() => Session) | undefined, shareRead: ShareRead) {
+function desktopClient(app: Application, peer: string, digests: SubmissionDigests, desktopHistory: boolean, fileSession: (() => Session) | undefined, shareRead: ShareRead) {
   const domain = app.domain(peer);
   const history = app.history(peer);
   const navigation = app.navigation(peer) ?? app.reader(peer);
   if (!domain || !history || !navigation) throw new CommandError(E.ERR_SCOPE_DENIED);
   const transfers = desktopTransfers(app.resources, peer);
   return {
-    peer, domain, history, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
+    peer, domain, history, desktopHistory, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
     async read<Q extends DomainRead>(query: Q, signal = AbortSignal.timeout(30000)) {
       return unwrap(await domain.read(query, 30000, signal));
     },
@@ -1954,37 +1980,55 @@ async function submitDurable(client: Client, submission: Durable) {
   }
 }
 
-async function transcript(client: Client, thread: ThreadKey, turnId: string, items: HistorySegment[], signal: AbortSignal) {
+const historyPrefix = "pwf3:turn:";
+
+async function transcript(client: Client, thread: ThreadKey, turnId: string, items: HistorySegment[], signal: AbortSignal, desktop = false) {
   const entries: AppServerThreadEntry[] = [];
   const messages: AppServerThreadMessage[] = [];
-  const turn = { id: turnId };
-  for (const { itemId, role, content } of items) {
-    let entry = entries.at(-1);
-    if (!entry || entry.id !== itemId) {
-      if (role === "user" || role === "assistant") {
-        entry = { type: "message", id: itemId, role, text: "", turn };
-        messages.push(entry);
+  for (let i = 0; i < items.length;) {
+    const { itemId, role } = items[i]!;
+    const start = i;
+    while (items[i]?.itemId === itemId && items[i]?.entry) i++;
+    const entry = i > start ? decodeEntry(turnId, items.slice(start, i)) : undefined;
+    const text: string[] = [];
+    const images = new Map<number, string>();
+    let offset = 0;
+    while (items[i]?.itemId === itemId) {
+      const part = items[i++]!;
+      if (part.entry) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+      if (typeof part.content === "string") {
+        if (part.offset !== offset || (entry && (entry.type !== "message" || entry.role !== part.role))) {
+          throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+        }
+        text.push(part.content);
+        offset += Buffer.byteLength(part.content);
       } else {
-        entry = { type: "activity", id: itemId, turn, summary: "", details: [] };
+        const ref = part.content;
+        if (!MCP_RESOURCE_IMAGE_MIME_TYPES.has(ref.mediaType)) unsupported();
+        const { bytes } = await client.transfers.transcriptMedia(thread, turnId, ref, signal);
+        const slot = desktop ? part.offset - offset - 1 : images.size;
+        images.set(slot, "data:" + ref.mediaType + ";base64," + Buffer.from(bytes).toString("base64"));
       }
+    }
+    const content = text.join("");
+    if (entry) {
+      if (entry.type === "message") {
+        entry.text = content;
+        messages.push(entry);
+      }
+      installImages(entry, images);
       entries.push(entry);
-    }
-    if (typeof content === "string") {
-      if (entry.type === "message") {
-        entry.text += content;
-        entry.parts?.push({ type: "text", text: content });
-      } else if (entry.type === "activity") entry.summary += content;
-    } else {
-      if (!MCP_RESOURCE_IMAGE_MIME_TYPES.has(content.mediaType)) unsupported();
-      const { bytes } = await client.transfers.transcriptMedia(thread, turnId, content, signal);
-      const image = { type: "image" as const, url: "data:" + content.mediaType + ";base64," + Buffer.from(bytes).toString("base64") };
-      if (entry.type === "message") {
-        entry.parts ??= entry.text ? [{ type: "text", text: entry.text }] : [];
-        entry.parts.push(image);
-      } else if (entry.type === "activity") {
-        entry.details.push({ id: content.transferId, kind: "read", label: content.name, images: [image] });
-      }
-    }
+    } else if (role === "user" || role === "assistant") {
+      // Newly committed live text may precede its first provider entry.
+      const message: AppServerThreadEntry = { type: "message", id: itemId, role, text: content, turn: { id: turnId } };
+      if (images.size) message.parts = [{ type: "text", text: content }, ...Array.from(images.values(), url => ({ type: "image" as const, url }))];
+      entries.push(message);
+      messages.push(message);
+    } else if (!desktop && messages.length) {
+      const message = messages.at(-1)!;
+      message.parts ??= [{ type: "text", text: message.text }];
+      for (const url of images.values()) message.parts.push({ type: "image", url });
+    } else throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
   }
   return { entries, messages };
 }
@@ -2237,55 +2281,68 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   }
 
   override async readThread(request: Input<"readThread">): ReturnType<Backend["readThread"]> {
-    const client = this.native();
-    if (!client || !representable(request, "limit", "before", "federationTarget")) return super.readThread(request);
-    return client.shareRead(request, () => this.readNativeThread(client, request));
+    const native = this.engines().native();
+    if (native) return native.history(request);
+    if (request.before?.startsWith(historyPrefix)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+    return super.readThread(request);
+  }
+
+  protected override nativeHistory(client: Client) {
+    return async (request: Input<"readThread">) => {
+      const anchored = request.before?.startsWith(historyPrefix);
+      if (!client.desktopHistory || !representable(request, "limit", "before", "federationTarget")
+        || (request.before !== undefined && !anchored)
+        || (request.limit !== undefined && (!Number.isInteger(request.limit) || request.limit < 1 || request.limit > 200))) {
+        if (anchored) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+        return super.readThread(request);
+      }
+      return client.shareRead(request, () => this.readNativeThread(client, request));
+    };
   }
 
   private async readNativeThread(client: Client, request: Input<"readThread">): ThreadRead {
     const backend = request.backend ?? "codex";
     const thread = { threadId: request.threadId, backend };
     const signal = AbortSignal.timeout(30000);
-    const page = unwrap(await client.history.read({
-      thread, limit: Math.max(1, Math.min(200, request.limit ?? 20)),
-      ...(request.before && { beforeTurnId: request.before }),
-    }, 30000, signal));
-    const entries: AppServerThreadEntry[] = [];
-    const messages: AppServerThreadMessage[] = [];
-    for (const turn of page.turns) {
-      const { turnId, items, gapAfterOffset } = turn;
-      if (gapAfterOffset !== undefined) {
-        let cursor = page.gapCursor;
-        if (!cursor || !gapAfterOffset || gapAfterOffset >= items.length) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
-        const suffix = items.splice(gapAfterOffset);
-        const seen = new Set<string>();
-        while (cursor) {
-          const token = Buffer.from(cursor).toString("hex");
-          if (seen.has(token) || seen.size >= 256) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-          seen.add(token);
-          const more: HistoryWindow = unwrap(await client.history.read({ thread, limit: 1, gapCursor: cursor }, 30000, signal));
-          const inside = more.turns[0];
-          if (more.snapshot.epoch !== page.snapshot.epoch || more.snapshot.seq !== page.snapshot.seq
-            || inside?.turnId !== turnId || !inside.items.length) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-          items.push(...inside.items);
-          cursor = more.gapCursor;
-        }
-        items.push(...suffix);
+    const turns: Awaited<ReturnType<typeof transcript>>[] = [];
+    const limit = request.limit ?? 20;
+    let before = request.before?.slice(historyPrefix.length);
+    let snapshot: ReplayCursor | undefined;
+    const seen = new Set<string>();
+    if (before) seen.add(before);
+    let bytes = 0;
+    do {
+      const page = unwrap(await client.history.read({
+        thread, limit: limit - turns.length, desktop: true, ...(before && { beforeTurnId: before }),
+      }, 30000, signal));
+      if (snapshot && (snapshot.epoch !== page.snapshot.epoch || snapshot.seq !== page.snapshot.seq)) {
+        throw new CommandError(E.ERR_CURSOR_EXPIRED);
       }
-      // Non-message origins include summaries and individual tool details.
-      // Only the owner replay has the full entries and parent relationships.
-      if (items.some(item => item.origin !== "message")) return super.readThread(request);
-      const part = await transcript(client, thread, turnId, items, signal);
-      entries.push(...part.entries);
-      messages.push(...part.messages);
-    }
+      snapshot = page.snapshot;
+      for (const turn of page.turns.reverse()) {
+        if (seen.has(turn.turnId)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+        seen.add(turn.turnId);
+        const items = unwrap(await fillHistoryTurn(page, turn, gapCursor =>
+          client.history.read({ thread, limit: 1, desktop: true, gapCursor }, 30000, signal)));
+        for (const item of items) {
+          bytes += 128 + (item.entry?.length ?? 0) + (typeof item.content === "string" ? 2 * item.content.length : Number(item.content.length));
+          if (bytes > 32 * 1024 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+        }
+        turns.push(await transcript(client, thread, turn.turnId, items, signal, true));
+      }
+      before = page.earlierTurnId;
+      if (before && before !== page.turns.at(-1)?.turnId) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    } while (before && turns.length < limit);
+    turns.reverse();
+    const entries = turns.flatMap(turn => turn.entries);
+    const messages = turns.flatMap(turn => turn.messages);
     return {
       ...thread, fetchedAt: Date.now(),
       replay: {
         entries, messages,
         lastUserMessage: messages.findLast(m => m.role === "user")?.text,
         lastAssistantMessage: messages.findLast(m => m.role === "assistant")?.text,
-        pagination: { supportsPagination: true, hasPreviousPage: !!page.earlierTurnId, previousCursor: page.earlierTurnId },
+        pagination: { supportsPagination: true, hasPreviousPage: !!before, previousCursor: before && historyPrefix + before },
       },
     };
   }
@@ -2299,7 +2356,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       thread, turnId: request.turnId, text: request.text, itemId: request.itemId,
     }, 30000, signal));
     if (!items) return { message: null };
-    if (items.some(item => item.origin !== "message")) return super.readTurnAssistantReply(request);
+    if (items[0]?.origin !== "message") return { message: null };
     const result = await transcript(client, thread, request.turnId, items, signal);
     return { message: result.messages[0] ?? null };
   }

@@ -160,6 +160,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const receiveEnvelope = vi.fn((_envelope: FederationProtocolEnvelope): void => legacy());
     const inheritedOrigin = vi.fn((_actor: string, _via: string): string | undefined => undefined);
     const engine = bindDesktopEngine(policy, carrier, {
+      routedThreadsVersion: () => ownerThreadsVersion ?? carrier.profiles.get(2),
       desktop, inheritedOrigin, originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
       full: () => true, capabilities: () => caps, permissions: () => permissions,
       routing: { local, next: peer => routes.get(peer), revoked: () => false,

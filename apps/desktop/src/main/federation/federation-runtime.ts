@@ -6535,6 +6535,11 @@ export class DesktopFederationRuntime {
           };
           this.application = bindDesktopEngine(this.pwf3Policy, carrier, {
             connectBridge: this.connectBridge,
+            routedThreadsVersion: peer => {
+              const source = this.remotePeerSources.get(peer);
+              const row = source && this.remotePeerDirectoriesBySource.get(source)?.get(peer);
+              return row ? this.advertisedSupport.get(row)?.domainProfiles.get(2) : undefined;
+            },
             routing: {
               local: localInstanceId,
               revoked: id => this.isPeerLocallyRevoked(id),

@@ -1,3 +1,4 @@
+import { materializeFederationThreadRead, type FederationThreadReadResponse } from "./federation-thread-read";
 import { legacyDirectory } from "./legacy-directory";
 import type { TranscriptSink } from "@pwragent/owner-core/owner-transcripts";
 import type { TranscriptSubscribers } from "./transcript-subscribers";
@@ -14,7 +15,7 @@ import { admittedDetails, admittedQueues } from "../app-server/detail-admission"
 import { NavigationQueryError } from "../app-server/navigation-query-store";
 import { NAVIGATION_QUERY_MAX_RESULT_BYTES } from "@pwragent/shared/contracts/navigation";
 import type { FederationWireTurnInputItem } from "./federation-turn-ingress";
-import type { FederationProtocolEngine, TurnEngine } from "./federation-coordinator";
+import type { FederationProtocolEngine, HistoryEngine, TurnEngine } from "./federation-coordinator";
 
 export function singleFlightRpcKey(method: string, params: unknown): string {
   return JSON.stringify([method, params], (key, value: unknown) => {
@@ -39,6 +40,10 @@ export class LegacyV2Engine implements FederationProtocolEngine {
 
   constructor(private readonly rpc: FederationRpcEndpoint,
     private readonly prepare?: (input: Parameters<TurnEngine["start"]>[0]["input"]) => Promise<FederationWireTurnInputItem[]>) {}
+
+  readonly history: HistoryEngine = async params => materializeFederationThreadRead(
+    await this.rpc.request<FederationThreadReadResponse>({ method: FEDERATION_BACKEND_METHODS.readThread, params }),
+  );
 
   readonly turns: TurnEngine = {
     start: async request => {
