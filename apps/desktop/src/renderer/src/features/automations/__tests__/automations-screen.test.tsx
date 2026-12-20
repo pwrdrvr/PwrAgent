@@ -9,6 +9,7 @@ import type {
 } from "@pwragent/shared/contracts/automations";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import { DataTooltipLayer } from "../../../lib/DataTooltipLayer";
 import { AutomationsScreen } from "../AutomationsScreen";
 import { ThreadProviderCatalogsContext } from "../../../lib/thread-provider-label";
 
@@ -357,6 +358,39 @@ describe("nav chrome parity with Settings", () => {
       expect(filter).toHaveValue("reviewer");
     }
     expect(listAutomations).toHaveBeenCalledTimes(1);
+  });
+
+  it("places only clipped narrow-rail labels beside the button", async () => {
+    const api = { listAutomations: async () => ({ automations: [] }), workflow: vi.fn() } as unknown as DesktopApi;
+    render(<><AutomationsScreen desktopApi={api} threads={[]} /><DataTooltipLayer /></>);
+    await screen.findByText("No automations configured.");
+    const button = screen.getByRole("button", { name: "Workflows" });
+    vi.spyOn(button, "getBoundingClientRect").mockReturnValue(new DOMRect(8, 150, 120, 28));
+    const label = within(button).getByText("Workflows");
+    try {
+      for (const pixels of [1180, 860, 859, 640, 639, 420]) {
+        vi.stubGlobal("innerWidth", pixels);
+        for (const clipped of [false, true]) {
+          Object.defineProperties(label, {
+            clientWidth: { configurable: true, value: 100 },
+            scrollWidth: { configurable: true, value: clipped ? 101 : 100 },
+          });
+          fireEvent.pointerOver(button);
+          fireEvent.mouseOver(button);
+          if (clipped && pixels >= 640 && pixels < 860) {
+            const tooltip = screen.getByRole("tooltip");
+            expect(tooltip).toHaveTextContent("Workflows");
+            expect(parseFloat(tooltip.style.left)).toBeGreaterThan(button.getBoundingClientRect().right);
+          } else {
+            expect(screen.queryByRole("tooltip")).toBeNull();
+          }
+          fireEvent.pointerOut(button);
+          fireEvent.mouseOut(button);
+        }
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("keeps the breadcrumb and leaves closing to native window chrome", async () => {

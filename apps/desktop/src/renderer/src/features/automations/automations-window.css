@@ -17,7 +17,7 @@
   overflow: auto;
 }
 
-.automations-window .settings-nav__button,
+.automations-window .settings-nav__button > span,
 .automations-window .settings-nav__new span:last-child {
   overflow: hidden;
   text-overflow: ellipsis;

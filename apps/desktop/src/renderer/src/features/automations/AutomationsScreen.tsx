@@ -1,3 +1,4 @@
+import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
 import {
@@ -73,6 +74,16 @@ type EditorMode =
   | { kind: "create" };
 
 export function AutomationsScreen(props: AutomationsScreenProps) {
+  const { show, hide, tooltipNode } = useViewportTooltip({ className: "viewport-tooltip", placement: "beside" });
+  const showRailLabel = ({ currentTarget }: React.SyntheticEvent<HTMLButtonElement>) => {
+    const label = currentTarget.lastElementChild;
+    if (window.innerWidth >= 640 && window.innerWidth < 860 && label && label.scrollWidth > label.clientWidth) {
+      show(currentTarget, label.textContent);
+    } else {
+      hide();
+    }
+  };
+  const railTooltip = { onMouseEnter: showRailLabel, onMouseLeave: hide, onFocus: showRailLabel, onBlur: hide };
   const automations = useAutomations(props.desktopApi);
   const [workflowTarget, setWorkflowTarget] = useState(props.workflowTarget);
   const [workflows, setWorkflows] = useState(!!props.workflowTarget);
@@ -182,36 +193,37 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
   return (
     <section className="automations-screen" aria-label="Automations">
       <nav className="settings-nav" aria-label="Automation navigation">
-        <button className="settings-nav__new tooltip-target" data-tooltip="New Automation"
+        <button className="settings-nav__new" {...railTooltip}
           type="button" onClick={() => openEditor({ kind: "create" })}>
           <span aria-hidden="true" className="settings-nav__new-plus">+</span>
           <span>New Automation</span>
         </button>
         {props.agents && <>
           <p className="settings-nav__group-label">Agents</p>
-          <button aria-current={agents ? "page" : undefined} data-tooltip="Agents"
-            className={"settings-nav__button tooltip-target" + (agents ? " is-active" : "")}
-            type="button" onClick={showAgents}>Agents</button>
+          <button aria-current={agents ? "page" : undefined} {...railTooltip}
+            className={"settings-nav__button" + (agents ? " is-active" : "")}
+            type="button" onClick={showAgents}><span>Agents</span></button>
         </>}
         <p className="settings-nav__group-label">Schedules</p>
         <button
-          data-tooltip="All Automations" aria-current={!agents && !workflows ? "page" : undefined}
-          className={"settings-nav__button tooltip-target" + (!agents && !workflows ? " is-active" : "")}
+          {...railTooltip} aria-current={!agents && !workflows ? "page" : undefined}
+          className={"settings-nav__button" + (!agents && !workflows ? " is-active" : "")}
           type="button"
           onClick={() => { setAgents(false); setWorkflows(false); closeEditor(); }}
         >
-          All Automations
+          <span>All Automations</span>
         </button>
         {props.desktopApi?.workflow && !readRendererFederationTarget() && <button
-          data-tooltip="Workflows" aria-current={!agents && workflows ? "page" : undefined}
-          className={"settings-nav__button tooltip-target" + (!agents && workflows ? " is-active" : "")}
+          {...railTooltip} aria-current={!agents && workflows ? "page" : undefined}
+          className={"settings-nav__button" + (!agents && workflows ? " is-active" : "")}
           type="button"
           onClick={() => { setAgents(false); setVisitedWorkflows(true); setWorkflows(true); }}
-        >Workflows</button>}
+        ><span>Workflows</span></button>}
         {props.desktopApi?.scriptWorkbench && !readRendererFederationTarget() && <button
-          type="button" className="settings-nav__button tooltip-target" data-tooltip="Scripts" onClick={() => openScriptWorkbench()}
-        >Scripts</button>}
+          type="button" className="settings-nav__button" {...railTooltip} onClick={() => openScriptWorkbench()}
+        ><span>Scripts</span></button>}
       </nav>
+      {tooltipNode}
       {visitedAgents && <div className="automation-agents" hidden={!agents}>{props.agents}</div>}
       <div className="automations-main" hidden={agents}>
         <header className="settings-titlebar">
