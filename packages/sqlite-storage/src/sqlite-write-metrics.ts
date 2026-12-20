@@ -1,4 +1,4 @@
-import { recorder, type Outcome } from "@pwragent/shared/app-observability";
+import { recorder, watchRecorder, type Outcome } from "@pwragent/shared/app-observability";
 import fs from "node:fs";
 import path from "node:path";
 import type BetterSqlite3 from "better-sqlite3";
@@ -147,7 +147,7 @@ class SqliteWriteMetricsCollector {
  * "which file did it land in".
  */
 let collector: SqliteWriteMetricsCollector | undefined;
-const attached = new WeakSet<BetterSqlite3.Database>();
+const attached = new WeakMap<BetterSqlite3.Database, (path: string) => void>();
 const sampledFiles = new Map<string, {
   sampler: SqliteWalSampler;
   connections: number;
@@ -227,19 +227,21 @@ export function attachSqliteWriteMetrics(params: {
   budgets?: boolean;
 }): void {
   const { db, dbPath } = params;
-  if (attached.has(db)) return;
-  attached.add(db);
-  const active = params.budgets === false ? undefined : collector ??= new SqliteWriteMetricsCollector();
-  if (active) registerProcessExitFlush();
-  const sampleWal = active ? attachWalSampler(db, dbPath, active) : undefined;
+  const enableBudgets = attached.get(db);
+  if (enableBudgets) {
+    if (params.budgets !== false) enableBudgets(dbPath);
+    return;
+  }
+  let active: SqliteWriteMetricsCollector | undefined;
+  let sampleWal: ReturnType<typeof attachWalSampler> | undefined;
+  let totalChanges: BetterSqlite3.Statement | undefined;
   const originalPrepare = db.prepare.bind(db);
   const originalTransaction = db.transaction.bind(db);
   const originalExec = db.exec.bind(db);
   const originalPragma = db.pragma.bind(db);
-  const totalChanges = active && originalPrepare("SELECT total_changes() AS changes");
   let writeStatements = 0;
 
-  db.exec = ((source: string) => {
+  const measuredExec = ((source: string) => {
     try {
       return originalExec(source);
     } finally {
@@ -248,7 +250,7 @@ export function attachSqliteWriteMetrics(params: {
     }
   }) as typeof db.exec;
 
-  db.pragma = ((source, options) => {
+  const measuredPragma = ((source, options) => {
     try {
       if (!recorder || !/^(?:main\.)?wal_checkpoint\b/i.test(source)) return originalPragma(source, options);
       const start = performance.now();
@@ -266,7 +268,7 @@ export function attachSqliteWriteMetrics(params: {
     }
   }) as typeof db.pragma;
 
-  db.prepare = ((source: string) => {
+  const measuredPrepare = ((source: string) => {
     const statement = originalPrepare(source);
     const sql = source.replace(SQL_PREFIX, "");
     const pragma = PRAGMA_STATEMENT.test(sql);
@@ -352,6 +354,35 @@ export function attachSqliteWriteMetrics(params: {
     };
     return statement;
   }) as typeof db.prepare;
+
+  // Only the transaction factory must be installed before recording starts:
+  // callers cache its return value and can invoke it after the runtime switch.
+  // Keep native statement preparation and pragmas when neither sink needs them.
+  const syncMethods = () => {
+    if (!db.open) return;
+    if (active || recorder) {
+      db.prepare = measuredPrepare;
+      db.pragma = measuredPragma;
+    } else {
+      if (db.prepare === measuredPrepare) Reflect.deleteProperty(db, "prepare");
+      if (db.pragma === measuredPragma) Reflect.deleteProperty(db, "pragma");
+    }
+  };
+  const startBudgets = (path: string) => {
+    if (active) return;
+    active = collector ??= new SqliteWriteMetricsCollector();
+    registerProcessExitFlush();
+    totalChanges = originalPrepare("SELECT total_changes() AS changes");
+    sampleWal = attachWalSampler(db, path, active);
+    db.exec = measuredExec;
+    syncMethods();
+  };
+  attached.set(db, startBudgets);
+  if (params.budgets !== false) startBudgets(dbPath);
+  else {
+    watchRecorder(syncMethods);
+    syncMethods();
+  }
 
   // `transaction()` hands back a callable that also carries .default /
   // .deferred / .immediate / .exclusive variants. They are NOT enumerable, so
