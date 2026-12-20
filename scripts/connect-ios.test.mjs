@@ -923,11 +923,13 @@ it.each(["head", "thread"])("opens the current review after only its %s changes"
   expect(calls.at(-1)).toEqual([ownerId, "thread.history", change === "thread" ? "1" : "0", "codex"]);
 });
 
-it.each(["attached", "moved", "navigate"])("returns from a linked thread only to the original current review (%s)", async outcome => {
+it.each(["attached", "moved", "navigate", "gateway"])("returns from a linked thread only to the original current review (%s)", async outcome => {
   const pr = tuple("github.com", "org", "repo", 7, "Repair", "passing", "open");
   const inventory = Promise.withResolvers();
   let returning = false, exact = 0;
-  const { main, tick } = await phone({ navigation: 4, page: async (page, _, id, review) => {
+  const routed = outcome === "gateway" ? [{ id: computerId(3), key: "B".repeat(43), via: ownerId, hostname: "", team: "" }] : [];
+  const { main, tick } = await phone({ navigation: 4, extra: routed, offers: routed, page: async (page, _, id, review) => {
+    if (id !== (routed[0]?.id ?? ownerId)) return page;
     if (returning && !review) await inventory.promise;
     const target = returning && outcome === "moved" ? 1 : 0;
     page.get(6)[target].set(21, [new Map(pr).set(12, returning ? "new-sha" : "old-sha")]);
@@ -949,13 +951,26 @@ it.each(["attached", "moved", "navigate"])("returns from a linked thread only to
   const back = document.getElementById("back");
   expect(back.textContent).toContain("Review #7");
   returning = true;
+  const gateway = Promise.withResolvers();
+  if (routed.length) {
+    const open = openViewer.getMockImplementation();
+    openViewer.mockImplementationOnce(async (...args) => {
+      await gateway.promise;
+      return open(...args);
+    });
+  }
   back.click();
   await tick();
+  if (routed.length) {
+    expect(exact).toBe(1);
+    gateway.resolve();
+    await tick();
+  }
   expect(main.querySelector(".facts")).toBeNull();
   if (outcome === "navigate") selectTab("Threads");
   inventory.resolve();
   await tick();
-  if (outcome !== "attached") {
+  if (outcome === "moved" || outcome === "navigate") {
     expect(exact).toBe(1);
     expect(main.querySelector(".facts")).toBeNull();
     expect(main.querySelector(outcome === "navigate" ? ".thread" : ".review")).toBeTruthy();

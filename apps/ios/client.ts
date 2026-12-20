@@ -790,7 +790,10 @@ function openDashboard(returnTo?: ReviewReturn) {
     if (returnTo) {
       const target = returnTo;
       const owner = byHost.get(target.host);
-      if (!owner || owner.issue || !["Connecting", "Catching up", "Live"].includes(owner.state)) {
+      // A routed owner can finish dialing before its gateway advertises
+      // the route. Its availability callback will resume the handshake.
+      const waitingForGateway = owner?.state === "Offline" && owner.host.via && !owner.host.hostname;
+      if (!owner || owner.issue || (!waitingForGateway && !["Connecting", "Catching up", "Live"].includes(owner.state))) {
         returnTo = undefined;
       } else if (owner.state === "Live" && !owner.busy && owner.viewer) {
         returnTo = undefined;
