@@ -232,6 +232,13 @@ describe("Codex catalog dynamic tool dispatch", () => {
       expect(config.read("messaging").toolUpdateMode).toBe("show_none");
       expect(data(await set({ mode: "show_none" }))).toEqual({ ...scope, value: "show_none", source: "config", changed: true });
       expect(readFileSync(configPath, "utf8")).toContain('tool_update_mode = "show_none"');
+      // If a peer saves the target mode before our watcher runs, both get and no-op set sync our in-memory store.
+      writeFileSync(configPath, readFileSync(configPath, "utf8").replace('tool_update_mode = "show_none"', 'tool_update_mode = "show_less"'));
+      expect(config.read("messaging").toolUpdateMode).toBe("show_none");
+      expect(data(await set({ mode: "show_less" }))).toEqual({ ...scope, value: "show_less", source: "config", changed: false });
+      expect(config.read("messaging").toolUpdateMode).toBe("show_less");
+      expect(data(await get())).toEqual({ ...scope, value: "show_less", source: "config" });
+      expect(data(await set({ mode: "show_none" }))).toEqual({ ...scope, value: "show_none", source: "config", changed: true });
       expect(authorizeRetainedTool).toHaveBeenCalledWith(
         { ...context, turnId: "turn-1", causalMessagingSource: source },
         { ...context, turnId: "turn-1", category: "messaging_context", tool: "set_messaging_working_updates_default" },

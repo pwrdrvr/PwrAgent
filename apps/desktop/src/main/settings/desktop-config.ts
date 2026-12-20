@@ -299,8 +299,6 @@ export type DesktopSettingsConfig = {
     hotCpuProfilingHeapSnapshotLimit?: number;
     diagnosticCaptureRetentionHours?: number;
     notificationsEnabled?: boolean;
-    /** Legacy location used by Token Miser development builds. */
-    tokenMiserEnabled?: boolean;
     toolOutputAlerts?: Partial<DesktopToolOutputAlertPolicy>;
     spendAlerts?: Partial<DesktopSpendAlertPolicy>;
     agentNotifications?: Partial<DesktopAgentNotificationPolicy>;
@@ -3867,466 +3865,184 @@ function readResearchHarnessConfig(table: Record<string, TomlScalar>): import("@
   };
 }
 
-function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig {
-  const pruned: DesktopSettingsConfig = {};
-  if (config.apiKeys?.keys?.length) pruned.apiKeys = { keys: config.apiKeys.keys };
-  if (config.research) pruned.research = config.research;
+type FieldPruner<T extends object> = {
+  [K in keyof Required<T>]: (value: T[K]) => T[K] | undefined;
+};
 
-  const developerMode = config.general?.developerMode;
-  const hotCpuProfilingEnabled = config.general?.hotCpuProfilingEnabled;
-  const hotCpuProfilingStartDelayMs =
-    config.general?.hotCpuProfilingStartDelayMs;
-  const hotCpuProfilingCaptureRules = config.general?.hotCpuProfilingCaptureRules;
-  const hotCpuProfilingTriggerMode =
-    config.general?.hotCpuProfilingTriggerMode;
-  const hotCpuProfilingSlowburnThresholdPercent =
-    config.general?.hotCpuProfilingSlowburnThresholdPercent;
-  const hotCpuProfilingCaptureChromiumTrace =
-    config.general?.hotCpuProfilingCaptureChromiumTrace;
-  const hotCpuProfilingCaptureHeapSnapshot =
-    config.general?.hotCpuProfilingCaptureHeapSnapshot;
-  const hotCpuProfilingHeapSnapshotLimit =
-    config.general?.hotCpuProfilingHeapSnapshotLimit;
-  const diagnosticCaptureRetentionHours = config.general?.diagnosticCaptureRetentionHours;
-  const confirmQuitWithInProgressThreads =
-    config.general?.confirmQuitWithInProgressThreads;
-  const attentionPromoteOnTurnEnd = config.general?.attentionPromoteOnTurnEnd;
-  const pinnedThreadsOnTop = config.general?.pinnedThreadsOnTop;
-  const autoFixReviews = config.general?.autoFixReviews;
-  const passSetupVariablesToAgents = config.general?.passSetupVariablesToAgents;
-  const interactiveSvgSkipNotice = config.general?.interactiveSvgSkipNotice;
-  const interactiveSvgAutoOpen = config.general?.interactiveSvgAutoOpen;
-  const htmlPreviewRunScripts = config.general?.htmlPreviewRunScripts;
-  const pdfAnalysisEnabled = config.general?.pdfAnalysisEnabled;
-  const turnRecovery = config.general?.turnRecovery;
-  const turnRecoveryDefined = turnRecovery && hasDefinedValue(turnRecovery);
-  const notificationsEnabled = config.general?.notificationsEnabled;
-  const toolOutputAlerts = config.general?.toolOutputAlerts;
-  const toolOutputAlertsDefined =
-    toolOutputAlerts && hasDefinedValue(toolOutputAlerts);
-  const spendAlerts = config.general?.spendAlerts;
-  const spendAlertsDefined = spendAlerts && hasDefinedValue(spendAlerts);
-  const agentNotifications = config.general?.agentNotifications;
-  const agentNotificationsDefined = agentNotifications && hasDefinedValue(agentNotifications);
-  const appearance = config.general?.appearance;
-  const appearanceDefined = appearance && hasDefinedValue(appearance);
-  const markdown = config.general?.markdown;
-  const markdownDefined = markdown && hasDefinedValue(markdown);
-  const codexProfileModel = config.general?.codexProfileModel;
-  const messagingAcknowledgment = config.general?.messagingAcknowledgment;
-  if (
-    developerMode !== undefined ||
-    hotCpuProfilingEnabled !== undefined ||
-    hotCpuProfilingStartDelayMs !== undefined ||
-    hotCpuProfilingCaptureRules !== undefined ||
-    hotCpuProfilingTriggerMode !== undefined ||
-    hotCpuProfilingSlowburnThresholdPercent !== undefined ||
-    hotCpuProfilingCaptureChromiumTrace !== undefined ||
-    hotCpuProfilingCaptureHeapSnapshot !== undefined ||
-    hotCpuProfilingHeapSnapshotLimit !== undefined ||
-    diagnosticCaptureRetentionHours !== undefined ||
-    confirmQuitWithInProgressThreads !== undefined ||
-    attentionPromoteOnTurnEnd !== undefined ||
-    pinnedThreadsOnTop !== undefined ||
-    autoFixReviews !== undefined ||
-    passSetupVariablesToAgents !== undefined ||
-    interactiveSvgSkipNotice !== undefined ||
-    interactiveSvgAutoOpen !== undefined ||
-    htmlPreviewRunScripts !== undefined ||
-    pdfAnalysisEnabled !== undefined ||
-    turnRecoveryDefined ||
-    notificationsEnabled !== undefined ||
-    toolOutputAlertsDefined ||
-    spendAlertsDefined ||
-    agentNotificationsDefined ||
-    appearanceDefined ||
-    markdownDefined ||
-    codexProfileModel !== undefined ||
-    messagingAcknowledgment !== undefined
-  ) {
-    pruned.general = {};
-    if (developerMode !== undefined) {
-      pruned.general.developerMode = developerMode;
-    }
-    if (hotCpuProfilingEnabled !== undefined) {
-      pruned.general.hotCpuProfilingEnabled = hotCpuProfilingEnabled;
-    }
-    if (hotCpuProfilingStartDelayMs !== undefined) {
-      pruned.general.hotCpuProfilingStartDelayMs = hotCpuProfilingStartDelayMs;
-    }
-    if (hotCpuProfilingCaptureRules !== undefined) {
-      pruned.general.hotCpuProfilingCaptureRules = hotCpuProfilingCaptureRules;
-    }
-    if (hotCpuProfilingTriggerMode !== undefined) {
-      pruned.general.hotCpuProfilingTriggerMode = hotCpuProfilingTriggerMode;
-    }
-    if (hotCpuProfilingSlowburnThresholdPercent !== undefined) {
-      pruned.general.hotCpuProfilingSlowburnThresholdPercent =
-        hotCpuProfilingSlowburnThresholdPercent;
-    }
-    if (hotCpuProfilingCaptureChromiumTrace !== undefined) {
-      pruned.general.hotCpuProfilingCaptureChromiumTrace = hotCpuProfilingCaptureChromiumTrace;
-    }
-    if (hotCpuProfilingCaptureHeapSnapshot !== undefined) {
-      pruned.general.hotCpuProfilingCaptureHeapSnapshot =
-        hotCpuProfilingCaptureHeapSnapshot;
-    }
-    if (hotCpuProfilingHeapSnapshotLimit !== undefined) {
-      pruned.general.hotCpuProfilingHeapSnapshotLimit =
-        hotCpuProfilingHeapSnapshotLimit;
-    }
-    if (diagnosticCaptureRetentionHours !== undefined) {
-      pruned.general.diagnosticCaptureRetentionHours = diagnosticCaptureRetentionHours;
-    }
-    if (confirmQuitWithInProgressThreads !== undefined) {
-      pruned.general.confirmQuitWithInProgressThreads =
-        confirmQuitWithInProgressThreads;
-    }
-    if (attentionPromoteOnTurnEnd !== undefined) {
-      pruned.general.attentionPromoteOnTurnEnd = attentionPromoteOnTurnEnd;
-    }
-    if (pinnedThreadsOnTop !== undefined) {
-      pruned.general.pinnedThreadsOnTop = pinnedThreadsOnTop;
-    }
-    if (autoFixReviews !== undefined) {
-      pruned.general.autoFixReviews = autoFixReviews;
-    }
-    if (passSetupVariablesToAgents !== undefined) {
-      pruned.general.passSetupVariablesToAgents = passSetupVariablesToAgents;
-    }
-    if (interactiveSvgSkipNotice !== undefined) {
-      pruned.general.interactiveSvgSkipNotice = interactiveSvgSkipNotice;
-    }
-    if (interactiveSvgAutoOpen !== undefined) {
-      pruned.general.interactiveSvgAutoOpen = interactiveSvgAutoOpen;
-    }
-    if (htmlPreviewRunScripts !== undefined) {
-      pruned.general.htmlPreviewRunScripts = htmlPreviewRunScripts;
-    }
-    if (pdfAnalysisEnabled !== undefined) {
-      pruned.general.pdfAnalysisEnabled = pdfAnalysisEnabled;
-    }
-    if (turnRecoveryDefined) {
-      pruned.general.turnRecovery = turnRecovery;
-    }
-    if (notificationsEnabled !== undefined) {
-      pruned.general.notificationsEnabled = notificationsEnabled;
-    }
-    if (toolOutputAlertsDefined) {
-      pruned.general.toolOutputAlerts = toolOutputAlerts;
-    }
-    if (spendAlertsDefined) {
-      pruned.general.spendAlerts = spendAlerts;
-    }
-    if (agentNotificationsDefined) {
-      pruned.general.agentNotifications = agentNotifications;
-    }
-    if (appearanceDefined) {
-      pruned.general.appearance = appearance;
-    }
-    if (markdownDefined) {
-      pruned.general.markdown = markdown;
-    }
-    if (codexProfileModel !== undefined) {
-      pruned.general.codexProfileModel = codexProfileModel;
-    }
-    if (messagingAcknowledgment !== undefined) {
-      pruned.general.messagingAcknowledgment = messagingAcknowledgment;
+function keepDefined<T>(value: T): T | undefined {
+  return value;
+}
+
+function keepNonEmptyObject<T extends object>(value: T | undefined): T | undefined {
+  return value && hasDefinedValue(value) ? value : undefined;
+}
+
+function keepNonEmptyRecord<T extends Record<string, unknown>>(
+  value: T | undefined,
+): T | undefined {
+  return value && Object.keys(value).length > 0 ? value : undefined;
+}
+
+function keepNonEmptyArray<T>(value: T[] | undefined): T[] | undefined {
+  return value && value.length > 0 ? value : undefined;
+}
+
+function pruneSection<T extends object>(
+  section: T | undefined,
+  pruners: FieldPruner<T>,
+): T | undefined {
+  if (!section) return undefined;
+  const pruned: Partial<T> = {};
+  let hasValue = false;
+  for (const key of Object.keys(pruners) as Array<keyof Required<T>>) {
+    const value = pruners[key](section[key]);
+    if (value !== undefined) {
+      pruned[key] = value;
+      hasValue = true;
     }
   }
+  return hasValue ? (pruned as T) : undefined;
+}
 
-  if (config.onboarding?.completed !== undefined) {
-    pruned.onboarding = { completed: config.onboarding.completed };
-  }
+const GENERAL_CONFIG_PRUNERS: FieldPruner<
+  NonNullable<DesktopSettingsConfig["general"]>
+> = {
+  confirmQuitWithInProgressThreads: keepDefined,
+  attentionPromoteOnTurnEnd: keepDefined,
+  pinnedThreadsOnTop: keepDefined,
+  autoFixReviews: keepDefined,
+  passSetupVariablesToAgents: keepDefined,
+  interactiveSvgSkipNotice: keepDefined,
+  interactiveSvgAutoOpen: keepDefined,
+  htmlPreviewRunScripts: keepDefined,
+  mcpGatewayEnabled: keepDefined,
+  pdfAnalysisEnabled: keepDefined,
+  turnRecovery: keepNonEmptyObject,
+  developerMode: keepDefined,
+  hotCpuProfilingEnabled: keepDefined,
+  hotCpuProfilingStartDelayMs: keepDefined,
+  hotCpuProfilingCaptureRules: keepDefined,
+  hotCpuProfilingTriggerMode: keepDefined,
+  hotCpuProfilingSlowburnThresholdPercent: keepDefined,
+  hotCpuProfilingCaptureChromiumTrace: keepDefined,
+  hotCpuProfilingCaptureHeapSnapshot: keepDefined,
+  hotCpuProfilingHeapSnapshotLimit: keepDefined,
+  diagnosticCaptureRetentionHours: keepDefined,
+  notificationsEnabled: keepDefined,
+  toolOutputAlerts: keepNonEmptyObject,
+  spendAlerts: keepNonEmptyObject,
+  agentNotifications: keepNonEmptyObject,
+  appearance: keepNonEmptyObject,
+  markdown: keepNonEmptyObject,
+  codexProfileModel: keepDefined,
+  messagingAcknowledgment: keepDefined,
+};
 
-  const onboarding = config.onboarding;
-  if (onboarding && hasDefinedValue(onboarding)) {
-    pruned.onboarding = {};
-    if (onboarding.completed !== undefined) {
-      pruned.onboarding.completed = onboarding.completed;
-    }
-    if (onboarding.completedSource !== undefined) {
-      pruned.onboarding.completedSource = onboarding.completedSource;
-    }
-  }
+const ONBOARDING_CONFIG_PRUNERS: FieldPruner<
+  NonNullable<DesktopSettingsConfig["onboarding"]>
+> = {
+  completed: keepDefined,
+  completedSource: keepDefined,
+};
 
-  if (config.experimental && hasDefinedValue(config.experimental)) {
-    pruned.experimental = config.experimental;
-  }
+const MESSAGING_CONFIG_PRUNERS: FieldPruner<
+  NonNullable<DesktopSettingsConfig["messaging"]>
+> = {
+  enabled: keepDefined,
+  allowFullAccessEscalation: keepDefined,
+  allowFullAccessThreadResume: keepDefined,
+  fullAccessWarning: keepDefined,
+  inputDebounceMs: keepDefined,
+  toolUpdateMode: keepDefined,
+  managerToolUpdateMode: keepDefined,
+  showStreamingOption: keepDefined,
+  attachments: keepNonEmptyObject,
+  telegram: keepNonEmptyObject,
+  discord: keepNonEmptyObject,
+  mattermost: keepNonEmptyObject,
+  slack: keepNonEmptyObject,
+  feishu: keepNonEmptyObject,
+  line: keepNonEmptyObject,
+};
 
-  if (config.git && hasDefinedValue(config.git)) {
-    pruned.git = config.git;
-  }
-
-  if (config.imageUploads && hasDefinedValue(config.imageUploads)) {
-    pruned.imageUploads = config.imageUploads;
-  }
-
-  if (config.updates && hasDefinedValue(config.updates)) {
-    pruned.updates = config.updates;
-  }
-
-  if (
-    config.integratedTerminal &&
-    hasDefinedValue(config.integratedTerminal)
-  ) {
-    pruned.integratedTerminal = config.integratedTerminal;
-  }
-
-  if (config.network?.proxy && hasDefinedValue(config.network.proxy)) {
-    pruned.network = config.network;
-  }
-
-  if (config.factory && hasDefinedValue(config.factory)) {
-    pruned.factory = config.factory;
-  }
-
-  if (config.ui && hasDefinedValue(config.ui)) {
-    pruned.ui = config.ui;
-  }
-
-  if (config.federation && hasDefinedValue(config.federation)) {
-    pruned.federation = config.federation;
-  }
-
-  const attachments = config.messaging?.attachments;
-  const telegram = config.messaging?.telegram;
-  const discord = config.messaging?.discord;
-  const mattermost = config.messaging?.mattermost;
-  const slack = config.messaging?.slack;
-  const feishu = config.messaging?.feishu;
-  const line = config.messaging?.line;
-  const inputDebounceMs = config.messaging?.inputDebounceMs;
-  const enabled = config.messaging?.enabled;
-  const allowFullAccessEscalation = config.messaging?.allowFullAccessEscalation;
-  const allowFullAccessThreadResume = config.messaging?.allowFullAccessThreadResume;
-  const fullAccessWarning = config.messaging?.fullAccessWarning;
-  const toolUpdateMode = config.messaging?.toolUpdateMode;
-  const managerToolUpdateMode = config.messaging?.managerToolUpdateMode;
-  const showStreamingOption = config.messaging?.showStreamingOption;
-  if (
-    enabled !== undefined ||
-    allowFullAccessEscalation !== undefined ||
-    allowFullAccessThreadResume !== undefined ||
-    fullAccessWarning !== undefined ||
-    inputDebounceMs !== undefined ||
-    toolUpdateMode !== undefined ||
-    managerToolUpdateMode !== undefined ||
-    showStreamingOption !== undefined ||
-    (attachments && hasDefinedValue(attachments))
-    || (telegram && hasDefinedValue(telegram))
-    || (discord && hasDefinedValue(discord))
-    || (mattermost && hasDefinedValue(mattermost))
-    || (slack && hasDefinedValue(slack))
-    || (feishu && hasDefinedValue(feishu))
-    || (line && hasDefinedValue(line))
-  ) {
-    pruned.messaging = {};
-    if (enabled !== undefined) {
-      pruned.messaging.enabled = enabled;
-    }
-    if (allowFullAccessEscalation !== undefined) {
-      pruned.messaging.allowFullAccessEscalation = allowFullAccessEscalation;
-    }
-    if (allowFullAccessThreadResume !== undefined) {
-      pruned.messaging.allowFullAccessThreadResume = allowFullAccessThreadResume;
-    }
-    if (fullAccessWarning !== undefined) {
-      pruned.messaging.fullAccessWarning = fullAccessWarning;
-    }
-    if (inputDebounceMs !== undefined) {
-      pruned.messaging.inputDebounceMs = inputDebounceMs;
-    }
-    if (showStreamingOption !== undefined) {
-      pruned.messaging.showStreamingOption = showStreamingOption;
-    }
-    if (toolUpdateMode !== undefined) {
-      pruned.messaging.toolUpdateMode = toolUpdateMode;
-    }
-    if (managerToolUpdateMode !== undefined) {
-      pruned.messaging.managerToolUpdateMode = managerToolUpdateMode;
-    }
-    if (attachments && hasDefinedValue(attachments)) {
-      pruned.messaging.attachments = attachments;
-    }
-    if (telegram && hasDefinedValue(telegram)) {
-      pruned.messaging.telegram = telegram;
-    }
-    if (discord && hasDefinedValue(discord)) {
-      pruned.messaging.discord = discord;
-    }
-    if (mattermost && hasDefinedValue(mattermost)) {
-      pruned.messaging.mattermost = mattermost;
-    }
-    if (slack && hasDefinedValue(slack)) {
-      pruned.messaging.slack = slack;
-    }
-    if (feishu && hasDefinedValue(feishu)) {
-      pruned.messaging.feishu = feishu;
-    }
-    if (line && hasDefinedValue(line)) {
-      pruned.messaging.line = line;
-    }
-  }
-
-  const codex = config.models?.codex;
-  const providerDefaults = config.models?.providerDefaults;
-  const providerThreadMigrations = config.models?.providerThreadMigrations;
-  const helperModels = config.models?.helperModels;
-  const taskMonitorModels = config.models?.taskMonitorModels;
-  const hasTaskMonitorModels = Boolean(
-    taskMonitorModels && Object.keys(taskMonitorModels).length > 0,
-  );
-  const autoCompaction = config.models?.autoCompaction;
-  const hasAutoCompaction = Boolean(autoCompaction && autoCompaction.length > 0);
-  const providerAutomationDefault = config.models?.providerAutomationDefault;
-  const providerAutomationPolicies = config.models?.providerAutomationPolicies;
-  const hasProviderAutomationPolicies = Boolean(
-    providerAutomationPolicies && Object.keys(providerAutomationPolicies).length > 0,
-  );
-  const usageAccountGroups = config.models?.usageAccountGroups;
-  const usageAccountNames = config.models?.usageAccountNames;
-  const decisionModels = config.models?.decisionModels;
-  const openaiDecisions = config.models?.openaiDecisions;
-  const embeddings = config.models?.embeddings;
-  const audioTranscriptionEnabled = config.models?.audioTranscriptionEnabled;
-  const audioTranscriptionProvider = config.models?.audioTranscriptionProvider;
-  const audioTranscriptionApiKeyId = config.models?.audioTranscriptionApiKeyId;
-  const claudeModelSettings = config.models?.claude;
-  const providerEnvOverlays = config.models?.providerEnvOverlays;
-  const hasProviderEnvOverlays = Boolean(providerEnvOverlays && Object.keys(providerEnvOverlays).length > 0);
-  const hasHelperModels = Boolean(
+const MODELS_CONFIG_PRUNERS: FieldPruner<
+  NonNullable<DesktopSettingsConfig["models"]>
+> = {
+  usageAccountGroups: keepNonEmptyRecord,
+  usageAccountNames: keepNonEmptyRecord,
+  providerDefaults: keepNonEmptyRecord,
+  providerThreadMigrations: keepNonEmptyRecord,
+  helperModels: (helperModels) =>
     helperModels
     && (
       helperModels.defaultModel
       || helperModels.defaultReasoningEffort
       || Object.keys(helperModels.helpers).length > 0
-    ),
-  );
-  if (
-    (codex && hasDefinedValue(codex))
-    || (providerDefaults && Object.keys(providerDefaults).length > 0)
-    || (
-      providerThreadMigrations
-      && Object.keys(providerThreadMigrations).length > 0
     )
-    || hasHelperModels
-    || hasTaskMonitorModels
-    || hasAutoCompaction
-    || providerAutomationDefault !== undefined
-    || hasProviderAutomationPolicies
-    || (usageAccountGroups && Object.keys(usageAccountGroups).length > 0)
-    || (usageAccountNames && Object.keys(usageAccountNames).length > 0)
-    || decisionModels
-    || openaiDecisions
-    || embeddings
-    || audioTranscriptionEnabled !== undefined
-    || audioTranscriptionProvider !== undefined
-    || audioTranscriptionApiKeyId !== undefined
-    || (claudeModelSettings && hasDefinedValue(claudeModelSettings))
-    || hasProviderEnvOverlays
-  ) {
-    pruned.models = {
-      ...(usageAccountGroups && Object.keys(usageAccountGroups).length > 0 ? { usageAccountGroups } : {}),
-      ...(usageAccountNames && Object.keys(usageAccountNames).length > 0 ? { usageAccountNames } : {}),
-      ...(hasHelperModels ? { helperModels } : {}),
-      ...(hasTaskMonitorModels ? { taskMonitorModels } : {}),
-      ...(hasAutoCompaction ? { autoCompaction } : {}),
-      ...(providerAutomationDefault !== undefined ? { providerAutomationDefault } : {}),
-      ...(hasProviderAutomationPolicies ? { providerAutomationPolicies } : {}),
-      ...(decisionModels ? { decisionModels } : {}),
-      ...(openaiDecisions ? { openaiDecisions } : {}),
-      ...(embeddings ? { embeddings } : {}),
-      ...(audioTranscriptionEnabled !== undefined ? { audioTranscriptionEnabled } : {}),
-      ...(audioTranscriptionProvider !== undefined ? { audioTranscriptionProvider } : {}),
-      ...(audioTranscriptionApiKeyId !== undefined ? { audioTranscriptionApiKeyId } : {}),
-      ...(providerDefaults && Object.keys(providerDefaults).length > 0
-        ? { providerDefaults }
-        : {}),
-      ...(
-        providerThreadMigrations
-        && Object.keys(providerThreadMigrations).length > 0
-          ? { providerThreadMigrations }
-          : {}
-      ),
-      ...(codex && hasDefinedValue(codex) ? { codex } : {}),
-      ...(claudeModelSettings && hasDefinedValue(claudeModelSettings) ? { claude: claudeModelSettings } : {}),
-      ...(hasProviderEnvOverlays ? { providerEnvOverlays } : {}),
-    };
-  }
+      ? helperModels
+      : undefined,
+  taskMonitorModels: keepNonEmptyRecord,
+  autoCompaction: keepNonEmptyArray,
+  providerAutomationDefault: keepDefined,
+  providerAutomationPolicies: keepNonEmptyRecord,
+  decisionModels: (value) => (value ? value : undefined),
+  openaiDecisions: (value) => (value ? value : undefined),
+  embeddings: (value) => (value ? value : undefined),
+  audioTranscriptionEnabled: keepDefined,
+  audioTranscriptionProvider: keepDefined,
+  audioTranscriptionApiKeyId: keepDefined,
+  providerEnvOverlays: keepNonEmptyRecord,
+  claude: keepNonEmptyObject,
+  codex: keepNonEmptyObject,
+};
 
-  const acpAgentsAntigravity = config.acpAgents?.antigravity;
-  const acpAgentsGemini = config.acpAgents?.gemini;
-  const acpAgentsGrok = config.acpAgents?.grok;
-  const acpAgentsKimi = config.acpAgents?.kimi;
-  const acpAgentsQwen = config.acpAgents?.qwen;
-  const acpAgentsOpenCode = config.acpAgents?.opencode;
-  if (
-    (acpAgentsAntigravity && hasDefinedValue(acpAgentsAntigravity)) ||
-    (acpAgentsGemini && hasDefinedValue(acpAgentsGemini)) ||
-    (acpAgentsGrok && hasDefinedValue(acpAgentsGrok)) ||
-    (acpAgentsKimi && hasDefinedValue(acpAgentsKimi)) ||
-    (acpAgentsQwen && hasDefinedValue(acpAgentsQwen)) ||
-    (acpAgentsOpenCode && hasDefinedValue(acpAgentsOpenCode))
-  ) {
-    pruned.acpAgents = {
-      ...(acpAgentsAntigravity && hasDefinedValue(acpAgentsAntigravity)
-        ? { antigravity: acpAgentsAntigravity }
-        : {}),
-      ...(acpAgentsGemini && hasDefinedValue(acpAgentsGemini)
-        ? { gemini: acpAgentsGemini }
-        : {}),
-      ...(acpAgentsGrok && hasDefinedValue(acpAgentsGrok)
-        ? { grok: acpAgentsGrok }
-        : {}),
-      ...(acpAgentsKimi && hasDefinedValue(acpAgentsKimi)
-        ? { kimi: acpAgentsKimi }
-        : {}),
-      ...(acpAgentsQwen && hasDefinedValue(acpAgentsQwen)
-        ? { qwen: acpAgentsQwen }
-        : {}),
-      ...(acpAgentsOpenCode && hasDefinedValue(acpAgentsOpenCode)
-        ? { opencode: acpAgentsOpenCode }
-        : {}),
-    };
-  }
+const ACP_AGENTS_CONFIG_PRUNERS: FieldPruner<
+  NonNullable<DesktopSettingsConfig["acpAgents"]>
+> = {
+  antigravity: keepNonEmptyObject,
+  gemini: keepNonEmptyObject,
+  grok: keepNonEmptyObject,
+  kimi: keepNonEmptyObject,
+  qwen: keepNonEmptyObject,
+  opencode: keepNonEmptyObject,
+};
 
-  const editor = config.applications?.editor;
-  const terminal = config.applications?.terminal;
-  const gh = config.applications?.gh;
-  const glab = config.applications?.glab;
-  const gitApplication = config.applications?.git;
-  if (
-    (editor && hasDefinedValue(editor))
-    || (terminal && hasDefinedValue(terminal))
-    || (gh && hasDefinedValue(gh))
-    || (glab && hasDefinedValue(glab))
-    || (gitApplication && hasDefinedValue(gitApplication))
-  ) {
-    pruned.applications = {};
-    if (editor && hasDefinedValue(editor)) {
-      pruned.applications.editor = editor;
-    }
-    if (terminal && hasDefinedValue(terminal)) {
-      pruned.applications.terminal = terminal;
-    }
-    if (glab && hasDefinedValue(glab)) {
-      pruned.applications.glab = glab;
-    }
-    if (gh && hasDefinedValue(gh)) {
-      pruned.applications.gh = gh;
-    }
-    if (gitApplication && hasDefinedValue(gitApplication)) {
-      pruned.applications.git = gitApplication;
-    }
-  }
+const APPLICATIONS_CONFIG_PRUNERS: FieldPruner<
+  NonNullable<DesktopSettingsConfig["applications"]>
+> = {
+  editor: keepNonEmptyObject,
+  terminal: keepNonEmptyObject,
+  gh: keepNonEmptyObject,
+  glab: keepNonEmptyObject,
+  git: keepNonEmptyObject,
+};
 
-  const worktrees = config.worktrees;
-  if (worktrees && hasDefinedValue(worktrees)) {
-    pruned.worktrees = worktrees;
-  }
+const DESKTOP_SETTINGS_CONFIG_PRUNERS: FieldPruner<DesktopSettingsConfig> = {
+  apiKeys: (apiKeys) =>
+    apiKeys?.keys?.length ? { keys: apiKeys.keys } : undefined,
+  research: (research) => (research ? research : undefined),
+  general: (general) => pruneSection(general, GENERAL_CONFIG_PRUNERS),
+  onboarding: (onboarding) => pruneSection(onboarding, ONBOARDING_CONFIG_PRUNERS),
+  experimental: keepNonEmptyObject,
+  imageUploads: keepNonEmptyObject,
+  updates: keepNonEmptyObject,
+  integratedTerminal: keepNonEmptyObject,
+  network: (network) =>
+    network?.proxy && hasDefinedValue(network.proxy) ? network : undefined,
+  factory: keepNonEmptyObject,
+  ui: keepNonEmptyObject,
+  federation: keepNonEmptyObject,
+  messaging: (messaging) => pruneSection(messaging, MESSAGING_CONFIG_PRUNERS),
+  models: (models) => pruneSection(models, MODELS_CONFIG_PRUNERS),
+  acpAgents: (acpAgents) => pruneSection(acpAgents, ACP_AGENTS_CONFIG_PRUNERS),
+  git: keepNonEmptyObject,
+  applications: (applications) =>
+    pruneSection(applications, APPLICATIONS_CONFIG_PRUNERS),
+  worktrees: keepNonEmptyObject,
+};
 
-  return pruned;
+function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig {
+  return pruneSection(config, DESKTOP_SETTINGS_CONFIG_PRUNERS) ?? {};
 }
 
 function hasDefinedValue(values: object): boolean {
