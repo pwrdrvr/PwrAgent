@@ -4,6 +4,7 @@ import type { PersonaDirectory, PersonaMutation } from "@pwragent/shared/persona
 import { useSettingsDraft } from "../../features/settings/useSettingsDraft";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { AllowlistChip, RoleAllowlist } from "./RoleAllowlist";
+import { ProjectLabel, runsAs, type ProjectIndex } from "./PersonaLabels";
 import { Select } from "../Select";
 
 export type RoleDraft = { action: "create" } | { action: "duplicate" | "edit"; role: AssignedAgent };
@@ -12,9 +13,10 @@ function slugFor(name: string) {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 }
 
-export function RoleForm({ draft, directory, busy, save, cancel }: {
+export function RoleForm({ draft, directory, projects, busy, save, cancel }: {
   draft: RoleDraft;
   directory: PersonaDirectory;
+  projects: ProjectIndex;
   busy: boolean;
   save: (mutation: PersonaMutation) => void;
   cancel: () => void;
@@ -82,19 +84,21 @@ export function RoleForm({ draft, directory, busy, save, cancel }: {
         options={directory.presets.map((item) => ({ value: item.id, label: item.name }))}
         onChange={(id) => changeName(directory.presets.find((item) => item.id === id)?.name ?? "")} />}
       <label>Name<input required maxLength={60} value={values.name} onChange={(e) => changeName(e.target.value)} /></label>
-      <label>Slug<input required maxLength={80} readOnly={edit} value={slug} onChange={(e) => {
+      {edit ? <div>Slug · <code>{slug}</code></div> : <label>Slug<input required maxLength={80} value={slug} onChange={(e) => {
         setManual(true);
         set("slug", e.target.value);
-      }} /></label>
+      }} /></label>}
       {collision && <div role="alert">Slug in use in {project || "All projects"}</div>}
       <label>Description<textarea required maxLength={2048} rows={3} value={values.description}
         onChange={(e) => set("description", e.target.value)} /></label>
-      {edit ? <>
-        <div>{mode === "singleton" ? "Standing" : "Per task"} · {project || "All projects"}</div>
-        <div>Runs as · {backend} · {model} · {effort}</div>
+      {edit && role ? <>
+        <div>{mode === "singleton" ? "Standing" : "Per task"} · {role.scope === "profile"
+          ? "All projects" : <ProjectLabel projects={projects} projectKey={project} detail />}</div>
+        <div>Runs as · {runsAs(directory, role)}</div>
         <div>Fixed after creation. Duplicate to change.</div>
         <RoleAllowlist tools={role?.toolAllowlist} />
       </> : <>
+        <span>Mode</span>
         <div className="persona-row" role="group" aria-label="Mode">
           <button type="button" className="button button--secondary" aria-pressed={mode === "singleton"}
             onClick={() => set("mode", "singleton")}>Standing</button>
@@ -102,11 +106,12 @@ export function RoleForm({ draft, directory, busy, save, cancel }: {
             onClick={() => set("mode", "isolated")}>Per task</button>
           {mode === "singleton" ? "One thread, tasks queue" : "New thread for each task"}
         </div>
+        <span>Scope</span>
         <Select aria-label="Scope" value={project} onChange={(value) => set("project", value)}
-          options={[{ value: "", label: "All projects" }, ...directory.projects.map((value) => ({ value, label: value }))]} />
-        <strong>Runs as</strong>
+          options={[{ value: "", label: "All projects" }, ...Array.from(projects, ([value, item]) => ({ value, label: item.name, description: item.path }))]} />
+        <span>Runs as</span>
         {!model && <div role="status">Choose an available backend and model.</div>}
-        <Select aria-label="Backend" value={backend} placeholder={backend}
+        <Select aria-label="Provider" value={backend} placeholder={directory.backends.find((item) => item.kind === backend)?.label ?? backend}
           options={directory.backends.filter((item) => item.available).map((item) => ({ value: item.kind, label: item.label }))}
           onChange={(value) => {
             if (value === backend) return;
@@ -123,9 +128,9 @@ export function RoleForm({ draft, directory, busy, save, cancel }: {
             const next = models.find((item) => item.id === value);
             set("effort", next?.defaultReasoningEffort ?? next?.reasoningEfforts?.[0] ?? catalog?.reasoningEfforts?.[0] ?? directory.defaults.defaultReasoningEffort);
           }} />
-        <Select aria-label="Reasoning" value={effort} placeholder={effort || "Default"}
+        <Select aria-label="Effort" value={effort} placeholder={effort || "Default"}
           options={efforts.map((value) => ({ value, label: value }))} onChange={(value) => set("effort", value)} />
-        <div><span className="chip">No owner tools</span></div>
+        <div className="persona-row"><span>Owner tools</span><span className="chip">No owner tools</span></div>
         <div>Saved as an empty allowlist. Tools are added outside this form.</div>
         {duplicate && <div>The tool allowlist isn’t copied. The copy starts with no owner tools.</div>}
       </>}

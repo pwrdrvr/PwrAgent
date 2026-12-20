@@ -148,3 +148,63 @@ it("omits the Agent threads heading when there are only role workers", async () 
   await open({ ...directory, workers: directory.workers.slice(0, 1) });
   expect(screen.queryByText("Agent threads")).toBeNull();
 });
+
+it.each([
+  ["unknown", ""], ["null", ""], ["newEnum", ""], ["idle", "Idle"], ["active", "Active"],
+  ["systemError", "System error"], ["notLoaded", "Not loaded"],
+])("presents only recognized status labels for an unscoped thread (%s)", async (status, label) => {
+  await open({ ...directory, workers: [{ ...directory.workers[1], status, blockedReason: "Thread unavailable" }] });
+  fireEvent.click(screen.getByText("Other"));
+  const detail = within(screen.getByRole("article"));
+  expect(detail.getByText(label ? "Second · " + label : "Second")).toBeInTheDocument();
+  expect(detail.queryByText(/All projects|unknown|null|newEnum/)).toBeNull();
+  expect(detail.getByText("Thread unavailable")).toBeInTheDocument();
+  expect(detail.queryByRole("button", { name: "Open thread" })).toBeNull();
+});
+
+it("resolves only directory-listed projects and preserves unresolved keys in detail", async () => {
+  await open({ ...directory, projects: ["directory:/work/App"], workers: [
+    { ...directory.workers[1], projectKey: "directory:/work/App" },
+    { ...directory.workers[2], projectKey: "directory:/missing/App" },
+  ] });
+  const known = screen.getByRole("button", { name: /Other/ });
+  expect(within(known).getByText("App")).toHaveAttribute("data-tooltip", "/work/App");
+  fireEvent.click(known);
+  expect(within(screen.getByRole("article")).getByText("App")).toHaveAttribute("data-tooltip", "/work/App");
+  const missing = screen.getByRole("button", { name: /Viewer/ });
+  expect(missing).toHaveTextContent("Unknown project");
+  expect(missing).not.toHaveTextContent("directory:");
+  fireEvent.click(missing);
+  expect(screen.getByRole("article")).toHaveTextContent("Unknown project directory:/missing/App");
+  expect(screen.getByText("directory:/missing/App").tagName).toBe("CODE");
+});
+
+it("uses the catalog labels throughout and offers only name and description for editing", async () => {
+  const backend = {
+    kind: "codex", available: true, label: "Fixture provider",
+    launchpadOptions: { models: [{ id: "fixture", label: "Fixture model" }] },
+  } as PersonaDirectory["backends"][number];
+  await open({ ...directory, backends: [backend] });
+  expect(screen.getByRole("article")).toHaveTextContent("Fixture provider · Fixture model");
+  fireEvent.click(screen.getByText("Edit"));
+  expect(screen.getByRole("form")).toHaveTextContent("Fixture provider · Fixture model");
+  expect(screen.getAllByRole("textbox")).toEqual([screen.getByLabelText("Name"), screen.getByLabelText("Description")]);
+  expect(screen.getByText("coordinator").tagName).toBe("CODE");
+  fireEvent.click(screen.getByText("Cancel"));
+  for (const action of ["Duplicate", "Create"]) {
+    fireEvent.click(screen.getByText(action));
+    const form = within(screen.getByRole("form"));
+    for (const label of ["Mode", "Scope", "Owner tools"]) expect(form.getByText(label)).toBeVisible();
+    for (const label of ["Provider", "Model", "Effort"]) expect(form.getByRole("combobox", { name: label })).toBeInTheDocument();
+    if (action === "Create") expect(screen.getByRole("button", { name: /Coordinator/ })).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(form.getByText("Cancel"));
+  }
+});
+
+it("prefers a supplied display name only for registered keys", async () => {
+  const key = "directory:/work/App";
+  await open({ ...directory, projects: [key], projectLabels: { [key]: "Team project" },
+    workers: [{ ...directory.workers[1], projectKey: key }] });
+  fireEvent.click(screen.getByText("Other"));
+  expect(within(screen.getByRole("article")).getByText("Team project")).toHaveAttribute("data-tooltip", "/work/App");
+});

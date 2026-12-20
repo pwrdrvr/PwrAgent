@@ -208,3 +208,17 @@
     grid-row: 2;
   }
 }
+
+.persona-worker:last-child {
+  border-bottom: none;
+}
+
+.persona-unavailable {
+  color: var(--text-muted);
+}
+
+@media (width < 640px) {
+  .automations-window .persona-panel .settings-nav__group-label {
+    display: block;
+  }
+}

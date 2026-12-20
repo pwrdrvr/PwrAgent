@@ -7,6 +7,7 @@ import { AgentThreadChip } from "../../features/navigation/AgentThreadChip";
 import { TerminalIcon } from "../../icons";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { indexDirectory, workerKey } from "./directory";
+import { ProjectLabel, projectIndex, runsAs, type ProjectIndex } from "./PersonaLabels";
 import { RoleForm, type RoleDraft } from "./RoleForm";
 import type { PanelProps } from "./SetupProposalCard";
 import { usePersonaDirectory } from "./usePersonaDirectory";
@@ -35,21 +36,31 @@ function AgentsBack({ onBack }: { onBack: () => void }) {
   return <button className="button button--secondary persona-back" onClick={onBack}>‹ Agents</button>;
 }
 
-function Worker({ worker, role, onOpenThread, onBack }: PanelProps & {
+const threadStatuses = new Map([
+  ["active", "Active"], ["idle", "Idle"], ["notLoaded", "Not loaded"], ["systemError", "System error"],
+]);
+
+function Worker({ worker, projects, role, onOpenThread, onBack }: PanelProps & {
+  projects: ProjectIndex;
   worker: PersonaWorker; role?: AssignedAgent; onBack?: () => void;
 }) {
+  const status = threadStatuses.get(worker.status);
+  const unavailable = worker.blockedReason === "Thread unavailable";
   return <div className="persona-worker">
     <div className="persona-row">
       {onBack && <AgentsBack onBack={onBack} />}
       {role && <strong>Worker · {role.name}</strong>}
-      {worker.agentName && <><AgentThreadChip /> {worker.agentName}</>}
+      {worker.agentName && <><AgentThreadChip /> <strong>{worker.agentName}</strong></>}
       {worker.fullAccess && <span className="chip"><TerminalIcon size={14} /> Full access</span>}
     </div>
     {!role && <strong className="settings-nav__group-label">Thread</strong>}
-    <div>{worker.name} · {worker.status} · {worker.projectKey ?? "All projects"}</div>
+    <div>{worker.name}{status && " · " + status}
+      {worker.projectKey && <> · <ProjectLabel projects={projects} projectKey={worker.projectKey} detail /></>}
+    </div>
     <EffectiveGrants grants={worker.grants} />
-    {worker.blockedReason && <div className="persona-warn">{worker.blockedReason}</div>}
-    <button className="button button--secondary" onClick={() => onOpenThread(worker.backend, worker.threadId)}>Open thread</button>
+    {worker.blockedReason && <div className={unavailable ? "persona-unavailable" : "persona-warn"}>{worker.blockedReason}</div>}
+    {!unavailable && <button className="button button--secondary"
+      onClick={() => onOpenThread(worker.backend, worker.threadId)}>Open thread</button>}
   </div>;
 }
 
@@ -70,16 +81,23 @@ function DeleteMenu({ remove }: { remove: () => void }) {
   </>;
 }
 
-function summary(role: AssignedAgent, directory: PersonaDirectory) {
-  return [role.mode === "singleton" ? "Standing" : "Per task", role.projectKey ?? "All projects",
-    role.mode === "singleton" && directory.queueDepth[role.id] !== undefined && "Queue " + directory.queueDepth[role.id]]
-    .filter(Boolean).join(" · ");
+function RoleSummary({ role, projects, queue, detail }: {
+  role: AssignedAgent;
+  projects: ProjectIndex;
+  queue?: number;
+  detail?: boolean;
+}) {
+  return <span>{role.mode === "singleton" ? "Standing" : "Per task"} · {role.scope === "profile"
+    ? "All projects" : <ProjectLabel projects={projects} projectKey={role.projectKey} detail={detail} />}
+    {role.mode === "singleton" && queue !== undefined && " · Queue " + queue}
+  </span>;
 }
 
-function RoleDetails({ role, directory, index, disabled, mutate, edit, onOpenThread, onBack }: PanelProps & {
+function RoleDetails({ role, directory, projects, index, disabled, mutate, edit, onOpenThread, onBack }: PanelProps & {
   onBack: () => void;
   role: AssignedAgent;
   directory: PersonaDirectory;
+  projects: ProjectIndex;
   index: ReturnType<typeof indexDirectory>;
   disabled: boolean;
   mutate: (input: PersonaMutation) => void;
@@ -100,7 +118,7 @@ function RoleDetails({ role, directory, index, disabled, mutate, edit, onOpenThr
       <AllowlistChip tools={role.toolAllowlist} />
     </header>
     <div>{role.description}</div>
-    <div>{summary(role, directory)} {role.paused && <span className="chip">Paused</span>}</div>
+    <div><RoleSummary role={role} projects={projects} queue={directory.queueDepth[role.id]} detail /> {role.paused && <span className="chip">Paused</span>}</div>
     {!disabled && <div className="persona-row">
       <button className="button button--secondary" onClick={() => mutate({
         ...identity, action: role.paused ? "resume" : "pause",
@@ -124,13 +142,13 @@ function RoleDetails({ role, directory, index, disabled, mutate, edit, onOpenThr
       </div>
     </div>}
     <strong className="settings-nav__group-label">Runs as</strong>
-    <div className="persona-row">{role.defaultBackend} · {role.defaultModel} · {role.defaultReasoningEffort}
+    <div className="persona-row">{runsAs(directory, role)}
       {unavailable ? <span className="chip persona-warn">Unavailable</span>
         : backend?.available && models?.some((item) => item.id === role.defaultModel)
           ? <span className="chip">Available</span> : null}
     </div>
     {workers.slice(0, role.mode === "singleton" ? 1 : 5).map((worker) => <div key={workerKey(worker)}>
-      <Worker worker={worker} role={role} onOpenThread={onOpenThread} />
+      <Worker projects={projects} worker={worker} role={role} onOpenThread={onOpenThread} />
       <Relationships links={index.links.get(workerKey(worker)) ?? []} onOpenThread={onOpenThread} />
     </div>)}
     <RoleAllowlist tools={role.toolAllowlist} onRevoke={disabled ? undefined : setConfirm} />
@@ -143,6 +161,7 @@ export function AgentsPanel({ onOpenThread }: PanelProps) {
   const [selected, setSelected] = useState<{ roleId: string } | { agentKey: string }>();
   const [draft, setDraft] = useState<RoleDraft>();
   const index = useMemo(() => directory && indexDirectory(directory), [directory]);
+  const projects = useMemo(() => directory && projectIndex(directory), [directory]);
   const roles = useMemo(() => directory?.roles.slice().sort((a, b) => a.name.localeCompare(b.name)) ?? [], [directory]);
   const role = selected && "roleId" in selected ? roles.find((item) => item.id === selected.roleId) : undefined;
   const agents = index?.unassigned.filter((worker) => worker.agentName) ?? [];
@@ -159,21 +178,25 @@ export function AgentsPanel({ onOpenThread }: PanelProps) {
   }
   return <section className="persona-panel" aria-label="Agents">
     {error && <div role="alert">{error} <button className="button button--secondary" onClick={refresh}>Reload</button></div>}
-    {directory && index ? <div className="persona-directory" data-detail={Boolean(role || agent || draft)}>
+    {directory && index && projects ? <div className="persona-directory" data-detail={Boolean(role || agent || draft)}>
       <div className="persona-list">
         <div className="persona-row"><strong className="settings-nav__group-label">Roles</strong> · {directory.machine}
           {editable && <button className="button button--primary" disabled={busy || Boolean(draft)}
-            onClick={() => setDraft({ action: "create" })}>Create</button>}
+            onClick={() => {
+              setSelected(undefined);
+              setDraft({ action: "create" });
+            }}>Create</button>}
         </div>
         {roles.map((item) => <button key={item.id} className="persona-role" disabled={busy || Boolean(draft)}
           aria-pressed={item === role} onClick={() => setSelected({ roleId: item.id })}>
           <strong>{item.name} {item.paused && <span className="chip">Paused</span>}</strong>
-          <span>{summary(item, directory)}</span>
+          <RoleSummary role={item} projects={projects} queue={directory.queueDepth[item.id]} />
         </button>)}
         {agents.length > 0 && <strong className="settings-nav__group-label">Agent threads</strong>}
         {agents.map((worker) => <button key={workerKey(worker)} className="persona-role" disabled={busy || Boolean(draft)}
           aria-pressed={worker === agent} onClick={() => setSelected({ agentKey: workerKey(worker) })}>
           <strong>{worker.agentName}</strong>
+          {worker.projectKey && <ProjectLabel projects={projects} projectKey={worker.projectKey} />}
           <span className="persona-row">
             <AgentThreadChip />
             {worker.fullAccess && <span className="chip"><TerminalIcon size={14} /> Full access</span>}
@@ -181,12 +204,12 @@ export function AgentsPanel({ onOpenThread }: PanelProps) {
         </button>)}
       </div>
       <div className="persona-detail">
-        {draft ? <RoleForm directory={directory} draft={draft} busy={busy} cancel={() => setDraft(undefined)} save={save} />
+        {draft ? <RoleForm projects={projects} directory={directory} draft={draft} busy={busy} cancel={() => setDraft(undefined)} save={save} />
           : (role || agent) && <>
-            {role && <RoleDetails key={JSON.stringify([role.id, role.updatedAt])} role={role} directory={directory} index={index}
+            {role && <RoleDetails key={JSON.stringify([role.id, role.updatedAt])} role={role} directory={directory} projects={projects} index={index}
               onBack={() => setSelected(undefined)} disabled={busy || !editable} mutate={save} edit={setDraft} onOpenThread={onOpenThread} />}
             {agent && <article className="persona-card">
-              <Worker worker={agent} onBack={() => setSelected(undefined)} onOpenThread={onOpenThread} />
+              <Worker projects={projects} worker={agent} onBack={() => setSelected(undefined)} onOpenThread={onOpenThread} />
               <Relationships agent links={index.links.get(workerKey(agent)) ?? []} onOpenThread={onOpenThread} />
             </article>}
           </>}
