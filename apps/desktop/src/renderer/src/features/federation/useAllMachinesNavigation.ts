@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { parseOwnedComposerScopeKey } from "@pwragent/shared/composer-scope";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { FederationHealthStatus } from "@pwragent/shared/contracts/federation";
 import type {
   NavigationAttentionScope,
+  NavigationIdentity,
   NavigationMachineFilter,
   NavigationReactionFilter,
   NavigationThreadFilter,
 } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../lib/desktop-api";
+import type { ComposerDraftStore } from "../composer/useComposerDraftStore";
 import {
   AllMachinesNavigationEngine,
   type AllMachinesBrowseMode,
@@ -30,19 +33,23 @@ export function useAllMachinesNavigation(params: {
   enabled: boolean;
   desktopApi?: DesktopApi;
   health?: FederationHealthStatus;
+  composerDraftStore?: ComposerDraftStore;
   browseMode: AllMachinesBrowseMode;
   directoryFilter?: NavigationThreadFilter;
   attentionScope?: NavigationAttentionScope;
   reactionFilter?: NavigationReactionFilter;
+  attentionPromoteOnTurnEnd?: boolean;
 }): AllMachinesNavigationResult {
   const {
     enabled,
     desktopApi,
     health,
+    composerDraftStore,
     browseMode,
     directoryFilter,
     attentionScope,
     reactionFilter,
+    attentionPromoteOnTurnEnd,
   } = params;
 
   const [machineFilter, setMachineFilter] = useState<NavigationMachineFilter | undefined>(undefined);
@@ -50,6 +57,36 @@ export function useAllMachinesNavigation(params: {
   const engineRef = useRef<AllMachinesNavigationEngine | undefined>(undefined);
   const queryPageRef = useRef(desktopApi?.getNavigationQueryPage);
   queryPageRef.current = desktopApi?.getNavigationQueryPage;
+
+  const draftVersion = useSyncExternalStore(
+    useCallback(
+      (listener: () => void) => composerDraftStore?.subscribeDraftPresence(listener) ?? (() => undefined),
+      [composerDraftStore],
+    ),
+    useCallback(
+      () => composerDraftStore?.getDraftPresenceVersion() ?? 0,
+      [composerDraftStore],
+    ),
+  );
+
+  const draftIdentities = useMemo<NavigationIdentity[]>(() => {
+    if (!enabled || !composerDraftStore) return [];
+    const keys = composerDraftStore.getDraftScopeKeys();
+    const identities: NavigationIdentity[] = [];
+    for (const scopeKey of keys) {
+      if (!composerDraftStore.hasDraftContent(scopeKey)) continue;
+      const parsed = parseOwnedComposerScopeKey(scopeKey);
+      if (!parsed) continue;
+      identities.push({
+        backend: parsed.backend,
+        threadId: parsed.threadId,
+        ...(parsed.target.scope === "remote" ? { ownerInstanceId: parsed.target.instanceId } : {}),
+      });
+    }
+    return identities;
+    // `draftVersion` forces recomputation when draft membership changes in the store.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabled, composerDraftStore, draftVersion]);
 
   if (!engineRef.current) {
     engineRef.current = new AllMachinesNavigationEngine({
@@ -121,7 +158,7 @@ export function useAllMachinesNavigation(params: {
     };
   }, [enabled, desktopApi]);
 
-  // Push query parameter updates (browseMode, filters, machineFilter).
+  // Push query parameter updates (browseMode, filters, machineFilter, drafts, turn-end order).
   useEffect(() => {
     if (!enabled) return;
     engineRef.current?.setQueryParams({
@@ -130,8 +167,19 @@ export function useAllMachinesNavigation(params: {
       attentionScope,
       reactionFilter,
       machineFilter,
+      draftIdentities,
+      attentionPromoteOnTurnEnd,
     });
-  }, [enabled, browseMode, directoryFilter, attentionScope, reactionFilter, machineFilter]);
+  }, [
+    enabled,
+    browseMode,
+    directoryFilter,
+    attentionScope,
+    reactionFilter,
+    machineFilter,
+    draftIdentities,
+    attentionPromoteOnTurnEnd,
+  ]);
 
   const refreshNow = useCallback(() => {
     engineRef.current?.refreshNow();

@@ -75,4 +75,20 @@ describe("thread-search-query structured filter grammar", () => {
       { numRuns: 100 },
     );
   });
+
+  it("matches hyphenated instanceIds and local aliases (local, this-mac) in on: tokens", () => {
+    const machines = [
+      { instanceId: "local-m5-uuid", label: "Workstation", shortLabel: "WS", isLocal: true },
+      { instanceId: "peer-m2-uuid", label: "Studio", shortLabel: "Studio" },
+    ];
+    const byId = parseThreadSearchFilterQuery("on:local-m5-uuid -on:peer-m2-uuid fix", machines);
+    expect(byId.unknownTokens).toEqual([]);
+    expect(byId.query).toBe("fix");
+    expect(byId.machines).toEqual({ include: ["local-m5-uuid"], exclude: ["peer-m2-uuid"] });
+
+    const byLocalAlias = parseThreadSearchFilterQuery("on:this-mac bug", machines);
+    expect(byLocalAlias.unknownTokens).toEqual([]);
+    expect(byLocalAlias.query).toBe("bug");
+    expect(byLocalAlias.machines).toEqual({ include: ["local-m5-uuid"] });
+  });
 });

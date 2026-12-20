@@ -44,6 +44,12 @@ export function useDirectoryThreadFilter<Directory extends Pick<NavigationDirect
   filter?: NavigationThreadFilter;
   supportsThreadFilterV2?: boolean;
   resources?: NavigationWindowQueriesState["resources"];
+  /** Pre-merged filter matches supplied by the All Machines multi-owner engine. */
+  externalMatches?: {
+    keys: ReadonlySet<string>;
+    total: number;
+    countByKey: ReadonlyMap<string, number>;
+  };
   directories: Directory[];
   /** A matching project the window's own list does not hold yet, as the list draws it. */
   fromRow: (row: NavigationDirectoryRow) => Directory;
@@ -54,6 +60,7 @@ export function useDirectoryThreadFilter<Directory extends Pick<NavigationDirect
   const {
     active,
     resources,
+    externalMatches,
     directories,
     fromRow,
     now,
@@ -94,48 +101,62 @@ export function useDirectoryThreadFilter<Directory extends Pick<NavigationDirect
     };
   }, [filter, wireFilterKey, wired.viewerFilters, resources]);
 
-  const openKeys = matches?.keys;
+  const openKeys = externalMatches?.keys ?? matches?.keys;
   const matcher = useMemo(() => filter ? {
     openKeys,
     matches: (thread: NavigationThreadSummary) => {
-      // If the owner authoritatively filtered a single approval/input include
-      // (without excludes or other states), keep its rows since only the owner
-      // knows its pending server requests; still apply git + reactions locally.
-      const onlyOwnerPendingState =
-        !wired.viewerFilters
-        && !filter.states?.exclude?.length
-        && filter.states?.include?.length === 1
-        && (filter.states.include[0] === "approval" || filter.states.include[0] === "input");
-      if (onlyOwnerPendingState) {
-        return passesNavigationThreadFilter(thread, {
-          ...(filter.git ? { git: filter.git } : {}),
-          ...(filter.reactions ? { reactions: filter.reactions } : {}),
-        });
-      }
       const key = threadSummaryIdentityKey(thread);
       const rowNeedsInput = (thread as { needsInput?: boolean }).needsInput === true;
       const hasApproval = approvalRequestThreadKeys?.[key] === true;
       const hasInputRequest = inputRequestThreadKeys?.[key] === true;
-      return passesNavigationThreadFilter(thread, filter, {
+      const options = {
         ...(now !== undefined ? { now } : {}),
         needsInput: rowNeedsInput || hasApproval || hasInputRequest,
         hasApproval,
         hasInputRequest,
-      });
+      };
+      // When the owner authoritatively evaluated the v2 filter and the state
+      // includes approval or input (whether solo or combined with other states),
+      // trust the owner's state-include verdict because only the owner knows its
+      // full pending-request set; still apply state excludes, git, and reactions.
+      const ownerAuthoritativePendingState =
+        !wired.viewerFilters
+        && Boolean(
+          filter.states?.include?.some(
+            (kind) => kind === "approval" || kind === "input",
+          ),
+        );
+      if (ownerAuthoritativePendingState) {
+        return passesNavigationThreadFilter(
+          thread,
+          {
+            ...(filter.states?.exclude?.length
+              ? { states: { exclude: filter.states.exclude } }
+              : {}),
+            ...(filter.git ? { git: filter.git } : {}),
+            ...(filter.reactions ? { reactions: filter.reactions } : {}),
+          },
+          options,
+        );
+      }
+      return passesNavigationThreadFilter(thread, filter, options);
     },
   } : undefined, [filter, openKeys, wired.viewerFilters, approvalRequestThreadKeys, inputRequestThreadKeys, now]);
 
   // The filter index's own rows, in its order: a matching project can lie past
   // the shared index's first page. The window's row wins where it has one.
   const shown = useMemo(() => {
+    if (externalMatches) {
+      return directories.filter((directory) => externalMatches.keys.has(directory.key));
+    }
     if (!matches) return directories;
     const known = new Map(directories.map((directory) => [directory.key, directory]));
     return matches.rows.map((row) => known.get(row.key) ?? fromRow(row));
-  }, [matches, directories, fromRow]);
+  }, [externalMatches, matches, directories, fromRow]);
 
   const counted = useMemo(
-    () => matches && { keys: matches.keys, total: matches.total, countByKey: matches.countByKey },
-    [matches],
+    () => externalMatches ?? (matches && { keys: matches.keys, total: matches.total, countByKey: matches.countByKey }),
+    [externalMatches, matches],
   );
   return { filter, matches: counted, matcher, directories: shown };
 }

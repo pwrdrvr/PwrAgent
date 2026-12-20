@@ -92,6 +92,7 @@ export async function searchFederatedContent(options: {
           instanceId: options.localInstance.instanceId,
           label: options.localInstance.label ?? options.localInstance.instanceId,
           shortLabel: options.localInstance.shortLabel,
+          isLocal: true,
         }]
       : []),
     ...options.peers.map((peer) => ({
@@ -176,7 +177,16 @@ export async function searchFederatedContent(options: {
   if (includeLocal) {
     tasks.push((async () => {
       try {
-        localResponse = await options.local(request, signal);
+        const localRequest: ThreadSearchRequest = parsedQuery.machines || request.filters?.machines
+          ? {
+              ...request,
+              query: parsedQuery.machines ? peerFilterQuery : request.query,
+              filters: request.filters
+                ? { ...request.filters, machines: undefined }
+                : undefined,
+            }
+          : request;
+        localResponse = await options.local(localRequest, signal);
         addResponse(localResponse);
       } catch (error) {
         if (!signal?.aborted) failures.push({ scope: "provider_content", reason: "error",

@@ -103,6 +103,43 @@ describe("searchFederatedContent DST & filter audit", () => {
     expect(response.remoteInstances?.map((i) => i.instanceId)).toEqual(["pwr_m2"]);
   });
 
+  it("strips on:/-on: machine tokens before invoking local search when local is included", async () => {
+    const localRequests: ThreadSearchRequest[] = [];
+    const peerCalls: string[] = [];
+
+    const response = await searchFederatedContent({
+      request: {
+        query: "has:unpushed -on:docker fix",
+        limit: 20,
+      },
+      localInstance: { instanceId: "local-m5", label: "M5 Max", shortLabel: "M5 Max" },
+      local: async (req) => {
+        localRequests.push(req);
+        return makeResponse([makeSearchResult("local-hit", 20)]);
+      },
+      peers: [
+        {
+          instanceId: "pwr_docker",
+          label: "Linux / docker",
+          shortLabel: "docker",
+          supportsThreadFilter: true,
+          backend: {
+            searchThreadContent: async () => {
+              peerCalls.push("docker");
+              return makeResponse([]);
+            },
+            cancelThreadContentSearch: async () => undefined,
+          },
+        },
+      ],
+    });
+
+    expect(peerCalls).toEqual([]);
+    expect(localRequests).toHaveLength(1);
+    expect(localRequests[0]!.query).toBe("fix has:unpushed");
+    expect(response.results.map((r) => r.threadId)).toEqual(["local-hit"]);
+  });
+
   it("older peer post-filtering strips filter tokens, drops unverifiable results under includes, passes unknown under excludes, and sets filteredLocally", async () => {
     const receivedQueries: string[] = [];
     const olderPeer: ContentSearchPeer = {

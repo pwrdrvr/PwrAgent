@@ -24,11 +24,13 @@ import {
   cycleNavigationThreadFilterState,
   navigationThreadFilterGitMode,
   navigationThreadFilterStateMode,
+  passesNavigationThreadFilter,
   type NavigationDirectoryStateKind,
 } from "@pwragent/shared/navigation-thread-filter";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
+  matchesThreadSearchMachineFilter,
   parseThreadSearchFilterQuery,
   serializeThreadSearchFilterQuery,
   threadSearchTextTerms,
@@ -758,12 +760,20 @@ function ThreadSearchFilterGrid(props: {
                   aria-pressed={active}
                   className={`thread-search-filters__chip thread-search-filters__chip--${active ? "include" : "neutral"}`}
                   onClick={() => {
-                    const next = active
+                    const nextInclude = active
                       ? includedMachines.filter((id) => id !== machine.instanceId)
                       : [...includedMachines, machine.instanceId];
+                    const nextExclude = (parsed.machines?.exclude ?? []).filter(
+                      (id) => active || id !== machine.instanceId,
+                    );
                     applyFilter({
                       threadFilter: parsed.threadFilter,
-                      machines: next.length ? { include: next } : undefined,
+                      machines: nextInclude.length || nextExclude.length
+                        ? {
+                            ...(nextInclude.length ? { include: nextInclude } : {}),
+                            ...(nextExclude.length ? { exclude: nextExclude } : {}),
+                          }
+                        : undefined,
                     });
                   }}
                 >
@@ -895,7 +905,38 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
     setResponse(undefined);
     setError(undefined);
     const parsed = parseThreadSearchFilterQuery(trimmed, props.machineOptions);
-    const scopedThreads = props.threads?.filter((thread) => matchesThreadSearchProjects(thread, parsed.projects));
+    const localMachineOption = props.machineOptions?.find((option) => option.isLocal);
+    const machineOptionsById = new Map(
+      (props.machineOptions ?? []).map((option) => [option.instanceId, option]),
+    );
+    const scopedThreads = props.threads?.filter((thread) => {
+      if (!matchesThreadSearchProjects(thread, parsed.projects)) return false;
+      if (parsed.threadFilter && !passesNavigationThreadFilter(thread, parsed.threadFilter)) {
+        return false;
+      }
+      if (parsed.machines?.include?.length || parsed.machines?.exclude?.length) {
+        const target = thread.federation?.ref.target;
+        const isRemote = target !== undefined && isRemoteFederationTarget(target);
+        const instanceId = isRemote
+          ? target.instanceId
+          : (localMachineOption?.instanceId ?? "local");
+        const option = machineOptionsById.get(instanceId);
+        if (
+          !matchesThreadSearchMachineFilter(
+            {
+              instanceId,
+              label: option?.label ?? thread.federation?.instanceLabel,
+              shortLabel: option?.shortLabel,
+              isLocal: !isRemote,
+            },
+            { queryMachines: parsed.machines },
+          )
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
     const accept = (result: ThreadSearchResponse): void => {
       if (searchGeneration.current !== generation) return;
       store.settleSearchRequest();

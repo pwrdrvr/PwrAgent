@@ -11,6 +11,7 @@ import {
   type NavigationDirectoryRow,
   type NavigationDirectorySummary,
   type NavigationGitStateCounts,
+  type NavigationIdentity,
   type NavigationMachineFilter,
   type NavigationQueryPage,
   type NavigationQueryRequest,
@@ -27,6 +28,7 @@ import {
 import {
   mergeNavigationReactionFacets,
   normalizeNavigationReactionFilter,
+  passesNavigationReactionFilter,
 } from "@pwragent/shared/navigation-reaction-filter";
 import {
   normalizeNavigationThreadFilter,
@@ -35,6 +37,11 @@ import {
 } from "@pwragent/shared/navigation-thread-filter";
 import { comparePinnedThreads } from "@pwragent/shared/thread-pins";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
+import {
+  createAttentionOrderState,
+  reconcileAttentionOrder,
+  type AttentionOrderState,
+} from "../navigation/attention-order";
 import type { AllMachinesPeerDescriptor } from "./AllMachinesControls";
 
 export const PEER_STALE_TIMEOUT_MS = 12_000;
@@ -69,6 +76,10 @@ export type AllMachinesQueryParams = {
   attentionScope?: NavigationAttentionScope;
   reactionFilter?: NavigationReactionFilter;
   machineFilter?: NavigationMachineFilter;
+  /** Window-local unsent draft thread identities, resolved per owner on the Drafts lens. */
+  draftIdentities?: readonly NavigationIdentity[];
+  /** Whether Attention promotes a thread on turn end (defaults to true). */
+  attentionPromoteOnTurnEnd?: boolean;
 };
 
 type QueriedOwnerDescriptor = {
@@ -252,17 +263,29 @@ function localTopologyKey(local: AllMachinesLocalInfo | undefined): string {
   return [local.instanceId, local.label, local.shortLabel ?? "", local.celestialIcon ?? ""].join("\u001f");
 }
 
+function draftIdentitiesSignature(identities: readonly NavigationIdentity[] | undefined): string {
+  if (!identities?.length) return "";
+  return identities
+    .map((id) => `${id.ownerInstanceId ?? "local"}:${id.backend}:${id.threadId}`)
+    .sort()
+    .join(",");
+}
+
 function queryCoreSignature(params: {
   browseMode: AllMachinesBrowseMode;
   normalizedFilter: NavigationThreadFilter | undefined;
   attentionScope: NavigationAttentionScope | undefined;
   normalizedReactions: NavigationReactionFilter | undefined;
+  draftIdentities: readonly NavigationIdentity[] | undefined;
+  attentionPromoteOnTurnEnd: boolean;
 }): string {
   return JSON.stringify([
     params.browseMode,
     params.normalizedFilter ?? null,
     params.attentionScope ?? null,
     params.normalizedReactions ?? null,
+    params.browseMode === "drafts" ? draftIdentitiesSignature(params.draftIdentities) : "",
+    params.browseMode === "attention" ? params.attentionPromoteOnTurnEnd : true,
   ]);
 }
 
@@ -307,6 +330,9 @@ export class AllMachinesNavigationEngine {
   private attentionScope: NavigationAttentionScope | undefined;
   private normalizedReactions: NavigationReactionFilter | undefined;
   private machineFilter: NavigationMachineFilter | undefined;
+  private draftIdentities: readonly NavigationIdentity[] = [];
+  private attentionPromoteOnTurnEnd = true;
+  private attentionOrderState: AttentionOrderState = createAttentionOrderState();
   private coreSig = "";
   private machineSig = "";
 
@@ -342,10 +368,37 @@ export class AllMachinesNavigationEngine {
       normalizedFilter: this.normalizedFilter,
       attentionScope: this.attentionScope,
       normalizedReactions: this.normalizedReactions,
+      draftIdentities: this.draftIdentities,
+      attentionPromoteOnTurnEnd: this.attentionPromoteOnTurnEnd,
     });
   }
 
+  private reconcileCurrentAttentionOrder(): void {
+    if (this.browseMode !== "attention") return;
+    const queriedOwners = this.buildQueriedOwners();
+    const activeOwnerStates = queriedOwners
+      .map((owner) => this.ownersById.get(owner.instanceId))
+      .filter((state): state is OwnerNavigationState => state !== undefined && state.hydrated);
+    const attentionMap = new Map<string, NavigationThreadSummary>();
+    for (const owner of activeOwnerStates) {
+      if (owner.queryEpoch !== this.queryEpoch) continue;
+      for (const row of owner.lensThreads) {
+        attentionMap.set(`${owner.instanceId}:${row.source}:${row.id}`, row);
+      }
+    }
+    const initial = [...attentionMap.values()].sort(
+      (left, right) => (right.updatedAt ?? right.createdAt ?? 0) - (left.updatedAt ?? left.createdAt ?? 0),
+    );
+    const reconciled = reconcileAttentionOrder({
+      previous: this.attentionOrderState,
+      threads: initial,
+      promoteOnTurnEnd: this.attentionPromoteOnTurnEnd,
+    });
+    this.attentionOrderState = reconciled.state;
+  }
+
   private emit(): void {
+    this.reconcileCurrentAttentionOrder();
     this.cachedSnapshot = undefined;
     if (!this.disposed) {
       this.onChange();
@@ -455,11 +508,15 @@ export class AllMachinesNavigationEngine {
       ? normalizeNavigationThreadFilter(params.directoryFilter)
       : undefined;
     const nextNormalizedReactions = normalizeNavigationReactionFilter(params.reactionFilter);
+    const nextDraftIdentities = params.draftIdentities ?? [];
+    const nextPromoteOnTurnEnd = params.attentionPromoteOnTurnEnd ?? true;
     const nextCoreSig = queryCoreSignature({
       browseMode: params.browseMode,
       normalizedFilter: nextNormalizedFilter,
       attentionScope: params.attentionScope,
       normalizedReactions: nextNormalizedReactions,
+      draftIdentities: nextDraftIdentities,
+      attentionPromoteOnTurnEnd: nextPromoteOnTurnEnd,
     });
     const nextMachineSig = machineFilterSignature(params.machineFilter);
 
@@ -468,13 +525,20 @@ export class AllMachinesNavigationEngine {
     }
 
     const coreChanged = nextCoreSig !== this.coreSig;
+    const modeChanged = params.browseMode !== this.browseMode;
     this.browseMode = params.browseMode;
     this.normalizedFilter = nextNormalizedFilter;
     this.attentionScope = params.attentionScope;
     this.normalizedReactions = nextNormalizedReactions;
     this.machineFilter = params.machineFilter;
+    this.draftIdentities = nextDraftIdentities;
+    this.attentionPromoteOnTurnEnd = nextPromoteOnTurnEnd;
     this.coreSig = nextCoreSig;
     this.machineSig = nextMachineSig;
+
+    if (modeChanged && params.browseMode !== "attention") {
+      this.attentionOrderState = createAttentionOrderState();
+    }
 
     if (coreChanged) {
       this.queryEpoch += 1;
@@ -606,6 +670,8 @@ export class AllMachinesNavigationEngine {
     const normalizedFilter = this.normalizedFilter;
     const attentionScope = this.attentionScope;
     const normalizedReactions = this.normalizedReactions;
+    const draftIdentities = this.draftIdentities;
+    const promoteOnTurnEnd = this.attentionPromoteOnTurnEnd;
 
     const baseReq = (
       query: NavigationQueryRequest["query"],
@@ -615,7 +681,7 @@ export class AllMachinesNavigationEngine {
       inventory: "owner",
       consumer: "main-sidebar",
       ...(owner.federationTarget ? { federationTarget: owner.federationTarget } : {}),
-      attentionView: { id: this.attentionViewId, promoteOnTurnEnd: true },
+      attentionView: { id: this.attentionViewId, promoteOnTurnEnd },
       pageSize,
       query,
     });
@@ -699,6 +765,41 @@ export class AllMachinesNavigationEngine {
         );
         if (!this.isRunCurrent(owner.instanceId, qEpoch, oGen)) return;
         lensThreads = lensPage.entries.map((entry) => stampThreadForAllMachines(entry.row, owner));
+      } else if (browseMode === "drafts") {
+        // Drafts are window-local: resolve exact identities owned by this instance.
+        const ownerDraftIdentities = draftIdentities
+          .filter((identity) =>
+            owner.isLocal
+              ? !identity.ownerInstanceId || identity.ownerInstanceId === owner.instanceId
+              : identity.ownerInstanceId === owner.instanceId,
+          )
+          .map((identity): NavigationIdentity => ({
+            backend: identity.backend,
+            threadId: identity.threadId,
+          }));
+        if (ownerDraftIdentities.length > 0) {
+          const collected: NavigationThreadSummary[] = [];
+          for (let offset = 0; offset < ownerDraftIdentities.length; offset += 100) {
+            const batch = ownerDraftIdentities.slice(offset, offset + 100);
+            const draftPage = await this.runQueryWithTimeout(
+              baseReq(
+                { kind: "exact", identities: batch, settled: "exclude" },
+                batch.length,
+              ),
+            );
+            if (!this.isRunCurrent(owner.instanceId, qEpoch, oGen)) return;
+            for (const entry of draftPage.entries) {
+              const stamped = stampThreadForAllMachines(entry.row, owner);
+              if (
+                !normalizedReactions
+                || passesNavigationReactionFilter(stamped.reactions, normalizedReactions)
+              ) {
+                collected.push(stamped);
+              }
+            }
+          }
+          lensThreads = collected;
+        }
       }
 
       if (!this.isRunCurrent(owner.instanceId, qEpoch, oGen)) return;
@@ -847,8 +948,10 @@ export class AllMachinesNavigationEngine {
         if (!owner || (this.normalizedFilter && owner.queryEpoch !== this.queryEpoch)) continue;
         const rows = owner.threadsByDirectoryKey.get(member.directoryKey) ?? [];
         for (const row of rows) {
-          const uniqueKey = `${member.instanceId}:${row.source}:${row.id}`;
-          allThreadsMap.set(uniqueKey, row);
+          if (this.browseMode === "directories" && owner.queryEpoch === this.queryEpoch) {
+            const uniqueKey = `${member.instanceId}:${row.source}:${row.id}`;
+            allThreadsMap.set(uniqueKey, row);
+          }
           groupThreads.push(row);
         }
       }
@@ -906,12 +1009,19 @@ export class AllMachinesNavigationEngine {
       }
     }
 
-    const threads = [...allThreadsMap.values()].sort((left, right) => {
-      if (this.browseMode === "recents") {
-        return (right.createdAt ?? 0) - (left.createdAt ?? 0);
-      }
-      return (right.updatedAt ?? right.createdAt ?? 0) - (left.updatedAt ?? left.createdAt ?? 0);
-    });
+    const threads = this.browseMode === "attention"
+      ? [...allThreadsMap.values()].sort((left, right) => {
+          const leftRank = this.attentionOrderState.entries.get(threadSummaryIdentityKey(left))?.rank ?? 0;
+          const rightRank = this.attentionOrderState.entries.get(threadSummaryIdentityKey(right))?.rank ?? 0;
+          if (rightRank !== leftRank) return rightRank - leftRank;
+          return threadSummaryIdentityKey(left).localeCompare(threadSummaryIdentityKey(right));
+        })
+      : [...allThreadsMap.values()].sort((left, right) => {
+          if (this.browseMode === "recents") {
+            return (right.createdAt ?? 0) - (left.createdAt ?? 0);
+          }
+          return (right.updatedAt ?? right.createdAt ?? 0) - (left.updatedAt ?? left.createdAt ?? 0);
+        });
 
     const { counts: mergedCounts, hasPartialCounts } = mergeOwnerCounts(activeOwnerStates);
     const attentionReactionFacets = mergeNavigationReactionFacets(

@@ -587,4 +587,114 @@ describe("AllMachinesNavigationEngine DST & scaling audit", () => {
       { numRuns },
     );
   });
+
+  it("does not leak stale directory threads when switching from Directories to another lens while queries are in flight", async () => {
+    const clock = new VirtualClock();
+    let holdInbox = false;
+    const inboxResolvers: Array<() => void> = [];
+
+    const engine = new AllMachinesNavigationEngine({
+      clock,
+      queryPage: (req) => {
+        if (req.query.kind === "directory-index") {
+          return Promise.resolve(makePage(req.query, {
+            total: 1,
+            directories: [makeDirRow("dir:/m5/app", "PwrAgnt", "github.com/pwrdrvr/pwragent")],
+          }));
+        }
+        if (req.query.kind === "directory") {
+          return Promise.resolve(makePage(req.query, { entries: [makeThread("dir-only-thread")] }));
+        }
+        if (holdInbox) {
+          return new Promise<NavigationQueryPage>((resolve) => {
+            inboxResolvers.push(() => resolve(makePage(req.query, { entries: [makeThread("inbox-thread")] })));
+          });
+        }
+        return Promise.resolve(makePage(req.query, { entries: [makeThread("inbox-thread")] }));
+      },
+    });
+
+    engine.setTopology(localInfo, []);
+    await flushMicrotasks();
+    expect(engine.getSnapshot().threads.map((t) => t.id)).toEqual(["dir-only-thread"]);
+
+    // Switch to inbox while inbox query is still pending: directory thread must NOT leak!
+    holdInbox = true;
+    engine.setQueryParams({ browseMode: "inbox" });
+    await flushMicrotasks();
+    expect(engine.getSnapshot().threads).toEqual([]);
+
+    // Once inbox query settles, only the inbox thread appears.
+    inboxResolvers.forEach((fn) => fn());
+    await flushMicrotasks();
+    expect(engine.getSnapshot().threads.map((t) => t.id)).toEqual(["inbox-thread"]);
+    engine.dispose();
+  });
+
+  it("loads window-local drafts across local and remote owners on the Drafts lens", async () => {
+    const clock = new VirtualClock();
+    const exactRequests: NavigationQueryRequest[] = [];
+
+    const engine = new AllMachinesNavigationEngine({
+      clock,
+      queryPage: async (req) => {
+        if (req.query.kind === "directory-index") {
+          return makePage(req.query, { total: 2, directories: [] });
+        }
+        if (req.query.kind === "exact") {
+          exactRequests.push(req);
+          return makePage(req.query, {
+            entries: req.query.identities.map((id) => makeThread(id.threadId)),
+          });
+        }
+        return makePage(req.query, { entries: [] });
+      },
+    });
+
+    engine.setTopology(localInfo, [makePeer("m2", "M2 Max")]);
+    engine.setQueryParams({
+      browseMode: "drafts",
+      draftIdentities: [
+        { backend: "codex", threadId: "local-draft" },
+        { backend: "codex", threadId: "remote-draft", ownerInstanceId: "m2" },
+      ],
+    });
+    await flushMicrotasks();
+
+    expect(exactRequests).toHaveLength(2);
+    expect(engine.getSnapshot().threads.map((t) => t.id).sort()).toEqual(["local-draft", "remote-draft"]);
+    engine.dispose();
+  });
+
+  it("preserves per-turn Attention rank order instead of re-sorting running threads by updatedAt", async () => {
+    const clock = new VirtualClock();
+    let olderTurnUpdatedAt = 100;
+
+    const engine = new AllMachinesNavigationEngine({
+      clock,
+      queryPage: async (req) => {
+        if (req.query.kind === "directory-index") {
+          return makePage(req.query, { total: 2, directories: [] });
+        }
+        return makePage(req.query, {
+          entries: [
+            makeThread("newer-turn", { threadStatus: "active", updatedAt: 500 }),
+            makeThread("older-turn", { threadStatus: "active", updatedAt: olderTurnUpdatedAt }),
+          ],
+        });
+      },
+    });
+
+    engine.setTopology(localInfo, []);
+    engine.setQueryParams({ browseMode: "attention", attentionPromoteOnTurnEnd: true });
+    await flushMicrotasks();
+    expect(engine.getSnapshot().threads.map((t) => t.id)).toEqual(["newer-turn", "older-turn"]);
+
+    // Older active turn streams an update with a much newer updatedAt: its rank MUST NOT jump ahead!
+    olderTurnUpdatedAt = 9_999;
+    engine.refreshNow();
+    await flushMicrotasks();
+    expect(engine.getSnapshot().threads.map((t) => t.id)).toEqual(["newer-turn", "older-turn"]);
+    engine.dispose();
+  });
 });

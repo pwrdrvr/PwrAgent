@@ -1595,6 +1595,8 @@ function SidebarContent(props: SidebarProps) {
   // update only flips resource loading/stale flags without changing any page.
   const resourcePagesRef = useRef<{
     pagesById: Map<string, unknown>;
+    allMachines: boolean;
+    allMachinesThreads: NavigationThreadSummary[] | undefined;
     browseMode: SidebarProps["browseMode"];
     pinnedGroupShown: boolean;
     rowsByKey: Map<string, NavigationThreadSummary>;
@@ -1613,9 +1615,12 @@ function SidebarContent(props: SidebarProps) {
   } | undefined>(undefined);
   const sidebarPageState = useMemo(() => {
     const resources = props.pagedNavigation?.resources;
+    const isAllMachines = props.allMachines === true;
     const prev = resourcePagesRef.current;
     let pagesSame = Boolean(
       prev
+      && prev.allMachines === isAllMachines
+      && (!isAllMachines || prev.allMachinesThreads === props.threads)
       && prev.browseMode === props.browseMode
       && prev.pinnedGroupShown === pinnedGroupShown
       && prev.rowsByKey === rowsByKey
@@ -1653,14 +1658,25 @@ function SidebarContent(props: SidebarProps) {
     // A row lists at most a bounded number of reactions. Only the owner saw
     // the rest, so its answer stands for a row whose list was cut short.
     const truncatedReactionKeys = new Set<string>();
-    for (const resource of scopedResources) {
-      for (const entry of resource.state.page?.entries ?? []) {
-        const key = navigationThreadSelectionKey(entry.row.ref);
+    if (isAllMachines && !resources) {
+      // All Machines merges lens pages across multiple owners without single-owner
+      // pagedNavigation resources; derive visibleKeys directly from props.threads.
+      for (const thread of props.threads) {
+        const key = threadSummaryIdentityKey(thread);
         keys.add(key);
-        if (entry.row.needsInput === true) entryNeedsInputByKey.set(key, true);
-        if (entry.row.hasOpenQuestion === true) entryHasOpenQuestionByKey.set(key, true);
-        // Drafts reads exact rows, which no owner filtered by emoji.
-        if (entry.row.reactionsTruncated === true && props.browseMode !== "drafts") truncatedReactionKeys.add(key);
+        if ((thread as { needsInput?: boolean }).needsInput === true) entryNeedsInputByKey.set(key, true);
+        if (thread.hasOpenQuestion === true) entryHasOpenQuestionByKey.set(key, true);
+      }
+    } else {
+      for (const resource of scopedResources) {
+        for (const entry of resource.state.page?.entries ?? []) {
+          const key = navigationThreadSelectionKey(entry.row.ref);
+          keys.add(key);
+          if (entry.row.needsInput === true) entryNeedsInputByKey.set(key, true);
+          if (entry.row.hasOpenQuestion === true) entryHasOpenQuestionByKey.set(key, true);
+          // Drafts reads exact rows, which no owner filtered by emoji.
+          if (entry.row.reactionsTruncated === true && props.browseMode !== "drafts") truncatedReactionKeys.add(key);
+        }
       }
     }
     // An owner that predates the scope answers with the whole queue. Its
@@ -1715,6 +1731,8 @@ function SidebarContent(props: SidebarProps) {
     };
     resourcePagesRef.current = {
       pagesById,
+      allMachines: isAllMachines,
+      allMachinesThreads: isAllMachines ? props.threads : undefined,
       browseMode: props.browseMode,
       pinnedGroupShown,
       rowsByKey,
@@ -1728,6 +1746,8 @@ function SidebarContent(props: SidebarProps) {
     };
     return result;
   }, [
+    props.allMachines,
+    props.threads,
     props.pagedNavigation?.resources,
     props.browseMode,
     pinnedGroupShown,
@@ -1745,6 +1765,15 @@ function SidebarContent(props: SidebarProps) {
   const draftReactionFacets = useMemo(() => {
     const reactionLists: (readonly string[] | undefined)[] = [];
     const seen = new Set<string>();
+    if (props.allMachines && !props.pagedNavigation?.resources) {
+      for (const row of props.threads) {
+        const key = threadSummaryIdentityKey(row);
+        if (seen.has(key) || props.draftThreadKeys?.[key] !== true) continue;
+        seen.add(key);
+        if (!isSettledThread(row)) reactionLists.push(row.reactions);
+      }
+      return countNavigationReactionFacets(reactionLists);
+    }
     for (const [id, resource] of props.pagedNavigation?.resources ?? []) {
       if (!id.startsWith("drafts:") && !id.startsWith(DRAFT_REACTIONS_RESOURCE_PREFIX)) continue;
       for (const entry of resource.state.page?.entries ?? []) {
@@ -1756,11 +1785,12 @@ function SidebarContent(props: SidebarProps) {
       }
     }
     return countNavigationReactionFacets(reactionLists);
-  }, [props.pagedNavigation?.resources, props.draftThreadKeys, rowsByKey]);
+  }, [props.allMachines, props.threads, props.pagedNavigation?.resources, props.draftThreadKeys, rowsByKey]);
   const directoryFilterView = useDirectoryThreadFilter({
     active: props.browseMode === "directories" && Boolean(props.onDirectoryFilterChange),
     filter: props.directoryFilter,
     resources: props.pagedNavigation?.resources,
+    externalMatches: props.allMachines ? props.allMachinesFilterMatches : undefined,
     directories: props.directories,
     fromRow: directoryRowAsSummary,
     now: props.snoozeClockNow,
@@ -1874,11 +1904,16 @@ function SidebarContent(props: SidebarProps) {
   const draftCount = Object.values(props.draftThreadKeys ?? {}).filter(Boolean).length;
   const onReactionFilterChange = props.onReactionFilterChange;
   const reactionFacetsByLens = useMemo((): Record<ReactionFilterLens, readonly NavigationReactionFacet[]> => ({
-    attention: sidebarPageState.attentionReactionFacets,
+    attention: props.allMachinesAttentionReactionFacets ?? sidebarPageState.attentionReactionFacets,
     drafts: draftReactionFacets,
-    inbox: sidebarPageState.lensReactionFacets,
-    recents: sidebarPageState.lensReactionFacets,
-  }), [draftReactionFacets, sidebarPageState]);
+    inbox: props.allMachinesLensReactionFacets ?? sidebarPageState.lensReactionFacets,
+    recents: props.allMachinesLensReactionFacets ?? sidebarPageState.lensReactionFacets,
+  }), [
+    draftReactionFacets,
+    props.allMachinesAttentionReactionFacets,
+    props.allMachinesLensReactionFacets,
+    sidebarPageState,
+  ]);
   const lensEmptyMessage = useMemo(
     () => reactionFilter && onReactionFilterChange && reactionLens ? (
       <p className="sidebar-empty">

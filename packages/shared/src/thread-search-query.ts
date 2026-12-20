@@ -15,6 +15,7 @@ export type ThreadSearchMachineOption = {
   instanceId: string;
   label: string;
   shortLabel?: string;
+  isLocal?: boolean;
 };
 
 export type ParsedThreadSearchFilterQuery = {
@@ -65,10 +66,13 @@ function resolveSearchMachine(
   if (!machines?.length) return undefined;
   const normalized = compactMachineToken(value);
   if (!normalized) return undefined;
+  const isLocalAlias =
+    normalized === "local" || normalized === "thismac" || normalized === "thismachine";
   return machines.find((machine) =>
-    machine.instanceId.toLowerCase() === normalized
+    compactMachineToken(machine.instanceId) === normalized
     || (machine.shortLabel ? compactMachineToken(machine.shortLabel) === normalized : false)
-    || compactMachineToken(machine.label) === normalized,
+    || compactMachineToken(machine.label) === normalized
+    || (isLocalAlias && machine.isLocal === true),
   );
 }
 

@@ -1828,11 +1828,59 @@ function DesktopAppShell(props: {
     enabled: normalAppEnabled && isAllMachinesWindow,
     desktopApi,
     health: liveFederationHealth,
+    composerDraftStore,
     browseMode: navigation.browseMode,
     directoryFilter: navigation.directoryFilter,
     attentionScope: navigation.attentionScope,
     reactionFilter: navigation.reactionFilter,
+    attentionPromoteOnTurnEnd: settings.snapshot?.general.attentionPromoteOnTurnEnd?.value ?? true,
   });
+  // Map the selected thread to its consolidated project groupKey(s) in All
+  // Machines mode so ProjectIndex and DirectoriesList highlight and expand it.
+  const allMachinesSelectedDirectoryKeys = useMemo(() => {
+    if (!isAllMachinesWindow) return undefined;
+    const selected = navigation.selectedThread;
+    if (!selected) return [] as string[];
+    const selectedKey = threadSummaryIdentityKey(selected);
+    const matched = new Set<string>();
+    for (const dir of allMachinesNav.directories) {
+      if (dir.threadKeys.includes(selectedKey)) {
+        matched.add(dir.key);
+      }
+    }
+    if (matched.size === 0) {
+      const target = selected.federation?.ref.target;
+      const ownerId = target && isRemoteFederationTarget(target)
+        ? target.instanceId
+        : (liveFederationHealth?.instanceId ?? "local");
+      const linkedPaths = new Set(
+        selected.linkedDirectories.flatMap((d) =>
+          [d.path, d.worktreePath].filter((value): value is string => Boolean(value)),
+        ),
+      );
+      for (const group of allMachinesNav.consolidatedGroups) {
+        for (const member of group.members) {
+          if (member.instanceId !== ownerId) continue;
+          if (
+            (member.path && linkedPaths.has(member.path))
+            || member.checkoutPaths?.some((p) => linkedPaths.has(p))
+            || (selected.projectKey && member.directoryKey === selected.projectKey)
+            || (selected.linkedDirectories.length === 0 && group.kind === "unlinked")
+          ) {
+            matched.add(group.groupKey);
+            break;
+          }
+        }
+      }
+    }
+    return [...matched];
+  }, [
+    isAllMachinesWindow,
+    navigation.selectedThread,
+    allMachinesNav.directories,
+    allMachinesNav.consolidatedGroups,
+    liveFederationHealth?.instanceId,
+  ]);
   // The All Machines sidebar lists the fan-out's merged rows, not this owner's
   // pages. Per-row consumers (peer event subscriptions, draft and queued
   // chips, thread links) read the population the sidebar shows, or remote
@@ -4812,7 +4860,11 @@ function DesktopAppShell(props: {
             pagedNavigation={isAllMachinesWindow ? undefined : navigation.pagedNavigation}
             pagesAwaitingRows={isAllMachinesWindow ? undefined : navigation.pagesAwaitingRows}
             directoryIndexReady={isAllMachinesWindow ? allMachinesNav.ownerCounts !== undefined : navigation.directoryIndexReady}
-            selectedThreadDirectoryKeys={navigation.pagedNavigation.selectedDirectoryKeys}
+            selectedThreadDirectoryKeys={
+              isAllMachinesWindow
+                ? allMachinesSelectedDirectoryKeys
+                : navigation.pagedNavigation.selectedDirectoryKeys
+            }
             directories={isAllMachinesWindow ? allMachinesNav.directories : navigation.directories}
             error={navigation.error}
             inboxThreads={isAllMachinesWindow ? allMachinesNav.threads : navigation.inboxThreads}
@@ -5115,6 +5167,7 @@ function DesktopAppShell(props: {
                           instanceId: liveFederationHealth.instanceId ?? "local",
                           label: liveFederationHealth.localLabel || "This Mac",
                           shortLabel: liveFederationHealth.localShortLabel ?? liveFederationHealth.localLabel ?? "This Mac",
+                          isLocal: true,
                         },
                         ...liveFederationHealth.peers
                           .filter((peer) => peer.status === "connected")

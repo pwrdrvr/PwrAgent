@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
-import type { NavigationThreadFilter } from "@pwragent/shared/contracts/navigation";
+import type { NavigationThreadFilter, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { DirectoriesFilterDialog, DirectoriesFilterStrip } from "../DirectoriesFilterStrip";
+import { useDirectoryThreadFilter } from "../useDirectoryThreadFilter";
 
 function DirectoriesTriStateHarness() {
   const [filter, setFilter] = useState<NavigationThreadFilter | undefined>(undefined);
@@ -183,5 +184,42 @@ describe("Directories tri-state filter UX", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(trigger);
     trigger.remove();
+  });
+
+  it("useDirectoryThreadFilter narrows directories with externalMatches and preserves owner-matched approval rows in multi-state filters", () => {
+    const dirs = [
+      { key: "consolidated:repo:a", label: "Alpha" },
+      { key: "consolidated:repo:b", label: "Beta" },
+    ];
+    const externalMatches = {
+      keys: new Set(["consolidated:repo:a"]),
+      total: 2,
+      countByKey: new Map([["consolidated:repo:a", 2]]),
+    };
+    const { result } = renderHook(() =>
+      useDirectoryThreadFilter({
+        active: true,
+        filter: { states: { include: ["active", "approval"] } },
+        directories: dirs,
+        externalMatches,
+        fromRow: (row) => ({ key: row.key, label: row.label }),
+      }),
+    );
+
+    // Narrowed to matching consolidated project + auto-open keys wired
+    expect(result.current.directories.map((d) => d.key)).toEqual(["consolidated:repo:a"]);
+    expect(result.current.matcher?.openKeys?.has("consolidated:repo:a")).toBe(true);
+
+    // Owner-matched approval row without local approvalRequestThreadKeys is NOT dropped!
+    const ownerApprovalRow: NavigationThreadSummary = {
+      id: "t-approval",
+      source: "codex",
+      title: "Needs approval",
+      titleSource: "explicit",
+      linkedDirectories: [],
+      threadStatus: "idle",
+      inbox: { inInbox: false },
+    };
+    expect(result.current.matcher?.matches(ownerApprovalRow)).toBe(true);
   });
 });
