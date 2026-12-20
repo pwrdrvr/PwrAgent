@@ -508,3 +508,58 @@ it("does not report all merged on the overflow chip when another held open PR si
   expect(overflow.getAttribute("aria-label")).toContain("Held by lower stack layers");
   view.unmount();
 });
+
+it("preserves held state in the popover for layers loaded beyond compact stack previews", () => {
+  const { prs, thread } = fixture(10, false);
+  const failingPrs = prs.map((pr) => ({
+    ...pr,
+    state: "failing" as const,
+    checkState: "failing" as const,
+  }));
+  const merged: PrSummary = {
+    provider: "github.com", org: "example", repo: "ledger", number: 1,
+    url: "https://github.com/example/ledger/pull/1",
+    title: "Merged ancestor", state: "merged", lifecycleState: "merged",
+    mergedAt: Date.now() - 3_600_000,
+  };
+  const heldBy = { branch: "ledger-0", number: 9, reason: "CI running" as const };
+  const fullStack: StackSummary = {
+    ...thread.stacks![0]!.stack,
+    layers: thread.stacks![0]!.stack.layers.map((layer) => ({ ...layer, health: "held", heldBy })),
+  };
+  const fullMemberships = fullStack.layers.map((_, index) => compactStackMembership(fullStack, index + 1)!);
+  // Compact preview only carries the first 8 stack memberships; layers 9 and 10
+  // are only present once full stack details (`stacks`) are available.
+  const compactMemberships = fullMemberships.slice(0, 8);
+  const previewHeldUrls = failingPrs.slice(0, 8).map((pr) => pr.url).join("\n");
+  const fullThread: NavigationThreadSummary = {
+    ...thread,
+    prs: [merged, ...failingPrs],
+    stackMemberships: compactMemberships,
+    stacks: fullStack.layers.map((_, index) => ({ stack: fullStack, position: index + 1 })),
+  };
+
+  const view = render(
+    <PrRollupChip
+      variant="overflow"
+      leadPrUrl={failingPrs[9]!.url}
+      stackThread={fullThread}
+      prs={[merged, ...failingPrs]}
+      heldPrUrls={previewHeldUrls}
+      threadTitle={fullThread.title}
+      repoPrefixedUrls=""
+      onOpen={vi.fn()}
+    />,
+  );
+  fireEvent.click(view.container.querySelector("[data-pr-rollup]")!);
+  const popover = screen.getByRole("group", { name: /^Pull requests for/ });
+  // Popover summary must stay held rather than surfacing layer 9/10 failures.
+  expect(popover.querySelector(".pr-rollup-popover__summary")?.textContent).toBe("Held by lower stack layers");
+  // Layer 9 (position 9, outside the 8-entry compact preview) must render neutral held chip.
+  const layer9Chip = popover.querySelector('[data-position="9"] .pr-rollup-popover__chip')!;
+  expect(layer9Chip.classList.contains("pr-chip--failing")).toBe(false);
+  // Overflow chip must also treat layer 9 as held once full stacks are known.
+  const overflow = view.container.querySelector("[data-pr-rollup]")!;
+  expect(overflow.classList.contains("pr-chip--failing")).toBe(false);
+  view.unmount();
+});

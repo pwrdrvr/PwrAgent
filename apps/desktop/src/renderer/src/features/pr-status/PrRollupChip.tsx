@@ -40,7 +40,15 @@ import { getDesktopApi } from "../../lib/desktop-api";
 import { readCachedStack, stackOwnerInstanceId } from "../stacks/stack-detail-cache";
 import { useSelectedStackDetails } from "../stacks/useSelectedStackDetails";
 import { StackHeading, StackLayerMeta, StackNode, StackTrunk } from "../stacks/StackBody";
-import { describeStackLayerHealth, groupStackRollup, knownPrStatus, stackLayerReadiness, stackMembershipForPr } from "../stacks/stack-pr-data";
+import {
+  collectHeldStackPrKeys,
+  describeStackLayerHealth,
+  groupStackRollup,
+  knownPrStatus,
+  stackLayerReadiness,
+  stackMembershipForPr,
+  stackPrIdentity,
+} from "../stacks/stack-pr-data";
 import { PrChip } from "./PrChip";
 import { PrChipFace, prChipRepoPrefix } from "./PrChipFace";
 import { PrCardActions } from "./PrCardActions";
@@ -199,9 +207,14 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
   const ordered = entries.flatMap((entry) => "stack" in entry ? entry.rows.map(({ pr }) => pr) : [entry]);
   const orderIndices = new Map(ordered.map((pr, index) => [pr.url, index]));
   const groupCount = entries.length;
-  const held = props.heldPrUrls && new Set(props.heldPrUrls.split("\n"));
+  const heldUrls = props.heldPrUrls ? new Set(props.heldPrUrls.split("\n")) : undefined;
+  const heldStackKeys = (open || attachments.prs) && (props.stackThread || availableStacks?.length)
+    ? collectHeldStackPrKeys(props.stackThread, availableStacks)
+    : undefined;
+  const hasAnyHold = Boolean(heldUrls || heldStackKeys);
   const isHeld = (pr: PrSummary) =>
-    Boolean(held && resolveLifecycleState(pr) === "open" && held.has(pr.url));
+    resolveLifecycleState(pr) === "open"
+    && Boolean(heldUrls?.has(pr.url) || heldStackKeys?.has(stackPrIdentity(pr)));
   const overflow = props.variant === "overflow";
   const overflowLabel = countUnknown ? "More PRs" : prOverflowLabel(moreCount);
   // The PRs the chip itself speaks for: all of them, or the ones the lead
@@ -219,7 +232,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     ? undefined
     : !overflow
       ? chipRollup
-      : held
+      : hasAnyHold
         ? resolvePrRollup(selectSignalPullRequests(listPrs, isHeld))
         : listRollup;
   const repoPrefixed = new Set(props.repoPrefixedUrls.split("\n"));
@@ -228,7 +241,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     : undefined;
   const summaryText = !open ? undefined
     : incomplete ? (attachments.failed ? "Couldn’t load all PRs" : "Loading PRs…")
-    : held ? listSignalRollup?.summary ?? "Held by lower stack layers" : listRollup?.summary;
+    : hasAnyHold ? listSignalRollup?.summary ?? "Held by lower stack layers" : listRollup?.summary;
   const chipSummary = chipRollup?.summary ?? (chipHeldOnly ? "Held by lower stack layers" : undefined);
   const presentation = chipRollup && resolvePrChipPresentation(chipRollup.representative);
   const lead = chipRollup?.lead ?? (chipHeldOnly ? listRollup?.lead : undefined);
@@ -724,7 +737,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     const behind = lifecycle !== "merged"
       ? prBranchBehindLabel(driftFor(pr))
       : undefined;
-    const isHeldRow = lifecycle === "open" && held && held.has(pr.url);
+    const isHeldRow = lifecycle === "open" && Boolean(member?.heldBy || isHeld(pr));
     const status = isHeldRow && !member?.heldBy ? "Held by a lower stack layer" : behind
       ? `${prStatusLabel(pr)} · ${behind}`
       : prStatusLabel(pr);
@@ -940,7 +953,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
           <>
             {presentation ? <span className="pr-chip__dot" aria-hidden="true" ref={dotRef} /> : null}
             <span className="pr-chip__label">
-              {overflow ? overflowLabel : incomplete || held ? `${countLabel} PRs` : prRollupLabel(listPrs)}
+              {overflow ? overflowLabel : incomplete || hasAnyHold ? `${countLabel} PRs` : prRollupLabel(listPrs)}
             </span>
             {waitingForCi ? (
               <span className="pr-chip__watch" aria-hidden="true">

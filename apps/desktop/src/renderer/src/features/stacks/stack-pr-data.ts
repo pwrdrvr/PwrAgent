@@ -39,13 +39,27 @@ export function stackHoldForPr(thread: NavigationThreadSummary, pr: PrSummary) {
  * Indexes held stack memberships once so multi-PR callers stay O(P + M)
  * instead of rescanning `readCompactStackMemberships` per PR.
  */
-export function collectHeldStackPrKeys(thread: NavigationThreadSummary): ReadonlySet<string> | undefined {
-  const memberships = readCompactStackMemberships(thread);
+export function collectHeldStackPrKeys(
+  thread?: NavigationThreadSummary,
+  stacks?: readonly StackSummary[],
+): ReadonlySet<string> | undefined {
   let held: Set<string> | undefined;
-  for (const member of memberships) {
-    if (!member.heldBy || !member.repository || !member.number) continue;
-    if (!held) held = new Set();
-    held.add(`${member.repository}#${member.number}`);
+  if (thread) {
+    for (const member of readCompactStackMemberships(thread)) {
+      if (!member.heldBy || !member.repository || !member.number) continue;
+      if (!held) held = new Set();
+      held.add(`${member.repository}#${member.number}`);
+    }
+  }
+  if (stacks) {
+    for (const stack of stacks) {
+      const repo = stack.repository.toLowerCase();
+      for (const layer of stack.layers) {
+        if (!layer.heldBy || !layer.pullRequest?.number) continue;
+        if (!held) held = new Set();
+        held.add(`${repo}#${layer.pullRequest.number}`);
+      }
+    }
   }
   return held;
 }
