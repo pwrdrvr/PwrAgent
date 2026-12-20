@@ -1,6 +1,7 @@
-import { mkdir, realpath } from "node:fs/promises";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { SqliteOverlayStore } from "../src/main/storage/overlay-store-sqlite";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
@@ -140,6 +141,62 @@ test("manage a role without granting tools or dispatching a worker", async () =>
     await panel.getByRole("menuitem", { name: "Delete…" }).click();
     await button("Delete").click();
     await expect(panel.getByText("Fixture reviewer", { exact: true })).toHaveCount(0);
+  } finally {
+    await app.close();
+  }
+});
+
+test("an open Thread Info drops the effective grant when its role is paused", async ({}, testInfo) => {
+  const replay = testInfo.outputPath("grant-replay.json");
+  await writeFile(replay, (await readFile(fixturePath, "utf8")).replaceAll(
+    "The replay harness is live.", "Inspect the [worker](pwragent://thread/thread-smoke?backend=codex).",
+  ));
+  const app = await launchElectronApp({
+    fixturePath: replay,
+    async preLaunchHook(root) {
+      const db = StateDb.open(stateDbPathForHomeRoot(root));
+      try {
+        const overlays = new SqliteOverlayStore(db);
+        const worker = { backend: "codex" as const, threadId: "thread-smoke" };
+        await overlays.setThreadAgent({ ...worker, agent: { name: "Fixture Agent" } });
+        await overlays.setThreadExecutionMode({ ...worker, executionMode: "full-access" });
+        const roles = new AssignedAgentStore(db, () => true);
+        const role = roles.upsert({
+          defaultBackend: "codex", defaultModel: "fixture", defaultReasoningEffort: "medium",
+          scope: "profile", mode: "singleton", name: "Fixture role", slug: "fixture", description: "Fixture only",
+          toolAllowlist: ["configure_factory_project_workflow"],
+        });
+        roles.bind(role, worker);
+        roles.restrict(worker, role.toolAllowlist!);
+        roles.start({
+          parent: { backend: "codex", threadId: "parent" }, child: { ...worker, turnId: "fixture" },
+          roleId: role.id, roleSlug: role.slug, agentMode: role.mode, title: "Fixture task", startedAt: 1, status: "completed",
+        });
+      } finally {
+        db.close();
+      }
+    },
+    env: { PWRAGENT_GH_ENABLED: "false", PWRAGENT_GLAB_ENABLED: "false" },
+  });
+  try {
+    const chip = app.window.locator(".thread-chip").first();
+    await expect(chip).toBeVisible();
+    await chip.focus();
+    const info = app.window.locator(".thread-info-card").first();
+    await expect(info).toBeVisible();
+    const grants = info.getByText("Effective grants", { exact: true });
+    await expect(grants).toBeVisible();
+    await expect(info.getByText("configure_factory_project_workflow")).toBeVisible();
+    if (capture) await info.screenshot({ path: path.join(capture, "grants-before.png") });
+    // Invoke the same operator action without taking focus from the thread chip.
+    await app.window.evaluate(async () => {
+      const api = (window as Window & { pwragent?: DesktopApi }).pwragent!;
+      const role = (await api.readPersonaDirectory!()).roles.find(item => item.slug === "fixture")!;
+      await api.mutatePersona!({ action: "pause", id: role.id, updatedAt: role.updatedAt });
+    });
+    await expect(grants).toHaveCount(0);
+    await expect(info.getByText("Agent", { exact: true })).toBeVisible();
+    if (capture) await info.screenshot({ path: path.join(capture, "grants-after.png") });
   } finally {
     await app.close();
   }

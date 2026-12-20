@@ -23,7 +23,11 @@ const uncertain = {
   "denied-combined": { status: "denied", deliveryFailed: true, deliveryUncertain: true },
 } as const;
 
-function launchProposal(status?: typeof previews[number] | "denied", flags?: typeof uncertain[keyof typeof uncertain]) {
+function launchProposal(
+  status?: typeof previews[number] | "denied",
+  flags?: typeof uncertain[keyof typeof uncertain],
+  fullyBlocked = false,
+) {
   return launchElectronApp({
     windowSize: { width: 1440, height: capture ? 2250 : 940 },
     appearance: { theme: status === "failed" ? "light" : "dark" },
@@ -60,7 +64,13 @@ function launchProposal(status?: typeof previews[number] | "denied", flags?: typ
               { setting: "Merge", value: "Unchanged: observe" },
               { setting: "Spend cap", value: "Not set" },
             ],
-            prerequisites: [{ grant: "route_jev", reason: "Jev account unavailable" }],
+            prerequisites: [
+              { grant: "route_jev", reason: "Jev account unavailable" },
+              ...(fullyBlocked ? [
+                { grant: "pr_late" as const, reason: "Workflow unavailable" },
+                { grant: "open_ready_pr" as const, reason: "Repository requires review" },
+              ] : []),
+            ],
           }),
         });
         const caller = { backend: "codex", threadId: "thread-smoke", turnId: "setup" };
@@ -79,7 +89,7 @@ function launchProposal(status?: typeof previews[number] | "denied", flags?: typ
           ...record, sequence: record.sequence + 1, applyingPid: status === "applying" ? process.pid : undefined,
           proposal: {
             ...proposal, ...flags, status, expiresAt: status === "expired" ? Date.now() - 1 : proposal.expiresAt,
-            agent: approved ? { backend: "codex", threadId: "fixture-agent", name: "Setup Agent" } : null,
+            agent: approved || status === "expired" ? { backend: "codex", threadId: "fixture-agent", name: "Setup Agent" } : null,
             approvedGrants: approved ? ["pr_late", "open_ready_pr"] : [],
             reason: status === "failed" ? "Unable to verify setup." : status === "stale" ? "Settings changed." : undefined,
             outcome: status === "applied" || status === "partial" ? {
@@ -116,8 +126,11 @@ if (capture) {
     const app = await launchProposal(status);
     try {
       const card = app.window.getByRole("article", { name: "Setup proposal" });
-      await expect(card).toHaveAttribute("data-status", status);
-      await card.screenshot({ path: path.join(capture, status + ".png") });
+      // A live PID from a different lease is not a live application.
+      await expect(card).toHaveAttribute("data-status", status === "applying" ? "failed" : status);
+      if (status === "applying") await expect(card).toContainText("Setup was interrupted");
+      if (status === "expired") await expect(card).toContainText("Who applies it · Setup Agent · Existing Agent");
+      await card.screenshot({ path: path.join(capture, (status === "applying" ? "interrupted" : status) + ".png") });
       if (status === "stale" || status === "failed") {
         await card.getByRole("button", { name: "Deny" }).click();
         await expect(card).toHaveAttribute("data-status", "denied");
@@ -127,6 +140,20 @@ if (capture) {
     }
   });
 }
+
+test("offer refresh without approval when all setup changes are blocked", async () => {
+  const app = await launchProposal(undefined, undefined, true);
+  try {
+    const card = app.window.getByRole("article", { name: "Setup proposal" });
+    await expect(card.getByRole("status")).toHaveText("Missing prerequisite");
+    await expect(card.getByRole("button", { name: "Refresh proposal" })).toHaveClass(/button--primary/);
+    await expect(card.getByRole("button", { name: "Approve" })).toHaveCount(0);
+    await expect(card.getByRole("button", { name: "Deny" })).toBeEnabled();
+    if (capture) await card.screenshot({ path: path.join(capture, "fully-blocked.png") });
+  } finally {
+    await app.close();
+  }
+});
 
 // Inspect the running profile independently of the service used to seed it.
 function setupEffects(homeRoot: string) {
@@ -151,6 +178,7 @@ test("review one grouped setup request and decline it in the origin without crea
     await expect(app.window.getByText("The replay harness is live.")).toBeVisible();
     const card = app.window.getByRole("article", { name: "Setup proposal" });
     await expect(card).toContainText("Blocked · Jev account unavailable");
+    await expect(card.getByRole("button", { name: "Refresh proposal" })).toHaveClass(/button--secondary/);
     await expect(card).toContainText("Only you can approve this. The agent can’t approve its own request.");
     await expect(card.getByRole("button", { name: "Deny" })).toBeVisible();
     await expect(card).toContainText("Single ready PR");
