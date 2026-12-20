@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { FactoryProfileOwner } from "@pwragent/owner-core/factory-profile-owner";
 import { createSetupProposalService, SetupBootstrapUncertain, type SetupPorts } from "@pwragent/owner-core/setup-proposal-service";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { SetupThread } from "@pwragent/shared/setup-proposal";
@@ -24,9 +25,10 @@ export function wireSetupProposals(
   registry: DesktopBackendRegistry,
   service: Parameters<typeof createDesktopFactorySetupReconciler>[0],
   owner: SetupPorts["owner"],
+  lease: FactoryProfileOwner,
 ) {
   const proposals = desktopSetupProposals(
-    registry, setupProposalStorage(), getDesktopOverlayStore(), createDesktopFactorySetupReconciler(service), owner,
+    registry, setupProposalStorage(), getDesktopOverlayStore(), createDesktopFactorySetupReconciler(service), owner, lease,
   );
   registry.setupProposalOperator = proposals.operator;
   registry.setSetupProposals(proposals.requester);
@@ -42,8 +44,13 @@ export function desktopSetupProposals(
   store: ReturnType<typeof setupProposalStorage>,
   overlay: Pick<ReturnType<typeof getDesktopOverlayStore>, "getThreadOverlayState" | "setupBootstrap">,
   reconciler: Pick<SetupPorts, "plan" | "apply">,
-  owner: SetupPorts["owner"],
+  ownership: SetupPorts["owner"],
+  lease?: FactoryProfileOwner,
 ) {
+  const owner: SetupPorts["owner"] = () => {
+    const current = ownership();
+    return current && lease ? { ...current, leaseId: lease.leaseId } : current;
+  };
   const local = (thread: SetupThread, project: string) => {
     if (!isAppServerBackendKind(thread.backend) || registry.getThreadInfo(thread)?.archived) return;
     const row = registry.getCachedNavigationThread(thread);
@@ -165,7 +172,8 @@ export function desktopSetupProposals(
       subscribe(listener: () => void) {
         observers.add(listener);
         const stop = service.operator.subscribe(listener);
-        return () => { observers.delete(listener); stop(); };
+        const stopLease = lease?.subscribe(listener);
+        return () => { observers.delete(listener); stop(); stopLease?.(); };
       },
       async list() {
         await reports.recover();

@@ -8,6 +8,10 @@ type Report = Pick<SetupProposal, "id" | "version" | "status" | "origin">;
 type PendingReport = Report & { operation: string; dispatch: string | null };
 
 export const SETUP_PROPOSAL_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS setup_result_history (
+    id TEXT NOT NULL, version INTEGER NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY(id, version)
+  ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS setup_reports (
     operation TEXT PRIMARY KEY, machine TEXT NOT NULL, instance TEXT NOT NULL,
     payload TEXT NOT NULL, dispatch TEXT
@@ -40,6 +44,12 @@ export class SetupProposalStore implements SetupStore {
     return decode(this.db.raw.prepare("SELECT payload FROM setup_proposals WHERE id = ?").pluck().get(id));
   }
 
+  historical(id: string, version: number) {
+    const payload = this.db.raw.prepare("SELECT payload FROM setup_result_history WHERE id = ? AND version = ?")
+      .pluck().get(id, version);
+    return typeof payload === "string" ? JSON.parse(payload) as SetupProposal : undefined;
+  }
+
   latest(origin: SetupThread, project: string, turnId?: string) {
     return decode(this.db.raw.prepare(`SELECT payload FROM setup_proposals WHERE origin = ? AND project = ?
       AND (turn IS ? OR status IN ('pending','blocked','applying')) ORDER BY created DESC, rowid DESC LIMIT 1`)
@@ -58,7 +68,22 @@ export class SetupProposalStore implements SetupStore {
   }
 
   write(record: SetupRecord, enqueueReport = false): boolean {
-    if (!enqueueReport) return this.save(record);
+    // Refresh, retry and dismissal can replace a result while its origin is
+    // still busy. Archive the previous version in the winning transaction.
+    if (!enqueueReport) {
+      const p = record.proposal;
+      if (p.version === 1 && !p.dismissedFrom) return this.save(record);
+      return this.db.raw.transaction(() => {
+        const previous = this.get(p.id)?.proposal;
+        if (!this.save(record)) return false;
+        if (previous && (previous.version !== p.version || p.dismissedFrom && !previous.dismissedFrom)
+          && previous.status !== "blocked") {
+          this.db.raw.prepare("INSERT INTO setup_result_history(id, version, payload) VALUES (?, ?, ?)")
+            .run(previous.id, previous.version, JSON.stringify(previous));
+        }
+        return true;
+      }).immediate();
+    }
     const { id, version, origin, plan, status } = record.proposal;
     return this.db.raw.transaction(() => {
       if (!this.save(record)) return false;

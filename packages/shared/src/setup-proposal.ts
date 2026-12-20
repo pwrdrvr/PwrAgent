@@ -74,7 +74,7 @@ export interface SetupProposalRequester {
   recordRefusal?(caller: SetupCaller, proposalId: string): void;
   discover(caller: SetupCaller, projectKey: string): Promise<SetupDiscovery>;
   request(caller: SetupCaller, projectKey: string): Promise<SetupProposal>;
-  status(caller: SetupCaller, proposalId: string): Promise<SetupProposal>;
+  status(caller: SetupCaller, proposalId: string, version?: number): Promise<SetupProposal>;
 }
 
 /** Local operator only. Neither this port nor its inputs cross the MCP boundary. */

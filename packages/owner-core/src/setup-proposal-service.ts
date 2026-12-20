@@ -18,10 +18,13 @@ export interface SetupRecord {
   originStamp?: string;
   sequence: number;
   applyingPid?: number;
+  applicationId?: string;
+  applicationLease?: string;
 }
 
 export interface SetupStore {
   get(id: string): SetupRecord | undefined;
+  historical?(id: string, version: number): SetupProposal | undefined;
   list(): SetupRecord[];
   latest(origin: SetupThread, project: string, turnId?: string): SetupRecord | undefined;
   /** Compare-and-set. Only one applying receipt per project, including across hosts. */
@@ -38,7 +41,7 @@ export interface SetupPorts {
   store: SetupStore;
   now(): number;
   alive(pid: number): boolean;
-  owner(): { instanceId: string; machineId: string } | undefined;
+  owner(): { instanceId: string; machineId: string; leaseId?: string } | undefined;
   origin(thread: SetupThread, project: string, turnId?: string): { title?: string; stamp?: string } | undefined;
   candidate(origin: SetupThread, project: string): Promise<Candidate | null>;
   create(
@@ -84,6 +87,10 @@ function checkPlan(plan: FactorySetupPlan, project: string) {
   }
 }
 
+// An application may outlive a viewer or a service wrapper, but not its
+// lease. PID liveness alone cannot distinguish a failed save from a live one.
+const activeApplications = new Set<string>();
+
 export function createSetupProposalService(ports: SetupPorts): {
   requester: SetupProposalRequester;
   operator: SetupProposalOperator;
@@ -126,7 +133,9 @@ export function createSetupProposalService(ports: SetupPorts): {
 
   async function finish(record: SetupRecord, changes: Partial<SetupProposal>, changed = notify) {
     // The terminal CAS and its delivery intent must survive or roll back together.
-    const terminal = publish({ ...record, applyingPid: undefined }, { ...record.proposal, ...changes }, true, changed);
+    const terminal = publish({
+      ...record, applyingPid: undefined, applicationId: undefined, applicationLease: undefined,
+    }, { ...record.proposal, ...changes }, true, changed);
     const { proposal } = terminal;
     try {
       await ports.resume(structuredClone(proposal));
@@ -153,7 +162,13 @@ export function createSetupProposalService(ports: SetupPorts): {
     }
 
     if (open(p) && expired(p)) return reconcile({ status: "expired" });
-    if (p.status === "applying" && record.applyingPid && !ports.alive(record.applyingPid)) {
+    if (p.status === "applying") {
+      const owner = requireOwner(record);
+      if (record.applicationId) {
+        if (record.applicationLease === owner.leaseId && activeApplications.has(record.applicationId)) return p;
+      } else if (!owner.leaseId && record.applyingPid && ports.alive(record.applyingPid)) {
+        return p;
+      }
       // The write may have committed before the crash. Never repeat it on recovery.
       if (!p.agent) {
         try {
@@ -232,7 +247,7 @@ export function createSetupProposalService(ports: SetupPorts): {
 
   async function decide(input: SetupProposalDecision) {
     let record = read(input.id);
-    let p = await observed(record);
+    const p = await observed(record);
     if (p !== record.proposal) return p;
     if (p.version !== input.version) throw new Error("Proposal version changed.");
     if (input.action === "refresh" || input.action === "retry") {
@@ -256,11 +271,32 @@ export function createSetupProposalService(ports: SetupPorts): {
     const grants = p.plan.requiredGrants.filter(grant =>
       input.grants.includes(grant) && !p.plan.prerequisites.some(blocker => blocker.grant === grant));
     if (!grants.length && p.plan.requiredGrants.length) throw new Error("Select at least one unblocked grant.");
-    record = publish({ ...record, applyingPid: process.pid }, { ...p, status: "applying" });
-    p = record.proposal;
+    const applicationId = randomUUID();
+    const applicationLease = requireOwner(record).leaseId;
+    activeApplications.add(applicationId);
+    let claimed = false;
+    try {
+      record = publish({ ...record, applyingPid: process.pid, applicationId, applicationLease }, { ...p, status: "applying" });
+      claimed = true;
+      return await applyReceipt(record, grants);
+    } finally {
+      activeApplications.delete(applicationId);
+      // A failed terminal commit can leave this process alive with no task.
+      // Let the normal observer reconcile it without resubmitting any save.
+      if (claimed && store.get(p.id)?.applicationId === applicationId) notify();
+    }
+  }
+
+  async function applyReceipt(initial: SetupRecord, grants: FactorySetupGrant[]) {
+    let record = initial;
+    let p = record.proposal;
+    let accepted: SetupProposal["agent"] = null;
     const project = p.plan.projectKey;
+    const sameLease = () => {
+      if (requireOwner(record).leaseId !== initial.applicationLease) throw new Error("Setup ownership changed.");
+    };
     const current = () => {
-      requireOwner(record);
+      sameLease();
       const origin = ports.origin(p.origin, project);
       if (expired(p) || !origin || origin.stamp !== record.originStamp
         || JSON.stringify(read(p.id)) !== JSON.stringify(record)) {
@@ -287,7 +323,8 @@ export function createSetupProposalService(ports: SetupPorts): {
         });
         if (same(created, p.origin)) throw new Stale();
         const agent = await ports.inspect(created, project);
-        if (!agent || !same(agent, created)) throw new Stale();
+        if (!agent || !same(agent, created)) throw new SetupBootstrapUncertain();
+        accepted = agentRef(agent);
         current();
         record = publish({ ...record, stamp: agent.stamp }, { ...p, agent: agentRef(agent), approvedGrants: grants });
         p = record.proposal;
@@ -307,6 +344,10 @@ export function createSetupProposalService(ports: SetupPorts): {
         : error instanceof Stale ? { status: "stale", reason: "Scope, settings or Agent changed." }
           : { status: "failed", reason: "Unable to verify setup. Check current settings before retrying." };
     }
+    sameLease();
+    // The external creation is a fact even if the receipt expired before
+    // acknowledgement. Recording identity does not issue any permissions.
+    if (accepted && !p.agent) result.agent = accepted;
     return finish(record, result);
   }
 
@@ -325,9 +366,15 @@ export function createSetupProposalService(ports: SetupPorts): {
         return { agent, plan };
       },
       request,
-      async status(caller, id) {
+      async status(caller, id, version) {
         const record = read(id);
         if (!same(identity(caller), record.proposal.origin)) throw new Error("Wrong setup origin.");
+        if (version !== undefined && (version !== record.proposal.version || record.proposal.dismissedFrom)) {
+          const result = store.historical?.(id, version);
+          if (!result || !same(result.origin, record.proposal.origin)
+            || result.plan.instanceId !== record.proposal.plan.instanceId) throw new Error("Unknown setup proposal version.");
+          return result;
+        }
         return open(record.proposal) && expired(record.proposal) ? { ...record.proposal, status: "expired" } : record.proposal;
       },
     },

@@ -172,6 +172,18 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     expect(wake).toHaveBeenCalledOnce();
     expect(codexClient.startTurnCalls).toHaveLength(2);
     expect(wake.mock.calls[0]![0]).toMatchObject({ ...identity, text: expect.stringContaining(result.id) });
+    // A queued report can run after the operator has requested a new plan.
+    const refreshed = await restarted.decide({ action: "refresh", id: result.id, version: result.version });
+    expect(refreshed.version).toBe(2);
+    receipts.close();
+    receipts = StateDb.open(dbPath);
+    connectOwner();
+    const statusAt = (version: number) => call("setup_status", { proposalId: result.id, version });
+    expect((await statusAt(1)).structuredContent).toEqual(result);
+    expect((await statusAt(2)).structuredContent).toEqual(refreshed);
+    expect((await statusAt(3)).isError).toBe(true);
+    expect((await call("setup_status", { proposalId: result.id })).structuredContent).toEqual(refreshed);
+    expect(wake.mock.calls[0]![0].text).toContain("setup_status with proposalId " + result.id + " and version 1");
     expect(await registry.getThreadAgentMetadata(identity)).toBeUndefined();
   } finally {
     registry.setupProposalOperator = undefined;

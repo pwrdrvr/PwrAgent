@@ -1,3 +1,4 @@
+import { FactoryProfileOwner } from "@pwragent/owner-core/factory-profile-owner";
 import { expect, it, vi } from "vitest";
 import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
@@ -170,6 +171,48 @@ it("refreshes once when reconciling a batch of interrupted report acknowledgemen
     expect(changed).toHaveBeenCalledOnce();
     expect(store.reports(local)).toEqual([]);
   } finally {
+    await registry.close();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("rebuilds approval navigation after automatic and explicit lease transfers with no proposal writes", async () => {
+  const { dbPath, tempDir } = createTempStateDb("setup-ownership-");
+  const db = StateDb.open(dbPath);
+  const store = new SetupProposalStore(db);
+  const overlay = new SqliteOverlayStore(db);
+  const registry = createDesktopBackendRegistry({
+    codexClient: new MockBackendClient({ threads: [] }), overlayStore: overlay, threadTitleGenerationService: null,
+  });
+  let held = false;
+  const acquire = () => { held = true; return { acquired: true } as const; };
+  const lease = new FactoryProfileOwner({
+    snapshot: () => ({ instanceId: "runtime", leaseHeld: held }),
+    shouldRetryAcquisition: () => true, acquire, takeOverFactoryLease: acquire,
+  });
+  try {
+    const f = fixture(store);
+    const p = await f.requester.request(caller, project);
+    const service = desktopSetupProposals(registry, store, overlay, f.ports,
+      () => lease.status().held ? f.ports.owner() : undefined, lease);
+    registry.setupProposalOperator = service.operator;
+    const projected = () => registry.getNavigationPendingRequestThreadKeysByKind().approvalRequestThreadKeys.has("codex:ordinary");
+    await new Promise(resolve => setImmediate(resolve));
+    expect(projected()).toBe(false);
+    expect(lease.recover()).toBe(true);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(projected()).toBe(true);
+    held = false;
+    lease.status();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(projected()).toBe(false);
+    expect(lease.takeOver("other").held).toBe(true);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(projected()).toBe(true);
+    expect(store.get(p.id)?.sequence).toBe(1);
+  } finally {
+    registry.setupProposalOperator = undefined;
     await registry.close();
     db.close();
     removeTempStateDbDir(tempDir);

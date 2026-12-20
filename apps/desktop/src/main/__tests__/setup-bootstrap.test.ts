@@ -89,7 +89,7 @@ it("refuses an expired receipt inside workspace admission before invoking the pr
       now.mockReturnValue(p.expiresAt);
       return work();
     });
-    expect((await h.operator.decide(approve(p))).status).toBe("expired");
+    expect(await h.operator.decide(approve(p))).toMatchObject({ status: "expired", agent: null, approvedGrants: [] });
     expect(h.start).not.toHaveBeenCalled();
     expect(h.save).not.toHaveBeenCalled();
     const next = await h.request("two");
@@ -119,8 +119,7 @@ it("recovers an interrupted applying receipt without submitting an unacknowledge
     h = host(dbPath);
     const interrupted = h.store.get(p.id)!;
     expect(interrupted.proposal.status).toBe("applying");
-    // The two simulated hosts share the test runner's process.
-    expect(h.store.write({ ...interrupted, applyingPid: -1, sequence: interrupted.sequence + 1 })).toBe(true);
+    // The same live PID must not strand a claim once the failed decision exits.
     const [result] = await h.operator.list();
     expect(result).toMatchObject({ status: "failed", bootstrapUncertain: true, approvedGrants: [] });
     await h.operator.decide(approve(await h.request("two")));
@@ -142,7 +141,9 @@ it("binds a late acknowledgement without spending the expired receipt, then veri
       now.mockReturnValue(first.expiresAt);
       return { threadId: worker.threadId };
     });
-    expect((await h.operator.decide(approve(first))).status).toBe("expired");
+    expect(await h.operator.decide(approve(first))).toMatchObject({
+      status: "expired", agent: worker, approvedGrants: [],
+    });
     expect(h.save).not.toHaveBeenCalled();
     expect(h.roles.tools(worker)).toEqual([]);
     await h.close();

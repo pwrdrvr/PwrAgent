@@ -1,6 +1,7 @@
 {
   "setup-report": {"commits": 2, "note": "Fence and acknowledge a report, including replay.", "observedWalBytes": 16480, "rowsChanged": 2, "statements": 2},
-  "setup-stale-dismiss": {"commits": 1, "note": "Dismiss stale setup once without another wake.", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},
+  "setup-history": {"commits": 1, "note": "Archive the old result atomically with retry.", "observedWalBytes": 20600, "rowsChanged": 2, "statements": 2},
+  "setup-stale-dismiss": {"commits": 1, "note": "Dismiss stale setup once without another wake.", "observedWalBytes": 16480, "rowsChanged": 2, "statements": 2},
   "setup-refusal": {"commits": 1, "note": "One refusal notice per version, including repeated attempts.", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 1},
   "persona-pause": {"commits": 1, "note": "Pause one idle assigned role", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
   "setup-worker": {"commits": 12, "note": "Approve once, including registry creation, lineage and tool ceiling.", "observedWalBytes": 197760, "rowsChanged": 16, "statements": 16},

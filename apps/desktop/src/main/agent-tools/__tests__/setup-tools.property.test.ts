@@ -27,7 +27,7 @@ it("forwards only the operation's own inputs, with no operator, role or caller o
     const status = tool.name === "setup_status";
     const input = status ? { proposalId } : { projectKey };
     expect(tool.scriptAvailable).toBe(false);
-    expect(Object.keys(tool.inputSchema.properties as object)).toEqual(Object.keys(input));
+    expect(Object.keys(tool.inputSchema.properties as object)).toEqual(status ? ["proposalId", "version"] : Object.keys(input));
     expect(tool.inputSchema.additionalProperties).toBe(false);
     for (const key of [
       "caller", "origin", "threadId", "turnId", "backend", "instanceId", "role", "agent", "executionMode",

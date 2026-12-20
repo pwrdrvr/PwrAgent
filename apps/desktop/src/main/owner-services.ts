@@ -1262,14 +1262,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   if (factoryAutopilot) {
     const scheduler = startFactoryInventoryScheduler({
       leaseHeld: () => factoryLeaseHeld() && settings.isForgeEnabled("github"),
-      recoverOwner: () => {
-        const held = factoryLeaseHeld();
-        factoryProfileOwner.recover();
-        if (!held && factoryLeaseHeld()) {
-          void registry.setupProposalOperator?.list().catch(error =>
-            mainLog.warn("Setup recovery after ownership change failed", { error: String(error) }));
-        }
-      },
+      recoverOwner: () => { factoryProfileOwner.recover(); },
       list: async () => {
         const factoryConfig = getDesktopConfigStore().read("factory");
         const launchpads = await getDesktopOverlayStore().listDirectoryLaunchpads();
@@ -1840,7 +1833,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     },
   });
   if (bootMode === "active-profile") {
-    ownerSubscriptions.add(wireSetupProposals(registry, service, () => localFactoryOwner(federationRuntime, factoryLeaseHeld)));
+    ownerSubscriptions.add(wireSetupProposals(registry, service, () => localFactoryOwner(federationRuntime, factoryLeaseHeld), factoryProfileOwner));
   }
   factoryConditionalMergeRef = wireOwnerFactoryTools({
     factoryLeaseHeld,

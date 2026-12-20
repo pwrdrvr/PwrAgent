@@ -158,3 +158,45 @@ it("can dismiss a failed receipt without retrying or enqueueing a duplicate wake
   expect(await f.operator.decide(approve(p))).toEqual(dismissed);
   expect(f.effects.wakes).toHaveLength(1);
 });
+
+it("recovers an abandoned save without treating a live PID as an active application", async () => {
+  const f = fixture();
+  const first = await f.requester.request(caller, project);
+  const write = f.ports.store.write.bind(f.ports.store);
+  f.ports.store.write = (row, report) => {
+    if (report) throw new Error("receipt commit failed");
+    return write(row, report);
+  };
+  await expect(f.operator.decide(approve(first))).rejects.toThrow("receipt commit failed");
+  f.ports.store.write = write;
+  expect((await f.operator.list())[0]).toMatchObject({ status: "failed" });
+  expect((await f.operator.decide(approve(first))).status).toBe("failed");
+  expect(f.effects.applied).toEqual([["pr_late"]]);
+  expect(f.effects.wakes).toHaveLength(1);
+});
+
+it("fences a suspended application when a new lease takes over the same profile", async () => {
+  const f = fixture();
+  let leaseId = "one";
+  f.ports.owner = () => ({ machineId: "machine", instanceId: "local", leaseId });
+  const p = await f.requester.request(caller, project);
+  const resume = Promise.withResolvers<void>();
+  const saving = Promise.withResolvers<void>();
+  const apply = f.ports.apply;
+  f.ports.apply = async (...args) => {
+    saving.resolve();
+    await resume.promise;
+    return apply(...args);
+  };
+  const result = f.operator.decide(approve(p)).catch(() => undefined);
+  await saving.promise;
+  expect((await f.operator.list())[0].status).toBe("applying");
+  leaseId = "two";
+  const successor = createSetupProposalService(f.ports);
+  const projected = await successor.operator.list();
+  resume.resolve();
+  await result;
+  expect(projected[0].status).toBe("failed");
+  expect(f.effects.applied).toEqual([]);
+  expect(f.effects.wakes).toHaveLength(1);
+});

@@ -34,7 +34,9 @@ export function setupTools(bridge?: SetupProposalBridge): AgentToolDefinition[] 
       name, description, namespace: PWRAGENT_TOOL_NAMESPACE, deferLoading: true, scriptAvailable: false,
       annotations: { readOnlyHint: name !== "setup_request" },
       inputSchema: {
-        type: "object", properties: status ? { proposalId } : { projectKey },
+        type: "object", properties: status ? {
+          proposalId, version: { type: "integer", minimum: 1, description: "Exact version named by a setup report. Omit for current status." },
+        } : { projectKey },
         required: required ? [field] : [], additionalProperties: false,
       },
       async dispatch(args, context) {
@@ -45,7 +47,7 @@ export function setupTools(bridge?: SetupProposalBridge): AgentToolDefinition[] 
         const caller = { backend, threadId, turnId };
         const provided = Object.hasOwn(args, field);
         const value = provided ? args[field] : undefined;
-        if (Object.keys(args).some(key => key !== field)
+        if (Object.keys(args).some(key => key !== field && !(status && key === "version"))
           || ((required || provided) && (typeof value !== "string" || !value || value !== value.trim()))) {
           return agentToolFailure({ code: "invalid_arguments", message: "Expected only " + field + "." });
         }
@@ -53,6 +55,13 @@ export function setupTools(bridge?: SetupProposalBridge): AgentToolDefinition[] 
           if (status) {
             if (typeof value !== "string" || !uuid.test(value)) {
               return agentToolFailure({ code: "invalid_arguments", message: "Expected a proposal UUID." });
+            }
+            if (Object.hasOwn(args, "version")) {
+              const version = args.version;
+              if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) {
+                return agentToolFailure({ code: "invalid_arguments", message: "Expected a positive proposal version." });
+              }
+              return agentToolSuccess(await bridge.requester.status(caller, value, version));
             }
             return agentToolSuccess(await bridge.requester.status(caller, value));
           }
