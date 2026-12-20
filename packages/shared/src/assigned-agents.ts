@@ -17,6 +17,7 @@ export type AssignedAgent = {
   /** PwrAgent owner tools. An empty list grants none. */
   toolAllowlist?: string[];
   activeSingletonThreadRef?: TaskThread;
+  paused?: boolean;
   createdAt: number;
   updatedAt: number;
 };

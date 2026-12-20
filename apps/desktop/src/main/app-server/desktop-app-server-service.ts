@@ -5067,17 +5067,33 @@ class DesktopAppServerService {
       localThreadRefs: rows.filter((row) => row.adoptionAllowed && !parseThreadUrl(row.threadRef)?.instanceId)
         .map((row) => row.threadRef),
       config: store.read("factory"), localOnly: !origin, repositoryKey,
+      jevModel: bindings?.jev?.model,
       decisionRevision: (model) => decision(model)?.accountRevision,
       modelPlan: (choices) => factoryModelPlan(choices, summaries?.backends ?? [], decision(choices.decision)),
+    };
+  }
+
+  async readFactoryReconciliationEnvironment(projectKey: string, origin?: FactorySetupOrigin): Promise<FactorySetupEnvironment> {
+    const env = await this.readFactorySetupEnvironment(projectKey, origin);
+    const rules = getProjectForgeAutomationIndex().get(projectKey);
+    return {
+      ...env,
+      githubEnabled: getDesktopSettingsService().isForgeEnabled("github"),
+      recoveryEnabled: this.isPrAutoDispatchAvailable() && projectAllowsAutoFixKind(rules, "ci-failure")
+        && projectAllowsAutoFixKind(rules, "merge-conflict")
+        && !findHandsOffMatch(rules, { org: origin?.owner ?? "", repo: origin?.repo ?? "", labels: [] }),
     };
   }
 
   async saveFactorySetupAssignment(
     projectKey: string, assignment: FactoryProjectSetupSnapshot["assignment"], revision: string, operatorTracking?: boolean,
     decisionRevision?: string,
+    operatorGrants?: readonly import("@pwragent/shared/setup-proposal").FactorySetupGrant[],
   ) {
     if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) throw new Error("Factory owner changed.");
-    return getDesktopSettingsService().saveFactoryProjectSetup({ projectKey, assignment }, revision, operatorTracking, decisionRevision);
+    return getDesktopSettingsService().saveFactoryProjectSetup(
+      { projectKey, assignment }, revision, operatorTracking, decisionRevision, operatorGrants,
+    );
   }
 
   async factoryProjectSetup(request: FactoryProjectSetupRequest): Promise<FactoryProjectSetupSnapshot> {

@@ -104,6 +104,7 @@ import {
   WINDOW_KIND_APP_LOGS,
   WINDOW_KIND_AUTOMATION_RUN,
   WINDOW_KIND_CHANGELOG,
+  WINDOW_KIND_AUTOMATIONS,
   WINDOW_KIND_FACTORY,
   WINDOW_KIND_FEDERATION_ACTIVITY,
   WINDOW_KIND_LICENSE_DOCUMENT,
@@ -121,6 +122,7 @@ import {
   debugListRegisteredWindows,
   federationTargetForChannelSubscriber,
   hasRegisteredWindows,
+  isLocalAutomationsWindowWebContents,
   isFactoryWindowWebContents,
   isLocalMainWindowWebContents,
   isLocalResearchWebContents,
@@ -149,6 +151,7 @@ const ALL_WINDOW_KINDS_MAP = {
   [WINDOW_KIND_USAGE_ACTIVITY]: true,
   [WINDOW_KIND_RESEARCH]: true,
   [WINDOW_KIND_RESOURCES]: true,
+  [WINDOW_KIND_AUTOMATIONS]: true,
   [WINDOW_KIND_FACTORY]: true,
   [WINDOW_KIND_SUB_AGENT_TRANSCRIPT]: true,
   [WINDOW_KIND_TOOL_OUTPUT_INCIDENT_EXPLORER]: true,
@@ -406,6 +409,9 @@ describe("exhaustive combinatorial policy & isolation matrices (PoC vs Z3)", () 
             );
             expect(isLocalResourceCheckoutWebContents(win.webContents)).toBe(
               isLocal && (kind === WINDOW_KIND_MAIN || kind === WINDOW_KIND_RESOURCES),
+            );
+            expect(isLocalAutomationsWindowWebContents(win.webContents)).toBe(
+              isLocal && kind === WINDOW_KIND_AUTOMATIONS,
             );
             expect(isFactoryWindowWebContents(win.webContents)).toBe(
               isLocal && kind === WINDOW_KIND_FACTORY,

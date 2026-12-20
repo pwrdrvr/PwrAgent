@@ -245,7 +245,7 @@ import {
 import { ArchiveGroupConfirmation, useArchiveGroupConfirmation } from "./features/navigation/ArchiveGroupConfirmation";
 import { detachedRestoreNotice, detachedRestoreNotices } from "./features/workspace-recovery/detached-restore-notice";
 import { usePwrAgentProfiles } from "./lib/usePwrAgentProfiles";
-import { WorkflowNavigation, type WorkflowDestination, type WorkflowSetupTarget } from "./features/workflows/workflow-navigation";
+import { WorkflowNavigation, type WorkflowSetupTarget } from "./features/workflows/workflow-navigation";
 import { PullRequestMergeProvider } from "./features/pr-status/pull-request-merge-context";
 import { usePullRequestRefresh } from "./features/pr-status/usePullRequestRefresh";
 import { useThreadGitWorkingStateRefresh } from "./features/navigation/useThreadGitWorkingStateRefresh";
@@ -382,7 +382,6 @@ import {
 } from "./features/native-voice/DirectorVoice";
 import { useMainWindowDirectorVoice } from "./features/native-voice/useMainWindowDirectorVoice";
 import { ScriptWorkbenchHost } from "./features/scripts/ScriptWorkbenchHost";
-import { AutomationsScreen } from "./features/automations/AutomationsScreen";
 import { useAutomationSchedulingStatus } from "./features/automations/useAutomationSchedulingStatus";
 import {
   ThreadSearchPanel,
@@ -407,11 +406,11 @@ const SETTINGS_SECTIONS = new Set<SettingsSection>([
 ]);
 
 /** Which full-window surface the shell shows. */
-type MainView = "thread" | "settings" | "automations" | "search";
+type MainView = "thread" | "settings" | "search";
 
 /** The views drawn in `.app-shell__settings-layer`, over the whole shell. */
 function isLayerView(view: MainView): boolean {
-  return view === "settings" || view === "automations";
+  return view === "settings";
 }
 
 /**
@@ -608,10 +607,10 @@ function DesktopAppShell(props: {
   const [projectRevealRequest, setProjectRevealRequest] =
     useState<ProjectRevealRequest>();
   const {
-    mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard, workflowTarget, openWorkflows,
+    mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard, openWorkflows,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,
     settingsOpenRequest, openSettingsTarget, openSettingsSearch, settingsResumeMemory,
-  } = useMainView();
+  } = useMainView(props.desktopApi);
   const settingsSnapshot = props.settings.snapshot;
   const jumpPaletteSettings = useMemo((): JumpPaletteSettingsSource => ({
     snapshot: settingsSnapshot,
@@ -2450,7 +2449,6 @@ function DesktopAppShell(props: {
     ],
   );
   const refreshReplyNavigation = useEventCallback(() => navigation.refresh("action/reply-refresh"));
-  const refreshAutomationNavigation = useEventCallback(() => navigation.refresh("action/automation-refresh"));
 
   useScheduledThreadActionProjection({
     composerDraftStore,
@@ -3012,7 +3010,8 @@ function DesktopAppShell(props: {
     return desktopApi.onOpenMainViewRequested((view) => {
       // The ⌘K palette sits above every screen, so it would cover either one.
       closeThreadJump();
-      setMainView(view);
+      if (view === "automations") void desktopApi.openAutomationsWindow?.();
+      else setMainView(view);
     });
   }, [closeThreadJump, desktopApi, setMainView]);
   useEffect(() => {
@@ -3033,7 +3032,12 @@ function DesktopAppShell(props: {
           // Commands from agents and auxiliary windows can name a peer's
           // thread before this main window has mounted it.
           await ensureWindowThreadMounted(desktopApi, request, navigation.threads, Boolean(readRendererFederationTarget()));
-          queueMessageLinkRequest(request);
+          if (request.turnId) {
+            setMessageLinkRequest({
+              turnId: request.turnId, nonce: ++messageLinkNonceRef.current,
+              threadKey: buildThreadIdentityKey(request.backend, request.threadId),
+            });
+          } else queueMessageLinkRequest(request);
           await navigation.showThread(request);
           // A command selecting the current thread still needs a fresh UI
           // acknowledgement; main must not accept a stale focus snapshot.
@@ -3836,7 +3840,7 @@ function DesktopAppShell(props: {
     voiceControl: directorVoiceControl,
     notificationsControl: agentNotices.control,
     addingProjectDirectory: navigation.pickingDirectory,
-    automationsActive: mainView === "automations",
+    automationsActive: false,
     automationsSchedulingStatus,
     settingsActive: mainView === "settings",
     threadSearchActive: mainView === "search",
@@ -3848,7 +3852,7 @@ function DesktopAppShell(props: {
       ? undefined
       : addProjectDirectory,
     onOpenAutomations: () => {
-      setMainView("automations");
+      void desktopApi?.openAutomationsWindow?.();
     },
     onOpenSettings: () => {
       openSettingsSection(undefined);
@@ -4337,7 +4341,7 @@ function DesktopAppShell(props: {
         onEnsureSkillsLoaded: skills.ensureLoaded,
         onDismissFullAccessRiskWarning: handleDismissFullAccessRiskWarning,
         onOpenAutomations: () => {
-          setMainView("automations");
+          void desktopApi?.openAutomationsWindow?.();
         },
         onOpenMessagingActivity: openMessagingActivityWindow,
         onOpenMessagingSettings: openMessagingSettings,
@@ -4727,7 +4731,7 @@ function DesktopAppShell(props: {
             thinkingThreadKeys={session.thinkingThreadKeys}
             agentCommandThreadKeys={session.agentCommandThreadKeys}
             threads={navigation.threads}
-            automationsActive={mainView === "automations"}
+            automationsActive={false}
             automationsSchedulingStatus={automationsSchedulingStatus}
             threadSearchActive={mainView === "search"}
             settingsActive={mainView === "settings"}
@@ -4775,7 +4779,7 @@ function DesktopAppShell(props: {
             }}
             onOpenWorkflows={desktopApi?.workflow && !readRendererFederationTarget() ? openWorkflows : undefined}
             onOpenAutomations={() => {
-              setMainView("automations");
+              void desktopApi?.openAutomationsWindow?.();
             }}
             onOpenThreadSearch={() => {
               toggleGlobalThreadSearch();
@@ -5159,41 +5163,6 @@ function DesktopAppShell(props: {
 
           {desktopApi?.scriptWorkbench && !readRendererFederationTarget() && <ScriptWorkbenchHost desktopApi={desktopApi} />}
 
-          {mainView === "automations" ? (
-            <div ref={layerRef} className="app-shell__settings-layer" tabIndex={-1}>
-              <AutomationsScreen
-                workflowTarget={workflowTarget}
-                onOpenPrompts={sectionSlug => openSettingsTarget({
-                  section: "saved-prompts",
-                  reveal: { kind: "section", sectionSlug, label: sectionSlug === "model-selectors" ? "Model selectors" : "Stock prompts" },
-                })}
-                onOpenWorkflowTurn={target => {
-                  setMainView("thread", () => {
-                    setMessageLinkRequest({
-                      turnId: target.turnId, nonce: ++messageLinkNonceRef.current,
-                      threadKey: buildThreadIdentityKey(target.backend, target.threadId),
-                    });
-                    void navigation.showThread({ backend: target.backend, threadId: target.threadId });
-                  });
-                }}
-                onOpenWorkflowAgent={target => {
-                  setMainView("thread");
-                  void navigation.showThread(target);
-                }}
-                desktopApi={desktopApi}
-                directories={navigation.directories}
-                threads={navigation.threads}
-                onClose={() => setMainView("thread")}
-                onOpenMessagingActivity={openMessagingActivityWindow}
-                onOpenMessagingSettings={openMessagingSettings}
-                onRefreshNavigation={refreshAutomationNavigation}
-                onSelectThread={(thread) => {
-                  setMainView("thread");
-                  navigation.selectThread(thread);
-                }}
-              />
-            </div>
-          ) : null}
 
           {onboardingOpen !== null && settings.snapshot ? (
             <Suspense fallback={null}>
@@ -6064,12 +6033,11 @@ function useShellLayout(settings: DesktopSettingsState, actions: {
 }
 
 // Keep layer navigation, the Settings leave guard and focus restoration together.
-function useMainView() {
-  const [savedView, setMainViewState] = useRecoverableState<MainView | "resources">("app.mainView", "thread");
-  const mainView = savedView === "resources" ? "thread" : savedView;
+function useMainView(desktopApi?: DesktopApi) {
+  const [savedView, setMainViewState] = useRecoverableState<MainView | "resources" | "automations">("app.mainView", "thread");
+  const mainView = savedView === "resources" || savedView === "automations" ? "thread" : savedView;
   const mainViewRef = useRef<MainView>(mainView);
-  const [workflowTarget, setWorkflowTarget] = useState<WorkflowDestination>();
-  // The control that opened Settings or Automations. The layer covers the
+  // The control that opened Settings. The layer covers the
   // sidebar and main, which go inert under it, so focus returns here on
   // close rather than dropping to <body>.
   const layerOpenerRef = useRef<HTMLElement | null>(null);
@@ -6101,7 +6069,6 @@ function useMainView() {
             target instanceof HTMLElement && target !== document.body ? target : null;
         }
         mainViewRef.current = target;
-        if (target !== "automations") setWorkflowTarget(undefined);
         setMainViewState(target);
         onShown?.();
       };
@@ -6153,9 +6120,9 @@ function useMainView() {
     }
   }, [mainView]);
   const openWorkflows = useCallback((project?: string, prKey?: string, setup?: WorkflowSetupTarget, headSha?: string) => {
-    setMainView("automations", () => setWorkflowTarget({ project, prKey, setup, headSha }));
-  }, [setMainView]);
-  return { mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard, workflowTarget, openWorkflows,
+    void desktopApi?.openAutomationsWindow?.({ section: "workflows", project, prKey, setup, headSha });
+  }, [desktopApi]);
+  return { mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard, openWorkflows,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,
     settingsOpenRequest, openSettingsTarget, openSettingsSearch, settingsResumeMemory,
   };

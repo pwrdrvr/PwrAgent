@@ -238,6 +238,64 @@ function useDismissablePicker(open: boolean, setOpen: (open: boolean) => void) {
   return ref;
 }
 
+function WorkingDirectoryPicker({ desktopApi, directories, cwd, savedPath, select, browse }: {
+  desktopApi?: DesktopApi;
+  directories?: NavigationDirectorySummary[];
+  cwd: string;
+  savedPath?: string;
+  select: (path: string) => void;
+  browse: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [filter, setFilter] = useState("");
+  const [selected, setSelected] = useState<NavigationDirectorySummary>();
+  const [previous, setPrevious] = useState<NavigationDirectorySummary[]>([]);
+  const ownerSearch = !!desktopApi?.getNavigationQueryPage;
+  const federationTarget = readRendererFederationTarget();
+  // Resolve the stored path independently so browsing never changes its label.
+  const saved = useNavigationQueryResource({
+    desktopApi,
+    request: ownerSearch && savedPath ? {
+      protocol: 2, consumer: "settings", federationTarget,
+      query: { kind: "directory-index", paths: [savedPath] }, pageSize: 1,
+    } : undefined,
+  });
+  const inventory = useNavigationQueryResource({
+    desktopApi, active: open,
+    request: ownerSearch ? {
+      protocol: 2, consumer: "settings", federationTarget,
+      query: { kind: "directory-index", filter }, pageSize: 100,
+    } : undefined,
+  });
+  const state = inventory.state;
+  const page = state?.request.query.kind === "directory-index" && state.request.query.filter === filter
+    ? state.page : undefined;
+  useEffect(() => {
+    if (page) setPrevious(page.directories ?? []);
+  }, [page]);
+  const rows = ownerSearch ? (page ? page.directories ?? [] : previous) : directories ?? [];
+  const value = selected?.path === cwd ? selected
+    : saved.state?.page?.directories?.find(row => row.path === cwd || row.checkoutPaths?.includes(cwd))
+      ?? rows.find(row => row.path === cwd);
+  return <ProjectPicker
+    directories={rows}
+    value={value}
+    onOpenChange={setOpen}
+    onQueryChange={setFilter}
+    ownerPage={ownerSearch ? {
+      pending: !page || inventory.loading,
+      loadMore: page?.nextCursor && !inventory.loading ? () => void inventory.loadMore() : undefined,
+    } : undefined}
+    pickError={state?.error}
+    onSelect={directory => {
+      if (!directory.path) return;
+      setSelected(directory);
+      select(directory.path);
+    }}
+    onPickFromDisk={browse}
+  />;
+}
+
 export function AutomationEditor(props: AutomationEditorProps) {
   const initialAutomation =
     props.mode.kind === "edit" ? props.mode.automation : undefined;
@@ -2753,19 +2811,17 @@ export function AutomationEditor(props: AutomationEditorProps) {
                   </div>
                 </label>
                 <div className="automation-cwd-actions">
-                  {props.directories ? (
-                    <ProjectPicker
+                  {props.directories || props.desktopApi?.getNavigationQueryPage ? (
+                    <WorkingDirectoryPicker
+                      desktopApi={props.desktopApi}
                       directories={props.directories}
-                      value={props.directories.find(
-                        (directory) =>
-                          directory.path !== undefined
-                          && directory.path === profileCwd.trim(),
-                      )}
-                      onSelect={(directory) => {
-                        if (directory.path) setProfileCwd(directory.path);
+                      cwd={profileCwd.trim()}
+                      savedPath={initialAutomation?.executionProfile?.cwd?.trim()}
+                      select={path => {
+                        setProfileCwd(path);
                         setValidationError(undefined);
                       }}
-                      onPickFromDisk={() => void browseForCwd()}
+                      browse={() => void browseForCwd()}
                     />
                   ) : (
                     <button

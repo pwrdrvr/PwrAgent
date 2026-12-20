@@ -7,5 +7,6 @@ export type WindowShowThreadRequest = {
   federationTarget?: FederationRemoteTarget;
   /** Transcript message to reveal after selecting the thread. */
   messageId?: string;
+  turnId?: string;
   threadId: string;
 };

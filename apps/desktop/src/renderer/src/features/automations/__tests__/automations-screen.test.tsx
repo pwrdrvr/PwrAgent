@@ -9,6 +9,7 @@ import type {
 } from "@pwragent/shared/contracts/automations";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import { DataTooltipLayer } from "../../../lib/DataTooltipLayer";
 import { AutomationsScreen } from "../AutomationsScreen";
 import { ThreadProviderCatalogsContext } from "../../../lib/thread-provider-label";
 
@@ -100,7 +101,6 @@ describe("AutomationsScreen", () => {
       <AutomationsScreen
         desktopApi={desktopApi}
         threads={[thread]}
-        onClose={() => undefined}
         onSelectThread={onSelectThread}
       />,
     );
@@ -129,7 +129,6 @@ describe("AutomationsScreen", () => {
       <AutomationsScreen
         desktopApi={desktopApi}
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -193,7 +192,6 @@ describe("AutomationsScreen", () => {
       <AutomationsScreen
         desktopApi={desktopApi}
         threads={[thread, promotableThread]}
-        onClose={() => undefined}
         onRefreshNavigation={onRefreshNavigation}
       />,
     );
@@ -243,7 +241,6 @@ describe("AutomationsScreen", () => {
       <AutomationsScreen
         desktopApi={desktopApi}
         threads={[thread, ordinaryThread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -316,7 +313,6 @@ describe("AutomationsScreen", () => {
       <AutomationsScreen
         desktopApi={desktopApi}
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -343,7 +339,61 @@ describe("AutomationsScreen", () => {
 });
 
 describe("nav chrome parity with Settings", () => {
-  it("uses the same Exit row and breadcrumb glyphs Settings uses", async () => {
+  it("retains the selected Agent and filter across schedule visits without reloading", async () => {
+    const listAutomations = vi.fn(async () => ({ automations: [] }));
+    render(<AutomationsScreen agents={<input aria-label="Filter workers" />}
+      desktopApi={{ listAutomations } as unknown as DesktopApi} threads={[]} />);
+    const nav = within(screen.getByRole("navigation", { name: "Automation navigation" }));
+    await screen.findByText("No automations configured.");
+    const agents = nav.getByRole("button", { name: "Agents" });
+    fireEvent.click(agents);
+    const filter = screen.getByRole("textbox", { name: "Filter workers" });
+    fireEvent.change(filter, { target: { value: "reviewer" } });
+    for (let index = 0; index < 4; ++index) {
+      fireEvent.click(nav.getByRole("button", { name: "All Automations" }));
+      expect(filter).not.toBeVisible();
+      fireEvent.click(agents);
+      expect(agents).toHaveAttribute("aria-current", "page");
+      expect(filter).toBeVisible();
+      expect(filter).toHaveValue("reviewer");
+    }
+    expect(listAutomations).toHaveBeenCalledTimes(1);
+  });
+
+  it("places only clipped narrow-rail labels beside the button", async () => {
+    const api = { listAutomations: async () => ({ automations: [] }), workflow: vi.fn() } as unknown as DesktopApi;
+    render(<><AutomationsScreen desktopApi={api} threads={[]} /><DataTooltipLayer /></>);
+    await screen.findByText("No automations configured.");
+    const button = screen.getByRole("button", { name: "Workflows" });
+    vi.spyOn(button, "getBoundingClientRect").mockReturnValue(new DOMRect(8, 150, 120, 28));
+    const label = within(button).getByText("Workflows");
+    try {
+      for (const pixels of [1180, 860, 859, 640, 639, 420]) {
+        vi.stubGlobal("innerWidth", pixels);
+        for (const clipped of [false, true]) {
+          Object.defineProperties(label, {
+            clientWidth: { configurable: true, value: 100 },
+            scrollWidth: { configurable: true, value: clipped ? 101 : 100 },
+          });
+          fireEvent.pointerOver(button);
+          fireEvent.mouseOver(button);
+          if (clipped && pixels >= 640 && pixels < 860) {
+            const tooltip = screen.getByRole("tooltip");
+            expect(tooltip).toHaveTextContent("Workflows");
+            expect(parseFloat(tooltip.style.left)).toBeGreaterThan(button.getBoundingClientRect().right);
+          } else {
+            expect(screen.queryByRole("tooltip")).toBeNull();
+          }
+          fireEvent.pointerOut(button);
+          fireEvent.mouseOut(button);
+        }
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps the breadcrumb and leaves closing to native window chrome", async () => {
     render(
       <AutomationsScreen
         desktopApi={
@@ -354,22 +404,74 @@ describe("nav chrome parity with Settings", () => {
           } as unknown as DesktopApi
         }
         threads={[]}
-        onClose={() => undefined}
       />,
     );
 
-    // Settings' contract test pins "← Exit Settings"; this is the same row on
-    // the other screen and drifted to a bare "<", which read as a stray
-    // character rather than an arrow.
-    const exit = await screen.findByRole("button", { name: /Exit Automations/i });
-    expect(exit).toHaveClass("settings-nav__exit");
-    expect(exit.closest(".settings-nav")).not.toBeNull();
-    expect(exit.textContent).toBe("← Exit Automations");
+    expect(await screen.findByRole("button", { name: "New Automation" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Exit Automations/i })).toBeNull();
 
     // Settings' breadcrumb uses "›"; this one used ">".
     expect(
       document.querySelector(".settings-titlebar__separator")?.textContent?.trim(),
     ).toBe("›");
+  });
+});
+
+describe("automation working directory inventory", () => {
+  const all = Array.from({ length: 102 }, (_, index) => ({
+    key: String(index), kind: "directory" as const, label: "Project " + index, path: "/work/project-" + index,
+  }));
+
+  async function openPicker(saved?: string) {
+    const slow = Promise.withResolvers<void>();
+    const read = vi.fn(async ({ query, cursor }: { query: { filter?: string; paths?: string[] }; cursor?: string }) => {
+      const filter = query.filter ?? "";
+      const matching = query.paths ? all.filter(row => query.paths?.includes(row.path))
+        : all.filter(row => row.path.includes(filter) || row.label.includes(filter));
+      if (filter === "Project 100") await slow.promise;
+      const offset = Number(cursor ?? 0);
+      const complete = matching.length <= offset + 100;
+      return {
+        protocol: 2, entries: [], coverage: { state: "complete" }, queryKey: filter, complete,
+        directories: matching.slice(offset, offset + 100), nextCursor: complete ? undefined : "100",
+      };
+    });
+    const api = {
+      listAutomations: async () => ({ automations: [{ ...automation, executionProfile: { cwd: saved } }] }),
+      getNavigationQueryPage: read,
+    } as unknown as DesktopApi;
+    render(<AutomationsScreen desktopApi={api} directories={all.slice(0, 100)} threads={[thread]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    fireEvent.click(screen.getByText(/^Advanced settings/));
+    return { read, slow };
+  }
+
+  it("retains rows until the latest owner search returns and selects a match past row 100", async () => {
+    const { slow, read } = await openPicker();
+    fireEvent.click(screen.getByRole("button", { name: "Choose a project" }));
+    const input = screen.getByPlaceholderText("Find a directory");
+    await screen.findByRole("option", { name: /Project 0/ });
+    fireEvent.change(input, { target: { value: "Project 100" } });
+    await waitFor(() => expect(read.mock.calls.some(([r]) => r.query.filter === "Project 100")).toBe(true));
+    expect(screen.queryByText("No matches.")).toBeNull();
+    expect(screen.getByRole("option", { name: /Project 0/ })).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "Project 101" } });
+    await screen.findByRole("option", { name: /Project 101/ });
+    await act(async () => slow.resolve());
+    fireEvent.click(screen.getByRole("option", { name: /Project 101/ }));
+    expect(screen.getByPlaceholderText("Inherit the Agent's directory")).toHaveValue("/work/project-101");
+    fireEvent.click(screen.getByRole("button", { name: "Project: Project 101" }));
+    fireEvent.change(screen.getByPlaceholderText("Find a directory"), { target: { value: "missing" } });
+    await screen.findByText("No matches.");
+  });
+
+  it("resolves an off-page saved path and continues browsing at the end of the list", async () => {
+    await openPicker(all[101].path);
+    fireEvent.click(await screen.findByRole("button", { name: "Project: Project 101" }));
+    const list = screen.getByRole("listbox", { name: "Tracked directories" });
+    await within(list).findByRole("option", { name: /Project 99/ });
+    fireEvent.scroll(list, { target: { scrollTop: 1000 } });
+    await within(list).findByRole("option", { name: /Project 100/ });
   });
 });
 
@@ -386,7 +488,6 @@ describe("editor stack", () => {
           } as unknown as DesktopApi
         }
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
   const titlebar = () => document.querySelector(".settings-titlebar") as HTMLElement;
@@ -496,7 +597,6 @@ describe("row runtime and actions", () => {
           } as unknown as DesktopApi
         }
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -522,7 +622,6 @@ describe("row runtime and actions", () => {
           } as unknown as DesktopApi
         }
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -555,7 +654,6 @@ describe("row runtime and actions", () => {
           } as unknown as DesktopApi
         }
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -586,8 +684,7 @@ describe("row runtime and actions", () => {
             } as unknown as DesktopApi
           }
           threads={[thread]}
-          onClose={() => undefined}
-        />
+          />
       </ThreadProviderCatalogsContext.Provider>,
     );
 
@@ -615,7 +712,6 @@ describe("row runtime and actions", () => {
       <AutomationsScreen
         desktopApi={desktopApi}
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -657,7 +753,6 @@ describe("row runtime and actions", () => {
           } as unknown as DesktopApi
         }
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -697,7 +792,6 @@ describe("row runtime and actions", () => {
           } as unknown as DesktopApi
         }
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -744,7 +838,6 @@ describe("row runtime and actions", () => {
           } as unknown as DesktopApi
         }
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -797,7 +890,6 @@ describe("run vs replay actions", () => {
           listAutomationRuns: vi.fn(async () => ({ runs: [] })),
         } as unknown as DesktopApi}
         threads={[]}
-        onClose={() => undefined}
       />,
     );
 
@@ -867,7 +959,6 @@ describe("run vs replay actions", () => {
           })),
         } as unknown as DesktopApi}
         threads={[]}
-        onClose={() => undefined}
       />,
     );
 
@@ -900,7 +991,6 @@ describe("run vs replay actions", () => {
           })),
         } as unknown as DesktopApi}
         threads={[]}
-        onClose={() => undefined}
       />,
     );
 
@@ -963,7 +1053,6 @@ describe("replay across watched conversations", () => {
       <AutomationsScreen
         desktopApi={desktopApi as unknown as DesktopApi}
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
     return desktopApi;

@@ -1,4 +1,11 @@
 {
+  "setup-report": {"commits": 2, "note": "Fence and acknowledge a report, including replay.", "observedWalBytes": 16480, "rowsChanged": 2, "statements": 2},
+  "setup-history": {"commits": 1, "note": "Archive the old result atomically with retry.", "observedWalBytes": 20600, "rowsChanged": 2, "statements": 2},
+  "setup-stale-dismiss": {"commits": 1, "note": "Dismiss stale setup once without another wake.", "observedWalBytes": 16480, "rowsChanged": 2, "statements": 2},
+  "setup-refusal": {"commits": 1, "note": "One refusal notice per version, including repeated attempts.", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 1},
+  "persona-pause": {"commits": 1, "note": "Pause one idle assigned role", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
+  "setup-worker": {"commits": 12, "note": "Approve once, including registry creation, lineage and tool ceiling.", "observedWalBytes": 197760, "rowsChanged": 16, "statements": 16},
+  "setup-proposal": {"commits": 4, "note": "One request, operator claim, worker binding and effective outcome.", "observedWalBytes": 94792, "rowsChanged": 5, "statements": 5},
   "messaging-todo-blocker-replay": {"commits": 6, "note": "Stale acknowledgement rechecks and refreshes; no repeated prerequisite write.", "observedWalBytes": 65920, "rowsChanged": 6, "statements": 6},
   "messaging-todo-blocker-complete": {"commits": 7, "note": "One human prerequisite acknowledgement, audit, blocker pending-intent cleanup and navigator refresh; no start.", "observedWalBytes": 90640, "rowsChanged": 7, "statements": 7},
   "messaging-todo-blocker-inspect": {"commits": 6, "note": "One explicit blocker inspection; no timer or streamed-event writes.", "observedWalBytes": 82400, "rowsChanged": 6, "statements": 6},

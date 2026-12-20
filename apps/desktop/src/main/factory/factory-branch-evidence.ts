@@ -36,6 +36,12 @@ async function git(cwd: string, args: string[], maxBuffer = 32_768, trim = true)
   }
 }
 
+export async function readFactoryProjectHead(directory: string): Promise<string> {
+  const head = await git(directory, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  if (!head || !isGitObjectId(head)) throw new Error("Cannot verify project HEAD.");
+  return head;
+}
+
 const FACTORY_REMOTE_CONFIG_PATTERN =
   "^remote\\..*\\.(url|fetch)$|^url\\..*\\.(push)?insteadof$|^extensions\\.worktreeconfig$|^includeif\\.";
 

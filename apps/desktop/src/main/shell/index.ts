@@ -76,6 +76,7 @@ import {
 import { showAppLogWindow } from "./app-log-window";
 import { showChangelogWindow } from "./changelog-window";
 import { showUsageActivityWindow } from "./usage-activity-window";
+import { showAutomationsWindow } from "./automations-window";
 import { showFactoryWindow } from "./factory-window";
 import { showResourcesWindow } from "./resources-window";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
@@ -190,6 +191,7 @@ import {
   onKeybindingsChanged,
   registerKeybindingsIpcHandlers,
 } from "./ipc/keybindings";
+import { registerPersonaIpc } from "./ipc/persona-ipc";
 import { registerSavedPromptsIpcHandlers } from "./ipc/saved-prompts-ipc";
 import {
   disposeWindowPointerIpcHandlers,
@@ -1091,7 +1093,9 @@ function installApplicationMenu(options?: {
         window.focus();
       },
       openAutomations: () => {
-        requestOpenMainView("automations");
+        const sourceWindow = BrowserWindow.getFocusedWindow();
+        if (sourceWindow && isFederationWindowWebContents(sourceWindow.webContents)) return;
+        showAutomationsWindow({ sourceWindow });
       },
       openDocumentation: async () => {
         await openExternal(PWRAGENT_DOCUMENTATION_URL);
@@ -1791,6 +1795,7 @@ export function bootstrapApp(): void {
     // keybindings.toml is shared by every profile: a save from any window,
     // in this process or another, re-labels this process's menu.
     registerSavedPromptsIpcHandlers();
+    registerPersonaIpc();
     registerKeybindingsIpcHandlers();
     onKeybindingsChanged(() => {
       installApplicationMenu();

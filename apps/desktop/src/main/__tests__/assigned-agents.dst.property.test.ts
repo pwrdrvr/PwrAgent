@@ -256,3 +256,54 @@ it("never retries an isolated dispatch in a thread claimed by competing work", a
   expect(attempts).toEqual(["worker-1", "worker-2"]);
   expect(result.threadId).toBe("worker-2");
 });
+
+it.each(["singleton", "isolated"] as const)("pausing a %s role prevents admission before any side effect", async (mode) => {
+  const role: AssignedAgent = {
+    slug: "lead", id: "1", name: "Lead", scope: "profile", description: "", mode, paused: true,
+    defaultBackend: "codex", defaultModel: "test", defaultReasoningEffort: "low", updatedAt: 1, createdAt: 1,
+  };
+  const unexpected = (): never => { throw new Error("Side effect before admission"); };
+  const service = new AssignedAgentService({
+    get: () => role, enqueue: unexpected, release: unexpected, first: unexpected, bind: unexpected,
+  });
+  await expect(service.dispatch(role.slug, undefined, {
+    prepare: unexpected, active: unexpected, busy: unexpected, wait: unexpected, create: unexpected, run: unexpected,
+  }, new AbortController().signal)).rejects.toThrow("Assigned agent is paused");
+});
+
+it.each(["prepare", "create", "busy wait"] as const)("rejects a superseded isolated dispatch after %s", async cut => {
+  const unexpected = (): never => { throw new Error("Isolated workers do not use singleton tickets"); };
+  for (const change of ["pause", "edit", "replace", "delete"] as const) {
+    const original: AssignedAgent = {
+      slug: "review", id: "1", name: "Review", scope: "profile", description: "", mode: "isolated",
+      defaultBackend: "codex", defaultModel: "test", defaultReasoningEffort: "low", updatedAt: 1, createdAt: 1,
+    };
+    let current: AssignedAgent | undefined = original;
+    const changeRole = () => {
+      current = change === "delete" ? undefined
+        : change === "replace" ? { ...original, id: "2" }
+          : { ...original, paused: change === "pause", updatedAt: 2 };
+    };
+    const service = new AssignedAgentService({
+      get: () => current, enqueue: unexpected, first: unexpected, release: unexpected, bind: unexpected,
+    });
+    const calls: string[] = [];
+    const dispatch = service.dispatch(original.slug, undefined, {
+      prepare: async () => { if (cut === "prepare") changeRole(); },
+      active: async () => true, busy: () => false,
+      wait: async () => { changeRole(); },
+      create: async () => {
+        calls.push("create");
+        if (cut === "create") changeRole();
+        return thread("worker-" + calls.length);
+      },
+      run: async (_, ref) => {
+        calls.push("run");
+        if (cut === "busy wait" && calls.length === 2) return "busy";
+        return { ...ref, text: "unexpected" };
+      },
+    }, new AbortController().signal);
+    await expect(dispatch, change).rejects.toThrow(/paused|changed/);
+    expect(calls, change).toEqual(cut === "prepare" ? [] : cut === "create" ? ["create"] : ["create", "run"]);
+  }
+});

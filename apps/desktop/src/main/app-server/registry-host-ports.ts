@@ -241,6 +241,7 @@ export interface RegistryHostPorts {
   /** A missing or local instance id resolves to the local owner. */
   ownerRelativeInstanceId(instanceId: string | undefined): string | undefined;
   startThread(params: {
+    restrictWorker?: (thread: { backend: AppServerBackendKind; threadId: string }) => void;
     backend: AppServerBackendKind;
     executionMode?: ThreadExecutionMode;
     rejectExecutionModePromotion?: true;

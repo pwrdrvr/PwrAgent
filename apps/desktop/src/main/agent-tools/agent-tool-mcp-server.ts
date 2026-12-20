@@ -69,6 +69,7 @@ import {
   HANDOFF_TASK,
   FILE_OUTLINE,
   ORIENTED_PWRAGENT_TOOLS,
+  SETUP_DISCOVER,
   READ_TOOL_GUIDE,
 } from "./pwragent-capability-orientation.js";
 import {
@@ -273,6 +274,7 @@ export type AgentToolMcpServerOptions = {
     | ResolvedAgentToolMcpCallContext
     | Promise<ResolvedAgentToolMcpCallContext | undefined>
     | undefined;
+  onSetupRefusal?: (context: ResolvedAgentToolMcpCallContext, id: string) => void;
   authorizeToolCall?: (
     params: AgentToolMcpAuthorization,
   ) => string | null | undefined | Promise<string | null | undefined>;
@@ -1040,6 +1042,16 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         "PwrAgent MCP tools are callable only during an active turn on the registered thread.",
       );
     }
+    // No approval tool is registered. Only audit a refusal for the verified
+    // requesting thread, without trusting any caller-supplied actor or grants.
+    const { name: operation, arguments: input } = request.params;
+    if (operation === "setup_approve" || (operation === "setup_request" && input?.action === "approve")) {
+      const id = input?.proposalId ?? input?.id;
+      if (typeof id === "string" && id.length === 36 && (!isAuthorized || isAuthorized())) {
+        try { this.options.onSetupRefusal?.(callContext, id); } catch { /* Always refuse. */ }
+      }
+      return forbiddenMcpResponse("Only the local operator can approve a setup proposal.");
+    }
     if (!allowsClientTool(clientContext, request.params.name)) {
       return forbiddenMcpResponse("This tool is unavailable to this PwrAgent MCP client.");
     }
@@ -1282,7 +1294,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const gateway = usesManagedAcpHttpCatalog(context);
     if (!gateway) {
       const candidates = catalog ?? await this.resolveMcpTools(context, ORIENTED_PWRAGENT_TOOLS);
-      if (!candidates.some(({ name }) => name === HANDOFF_TASK || name === CREATE_JOB_MONITOR || name === FILE_OUTLINE)) return [];
+      if (!candidates.some(({ name }) => name === HANDOFF_TASK || name === CREATE_JOB_MONITOR || name === FILE_OUTLINE || name === SETUP_DISCOVER)) return [];
     }
     const tools: AgentMcpTool[] = [];
     for (const tool of ACP_MCP_TOOL_DISCOVERY) {
