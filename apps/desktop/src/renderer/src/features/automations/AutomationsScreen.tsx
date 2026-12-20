@@ -50,7 +50,6 @@ import { useAutomationRuns, useAutomations } from "./useAutomations";
 import { useExpandedIds } from "./useExpandedIds";
 import { openScriptWorkbench } from "../scripts/open-script-workbench";
 import { WorkflowBrowser } from "../workflows/WorkflowBrowser";
-import { BrandLockup } from "../chrome/BrandLockup";
 
 type AutomationsScreenProps = {
   workflowTarget?: import("../workflows/workflow-navigation").WorkflowDestination;
@@ -58,7 +57,7 @@ type AutomationsScreenProps = {
   onOpenPrompts?: (section: "saved-prompts-stock" | "model-selectors") => void;
   onOpenWorkflowAgent?: (actor: NonNullable<WorkflowDesktopRequest["actor"]>) => void;
   desktopApi?: DesktopApi;
-  onClose: () => void;
+  onOpenFactory?: (prKey: string) => void;
   onOpenMessagingActivity?: (platform?: MessagingChannelKind) => void;
   onOpenMessagingSettings?: () => void;
   onRefreshNavigation?: () => Promise<void>;
@@ -157,25 +156,11 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
   };
 
   return (
-    <section className="automations-screen" aria-label="Automations">
-      <nav className="settings-nav" aria-label="Automation navigation">
-        <header className="settings-nav__masthead">
-          <BrandLockup variant="settings-nav" />
-        </header>
-        {/* Same arrow glyph as Settings' Exit row — a bare "<" read as a
-            stray character next to the real ← one screen over. */}
-        <button className="settings-nav__exit" type="button" onClick={props.onClose}>
-          <span aria-hidden="true">←</span> Exit Automations
-        </button>
-        <button
-          className="settings-nav__new"
-          type="button"
-          onClick={() => openEditor({ kind: "create" })}
-        >
-          <span aria-hidden="true" className="settings-nav__new-plus">+</span>{" "}
+    <section className="automations-main" aria-label="Automations">
+      <nav className="automation-tools" aria-label="Automation navigation">
+        <button type="button" className="settings-nav__button" onClick={() => openEditor({ kind: "create" })}>
           New Automation
         </button>
-        <p className="settings-nav__group-label">Schedules</p>
         <button
           aria-current={!workflows ? "page" : undefined}
           className={"settings-nav__button" + (!workflows ? " is-active" : "")}
@@ -193,8 +178,11 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
         {props.desktopApi?.scriptWorkbench && !readRendererFederationTarget() && <button
           type="button" className="settings-nav__button" onClick={() => openScriptWorkbench()}
         >Scripts</button>}
+        {workflows && props.workflowTarget?.prKey?.startsWith("github.com/") && props.onOpenFactory && (
+          <button type="button" className="settings-nav__button"
+            onClick={() => props.onOpenFactory?.(props.workflowTarget!.prKey!)}>Open in Factory</button>
+        )}
       </nav>
-
       <div className="automations-main">
         <header className="settings-titlebar">
           <div className="settings-titlebar__breadcrumb">
@@ -211,7 +199,7 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
                   type="button"
                   onClick={closeEditor}
                 >
-                  All Automations
+                  <span className="automation-back">← Back</span><span className="automation-crumb">All Automations</span>
                 </button>
                 <span
                   aria-hidden="true"
@@ -353,7 +341,9 @@ export function AutomationsScreen(props: AutomationsScreenProps) {
                     onSelectThread={
                       thread && props.onSelectThread
                         ? () => props.onSelectThread?.(thread)
-                        : undefined
+                        : props.desktopApi?.openThreadInMainWindow && automation.threadId
+                          ? () => void props.desktopApi?.openThreadInMainWindow?.({ backend: automation.backend, threadId: automation.threadId })
+                          : undefined
                     }
                   />
                 );

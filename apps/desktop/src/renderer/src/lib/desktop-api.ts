@@ -1799,6 +1799,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   /** Opens or raises Resources; `focus` selects one resource there. */
   openResourceCheckoutsWindow?: (focus?: ResourceCheckoutsWindowFocus) => Promise<void>;
   openResourceCheckoutThread?: (thread: ResourceThreadRef) => Promise<void>;
+  openAutomationsWindow?: (destination?: import("../../../shared/automations-window").WorkflowDestination) => Promise<void>;
+  openAutomationsLink?: (link: import("../../../shared/automations-window").AutomationsLink) => Promise<void>;
+  onAutomationsDestination?: (callback: (destination: import("../../../shared/automations-window").WorkflowDestination) => void) => () => void;
   openFactoryWindow?: () => Promise<void>;
   /**
    * Factory window: open a Settings section in the main window. `{ tracker,

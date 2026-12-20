@@ -100,7 +100,6 @@ describe("AutomationsScreen", () => {
       <AutomationsScreen
         desktopApi={desktopApi}
         threads={[thread]}
-        onClose={() => undefined}
         onSelectThread={onSelectThread}
       />,
     );
@@ -129,7 +128,6 @@ describe("AutomationsScreen", () => {
       <AutomationsScreen
         desktopApi={desktopApi}
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -193,7 +191,6 @@ describe("AutomationsScreen", () => {
       <AutomationsScreen
         desktopApi={desktopApi}
         threads={[thread, promotableThread]}
-        onClose={() => undefined}
         onRefreshNavigation={onRefreshNavigation}
       />,
     );
@@ -243,7 +240,6 @@ describe("AutomationsScreen", () => {
       <AutomationsScreen
         desktopApi={desktopApi}
         threads={[thread, ordinaryThread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -316,7 +312,6 @@ describe("AutomationsScreen", () => {
       <AutomationsScreen
         desktopApi={desktopApi}
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -343,7 +338,7 @@ describe("AutomationsScreen", () => {
 });
 
 describe("nav chrome parity with Settings", () => {
-  it("uses the same Exit row and breadcrumb glyphs Settings uses", async () => {
+  it("keeps the breadcrumb and leaves closing to native window chrome", async () => {
     render(
       <AutomationsScreen
         desktopApi={
@@ -354,17 +349,11 @@ describe("nav chrome parity with Settings", () => {
           } as unknown as DesktopApi
         }
         threads={[]}
-        onClose={() => undefined}
       />,
     );
 
-    // Settings' contract test pins "← Exit Settings"; this is the same row on
-    // the other screen and drifted to a bare "<", which read as a stray
-    // character rather than an arrow.
-    const exit = await screen.findByRole("button", { name: /Exit Automations/i });
-    expect(exit).toHaveClass("settings-nav__exit");
-    expect(exit.closest(".settings-nav")).not.toBeNull();
-    expect(exit.textContent).toBe("← Exit Automations");
+    expect(await screen.findByRole("button", { name: "New Automation" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Exit Automations/i })).toBeNull();
 
     // Settings' breadcrumb uses "›"; this one used ">".
     expect(
@@ -386,7 +375,6 @@ describe("editor stack", () => {
           } as unknown as DesktopApi
         }
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
   const titlebar = () => document.querySelector(".settings-titlebar") as HTMLElement;
@@ -496,7 +484,6 @@ describe("row runtime and actions", () => {
           } as unknown as DesktopApi
         }
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -522,7 +509,6 @@ describe("row runtime and actions", () => {
           } as unknown as DesktopApi
         }
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -555,7 +541,6 @@ describe("row runtime and actions", () => {
           } as unknown as DesktopApi
         }
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -586,8 +571,7 @@ describe("row runtime and actions", () => {
             } as unknown as DesktopApi
           }
           threads={[thread]}
-          onClose={() => undefined}
-        />
+          />
       </ThreadProviderCatalogsContext.Provider>,
     );
 
@@ -615,7 +599,6 @@ describe("row runtime and actions", () => {
       <AutomationsScreen
         desktopApi={desktopApi}
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -657,7 +640,6 @@ describe("row runtime and actions", () => {
           } as unknown as DesktopApi
         }
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -697,7 +679,6 @@ describe("row runtime and actions", () => {
           } as unknown as DesktopApi
         }
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -744,7 +725,6 @@ describe("row runtime and actions", () => {
           } as unknown as DesktopApi
         }
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
 
@@ -797,7 +777,6 @@ describe("run vs replay actions", () => {
           listAutomationRuns: vi.fn(async () => ({ runs: [] })),
         } as unknown as DesktopApi}
         threads={[]}
-        onClose={() => undefined}
       />,
     );
 
@@ -867,7 +846,6 @@ describe("run vs replay actions", () => {
           })),
         } as unknown as DesktopApi}
         threads={[]}
-        onClose={() => undefined}
       />,
     );
 
@@ -900,7 +878,6 @@ describe("run vs replay actions", () => {
           })),
         } as unknown as DesktopApi}
         threads={[]}
-        onClose={() => undefined}
       />,
     );
 
@@ -963,7 +940,6 @@ describe("replay across watched conversations", () => {
       <AutomationsScreen
         desktopApi={desktopApi as unknown as DesktopApi}
         threads={[thread]}
-        onClose={() => undefined}
       />,
     );
     return desktopApi;

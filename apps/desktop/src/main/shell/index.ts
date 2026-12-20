@@ -76,6 +76,7 @@ import {
 import { showAppLogWindow } from "./app-log-window";
 import { showChangelogWindow } from "./changelog-window";
 import { showUsageActivityWindow } from "./usage-activity-window";
+import { showAutomationsWindow } from "./automations-window";
 import { showFactoryWindow } from "./factory-window";
 import { showResourcesWindow } from "./resources-window";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
@@ -1088,7 +1089,7 @@ function installApplicationMenu(options?: {
         window.focus();
       },
       openAutomations: () => {
-        requestOpenMainView("automations");
+        showAutomationsWindow({ sourceWindow: BrowserWindow.getFocusedWindow() });
       },
       openDocumentation: async () => {
         await openExternal(PWRAGENT_DOCUMENTATION_URL);

@@ -25,6 +25,9 @@ import type {
   SearchMessagingSendersResponse,
 } from "@pwragent/shared/contracts/messaging";
 import {
+  AUTOMATIONS_OPEN_CHANNEL,
+  AUTOMATIONS_READY_CHANNEL,
+  AUTOMATIONS_LINK_CHANNEL,
   AUTOMATIONS_CREATE_CHANNEL,
   AUTOMATIONS_DELETE_CHANNEL,
   AUTOMATIONS_DRAFT_PROMPT_CHANNEL,
@@ -52,7 +55,44 @@ import { createScratchProjectDirectory } from "../../app-server/scratch-projects
 import { showAutomationRunWindow } from "../automation-run-window";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
 
+import { automationsWindowReady, showAutomationsWindow } from "../automations-window";
+import { isLocalAutomationsWindowWebContents, isFactoryWindowWebContents, isLocalMainWindowWebContents } from "../window-channels";
+import { requestOpenSettings } from "../window-open-settings";
+import { sendFactoryUiCommand } from "../factory-command-bus";
+import { factoryWindowWebContents, showFactoryWindow } from "../factory-window";
+import type { AutomationsLink, WorkflowDestination } from "../../../shared/automations-window";
+
+function removeWindowHandlers() {
+  ipcMain.removeHandler(AUTOMATIONS_OPEN_CHANNEL);
+  ipcMain.removeHandler(AUTOMATIONS_READY_CHANNEL);
+  ipcMain.removeHandler(AUTOMATIONS_LINK_CHANNEL);
+}
+
 export function registerAutomationIpcHandlers(): void {
+  removeWindowHandlers();
+  ipcMain.handle(AUTOMATIONS_OPEN_CHANNEL, (event, destination?: WorkflowDestination) => {
+    if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame
+      || !(isLocalMainWindowWebContents(event.sender) || isFactoryWindowWebContents(event.sender))) {
+      throw new Error("Open Automations on the owning instance.");
+    }
+    showAutomationsWindow({ sourceWindow: BrowserWindow.fromWebContents(event.sender) }, destination);
+  });
+  ipcMain.handle(AUTOMATIONS_READY_CHANNEL, event => automationsWindowReady(event.sender));
+  ipcMain.handle(AUTOMATIONS_LINK_CHANNEL, async (event, link: AutomationsLink) => {
+    if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame
+      || !isLocalAutomationsWindowWebContents(event.sender)) throw new Error("Open this link from Automations.");
+    if (link === "messaging") return requestOpenSettings("messaging");
+    if (link === "saved-prompts-stock" || link === "model-selectors") return requestOpenSettings("saved-prompts", link);
+    const match = /^github\.com\/([^/#]+\/[^/#]+)#([1-9]\d*)$/i.exec(link.prKey);
+    if (!match) throw new Error("This pull request cannot be opened in Factory.");
+    const sourceWindow = BrowserWindow.fromWebContents(event.sender);
+    const openWindow = () => showFactoryWindow({ sourceWindow });
+    if (factoryWindowWebContents()) openWindow();
+    const result = await sendFactoryUiCommand({
+      kind: "focus_item", args: { repository: match[1], prNumber: Number(match[2]) },
+    }, { openWindow });
+    if (!result?.ok) throw new Error(result?.error.message ?? "Factory did not open.");
+  });
   ipcMain.removeHandler(AUTOMATIONS_LIST_CHANNEL);
   ipcMain.handle(
     AUTOMATIONS_LIST_CHANNEL,
@@ -234,6 +274,7 @@ export function registerAutomationIpcHandlers(): void {
 }
 
 export function disposeAutomationIpcHandlers(): void {
+  removeWindowHandlers();
   ipcMain.removeHandler(AUTOMATIONS_LIST_CHANNEL);
   ipcMain.removeHandler(AUTOMATIONS_LOAD_ISSUES_CHANNEL);
   ipcMain.removeHandler(AUTOMATIONS_CREATE_CHANNEL);

@@ -416,6 +416,14 @@ export function AutomationRunHistoryItem(props: {
           <span className="automation-run-history__time">{usageLine}</span>
         ) : null}
         <span className="automation-run-history__actions">
+          {props.run.backend && props.run.backendThreadId && props.desktopApi?.openThreadInMainWindow && (
+            <button className="context-list__action" type="button" onClick={() => {
+              const { backend, backendThreadId, backendTurnId } = props.run;
+              if (backend && backendThreadId) void props.desktopApi?.openThreadInMainWindow?.({
+                backend, threadId: backendThreadId, turnId: backendTurnId,
+              });
+            }}>Open thread</button>
+          )}
           {props.desktopApi?.openAutomationRunWindow ? (
             <button
               className="context-list__action"

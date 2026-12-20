@@ -1205,7 +1205,7 @@ import {
   AUTOMATIONS_DELETE_CHANNEL,
   AUTOMATIONS_DRAFT_PROMPT_CHANNEL,
   AUTOMATIONS_GET_RUN_ARTIFACT_CHANNEL,
-  AUTOMATIONS_LIST_CHANNEL,
+  AUTOMATIONS_LIST_CHANNEL, AUTOMATIONS_OPEN_CHANNEL, AUTOMATIONS_READY_CHANNEL, AUTOMATIONS_LINK_CHANNEL,
   AUTOMATIONS_LIST_RUNS_CHANNEL,
   AUTOMATIONS_LOAD_ISSUES_CHANNEL,
   AUTOMATIONS_SCHEDULING_STATUS_EVENT_CHANNEL,
@@ -3330,6 +3330,17 @@ const desktopApi = Object.freeze({
     request: import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostRequest,
   ): Promise<import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostResponse> =>
     ipcRenderer.invoke(FACTORY_SET_REFINERY_HOST_CHANNEL, request),
+  openAutomationsWindow: (destination?: import("../shared/automations-window").WorkflowDestination): Promise<void> =>
+    ipcRenderer.invoke(AUTOMATIONS_OPEN_CHANNEL, destination),
+  openAutomationsLink: (link: import("../shared/automations-window").AutomationsLink): Promise<void> =>
+    ipcRenderer.invoke(AUTOMATIONS_LINK_CHANNEL, link),
+  onAutomationsDestination: (callback: (destination: import("../shared/automations-window").WorkflowDestination) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, destination: import("../shared/automations-window").WorkflowDestination) =>
+      callback(destination);
+    ipcRenderer.on(AUTOMATIONS_OPEN_CHANNEL, listener);
+    void ipcRenderer.invoke(AUTOMATIONS_READY_CHANNEL);
+    return () => { ipcRenderer.removeListener(AUTOMATIONS_OPEN_CHANNEL, listener); };
+  },
   openFactoryWindow: (): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL),
   openFactorySettings: (
     request: import("@pwragent/shared/factory-settings-return").FactoryOpenSettingsRequest,

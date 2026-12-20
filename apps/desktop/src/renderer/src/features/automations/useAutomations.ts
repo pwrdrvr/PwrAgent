@@ -183,7 +183,7 @@ export function useAutomations(
 
 export function useAutomationRuns(
   desktopApi: DesktopApi | undefined,
-  automationId: string | undefined,
+  automationId: string | null | undefined,
 ): {
   error?: string;
   loading: boolean;
@@ -195,7 +195,7 @@ export function useAutomationRuns(
   const [error, setError] = useState<string>();
 
   const refresh = useCallback(async () => {
-    if (!automationId || !desktopApi?.listAutomationRuns) {
+    if (automationId === undefined || !desktopApi?.listAutomationRuns) {
       setRuns([]);
       setLoading(false);
       return;
@@ -205,7 +205,7 @@ export function useAutomationRuns(
     setError(undefined);
     try {
       const response = await desktopApi.listAutomationRuns({
-        automationId,
+        automationId: automationId ?? undefined,
         limit: 20,
       });
       setRuns(response.runs);
@@ -221,7 +221,7 @@ export function useAutomationRuns(
   }, [refresh]);
 
   useEffect(() => {
-    if (!automationId || !desktopApi?.onAgentEvent) {
+    if (automationId === undefined || !desktopApi?.onAgentEvent) {
       return;
     }
 
@@ -234,7 +234,7 @@ export function useAutomationRuns(
       }
 
       const params = event.notification.params as Record<string, unknown> | undefined;
-      if (params?.automationId === automationId) {
+      if (automationId === null || params?.automationId === automationId) {
         void refresh();
       }
     });

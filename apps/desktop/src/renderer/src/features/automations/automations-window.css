@@ -1,0 +1,76 @@
+.automations-window {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: var(--surface-main);
+  color: var(--text-primary);
+}
+
+.automations-layout {
+  display: grid;
+  grid-template-columns: 188px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+}
+
+.automations-layout .settings-nav {
+  padding-top: 8px;
+}
+
+.automations-panels,
+.automations-panels > div:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  flex: 1;
+}
+
+.automations-panels > div > .automations-main {
+  flex: 1;
+}
+
+.automation-tools {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 8px;
+}
+
+.automation-tools .settings-nav__button {
+  width: auto;
+}
+
+.automation-back {
+  display: none;
+}
+
+@media (width < 720px) {
+  .automations-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .automations-layout .settings-nav {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .automations-layout .settings-nav__button {
+    width: auto;
+  }
+
+  .automations-window .automations-table__header,
+  .automation-crumb {
+    display: none;
+  }
+
+  .automation-back {
+    display: inline;
+  }
+
+  .automations-window .automations-table__row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
