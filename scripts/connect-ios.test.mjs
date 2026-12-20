@@ -39,7 +39,7 @@ const computerId = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0")
 const ownerId = computerId(1), officeId = computerId(2);
 const phoneKey = "A".repeat(43);
 
-async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
+async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
@@ -85,7 +85,8 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       grantReduced(scopes, offline);
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
-    return active = { navigation, offers, openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
+    return active = { navigation, offers, dashboard: !!followDashboard, followDashboard, closeDashboard() {},
+      openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
       const exact = method === "collection.read" && args.get(2).get(1) === "exact";
       const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
       calls.push([_host.id, method, target.get(1), target.get(2)]);
@@ -915,6 +916,314 @@ it("reconciles one disconnected owner without refreshing its live sibling", asyn
   expect(calls.map(([id]) => id)).toEqual([ownerId, officeId, officeId]);
   await tick(60000);
   expect(calls).toHaveLength(3);
+});
+
+it("isolates remote summaries and resumes only the applied dashboard membership", async () => {
+  const meta = tuple([tuple("local", "included"), tuple("remote", "catching-up")], 90, "local", "Studio");
+  const row = (owner, title, time) => tuple(owner, tuple("same", undefined, undefined, title, undefined, 1, undefined, time)
+    .set(17, "codex").set(18, "recent").set(19, false));
+  const rows = [row("remote", "Remote task", 2), row("local", "Local task", 1)];
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const page = vi.fn(() => tuple(3, new Uint8Array(32), tuple(9, 0), undefined, undefined, rows).set(10, meta));
+  const { main, calls, opened, tick, disconnect, downgrade } = await phone({ page, followDashboard: follow });
+  expect(follow).toHaveBeenCalledOnce();
+  expect(calls[0][3]).toEqual(tuple("gateway", "summary"));
+  const [remote, local] = main.querySelectorAll(".thread");
+  expect(remote.textContent).toContain("Remote task");
+  expect(local.textContent).toContain("Local task");
+  remote.click();
+  await tick();
+  expect(calls).toHaveLength(1);
+  const order = ["local", "remote"].map(owner => tuple(owner, "codex", "same"));
+  const change = tuple(new Uint8Array(32).fill(1), order, [row("local", "Renamed", 3)], meta);
+  follow.mock.calls[0][1].batch(tuple(1, 0, 1, [change], undefined, 9));
+  expect(main.querySelector(".thread").textContent).toContain("Renamed");
+  expect(main.querySelectorAll(".thread")[1]).toBe(remote);
+  disconnect(ownerId);
+  await tick(3100);
+  expect(opened).toEqual([ownerId, ownerId]);
+  expect(follow.mock.calls[1][0]).toEqual(tuple(9n, 1n));
+  expect(page).toHaveBeenCalledOnce();
+  downgrade(1);
+  expect(main.querySelectorAll(".thread")).toHaveLength(0);
+});
+
+it("rechecks a window whose grace ended while waiting for the resume ACK", async () => {
+  const metadata = tuple([tuple("local", "included")], 90, "local");
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const page = vi.fn(() => {
+    const summary = tuple("a", undefined, undefined, "Load " + page.mock.calls.length, undefined, 1, undefined, 1)
+      .set(17, "codex").set(18, "recent").set(19, false);
+    return tuple(3, new Uint8Array(32), tuple(3, 0), undefined, undefined, [tuple("local", summary)]).set(10, metadata);
+  });
+  const { main, tick } = await phone({ page, followDashboard: follow });
+  expect(main.textContent).toContain("Load 1");
+  follow.mockImplementationOnce(() => {});
+  visibility(true);
+  await tick(89000);
+  visibility(false);
+  await tick(1100);
+  expect(main.querySelector(".thread")).toBeNull();
+  follow.mock.calls[1][1].ready();
+  await tick();
+  expect(page).toHaveBeenCalledTimes(2);
+  expect(main.textContent).toContain("Load 2");
+});
+
+it("stages a replay until its target and drops a late page superseded by an update", async () => {
+  const meta = tuple([tuple("local", "included")], 90, "local");
+  const row = (id, time) => tuple("local", tuple(id, undefined, undefined, id, undefined, 1, undefined, time)
+    .set(17, "codex").set(18, "recent").set(19, false));
+  const batch = (seq, name) => tuple(1, seq - 1, seq, [tuple(new Uint8Array(32).fill(seq),
+    [tuple("local", "codex", name)], [row(name, seq)], meta, Uint8Array.of(1))], undefined, 9);
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const late = Promise.withResolvers();
+  const page = vi.fn((_, cursor) => cursor ? late.promise : tuple(3, new Uint8Array(32), tuple(9, 0),
+    undefined, undefined, [row("Original", 1)], Uint8Array.of(1)).set(10, meta));
+  const { main, tick, disconnect } = await phone({ page, followDashboard: follow });
+  follow.mockImplementationOnce(() => {});
+  disconnect(ownerId);
+  await tick(3100);
+  const feed = follow.mock.calls[1][1];
+  feed.batch(batch(1, "Intermediate"));
+  expect(main.textContent).toContain("Original");
+  feed.batch(batch(2, "Latest"));
+  feed.ready();
+  expect(main.textContent).toContain("Latest");
+  Array.from(main.querySelectorAll("button")).find(b => b.textContent.includes("More threads")).click();
+  await tick();
+  expect(page).toHaveBeenCalledTimes(2);
+  feed.batch(batch(3, "Newest"));
+  late.resolve(tuple(3, new Uint8Array(32).fill(2), tuple(9, 2), undefined, undefined, [row("Stale", 1)]).set(10, meta));
+  await tick();
+  expect(main.textContent).toContain("Newest");
+  expect(main.textContent).not.toContain("Stale");
+});
+
+function dashboardFixture() {
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const meta = tuple([tuple("local", "included"), tuple("remote", "included")], 90, "local");
+  const row = (id, title, time, owner = "local") => tuple(owner, tuple(id, undefined, undefined, title, undefined, 1, undefined, time)
+    .set(17, "codex").set(18, "recent").set(19, false));
+  const revision = seq => new Uint8Array(32).fill(seq);
+  const next = Uint8Array.of(1);
+  const snapshot = (seq, rows, more = false) => tuple(3, revision(seq), tuple(9, seq),
+    undefined, undefined, rows, more ? next : undefined).set(10, meta);
+  function change(seq, rows, more = false) {
+    const order = rows.map(item => tuple(item.get(1), "codex", item.get(2).get(1)));
+    const update = tuple(revision(seq), order, rows, meta, more ? next : undefined);
+    follow.mock.calls.at(-1)[1].batch(tuple(1, seq - 1, seq, [update], undefined, 9));
+  }
+  const more = () => Array.from(document.querySelectorAll("#main button")).find(b => b.textContent.includes("More threads")).click();
+  return { follow, row, snapshot, change, more };
+}
+
+it.each([true, false])("purges a refused view before rechecking gateway access once (allowed=%s)", async allowed => {
+  const { follow, row, snapshot } = dashboardFixture();
+  const replacement = Promise.withResolvers();
+  const page = vi.fn(() => replacement.promise).mockReturnValueOnce(snapshot(0, [row("a", "Remote", 1, "remote")]));
+  const { main, tick, opened } = await phone({ page, followDashboard: follow });
+  const refusal = new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+  expect(main.textContent).toContain("Remote");
+  follow.mock.calls[0][1].reset(refusal);
+  expect(main.querySelector(".thread")).toBeNull();
+  await tick();
+  expect(page).toHaveBeenCalledTimes(2);
+  if (allowed) replacement.resolve(snapshot(1, [row("b", "Local", 1)]).set(10, tuple([tuple("local", "included")], 90, "local")));
+  else replacement.reject(refusal);
+  await tick(31000);
+  expect(opened).toEqual([ownerId]);
+  expect(page).toHaveBeenCalledTimes(2);
+  expect(main.textContent.includes("Local")).toBe(allowed);
+  expect(main.textContent).not.toContain("Remote");
+  expect(follow).toHaveBeenCalledTimes(allowed ? 2 : 1);
+});
+
+it.each([true, false])("purges once if contributor loss races a page denial (reset first=%s)", async resetFirst => {
+  const { follow, row, snapshot, more } = dashboardFixture();
+  const late = Promise.withResolvers();
+  const page = vi.fn(() => snapshot(1, [row("b", "Replacement", 1)]))
+    .mockReturnValueOnce(snapshot(0, [row("a", "Old", 2, "remote")], true))
+    .mockReturnValueOnce(late.promise);
+  const { main, tick } = await phone({ page, followDashboard: follow });
+  const feed = follow.mock.calls[0][1];
+  more();
+  await tick();
+  const refusal = new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+  if (resetFirst) feed.reset(refusal);
+  expect(page).toHaveBeenCalledTimes(2);
+  late.reject(refusal);
+  await tick();
+  if (!resetFirst) feed.reset(refusal);
+  await tick();
+  expect(page).toHaveBeenCalledTimes(3);
+  expect(main.textContent).toContain("Replacement");
+  expect(main.textContent).not.toContain("Old");
+});
+
+it.each(["update", "resume", "expiry", "failure"])("keeps a complete applied range while repairing after %s", async cause => {
+  const { follow, row, snapshot, change, more } = dashboardFixture();
+  const old = row("a", "Original", 3), fresh = row("a", "Updated", 4), tail = row("b", "Anchor", 1);
+  const pending = Promise.withResolvers();
+  let repair = false;
+  const page = vi.fn((_, cursor) => cursor ? (repair ? pending.promise : snapshot(0, [tail]))
+    : repair ? snapshot(1, [fresh], true) : snapshot(0, [old], true));
+  const { main, tick, disconnect } = await phone({ page, followDashboard: follow });
+  more();
+  await tick();
+  repair = true;
+  if (cause === "resume") {
+    follow.mockImplementationOnce(() => {});
+    disconnect(ownerId);
+    await tick(3100);
+  }
+  const anchor = main.querySelectorAll(".thread")[1];
+  expect(anchor.textContent).toContain("Anchor");
+  if (cause === "expiry") follow.mock.calls[0][1].reset(new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED));
+  else change(1, [fresh], true);
+  if (cause === "resume") follow.mock.calls[1][1].ready();
+  await tick();
+  expect(main.querySelectorAll(".thread")[1]).toBe(anchor);
+  expect(main.textContent).toContain("Original");
+  if (cause === "failure") pending.reject(new Error("offline"));
+  else pending.resolve(snapshot(1, [tail]));
+  await tick();
+  expect(main.querySelectorAll(".thread")[1]).toBe(anchor);
+  expect(main.textContent).toContain(cause === "failure" ? "Original" : "Updated");
+  if (cause === "failure") {
+    await tick(3100);
+    expect(follow.mock.calls.at(-1)[0]).toEqual(tuple(9n, 0n));
+  }
+});
+
+it("keeps an open review on a later page mounted during a stalled repair", async () => {
+  const { follow, row, snapshot, change, more } = dashboardFixture();
+  const review = tuple("github.com", "org", "repo", 7, "Review on page two", "passing", "open");
+  const tail = row("0", "Tail", 1);
+  tail.get(2).set(21, [review]);
+  const pending = Promise.withResolvers();
+  let repair = false;
+  const { main, tick } = await phone({ followDashboard: follow, navigation: 4, reviews: [review],
+    page(result, cursor, _, key) {
+      if (key) return result.set(10, tuple(100));
+      if (cursor) return repair ? pending.promise : snapshot(0, [tail]);
+      return snapshot(0, [row("a", "Original", 2)], true);
+    } });
+  more();
+  await tick();
+  document.querySelector("#tabs button:nth-child(3)").click();
+  main.querySelector(".review").click();
+  await tick();
+  const detail = main.querySelector("h1");
+  expect(detail.textContent).toContain("Review on page two");
+  repair = true;
+  change(1, [row("a", "Updated", 3)], true);
+  await tick();
+  expect(main.querySelector("h1")).toBe(detail);
+  pending.resolve(snapshot(1, [tail]));
+  await tick();
+  expect(main.querySelector("h1")).toBe(detail);
+});
+
+it("keeps a verified review across unrelated revisions until the local baseline changes", async () => {
+  const { follow, row, snapshot, change } = dashboardFixture();
+  const pr = tuple("github.com", "org", "repo", 7, "Repair", "passing", "open");
+  const local = row("0", "Local", 3);
+  local.get(2).set(21, [pr]);
+  const { main, tick } = await phone({ navigation: 4, followDashboard: follow, page(result, _, id, review) {
+    if (!review) return snapshot(0, [local]);
+    result.get(6)[0].set(21, [new Map(pr).set(7, "merged")]);
+    return result.set(10, tuple(100));
+  } });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  main.querySelector(".review").click();
+  await tick();
+  document.getElementById("back").click();
+  expect(main.textContent).toContain("merged");
+  const remote = row("0", "Remote", 1, "remote");
+  remote.get(2).set(21, [new Map(pr).set(6, "failing")]);
+  change(1, [local, remote]);
+  expect(main.textContent).toContain("merged");
+  document.getElementById("refresh").click();
+  await tick();
+  expect(main.textContent).toContain("merged");
+  const newer = row("0", "Local", 4);
+  newer.get(2).set(21, [new Map(pr).set(6, "failing")]);
+  change(1, [newer]);
+  expect(main.textContent).not.toContain("merged");
+  expect(main.textContent).toContain("Last check unknown");
+});
+
+it("coalesces manual refreshes behind a pending continuation and restores the resulting depth", async () => {
+  const { follow, row, snapshot, more } = dashboardFixture();
+  const pending = Promise.withResolvers();
+  const log = [];
+  let active = 0, peak = 0;
+  const { main, tick } = await phone({ followDashboard: follow, async page(_, cursor) {
+    log.push(cursor);
+    peak = Math.max(peak, ++active);
+    if (log.length === 2) await pending.promise;
+    active--;
+    return cursor ? snapshot(0, [row("b", "Tail", 1)]) : snapshot(0, [row("a", "Head", 2)], true);
+  } });
+  more();
+  for (let i = 0; i < 5; i++) document.getElementById("refresh").click();
+  await tick();
+  expect(log).toEqual([0, 1]);
+  pending.resolve();
+  await tick();
+  expect(log).toEqual([0, 1, 0, 1]);
+  expect(peak).toBe(1);
+  expect(main.textContent).toContain("Tail");
+});
+
+it("bounds repair when a continuation keeps expiring after the replacement head", async () => {
+  const meta = tuple([tuple("local", "included")], 90, "local");
+  const head = tuple("local", tuple("first", undefined, undefined, "First", undefined, 1, undefined, 2)
+    .set(17, "codex").set(18, "recent").set(19, false));
+  const tail = tuple("local", tuple("next", undefined, undefined, "Next", undefined, 1, undefined, 1)
+    .set(17, "codex").set(18, "recent").set(19, false));
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  let expired = 0, initial = true;
+  const page = vi.fn((_, cursor) => {
+    if (cursor && !initial) {
+      // Cap the counterexample itself even if recovery recurses.
+      if (++expired > 2) throw new Error("Unbounded repair");
+      throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+    }
+    return tuple(3, new Uint8Array(32), tuple(3, 0), undefined, undefined, cursor ? [tail] : [head],
+      cursor ? undefined : Uint8Array.of(1)).set(10, meta);
+  });
+  const { main, tick } = await phone({ page, followDashboard: follow });
+  Array.from(main.querySelectorAll("button")).find(b => b.textContent.includes("More threads")).click();
+  await tick();
+  expect(main.textContent).toContain("Next");
+  initial = false;
+  follow.mock.calls[0][1].reset(new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED));
+  await tick();
+  expect(expired).toBe(1);
+  expect(page).toHaveBeenCalledTimes(4);
+});
+
+it("ignores a detached dashboard callback and purges late refusals on the current feed", async () => {
+  const metadata = tuple([tuple("local", "included")], 90, "local");
+  const summary = tuple("a", undefined, undefined, "First", undefined, 1, undefined, 1)
+    .set(17, "codex").set(18, "recent").set(19, false);
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const page = vi.fn(() => tuple(3, new Uint8Array(32), tuple(3, 0), undefined, undefined,
+    [tuple("local", summary)]).set(10, metadata));
+  const { main, tick } = await phone({ page, followDashboard: follow });
+  expect(follow).toHaveBeenCalledOnce();
+  visibility(true);
+  visibility(false);
+  await tick();
+  expect(follow).toHaveBeenCalledTimes(2);
+  expect(page).toHaveBeenCalledOnce();
+  const reset = new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+  follow.mock.calls[0][1].reset(reset);
+  expect(main.textContent).toContain("First");
+  follow.mock.calls[1][1].reset(reset);
+  expect(main.querySelectorAll(".thread")).toHaveLength(0);
 });
 
 it("clears the owner's dashboard rows immediately on loss of read access", async () => {

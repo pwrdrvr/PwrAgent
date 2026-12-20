@@ -439,7 +439,7 @@ class ManagedConnect {
       const lifetime = AbortSignal.any([signal, ingress.signal]);
       const allowed = () => !lifetime.aborted && active() && target.active() && attached();
       const attached = target.gateway.attachPhone(target.hostname, {
-        ...options, signal: lifetime, connected: bridge?.phone,
+        ...options, signal: lifetime, connected: bridge?.phone, dashboard: true,
         local: {
           ...options.local!,
           pins: () => allowed() ? this.pins : [],
