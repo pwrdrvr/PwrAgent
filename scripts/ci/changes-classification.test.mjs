@@ -114,6 +114,7 @@ const paths = [
   { path: "apps/ios/Web/style.css", product: false, ios: true },
   { path: "scripts/connect-iphone.test.ts", product: false, ios: true },
   { path: "scripts/connect-ios.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios.property.test.mjs", product: false, ios: true },
   { path: "apps/ios/README.md", product: false },
   { path: "apps/ios/package.json", product: true, ios: true },
   { path: "apps/ios-other/AppIcon.png", product: true },

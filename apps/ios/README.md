@@ -85,9 +85,8 @@ forget the old entry and pair again.
 
 Threads opens with all loaded work by recent activity. Each current owner
 sorts its own inventory before paging. Older owners may return Attention
-rows first. A page contains up to 50 rows. Scrolling near the end of All
-loads the next available pages, with up to four automatic reads at once.
-More threads remains available for manual paging and assistive input.
+rows first. A page contains up to 50 rows. Scrolling near the end loads the next available pages, including while
+filtering or searching, with up to four automatic reads at once.
 
 Attention is a separate lens. The owner supplies membership, request kind,
 unread and pinned flags, and a bounded summary of up to eight attached
@@ -95,8 +94,16 @@ reviews per thread. Filters and Reviews cover loaded pages only. Star a
 thread to include it in the phone’s Watched filter. Switching tabs, opening
 a thread or returning from the background keeps list positions and filters
 in memory. The thread key includes the pinned computer, backend and thread
-ID. The current private path reads each paired owner's own inventory.
-It never follows a desktop's federated copy.
+ID. With one directly paired computer on CONNECT v3, the phone requests
+one recent dashboard from that gateway. Each authorized owner contributes
+its own summaries over an authenticated link. The gateway can read the
+summaries. A partial response is marked as catching up. Remote rows include
+the federation instance ID and remain summary-only. They cannot open the
+gateway’s similarly named threads, reviews, drafts or reply routes.
+
+Phones with multiple saved pairings, private circuits or older gateways
+continue to read each paired owner's inventory directly. Neither path
+uses the desktop's cached copies of federated rows.
 
 Opening a review on a NAVIGATION v4 owner checks just that attached PR or
 MR using the owner's forge read policy and shared request budget. The list
@@ -112,19 +119,18 @@ a refresh before sending when the owner reports changes. Updates arrive at
 turn and item boundaries, without token streaming or background push. Paged
 replay returns message text. It omits terminal access, tools, attachments,
 workspace transfers, new threads, steering, approvals and remote routing.
-A phone can save 32 computers. The dashboard starts up to four initial
+A phone can save 32 computers. Private inventories start up to four initial
 connections at once. Each owner allows up to 16 devices. Opening a thread
-closes dashboard sessions and subscribes to just the selected computer.
-The list stays in memory during a brief interruption. Closing a session
-drops its authority immediately. Retained rows expire after 90 seconds
-unless a fresh authorized read replaces them. A refusal, identity mismatch
-or loss of read permission removes affected rows immediately. A transport
-close alone can also mean revocation, so the phone treats retained rows
-as stale and requires a live authorized session to open or send.
-Try again retries a failed page. For an expired page or new activity, refresh
-the affected computer to reload the browsed range. The phone replaces those
-pages together only after they all load. The header refreshes all lists
-in place and retries lost connections.
+pushes over the mounted dashboard while dashboard subscriptions stay live
+underneath. Backgrounding the app closes sessions. Closing a session drops
+its authority immediately. Retained rows expire after 90 seconds unless
+revalidated by a fresh read or an authorized resume. A refusal, identity
+mismatch or loss of read permission removes affected rows immediately. A
+transport close alone can also mean revocation, so the phone treats retained
+rows as stale and requires a live authorized session to open or send. Failed
+pages retry automatically with backoff. For an expired page or new activity,
+refresh the affected computer to reload the browsed range. The phone replaces
+those pages together only after they all load.
 
 An approved sender can submit one pending text reply per computer, up to
 16 KiB. The phone stores an ID and pending reply in the device Keychain before
@@ -194,7 +200,13 @@ against the saved identities and its expiration time.
   The viewer follows that cursor with `events.subscribe` or `thread.subscribe`.
   The owner has changed-key notifications, so it sends `SUB_RESET` when
   a view changes and the phone refreshes the bounded snapshot. A paged
-  dashboard keeps its current rows until the operator chooses to refresh.
+  private inventory keeps its current rows until the operator chooses to refresh.
+* On a verified direct connection with CONNECT v3 the phone follows the
+  gateway dashboard from the last applied epoch and sequence. It stages
+  replay up to the acknowledged target before replacing the visible head.
+  A new head invalidates old continuations and the phone repairs the range
+  it had loaded. An expired cursor starts a fresh read. A refusal purges
+  the projection. The phone never replays a send during this process.
 * Grant 3 allows reading. With grant 7 the phone can also issue
   `command.dispatch` and `command.receipt` for a text-only `turn.start` on
   an authorized local thread. The owner checks the command hash and binds

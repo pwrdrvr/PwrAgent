@@ -1,3 +1,4 @@
+import { applyActionCapabilityLimits } from "@pwragent/messaging-interface";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -200,6 +201,7 @@ export interface MessagingTodoWorkflowContext {
     | "resolveThreadTodo"
     | "runThreadTodoAction"
     | "setThreadTodoAccess"
+    | "setThreadTodoItemChecked"
   >;
   readonly capabilityProfile: MessagingCapabilityProfile;
   readonly now: () => number;
@@ -521,6 +523,10 @@ export class MessagingTodoWorkflow {
       await this.handleNavigationAction(binding, event, "refresh");
       return;
     }
+    if (actionId === "todo:blockers" || actionId === "todo:item:complete") {
+      await this.handleBlockerCallback(binding, event, actionId === "todo:item:complete");
+      return;
+    }
     if (actionId === "todo:prev") {
       await this.handleNavigationAction(binding, event, "prev");
       return;
@@ -724,6 +730,108 @@ export class MessagingTodoWorkflow {
         automatic: false,
       });
     });
+  }
+
+  private async handleBlockerCallback(
+    binding: MessagingBindingRecord,
+    event: MessagingInboundCallbackEvent,
+    complete: boolean,
+  ): Promise<void> {
+    const todoId = readStringValue(event.value, "todoId");
+    if (todoId && ["starting", "unknown"].includes(this.getLaunchRecord(binding.id, todoId)?.status ?? "")) {
+      await this.returnFromBlockerView(binding, event);
+      return;
+    }
+    const { todos } = await this.listOpenTodosForBinding(binding);
+    // The owner read may outlive an unbind or conversation rebind.
+    if (await this.isBindingRevoked(binding.id)) {
+      this.clearRevokedBindingState(binding.id);
+      return;
+    }
+    const target = resolveTodoCallbackTarget(todos, todoId);
+    if (target.stale) {
+      await this.deliverStaleTodoNotice(binding, event);
+      await this.returnFromBlockerView(binding, event);
+      return;
+    }
+    const { todo } = target;
+    const blocking = threadTodoBlockingItems(todo);
+    const itemId = readStringValue(event.value, "itemId");
+    const item = blocking.find((entry) => entry.id === itemId) ?? blocking[0];
+    if (complete) {
+      // Acknowledge exactly the requirement shown, never a replacement or an
+      // automatically selected next blocker. Starting remains a separate action.
+      if (!item || item.id !== itemId || !item.prerequisite
+        || todo.action?.type !== "start_thread"
+        || readStringValue(event.value, "seenText") !== item.text
+        || readStringValue(event.value, "seenUpdatedAt") !== String(todo.updatedAt)) {
+        await this.deliverStaleTodoNotice(binding, event);
+      } else if (!this.context.backend.setThreadTodoItemChecked) {
+        await this.deliverTodoActionError(binding, event, "Complete this prerequisite in the desktop To-dos panel, then Refresh.");
+      } else {
+        const federationTarget = federationTargetForBinding(binding);
+        try {
+          await this.context.backend.setThreadTodoItemChecked({
+            id: todo.id, itemId: item.id, checked: true,
+            prerequisiteAcknowledgement: { text: item.text, updatedAt: todo.updatedAt },
+            ...(federationTarget?.scope === "remote" ? { federationTarget } : {}),
+          });
+          this.recordTodoAudit({ binding, event, todo, action: "todo:item:complete",
+            summary: `Acknowledged completed prerequisite for to-do: ${todo.title}` });
+        } catch (error) {
+          await this.deliverTodoActionError(binding, event, error instanceof Error ? error.message : String(error));
+        }
+      }
+      await this.returnFromBlockerView(binding, event);
+      return;
+    }
+    if (!item) {
+      await this.returnFromBlockerView(binding, event);
+      return;
+    }
+    const eligible = todo.action?.type === "start_thread" && item.prerequisite
+      && Boolean(this.context.backend.setThreadTodoItemChecked);
+    const next = blocking[(blocking.indexOf(item) + 1) % blocking.length]!;
+    const canEditInPlace = this.context.capabilityProfile.text.supportsMessageEdit !== false;
+    await this.deliverSubmodeLocked(binding, event, todo.id, "blockers", (current) => ({
+      id: this.context.host().newIntentId("todo-blocker"), kind: "status",
+      bindingId: current.id, createdAt: this.context.now(), status: "idle",
+      text: [
+        `Blocker ${blocking.indexOf(item) + 1} of ${blocking.length}: ${todo.title}`,
+        item.text,
+        eligible
+          ? "Complete this requirement first. Acknowledge only after you have completed it. This does not start the thread."
+          : "Complete this requirement in the desktop To-dos panel, then Refresh.",
+      ].join("\n\n"),
+      delivery: canEditInPlace
+        ? { mode: current.todoSurface ? "update" : "present", fallback: "present_new", replaceMarkup: true }
+        : { mode: "present", fallback: "present_new" },
+      targetSurface: canEditInPlace ? current.todoSurface : undefined,
+      actions: applyActionCapabilityLimits([
+        ...(eligible ? [{ id: "todo:item:complete", label: "I completed this prerequisite",
+          style: "primary" as const, priority: 1,
+          value: { todoId: todo.id, itemId: item.id, seenText: item.text, seenUpdatedAt: String(todo.updatedAt) } }] : []),
+        ...(blocking.length > 1 ? [{ id: "todo:blockers", label: "Next blocker",
+          priority: 2, value: { todoId: todo.id, itemId: next.id } }] : []),
+        { id: "todo:refresh", label: "Back / Refresh", priority: 3, value: { todoId: todo.id } },
+      ], this.context.capabilityProfile),
+    }));
+  }
+
+  private async returnFromBlockerView(
+    binding: MessagingBindingRecord,
+    event: MessagingInboundCallbackEvent,
+  ): Promise<void> {
+    await this.renderLock.run(binding.id, async () => {
+      if (this.getNavigatorState(binding.id).activeSubmode !== "blockers") return;
+      await this.clearActivePendingIntent(binding.id);
+      this.stateByBindingId.set(binding.id, {
+        ...this.getNavigatorState(binding.id),
+        activeSubmode: undefined,
+        lastRenderedFingerprint: undefined,
+      });
+    });
+    await this.syncBindingNavigator(binding, { automatic: false, event });
   }
 
   private async handleLifecycleAction(

@@ -142,19 +142,19 @@ private struct Grant: Codable {
 }
 
 private final class Transport: NSObject, URLSessionWebSocketDelegate {
-  @MainActor private var pending: (URLSessionWebSocketTask, CheckedContinuation<Void, Error>)?
+  @MainActor private var pending: [ObjectIdentifier: CheckedContinuation<Void, Error>] = [:]
 
   @MainActor func open(_ socket: URLSessionWebSocketTask) async throws {
-    guard pending == nil else { throw AccessError.invalid }
+    let key = ObjectIdentifier(socket)
+    guard pending[key] == nil else { throw AccessError.invalid }
     try await withCheckedThrowingContinuation { done in
-      pending = (socket, done)
+      pending[key] = done
       socket.resume()
     }
   }
 
   @MainActor private func finish(_ socket: URLSessionWebSocketTask, _ result: Result<Void, Error>) {
-    guard let (opening, done) = pending, opening === socket else { return }
-    pending = nil
+    guard let done = pending.removeValue(forKey: ObjectIdentifier(socket)) else { return }
     done.resume(with: result)
   }
 
@@ -198,14 +198,15 @@ final class Access {
     return URLSession(configuration: config, delegate: delegate, delegateQueue: .main)
   }()
   private var login: SignIn?
-  private var socket: URLSessionWebSocketTask?
-  private var current: String?
+  private var sockets: [String: URLSessionWebSocketTask] = [:]
+  private var opening: Set<String> = []
+  private var authTask: Task<Grant?, Error>?
   private var authorizing = false
   private var generation = 0
 
-  // Navigation can close the socket while a consumed refresh token is
+  // Navigation can close a socket while a consumed refresh token is
   // being rotated. Let handle store the replacement before disposal.
-  var idle: Bool { current == nil && !authorizing }
+  var idle: Bool { sockets.isEmpty && opening.isEmpty && !authorizing && authTask == nil }
 
   func dispose() {
     reset()
@@ -215,9 +216,11 @@ final class Access {
   func reset() {
     generation += 1
     login?.close()
-    socket?.cancel()
-    socket = nil
-    current = nil
+    authTask?.cancel()
+    authTask = nil
+    opening.removeAll()
+    sockets.values.forEach { $0.cancel() }
+    sockets.removeAll()
   }
 
   private func json(_ request: URLRequest) async throws -> [String: Any] {
@@ -313,17 +316,58 @@ final class Access {
     ])
   }
 
+  private func authorize(slot: String, host: String, team: String, interactive: Bool, window: UIWindow, version: Int) async throws -> Grant? {
+    if let existing = authTask {
+      let result = try await existing.value
+      if result != nil || !interactive { return result }
+    }
+    let task = Task<Grant?, Error> { @MainActor in
+      authorizing = true
+      defer { authorizing = false }
+      let name = "access." + slot
+      let stored = try Vault.read(name)
+      var grant = try stored.map { try JSONDecoder().decode(Grant.self, from: $0) }
+      if let saved = grant, saved.host != host || saved.team != team { throw AccessError.invalid }
+      if let saved = grant, saved.expires.timeIntervalSinceNow < 45 {
+        do {
+          let refreshed = try await exchange(host: host, team: team, client: saved.client, endpoint: saved.tokenURL,
+            fields: ["grant_type": "refresh_token", "refresh_token": saved.refresh], refresh: saved.refresh)
+          // A refresh can rotate the token while the app backgrounds. Preserve
+          // it only if the original grant has not been forgotten or replaced.
+          if try Vault.read(name) == stored { try Vault.write(name, JSONEncoder().encode(refreshed)) }
+          grant = refreshed
+        } catch AccessError.signIn {
+          if try Vault.read(name) == stored { try Vault.delete(name) }
+          grant = nil
+        }
+      }
+      guard generation == version else { throw AccessError.cancelled }
+      if grant == nil {
+        guard interactive else { return nil }
+        let signedIn = try await signIn(host: host, team: team, window: window, version: version)
+        guard generation == version else { throw AccessError.cancelled }
+        try Vault.write(name, JSONEncoder().encode(signedIn))
+        grant = signedIn
+      }
+      return grant
+    }
+    authTask = task
+    defer { if authTask == task { authTask = nil } }
+    return try await task.value
+  }
+
   // The bundled page can request a connection, but never reads a bearer or
   // refresh token. Authorize and refresh before starting the PWF3 deadline.
   func handle(_ input: [String: String], window: UIWindow) async throws -> String {
     guard let slot = input["slot"], UUID(uuidString: slot) != nil, let action = input["action"],
       let id = input["id"], UUID(uuidString: id) != nil else { throw AccessError.invalid }
     if action == "close" {
-      if current == id { reset() }
+      opening.remove(id)
+      sockets.removeValue(forKey: id)?.cancel()
       return ""
     }
     if action == "send" || action == "next" {
-      guard current == id, let socket else { throw AccessError.invalid }
+      guard let socket = sockets[id] else { throw AccessError.invalid }
       if action == "send" {
         guard let text = input["data"], text.count <= 87412, let data = Data(base64Encoded: text), data.count <= 65559
         else { throw AccessError.invalid }
@@ -333,57 +377,39 @@ final class Access {
       guard case .data(let data) = try await socket.receive(), data.count <= 65559 else { throw AccessError.invalid }
       return data.base64EncodedString()
     }
-    guard action == "open", !authorizing, let host = input["host"], let team = input["team"],
+    guard action == "open", sockets[id] == nil, !opening.contains(id), sockets.count + opening.count < 4,
+      let host = input["host"], let team = input["team"],
       host.utf8.count <= 253, host.range(of: #"^(?:[a-z0-9-]+\.)+[a-z]{2,63}$"#, options: .regularExpression) != nil,
       team.range(of: #"^[a-z0-9-]+\.cloudflareaccess\.com$"#, options: .regularExpression) != nil
     else { throw AccessError.invalid }
-    reset()
-    current = id
+    opening.insert(id)
+    defer { opening.remove(id) }
     let version = generation
-    authorizing = true
-    defer { authorizing = false }
-    let name = "access." + slot
-    let stored = try Vault.read(name)
-    var grant = try stored.map { try JSONDecoder().decode(Grant.self, from: $0) }
-    if let saved = grant, saved.host != host || saved.team != team { throw AccessError.invalid }
-    if let saved = grant, saved.expires.timeIntervalSinceNow < 45 {
-      do {
-        let refreshed = try await exchange(host: host, team: team, client: saved.client, endpoint: saved.tokenURL,
-          fields: ["grant_type": "refresh_token", "refresh_token": saved.refresh], refresh: saved.refresh)
-        // A refresh can rotate the token while the app backgrounds. Preserve
-        // it only if the original grant has not been forgotten or replaced.
-        if try Vault.read(name) == stored { try Vault.write(name, JSONEncoder().encode(refreshed)) }
-        grant = refreshed
-      } catch AccessError.signIn {
-        if try Vault.read(name) == stored { try Vault.delete(name) }
-        grant = nil
-      }
-    }
-    guard generation == version else { throw AccessError.cancelled }
-    if grant == nil {
-      guard input["interactive"] == "yes" else { return "sign-in" }
-      let signedIn = try await signIn(host: host, team: team, window: window, version: version)
-      guard generation == version else { throw AccessError.cancelled }
-      try Vault.write(name, JSONEncoder().encode(signedIn))
-      grant = signedIn
-    }
-    guard let grant, generation == version else { throw AccessError.cancelled }
+    let grant = try await authorize(slot: slot, host: host, team: team, interactive: input["interactive"] == "yes", window: window, version: version)
+    guard generation == version, opening.remove(id) != nil else { throw AccessError.cancelled }
+    guard let grant else { return "sign-in" }
     var request = URLRequest(url: URL(string: "wss://" + host + "/v3/fed/ws")!)
     request.setValue("Bearer " + grant.access, forHTTPHeaderField: "Authorization")
     request.setValue("1", forHTTPHeaderField: "X-PwrAgent-Device")
     request.setValue("pwragent-fed.v3", forHTTPHeaderField: "Sec-WebSocket-Protocol")
     let task = transport.webSocketTask(with: request)
     task.maximumMessageSize = 65559
-    self.socket = task
+    sockets[id] = task
     do {
       try await delegate.open(task)
     } catch AccessError.signIn {
+      sockets.removeValue(forKey: id)?.cancel()
       guard generation == version else { throw AccessError.cancelled }
-      try Vault.delete(name)
-      reset()
+      try Vault.delete("access." + slot)
       return "sign-in"
+    } catch {
+      sockets.removeValue(forKey: id)?.cancel()
+      throw error
     }
-    guard generation == version else { throw AccessError.cancelled }
+    guard generation == version, sockets[id] === task else {
+      task.cancel()
+      throw AccessError.cancelled
+    }
     return "ready"
   }
 }

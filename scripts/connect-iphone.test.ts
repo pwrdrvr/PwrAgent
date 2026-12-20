@@ -16,6 +16,7 @@ import { ConnectReads } from "../apps/desktop/src/main/federation/connect-reads"
 import { PhonePairing } from "../apps/desktop/src/main/federation/connect-pairing";
 import { Pwf3IdentityKeyStore } from "../apps/desktop/src/main/federation/pwf3-identity-key-store";
 import { ConnectBridge } from "../packages/federation/src/pwf3-transport/connect-bridge";
+import { tuple } from "../packages/federation/src/pwf3-navigation/wire";
 import { Session } from "../packages/federation/src/pwf3-transport/session";
 import { createConnectRoute, federationSocketPath, phoneOptions } from "../packages/federation/src/pwf3-transport/connect-host";
 import { generateFederationIdentityKeyPair } from "../packages/federation/src/federation-identity";
@@ -39,7 +40,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   const capture = (name: string) => {
     // simctl is synchronous. A layout comparison only needs the list and
     // failure evidence; keep the complete diagnostic set for normal runs.
-    if (process.env.PHONE_CAPTURE === "layout" && name !== "threads" && name !== "failure") return;
+    if (process.env.PHONE_CAPTURE === "layout" && name !== "trusted" && name !== "threads" && name !== "failure") return;
     sim("io", device, "screenshot", resolve(".local/iphone-" + name + ".png"));
   };
   sim("bootstatus", device, "-b");
@@ -96,7 +97,16 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   let listed = false;
   const rotationStarted = Promise.withResolvers<void>();
   const resumeRotation = Promise.withResolvers<void>();
+  // Same backend and thread ID as the gateway. Only the local row may open
+  // through the phone's existing command and draft route.
+  const revision = Buffer.alloc(32, 7);
+  const owners = new Map([["Build Box", async () => ({ ok: true as const, value: {
+    kind: "Page" as const, collection_rev: revision, resume_seq: 0n, metadata: tuple("complete"),
+    items: [tuple("a", undefined, undefined, "Prepare the release", undefined, 1, undefined, Date.now() - 60000)
+      .set(17, "codex").set(18, "recent").set(19, false)],
+  } })]]);
   const service = new ConnectReads({
+    gateway: { local: () => "studio", owners: () => owners },
     canonicalReview: async pr => pr,
     ownerName: () => "Studio",
     index: async () => {
@@ -188,7 +198,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   }, remotePin);
   t.after(() => { incoming.close(); outgoing.close(); });
   const route = createConnectRoute({
-    connected: bridge.phone,
+    connected: bridge.phone, dashboard: true,
     identity, signal: lifetime.signal, origin: "null", handle: service.handle, closed: service.closed,
     local: {
       pins: () => approved ? [{ id: "device-" + approved, key: Buffer.from(approved, "base64url"), scopes: 7n }] : [],
@@ -318,6 +328,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     if (request.url?.startsWith("/test/")) {
       const event = request.url.slice(6);
       // Closing this socket advances the page. Capture the measured view first.
+      if (event === "trusted") capture(event);
       if (event.startsWith("visible/")) {
         console.log("Threads top (pt) and fully visible rows", event);
         capture("threads");
@@ -510,57 +521,69 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           };
           return;
         }
-        if (q("#main .primary") && !retried) return notify("error/missing-retry");
-        if (window.adding && q("#main .primary")?.textContent.startsWith("Ask")) {
+        const inDetail = !q("#detail").hidden;
+        if (q("#main .primary, #detail-main .primary") && !retried) return notify("error/missing-retry");
+        if (inDetail && window.adding && q("#detail-main .primary")?.textContent.startsWith("Ask")) {
           capturing = true;
           const gate = new RealSocket("${endpoint}/test/add");
-          gate.onclose = () => { capturing = false; q("#main .primary").click(); };
+          gate.onclose = () => { capturing = false; q("#detail-main .primary").click(); };
           return;
         }
-        if (q("#main .primary")) q("#main .primary").click();
-        if (q("code")) notify("code/" + q("code").textContent);
-        if (window.adding && q("#available-owners button")) {
+        if (inDetail && q("#detail-main .primary")) q("#detail-main .primary").click();
+        if (inDetail && q("#detail-main code")) notify("code/" + q("#detail-main code").textContent);
+        if (inDetail && window.adding && q("#available-owners button")) {
           capturing = true;
           const gate = new RealSocket("${endpoint}/test/routes");
           gate.onclose = () => { capturing = false; q("#available-owners button").click(); };
           return;
         }
-        if (q("article")?.textContent.includes("Read through Studio")) {
+        if (inDetail && q("#detail-main article")?.textContent.includes("Read through Studio")) {
           if (!q("footer").hidden) return notify("error/routed-grant");
           window.routed = true;
           q("#back").click();
           return;
         }
-        if (q(".review")) {
-          if (!reviewed) q(".review").click();
-          return;
-        }
-        if (q("#title").textContent === "Review" && !reviewed) {
-          if (q("#status").textContent.includes("Checking with")) return;
-          if (!q("#main").textContent.includes("gitlab.example.com/mobile/ios !16")
-            || !q("#main").textContent.includes("Last checked")
-            || !q("#main").textContent.includes("merged")
-            || !q("#main").textContent.includes("passing")) return notify("error/review");
+        if (inDetail && q("#detail-title").textContent === "Review" && !reviewed) {
+          if (q("#detail-status").textContent.includes("Checking with")) return;
+          if (!q("#detail-main").textContent.includes("gitlab.example.com/mobile/ios !16")
+            || !q("#detail-main").textContent.includes("Last checked")
+            || !q("#detail-main").textContent.includes("merged")
+            || !q("#detail-main").textContent.includes("passing")) return notify("error/review");
           capturing = true;
           const gate = new RealSocket("${endpoint}/test/review");
           gate.onclose = () => {
             reviewed = true;
             capturing = false;
-            q("#main .notice").click();
+            q("#detail-main .notice").click();
           };
           return;
         }
-        if (q("#title").textContent === "Review") {
-          if (q("#status").textContent.includes("Checking with")) return;
-          if (!readOnly || document.activeElement !== q("#main .notice")
-            || !q("#main").textContent.includes("merged")) return notify("error/review-return");
+        if (inDetail && q("#detail-title").textContent === "Review") {
+          if (q("#detail-status").textContent.includes("Checking with")) return;
+          if (!readOnly || document.activeElement !== q("#detail-main .notice")
+            || !q("#detail-main").textContent.includes("merged")) return notify("error/review-return");
           q("#back").click();
           if (!q(".review")?.textContent.includes("merged")) return notify("error/review-list");
-          q("#tabs button").click();
+          q("[data-tab=Attention]").click();
           return;
         }
-        if (q(".thread")) {
+        if (!inDetail && q(".review")) {
+          if (!reviewed) q(".review").click();
+          return;
+        }
+        if (!inDetail && q(".thread")) {
           if (!paired) {
+            if (document.querySelectorAll(".thread").length !== 2 || document.querySelectorAll("button.thread").length !== 1
+              || !q("div.thread")?.textContent.includes("Build Box") || !q("button.thread").textContent.includes("iPhone preview")
+              || q("#status").textContent !== "2 computers live") return notify("error/dashboard");
+            if (!window.trusted) {
+              capturing = true;
+              requestAnimationFrame(() => requestAnimationFrame(() => {
+                const proof = new RealSocket("${endpoint}/test/trusted");
+                proof.onclose = () => { window.trusted = true; capturing = false; };
+              }));
+              return;
+            }
             paired = true;
             const gate = new RealSocket("${endpoint}/test/switch-owner");
             gate.onclose = () => window.pairPhone("pwragent-mobile://pair?${secondParams}");
@@ -572,7 +595,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           const rows = [...document.querySelectorAll(".thread")];
           if (readOnly && !window.adding) {
             window.adding = true;
-            q("#tabs button:last-child").click();
+            q("#projects").click();
+            q("#settings").click();
             return;
           }
           if (q("#title").textContent === "Threads") {
@@ -581,6 +605,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
               if (rows.length < 51) return;
               const area = q("#main");
               const bounds = area.getBoundingClientRect();
+              const dockRect = q("#dock").getBoundingClientRect();
               const readable = rows.filter(row => {
                 const rect = row.getBoundingClientRect();
                 return rect.top >= bounds.top && rect.bottom <= bounds.bottom;
@@ -588,12 +613,27 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
               if (!readable.length) return notify("error/no-readable-row");
               capturing = true;
               const top = Math.round(rows[0].getBoundingClientRect().top);
+              // The healthy list starts at the safe area and the dock fills to the bottom edge.
+              const minimum = Math.floor((bounds.height - 4) / 55);
+              if (top > 5 || readable.length < minimum || readable.some(row =>
+                row.getBoundingClientRect().height < 44) || area.scrollWidth > area.clientWidth
+                || Math.abs(dockRect.bottom - innerHeight) > 2) {
+                return notify("error/compact-layout-" + top + "-" + readable.length + "-expected-" + minimum + "-dock-" + Math.round(dockRect.bottom) + "-" + innerHeight);
+              }
               const gate = new RealSocket("${endpoint}/test/visible/" + top + "/" + readable.length);
-              gate.onclose = () => { capturing = false; q("#tabs button").click(); };
+              gate.onclose = () => { capturing = false; };
               window.broadList = true;
               return;
             }
-            q("#tabs button").click();
+            if (!window.paging) {
+              window.paging = true;
+              const area = q("#main");
+              area.scrollTop = area.scrollHeight;
+              area.dispatchEvent(new Event("scroll"));
+              return;
+            }
+            if (rows.length < 52) return;
+            q("[data-tab=Attention]").click();
             return;
           }
           if (rows.length !== (window.adding ? 4 : 3)) return;
@@ -609,13 +649,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           const studio = rows.find(row => row.textContent.includes("Studio"));
           if (!studio || !office) return notify("error/owner-collision");
           if (!window.dashboardSeen) { window.dashboardSeen = true; notify("dashboard"); return; }
-          if (!window.paging) {
-            window.paging = true;
-            q("#main > button:last-child").click();
-            return;
-          }
           if (!window.invalidated) {
-            if (q("#main").textContent.includes("Loading") || q("#main").textContent.includes("More threads")) return;
             window.invalidated = true;
             notify("activity");
             return;
@@ -634,21 +668,21 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           if (!reviewed) {
             if (q(".recovery button:disabled")) return;
             if (q(".recovery") || q("#main").textContent.includes("More threads")) return notify("error/range");
-            q("#tabs button:nth-child(3)").click();
+            q("[data-tab=Reviews]").click();
             return;
           }
           (readOnly ? studio : office).click();
         }
-        if (!window.forgeDone && q("article")?.textContent.includes("Read-only office")) {
-          const chip = q("button.forge-chip");
-          if (!chip || chip.getBoundingClientRect().height < 44 || !q("a.forge-chip")) return notify("error/forge-links");
-          if (!q("dialog")) {
+        if (inDetail && !window.forgeDone && q("#detail-main article")?.textContent.includes("Read-only office")) {
+          const chip = q("#detail-main button.forge-chip");
+          if (!chip || chip.getBoundingClientRect().height < 44 || !q("#detail-main a.forge-chip")) return notify("error/forge-links");
+          if (!q("dialog.forge-sheet")) {
             capturing = true;
             const gate = new RealSocket("${endpoint}/test/forge-links");
             gate.onclose = () => { capturing = false; chip.click(); };
             return;
           }
-          const sheet = q("dialog");
+          const sheet = q("dialog.forge-sheet");
           if (!sheet.querySelector(".facts")) return;
           if (!sheet.textContent.includes("Improve the preview") || !sheet.textContent.includes("Last checked")
             || sheet.scrollWidth > sheet.clientWidth || sheet.querySelector("a").href !== "https://github.com/example/catalog/pull/24")
@@ -658,7 +692,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           gate.onclose = () => { window.forgeDone = true; capturing = false; sheet.querySelector("button").click(); };
           return;
         }
-        if (!readOnly && q("article")?.textContent.includes("Read-only office")) {
+        if (inDetail && !readOnly && q("#detail-main article")?.textContent.includes("Read-only office")) {
           if (!q("footer").hidden) return notify("error/office-grants");
           if (q("#back").textContent !== "‹ Review !16") return notify("error/review-back");
           capturing = true;
@@ -671,12 +705,12 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           return;
         }
         const editor = q("footer .row textarea");
-        if (sent && q("#status").textContent.includes("Offline") && !q("article")) notify("revoked");
+        if (sent && q("#detail-status").textContent.includes("Offline") && !q("#detail-main article")) notify("revoked");
         if (q("footer").hidden) return;
-        if (step === 0 && q("article")) {
-          if (q("article small").textContent !== "Automation") return notify("error/message-origin");
-          if (!q("article h2") || !q("article pre code") || !q("article li strong") || !q("article a")
-            || q("#main").scrollWidth > q("#main").clientWidth) return notify("error/transcript");
+        if (step === 0 && q("#detail-main article")) {
+          if (q("#detail-main article small").textContent !== "Automation") return notify("error/message-origin");
+          if (!q("#detail-main article h2") || !q("#detail-main article pre code") || !q("#detail-main article li strong") || !q("#detail-main article a")
+            || q("#detail-main").scrollWidth > q("#detail-main").clientWidth) return notify("error/transcript");
           step++;
           const captured = new RealSocket("${endpoint}/test/transcript");
           captured.onclose = () => {
@@ -711,8 +745,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           step++;
           action("Check delivery").click();
         }
-        if (!sent && q("#main").textContent.includes("Back online.") && q("#receipt").textContent === "Sent") {
-          if (q("#title").textContent !== "Renamed thread" || q("#send").disabled) return notify("error/stale-view");
+        if (!sent && q("#detail-main").textContent.includes("Back online.") && q("#receipt").textContent === "Sent") {
+          if (q("#detail-title").textContent !== "Renamed thread" || q("#send").disabled) return notify("error/stale-view");
           sent = true; notify("sent");
         }
       }, 500);

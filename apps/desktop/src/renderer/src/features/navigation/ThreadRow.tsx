@@ -13,6 +13,7 @@ import {
 } from "react";
 import {
   buildPullRequestStatusKey,
+  isAcpBackendId,
   type MessagingThreadBindingSummary,
   type NavigationThreadSummary,
   type PrSummary,
@@ -419,7 +420,11 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
       props.onPrefetchGitWorkingState?.(props.thread);
     }, HOVER_PREFETCH_DELAY_MS);
   };
-  const onPrefetchTranscript = props.onPrefetchTranscript;
+  // Cold ACP reads wake a live agent process via session/load, so never arm
+  // hover or pointerdown read-ahead timers on ACP rows.
+  const onPrefetchTranscript = isAcpBackendId(props.thread.source)
+    ? undefined
+    : props.onPrefetchTranscript;
   const cancelTranscriptPrefetch = (): void => {
     if (transcriptPrefetchTimerRef.current !== undefined) {
       window.clearTimeout(transcriptPrefetchTimerRef.current);

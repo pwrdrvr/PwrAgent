@@ -1055,3 +1055,20 @@ The full hands-on walkthrough — including a capability-profile workshop, the i
 - [`docs/messaging-platform-integration.md`](messaging-platform-integration.md) — operator setup, command surface, button layout policy, Cloudflare-Tunnel / Tailscale-Funnel deployment for HTTP-callback providers
 - [`docs/messaging-adapter-contract.md`](messaging-adapter-contract.md) — the formal contract for new platform adapters
 - [`packages/messaging/AGENTS.md`](../packages/messaging/AGENTS.md) — package boundary rules and enforcement
+
+## Blocked to-do starts
+
+A blocked Start Thread card puts **Review blockers** ahead of navigation and
+configuration controls, including on providers with a one-action budget. Each
+blocker view shows the full requirement and offers Next blocker and Back / Refresh.
+Start prerequisites can be explicitly acknowledged with **I completed this
+prerequisite**, using `thread.control.organize`; inspection requires
+`thread.status.view`. Other blocking items direct the operator to desktop To-dos.
+
+Acknowledgement carries the shown item text and card revision. The workflow
+re-reads the bound thread's open cards; the owner also checks the revision and
+requirement inside the checkbox transaction. Stale acknowledgements refresh
+without checking a replacement. Acknowledging completion never dispatches the
+card: Start becomes available only after all prerequisites are checked, and
+retains the existing new-thread, remote-scope and Full Access gates. Starting
+and unknown-outcome launch records cannot be modified through blocker callbacks.

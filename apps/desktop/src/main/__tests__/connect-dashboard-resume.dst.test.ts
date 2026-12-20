@@ -4,7 +4,7 @@ import { CORE_NATIVE, PeerRole, dashboardChange, eventBatch } from "@pwragent/sh
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { decodeCollectionResponse } from "@pwragent/federation/pwf3/budget-encoder";
 import { failure } from "@pwragent/federation/pwf3/cbor";
-import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
+import { decodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
@@ -42,7 +42,12 @@ function model(owners: DashboardGateway["owners"] = () => new Map(), options: Pa
         const params = tuple(Id.THREAD_LIST, tuple("gateway", "summary"), cursor, 50);
         await reads.handle({ lane: 2, streamId: 1, frameType: 1, flags: 0,
           payload: fields("collection.read", 10000, params) }, life.signal, phone);
-        const response = decodeCollectionResponse(replies.pop()!.payload.subarray(2));
+        const reply = replies.pop()!;
+        if (reply.frameType === 3) {
+          const error = decodeWireError(reply.payload);
+          if (error.ok) throw Object.assign(new Error("Missing head"), { code: error.value.code });
+        }
+        const response = decodeCollectionResponse(reply.payload.subarray(2));
         if (!response.ok || response.value.kind !== "Page") throw new Error("Missing head");
         const page = response.value;
         return { page, epoch: page.resume_epoch!, seq: page.resume_seq };
@@ -534,6 +539,23 @@ it("evicts by latest detachment after reconnecting out of creation order", async
   expect(await m.connect().open(first)).toEqual([SUB_ACK]);
   expect(await m.connect("device-b").open(second)).toEqual([SUB_RESET]);
   m.reads.dispose();
+});
+
+it("keeps eight live feeds stable under admission pressure and admits the next phone after detach", async () => {
+  const m = model();
+  const active = Array.from({ length: 8 }, (_, n) => m.connect("device-" + n));
+  for (const phone of active) expect(await phone.open(await phone.read())).toEqual([SUB_ACK]);
+  const ninth = m.connect("device-8");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await expect(ninth.read()).rejects.toMatchObject({ code: E.ERR_OVERLOADED_BUSY });
+    await vi.advanceTimersByTimeAsync(2000);
+  }
+  expect(m.index).toHaveBeenCalledTimes(8);
+  for (const phone of active) expect(phone.replies.map(reply => reply.frameType)).toEqual([SUB_ACK]);
+  active[0]!.close();
+  expect(await ninth.open(await ninth.read())).toEqual([SUB_ACK]);
+  m.reads.dispose();
+  expect(vi.getTimerCount()).toBe(0);
 });
 
 it("invalidates the least recently detached epoch when a ninth device reads", async () => {

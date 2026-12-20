@@ -2169,21 +2169,23 @@ function DesktopAppShell(props: {
   });
   const queueMessageLinkRequest = useCallback((request: {
     backend: AppServerBackendKind;
+    federationTarget?: FederationTarget;
     instanceId?: FederationInstanceId;
     messageId?: string;
     threadId: string;
   }): void => {
+    const target = request.federationTarget
+      ?? (request.instanceId
+        ? { scope: "remote" as const, instanceId: request.instanceId }
+        : readRendererFederationTarget());
     setMessageLinkRequest(request.messageId
       ? {
           messageId: request.messageId,
           nonce: ++messageLinkNonceRef.current,
-          threadKey: request.instanceId
+          threadKey: target && isRemoteFederationTarget(target)
             ? federatedThreadIdentityKey({
                 backend: request.backend,
-                target: {
-                  scope: "remote",
-                  instanceId: request.instanceId,
-                },
+                target,
                 threadId: request.threadId,
               })
             : buildThreadIdentityKey(request.backend, request.threadId),
@@ -5005,7 +5007,14 @@ function DesktopAppShell(props: {
                     });
                     return;
                   }
-                  if (plan.federationTarget) {
+                  if (plan.kind === "main-window") {
+                    await desktopApi?.openThreadInMainWindow?.({
+                      backend: plan.backend,
+                      threadId: plan.threadId,
+                    });
+                    return;
+                  }
+                  if (plan.federationTarget && !windowFederationTarget) {
                     // A peer's thread joins this window's sidebar first, as a
                     // thread link or Cmd+K adds it.
                     try {

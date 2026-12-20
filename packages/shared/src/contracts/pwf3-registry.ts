@@ -258,6 +258,8 @@ export const dashboardMetadata = row({
     owner: peer, state: one("included", "catching-up", "not-responding", "needs-update"),
   }), 32),
   graceSeconds: lit(90),
+  gatewayOwner: opt(peer),
+  gatewayName: opt(units(64)),
 });
 export const dashboardChange = row({
   collectionRev: digest, order: array(dashboardKey, 50), upserts: array(dashboardItem, 50),
@@ -283,6 +285,7 @@ function validDashboard(metadata: Infer<typeof dashboardMetadata>,
     if (coverage.has(owner)) return false;
     coverage.set(owner, state === "included" || state === "catching-up");
   }
+  if (metadata.gatewayOwner !== undefined ? !coverage.get(metadata.gatewayOwner) : metadata.gatewayName !== undefined) return false;
   const changes = new Map<string, DashboardItem>();
   for (const [i, item] of items.entries()) {
     const { owner, summary } = item;

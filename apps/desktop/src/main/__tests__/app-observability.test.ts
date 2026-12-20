@@ -38,6 +38,7 @@ it("observes an already-open connection without writing or leaking payloads", as
       expect(bodies["/v1/metrics"]).toContain(name);
     }
     expect(bodies["/v1/traces"]).toContain("event_loop.stall");
+    expect(bodies["/v1/traces"]).toContain("sqlite.callback");
     expect(bodies["/v1/traces"]).toContain("sqlite.rollback");
     expect(JSON.stringify(bodies)).not.toMatch(/private failure|PASSIVE|total_changes/);
     exporter.stop();
@@ -90,7 +91,9 @@ it("sums live window gauges and retains cumulative counts after a window closes"
     exporter.renderer(101);
     const metrics = exporter.buildMetricsPayload().resourceMetrics[0].scopeMetrics[0].metrics;
     expect(metrics.find(metric => metric.name === "pwragent.renderer.items"))
-      .toMatchObject({ gauge: { dataPoints: [{ asInt: "5" }] } });
+      .toMatchObject({ unit: "{item}", gauge: { dataPoints: [{ asInt: "5" }] } });
+    expect(metrics.find(metric => metric.name === "pwragent.renderer.transcripts"))
+      .toMatchObject({ unit: "{transcript}", gauge: { dataPoints: [{ asInt: "2" }] } });
     expect(metrics.find(metric => metric.name === "pwragent.renderer.commits"))
       .toMatchObject({ sum: { dataPoints: [{ asInt: "6" }] } });
   } finally {

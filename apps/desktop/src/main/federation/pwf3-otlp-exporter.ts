@@ -15,12 +15,36 @@ const DEFAULT_TIMEOUT_MS = 2_000;
 const MAX_BACKOFF_MS = 120_000;
 const MAX_METRIC_SERIES = 512;
 const MAX_PENDING_LOGS = 64;
+const MAX_REFRESH_SPANS = 65;
+const SLOW_OPERATION_MS = 10;
 let processInstanceId: string | undefined;
 const MAX_ATTRIBUTE_LENGTH = 128;
 
 const RPC_DURATION_BOUNDS_MS = [
   1, 5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 15_000, 60_000,
 ] as const;
+
+// Keep the established RPC buckets. Local operations (especially SQLite)
+// frequently finish in microseconds, well below the first RPC boundary.
+const OPERATION_DURATION_BOUNDS_MS = [
+  0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, ...RPC_DURATION_BOUNDS_MS,
+] as const;
+
+// Count gauges with unit "1" translate to *_ratio in Prometheus. Describe
+// the counted object instead, and leave units out of duration names.
+const rendererGauges = ["transcripts", "items", "retained_bytes"] as const;
+type WindowGauges = Pick<RendererBatch, typeof rendererGauges[number]>;
+const rendererSignals = {
+  commits: ["commits", "{commit}"],
+  paints: ["paints", "{paint}"],
+  long_tasks: ["long_tasks", "{task}"],
+  commit_ms: ["commit.duration", "ms"],
+  paint_ms: ["paint.duration", "ms"],
+  long_task_ms: ["long_task.duration", "ms"],
+  transcripts: ["transcripts", "{transcript}"],
+  items: ["items", "{item}"],
+  retained_bytes: ["retained_bytes", "By"],
+} as const satisfies Record<keyof RendererBatch, readonly [string, string]>;
 
 const log = getMainLogger("pwragent:federation-otlp");
 
@@ -52,8 +76,7 @@ type OtlpSumDataPoint = {
   attributes: OtlpKeyValue[];
   startTimeUnixNano: string;
   timeUnixNano: string;
-  asInt: string;
-};
+} & ({ asInt: string; asDouble?: never } | { asDouble: number; asInt?: never });
 
 type OtlpGaugeDataPoint = {
   attributes: OtlpKeyValue[];
@@ -232,6 +255,7 @@ type HistogramEntry = {
   attributes: OtlpKeyValue[];
   count: number;
   sum: number;
+  bounds: readonly number[];
   buckets: number[];
 };
 
@@ -255,12 +279,28 @@ type Measurement = {
   endMs: number;
 };
 
-type RefreshContext = {
-  // Reserve the parent's slot before running children. Negative slots are over budget.
-  slot: number;
+type RefreshTrace = {
   pending: Array<{ parent: number; measurement?: Measurement }>;
+  writes: Array<{ parent: number; measurement: Measurement }>;
+};
+
+type RefreshContext = {
+  slot: number;
+  trace: RefreshTrace;
   closed: boolean;
 };
+
+// Only routine writes are expendable leaves. Keeping them separate lets us
+// reclaim a slot in constant time without renumbering any parent references.
+function reserveSpan(trace: RefreshTrace, parent: number): number {
+  if (trace.pending.length >= MAX_REFRESH_SPANS) return -1;
+  if (trace.pending.length + trace.writes.length >= MAX_REFRESH_SPANS) trace.writes.pop();
+  return trace.pending.push({ parent }) - 1;
+}
+
+function isRoutine(name: Operation, elapsedMs: number, result: Outcome): boolean {
+  return name !== "sqlite.rollback" && result === "ok" && elapsedMs < SLOW_OPERATION_MS;
+}
 
 function operationAttributes(name: Operation, result: Outcome, reason?: string) {
   return [kvString("operation", name), kvString("result", result),
@@ -335,14 +375,26 @@ export class Pwf3OtlpExporter {
     if (identity.appVersion) this.appVersion = identity.appVersion;
   }
 
-  private readonly windows = new Map<number, RendererBatch>();
-  private readonly rendererTotals = new Map<string, number>();
+  private readonly windows = new Map<number, WindowGauges>();
+  private readonly live: WindowGauges = { transcripts: 0, items: 0, retained_bytes: 0 };
+  private readonly rendererTotals = new Map<keyof RendererBatch, number>();
 
   renderer(window: number, batch?: RendererBatch): void {
+    if (this.stopped) return;
+    const previous = this.windows.get(window);
+    if (!previous && !batch) return;
+    // The latest snapshot replaces only this window. Heartbeat flushes never
+    // scan inactive windows, and repeated closes cannot subtract twice.
+    const snapshot = previous ?? { transcripts: 0, items: 0, retained_bytes: 0 };
+    for (const key of rendererGauges) {
+      const value = batch?.[key] ?? 0;
+      this.live[key] += value - snapshot[key];
+      snapshot[key] = value;
+    }
     if (!batch) {
       this.windows.delete(window);
     } else {
-      this.windows.set(window, batch);
+      if (!previous) this.windows.set(window, snapshot);
       for (const key of rendererFields) {
         if (key === "transcripts" || key === "items" || key === "retained_bytes") continue;
         this.rendererTotals.set(key, (this.rendererTotals.get(key) ?? 0) + batch[key]);
@@ -367,9 +419,9 @@ export class Pwf3OtlpExporter {
     if (this.stopped) return load();
     const signal = this.stopController.signal;
     const parent = this.activeContext();
-    const pending = parent?.pending ?? [];
-    const slot = pending.length < 65 ? pending.push({ parent: parent?.slot ?? -1 }) - 1 : -1;
-    const context = { slot, pending, closed: false };
+    const trace = parent?.trace ?? { pending: [], writes: [] };
+    const slot = reserveSpan(trace, parent?.slot ?? -1);
+    const context = { slot, trace, closed: false };
     const start = performance.now();
     const reason = trigger && ["user", "scheduled", "post-turn", "demand", "refresh", "continuation",
       "rebaseline", "pins", "renderer", "owner", "remote"].includes(trigger) ? trigger : "other";
@@ -405,49 +457,64 @@ export class Pwf3OtlpExporter {
         const queued = typeof sentAt === "number" && sentAt <= end && sentAt >= end - 300_000;
         this.recordOperation(name, queued ? end - sentAt : elapsed, outcome, reason, context, end);
       }
-      if (!parent) pending.length = 0;
+      if (!parent) {
+        trace.pending.length = 0;
+        trace.writes.length = 0;
+      }
     }
   }
 
   private activeContext(): RefreshContext | undefined {
     const current = this.context.getStore();
-    return current && !current.closed && current.pending.length ? current : undefined;
+    return current && !current.closed && current.trace.pending.length ? current : undefined;
   }
 
   recordOperation(name: Operation, elapsedMs: number, result: Outcome, reason?: string,
     current?: RefreshContext, endMs = this.now()): void {
     if (this.stopped) return;
-    this.addHistogram(this.operations, name + result + reason, elapsedMs,
+    this.addHistogram(this.operations, OPERATION_DURATION_BOUNDS_MS, name + result + reason, elapsedMs,
       () => operationAttributes(name, result, reason), () => [], "other");
     this.revision++;
     if (this.spans.length >= 512) return;
     const parent = current ? undefined : this.activeContext();
     if (parent) {
-      if (parent.pending.length < 65) {
-        parent.pending.push({ parent: parent.slot, measurement: { name, elapsedMs, result, reason, endMs } });
+      const { pending, writes } = parent.trace;
+      if ((name === "sqlite.write" || name === "sqlite.write.implicit") && isRoutine(name, elapsedMs, result)) {
+        if (pending.length + writes.length < MAX_REFRESH_SPANS) {
+          writes.push({ parent: parent.slot, measurement: { name, elapsedMs, result, reason, endMs } });
+        }
+      } else {
+        const slot = reserveSpan(parent.trace, parent.slot);
+        if (slot >= 0) pending[slot].measurement = { name, elapsedMs, result, reason, endMs };
       }
       return;
     }
     if (current) {
-      const reserved = current.pending[current.slot];
+      const reserved = current.trace.pending[current.slot];
       if (!reserved) return;
       reserved.measurement = { name, elapsedMs, result, reason, endMs };
       if (current.slot !== 0) return;
     }
     // Defer random IDs, timestamps and OTLP objects until the root sampling decision.
-    if (elapsedMs < 10 && result === "ok" && Math.random() >= 1 / 256
-      && !current?.pending.some(({ measurement: child }) => child && (child.result !== "ok" || child.elapsedMs >= 10))) return;
+    if (isRoutine(name, elapsedMs, result) && Math.random() >= 1 / 256
+      && !current?.trace.pending.some(({ measurement: child }) =>
+        child && !isRoutine(child.name, child.elapsedMs, child.result))) return;
     const traceId = randomBytes(16).toString("hex");
     if (!current) {
       this.appendSpan(traceId, { name, elapsedMs, result, reason, endMs });
       return;
     }
     const ids: string[] = [];
-    for (const [slot, child] of current.pending.entries()) {
+    for (const [slot, child] of current.trace.pending.entries()) {
       if (this.spans.length >= 512) break;
       // Detached work may still be running when this root finishes.
       if (!child.measurement || (slot > 0 && !ids[child.parent])) continue;
       ids[slot] = this.appendSpan(traceId, child.measurement, ids[child.parent]);
+    }
+    // Give outcomes priority even when the global queue has fewer slots left.
+    for (const write of current.trace.writes) {
+      if (this.spans.length >= 512) break;
+      if (ids[write.parent]) this.appendSpan(traceId, write.measurement, ids[write.parent]);
     }
   }
 
@@ -499,6 +566,13 @@ export class Pwf3OtlpExporter {
     this.detach = undefined;
     clearInterval(this.heartbeat);
     this.spans.length = 0;
+    // Closed windows cannot signal destruction while the recorder is detached.
+    // Preserve cumulative events, but require fresh snapshots on restart.
+    if (this.windows.size) {
+      this.windows.clear();
+      for (const key of rendererGauges) this.live[key] = 0;
+      this.revision++;
+    }
     this.stopped = true;
     this.stopController.abort();
     this.context.disable();
@@ -610,7 +684,7 @@ export class Pwf3OtlpExporter {
       const method = sanitizeAttrValue(params.method ?? "other", 64);
       const outcome = params.error ? "error" : "ok";
       this.addHistogram(
-        this.rpcDuration,
+        this.rpcDuration, RPC_DURATION_BOUNDS_MS,
         `${method}\0${outcome}`,
         params.latencyMs,
         () => [
@@ -759,16 +833,19 @@ export class Pwf3OtlpExporter {
       const gauge = (name: string, unit: string, value: number) => metrics.push({
         name, unit, gauge: { dataPoints: [{ attributes: [], timeUnixNano: nowNano, asInt: String(Math.round(value)) }] },
       });
-      for (const key of ["transcripts", "items", "retained_bytes"] as const) {
-        let total = 0;
-        for (const batch of this.windows.values()) total += batch[key];
-        gauge("pwragent.renderer." + key, key === "retained_bytes" ? "By" : "1", total);
+      for (const key of rendererGauges) {
+        const [suffix, unit] = rendererSignals[key];
+        gauge("pwragent.renderer." + suffix, unit, this.live[key]);
       }
       for (const [key, total] of this.rendererTotals) {
+        const [suffix, unit] = rendererSignals[key];
         metrics.push({
-          name: "pwragent.renderer." + key, unit: key.endsWith("_ms") ? "ms" : "1",
+          name: "pwragent.renderer." + suffix, unit,
           sum: { aggregationTemporality: 2, isMonotonic: true,
-            dataPoints: [{ attributes: [], startTimeUnixNano: startNano, timeUnixNano: nowNano, asInt: String(Math.round(total)) }] },
+            dataPoints: [{
+              attributes: [], startTimeUnixNano: startNano, timeUnixNano: nowNano,
+              ...(unit === "ms" ? { asDouble: total } : { asInt: String(Math.round(total)) }),
+            }] },
         });
       }
       gauge("process.memory.usage", "By", memory.rss);
@@ -796,9 +873,9 @@ export class Pwf3OtlpExporter {
             startTimeUnixNano: startNano,
             timeUnixNano: nowNano,
             count: String(entry.count),
-            sum: Number(entry.sum.toFixed(3)),
+            sum: entry.sum,
             bucketCounts: entry.buckets.map(String),
-            explicitBounds: [...RPC_DURATION_BOUNDS_MS],
+            explicitBounds: [...entry.bounds],
           })),
         },
       });
@@ -990,6 +1067,7 @@ export class Pwf3OtlpExporter {
 
   private addHistogram(
     map: Map<string, HistogramEntry>,
+    bounds: readonly number[],
     key: string,
     sample: number,
     buildAttrs: () => OtlpKeyValue[],
@@ -1003,15 +1081,16 @@ export class Pwf3OtlpExporter {
         attributes: targetKey === key ? buildAttrs() : buildOverflowAttrs(),
         count: 0,
         sum: 0,
-        buckets: new Array<number>(RPC_DURATION_BOUNDS_MS.length + 1).fill(0),
+        bounds,
+        buckets: new Array<number>(bounds.length + 1).fill(0),
       };
       map.set(targetKey, entry);
     }
     entry.count += 1;
     entry.sum += sample;
-    let bucketIndex: number = RPC_DURATION_BOUNDS_MS.length;
-    for (let i = 0; i < RPC_DURATION_BOUNDS_MS.length; i += 1) {
-      if (sample <= RPC_DURATION_BOUNDS_MS[i]) {
+    let bucketIndex: number = bounds.length;
+    for (let i = 0; i < bounds.length; i += 1) {
+      if (sample <= bounds[i]) {
         bucketIndex = i;
         break;
       }

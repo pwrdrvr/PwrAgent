@@ -8256,13 +8256,21 @@ export class DesktopBackendRegistry {
       throw new Error(`ACP session not found: ${request.threadId}`);
     }
 
-    const providerReplay = await this.acpBackend.readReplay(backend, request.threadId);
+    const includeTurns = request.includeTurns !== false;
+    const allowProviderWake = request.allowProviderWake !== false && includeTurns;
+    const providerReplay = await this.acpBackend.readReplay(
+      backend,
+      request.threadId,
+      { allowProviderWake, includeTurns },
+    );
     const replay = pageNormalizedReplay(providerReplay, { ...request, backend });
-    const lastError = latestReplayError(request.includeTurns === false ? providerReplay : replay);
     const overlay = await this.overlayStore.getThreadOverlayState({
       backend,
       threadId: request.threadId,
     });
+    const recordedFailure = latestRecordedFailure(overlay?.turnFailureLog);
+    const lastError = latestReplayError(request.includeTurns === false ? providerReplay : replay)
+      ?? (recordedFailure && !request.before ? recordedTurnError(recordedFailure) : undefined);
     // A managed review runs in a hidden child session, so its transcript
     // entries and its usage line live in this thread's overlay rather than in
     // the provider's rollout. Splice them back in on the same terms as the
@@ -29086,7 +29094,10 @@ export class DesktopBackendRegistry {
       // Search uses the whole in-memory transcript. Background sampling needs only a page.
       ? await this.claudeBackend.readThread(threadId, bounded ? { limit } : undefined)
       : isAcpBackendId(backend)
-        ? pageNormalizedReplay(await this.acpBackend.readReplay(backend, threadId), request)
+        ? pageNormalizedReplay(
+            await this.acpBackend.readReplay(backend, threadId, { allowProviderWake: false }),
+            request,
+          )
         : await this.withCodexThreadClient(threadId,
           async (client) => await client.readThread({ threadId, limit }), undefined, false);
     return { backend, threadId, fetchedAt: Date.now(), replay };

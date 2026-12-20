@@ -7428,6 +7428,7 @@ class DesktopAppServerService {
             limit,
             viewOnly: true,
             countsAsActivity: false,
+            allowProviderWake: false,
           }).catch(() => undefined);
           return response ? summarizePostReviewTurns(response.replay.messages, since, limit) : [];
         }));
@@ -17191,7 +17192,7 @@ class DesktopAppServerService {
     const registry = getDesktopBackendRegistry();
     if (registry.getActiveTurnForThread(target) || await registry.isThreadLocked(target)) return false;
     const response = await registry.readThread({
-      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, preserveAutomaticArchive: true,
+      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, allowProviderWake: false, preserveAutomaticArchive: true,
     });
     return !response.replay.entries.some((entry) => entry.turn?.status === "in_progress");
   }
@@ -17204,7 +17205,7 @@ class DesktopAppServerService {
     Promise<(ThreadDependencyPrerequisiteActivity & { latestStatus?: AppServerThreadTurnMetadata["status"] }) | undefined> {
     const registry = getDesktopBackendRegistry();
     const response = await registry.readThread({
-      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, preserveAutomaticArchive: true,
+      ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, allowProviderWake: false, preserveAutomaticArchive: true,
     });
     // Entries arrive oldest first; a turn's latest metadata wins.
     const turns = new Map<string, AppServerThreadTurnMetadata>();
