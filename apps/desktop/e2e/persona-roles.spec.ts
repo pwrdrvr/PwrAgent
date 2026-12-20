@@ -146,8 +146,8 @@ test("manage a role without granting tools or dispatching a worker", async () =>
   }
 });
 
-test("an open Thread Info drops the effective grant when its role is paused", async ({}, testInfo) => {
-  const replay = testInfo.outputPath("grant-replay.json");
+test("an open Thread Info drops the effective grant when its role is paused", async () => {
+  const replay = test.info().outputPath("grant-replay.json");
   await writeFile(replay, (await readFile(fixturePath, "utf8")).replaceAll(
     "The replay harness is live.", "Inspect the [worker](pwragent://thread/thread-smoke?backend=codex).",
   ));
