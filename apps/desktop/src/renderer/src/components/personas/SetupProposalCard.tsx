@@ -45,7 +45,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
     if (canApprove && Date.now() < expiresAt) decide?.({ id, version, action: "approve", grants });
   }
   function deny() {
-    if ((pending || status === "stale") && !busy) decide?.({ id, version, action: "deny", ...(pending && reason.trim() ? { reason: reason.trim() } : {}) });
+    if ((pending || status === "stale" || status === "failed") && !busy) decide?.({ id, version, action: "deny", ...(pending && reason.trim() ? { reason: reason.trim() } : {}) });
   }
   const readback = outcome?.readback ?? [];
   const actual = status === "applied" || status === "partial" || readback.length > 0;
@@ -61,6 +61,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
     if (actual || !plan.changes.some((change) => change.grant === entry.grant)) omissions.add(entry.reason);
   }
   for (const { grant, reason } of remaining) {
+    if (status === "failed") continue;
     if (status === "partial" && approved.has(grant) && plan.changes.some((change) => change.grant === grant)) {
       const reasons = failures.get(grant) ?? new Set<string>();
       failures.set(grant, reasons.add(reason));
@@ -68,6 +69,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
       omissions.add(reason);
     }
   }
+  const failureMessage = proposal.reason || remaining.map(item => item.reason).join(" ") || "Unable to verify setup.";
   const observed = new Map(readback.map(({ setting, value }) => [setting, value]));
   // Keep a failed setting visible even if the owner could not read its value.
   const settings = actual ? new Set(observed.keys()) : new Set(changes.keys());
@@ -88,6 +90,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
         </span>
       </header>
       <footer className="persona-actions">
+        {status === "failed" && <div className="persona-warn">Couldn't apply: {failureMessage}</div>}
         {proposal.selfApprovalRefused && (pending || status === "stale") && <div className="persona-warn">{SELF_APPROVAL_WARNING}</div>}
         {decide && <div className="persona-row">
           {(status === "stale" || status === "expired") &&
@@ -105,15 +108,19 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
           {status === "partial" &&
             <button className="button button--secondary" disabled={busy}
               onClick={() => decide({ id, version, action: "refresh" })}>Propose remaining changes</button>}
-          {status === "failed" && <button className="button button--secondary" disabled={busy}
-            onClick={() => decide({ id, version, action: "retry" })}>Retry</button>}
+          {status === "failed" && <>
+            <button className="button button--primary" disabled={busy}
+              onClick={() => decide({ id, version, action: "retry" })}>Retry</button>
+            <button className="button button--secondary" disabled={busy} onClick={deny}>Deny</button>
+          </>}
         </div>}
       </footer>
       <div className="persona-body">
-        {status === "denied" && !readback.length && <div>No changes made.</div>}
+        {status === "denied" && !proposal.dismissedFrom && !readback.length && <div>No changes made.</div>}
         {status === "stale" && <div>Settings changed since this was proposed.</div>}
         {proposal.deliveryFailed && <div className="persona-warn">Couldn't post this result to the origin thread.</div>}
         <div>Who applies it · {agent ? agent.name + " · Existing Agent"
+          : status === "failed" || proposal.dismissedFrom || status === "applying" ? "New Setup Agent"
           : status === "denied" || status === "expired" ? "New Setup Agent (not created)"
             : "New Setup Agent (created if you approve)"}</div>
         <div className="persona-row">
@@ -157,7 +164,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
         <strong>Not included</strong>
         <div>Unlinked branches aren’t picked up. Only branches a thread worked on.</div>
         {Array.from(omissions, (message) => <div key={message}>{message}</div>)}
-        {status !== "denied" && status !== "stale" && proposal.reason && <div>{proposal.reason}</div>}
+        {status !== "denied" && status !== "stale" && status !== "failed" && proposal.reason && <div>{proposal.reason}</div>}
         {error && <div role="alert">{error}</div>}
         {onOpenThread && <button className="button button--secondary"
           onClick={() => onOpenThread(origin.backend, origin.threadId)}>Open thread</button>}

@@ -146,3 +146,15 @@ it("keeps a denied decision terminal when the origin cannot accept its wakeup", 
   expect(f.effects.applied).toEqual([]);
   expect(f.effects.created).toBe(0);
 });
+
+it("can dismiss a failed receipt without retrying or enqueueing a duplicate wake", async () => {
+  const f = fixture();
+  f.ports.apply = async () => { throw new Error("unknown outcome"); };
+  const p = await f.requester.request(caller, project);
+  const failed = await f.operator.decide(approve(p));
+  expect(failed.status).toBe("failed");
+  const dismissed = await f.operator.decide({ id: p.id, version: p.version, action: "deny" });
+  expect(dismissed).toMatchObject({ status: "denied", dismissedFrom: "failed", reason: failed.reason });
+  expect(await f.operator.decide(approve(p))).toEqual(dismissed);
+  expect(f.effects.wakes).toHaveLength(1);
+});

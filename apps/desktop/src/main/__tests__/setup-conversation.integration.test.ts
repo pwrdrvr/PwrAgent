@@ -14,7 +14,7 @@ import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-stor
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { createFactorySetupReconciler } from "../factory/factory-setup-reconciliation";
 import { StateDb } from "../state/state-db";
-import { MockBackendClient, nonRepositoryCwd } from "./helpers/backend-registry-fixture";
+import { emitCompletedTurn, MockBackendClient, nonRepositoryCwd } from "./helpers/backend-registry-fixture";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 it("takes an ordinary MCP request through a durable one-use approval and reports the actual TOML after restart", async () => {
@@ -22,14 +22,17 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
   const db = StateDb.open(dbPath);
   const overlay = new SqliteOverlayStore(db);
   const roles = new AssignedAgentStore(db, () => true);
-  const codexClient = new MockBackendClient({ threads: [] });
+  const codexClient = new MockBackendClient({ threads: [], startTurnResults: [
+    { threadId: "origin", turnId: "configure" },
+    { threadId: "origin", turnId: "report" },
+  ] });
   const registry = createDesktopBackendRegistry({
     codexClient, overlayStore: overlay, threadTitleGenerationService: null,
   });
   registry.assignedAgents = new DesktopAssignedAgents(registry, roles);
   const start = vi.spyOn(codexClient, "startThread").mockResolvedValueOnce({ threadId: "origin" })
     .mockResolvedValue({ threadId: "restricted" });
-  const wake = vi.spyOn(registry, "deliverOwnerWakeup").mockResolvedValue(undefined);
+  const wake = vi.spyOn(registry, "deliverOwnerWakeup");
   const client = new Client({ name: "ordinary-thread", version: "1" });
   const projectKey = "directory:" + nonRepositoryCwd;
   const initial = '# Keep my settings\n[factory]\nrequire_exact_head_review = false\n\n[[factory.projects]]\n'
@@ -94,6 +97,7 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     });
     expect(start).toHaveBeenCalledTimes(1);
     expect(save).not.toHaveBeenCalled();
+    await emitCompletedTurn(registry, backend, threadId, turnId);
     const decision = { id: pending!.id, version: pending!.version, action: "approve", grants: ["pr_late"] } as const;
     const result = await operator.decide({ ...decision, grants: [...decision.grants] });
     expect(result.status).toBe("partial");
@@ -106,6 +110,14 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     expect(registry.getNavigationPendingRequestThreadKeysByKind().approvalRequestThreadKeys.has("codex:" + threadId)).toBe(false);
     expect(result.agent?.threadId).toBe("restricted");
     expect(roles.tools(result.agent!)).toEqual([]);
+    expect(result.deliveryFailed).toBeUndefined();
+    expect(codexClient.startTurnCalls).toHaveLength(2);
+    expect(codexClient.lastStartTurnParams).toMatchObject({
+      threadId, input: [{ type: "text", text: expect.stringContaining("setup_status") }],
+    });
+    await registry.publishLocalEvent({
+      backend, notification: { method: "turn/started", params: { threadId, turnId: "report", turn: { id: "report" } } },
+    });
     receipts.close();
     receipts = StateDb.open(dbPath);
     const restarted = connectOwner();
@@ -115,6 +127,7 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     expect(start).toHaveBeenCalledTimes(2);
     expect(save).toHaveBeenCalledOnce();
     expect(wake).toHaveBeenCalledOnce();
+    expect(codexClient.startTurnCalls).toHaveLength(2);
     expect(wake.mock.calls[0]![0]).toMatchObject({ ...identity, text: expect.stringContaining(result.id) });
     expect(await registry.getThreadAgentMetadata(identity)).toBeUndefined();
   } finally {

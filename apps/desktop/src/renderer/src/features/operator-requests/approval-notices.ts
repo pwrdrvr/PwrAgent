@@ -497,7 +497,11 @@ export function useApprovalNotices(
         .map(({ key, threadKey, project, origin, selfApprovalRefused }): AppNoticeToastNotice => ({
           id: approvalNoticeId(key),
           title: "Setup proposal waiting",
-          message: selfApprovalRefused ? project + "\n" + SELF_APPROVAL_WARNING : project,
+          message: [
+            "Configure PwrAgent on this machine",
+            project.replace(/^directory:/, "").split(/[\\/]/).filter(Boolean).at(-1),
+            selfApprovalRefused && SELF_APPROVAL_WARNING,
+          ].filter(Boolean).join("\n"),
           tone: "warning",
           autoDismiss: false,
           dismissLabel: "Hide notice. The proposal stays open in its thread.",

@@ -180,7 +180,7 @@ export function AgentsPanel({ onOpenThread }: PanelProps) {
     {error && <div role="alert">{error} <button className="button button--secondary" onClick={refresh}>Reload</button></div>}
     {directory && index && projects ? <div className="persona-directory" data-detail={Boolean(role || agent || draft)}>
       <div className="persona-list">
-        <div className="persona-row"><strong className="settings-nav__group-label">Roles</strong> · {directory.machine}
+        <div className="persona-row"><strong className="settings-nav__group-label">Roles · {directory.machine}</strong>
           {editable && <button className="button button--primary" disabled={busy || Boolean(draft)}
             onClick={() => {
               setSelected(undefined);
