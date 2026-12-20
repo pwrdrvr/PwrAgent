@@ -1806,7 +1806,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         cursor ? undefined : selectedRow(session, thread, sheet ? "summary" : "compact").then(row => {
           sheet?.reconcile(row);
           return row;
-        }).catch(handleRefusal),
+        }).catch(error => {
+          // A failed summary cannot confirm the attachment. A replacement
+          // sheet owns its own check, even if it names the same review.
+          if (sheet && sheet === reviewSheet && session === viewer && version === revision) dismissReview();
+          return handleRefusal(error);
+        }),
         readHistory(session, thread, cursor).catch(handleRefusal),
       ]);
       if (signal.aborted || revision !== version) return;
@@ -1885,6 +1890,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
 
   function changed() {
+    // A pending summary may predate an attachment change. Stop sharing it
+    // immediately, even when transcript refresh is deferred or coalesced.
+    opening = undefined;
     if (viewer && (viewer.scopes & 7) !== 7) {
       footer.hidden = true;
       receipt.replaceChildren();

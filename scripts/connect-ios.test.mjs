@@ -531,11 +531,12 @@ it.each([
   expect(document.querySelector("dialog")).toBeNull();
 });
 
-it("does not verify a closed review when a different sheet opens during its summary read", async () => {
+it.each([false, true])("shares a pending review summary only until thread activity (changed=%s)", async changed => {
   const gate = Promise.withResolvers();
   const verified = [];
+  let summaries = 0;
   let block = false;
-  const { main, tick } = await phone({
+  const { main, tick, invalidate } = await phone({
     navigation: 4,
     reviews: [7, 8].map(number => tuple("github.com", "Acme", "Web", number, "Review " + number)),
     history(_cursor, _limit, rows) {
@@ -543,7 +544,10 @@ it("does not verify a closed review when a different sheet opens during its summ
     },
     async page(result, _, id, review) {
       if (review) verified.push(review.get(4));
-      else if (block) await gate.promise;
+      else if (block && ++summaries === 1) {
+        if (changed) result.get(6)[0].set(21, [tuple("github.com", "Acme", "Web", 7, "Review 7")]);
+        await gate.promise;
+      }
       return result;
     },
   });
@@ -554,11 +558,53 @@ it("does not verify a closed review when a different sheet opens during its summ
   chips[0].click();
   await tick();
   document.querySelector("dialog button").click();
+  if (changed) {
+    invalidate();
+    await tick(450);
+  }
   chips[1].click();
   gate.resolve();
   await tick();
   expect(verified).toEqual([8]);
+  expect(summaries).toBe(changed ? 2 : 1);
   expect(document.querySelector("dialog").textContent).not.toContain("Review 7");
+});
+
+it.each([false, true])("a failed live attachment read dismisses only its own sheet (reopened=%s)", async reopened => {
+  const gate = Promise.withResolvers();
+  let fail = false;
+  const { main, tick, invalidate } = await phone({
+    navigation: 4, reviews: [tuple("github.com", "Acme", "Web", 7, "Attached review")],
+    history(_cursor, _limit, rows) {
+      rows[0].set(3, "https://github.com/Acme/Web/pull/7");
+    },
+    async page(result, _, id, review) {
+      if (fail && !review) {
+        fail = false;
+        await gate.promise;
+        throw new Error("Temporary failure");
+      }
+      return result;
+    },
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  const chip = main.querySelector("button.forge-chip");
+  chip.click();
+  await tick();
+  expect(document.querySelector("dialog").textContent).toContain("Attached review");
+  fail = true;
+  invalidate();
+  await tick(450);
+  if (reopened) {
+    document.querySelector("dialog button").click();
+    chip.click();
+    await tick();
+  }
+  gate.resolve();
+  await tick();
+  if (reopened) expect(document.querySelector("dialog").textContent).toContain("Attached review");
+  else expect(document.querySelector("dialog")).toBeNull();
 });
 
 it.each(["live", "scrolled"])("keeps a sheet through activity until detachment (%s)", async position => {
