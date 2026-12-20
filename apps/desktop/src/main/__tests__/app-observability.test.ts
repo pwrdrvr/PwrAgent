@@ -53,7 +53,7 @@ it("links nested work across awaits while keeping refresh results and reasons pr
   const exporter = new Pwf3OtlpExporter({
     endpoint: "http://127.0.0.1:4318",
     fetchImpl: async (url, init) => {
-      bodies[new URL(url).pathname] = init.body;
+      bodies[new URL(url).pathname] = init?.body ?? "";
       return { ok: true, status: 200 };
     },
   });
