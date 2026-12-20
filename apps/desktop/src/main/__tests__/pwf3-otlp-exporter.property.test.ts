@@ -1,7 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import {
-  createPwf3OtlpExporterFromEnv,
   PWF3_OTLP_ALLOW_REMOTE_ENV,
   PWF3_OTLP_ENDPOINT_ENV,
   PWF3_OTLP_INTERVAL_MS_ENV,
@@ -13,7 +12,6 @@ import {
 describe("PWF3 OTLP exporter configuration", () => {
   it("stays disabled with zero overhead when PWRAGENT_FEDERATION_OTLP_ENDPOINT is unset", () => {
     expect(resolvePwf3OtlpConfig({})).toEqual({ enabled: false });
-    expect(createPwf3OtlpExporterFromEnv({ env: {} })).toBeUndefined();
   });
 
   it.each([

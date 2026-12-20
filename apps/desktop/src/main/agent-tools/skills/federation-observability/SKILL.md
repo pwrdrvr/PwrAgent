@@ -23,8 +23,11 @@ Call `get_federation_telemetry` first to diagnose traffic right away:
   by `wireBytes` descending.
 - `resetsAndRefusals`: `subResetsSent`, `subResetsReceived`,
   `subResetsByReason`, `refusalsTotal`, `refusalsByReason`.
-- `otlpExporter`: whether OTLP export is currently active (`source`: `"env"`,
-  `"runtime"`, or `"disabled"`), its `endpoint`, `intervalMs`, and batch counts.
+- `otlpExporter`: whether OTLP export is currently active (`source`: `"runtime"`
+  for an agent's session choice, `"env"`, `"settings"` for the operator's saved
+  Settings choice, or `"disabled"`), its `endpoint`, `intervalMs`, batch counts,
+  and after a failed export `lastErrorKind` (`"rejected"` with
+  `lastErrorStatus`, `"timeout"`, or `"unreachable"`).
 
 Pass `peerId` to focus on one peer, `topTalkersLimit` (1-50) to bound rows, or
 `includeCounters: false` for compact polling snapshots. If the operator wants a
@@ -36,7 +39,10 @@ render Markdown tables or an SVG/HTML chart.
 Start a local loopback OTLP collector, then call
 `configure_federation_observability` on the running instance. Runtime MCP
 enablement accepts **loopback URLs only** (`127.0.0.1`, `localhost`, `[::1]`)
-and requires no PwrAgent restart.
+and requires no PwrAgent restart. It survives a Federation stop/start but not
+an app quit. For export that persists, point the operator to Settings →
+Troubleshooting → Telemetry export. Any change they save there replaces your
+session choice.
 
 ### Option A: Aspire Dashboard (fastest lightweight live charts + logs)
 
@@ -182,7 +188,10 @@ PromQL zstd wire savings ratio:
 
 - Call `configure_federation_observability` with `{}` to inspect current OTLP
   status, `otlpSource`, and startup environment variable names.
-- Startup environment variables (for persistent or launch-time export):
+- Persistent export: the operator's Settings → Troubleshooting → Telemetry
+  export card, saved as `[observability]` in the profile's `config.toml`.
+- Startup environment variables (launch-time export; they override and lock the
+  Settings card):
   - `PWRAGENT_FEDERATION_OTLP_ENDPOINT` — loopback OTLP/HTTP base URL
   - `PWRAGENT_FEDERATION_OTLP_INTERVAL_MS` — export interval (`1000`-`300000`, default `15000`)
   - `PWRAGENT_FEDERATION_OTLP_ALLOW_REMOTE=1` — opt-in for non-loopback `https://` collectors at launch (never allowed via MCP)

@@ -1106,6 +1106,8 @@ export const DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL =
   "diagnostics:start-codex-protocol-capture";
 export const DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL =
   "diagnostics:stop-codex-protocol-capture";
+export const DIAGNOSTICS_TELEMETRY_EXPORT_STATUS_CHANNEL =
+  "diagnostics:telemetry-export-status";
 export const INTEGRATED_TERMINAL_LIST_CHANNEL = "integrated-terminal:list";
 export const INTEGRATED_TERMINAL_SET_PANEL_HIDDEN_CHANNEL =
   "integrated-terminal:set-panel-hidden";

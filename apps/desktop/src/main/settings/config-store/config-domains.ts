@@ -142,6 +142,7 @@ export type ConfigDomainMap = Readonly<{
   ui: ConfigSection<"ui">;
   integratedTerminal: ConfigSection<"integratedTerminal">;
   network: ConfigSection<"network">;
+  observability: ConfigSection<"observability">;
   imageUploads: ConfigSection<"imageUploads">;
   factory: ConfigSection<"factory">;
 }>;
@@ -163,6 +164,7 @@ export const CONFIG_DOMAIN_KEYS = [
   "ui",
   "integratedTerminal",
   "network",
+  "observability",
   "imageUploads",
   "factory",
 ] as const satisfies readonly (keyof ConfigDomainMap)[];
@@ -353,6 +355,7 @@ export function normalizeConfigDomains(params: {
     ui: config.ui ?? {},
     integratedTerminal: config.integratedTerminal ?? {},
     network: config.network ?? {},
+    observability: config.observability ?? {},
     imageUploads: config.imageUploads ?? {},
     factory: config.factory ?? {},
   });

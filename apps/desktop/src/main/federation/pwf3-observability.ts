@@ -23,8 +23,8 @@ import {
   summarizeFederationTrafficHistory,
 } from "./federation-traffic-capture";
 import { snapshotPwf3Telemetry } from "./pwf3-telemetry";
+import { clampOtlpExportIntervalMs, normalizeOtlpEndpoint } from "@pwragent/shared/otlp-export";
 import {
-  createPwf3OtlpExporterFromEnv,
   PWF3_OTLP_ALLOW_REMOTE_ENV,
   PWF3_OTLP_ENDPOINT_ENV,
   PWF3_OTLP_INTERVAL_MS_ENV,
@@ -180,6 +180,18 @@ export interface Pwf3ObservabilityHooks {
   otlpExporter?: Pwf3OtlpExporter;
   otlpFetch?: OtlpFetch;
   env?: Record<string, string | undefined>;
+  /** The profile's saved Telemetry export setting (`[observability]` in config.toml). */
+  readOtlpSettings?: () => Pwf3OtlpSettings | undefined;
+}
+
+export type Pwf3OtlpSettings = {
+  enabled?: boolean;
+  endpoint?: string;
+  intervalMs?: number;
+};
+
+function otlpSettingsKey(settings: Pwf3OtlpSettings | undefined): string {
+  return JSON.stringify([settings?.enabled ?? false, settings?.endpoint ?? "", settings?.intervalMs ?? null]);
 }
 
 /**
@@ -201,53 +213,187 @@ export class Pwf3ObservabilityHub {
   private readonly onTrafficRecord: NonNullable<Pwf3ObservabilityHooks["onTrafficRecord"]>;
   private otlp?: Pwf3OtlpExporter;
   private otlpSource: FederationOtlpConfigSource = "disabled";
-  private readonly customOtlp: boolean;
+  /** Endpoint and interval of the live exporter, or "custom" for an injected one. */
+  private otlpKey?: string;
+  private readonly customOtlp?: Pwf3OtlpExporter;
+  /**
+   * An agent's choice through `configure_federation_observability`. It lasts
+   * until the process exits, survives Federation restarts, and gives way when
+   * the operator changes the saved setting.
+   */
+  private sessionChoice?: { enabled: false } | { enabled: true; endpoint: string; intervalMs: number };
+  private settingsKey?: string;
+  private readonly warnedInvalid = new Set<string>();
+  /** Between stop() and the next start(): keep the choice, run no timers. */
+  private suspended = false;
   private lastIdentity?: { instanceId?: string; appVersion?: string };
 
   constructor(private readonly hooks: Pwf3ObservabilityHooks = {}) {
     this.now = hooks.now ?? (() => Date.now());
     this.onTrafficRecord = hooks.onTrafficRecord ?? recordFederationTraffic;
-    this.customOtlp = hooks.otlpExporter !== undefined;
-    this.otlp = hooks.otlpExporter;
-    if (this.otlp) {
+    this.customOtlp = hooks.otlpExporter;
+    if (this.customOtlp) {
+      this.otlp = this.customOtlp;
+      this.otlpKey = "custom";
       this.otlpSource = "runtime";
+      this.otlp.setBeforeFlush(() => this.syncConnectionGauges());
     }
-    this.otlp?.setBeforeFlush(() => this.syncConnectionGauges());
   }
 
   start(identity?: { instanceId?: string; appVersion?: string }): void {
     if (identity) {
       this.lastIdentity = { ...this.lastIdentity, ...identity };
     }
-    if (!this.customOtlp && !this.otlp) {
-      this.otlp = createPwf3OtlpExporterFromEnv({
-        env: this.hooks.env,
-        instanceId: this.lastIdentity?.instanceId,
-        appVersion: this.lastIdentity?.appVersion,
-        now: this.now,
-        fetchImpl: this.hooks.otlpFetch,
-      });
-      if (this.otlp) {
-        this.otlpSource = "env";
-      }
-    } else if (this.otlp && this.lastIdentity) {
-      this.otlp.setResourceIdentity(this.lastIdentity);
-    }
-    this.otlp?.setBeforeFlush(() => this.syncConnectionGauges());
-    this.otlp?.start();
+    this.suspended = false;
+    this.settingsKey = otlpSettingsKey(this.readOtlpSettings());
+    this.reconcileOtlp();
   }
 
   stop(): void {
+    // Federation restarts call stop() then start(). The exporter and the
+    // choice behind it outlive the restart; only its timers stop.
+    this.suspended = true;
     this.otlp?.setBeforeFlush(undefined);
     this.otlp?.stop();
-    if (!this.customOtlp) {
-      this.otlp = undefined;
-      this.otlpSource = "disabled";
-    }
     for (const tracked of this.activeSessions.values()) {
       tracked.detachedByStop = true;
     }
     this.activeSessions.clear();
+  }
+
+  /**
+   * Re-read the saved Telemetry export setting. A changed setting is the
+   * operator's latest choice, so it replaces an agent's session choice.
+   * Writes to other settings leave everything as it is.
+   */
+  refreshOtlpSettings(): void {
+    const settings = this.readOtlpSettings();
+    const key = otlpSettingsKey(settings);
+    if (key === this.settingsKey) return;
+    this.settingsKey = key;
+    this.sessionChoice = undefined;
+    if (this.reconcileOtlp() && this.otlpSource === "settings") {
+      this.recordOtlpEnabled("settings");
+    }
+  }
+
+  /** The operator changed Telemetry export in Settings: drop an agent's session choice. */
+  clearOtlpSessionChoice(): void {
+    if (!this.sessionChoice) return;
+    this.sessionChoice = undefined;
+    if (this.reconcileOtlp() && this.otlpSource !== "disabled") {
+      this.recordOtlpEnabled(this.otlpSource);
+    }
+  }
+
+  private readOtlpSettings(): Pwf3OtlpSettings | undefined {
+    try {
+      return this.hooks.readOtlpSettings?.();
+    } catch {
+      return undefined;
+    }
+  }
+
+  private warnInvalidOnce(source: string, reason: string): void {
+    const key = `${source}:${reason}`;
+    if (this.warnedInvalid.has(key)) return;
+    this.warnedInvalid.add(key);
+    log.warn("ignoring invalid OTLP export configuration", { source, reason });
+  }
+
+  /** Precedence: agent session, then launch environment, then the saved setting. */
+  private desiredOtlp():
+    | { source: Exclude<FederationOtlpConfigSource, "disabled">; endpoint: string; intervalMs: number }
+    | { source: "runtime"; custom: Pwf3OtlpExporter }
+    | undefined {
+    if (this.sessionChoice) {
+      return this.sessionChoice.enabled
+        ? { source: "runtime", endpoint: this.sessionChoice.endpoint, intervalMs: this.sessionChoice.intervalMs }
+        : undefined;
+    }
+    if (this.customOtlp) return { source: "runtime", custom: this.customOtlp };
+    const env = this.hooks.env ?? process.env;
+    if (env[PWF3_OTLP_ENDPOINT_ENV]?.trim()) {
+      const resolved = resolvePwf3OtlpConfig(env);
+      if (!resolved.enabled) {
+        this.warnInvalidOnce("env", resolved.invalidReason ?? "invalid");
+        return undefined;
+      }
+      return { source: "env", endpoint: resolved.endpoint, intervalMs: resolved.intervalMs };
+    }
+    const settings = this.readOtlpSettings();
+    if (!settings?.enabled || !settings.endpoint) return undefined;
+    // Settings, like the agent tool, never reach a remote collector.
+    const normalized = normalizeOtlpEndpoint(settings.endpoint);
+    if (!normalized.ok) {
+      this.warnInvalidOnce("settings", normalized.reason);
+      return undefined;
+    }
+    return {
+      source: "settings",
+      endpoint: normalized.endpoint,
+      intervalMs: clampOtlpExportIntervalMs(settings.intervalMs),
+    };
+  }
+
+  /**
+   * Make the live exporter match the desired choice. The same endpoint and
+   * interval keep the same exporter, so cumulative metrics continue. Returns
+   * true when it replaced the exporter.
+   */
+  private reconcileOtlp(): boolean {
+    const desired = this.desiredOtlp();
+    const key = !desired
+      ? undefined
+      : "custom" in desired
+        ? "custom"
+        : `${desired.endpoint}|${desired.intervalMs}`;
+    let replaced = false;
+    if (key !== this.otlpKey) {
+      this.otlp?.setBeforeFlush(undefined);
+      this.otlp?.stop();
+      this.otlp = !desired
+        ? undefined
+        : "custom" in desired
+          ? desired.custom
+          : new Pwf3OtlpExporter({
+            endpoint: desired.endpoint,
+            intervalMs: desired.intervalMs,
+            instanceId: this.lastIdentity?.instanceId,
+            appVersion: this.lastIdentity?.appVersion,
+            now: this.now,
+            fetchImpl: this.hooks.otlpFetch,
+          });
+      this.otlpKey = key;
+      replaced = true;
+      if (!desired) log.info("federation OTLP exporter disabled");
+    } else if (this.otlp && this.lastIdentity) {
+      this.otlp.setResourceIdentity(this.lastIdentity);
+    }
+    this.otlpSource = desired?.source ?? "disabled";
+    if (this.otlp && !this.suspended) {
+      this.otlp.setBeforeFlush(() => this.syncConnectionGauges());
+      this.otlp.start();
+    }
+    return replaced;
+  }
+
+  private recordOtlpEnabled(source: FederationOtlpConfigSource): void {
+    const status = this.otlp?.status();
+    if (!status) return;
+    this.otlp?.recordLogEvent({
+      severity: "INFO",
+      body: "federation.observability.otlp.enabled",
+      attributes: {
+        "otlp.source": source,
+        "otlp.interval_ms": status.intervalMs ?? 0,
+      },
+    });
+    log.info("federation OTLP exporter enabled", {
+      source,
+      endpoint: status.endpoint,
+      intervalMs: status.intervalMs,
+    });
   }
 
   async configureOtlp(
@@ -274,21 +420,22 @@ export class Pwf3ObservabilityHub {
       envVars,
       ...(flushed !== undefined ? { flushed } : {}),
     });
+    // An explicit flush request skips any collector backoff.
+    const flush = async () => args.flushNow && this.otlp
+      ? await this.otlp.flush({ force: true })
+      : undefined;
 
     const isReadOnly =
       args.otlpEnabled === undefined
       && args.otlpEndpoint === undefined
       && args.otlpIntervalMs === undefined;
     if (isReadOnly) {
-      const flushed = args.flushNow && this.otlp ? await this.otlp.flush() : undefined;
-      return { ok: true, data: buildResult(flushed) };
+      return { ok: true, data: buildResult(await flush()) };
     }
 
     if (args.otlpEnabled === false) {
-      this.otlp?.setBeforeFlush(undefined);
-      this.otlp?.stop();
-      this.otlp = undefined;
-      this.otlpSource = "disabled";
+      this.sessionChoice = { enabled: false };
+      this.reconcileOtlp();
       log.info("federation OTLP runtime exporter disabled");
       return { ok: true, data: buildResult() };
     }
@@ -326,34 +473,14 @@ export class Pwf3ObservabilityHub {
       };
     }
 
-    this.otlp?.setBeforeFlush(undefined);
-    this.otlp?.stop();
-    this.otlp = new Pwf3OtlpExporter({
+    this.sessionChoice = {
+      enabled: true,
       endpoint: validated.endpoint,
       intervalMs: validated.intervalMs,
-      timeoutMs: validated.timeoutMs,
-      instanceId: this.lastIdentity?.instanceId,
-      appVersion: this.lastIdentity?.appVersion,
-      now: this.now,
-      fetchImpl: this.hooks.otlpFetch,
-    });
-    this.otlpSource = "runtime";
-    this.otlp.setBeforeFlush(() => this.syncConnectionGauges());
-    this.otlp.start();
-    this.otlp.recordLogEvent({
-      severity: "INFO",
-      body: "federation.observability.otlp.enabled",
-      attributes: {
-        "otlp.source": "runtime",
-        "otlp.interval_ms": validated.intervalMs,
-      },
-    });
-    log.info("federation OTLP runtime exporter enabled", {
-      endpoint: validated.endpoint,
-      intervalMs: validated.intervalMs,
-    });
-    const flushed = args.flushNow ? await this.otlp.flush() : undefined;
-    return { ok: true, data: buildResult(flushed) };
+    };
+    this.reconcileOtlp();
+    this.recordOtlpEnabled("runtime");
+    return { ok: true, data: buildResult(await flush()) };
   }
 
   observeSession(

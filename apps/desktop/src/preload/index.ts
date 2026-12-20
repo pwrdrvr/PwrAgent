@@ -1322,6 +1322,7 @@ import {
   DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL,
   DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL,
   DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL,
+  DIAGNOSTICS_TELEMETRY_EXPORT_STATUS_CHANNEL,
   INTEGRATED_TERMINAL_RENAME_CHANNEL,
   INTEGRATED_TERMINAL_CLOSE_CHANNEL,
   INTEGRATED_TERMINAL_CONTEXT_MENU_CHANNEL,
@@ -3233,6 +3234,11 @@ const desktopApi = Object.freeze({
   stopCodexProtocolCapture: async (): Promise<
     CodexProtocolCaptureResult | undefined
   > => await ipcRenderer.invoke(DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL),
+  readTelemetryExportStatus: async (
+    request?: import("@pwragent/shared/otlp-export").TelemetryExportStatusRequest,
+  ): Promise<
+    import("@pwragent/shared/contracts/federation-tools").ConfigureFederationObservabilityResult | undefined
+  > => await ipcRenderer.invoke(DIAGNOSTICS_TELEMETRY_EXPORT_STATUS_CHANNEL, request),
   onHeapSnapshotCaptured: (
     callback: (result: CaptureHeapSnapshotResult) => void,
   ): (() => void) => {

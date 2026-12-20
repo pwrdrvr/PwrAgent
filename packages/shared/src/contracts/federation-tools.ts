@@ -483,7 +483,16 @@ export type Pwf3TelemetryCounterSnapshot = {
   receivedBytes: Record<string, number>;
 };
 
-export type FederationOtlpConfigSource = "runtime" | "env" | "disabled";
+/**
+ * Who chose the live OTLP exporter: `runtime` is an agent's
+ * `configure_federation_observability` call for this session, `env` the
+ * `PWRAGENT_FEDERATION_OTLP_*` launch variables, and `settings` the profile's
+ * Settings → Troubleshooting → Telemetry export.
+ */
+export type FederationOtlpConfigSource = "runtime" | "env" | "settings" | "disabled";
+
+/** Content-free category of the last failed export. */
+export type FederationOtlpErrorKind = "rejected" | "timeout" | "unreachable";
 
 export type ConfigureFederationObservabilityToolArgs = {
   /** Enable or disable live loopback OTLP/HTTP JSON export on this running instance. Omit to read current settings. */
@@ -522,6 +531,9 @@ export type GetFederationTelemetryResult = {
     failedBatches?: number;
     lastExportAt?: number;
     lastErrorAt?: number;
+    lastErrorKind?: FederationOtlpErrorKind;
+    /** HTTP status when `lastErrorKind` is `rejected`. */
+    lastErrorStatus?: number;
   };
   peers: FederationTelemetryPeerSummary[];
   peersTruncated: boolean;

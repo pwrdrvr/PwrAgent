@@ -25,6 +25,12 @@ import {
 } from "@pwragent/shared/hot-cpu-rules";
 import type { DesktopCheckoutHibernationPolicy } from "@pwragent/shared/checkout-hibernation-policy";
 import {
+  clampOtlpExportIntervalMs,
+  describeOtlpEndpointRejection,
+  normalizeOtlpEndpoint,
+  OTLP_EXPORT_INTERVAL_DEFAULT_MS,
+} from "@pwragent/shared/otlp-export";
+import {
   assertValidProviderEnvOverlay,
   parseProviderEnvOverlayTable,
   providerEnvOverlayTablePath,
@@ -370,6 +376,13 @@ export type DesktopSettingsConfig = {
   };
   network?: {
     proxy?: DesktopNetworkProxyConfig;
+  };
+  /** Settings → Troubleshooting → Telemetry export (`[observability]`). */
+  observability?: {
+    otlpEnabled?: boolean;
+    /** Loopback OTLP/HTTP base URL, kept while export is off. */
+    otlpEndpoint?: string;
+    otlpIntervalMs?: number;
   };
   factory?: {
     /** `require_exact_head_review`: only an exact-head review covers a PR. */
@@ -1758,6 +1771,10 @@ export function desktopSettingsPatchToEdits(
     }
   }
 
+  if (patch.observability) {
+    observabilityPatchEdits(patch.observability, edits);
+  }
+
   if (patch.imageUploads?.pastedImageMaxPatches !== undefined) {
     const pastedImageMaxPatches = patch.imageUploads.pastedImageMaxPatches;
     if (pastedImageMaxPatches === DEFAULT_PASTED_IMAGE_MAX_PATCHES) {
@@ -2947,6 +2964,7 @@ function normalizeDesktopConfig(
   const onboarding = tables["onboarding"];
   const experimental = tables["experimental"];
   const imageUploads = tables["image_uploads"];
+  const observability = tables["observability"];
   const updates = tables["updates"];
   const integratedTerminal = tables["integrated_terminal"];
   const networkProxy = readNetworkProxyConfig(tables["network.proxy"]);
@@ -3296,6 +3314,11 @@ function normalizeDesktopConfig(
       ),
     },
     network: { proxy: networkProxy },
+    observability: {
+      otlpEnabled: readBoolean(observability?.otlp_enabled),
+      otlpEndpoint: readString(observability?.otlp_endpoint),
+      otlpIntervalMs: readNumber(observability?.otlp_interval_ms),
+    },
     factory: (() => {
       const workflowLibrary = readFactoryWorkflowLibrary(factory);
       const hasWorkflowLibrary = workflowLibrary.workflows.length > 0
@@ -4063,6 +4086,10 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
 
   if (config.imageUploads && hasDefinedValue(config.imageUploads)) {
     pruned.imageUploads = config.imageUploads;
+  }
+
+  if (config.observability && hasDefinedValue(config.observability)) {
+    pruned.observability = config.observability;
   }
 
   if (config.updates && hasDefinedValue(config.updates)) {
@@ -6644,4 +6671,37 @@ function normalizeOpenAIDecisionsSettings(
         ...(apiKeyId ? { apiKeyId } : {}),
       }
     : undefined;
+}
+
+/**
+ * `[observability]` holds only values that differ from the defaults: off,
+ * no collector and a 15 s interval. A collector URL is kept when export is
+ * turned off so the next switch-on reuses it. Only loopback collectors can
+ * be saved; a remote one needs the launch environment.
+ */
+function observabilityPatchEdits(
+  patch: NonNullable<DesktopSettingsConfigPatch["observability"]>,
+  edits: TomlEdit[],
+): void {
+  const key = (name: string) => ["observability", name];
+  if (patch.otlpEnabled !== undefined) {
+    edits.push(patch.otlpEnabled
+      ? { op: "set", path: key("otlp_enabled"), value: true }
+      : { op: "delete", path: key("otlp_enabled") });
+  }
+  if (patch.otlpEndpoint !== undefined) {
+    if (!patch.otlpEndpoint.trim()) {
+      edits.push({ op: "delete", path: key("otlp_endpoint") });
+    } else {
+      const normalized = normalizeOtlpEndpoint(patch.otlpEndpoint);
+      if (!normalized.ok) throw new Error(describeOtlpEndpointRejection(normalized.reason));
+      edits.push({ op: "set", path: key("otlp_endpoint"), value: normalized.endpoint });
+    }
+  }
+  if (patch.otlpIntervalMs !== undefined) {
+    const intervalMs = clampOtlpExportIntervalMs(patch.otlpIntervalMs);
+    edits.push(intervalMs === OTLP_EXPORT_INTERVAL_DEFAULT_MS
+      ? { op: "delete", path: key("otlp_interval_ms") }
+      : { op: "set", path: key("otlp_interval_ms"), value: intervalMs });
+  }
 }
