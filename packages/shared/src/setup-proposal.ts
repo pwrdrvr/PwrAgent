@@ -55,6 +55,8 @@ export interface SetupProposal extends SetupDiscovery {
   approvedGrants: FactorySetupGrant[];
   outcome?: FactorySetupOutcome;
   reason?: string;
+  deliveryFailed?: boolean;
+  selfApprovalRefused?: boolean;
 }
 
 export type SetupProposalDecision = { id: string; version: number } & (
