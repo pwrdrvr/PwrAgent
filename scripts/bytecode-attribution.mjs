@@ -46,8 +46,15 @@ export function annotateBytecode(root, module, records) {
     }
   }
   const runtimeChunk = runtimeFiles.has(module.file);
-  if (!map && module.variant === "production" && !runtimeChunk) throw new Error(`Missing production source map: ${module.file}`);
-  return records.map(({ positions, initialSuspendAtStart, ...record }, index) => {
+  const production = module.variant === "production";
+  if (!map && production && !runtimeChunk) throw new Error(`Missing production source map: ${module.file}`);
+  const moduleEntry = production
+    ? records.findIndex(({ name, initialSuspendAtStart }) => name === "(anonymous)" && initialSuspendAtStart)
+    : -1;
+  return records.map(({ positions, initialSuspendAtStart: _initialSuspendAtStart, ...record }, index) => {
+    // vm.SourceTextModule can print internal VM frames before compiling the
+    // ESM entry. Their positions belong to the VM's source.
+    if (index < moduleEntry) return { ...record, classification: "synthetic-compiler-runtime" };
     const position = positions.find((value) => value > 0) ?? positions[0];
     const node = position === undefined ? undefined : containing(position);
     const location = ast.getLineAndCharacterOfPosition(position ?? 0);
@@ -71,9 +78,8 @@ export function annotateBytecode(root, module, records) {
     const source = original?.source ?? module.source;
     const parent = node?.parent;
     const bundlerWrapper = parent && ts.isCallExpression(parent) && ts.isIdentifier(parent.expression) && runtimeHelpers.has(parent.expression.text) && parent.arguments.includes(node);
-    // vm.SourceTextModule can print internal VM frames before the ESM entry.
-    const moduleWrapper = module.variant === "production"
-      ? record.name === "(anonymous)" && initialSuspendAtStart
+    const moduleWrapper = production
+      ? index === moduleEntry
       : index === 0 || (module.variant === "Vitest" && functions[0]?.node === node);
     const classification = runtimeChunk ? "synthetic-bundler-runtime"
       : moduleWrapper ? "synthetic-module-wrapper"

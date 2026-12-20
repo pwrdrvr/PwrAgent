@@ -93,9 +93,11 @@ scope. The build command is the normal contributor entry point.
   report retains sizes and locations, not disassembly. The application
   and test workers keep their existing V8 tier flags; Sparkplug is not disabled.
 - Native ESM/script and Vitest evaluator frames are labeled
-  `synthetic-module-wrapper`. Callbacks to the generated Rolldown runtime's
-  module-initializer helpers are `synthetic-bundler-wrapper`; only inventory
-  entries without maps are eligible to be the synthetic runtime itself.
+  `synthetic-module-wrapper`. VM frames emitted before the native ESM entry
+  are retained as `synthetic-compiler-runtime` without bundle source locations.
+  Callbacks to the generated Rolldown runtime's module-initializer helpers
+  are `synthetic-bundler-wrapper`. Only inventory entries without maps are
+  eligible to be the synthetic runtime itself.
   Nested first-party functions retain their own records and full budget.
   A similarly named first-party helper with a map is not exempt.
 - Bundled third-party functions are measured and labeled `third-party` using

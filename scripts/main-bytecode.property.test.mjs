@@ -110,23 +110,25 @@ it("returns one process's records in the caller's module order however the modul
 }, 60_000);
 
 it("keeps the production module wrapper classification when VM frames appear in its listing", () => {
-  const code = `${" ".repeat(464)}initialize();\nexport function mapped() { work(); }\n(() => { work(); })();`;
+  const code = `${" ".repeat(464)}initialize();\nexport function SourceTextModule() { work(); }\n(() => { work(); })();`;
   const module = {
     file: "fixture.js", variant: "production", code,
     map: { version: 3, sources: ["fixture.ts"], names: [], mappings: [[], [[0, 0, 0, 0]], []] },
   };
   const wrapper = { name: "(anonymous)", bytes: 44_849, positions: [0, 0, 0, 464], initialSuspendAtStart: true };
-  const mapped = { name: "mapped", bytes: 25_601, positions: [code.indexOf("work")] };
+  const mapped = { name: "SourceTextModule", bytes: 25_601, positions: [code.indexOf("work")] };
   const unmapped = { name: "(anonymous)", bytes: 25_601, positions: [code.lastIndexOf("work")] };
-  const vmConstructor = { name: "SourceTextModule", bytes: 437, positions: [12] };
+  const vmConstructor = { name: "SourceTextModule", bytes: 437, positions: mapped.positions };
   const vmCallback = { name: "(anonymous)", bytes: 51, positions: [14] };
 
   const classify = (records) => annotateBytecode(process.cwd(), module, records).map(({ classification }) => classification);
   expect(classify([wrapper, mapped, unmapped])).toEqual([
     "synthetic-module-wrapper", "first-party", "unmapped",
   ]);
-  expect(classify([vmConstructor, wrapper, mapped, unmapped, vmCallback])).toEqual([
-    "unmapped", "synthetic-module-wrapper", "first-party", "unmapped", "unmapped",
+  const [preEntry, ...chunk] = annotateBytecode(process.cwd(), module, [vmConstructor, wrapper, mapped, unmapped, vmCallback]);
+  expect(preEntry).toEqual({ name: "SourceTextModule", bytes: 437, classification: "synthetic-compiler-runtime" });
+  expect(chunk.map(({ classification }) => classification)).toEqual([
+    "synthetic-module-wrapper", "first-party", "unmapped", "unmapped",
   ]);
   expect(classify([unmapped, mapped])).toEqual(["unmapped", "first-party"]);
 });
