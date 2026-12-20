@@ -10,7 +10,16 @@ import {
 } from "@pwragent/shared/provider-picker";
 import { formatBackendLabel } from "../../lib/backend-label";
 import type { ComposerDropdownOption } from "./ComposerDropdown";
-import { providerRailTooltip, type ModelSettingsChoice } from "./ModelSettingsPicker";
+import type { ModelSettingsChoice } from "./ModelSettingsPicker";
+
+/**
+ * A provider rail row's tooltip: its details ("Runs on Codex · 9 models"),
+ * then why it cannot run. It lives here, beside the rows it reads, so that
+ * the Recent rows that borrow it do not load the picker component.
+ */
+export function providerRailTooltip(choice: Pick<ModelSettingsChoice, "description" | "tooltip">): string | undefined {
+  return [choice.description, choice.tooltip].filter(Boolean).join(". ") || undefined;
+}
 
 function providerPickerOption(
   entry: ProviderPickerEntry,

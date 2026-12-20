@@ -38,6 +38,7 @@ import {
   placeModelSettingsPanel,
   type ModelSettingsPanelPlacement,
 } from "./model-settings-picker-model";
+import { providerRailTooltip } from "./provider-picker-options";
 import { SteppedLevelBar } from "./SteppedLevelBar";
 import { cyberLabel, DaybreakIcon } from "../DaybreakIndicator";
 import { CyberAccess, cyberStatus, hasCyberChoices, type CyberPickerSettings } from "./CyberAccess";
@@ -1103,11 +1104,6 @@ function Disclosure(props: { label: string; hint?: ReactNode; children: ReactNod
       {expanded ? props.children : null}
     </>
   );
-}
-
-/** A provider rail row's tooltip: its details ("Runs on Codex · 9 models"), then why it cannot run. */
-export function providerRailTooltip(choice: Pick<ModelSettingsChoice, "description" | "tooltip">): string | undefined {
-  return [choice.description, choice.tooltip].filter(Boolean).join(". ") || undefined;
 }
 
 function ProviderRail({ choices, recent, searching, onActivate }: {
