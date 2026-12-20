@@ -531,12 +531,89 @@ it.each([
   expect(document.querySelector("dialog")).toBeNull();
 });
 
-it("keeps a sheet through activity during and after verification, until detachment", async () => {
+it.each([false, true])("shares a pending review summary only until thread activity (changed=%s)", async changed => {
+  const gate = Promise.withResolvers();
+  const verified = [];
+  let summaries = 0;
+  let block = false;
+  const { main, tick, invalidate } = await phone({
+    navigation: 4,
+    reviews: [7, 8].map(number => tuple("github.com", "Acme", "Web", number, "Review " + number)),
+    history(_cursor, _limit, rows) {
+      rows[0].set(3, "https://github.com/Acme/Web/pull/7 https://github.com/Acme/Web/pull/8");
+    },
+    async page(result, _, id, review) {
+      if (review) verified.push(review.get(4));
+      else if (block && ++summaries === 1) {
+        if (changed) result.get(6)[0].set(21, [tuple("github.com", "Acme", "Web", 7, "Review 7")]);
+        await gate.promise;
+      }
+      return result;
+    },
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  const chips = main.querySelectorAll("button.forge-chip");
+  block = true;
+  chips[0].click();
+  await tick();
+  document.querySelector("dialog button").click();
+  if (changed) {
+    invalidate();
+    await tick(450);
+  }
+  chips[1].click();
+  gate.resolve();
+  await tick();
+  expect(verified).toEqual([8]);
+  expect(summaries).toBe(changed ? 2 : 1);
+  expect(document.querySelector("dialog").textContent).not.toContain("Review 7");
+});
+
+it.each([false, true])("a failed live attachment read dismisses only its own sheet (reopened=%s)", async reopened => {
+  const gate = Promise.withResolvers();
+  let fail = false;
+  const { main, tick, invalidate } = await phone({
+    navigation: 4, reviews: [tuple("github.com", "Acme", "Web", 7, "Attached review")],
+    history(_cursor, _limit, rows) {
+      rows[0].set(3, "https://github.com/Acme/Web/pull/7");
+    },
+    async page(result, _, id, review) {
+      if (fail && !review) {
+        fail = false;
+        await gate.promise;
+        throw new Error("Temporary failure");
+      }
+      return result;
+    },
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  const chip = main.querySelector("button.forge-chip");
+  chip.click();
+  await tick();
+  expect(document.querySelector("dialog").textContent).toContain("Attached review");
+  fail = true;
+  invalidate();
+  await tick(450);
+  if (reopened) {
+    document.querySelector("dialog button").click();
+    chip.click();
+    await tick();
+  }
+  gate.resolve();
+  await tick();
+  if (reopened) expect(document.querySelector("dialog").textContent).toContain("Attached review");
+  else expect(document.querySelector("dialog")).toBeNull();
+});
+
+it.each(["live", "scrolled"])("keeps a sheet through activity until detachment (%s)", async position => {
   const gate = Promise.withResolvers();
   const reviews = [tuple("github.com", "Acme", "Web", 7, "Attached review")];
-  let checks = 0, summaries = 0;
+  let checks = 0, summaries = 0, compact = 0;
   const { main, tick, invalidate } = await phone({
     navigation: 4, reviews,
+    header() { compact++; },
     history(_cursor, _limit, rows) {
       rows[0].set(3, "https://github.com/Acme/Web/pull/7");
     },
@@ -556,17 +633,21 @@ it("keeps a sheet through activity during and after verification, until detachme
   await tick();
   const sheet = document.querySelector("dialog");
   expect(checks).toBe(1);
+  if (position === "scrolled") {
+    Object.defineProperties(main, { scrollHeight: { value: 2000 }, clientHeight: { value: 500 } });
+    main.scrollTop = 200;
+  }
   invalidate();
   await tick(450);
   expect(document.querySelector("dialog")).toBe(sheet);
   gate.resolve();
   await tick();
   expect(sheet.textContent).toContain("Attached review");
-  const before = summaries;
+  const before = summaries + compact;
   for (let i = 0; i < 50; i++) invalidate();
   await tick(450);
   expect(document.querySelector("dialog")).toBe(sheet);
-  expect(summaries - before).toBe(1);
+  expect(summaries + compact - before).toBe(1);
   expect(checks).toBe(1);
   reviews.length = 0;
   invalidate();
