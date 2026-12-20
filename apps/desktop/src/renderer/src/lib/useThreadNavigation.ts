@@ -179,6 +179,7 @@ import {
 } from "./navigation-stale-read-tripwire";
 import { observeNavigationLoadedRowWiggles } from "./navigation-wiggle-tripwire";
 import {
+  canonicalizeNavigationSelectionKey,
   navigationIdentityFromThreadKey,
   navigationIdentityKey,
   navigationPageErrorKind,
@@ -3974,12 +3975,51 @@ export function useThreadNavigation(
     "navigation.pinnedGroupCollapsed", readBridgedPinnedGroupCollapsed);
   const [bridgedPinnedThreadsOnTop] = useState(readBridgedPinnedThreadsOnTop);
   const pinnedThreadsOnTop = options.pinnedThreadsOnTop ?? bridgedPinnedThreadsOnTop;
-  const [selectedItemKey, setSelectedItemKey] = useRecoverableState<string | undefined>(
-    "navigation.selection", () => resumeState?.selection ? navigationThreadSelectionKey(resumeState.selection) : undefined,
+  const canonicalizeSelectionKey = useCallback(
+    (key: string | undefined): string | undefined =>
+      isPendingThreadStartSelectionKey(key)
+        ? key
+        : canonicalizeNavigationSelectionKey(key, rendererFederationTarget),
+    [rendererFederationTarget],
+  );
+  const [rawSelectedItemKey, setRawSelectedItemKey] = useRecoverableState<string | undefined>(
+    "navigation.selection", () => canonicalizeSelectionKey(
+      resumeState?.selection ? navigationThreadSelectionKey(resumeState.selection) : undefined,
+    ),
     // Materialization remains main-owned, but its old hook's pending row and
     // completion callback cannot be rebound to the recovered subtree. Return
     // to the ordinary empty selection instead of retaining an unresolved key.
-    (saved) => isStartingLaunchpadSelectionKey(saved) || isPendingThreadStartSelectionKey(saved) ? undefined : saved,
+    (saved) => isStartingLaunchpadSelectionKey(saved) || isPendingThreadStartSelectionKey(saved)
+      ? undefined
+      : canonicalizeSelectionKey(saved),
+  );
+  const selectedItemKey = useMemo(
+    () => canonicalizeSelectionKey(rawSelectedItemKey),
+    [canonicalizeSelectionKey, rawSelectedItemKey],
+  );
+  // Tracks the latest pending canonical selection synchronously so functional
+  // updaters evaluate without deferring `selectionEpochRef` increments into
+  // React state updaters (which are async and double-invoked in StrictMode).
+  const pendingSelectedItemKeyRef = useRef<string | undefined>(selectedItemKey);
+  const selectionEpochRef = useRef(0);
+  const setSelectedItemKey = useCallback(
+    (
+      next:
+        | string
+        | undefined
+        | ((current: string | undefined) => string | undefined),
+    ): void => {
+      const canonicalCurrent = canonicalizeSelectionKey(pendingSelectedItemKeyRef.current);
+      const canonicalNext = canonicalizeSelectionKey(
+        typeof next === "function" ? next(canonicalCurrent) : next,
+      );
+      if (canonicalNext !== canonicalCurrent) {
+        pendingSelectedItemKeyRef.current = canonicalNext;
+        selectionEpochRef.current += 1;
+      }
+      setRawSelectedItemKey(canonicalNext);
+    },
+    [canonicalizeSelectionKey, setRawSelectedItemKey],
   );
   const initialSelectionEstablishedRef = useRecoverableRef("navigation.initialSelectionEstablished", Boolean(resumeState));
   const restoringSelectionKeyRef = useRef(resumeState?.selection ? navigationThreadSelectionKey(resumeState.selection) : undefined);
@@ -4324,6 +4364,7 @@ export function useThreadNavigation(
         forcePreferredSelection?: boolean;
         preferredOptimisticThread?: NavigationThreadSummary;
         preferredSelectionKey?: string;
+        selectionEpoch?: number;
         owners?: FederationTarget[];
         invalidatedOnly?: boolean;
         diagnosticCause?: NavigationDiagnosticCause;
@@ -5025,10 +5066,14 @@ export function useThreadNavigation(
 
   const performRefresh = useCallback(async (
     preferredSelectionKey?: string, preferredOptimisticThread?: NavigationThreadSummary, forcePreferredSelection = false,
-    options?: NavigationRefreshOptions,
+    options?: NavigationRefreshOptions & { selectionEpoch?: number },
   ): Promise<void> => {
-    if (preferredOptimisticThread) setOptimisticThread(preferredOptimisticThread);
-    if (preferredSelectionKey) setSelectedItemKey((current) => forcePreferredSelection || !current ? preferredSelectionKey : current);
+    const selectionCurrent = options?.selectionEpoch === undefined
+      || options.selectionEpoch === selectionEpochRef.current;
+    if (preferredOptimisticThread && selectionCurrent) setOptimisticThread(preferredOptimisticThread);
+    if (preferredSelectionKey && selectionCurrent) {
+      setSelectedItemKey((current) => forcePreferredSelection || !current ? preferredSelectionKey : current);
+    }
     await refreshBoundedNavigation(options?.owners, options?.invalidatedOnly === true, options?.diagnosticCause,
       options?.diagnosticTrigger, options?.includeDirectoryIndex, true);
   }, [refreshBoundedNavigation, setSelectedItemKey]);
@@ -5047,6 +5092,7 @@ export function useThreadNavigation(
         forcePreferredSelection,
         preferredOptimisticThread,
         preferredSelectionKey,
+        selectionEpoch: selectionEpochRef.current,
         owners: options?.owners,
         invalidatedOnly: options?.invalidatedOnly === true,
       };
@@ -5081,6 +5127,7 @@ export function useThreadNavigation(
               diagnosticCause: nextRequest.diagnosticCause,
               diagnosticTrigger: nextRequest.diagnosticTrigger,
               includeDirectoryIndex: nextRequest.includeDirectoryIndex,
+              selectionEpoch: nextRequest.selectionEpoch,
               owners: nextRequest.owners,
               invalidatedOnly: nextRequest.invalidatedOnly,
             }
@@ -6802,7 +6849,10 @@ export function useThreadNavigation(
     threads,
     initialSelectionEstablishedRef,
   ]);
-  const displaySelectionKey = selectedItemKey ?? initialFallbackSelectionKey;
+  const displaySelectionKey = useMemo(
+    () => canonicalizeSelectionKey(selectedItemKey ?? initialFallbackSelectionKey),
+    [canonicalizeSelectionKey, initialFallbackSelectionKey, selectedItemKey],
+  );
   displaySelectionKeyRef.current = displaySelectionKey;
   const launchpadError =
     launchpadErrorState && launchpadErrorState.selectionKey === displaySelectionKey
@@ -7006,7 +7056,15 @@ export function useThreadNavigation(
     selectedThreadDetailReady
     && !selectedWorkspaceHandoffPending;
   const selectedThread = useMemo(() => {
-    const authoritativeThread = selectedDetail.state?.detail?.thread;
+    const candidateDetail = selectedDetail.state?.detail?.thread;
+    // Never surface a thread detail whose identity disagrees with the sidebar's
+    // selected key; the thread frame and thread list must share one identity.
+    const authoritativeThread =
+      candidateDetail
+      && selectedThreadKey !== undefined
+      && threadSummaryIdentityKey(candidateDetail) === selectedThreadKey
+        ? candidateDetail
+        : undefined;
     if (!authoritativeThread) return selectedRow;
     const detailThread = restorePendingEnvironmentFailure(
       authoritativeThread,
@@ -7029,7 +7087,7 @@ export function useThreadNavigation(
       : hydrated;
     return rendererFederationTarget?.scope !== "remote" && configured.federation?.ref.target.scope === "remote"
       ? { ...configured, pinnedRank: selectedRow?.pinnedRank } : configured;
-  }, [selectedDetail.state?.detail?.thread, selectedRow, optimisticThread, pendingEnvironmentFailures, rendererFederationTarget]);
+  }, [selectedDetail.state?.detail?.thread, selectedRow, selectedThreadKey, optimisticThread, pendingEnvironmentFailures, rendererFederationTarget]);
 
   const selectedDirectory = useMemo(() => {
     if (activeFederatedLaunchpad) {
@@ -7135,11 +7193,14 @@ export function useThreadNavigation(
     if (selectedLaunchpad.parentThreadId && isSubthreadLaunchpadKey(selectedLaunchpad.directoryKey)) {
       return undefined;
     }
-    return buildThreadIdentityKey(
+    return buildLaunchpadRelativeThreadKey(
       selectedLaunchpad.backend,
       selectedLaunchpad.sourceThreadId,
+      undefined,
+      selectedLaunchpad.federationTarget ?? rendererFederationTarget,
+      localFederationInstanceId,
     );
-  }, [selectedLaunchpad]);
+  }, [localFederationInstanceId, rendererFederationTarget, selectedLaunchpad]);
 
   const subthreadLaunchpadDrafts = useMemo((): SubthreadLaunchpadDraft[] => {
     const drafts: SubthreadLaunchpadDraft[] = [];
@@ -7488,11 +7549,12 @@ export function useThreadNavigation(
       federationTarget?: FederationTarget;
       threadId: string;
     }): Promise<void> => {
-      const threadKey = params.federationTarget
-        && isRemoteFederationTarget(params.federationTarget)
+      const effectiveTarget = params.federationTarget ?? rendererFederationTarget;
+      const threadKey = effectiveTarget
+        && isRemoteFederationTarget(effectiveTarget)
         ? federatedThreadIdentityKey({
             backend: params.backend,
-            target: params.federationTarget,
+            target: effectiveTarget,
             threadId: params.threadId,
           })
         : buildThreadIdentityKey(params.backend, params.threadId);
@@ -7502,7 +7564,7 @@ export function useThreadNavigation(
           && candidate.id === params.threadId
           && federationTargetsEqual(
             candidate.federation?.ref.target,
-            params.federationTarget,
+            effectiveTarget,
           ),
       );
       if (thread) {
@@ -7513,7 +7575,7 @@ export function useThreadNavigation(
       await refresh(threadKey, undefined, true, { invalidatedOnly: true, includeDirectoryIndex: true,
         diagnosticTrigger: "action/show-thread" });
     },
-    [refresh, selectThread, state.rows, setSelectedItemKey],
+    [refresh, rendererFederationTarget, selectThread, state.rows, setSelectedItemKey],
   );
 
   const selectSubthreadLaunchpadParent = useCallback((directoryKey: string): void => {
@@ -8266,7 +8328,7 @@ export function useThreadNavigation(
               }
             : undefined,
         };
-        const nextThreadKey = buildThreadIdentityKey(response.backend, response.threadId);
+        const nextThreadKey = threadSummaryIdentityKey(optimisticFork);
         // Drop the fork directly below the card it was spawned from, and let
         // the order write land before the refresh below reads it back.
         await insertSubthreadBelowSource(
@@ -8989,7 +9051,7 @@ export function useThreadNavigation(
         }
         return;
       }
-      await refresh(buildThreadIdentityKey(selectedThread.source, selectedThread.id));
+      await refresh(threadSummaryIdentityKey(selectedThread));
     } catch (error) {
       if (displaySelectionKeyRef.current === selectionAtStart) {
         setPickDirectoryError(
@@ -9046,8 +9108,15 @@ export function useThreadNavigation(
       }
       if (attachedAny) {
         try {
+          const effectiveTarget = target.federationTarget ?? rendererFederationTarget;
           await refresh(
-            buildThreadIdentityKey(target.backend, target.threadId),
+            effectiveTarget && isRemoteFederationTarget(effectiveTarget)
+              ? federatedThreadIdentityKey({
+                  backend: target.backend,
+                  target: effectiveTarget,
+                  threadId: target.threadId,
+                })
+              : buildThreadIdentityKey(target.backend, target.threadId),
           );
         } catch (error) {
           // The attach itself landed and the threadDirectories/updated
@@ -9378,7 +9447,7 @@ export function useThreadNavigation(
                       launchpadDefaults: response.defaults,
                     },
                 optimisticThread
-                  ? buildThreadIdentityKey(optimisticThread.source, optimisticThread.id)
+                  ? threadSummaryIdentityKey(optimisticThread)
                   : undefined
               )
             : current
@@ -10213,7 +10282,13 @@ export function useThreadNavigation(
     if (selectedItemKeyRef.current === buildLaunchpadSelectionKey(directoryKey)) {
       setSelectedItemKey(
         sourceThreadId && sourceBackend
-          ? buildThreadIdentityKey(sourceBackend, sourceThreadId)
+          ? buildLaunchpadRelativeThreadKey(
+              sourceBackend,
+              sourceThreadId,
+              launchpad?.parentThreadInstanceId,
+              launchpad?.federationTarget ?? rendererFederationTarget,
+              localFederationInstanceId,
+            )
           : undefined,
       );
     }
@@ -10243,8 +10318,10 @@ export function useThreadNavigation(
     activeFederatedLaunchpad,
     desktopApi,
     directories,
+    localFederationInstanceId,
     publishDiscardLaunchpadError,
     detachedSubthreadLaunchpadKeysRef,
+    rendererFederationTarget,
     setFederatedLaunchpad,
     setLocalLaunchpads,
     setSelectedItemKey,

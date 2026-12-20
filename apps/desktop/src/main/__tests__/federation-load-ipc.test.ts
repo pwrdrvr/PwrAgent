@@ -240,6 +240,7 @@ describe("federation read-instance-load ipc", () => {
       peer,
       initialThread: {
         backend: "codex",
+        federationTarget: peer.target,
         messageId: "assistant-message-7",
         threadId: "thread-7",
       },
