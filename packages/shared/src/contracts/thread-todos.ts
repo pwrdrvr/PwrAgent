@@ -860,6 +860,8 @@ export type ResolveThreadTodoBatchResponse = {
 
 /** The operator ticks or unticks one step. One commit. */
 export type SetThreadTodoItemCheckedRequest = {
+  /** Messaging acknowledgement: refuse if the shown prerequisite has changed. */
+  prerequisiteAcknowledgement?: { text: string; updatedAt: number };
   federationTarget?: FederationRemoteTarget;
   id: string;
   itemId: string;

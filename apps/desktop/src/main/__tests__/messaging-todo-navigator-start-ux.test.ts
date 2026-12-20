@@ -1133,11 +1133,18 @@ describe("messaging todo navigator start_thread UX regressions", () => {
     const todoA = makeStartTodo({
       id: "a1f73ee3-7498-4966-96bd-3eaa27953578",
       title: "Antigravity investigation",
+      items: [{ id: "clone", text: "Clone the fixture repository", checked: false, prerequisite: true }],
     });
     let todos: ThreadTodo[] = [todoA];
     const runActionCalls: Array<Parameters<NonNullable<MessagingBackendBridge["runThreadTodoAction"]>>[0]> = [];
 
     const backend: MessagingBackendBridge = {
+      setThreadTodoItemChecked: vi.fn(async (request) => {
+        expect(request.prerequisiteAcknowledgement).toEqual({ text: "Clone the fixture repository", updatedAt: todoA.updatedAt });
+        todoA.items![0]!.checked = true;
+        todoA.updatedAt = ++clock;
+        return { todo: todoA };
+      }),
       getNavigationSnapshot: vi.fn(async () => ({
         backend: "codex" as const,
         fetchedAt: clock,
@@ -1238,8 +1245,33 @@ describe("messaging todo navigator start_thread UX regressions", () => {
       expect.objectContaining({ chat_id: -10012345, message_id: nav1MessageId }),
     ]);
 
-    // Extract the real opaque callback_data for "Start thread" from Telegram's inline keyboard!
-    const keyboard = sentMessages[0]!.req.reply_markup?.inline_keyboard ?? [];
+    // Exercise the real adapter's opaque handles, 64-byte payload cap, and
+    // replaceMarkup behavior before starting. Inspecting never checks anything.
+    const initialKeyboard = sentMessages[0]!.req.reply_markup?.inline_keyboard ?? [];
+    expect(initialKeyboard.flat()[0]?.text).toBe("Review blockers (1)");
+    expect(initialKeyboard.flat().some((button) => button.text === "Start thread")).toBe(false);
+    const clickBlockerButton = async (data: string, sequence: number) => adapter.handleUpdate({
+      update_id: sequence,
+      callback_query: { id: `blocker-${sequence}`, from: { id: 777, is_bot: false, first_name: "Fixture operator" }, data,
+        message: { message_id: nav1MessageId, chat: { id: -10012345, type: "supergroup", is_forum: true },
+          message_thread_id: 1281, is_topic_message: true, date: 50_200 } },
+    });
+    await clickBlockerButton(initialKeyboard.flat()[0]!.callback_data!, 8998);
+    expect(todoA.items![0]!.checked).toBe(false);
+    const inspection = editedMessages.at(-1)!;
+    expect(inspection.text).toContain("Clone the fixture repository");
+    const acknowledgement = inspection.reply_markup?.inline_keyboard.flat()[0];
+    expect(acknowledgement?.text).toBe("I completed this prerequisite");
+    expect(Buffer.byteLength(acknowledgement!.callback_data!)).toBeLessThanOrEqual(64);
+    await clickBlockerButton(acknowledgement!.callback_data!, 8999);
+    expect(todoA.items![0]!.checked).toBe(true);
+    expect(runActionCalls).toHaveLength(0);
+    const keyboard = editedMessages.at(-1)!.reply_markup?.inline_keyboard ?? [];
+    expect(keyboard.flat()[0]?.text).toBe("Start thread");
+    editedMessages.length = 0;
+    answeredCallbacks.length = 0;
+
+    // Extract the real opaque callback_data for Start from the refreshed keyboard!
     const startButton = keyboard.flat().find((button) => button.text === "Start thread");
     expect(startButton?.callback_data).toBeDefined();
 

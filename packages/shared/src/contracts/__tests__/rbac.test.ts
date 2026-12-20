@@ -565,3 +565,8 @@ describe("policy defaults", () => {
     expect(policy.attachments).toEqual([]);
   });
 });
+
+it("requires organize permission for prerequisite acknowledgement and view permission for inspection", () => {
+  expect(permissionForActionId("todo:blockers")).toBe("thread.status.view");
+  expect(permissionForActionId("todo:item:complete")).toBe("thread.control.organize");
+});

@@ -770,6 +770,7 @@ function permissionForTodoActionId(
   actionId: string,
 ): MessagingPermissionId | undefined {
   switch (actionId) {
+    case "todo:blockers":
     case "todo:prev":
     case "todo:next":
     case "todo:refresh":
@@ -777,6 +778,7 @@ function permissionForTodoActionId(
     case "todo:config:back":
     case "todo:full-access:cancel":
       return "thread.status.view";
+    case "todo:item:complete":
     case "todo:dismiss":
     case "todo:done":
       return "thread.control.organize";
