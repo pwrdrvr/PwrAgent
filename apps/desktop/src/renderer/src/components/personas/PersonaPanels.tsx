@@ -1,4 +1,4 @@
-import { RoleAllowlist } from "./RoleAllowlist";
+import { AllowlistChip, RoleAllowlist } from "./RoleAllowlist";
 import { EffectiveGrants } from "./EffectiveGrants";
 import { useMemo, useRef, useState } from "react";
 import type { AssignedAgent } from "@pwragent/shared/assigned-agents";
@@ -22,7 +22,7 @@ function Relationships({ links, onOpenThread, agent }: PanelProps & { links: Per
   const names = agent ? { ...relation, automation: "Started by", workflow: "Workflow steps" } : relation;
   if (!links.length) return null;
   return <>
-    <strong>Relationships</strong>
+    <strong className="settings-nav__group-label">Relationships</strong>
     {links.map(({ kind, label, target }, index) => <div key={index}>
       {names[kind]} · {target
         ? <button className="button button--secondary" onClick={() => onOpenThread(target.backend, target.threadId)}>{label}</button>
@@ -31,14 +31,21 @@ function Relationships({ links, onOpenThread, agent }: PanelProps & { links: Per
   </>;
 }
 
-function Worker({ worker, role, onOpenThread }: PanelProps & { worker: PersonaWorker; role?: AssignedAgent }) {
+function AgentsBack({ onBack }: { onBack: () => void }) {
+  return <button className="button button--secondary persona-back" onClick={onBack}>‹ Agents</button>;
+}
+
+function Worker({ worker, role, onOpenThread, onBack }: PanelProps & {
+  worker: PersonaWorker; role?: AssignedAgent; onBack?: () => void;
+}) {
   return <div className="persona-worker">
     <div className="persona-row">
+      {onBack && <AgentsBack onBack={onBack} />}
       {role && <strong>Worker · {role.name}</strong>}
       {worker.agentName && <><AgentThreadChip /> {worker.agentName}</>}
       {worker.fullAccess && <span className="chip"><TerminalIcon size={14} /> Full access</span>}
     </div>
-    {!role && <strong>Thread</strong>}
+    {!role && <strong className="settings-nav__group-label">Thread</strong>}
     <div>{worker.name} · {worker.status} · {worker.projectKey ?? "All projects"}</div>
     <EffectiveGrants grants={worker.grants} />
     {worker.blockedReason && <div className="persona-warn">{worker.blockedReason}</div>}
@@ -69,7 +76,8 @@ function summary(role: AssignedAgent, directory: PersonaDirectory) {
     .filter(Boolean).join(" · ");
 }
 
-function RoleDetails({ role, directory, index, disabled, mutate, edit, onOpenThread }: PanelProps & {
+function RoleDetails({ role, directory, index, disabled, mutate, edit, onOpenThread, onBack }: PanelProps & {
+  onBack: () => void;
   role: AssignedAgent;
   directory: PersonaDirectory;
   index: ReturnType<typeof indexDirectory>;
@@ -86,7 +94,11 @@ function RoleDetails({ role, directory, index, disabled, mutate, edit, onOpenThr
   const unavailable = backend && !backend.discoveryPending && (!backend.available
     || (models?.length && !models.some((item) => item.id === role.defaultModel)));
   return <article className="persona-card">
-    <strong>{role.name}</strong>
+    <header className="persona-row">
+      <AgentsBack onBack={onBack} />
+      <strong>{role.name}</strong>
+      <AllowlistChip tools={role.toolAllowlist} />
+    </header>
     <div>{role.description}</div>
     <div>{summary(role, directory)} {role.paused && <span className="chip">Paused</span>}</div>
     {!disabled && <div className="persona-row">
@@ -111,8 +123,8 @@ function RoleDetails({ role, directory, index, disabled, mutate, edit, onOpenThr
         }}>{confirm ? "Revoke" : "Delete"}</button>
       </div>
     </div>}
-    <strong>Runs as</strong>
-    <div>{role.defaultBackend} · {role.defaultModel} · {role.defaultReasoningEffort}
+    <strong className="settings-nav__group-label">Runs as</strong>
+    <div className="persona-row">{role.defaultBackend} · {role.defaultModel} · {role.defaultReasoningEffort}
       {unavailable ? <span className="chip persona-warn">Unavailable</span>
         : backend?.available && models?.some((item) => item.id === role.defaultModel)
           ? <span className="chip">Available</span> : null}
@@ -128,13 +140,12 @@ function RoleDetails({ role, directory, index, disabled, mutate, edit, onOpenThr
 
 export function AgentsPanel({ onOpenThread }: PanelProps) {
   const { directory, busy, error, refresh, mutate, editable } = usePersonaDirectory();
-  const [fullOnly, setFullOnly] = useState(false);
   const [selected, setSelected] = useState<{ roleId: string } | { agentKey: string }>();
   const [draft, setDraft] = useState<RoleDraft>();
   const index = useMemo(() => directory && indexDirectory(directory), [directory]);
   const roles = useMemo(() => directory?.roles.slice().sort((a, b) => a.name.localeCompare(b.name)) ?? [], [directory]);
   const role = selected && "roleId" in selected ? roles.find((item) => item.id === selected.roleId) : undefined;
-  const agents = index?.unassigned.filter((worker) => worker.agentName && (!fullOnly || worker.fullAccess)) ?? [];
+  const agents = index?.unassigned.filter((worker) => worker.agentName) ?? [];
   const agent = selected && "agentKey" in selected ? agents.find((item) => workerKey(item) === selected.agentKey) : undefined;
   async function save(input: PersonaMutation) {
     const next = await mutate(input);
@@ -150,7 +161,7 @@ export function AgentsPanel({ onOpenThread }: PanelProps) {
     {error && <div role="alert">{error} <button className="button button--secondary" onClick={refresh}>Reload</button></div>}
     {directory && index ? <div className="persona-directory" data-detail={Boolean(role || agent || draft)}>
       <div className="persona-list">
-        <div className="persona-row"><strong>Roles</strong> · {directory.machine}
+        <div className="persona-row"><strong className="settings-nav__group-label">Roles</strong> · {directory.machine}
           {editable && <button className="button button--primary" disabled={busy || Boolean(draft)}
             onClick={() => setDraft({ action: "create" })}>Create</button>}
         </div>
@@ -159,11 +170,7 @@ export function AgentsPanel({ onOpenThread }: PanelProps) {
           <strong>{item.name} {item.paused && <span className="chip">Paused</span>}</strong>
           <span>{summary(item, directory)}</span>
         </button>)}
-        <strong>Agent threads</strong>
-        <div className="persona-row" role="group" aria-label="Agent thread filters">
-          <button className="button button--secondary" aria-pressed={!fullOnly} onClick={() => setFullOnly(false)}>All</button>
-          <button className="button button--secondary" aria-pressed={fullOnly} onClick={() => setFullOnly(true)}>Full access</button>
-        </div>
+        {agents.length > 0 && <strong className="settings-nav__group-label">Agent threads</strong>}
         {agents.map((worker) => <button key={workerKey(worker)} className="persona-role" disabled={busy || Boolean(draft)}
           aria-pressed={worker === agent} onClick={() => setSelected({ agentKey: workerKey(worker) })}>
           <strong>{worker.agentName}</strong>
@@ -176,11 +183,10 @@ export function AgentsPanel({ onOpenThread }: PanelProps) {
       <div className="persona-detail">
         {draft ? <RoleForm directory={directory} draft={draft} busy={busy} cancel={() => setDraft(undefined)} save={save} />
           : (role || agent) && <>
-            <button className="button button--secondary persona-back" onClick={() => setSelected(undefined)}>‹ Agents</button>
             {role && <RoleDetails key={JSON.stringify([role.id, role.updatedAt])} role={role} directory={directory} index={index}
-              disabled={busy || !editable} mutate={save} edit={setDraft} onOpenThread={onOpenThread} />}
+              onBack={() => setSelected(undefined)} disabled={busy || !editable} mutate={save} edit={setDraft} onOpenThread={onOpenThread} />}
             {agent && <article className="persona-card">
-              <Worker worker={agent} onOpenThread={onOpenThread} />
+              <Worker worker={agent} onBack={() => setSelected(undefined)} onOpenThread={onOpenThread} />
               <Relationships agent links={index.links.get(workerKey(agent)) ?? []} onOpenThread={onOpenThread} />
             </article>}
           </>}

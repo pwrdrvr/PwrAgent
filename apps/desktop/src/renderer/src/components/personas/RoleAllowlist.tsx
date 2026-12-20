@@ -1,13 +1,14 @@
+export function AllowlistChip({ tools }: { tools?: string[] }) {
+  return <span className="chip">{tools === undefined ? "No role limit"
+    : tools.length ? "Allowlist · " + tools.length : "No owner tools"}</span>;
+}
+
 export function RoleAllowlist({ tools, onRevoke }: {
   tools?: string[];
   onRevoke?: (tool: string) => void;
 }) {
   return <>
-    <div className="persona-row">
-      <strong>Tool allowlist (limit, not a grant)</strong>
-      <span className="chip">{tools === undefined ? "No role limit"
-        : tools.length ? "Allowlist · " + tools.length : "No owner tools"}</span>
-    </div>
+    <strong className="settings-nav__group-label">Tool allowlist (limit, not a grant)</strong>
     {tools === undefined ? <div>No role limit. Worker permissions still apply.</div>
       : tools.length === 0 ? <div>None. Workers can’t call PwrAgent owner tools.</div>
       : tools.map((tool) => (

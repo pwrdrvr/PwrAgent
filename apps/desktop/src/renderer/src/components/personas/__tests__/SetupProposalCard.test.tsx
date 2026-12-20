@@ -18,9 +18,15 @@ const proposal: SetupProposal = {
   createdAt: 100, expiresAt: Date.now() + 600_000, agent: null, approvedGrants: [],
   plan: {
     projectKey: "local", repositoryKey: "org/repo", instanceId: "mac", revision: "1", head: "abc",
-    requiredGrants: ["track_project", "observe_merge", "route_jev"],
-    prerequisites: [{ grant: "route_jev", reason: "No route" }],
-    changes: [{ grant: "track_project", setting: "tracking", before: false, after: true }],
+    requiredGrants: ["track_project", "open_ready_pr", "route_jev"],
+    prerequisites: [{ grant: "route_jev", reason: "Jev account unavailable" }],
+    info: [{ setting: "Merge", value: "Observe only" }],
+    changes: [
+      { grant: "track_project", setting: "tracking", before: false, after: true },
+      { grant: "open_ready_pr", setting: "openPrAuthority", before: "ask", after: "auto_ready" },
+      { grant: "open_ready_pr", setting: "publish", before: false, after: true },
+      { grant: "route_jev", setting: "decisionModel", before: null, after: "jev-latest" },
+    ],
   },
 };
 
@@ -28,8 +34,18 @@ it("submits precisely the checked independent grants with the displayed version"
   const decide = vi.fn();
   render(<SetupProposalCard proposal={proposal} busy={false} decide={decide} />);
   fireEvent.click(screen.getByText("Review each"));
-  expect(screen.getByLabelText("route_jev")).toBeDisabled();
-  fireEvent.click(screen.getByLabelText("observe_merge"));
+  const article = screen.getByRole("article");
+  expect(Array.from(article.querySelectorAll("button, input")).slice(0, 3).map((el) => el.textContent))
+    .toEqual(["Approve", "Review each", "Deny"]);
+  expect(screen.getByLabelText("decisionModel")).toBeDisabled();
+  expect(screen.getByLabelText("decisionModel")).not.toBeChecked();
+  expect(screen.getByText("Blocked · Jev account unavailable")).toBeInTheDocument();
+  expect(screen.getAllByText(/Merge/)).toHaveLength(1);
+  expect(article).not.toHaveTextContent("route_jev");
+  expect(screen.getByText("You’re raising")).toBeInTheDocument();
+  fireEvent.click(screen.getByLabelText("openPrAuthority"));
+  expect(screen.getByLabelText("publish")).not.toBeChecked();
+  expect(screen.queryByText("You’re raising")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Approve" }));
   expect(decide).toHaveBeenCalledWith({ action: "approve", id: "setup", version: 3, grants: ["track_project"] });
 });
@@ -96,7 +112,7 @@ it("renders owner readback instead of repeating proposed settings", () => {
 
 it("mirrors one actionable origin into Attention and Review, then removes both together", async () => {
   let changed: () => void = () => {};
-  let proposals = [proposal];
+  let proposals: SetupProposal[] = [{ ...proposal, selfApprovalRefused: true }];
   const openThreadInMainWindow = vi.fn();
   const listSetupProposals = vi.fn(async () => proposals);
   vi.stubGlobal("pwragent", {
@@ -111,6 +127,7 @@ it("mirrors one actionable origin into Attention and Review, then removes both t
   await waitFor(() => expect(result.current.keys).toEqual({ original: true, [key]: true }));
   expect(listSetupProposals).toHaveBeenCalledTimes(1);
   expect(result.current.notices).toHaveLength(1);
+  expect(result.current.notices[0].message).toContain("Only you can approve this. The agent can’t approve its own request.");
   const actions = result.current.notices[0].actions;
   expect(actions?.map((action) => action.label)).toEqual(["Review"]);
   actions?.[0].onClick();
@@ -119,4 +136,22 @@ it("mirrors one actionable origin into Attention and Review, then removes both t
   await act(async () => { await changed(); });
   expect(result.current.keys).toEqual({ original: true });
   expect(result.current.notices).toHaveLength(0);
+});
+
+it("keeps refusal and delivery notices separate from the operator decision", () => {
+  const decide = vi.fn();
+  const view = render(<SetupProposalCard proposal={{ ...proposal, selfApprovalRefused: true }} busy={false} decide={decide} />);
+  const warning = "Only you can approve this. The agent can’t approve its own request.";
+  expect(screen.getByText(warning)).toBeInTheDocument();
+  expect(screen.getByText("Approve")).toBeEnabled();
+  fireEvent.change(screen.getByLabelText("Reason for denial"), { target: { value: "Leave it" } });
+  fireEvent.click(screen.getByText("Deny"));
+  expect(decide).toHaveBeenCalledWith({ id: "setup", version: 3, action: "deny", reason: "Leave it" });
+  view.rerender(<SetupProposalCard proposal={{ ...proposal, version: 4 }} busy={false} decide={decide} />);
+  expect(screen.queryByText(warning)).toBeNull();
+  view.rerender(<SetupProposalCard proposal={{ ...proposal, version: 4, status: "denied",
+    reason: "Leave it", deliveryFailed: true }} busy={false} decide={decide} />);
+  expect(screen.getByText("Denied by you · Leave it")).toBeInTheDocument();
+  expect(screen.getByText("No changes made.")).toBeInTheDocument();
+  expect(screen.getByText("Couldn't post this result to the origin thread.")).toBeInTheDocument();
 });

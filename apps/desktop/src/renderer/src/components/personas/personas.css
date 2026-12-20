@@ -39,16 +39,6 @@
   flex-wrap: wrap;
 }
 
-.persona-grants {
-  width: 100%;
-  display: grid;
-  gap: 4px;
-}
-
-.persona-grants label {
-  min-height: 24px;
-}
-
 .persona-directory {
   display: grid;
   grid-template-columns: minmax(172px, 36%) minmax(0, 1fr);
@@ -114,13 +104,59 @@
 
   .persona-detail .persona-back {
     display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    align-self: center;
   }
 }
 
 .persona-card.transcript-request {
   container-type: inline-size;
+  background: var(--bg-panel);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  max-height: calc(40vh - 12px);
+  box-sizing: border-box;
   width: auto;
   border-inline-start: 3px solid var(--accent);
+}
+
+.persona-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  align-content: start;
+  overflow: auto;
+}
+
+.persona-actions {
+  order: 1;
+  display: grid;
+  gap: 6px;
+}
+
+.persona-actions input {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.persona-diff label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.persona-diff input {
+  accent-color: var(--accent);
+}
+
+.persona-diff[data-blocked="true"] {
+  color: var(--text-muted);
+}
+
+.persona-diff label span {
+  flex-basis: 100%;
+  color: var(--text-secondary);
 }
 
 .persona-card:is([data-status="denied"], [data-status="expired"]) {
@@ -156,7 +192,7 @@
     display: none;
   }
 
-  .persona-diff code:first-child {
+  .persona-diff label {
     grid-column: 1 / -1;
   }
 

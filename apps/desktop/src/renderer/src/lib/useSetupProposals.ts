@@ -106,14 +106,16 @@ export function useSetupProposals() {
   return { state, store, operator: Boolean(api?.decideSetupProposal) };
 }
 
+export const SELF_APPROVAL_WARNING = "Only you can approve this. The agent can’t approve its own request.";
+
 export function useSetupApprovals() {
   const { state, operator } = useSetupProposals();
   const proposals = state?.proposals;
-  return useMemo(() => operator ? proposals?.flatMap(({ origin, status, id, version, plan }) =>
+  return useMemo(() => operator ? proposals?.flatMap(({ origin, status, id, version, plan, selfApprovalRefused }) =>
     status === "pending" || status === "blocked" ? [{
       key: JSON.stringify(["setup", id, version]),
       threadKey: buildThreadIdentityKey(origin.backend, origin.threadId),
-      origin, project: plan.projectKey,
+      origin, project: plan.projectKey, selfApprovalRefused,
     }] : []) ?? [] : [], [operator, proposals]);
 }
 

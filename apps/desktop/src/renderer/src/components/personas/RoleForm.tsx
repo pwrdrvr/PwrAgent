@@ -3,7 +3,7 @@ import type { AssignedAgent } from "@pwragent/shared/assigned-agents";
 import type { PersonaDirectory, PersonaMutation } from "@pwragent/shared/persona-directory";
 import { useSettingsDraft } from "../../features/settings/useSettingsDraft";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
-import { RoleAllowlist } from "./RoleAllowlist";
+import { AllowlistChip, RoleAllowlist } from "./RoleAllowlist";
 import { Select } from "../Select";
 
 export type RoleDraft = { action: "create" } | { action: "duplicate" | "edit"; role: AssignedAgent };
@@ -73,7 +73,10 @@ export function RoleForm({ draft, directory, busy, save, cancel }: {
           toolAllowlist: [],
         } });
       }}>
-      <strong>{duplicate ? "Duplicate role" : label}</strong>
+      <header className="persona-row">
+        <strong>{duplicate ? "Duplicate role" : label}</strong>
+        {edit && <AllowlistChip tools={role?.toolAllowlist} />}
+      </header>
       {!role && directory.presets.length > 0 && <Select aria-label="Name from preset" value=""
         placeholder="Name from preset"
         options={directory.presets.map((item) => ({ value: item.id, label: item.name }))}

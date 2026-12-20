@@ -40,8 +40,8 @@ async function open(snapshot = directory) {
 it("keeps Full access, effective grants and role limits separate across backend identities", async () => {
   const { onOpenThread } = await open();
   expect(screen.getByText("Viewer")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Full access" }));
-  expect(screen.queryByText("Viewer")).not.toBeInTheDocument();
+  expect(screen.queryByRole("group", { name: "Agent thread filters" })).toBeNull();
+  expect(screen.getByText("Allowlist · 1").closest("header")).toHaveTextContent("Allowlist · 1");
   expect(screen.getByText("Other")).toBeInTheDocument();
   expect(screen.getByText("Effective grants").parentElement?.textContent).toBe("Effective grantsgrant_bgrant_a");
   expect(screen.getByText("role_limit")).toBeInTheDocument();
@@ -142,4 +142,9 @@ it("shows only the selected Agent's actual grants, links and access", async () =
   expect(other.queryByText(/Relationships|Full access|Effective grants|Tool allowlist|Pause|Duplicate|Edit/)).toBeNull();
   fireEvent.click(other.getByText("Open thread"));
   expect(onOpenThread).toHaveBeenLastCalledWith("codex", "3");
+});
+
+it("omits the Agent threads heading when there are only role workers", async () => {
+  await open({ ...directory, workers: directory.workers.slice(0, 1) });
+  expect(screen.queryByText("Agent threads")).toBeNull();
 });

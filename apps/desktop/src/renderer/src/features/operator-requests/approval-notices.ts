@@ -1,5 +1,5 @@
 import { getDesktopApi } from "../../lib/desktop-api";
-import { useSetupApprovals } from "../../lib/useSetupProposals";
+import { SELF_APPROVAL_WARNING, useSetupApprovals } from "../../lib/useSetupProposals";
 import { useCallback, useMemo, useState } from "react";
 import type { SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
@@ -494,10 +494,10 @@ export function useApprovalNotices(
         ...(onAnswer ? { onAnswer, answers } : {}),
       }),
       ...setups.filter(({ key, threadKey }) => threadKey !== selectedThreadKey && !hiddenKeys.has(key))
-        .map(({ key, threadKey, project, origin }): AppNoticeToastNotice => ({
+        .map(({ key, threadKey, project, origin, selfApprovalRefused }): AppNoticeToastNotice => ({
           id: approvalNoticeId(key),
           title: "Setup proposal waiting",
-          message: project,
+          message: selfApprovalRefused ? project + "\n" + SELF_APPROVAL_WARNING : project,
           tone: "warning",
           autoDismiss: false,
           dismissLabel: "Hide notice. The proposal stays open in its thread.",
