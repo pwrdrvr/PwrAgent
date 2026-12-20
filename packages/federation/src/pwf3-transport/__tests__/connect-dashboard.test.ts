@@ -48,6 +48,12 @@ it("counts only native summary readers against the dashboard peer limit", () => 
     eligible.set(id, reader);
   }
   expect(bridge.summaryOwners(phone)).toEqual(eligible);
+  bridge.refresh();
+  expect(bridge.retainsSummaryOwners(eligible)).toBe(true);
+  const replacement = new Map(eligible);
+  replacement.set("current-1", async () => { throw new Error("Replaced link"); });
+  expect(bridge.retainsSummaryOwners(replacement)).toBe(false);
   bridge.peer(session("over-limit"), () => 3, reader);
+  expect(bridge.retainsSummaryOwners(eligible)).toBe(false);
   expect(bridge.summaryOwners(phone)).toBeUndefined();
 });

@@ -357,6 +357,10 @@ class ManagedConnect {
       gateway: {
         local: () => runtime.localFederationInstanceId(),
         owners: phone => runtime.connectBridge.summaryOwners(phone),
+        retained: (device, grants, owners) => active()
+          && this.pins.some(pin => !pin.revoked && pin.id === device && (pin.scopes & grants) === grants)
+          && runtime.connectBridge.retainsSummaryOwners(owners),
+        setEventSubscriptions: (id, subscriptions) => runtime.setEventSubscriptions(id, subscriptions),
       },
       canonicalReview: async (pr, signal) => {
         // The overlay owns membership. Consult the status registry without
@@ -422,6 +426,14 @@ class ManagedConnect {
       },
     };
     const bridge = runtime.connectBridge;
+    const stopPolicy = bridge?.onSummaryPolicyChanged(() => reads.refreshDashboard());
+    const stopRemote = runtime.onRemoteBackendEvent(event => {
+      const target = event.federationTarget;
+      if (target?.scope !== "remote") return;
+      const { method, params } = event.notification;
+      if (method === "federation/eventStream/changed" || method === "item/completed"
+        || navigationQueryEventRequiresRefresh(method, params)) reads.invalidateRemote(target.instanceId);
+    });
     const attach = (target: Awaited<ReturnType<typeof protectedGateway>>) => {
       const ingress = new AbortController();
       const lifetime = AbortSignal.any([signal, ingress.signal]);
@@ -500,6 +512,9 @@ class ManagedConnect {
     }, 2000);
     signal.addEventListener("abort", () => {
       unsubscribe();
+      stopRemote();
+      stopPolicy?.();
+      reads.dispose();
       stopLabels();
       clearInterval(timer);
       clearTimeout(pending);
