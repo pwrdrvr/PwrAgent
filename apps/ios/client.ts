@@ -1641,7 +1641,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     return work(host, row).reviews.find(pr => pr.provider === link.provider && pr.number === link.number
       && pr.org.toLowerCase() === link.org.toLowerCase() && pr.repo.toLowerCase() === link.repo.toLowerCase());
   }
-  let reviewSheet: { dialog: HTMLDialogElement; check: () => void } | undefined;
+  type Summary = Awaited<ReturnType<typeof selectedRow>>;
+  let reviewSheet: { dialog: HTMLDialogElement; check: () => void; reconcile: (row: Summary) => void } | undefined;
+  let opening: { session: Viewer; result: Promise<Summary> } | undefined;
   let inFlight: { session: Viewer; key: string; result: ReturnType<typeof selectedReview> } | undefined;
   function dismissReview() {
     const sheet = reviewSheet?.dialog;
@@ -1657,6 +1659,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const sheet = element("dialog", "", "forge-sheet");
     const thread = selected;
     const current = () => reviewSheet?.dialog === sheet && session === viewer && !signal.aborted;
+    const reconcile = (row: Summary) => {
+      if (current() && !attached(row, link)) {
+        inFlight = undefined;
+        dismissReview();
+      }
+    };
     let checking = false, again = false;
     // Subscription events include ordinary message activity. Recheck only
     // the attachment, even when the transcript is scrolled away from live.
@@ -1667,13 +1675,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         do {
           again = false;
           const row = await selectedRow(session, thread, "summary");
-          if (!current()) return;
-          if (!attached(row, link)) {
-            inFlight = undefined;
-            dismissReview();
-            return;
-          }
-        } while (again);
+          reconcile(row);
+        } while (current() && again);
       } catch (error) {
         if (!current()) return;
         if (accessDenied(error)) return denyRead(error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED);
@@ -1682,7 +1685,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         checking = false;
       }
     };
-    reviewSheet = { dialog: sheet, check: () => void checkAttachment() };
+    reviewSheet = { dialog: sheet, reconcile, check: () => void checkAttachment() };
     sheet.setAttribute("aria-labelledby", "forge-title");
     const heading = element("h2", trigger.textContent!);
     heading.id = "forge-title";
@@ -1703,26 +1706,37 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     };
     document.body.append(sheet);
     sheet.showModal();
-    const key = reviewKey(link);
-    const lookup = async () => {
-      const row = await selectedRow(session, thread, "summary");
-      const canonical = attached(row, link);
-      if (!canonical || !reviewSheet || session !== viewer || signal.aborted) return;
-      return session.navigation === 4 ? selectedReview(session, thread, canonical) : { row, observed: undefined };
-    };
     const read = async () => {
-      if (!current() || !selected) return;
+      if (!current()) return;
       body.replaceChildren();
-      if (inFlight?.session === session && inFlight.key !== key) {
-        state.textContent = "Another review is loading.";
-        body.append(button("Try again", () => void read()));
-        return;
-      }
       state.textContent = session.navigation === 4 ? "Checking with the owner…" : "Reading saved review…";
-      const pending = inFlight?.session === session ? inFlight
-        : { session, key, result: lookup() };
-      inFlight = pending;
+      // A switch between chips can reuse the thread summary. Only the
+      // still-open sheet may start a forge read, using the attached identity.
+      const summary = opening?.session === session ? opening
+        : { session, result: selectedRow(session, thread, "summary") };
+      opening = summary;
+      let pending: typeof inFlight;
       try {
+        const row = await summary.result.finally(() => {
+          if (opening === summary) opening = undefined;
+        });
+        if (!current()) return;
+        const canonical = attached(row, link);
+        if (!canonical) {
+          state.textContent = "Review unavailable in this thread.";
+          return;
+        }
+        const key = reviewKey(canonical);
+        if (inFlight?.session === session && inFlight.key !== key) {
+          state.textContent = "Another review is loading.";
+          body.append(button("Try again", () => void read()));
+          return;
+        }
+        pending = inFlight?.session === session ? inFlight : {
+          session, key, result: session.navigation === 4 ? selectedReview(session, thread, canonical)
+            : Promise.resolve({ row, observed: undefined }),
+        };
+        inFlight = pending;
         const result = await pending.result;
         if (!current()) return;
         const pr = result && attached(result.row, link);
@@ -1786,8 +1800,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       throw error;
     }
     try {
+      // The exact summary already includes the title needed by the transcript.
+      const sheet = reviewSheet;
       const [header, page] = await Promise.all([
-        cursor ? undefined : selectedRow(session, thread, "compact").catch(handleRefusal),
+        cursor ? undefined : selectedRow(session, thread, sheet ? "summary" : "compact").then(row => {
+          sheet?.reconcile(row);
+          return row;
+        }).catch(handleRefusal),
         readHistory(session, thread, cursor).catch(handleRefusal),
       ]);
       if (signal.aborted || revision !== version) return;
@@ -1879,8 +1898,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (update !== undefined) return;
     update = setTimeout(() => {
       update = undefined;
-      reviewSheet?.check();
       if (content.scrollHeight - content.scrollTop - content.clientHeight > 100) {
+        reviewSheet?.check();
         latest.hidden = false;
       } else void load();
     }, 400);

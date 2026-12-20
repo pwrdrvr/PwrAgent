@@ -531,12 +531,43 @@ it.each([
   expect(document.querySelector("dialog")).toBeNull();
 });
 
-it("keeps a sheet through activity during and after verification, until detachment", async () => {
+it("does not verify a closed review when a different sheet opens during its summary read", async () => {
+  const gate = Promise.withResolvers();
+  const verified = [];
+  let block = false;
+  const { main, tick } = await phone({
+    navigation: 4,
+    reviews: [7, 8].map(number => tuple("github.com", "Acme", "Web", number, "Review " + number)),
+    history(_cursor, _limit, rows) {
+      rows[0].set(3, "https://github.com/Acme/Web/pull/7 https://github.com/Acme/Web/pull/8");
+    },
+    async page(result, _, id, review) {
+      if (review) verified.push(review.get(4));
+      else if (block) await gate.promise;
+      return result;
+    },
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  const chips = main.querySelectorAll("button.forge-chip");
+  block = true;
+  chips[0].click();
+  await tick();
+  document.querySelector("dialog button").click();
+  chips[1].click();
+  gate.resolve();
+  await tick();
+  expect(verified).toEqual([8]);
+  expect(document.querySelector("dialog").textContent).not.toContain("Review 7");
+});
+
+it.each(["live", "scrolled"])("keeps a sheet through activity until detachment (%s)", async position => {
   const gate = Promise.withResolvers();
   const reviews = [tuple("github.com", "Acme", "Web", 7, "Attached review")];
-  let checks = 0, summaries = 0;
+  let checks = 0, summaries = 0, compact = 0;
   const { main, tick, invalidate } = await phone({
     navigation: 4, reviews,
+    header() { compact++; },
     history(_cursor, _limit, rows) {
       rows[0].set(3, "https://github.com/Acme/Web/pull/7");
     },
@@ -556,17 +587,21 @@ it("keeps a sheet through activity during and after verification, until detachme
   await tick();
   const sheet = document.querySelector("dialog");
   expect(checks).toBe(1);
+  if (position === "scrolled") {
+    Object.defineProperties(main, { scrollHeight: { value: 2000 }, clientHeight: { value: 500 } });
+    main.scrollTop = 200;
+  }
   invalidate();
   await tick(450);
   expect(document.querySelector("dialog")).toBe(sheet);
   gate.resolve();
   await tick();
   expect(sheet.textContent).toContain("Attached review");
-  const before = summaries;
+  const before = summaries + compact;
   for (let i = 0; i < 50; i++) invalidate();
   await tick(450);
   expect(document.querySelector("dialog")).toBe(sheet);
-  expect(summaries - before).toBe(1);
+  expect(summaries + compact - before).toBe(1);
   expect(checks).toBe(1);
   reviews.length = 0;
   invalidate();
