@@ -1,0 +1,590 @@
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+import type { FederationPeerSummary } from "@pwragent/shared/contracts/federation";
+import type {
+  NavigationDirectoryRow,
+  NavigationQueryPage,
+  NavigationQueryRequest,
+  NavigationThreadSummary,
+} from "@pwragent/shared/contracts/navigation";
+import {
+  AllMachinesNavigationEngine,
+  type AllMachinesClock,
+  type AllMachinesLocalInfo,
+} from "../all-machines-navigation-engine";
+
+type ScheduledTimer = {
+  id: number;
+  at: number;
+  fn: () => void;
+};
+
+class VirtualClock implements AllMachinesClock {
+  private currentMs: number;
+  private nextId = 1;
+  private timers: ScheduledTimer[] = [];
+
+  constructor(initialMs = 1_700_000_000_000) {
+    this.currentMs = initialMs;
+  }
+
+  now(): number {
+    return this.currentMs;
+  }
+
+  setTimeout(fn: () => void, ms: number): number {
+    const id = this.nextId++;
+    this.timers.push({ id, at: this.currentMs + Math.max(0, ms), fn });
+    return id;
+  }
+
+  clearTimeout(handle: unknown): void {
+    const id = Number(handle);
+    this.timers = this.timers.filter((t) => t.id !== id);
+  }
+
+  advance(deltaMs: number): void {
+    const target = this.currentMs + Math.max(0, deltaMs);
+    while (true) {
+      let nextIdx = -1;
+      for (let i = 0; i < this.timers.length; i += 1) {
+        if (this.timers[i]!.at <= target) {
+          if (nextIdx === -1 || this.timers[i]!.at < this.timers[nextIdx]!.at) {
+            nextIdx = i;
+          }
+        }
+      }
+      if (nextIdx === -1) break;
+      const timer = this.timers.splice(nextIdx, 1)[0]!;
+      this.currentMs = Math.max(this.currentMs, timer.at);
+      timer.fn();
+    }
+    this.currentMs = target;
+  }
+
+  jumpBackward(deltaMs: number): void {
+    this.currentMs -= Math.max(0, deltaMs);
+  }
+}
+
+function makePeer(
+  id: string,
+  label: string,
+  overrides: Partial<FederationPeerSummary> = {},
+): FederationPeerSummary {
+  return {
+    id,
+    label,
+    shortLabel: label,
+    role: "client",
+    status: "connected",
+    capabilities: ["thread_navigation", "navigation_thread_filter_v2", "thread_detail"],
+    ...overrides,
+  };
+}
+
+function makeThread(
+  id: string,
+  patch: Partial<NavigationThreadSummary> = {},
+): NavigationThreadSummary {
+  return {
+    id,
+    source: "codex",
+    title: `Thread ${id}`,
+    titleSource: "derived",
+    createdAt: 100,
+    updatedAt: 200,
+    linkedDirectories: [{ id: "repo", kind: "local", label: "PwrAgnt", path: "/repo/PwrAgnt" }],
+    inbox: { inInbox: false },
+    ...patch,
+  };
+}
+
+function makeDirRow(
+  key: string,
+  label: string,
+  repoKey: string,
+  overrides: Partial<NavigationDirectoryRow> = {},
+): NavigationDirectoryRow {
+  return {
+    key,
+    kind: "directory",
+    label,
+    path: `/${label}`,
+    repositoryKey: repoKey,
+    repositoryKeys: [repoKey],
+    counts: { total: 2, active: 1, unread: 1, review: 1 },
+    pinnedRootCount: 0,
+    unpinnedRootCount: 2,
+    launchpadPresent: false,
+    ...overrides,
+  };
+}
+
+function makeGitState(patch: {
+  dirtyFiles?: number;
+  untrackedFiles?: number;
+  unpushedCommits?: number;
+}) {
+  return {
+    dirtyFiles: patch.dirtyFiles ?? 0,
+    untrackedFiles: patch.untrackedFiles ?? 0,
+    unpushedCommits: patch.unpushedCommits ?? 0,
+    dirtyAdditions: 0,
+    dirtyDeletions: 0,
+  };
+}
+
+function makePage(
+  query: NavigationQueryRequest["query"],
+  data: {
+    directories?: NavigationDirectoryRow[];
+    entries?: NavigationThreadSummary[];
+    total?: number;
+    uncommitted?: number;
+    unpushed?: number;
+  },
+): NavigationQueryPage {
+  return {
+    protocol: 2,
+    queryKey: JSON.stringify(query),
+    generation: "g1",
+    ownerEpoch: "e1",
+    countsRevision: "c1",
+    coverage: { state: "complete" },
+    counts: {
+      total: data.total ?? (data.entries?.length ?? 0),
+      active: 1,
+      unread: 1,
+      review: 1,
+      threadStates: { active: 1, review: 1 },
+      ...(data.uncommitted !== undefined || data.unpushed !== undefined
+        ? {
+            threadGitStates: {
+              uncommitted: data.uncommitted ?? 0,
+              unpushed: data.unpushed ?? 0,
+              unknown: 0,
+            },
+          }
+        : {}),
+    },
+    directories: data.directories,
+    entries: (data.entries ?? []).map((row, idx) => ({
+      orderKey: String(idx).padStart(4, "0"),
+      row: {
+        ...row,
+        ref: { backend: row.source, threadId: row.id },
+        rowRevision: `rev-${row.id}`,
+        ordinaryChildCount: 0,
+        nativeSubAgentGroupPresent: false,
+        queueCount: 0,
+        queueState: "ready" as const,
+      },
+      placement: { kind: "root" as const },
+    })),
+    complete: true,
+  };
+}
+
+async function flushMicrotasks(turns = 12): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+describe("AllMachinesNavigationEngine DST & scaling audit", () => {
+  const localInfo: AllMachinesLocalInfo = {
+    instanceId: "local-m5",
+    label: "M5 Max",
+    shortLabel: "M5 Max",
+  };
+
+  it("scaling: agent event storm on one owner triggers zero queries on unrelated peers and zero double-fetches on equal topology", async () => {
+    const clock = new VirtualClock();
+    const queryCountByOwner = new Map<string, number>();
+    const peers = [makePeer("m2", "M2 Max"), makePeer("m4", "M4 Mini"), makePeer("docker", "Docker")];
+
+    const engine = new AllMachinesNavigationEngine({
+      clock,
+      queryPage: async (req) => {
+        const ownerId = req.federationTarget?.scope === "remote" ? req.federationTarget.instanceId : "local-m5";
+        queryCountByOwner.set(ownerId, (queryCountByOwner.get(ownerId) ?? 0) + 1);
+        if (req.query.kind === "directory-index") {
+          return makePage(req.query, {
+            total: 2,
+            directories: [
+              makeDirRow(`dir:/${ownerId}/app`, "PwrAgnt", "github.com/pwrdrvr/pwragent"),
+              // Empty 0-thread directory must NOT trigger a directory page query!
+              makeDirRow(`dir:/${ownerId}/empty`, "EmptyRepo", "github.com/pwrdrvr/empty", {
+                counts: { total: 0, active: 0, unread: 0, review: 0 },
+              }),
+            ],
+          });
+        }
+        return makePage(req.query, { entries: [makeThread(`${ownerId}-t1`)] });
+      },
+    });
+
+    engine.setTopology(localInfo, peers);
+    await flushMicrotasks();
+
+    // Each of the 4 owners fetched directory-index (1) + non-empty dir (1) = 2 RPCs. Empty dir skipped!
+    expect(queryCountByOwner.get("local-m5")).toBe(2);
+    expect(queryCountByOwner.get("m2")).toBe(2);
+    expect(queryCountByOwner.get("m4")).toBe(2);
+    expect(queryCountByOwner.get("docker")).toBe(2);
+
+    // 20 identical topology pushes must trigger ZERO queries!
+    for (let i = 0; i < 20; i += 1) {
+      engine.setTopology({ ...localInfo }, peers.map((p) => ({ ...p })));
+    }
+    await flushMicrotasks();
+    expect(queryCountByOwner.get("local-m5")).toBe(2);
+    expect(queryCountByOwner.get("m2")).toBe(2);
+
+    // 100 rapid agent events from local-m5 must coalesce into ONE refresh on local-m5
+    // and ZERO queries on m2, m4, docker!
+    for (let i = 0; i < 100; i += 1) {
+      engine.onAgentEvent({ federationTarget: { scope: "local" } });
+    }
+    clock.advance(300);
+    await flushMicrotasks();
+
+    expect(queryCountByOwner.get("local-m5")).toBe(4);
+    expect(queryCountByOwner.get("m2")).toBe(2);
+    expect(queryCountByOwner.get("m4")).toBe(2);
+    expect(queryCountByOwner.get("docker")).toBe(2);
+
+    // Narrowing machineFilter to ["local-m5", "m2"] triggers ZERO queries on any owner
+    // (already current for queryEpoch) and excludes m4/docker from future queries.
+    engine.setQueryParams({
+      browseMode: "directories",
+      machineFilter: { include: ["local-m5", "m2"] },
+    });
+    await flushMicrotasks();
+    expect(queryCountByOwner.get("m4")).toBe(2);
+    expect(queryCountByOwner.get("docker")).toBe(2);
+
+    // Refreshing now only touches included owners.
+    engine.refreshNow();
+    await flushMicrotasks();
+    expect(queryCountByOwner.get("local-m5")).toBe(6);
+    expect(queryCountByOwner.get("m2")).toBe(4);
+    expect(queryCountByOwner.get("m4")).toBe(2);
+    expect(queryCountByOwner.get("docker")).toBe(2);
+
+    engine.dispose();
+  });
+
+  it("DST: noisy local events never starve or cancel a slow remote peer query", async () => {
+    const clock = new VirtualClock();
+    const pendingRemoteResolvers: Array<() => void> = [];
+
+    const engine = new AllMachinesNavigationEngine({
+      clock,
+      staleTimeoutMs: 12_000,
+      queryPage: (req) => {
+        const ownerId = req.federationTarget?.scope === "remote" ? req.federationTarget.instanceId : "local-m5";
+        if (ownerId === "m2") {
+          return new Promise<NavigationQueryPage>((resolve) => {
+            pendingRemoteResolvers.push(() => {
+              if (req.query.kind === "directory-index") {
+                resolve(makePage(req.query, {
+                  total: 1,
+                  directories: [makeDirRow("dir:/m2/app", "PwrAgnt", "github.com/pwrdrvr/pwragent")],
+                }));
+              } else {
+                resolve(makePage(req.query, { entries: [makeThread("m2-slow-1")] }));
+              }
+            });
+          });
+        }
+        if (req.query.kind === "directory-index") {
+          return Promise.resolve(makePage(req.query, {
+            total: 1,
+            directories: [makeDirRow("dir:/m5/app", "PwrAgnt", "github.com/pwrdrvr/pwragent")],
+          }));
+        }
+        return Promise.resolve(makePage(req.query, { entries: [makeThread("m5-1")] }));
+      },
+    });
+
+    engine.setTopology(localInfo, [makePeer("m2", "M2 Max")]);
+    await flushMicrotasks();
+
+    // Local emits 5 bursts over 5 seconds while m2's index query is still in flight.
+    for (let burst = 0; burst < 5; burst += 1) {
+      engine.onAgentEvent({ federationTarget: { scope: "local" } });
+      clock.advance(1_000);
+      await flushMicrotasks();
+    }
+
+    // m2's original directory-index query must NOT have been cancelled or re-issued!
+    expect(pendingRemoteResolvers).toHaveLength(1);
+    pendingRemoteResolvers.shift()!();
+    await flushMicrotasks();
+    // Now m2's directory page resolves.
+    expect(pendingRemoteResolvers).toHaveLength(1);
+    pendingRemoteResolvers.shift()!();
+    await flushMicrotasks();
+
+    const snap = engine.getSnapshot();
+    expect(snap.threads.map((t) => t.id).sort()).toEqual(["m2-slow-1", "m5-1"]);
+    expect(snap.staleMachineIds.size).toBe(0);
+    engine.dispose();
+  });
+
+  it("DST: first-load peer timeout marks peer stale immediately and tolerates backward clock jumps", async () => {
+    const clock = new VirtualClock(1_700_000_000_000);
+    const engine = new AllMachinesNavigationEngine({
+      clock,
+      staleTimeoutMs: 5_000,
+      queryPage: (req) => {
+        if (req.federationTarget?.scope === "remote") {
+          return new Promise<NavigationQueryPage>(() => undefined); // never answers
+        }
+        return Promise.resolve(makePage(req.query, { directories: [], entries: [] }));
+      },
+    });
+
+    engine.setTopology(localInfo, [makePeer("m2", "M2 Max")]);
+    await flushMicrotasks();
+    expect(engine.getSnapshot().staleMachineIds.has("m2")).toBe(false);
+
+    // Advance past staleTimeoutMs -> m2 marked stale even on first-ever load!
+    clock.advance(5_001);
+    await flushMicrotasks();
+    expect(engine.getSnapshot().staleMachineIds.has("m2")).toBe(true);
+    expect(engine.getSnapshot().machinesById.get("m2")?.status).toBe("stale");
+
+    // Backward NTP clock jump must never produce a negative staleSinceMs.
+    clock.jumpBackward(60_000);
+    const staleMs = engine.getSnapshot().machinesById.get("m2")?.staleSinceMs ?? -1;
+    expect(staleMs).toBeGreaterThanOrEqual(0);
+    engine.dispose();
+  });
+
+  it("MBT: mixed v2 + older v1 owner sums both owners' filter match counts accurately", async () => {
+    const clock = new VirtualClock();
+    const engine = new AllMachinesNavigationEngine({
+      clock,
+      queryPage: async (req) => {
+        const ownerId = req.federationTarget?.scope === "remote" ? req.federationTarget.instanceId : "local-m5";
+        if (req.query.kind === "directory-index") {
+          if (ownerId === "local-m5") {
+            return makePage(req.query, {
+              total: 2,
+              unpushed: 2,
+              directories: [
+                makeDirRow("dir:/m5/app", "PwrAgnt", "github.com/pwrdrvr/pwragent", {
+                  ...(req.query.threadFilter ? { threadFilterMatchCount: 2 } : {}),
+                }),
+              ],
+            });
+          }
+          // Older v1 peer: sends no threadFilterMatchCount and no threadGitStates
+          return makePage(req.query, {
+            total: 2,
+            directories: [makeDirRow("dir:/v1/app", "PwrAgnt", "github.com/pwrdrvr/pwragent")],
+          });
+        }
+        if (ownerId === "local-m5") {
+          return makePage(req.query, {
+            entries: [
+              makeThread("m5-1", { gitWorkingState: makeGitState({ unpushedCommits: 2 }) }),
+              makeThread("m5-2", { gitWorkingState: makeGitState({ unpushedCommits: 1 }) }),
+            ],
+          });
+        }
+        // Older v1 peer returns 2 rows, only 1 of which has unpushedCommits > 0
+        return makePage(req.query, {
+          entries: [
+            makeThread("v1-match", { gitWorkingState: makeGitState({ unpushedCommits: 3 }) }),
+            makeThread("v1-clean", { gitWorkingState: makeGitState({}) }),
+          ],
+        });
+      },
+    });
+
+    engine.setTopology(localInfo, [
+      makePeer("v1-peer", "Old Mac", {
+        capabilities: ["thread_navigation", "thread_detail"], // NO navigation_thread_filter_v2
+      }),
+    ]);
+    engine.setQueryParams({
+      browseMode: "directories",
+      directoryFilter: { git: { include: ["unpushed"] } },
+    });
+    await flushMicrotasks();
+
+    const snap = engine.getSnapshot();
+    expect(snap.threads.map((t) => t.id).sort()).toEqual(["m5-1", "m5-2", "v1-match"]);
+    expect(snap.filterMatches?.total).toBe(3);
+    expect(snap.hasPartialCounts).toBe(true);
+    expect(snap.filterCardNote).toContain("Old Mac");
+    engine.dispose();
+  });
+
+  it("DST property: randomized fc.scheduler interleavings preserve monotonic fencing, offline eviction, and filter parity", async () => {
+    type Op =
+      | { kind: "filter"; git?: "uncommitted" | "unpushed" }
+      | { kind: "machineFilter"; subset: string[] }
+      | { kind: "disconnect"; peerId: string }
+      | { kind: "reconnect"; peerId: string }
+      | { kind: "agentEvent"; peerId: string }
+      | { kind: "advanceClock"; ms: number };
+
+    const opArb: fc.Arbitrary<Op> = fc.oneof(
+      fc.record({
+        kind: fc.constant("filter" as const),
+        git: fc.constantFrom(undefined, "uncommitted" as const, "unpushed" as const),
+      }),
+      fc.record({
+        kind: fc.constant("machineFilter" as const),
+        subset: fc.subarray(["local-m5", "m2", "m4"]),
+      }),
+      fc.record({
+        kind: fc.constant("disconnect" as const),
+        peerId: fc.constantFrom("m2", "m4"),
+      }),
+      fc.record({
+        kind: fc.constant("reconnect" as const),
+        peerId: fc.constantFrom("m2", "m4"),
+      }),
+      fc.record({
+        kind: fc.constant("agentEvent" as const),
+        peerId: fc.constantFrom("local-m5", "m2", "m4"),
+      }),
+      fc.record({
+        kind: fc.constant("advanceClock" as const),
+        ms: fc.constantFrom(100, 300, 15_000),
+      }),
+    );
+
+    const numRuns = Number(process.env.MBT_RUNS ?? 25);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.scheduler(),
+        fc.array(opArb, { minLength: 4, maxLength: 16, size: "max" }),
+        async (scheduler, ops) => {
+          const clock = new VirtualClock();
+          const connected = new Set<string>(["m2", "m4"]);
+          const buildPeers = (): FederationPeerSummary[] => [
+            makePeer("m2", "M2 Max", { status: connected.has("m2") ? "connected" : "disconnected" }),
+            makePeer("m4", "M4 Mini", {
+              status: connected.has("m4") ? "connected" : "disconnected",
+              capabilities: ["thread_navigation", "thread_detail"], // v1 peer
+            }),
+          ];
+
+          let activeGitFilter: "uncommitted" | "unpushed" | undefined;
+          let activeMachineSubset: string[] = [];
+
+          const engine = new AllMachinesNavigationEngine({
+            clock,
+            queryPage: scheduler.scheduleFunction(async (req: NavigationQueryRequest) => {
+              const ownerId = req.federationTarget?.scope === "remote" ? req.federationTarget.instanceId : "local-m5";
+              const rows: NavigationThreadSummary[] = [
+                makeThread(`${ownerId}-dirty`, {
+                  gitWorkingState: makeGitState({ dirtyFiles: 1 }),
+                }),
+                makeThread(`${ownerId}-ahead`, {
+                  gitWorkingState: makeGitState({ unpushedCommits: 2 }),
+                }),
+              ];
+              if (req.query.kind === "directory-index") {
+                const filterGit = req.query.threadFilter?.git?.include?.[0];
+                const matchCount = filterGit ? 1 : undefined;
+                return makePage(req.query, {
+                  total: rows.length,
+                  directories: [
+                    makeDirRow(`dir:/${ownerId}/app`, "PwrAgnt", "github.com/pwrdrvr/pwragent", {
+                      ...(matchCount !== undefined ? { threadFilterMatchCount: matchCount } : {}),
+                    }),
+                  ],
+                });
+              }
+              const filterGit = req.query.kind === "directory" ? req.query.threadFilter?.git?.include?.[0] : undefined;
+              const filtered = filterGit === "uncommitted"
+                ? rows.filter((r) => (r.gitWorkingState?.dirtyFiles ?? 0) > 0)
+                : filterGit === "unpushed"
+                  ? rows.filter((r) => (r.gitWorkingState?.unpushedCommits ?? 0) > 0)
+                  : rows;
+              return makePage(req.query, { entries: filtered });
+            }),
+          });
+
+          engine.setTopology(localInfo, buildPeers());
+
+          const checkInvariants = () => {
+            const snap = engine.getSnapshot();
+            // Disconnected peers must NEVER appear in active threads!
+            for (const row of snap.threads) {
+              const ownerId = row.federation?.ref.target.scope === "remote"
+                ? row.federation.ref.target.instanceId
+                : "local-m5";
+              if (ownerId !== "local-m5") {
+                expect(connected.has(ownerId)).toBe(true);
+              }
+              if (activeMachineSubset.length > 0) {
+                expect(activeMachineSubset.includes(ownerId)).toBe(true);
+              }
+              // Under an active git filter, NO stale/unmatching row may ever appear!
+              if (activeGitFilter === "uncommitted") {
+                expect((row.gitWorkingState?.dirtyFiles ?? 0) > 0).toBe(true);
+              } else if (activeGitFilter === "unpushed") {
+                expect((row.gitWorkingState?.unpushedCommits ?? 0) > 0).toBe(true);
+              }
+            }
+          };
+
+          for (const op of ops) {
+            if (op.kind === "filter") {
+              activeGitFilter = op.git;
+              engine.setQueryParams({
+                browseMode: "directories",
+                directoryFilter: op.git ? { git: { include: [op.git] } } : undefined,
+                machineFilter: activeMachineSubset.length ? { include: activeMachineSubset } : undefined,
+              });
+            } else if (op.kind === "machineFilter") {
+              activeMachineSubset = op.subset;
+              engine.setQueryParams({
+                browseMode: "directories",
+                directoryFilter: activeGitFilter ? { git: { include: [activeGitFilter] } } : undefined,
+                machineFilter: activeMachineSubset.length ? { include: activeMachineSubset } : undefined,
+              });
+            } else if (op.kind === "disconnect") {
+              connected.delete(op.peerId);
+              engine.setTopology(localInfo, buildPeers());
+            } else if (op.kind === "reconnect") {
+              connected.add(op.peerId);
+              engine.setTopology(localInfo, buildPeers());
+            } else if (op.kind === "agentEvent") {
+              engine.onAgentEvent({
+                federationTarget: op.peerId === "local-m5"
+                  ? { scope: "local" }
+                  : { scope: "remote", instanceId: op.peerId },
+              });
+            } else if (op.kind === "advanceClock") {
+              clock.advance(op.ms);
+            }
+
+            if (scheduler.count() > 0) {
+              await scheduler.waitOne();
+            }
+            checkInvariants();
+          }
+
+          // Drain remaining scheduled tasks cleanly.
+          for (let step = 0; step < 200 && scheduler.count() > 0; step += 1) {
+            await scheduler.waitOne();
+            checkInvariants();
+          }
+          checkInvariants();
+          engine.dispose();
+        },
+      ),
+      { numRuns },
+    );
+  });
+});

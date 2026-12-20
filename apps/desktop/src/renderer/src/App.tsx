@@ -1827,6 +1827,7 @@ function DesktopAppShell(props: {
   const allMachinesNav = useAllMachinesNavigation({
     enabled: normalAppEnabled && isAllMachinesWindow,
     desktopApi,
+    health: liveFederationHealth,
     browseMode: navigation.browseMode,
     directoryFilter: navigation.directoryFilter,
     attentionScope: navigation.attentionScope,

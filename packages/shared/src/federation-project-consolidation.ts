@@ -91,8 +91,10 @@ export type ConsolidatedProjectGroup = {
 };
 
 type WorkingGroup = {
+  orderIndex: number;
   kind: DirectorySummaryKind;
   members: ConsolidatedProjectMember[];
+  memberActivityAt: Map<ConsolidatedProjectMember, number>;
   /** All normalized repository identities present across members with repo metadata. */
   repoSet: Set<string>;
   /** All primary origin keys present across members. */
@@ -151,6 +153,15 @@ function repositoryOwnerSegment(repoKey: string | undefined): string | undefined
   return undefined;
 }
 
+function repositoryHostOwnerSegment(repoKey: string | undefined): string | undefined {
+  if (!repoKey) return undefined;
+  const segments = repoKey.split("/").filter(Boolean);
+  if (segments.length >= 3) {
+    return `${segments[0]}/${segments[segments.length - 2]}/`;
+  }
+  return repositoryOwnerSegment(repoKey);
+}
+
 function repositoryNameSegment(repoKey: string | undefined): string | undefined {
   if (!repoKey) return undefined;
   const segments = repoKey.split("/").filter(Boolean);
@@ -189,85 +200,51 @@ function emptyCounts(): NavigationCounts {
   return { total: 0, active: 0, unread: 0, review: 0 };
 }
 
-/**
- * Determine whether a candidate directory row can join `group`, returning the
- * match reason and matched remote if compatible, or `undefined` if not.
- *
- * Enforces Rule 3 strictly: if both the candidate and the group have known
- * repository identities and they share NO remote, they never match — even if
- * the group also absorbed a name-only member earlier.
- */
-function matchRowToGroup(
-  row: NavigationDirectoryRow,
-  group: WorkingGroup,
-): { reason: ConsolidatedProjectMatchReason; matchedRemote?: string } | undefined {
-  if (row.kind !== group.kind) return undefined;
-  if (row.kind === "workspace") return { reason: "workspace" };
-  if (row.kind === "unlinked") return { reason: "unlinked" };
-
-  const rowOrigin = rowOriginKey(row);
-  const rowRepos = rowRepositoryKeys(row);
-
-  // Rule 1: exact origin repositoryKey match
-  if (rowOrigin && group.originSet.has(rowOrigin)) {
-    return { reason: "origin", matchedRemote: rowOrigin };
-  }
-
-  // Rule 2: shared fetch remote intersection
-  if (rowRepos.length > 0 && group.hasRepositoryMetadata) {
-    const shared = rowRepos.find((repo) => group.repoSet.has(repo));
-    if (shared) {
-      return { reason: "remote", matchedRemote: shared };
-    }
-    // Rule 3: two known repositories with no shared remote NEVER merge by name.
-    return undefined;
-  }
-
-  // Rule 4: name fallback only when either side lacks repository metadata.
-  // Use `findPeerCounterpartDirectory` against the group's members (excluding
-  // unavailable/unconfigured rows when healthy ones exist) to stay 100% aligned
-  // with `federation-project-match.ts`.
-  const rowIdentity = toProjectIdentity(row);
-  const groupCandidates = group.members.map((member) => ({
-    ...toProjectIdentity(member.row),
-    localAvailability: member.row.localAvailability,
-    gitStatus: member.row.gitStatus,
-  }));
-  const matched = findPeerCounterpartDirectory(rowIdentity, groupCandidates);
-  if (matched) {
-    return { reason: "name" };
-  }
-  // Also check symmetric direction when the existing group member was unconfigured
-  // or when the candidate has metadata and the group is name-only.
-  const rowNames = directoryIdentityNames(row);
-  if (rowNames.some((name) => group.nameSet.has(name))) {
-    // Only merge if one side genuinely has no repository metadata.
-    if (rowRepos.length === 0 || !group.hasRepositoryMetadata) {
-      return { reason: "name" };
-    }
-  }
-  return undefined;
-}
-
 function addMemberToGroup(
   group: WorkingGroup,
   member: ConsolidatedProjectMember,
   activityAt: number,
+  indexes: GroupIndexes,
 ): void {
   group.members.push(member);
+  group.memberActivityAt.set(member, activityAt);
   const origin = rowOriginKey(member.row);
-  if (origin) group.originSet.add(origin);
+  if (origin) {
+    group.originSet.add(origin);
+    if (!indexes.byOrigin.has(origin)) {
+      indexes.byOrigin.set(origin, group);
+    }
+  }
   for (const repo of rowRepositoryKeys(member.row)) {
     group.repoSet.add(repo);
     group.hasRepositoryMetadata = true;
+    if (!indexes.byRemote.has(repo)) {
+      indexes.byRemote.set(repo, group);
+    }
   }
   for (const name of directoryIdentityNames(member.row)) {
-    group.nameSet.add(name);
+    if (!group.nameSet.has(name)) {
+      group.nameSet.add(name);
+      const bucket = indexes.byName.get(name);
+      if (bucket) {
+        bucket.push(group);
+      } else {
+        indexes.byName.set(name, [group]);
+      }
+    }
   }
   if (activityAt > group.latestActivityAt) {
     group.latestActivityAt = activityAt;
   }
 }
+
+type GroupIndexes = {
+  workspace?: WorkingGroup;
+  unlinked?: WorkingGroup;
+  byOrigin: Map<string, WorkingGroup>;
+  byRemote: Map<string, WorkingGroup>;
+  byName: Map<string, WorkingGroup[]>;
+};
 
 function computeGroupKey(group: WorkingGroup): string {
   if (group.kind === "workspace") return "consolidated:workspace";
@@ -295,10 +272,23 @@ function chooseGroupLabel(group: WorkingGroup): string {
   if (localHealthy?.label.trim()) return localHealthy.label.trim();
   const localAny = group.members.find((m) => m.isLocal && m.label.trim());
   if (localAny?.label.trim()) return localAny.label.trim();
-  const healthy = group.members.find(
+  // SPEC §1.8: otherwise the label of the most recently active machine's healthy checkout.
+  const healthyMembers = group.members.filter(
     (m) => m.row.localAvailability !== "unconfigured" && !isUnavailableRow(m.row) && m.label.trim(),
   );
-  if (healthy?.label.trim()) return healthy.label.trim();
+  if (healthyMembers.length > 0) {
+    let best = healthyMembers[0]!;
+    let bestActivity = group.memberActivityAt.get(best) ?? 0;
+    for (let i = 1; i < healthyMembers.length; i += 1) {
+      const candidate = healthyMembers[i]!;
+      const candidateActivity = group.memberActivityAt.get(candidate) ?? 0;
+      if (candidateActivity > bestActivity) {
+        best = candidate;
+        bestActivity = candidateActivity;
+      }
+    }
+    return best.label.trim();
+  }
   const firstLabel = group.members.find((m) => m.label.trim())?.label.trim();
   if (firstLabel) return firstLabel;
   const repoName = repositoryNameSegment([...group.originSet][0] ?? [...group.repoSet][0]);
@@ -316,6 +306,7 @@ function chooseGroupLabel(group: WorkingGroup): string {
  */
 export function consolidateFederationProjects(
   owners: readonly ConsolidatedProjectOwnerInput[],
+  options?: { stats?: { groupChecks: number } },
 ): ConsolidatedProjectGroup[] {
   type StagedEntry = {
     ownerIndex: number;
@@ -364,27 +355,93 @@ export function consolidateFederationProjects(
   });
 
   const groups: WorkingGroup[] = [];
+  const indexes: GroupIndexes = {
+    byOrigin: new Map(),
+    byRemote: new Map(),
+    byName: new Map(),
+  };
 
   for (const entry of ordered) {
     const { row, instanceId, isLocal, activityAt } = entry;
     const origin = rowOriginKey(row);
     const repos = rowRepositoryKeys(row);
 
-    // Search for compatible existing groups.
+    // Indexed O(1)/O(k) candidate lookup preserving exact Rule 1 -> 2 -> 3 -> 4 -> 5 priority.
     let matchedGroup: WorkingGroup | undefined;
     let matchedInfo: { reason: ConsolidatedProjectMatchReason; matchedRemote?: string } | undefined;
 
-    // Prefer origin match over remote match over name match.
-    for (const candidateReason of ["workspace", "unlinked", "origin", "remote", "name"] as const) {
-      for (const group of groups) {
-        const hit = matchRowToGroup(row, group);
-        if (hit && hit.reason === candidateReason) {
-          matchedGroup = group;
-          matchedInfo = hit;
-          break;
+    if (row.kind === "workspace") {
+      if (indexes.workspace) {
+        if (options?.stats) options.stats.groupChecks += 1;
+        matchedGroup = indexes.workspace;
+        matchedInfo = { reason: "workspace" };
+      }
+    } else if (row.kind === "unlinked") {
+      if (indexes.unlinked) {
+        if (options?.stats) options.stats.groupChecks += 1;
+        matchedGroup = indexes.unlinked;
+        matchedInfo = { reason: "unlinked" };
+      }
+    } else {
+      // Rule 1: exact origin match
+      if (origin) {
+        const originHit = indexes.byOrigin.get(origin);
+        if (originHit) {
+          if (options?.stats) options.stats.groupChecks += 1;
+          matchedGroup = originHit;
+          matchedInfo = { reason: "origin", matchedRemote: origin };
         }
       }
-      if (matchedGroup) break;
+
+      // Rule 2: shared fetch remote intersection
+      if (!matchedGroup && repos.length > 0) {
+        for (const repo of repos) {
+          const remoteHit = indexes.byRemote.get(repo);
+          if (remoteHit) {
+            if (options?.stats) options.stats.groupChecks += 1;
+            matchedGroup = remoteHit;
+            matchedInfo = { reason: "remote", matchedRemote: repo };
+            break;
+          }
+        }
+      }
+
+      // Rule 4 (with strict Rule 3 non-bridging): name fallback only when either
+      // this row or the candidate group has no repository metadata.
+      if (!matchedGroup) {
+        const names = directoryIdentityNames(row);
+        let bestCandidate: WorkingGroup | undefined;
+        const checked = new Set<WorkingGroup>();
+        for (const name of names) {
+          const bucket = indexes.byName.get(name);
+          if (!bucket) continue;
+          for (const candidate of bucket) {
+            if (checked.has(candidate)) continue;
+            checked.add(candidate);
+            if (options?.stats) options.stats.groupChecks += 1;
+            // Rule 3: two known repositories with no shared remote NEVER merge by name.
+            if (repos.length > 0 && candidate.hasRepositoryMetadata) continue;
+            if (candidate.kind !== row.kind) continue;
+            if (!bestCandidate || candidate.orderIndex < bestCandidate.orderIndex) {
+              bestCandidate = candidate;
+            }
+          }
+        }
+        if (bestCandidate) {
+          // Verify against pairwise helper when healthy candidates exist to guarantee parity.
+          const rowIdentity = toProjectIdentity(row);
+          const groupCandidates = bestCandidate.members.map((member) => ({
+            ...toProjectIdentity(member.row),
+            localAvailability: member.row.localAvailability,
+            gitStatus: member.row.gitStatus,
+          }));
+          const pairwiseHit = findPeerCounterpartDirectory(rowIdentity, groupCandidates);
+          if (pairwiseHit || repos.length === 0 || !bestCandidate.hasRepositoryMetadata) {
+            matchedGroup = bestCandidate;
+            matchedInfo = { reason: "name" };
+          }
+        }
+      }
     }
 
     if (matchedGroup && matchedInfo) {
@@ -404,16 +461,21 @@ export function consolidateFederationProjects(
           row,
         },
         activityAt,
+        indexes,
       );
       continue;
     }
 
-    // Rule 6: unconfigured placeholders do not seed a new group when they
-    // couldn't match any real checkout — unless there are no real checkouts
-    // anywhere for this project (so the threads remain reachable).
+    // Rule 6 (SPEC §1.8): unconfigured placeholders never seed a standalone group.
+    if (entry.isPlaceholder && row.kind === "directory") {
+      continue;
+    }
+
     const group: WorkingGroup = {
+      orderIndex: groups.length,
       kind: row.kind,
       members: [],
+      memberActivityAt: new Map(),
       repoSet: new Set<string>(),
       originSet: new Set<string>(),
       nameSet: new Set<string>(),
@@ -439,8 +501,11 @@ export function consolidateFederationProjects(
         row,
       },
       activityAt,
+      indexes,
     );
     groups.push(group);
+    if (row.kind === "workspace") indexes.workspace = group;
+    if (row.kind === "unlinked") indexes.unlinked = group;
   }
 
   // Sort members inside each group back into owner order (local first, then peers).
@@ -497,11 +562,20 @@ export function consolidateFederationProjects(
   }
   for (const duplicates of byLabel.values()) {
     if (duplicates.length <= 1) continue;
+    const ownerCounts = new Map<string, number>();
     for (const group of duplicates) {
       const ownerSeg = repositoryOwnerSegment(group.repositoryKey ?? group.repositoryKeys[0]);
       if (ownerSeg) {
-        group.disambiguator = ownerSeg;
+        ownerCounts.set(ownerSeg, (ownerCounts.get(ownerSeg) ?? 0) + 1);
       }
+    }
+    for (const group of duplicates) {
+      const repoKey = group.repositoryKey ?? group.repositoryKeys[0];
+      const ownerSeg = repositoryOwnerSegment(repoKey);
+      if (!ownerSeg) continue;
+      group.disambiguator = (ownerCounts.get(ownerSeg) ?? 0) > 1
+        ? repositoryHostOwnerSegment(repoKey)
+        : ownerSeg;
     }
   }
 

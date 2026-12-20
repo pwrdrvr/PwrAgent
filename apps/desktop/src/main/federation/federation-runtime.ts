@@ -6016,23 +6016,29 @@ export class DesktopFederationRuntime {
   ): Promise<ThreadSearchResponse> {
     const visible = this.visiblePeers();
     const localInstanceId = this.localInstanceId ?? "local";
-    const allowedMachines = request.filters?.machines;
-    const includeLocal = !allowedMachines?.length || allowedMachines.includes(localInstanceId);
+    const localLabel = this.readRuntimeConfig().instanceLabel || defaultInstanceLabel();
+    const localShortLabel = this.localInstanceId
+      ? this.shortNames.shortNameFor(this.localInstanceId, localLabel)?.shortLabel
+      : undefined;
     return await searchFederatedContent({
       request,
       local,
-      includeLocal,
+      localInstance: {
+        instanceId: localInstanceId,
+        label: localLabel,
+        shortLabel: localShortLabel,
+      },
       signal,
       onProgress,
       peers: visible
         .filter((peer) =>
           peer.status === "connected"
-          && peer.capabilities.includes("thread_detail")
-          && (!allowedMachines?.length || allowedMachines.includes(peer.id)),
+          && peer.capabilities.includes("thread_detail"),
         )
         .map((peer) => ({
           instanceId: peer.id,
           label: formatFederationPeerDisplayLabel(peer),
+          shortLabel: peer.shortLabel,
           supportsThreadFilter: peer.capabilities.includes("thread_search_filter_v1"),
           backend: this.remoteBackend({ scope: "remote", instanceId: peer.id }),
         })),

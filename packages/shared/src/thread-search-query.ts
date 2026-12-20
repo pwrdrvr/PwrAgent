@@ -55,7 +55,7 @@ const SEARCH_STATE_ALIASES: Record<string, NavigationDirectoryStateKind> = {
 };
 
 function compactMachineToken(value: string): string {
-  return value.trim().toLowerCase().replace(/\s+/g, "");
+  return value.trim().toLowerCase().replace(/[\s-]+/g, "");
 }
 
 function resolveSearchMachine(
@@ -280,4 +280,68 @@ export function threadSearchTextTerms(query: string): { text: string; quoted: bo
     text: token.startsWith('"') ? token.slice(1, -1) : token,
     quoted: token.startsWith('"'),
   })).filter((term) => term.text.length > 0);
+}
+
+/**
+ * Evaluate tri-state `on:<machine>` / `-on:<machine>` query tokens and explicit
+ * `filters.machines` against a candidate instance (local or remote).
+ *
+ * Semantics:
+ * - Explicit `allowedInstanceIds` (include-only) narrows to those IDs.
+ * - Query `machines.exclude` vetoes any matching candidate.
+ * - Query `machines.include` requires at least one matching alias.
+ */
+export function matchesThreadSearchMachineFilter(
+  candidate: {
+    instanceId: string;
+    label?: string;
+    shortLabel?: string;
+    isLocal?: boolean;
+  },
+  filter: {
+    allowedInstanceIds?: readonly string[];
+    queryMachines?: { include?: readonly string[]; exclude?: readonly string[] };
+  },
+): boolean {
+  if (filter.allowedInstanceIds?.length && !filter.allowedInstanceIds.includes(candidate.instanceId)) {
+    return false;
+  }
+  const qm = filter.queryMachines;
+  if (!qm?.include?.length && !qm?.exclude?.length) {
+    return true;
+  }
+  const aliases = new Set<string>();
+  const addAlias = (raw: string | undefined) => {
+    const trimmed = raw?.trim().toLowerCase();
+    if (!trimmed) return;
+    aliases.add(trimmed);
+    aliases.add(trimmed.replace(/\s+/g, "-"));
+    aliases.add(trimmed.replace(/[\s-]+/g, ""));
+  };
+  addAlias(candidate.instanceId);
+  addAlias(candidate.label);
+  addAlias(candidate.shortLabel);
+  if (candidate.isLocal) {
+    aliases.add("local");
+    aliases.add("this-mac");
+    aliases.add("this-machine");
+  }
+  const matchesToken = (token: string): boolean => {
+    const needle = token.trim().toLowerCase();
+    if (!needle) return false;
+    const dashed = needle.replace(/\s+/g, "-");
+    for (const alias of aliases) {
+      if (alias === needle || alias === dashed || alias.startsWith(needle) || alias.startsWith(dashed)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (qm.exclude?.some(matchesToken)) {
+    return false;
+  }
+  if (qm.include?.length && !qm.include.some(matchesToken)) {
+    return false;
+  }
+  return true;
 }

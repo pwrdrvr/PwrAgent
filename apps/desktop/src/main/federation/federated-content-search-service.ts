@@ -13,6 +13,7 @@ import {
   passesNavigationThreadFilter,
 } from "@pwragent/shared/navigation-thread-filter";
 import {
+  matchesThreadSearchMachineFilter,
   parseThreadSearchFilterQuery,
   serializeThreadSearchFilterQuery,
 } from "@pwragent/shared/thread-search-query";
@@ -22,6 +23,7 @@ import { hasFederationErrorCode } from "./federation-rpc";
 export type ContentSearchPeer = {
   instanceId: string;
   label: string;
+  shortLabel?: string;
   supportsThreadFilter?: boolean;
   backend: Pick<Required<FederationBackendOperations>, "searchThreadContent" | "cancelThreadContentSearch">;
 };
@@ -76,6 +78,7 @@ export async function searchFederatedContent(options: {
   request: ThreadSearchRequest;
   local: (request: ThreadSearchRequest, signal?: AbortSignal) => Promise<ThreadSearchResponse>;
   includeLocal?: boolean;
+  localInstance?: { instanceId: string; label?: string; shortLabel?: string };
   peers: ContentSearchPeer[];
   signal?: AbortSignal;
   onProgress?: (response: ThreadSearchResponse) => void;
@@ -83,19 +86,55 @@ export async function searchFederatedContent(options: {
   const { request, signal } = options;
   const searchId = randomUUID();
   const limit = normalizeThreadSearchLimit(request.limit);
-  const parsedQuery = parseThreadSearchFilterQuery(request.query ?? "");
+  const machineOptions = [
+    ...(options.localInstance
+      ? [{
+          instanceId: options.localInstance.instanceId,
+          label: options.localInstance.label ?? options.localInstance.instanceId,
+          shortLabel: options.localInstance.shortLabel,
+        }]
+      : []),
+    ...options.peers.map((peer) => ({
+      instanceId: peer.instanceId,
+      label: peer.label,
+      shortLabel: peer.shortLabel,
+    })),
+  ];
+  const parsedQuery = parseThreadSearchFilterQuery(request.query ?? "", machineOptions);
   const effectiveThreadFilter = mergeThreadFilters(request.filters?.threadFilter, parsedQuery.threadFilter);
   const strippedQuery = serializeThreadSearchFilterQuery({
     query: parsedQuery.query,
     projects: parsedQuery.projects,
   });
+  const peerFilterQuery = serializeThreadSearchFilterQuery({
+    query: parsedQuery.query,
+    projects: parsedQuery.projects,
+    threadFilter: effectiveThreadFilter,
+  });
+  const machineFilterSpec = {
+    allowedInstanceIds: request.filters?.machines,
+    queryMachines: parsedQuery.machines,
+  };
+  const includeLocal = options.includeLocal !== false
+    && (!options.localInstance
+      ? (!parsedQuery.machines?.include?.length && !parsedQuery.machines?.exclude?.includes("local"))
+      : matchesThreadSearchMachineFilter(
+          { ...options.localInstance, isLocal: true },
+          machineFilterSpec,
+        ));
+  const selectedPeers = options.peers.filter((peer) =>
+    matchesThreadSearchMachineFilter(
+      { instanceId: peer.instanceId, label: peer.label, shortLabel: peer.shortLabel },
+      machineFilterSpec,
+    ),
+  );
   let localResponse: ThreadSearchResponse | undefined;
   let rankedResults: ThreadSearchResponse["results"] = [];
   let resultCount = 0;
   let truncated = false;
   const searchedScopes = new Set<ThreadSearchResponse["searchedScopes"][number]>();
   const reportedUnavailableScopes: ThreadSearchResponse["unavailableScopes"] = [];
-  const instances = new Map<string, ThreadSearchRemoteInstance>(options.peers.map((peer) => [peer.instanceId, {
+  const instances = new Map<string, ThreadSearchRemoteInstance>(selectedPeers.map((peer) => [peer.instanceId, {
     instanceId: peer.instanceId, instanceLabel: peer.label, resultCount: 0, searching: true,
   }]));
   const failures: ThreadSearchResponse["unavailableScopes"] = [];
@@ -134,7 +173,7 @@ export async function searchFederatedContent(options: {
   };
   signal?.throwIfAborted();
   const tasks: Array<Promise<void>> = [];
-  if (options.includeLocal !== false) {
+  if (includeLocal) {
     tasks.push((async () => {
       try {
         localResponse = await options.local(request, signal);
@@ -146,7 +185,7 @@ export async function searchFederatedContent(options: {
       publish();
     })());
   }
-  for (const peer of options.peers) {
+  for (const peer of selectedPeers) {
     tasks.push((async () => {
       const cancel = (): void => {
         void peer.backend.cancelThreadContentSearch({ searchId }).catch(() => undefined);
@@ -163,6 +202,7 @@ export async function searchFederatedContent(options: {
           }
         : {
             ...request,
+            query: parsedQuery.machines ? peerFilterQuery : request.query,
             filters: request.filters
               ? { ...request.filters, machines: undefined }
               : undefined,
