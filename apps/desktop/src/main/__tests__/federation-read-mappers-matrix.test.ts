@@ -103,6 +103,7 @@ describe("Federation read-thread, collection, ingress, search & origin mappers m
         threadId: "thread-42",
         display: { resource: "transcript" },
         countsAsActivity: false,
+        allowProviderWake: false,
         readReason: "star-map-card",
         includeTurns: false,
         includeAccounting: true,

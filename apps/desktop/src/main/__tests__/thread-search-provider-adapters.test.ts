@@ -121,7 +121,7 @@ describe("ProviderTranscriptThreadSearchAdapter", () => {
     expect(response.readsByBackend).toEqual({ codex: 1 });
     expect(response.results.map(({ threadId }) => threadId)).toEqual(["first"]);
     expect(read).toHaveBeenCalledExactlyOnceWith({
-      backend: "codex", threadId: "first", limit: 80, preserveAutomaticArchive: true, searchOrigin,
+      backend: "codex", threadId: "first", limit: 80, allowProviderWake: false, preserveAutomaticArchive: true, searchOrigin,
     });
   });
 

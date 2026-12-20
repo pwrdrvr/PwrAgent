@@ -43,6 +43,8 @@ export interface Options extends crypto.Negotiation {
   supportsNative?: (method: string) => boolean;
   /** Only a route-aware desktop handler may accept key 5 on navigation reads. */
   routedNavigation?: boolean;
+  /** Local evidence of a direct Access-verified Connect socket, never a peer declaration. */
+  verifiedConnectIngress?: boolean;
   /** Desktop direct streams use the same opener parity as relay bindings. */
   directionalStreams?: boolean;
   /** Separate ceiling for reverse calls into the initiator. Defaults to no access. */
@@ -245,6 +247,11 @@ export class Session {
   get signal() { return this.lifetime.signal; }
   get localId() { return this.options.identity.id; }
   get peer() { return this.keys?.peer.id; }
+  get authenticatedConnectIngress() {
+    if (!this.options.verifiedConnectIngress || this.client || this.closed || !this.keys) return false;
+    const { peer } = this.keys;
+    return peer.id === "device-" + Buffer.from(peer.key).toString("base64url");
+  }
   get sessionBindingId() { return this.keys?.sessionBindingId; }
   get features() { return this.selected; }
   get peerRole() { return this.remoteRole; }

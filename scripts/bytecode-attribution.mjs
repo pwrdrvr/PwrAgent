@@ -46,8 +46,15 @@ export function annotateBytecode(root, module, records) {
     }
   }
   const runtimeChunk = runtimeFiles.has(module.file);
-  if (!map && module.variant === "production" && !runtimeChunk) throw new Error(`Missing production source map: ${module.file}`);
-  return records.map(({ positions, ...record }, index) => {
+  const production = module.variant === "production";
+  if (!map && production && !runtimeChunk) throw new Error(`Missing production source map: ${module.file}`);
+  const moduleEntry = production
+    ? records.findIndex(({ name, initialSuspendAtStart }) => name === "(anonymous)" && initialSuspendAtStart)
+    : -1;
+  return records.map(({ positions, initialSuspendAtStart: _initialSuspendAtStart, ...record }, index) => {
+    // vm.SourceTextModule can print internal VM frames before compiling the
+    // ESM entry. Their positions belong to the VM's source.
+    if (index < moduleEntry) return { ...record, classification: "synthetic-compiler-runtime" };
     const position = positions.find((value) => value > 0) ?? positions[0];
     const node = position === undefined ? undefined : containing(position);
     const location = ast.getLineAndCharacterOfPosition(position ?? 0);
@@ -71,8 +78,11 @@ export function annotateBytecode(root, module, records) {
     const source = original?.source ?? module.source;
     const parent = node?.parent;
     const bundlerWrapper = parent && ts.isCallExpression(parent) && ts.isIdentifier(parent.expression) && runtimeHelpers.has(parent.expression.text) && parent.arguments.includes(node);
+    const moduleWrapper = production
+      ? index === moduleEntry
+      : index === 0 || (module.variant === "Vitest" && functions[0]?.node === node);
     const classification = runtimeChunk ? "synthetic-bundler-runtime"
-      : index === 0 || (module.variant === "Vitest" && functions[0]?.node === node) ? "synthetic-module-wrapper"
+      : moduleWrapper ? "synthetic-module-wrapper"
         : bundlerWrapper ? "synthetic-bundler-wrapper"
           : source?.includes("node_modules/") ? "third-party"
             : source && node ? "first-party" : "unmapped";

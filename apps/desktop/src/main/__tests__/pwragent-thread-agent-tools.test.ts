@@ -127,12 +127,12 @@ describe("PwrAgent thread agent tools", () => {
       context: { backend: "codex", threadId: "manager" }, args: { projectKey: "directory:/repo" } });
   });
 
-  it("advertises thread maintenance through dynamic tools and MCP only in the unified namespace", async () => {
+  it("advertises message export and thread maintenance through dynamic tools and MCP only in the unified namespace", async () => {
     const handler = vi.fn(async () => ({ ok: true as const, data: { maintenanceDialog: { opened: true } } }));
     const router = buildPwrAgentThreadToolRouter(handler);
     const namespace = router.buildDynamicToolSpecs()[0];
     if (!namespace || namespace.type !== "namespace") throw new Error("Expected a namespace");
-    for (const name of ["scan_thread_maintenance", "apply_thread_maintenance", "open_thread_maintenance"]) {
+    for (const name of ["export_thread_message", "scan_thread_maintenance", "apply_thread_maintenance", "open_thread_maintenance"]) {
       const dynamic = namespace.tools.find((tool) => tool.name === name);
       const mcp = router.buildMcpTools().find((tool) => tool.name === name);
       expect(dynamic, name).toBeDefined();
@@ -142,6 +142,13 @@ describe("PwrAgent thread agent tools", () => {
         .buildMcpTools().some((tool) => tool.name === name)).toBe(false);
     }
     const mcpTools = router.buildMcpTools();
+    expect(mcpTools.find((tool) => tool.name === "export_thread_message")).toMatchObject({
+      annotations: { readOnlyHint: false },
+      inputSchema: {
+        required: ["backend", "threadId", "messageId", "path"],
+        properties: { messageSha256: { type: "string" } },
+      },
+    });
     expect(mcpTools.find((tool) => tool.name === "apply_thread_maintenance")?.inputSchema)
       .toMatchObject({ required: ["scanId"] });
     expect(mcpTools.find((tool) => tool.name === "scan_thread_maintenance")?.annotations)
@@ -273,6 +280,13 @@ describe("PwrAgent thread agent tools", () => {
       }),
     });
     const readThread = tools.find((tool) => tool.name === "read_thread");
+    expect(readThread?.description).toContain("nextTextOffset");
+    expect(readThread?.inputSchema).toMatchObject({
+      properties: {
+        verbatim: { type: "boolean" }, itemId: { type: "string" },
+        textCursor: { type: "string" }, textOffset: { type: "integer", minimum: 0 },
+      },
+    });
     expect(readThread?.description).toContain("read.status");
     expect(readThread?.description).toContain("read.lastAssistantMessage");
     expect(readThread?.description).toContain("JSON text");

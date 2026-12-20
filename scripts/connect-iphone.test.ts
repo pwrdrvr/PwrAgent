@@ -16,6 +16,7 @@ import { ConnectReads } from "../apps/desktop/src/main/federation/connect-reads"
 import { PhonePairing } from "../apps/desktop/src/main/federation/connect-pairing";
 import { Pwf3IdentityKeyStore } from "../apps/desktop/src/main/federation/pwf3-identity-key-store";
 import { ConnectBridge } from "../packages/federation/src/pwf3-transport/connect-bridge";
+import { tuple } from "../packages/federation/src/pwf3-navigation/wire";
 import { Session } from "../packages/federation/src/pwf3-transport/session";
 import { createConnectRoute, federationSocketPath, phoneOptions } from "../packages/federation/src/pwf3-transport/connect-host";
 import { generateFederationIdentityKeyPair } from "../packages/federation/src/federation-identity";
@@ -36,7 +37,12 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   t.after(() => {
     try { sim("shutdown", device); } finally { sim("delete", device); rmSync(dir, { recursive: true, force: true }); }
   });
-  const capture = (name: string) => sim("io", device, "screenshot", resolve(".local/iphone-" + name + ".png"));
+  const capture = (name: string) => {
+    // simctl is synchronous. A layout comparison only needs the list and
+    // failure evidence; keep the complete diagnostic set for normal runs.
+    if (process.env.PHONE_CAPTURE === "layout" && name !== "trusted" && name !== "threads" && name !== "failure") return;
+    sim("io", device, "screenshot", resolve(".local/iphone-" + name + ".png"));
+  };
   sim("bootstatus", device, "-b");
   const id = randomUUID();
   const identity = Pwf3IdentityKeyStore.fromPem(id, generateFederationIdentityKeyPair().privateKeyPem);
@@ -64,7 +70,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   let drop = () => {};
   const messages = [
     { id: "0", role: "user", origin: { kind: "automation" }, text: "Check the preview." },
-    { id: "1", role: "assistant", text: "The preview is ready. Which screen should we check first?" },
+    { id: "1", role: "assistant", text: "## Preview ready\n\n- **Pairing** verified\n- Review the `catalog` screen\n\n[Read the notes](https://example.org/notes)\n\n```text\nPreview build 24\n```" },
   ];
   const Database = createRequire(resolve("packages/sqlite-storage/package.json"))("better-sqlite3");
   const file = join(dir, "receipts.db");
@@ -91,7 +97,16 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   let listed = false;
   const rotationStarted = Promise.withResolvers<void>();
   const resumeRotation = Promise.withResolvers<void>();
+  // Same backend and thread ID as the gateway. Only the local row may open
+  // through the phone's existing command and draft route.
+  const revision = Buffer.alloc(32, 7);
+  const owners = new Map([["Build Box", async () => ({ ok: true as const, value: {
+    kind: "Page" as const, collection_rev: revision, resume_seq: 0n, metadata: tuple("complete"),
+    items: [tuple("a", undefined, undefined, "Prepare the release", undefined, 1, undefined, Date.now() - 60000)
+      .set(17, "codex").set(18, "recent").set(19, false)],
+  } })]]);
   const service = new ConnectReads({
+    gateway: { local: () => "studio", owners: () => owners },
     canonicalReview: async pr => pr,
     ownerName: () => "Studio",
     index: async () => {
@@ -183,7 +198,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   }, remotePin);
   t.after(() => { incoming.close(); outgoing.close(); });
   const route = createConnectRoute({
-    connected: bridge.phone,
+    connected: bridge.phone, dashboard: true,
     identity, signal: lifetime.signal, origin: "null", handle: service.handle, closed: service.closed,
     local: {
       pins: () => approved ? [{ id: "device-" + approved, key: Buffer.from(approved, "base64url"), scopes: 7n }] : [],
@@ -208,7 +223,10 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           prs: [{ provider: "gitlab.example.com", org: "mobile", repo: "ios", number: 16, title: "Refine checkout",
             url: "https://gitlab.example.com/mobile/ios/-/merge_requests/16",
             changedFiles: 3, additions: 43, deletions: 6, commitCount: 2, headSha: "1234567890abcdef".repeat(2) + "12345678",
-            baseRefName: "main", headRefName: "checkout", state: "passing" }] },
+            baseRefName: "main", headRefName: "checkout", state: "passing" },
+            { provider: "github.com", org: "example", repo: "catalog", number: 24, title: "Improve the preview",
+              url: "https://github.com/example/catalog/pull/24", state: "passing",
+              headSha: "abcdef1234".repeat(4), baseRefName: "main", headRefName: "preview" }] },
         { id: "b", title: "Run the integration suite", source: "claude", threadStatus: "active",
           inbox: { inInbox: false }, updatedAt, summary: "The first 12 tests passed." },
         // Recent threads give Office a second page outside Attention.
@@ -218,7 +236,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       ],
       approvalRequestThreadKeys: new Set([buildThreadIdentityKey("codex", "a")]),
     }),
-    read: async () => ({ replay: { messages: [{ id: "0", role: "assistant", text: "Read-only office thread." }],
+    read: async () => ({ replay: { messages: [{ id: "0", role: "assistant", text: "Read-only office thread.\n\nThe preview is ready in [the change](https://github.com/example/catalog/pull/24)\n\nRelated issue: https://github.com/example/catalog/issues/9" }],
       pagination: { hasPreviousPage: false } } }),
   });
   const office = createConnectRoute({
@@ -309,11 +327,17 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   proxy.on("upgrade", (request, socket, head) => {
     if (request.url?.startsWith("/test/")) {
       const event = request.url.slice(6);
-      // Keep the review on screen until simctl has captured it.
-      if (event === "review") capture("review");
+      // Closing this socket advances the page. Capture the measured view first.
+      if (event === "trusted") capture(event);
+      if (event.startsWith("visible/")) {
+        console.log("Threads top (pt) and fully visible rows", event);
+        capture("threads");
+      }
+      if (event === "review-thread" || event === "review" || event === "locked" || event === "storage") capture(event);
       if (event === "routes" || event === "add" || event === "federation") capture(event);
+      if (event === "forge-links" || event === "forge-sheet") capture(event);
       if (event === "activity") second.invalidate();
-      if (event === "paged") capture("paged");
+      if (event === "paged" || event === "transcript") capture(event);
       if (event === "switch-owner") {
         void rotationStarted.promise.then(() => socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
         return;
@@ -420,62 +444,146 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   assert.ok(swift.includes(endpoint + federationSocketPath));
   assert.ok(!swift.includes("let browser = ASWebAuthenticationSession"));
   writeFileSync(join(app, "Access.swift"), swift);
+  // Simulate the OSStatus at the Keychain boundary only in the disposable
+  // target. Exercise the real Swift error mapping and WKWebView rejection.
+  const phone = readFileSync("apps/ios/PwrAgent.swift", "utf8")
+    .replace("enum Vault {", "enum Vault {\n  static var hostFailure: OSStatus? = errSecInteractionNotAllowed")
+    .replace("let status = SecItemCopyMatching(q as CFDictionary, &item)", `
+      let status = (name == "hosts" ? hostFailure : nil) ?? SecItemCopyMatching(q as CFDictionary, &item)
+      // After the explicit Retry, require one quiet retry on an active phone.
+      if name == "hosts" && hostFailure == errSecNotAvailable { hostFailure = nil }
+    `)
+    .replace("replyHandler(try Vault.handle(input), nil)", `
+      if input["action"] == "simulateUnlock" {
+        Vault.hostFailure = errSecDecode
+        NotificationCenter.default.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        replyHandler("", nil)
+        return
+      }
+      if input["action"] == "simulateRetry" {
+        Vault.hostFailure = errSecNotAvailable
+        replyHandler("", nil)
+        return
+      }
+      replyHandler(try Vault.handle(input), nil)
+    `);
+  assert.ok(phone.includes("? hostFailure : nil") && phone.includes("simulateUnlock") && phone.includes("simulateRetry"));
+  writeFileSync(join(app, "PwrAgent.swift"), phone);
   buildSync({ entryPoints: ["apps/ios/client.ts"], bundle: true, platform: "browser", target: "safari18",
     outfile: join(app, "Web/client.js"), banner: { js: `
       const RealSocket = WebSocket;
       window.WebSocket = class { constructor() { throw Error("Unexpected browser socket"); } };
       function notify(event) { new RealSocket("${endpoint}/test/" + event); }
-      window.onerror = (message, file, line) => notify("error/" + line + "/" + encodeURIComponent(message));
+      window.onerror = (_, file, line) => notify("error/" + line);
     ` }, footer: { js: `
       window.pairPhone("pwragent-mobile://pair?${params}");
+      // Scene activation can race the initial Keychain read. A second
+      // read must still be locked until the explicit unlock notification.
+      window.storageAvailable();
       let step = 0, sent = false, paired = false, readOnly = false, reviewed = false, capturing = false;
+      let unlocked = false, repeatedDecode = false, retried = false;
       setInterval(() => {
         const q = s => document.querySelector(s);
         const action = name => [...document.querySelectorAll("#receipt button")].find(b => b.textContent === name);
         if (capturing) return;
-        if (window.adding && q("#main .primary")?.textContent.startsWith("Ask")) {
+        if (!retried && /unlock/i.test(document.body.textContent)) return notify("error/unlock-instruction");
+        if (q("#main .primary")?.textContent === "Retry") {
+          const waiting = q("#main h1")?.textContent === "Waiting for device storage";
+          if (unlocked) {
+            if (retried) return notify("error/storage");
+            // The native notification can arrive after the bridge reply.
+            if (waiting) return;
+            if (q("#main h1")?.textContent !== "Couldn’t load your computers") return notify("error/decode");
+            if (!repeatedDecode) {
+              repeatedDecode = true;
+              capturing = true;
+              const gate = new RealSocket("${endpoint}/test/storage");
+              gate.onclose = () => { capturing = false; window.storageAvailable(); };
+              return;
+            }
+            const retry = q("#main .primary");
+            // Queue the transition on the same bridge just before the
+            // production click handler posts its read, without yielding.
+            retry.addEventListener("click", () => {
+              retried = true;
+              window.webkit.messageHandlers.phone.postMessage({ action: "simulateRetry" });
+            }, { capture: true, once: true });
+            retry.click();
+            return;
+          }
+          if (!waiting) return notify("error/locked");
           capturing = true;
-          const gate = new RealSocket("${endpoint}/test/add");
-          gate.onclose = () => { capturing = false; q("#main .primary").click(); };
+          const gate = new RealSocket("${endpoint}/test/locked");
+          gate.onclose = async () => {
+            await window.webkit.messageHandlers.phone.postMessage({ action: "simulateUnlock" });
+            unlocked = true;
+            capturing = false;
+          };
           return;
         }
-        if (q("#main .primary")) q("#main .primary").click();
-        if (q("code")) notify("code/" + q("code").textContent);
-        if (window.adding && q("#available-owners button")) {
+        const inDetail = !q("#detail").hidden;
+        if (q("#main .primary, #detail-main .primary") && !retried) return notify("error/missing-retry");
+        if (inDetail && window.adding && q("#detail-main .primary")?.textContent.startsWith("Ask")) {
+          capturing = true;
+          const gate = new RealSocket("${endpoint}/test/add");
+          gate.onclose = () => { capturing = false; q("#detail-main .primary").click(); };
+          return;
+        }
+        if (inDetail && q("#detail-main .primary")) q("#detail-main .primary").click();
+        if (inDetail && q("#detail-main code")) notify("code/" + q("#detail-main code").textContent);
+        if (inDetail && window.adding && q("#available-owners button")) {
           capturing = true;
           const gate = new RealSocket("${endpoint}/test/routes");
           gate.onclose = () => { capturing = false; q("#available-owners button").click(); };
           return;
         }
-        if (q("article")?.textContent.includes("Read through Studio")) {
+        if (inDetail && q("#detail-main article")?.textContent.includes("Read through Studio")) {
           if (!q("footer").hidden) return notify("error/routed-grant");
           window.routed = true;
           q("#back").click();
           return;
         }
-        if (q(".review")) {
+        if (inDetail && q("#detail-title").textContent === "Review" && !reviewed) {
+          if (q("#detail-status").textContent.includes("Checking with")) return;
+          if (!q("#detail-main").textContent.includes("gitlab.example.com/mobile/ios !16")
+            || !q("#detail-main").textContent.includes("Last checked")
+            || !q("#detail-main").textContent.includes("merged")
+            || !q("#detail-main").textContent.includes("passing")) return notify("error/review");
+          capturing = true;
+          const gate = new RealSocket("${endpoint}/test/review");
+          gate.onclose = () => {
+            reviewed = true;
+            capturing = false;
+            q("#detail-main .notice").click();
+          };
+          return;
+        }
+        if (inDetail && q("#detail-title").textContent === "Review") {
+          if (q("#detail-status").textContent.includes("Checking with")) return;
+          if (!readOnly || document.activeElement !== q("#detail-main .notice")
+            || !q("#detail-main").textContent.includes("merged")) return notify("error/review-return");
+          q("#back").click();
+          if (!q(".review")?.textContent.includes("merged")) return notify("error/review-list");
+          q("[data-tab=Attention]").click();
+          return;
+        }
+        if (!inDetail && q(".review")) {
           if (!reviewed) q(".review").click();
           return;
         }
-        if (q("#title").textContent === "Review" && !reviewed) {
-          if (q("#status").textContent.includes("Checking with")) return;
-          if (!q("#main").textContent.includes("gitlab.example.com/mobile/ios !16")
-            || !q("#main").textContent.includes("Last checked")
-            || !q("#main").textContent.includes("merged")
-            || !q("#main").textContent.includes("passing")) return notify("error/review");
-          capturing = true;
-          const gate = new RealSocket("${endpoint}/test/review");
-          gate.onclose = () => { reviewed = true; capturing = false; };
-          return;
-        }
-        if (q("#title").textContent === "Review") {
-          q("#back").click();
-          if (!q(".review")?.textContent.includes("merged")) return notify("error/review-list");
-          q("#tabs button").click();
-          return;
-        }
-        if (q(".thread")) {
+        if (!inDetail && q(".thread")) {
           if (!paired) {
+            if (document.querySelectorAll(".thread").length !== 2 || document.querySelectorAll("button.thread").length !== 1
+              || !q("div.thread")?.textContent.includes("Build Box") || !q("button.thread").textContent.includes("iPhone preview")
+              || q("#status").textContent !== "2 computers live") return notify("error/dashboard");
+            if (!window.trusted) {
+              capturing = true;
+              requestAnimationFrame(() => requestAnimationFrame(() => {
+                const proof = new RealSocket("${endpoint}/test/trusted");
+                proof.onclose = () => { window.trusted = true; capturing = false; };
+              }));
+              return;
+            }
             paired = true;
             const gate = new RealSocket("${endpoint}/test/switch-owner");
             gate.onclose = () => window.pairPhone("pwragent-mobile://pair?${secondParams}");
@@ -487,7 +595,45 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           const rows = [...document.querySelectorAll(".thread")];
           if (readOnly && !window.adding) {
             window.adding = true;
-            q("#tabs button:last-child").click();
+            q("#projects").click();
+            q("#settings").click();
+            return;
+          }
+          if (q("#title").textContent === "Threads") {
+            if (q("#status").textContent !== (window.adding ? "3" : "2") + " computers live") return;
+            if (!window.broadList) {
+              if (rows.length < 51) return;
+              const area = q("#main");
+              const bounds = area.getBoundingClientRect();
+              const dockRect = q("#dock").getBoundingClientRect();
+              const readable = rows.filter(row => {
+                const rect = row.getBoundingClientRect();
+                return rect.top >= bounds.top && rect.bottom <= bounds.bottom;
+              });
+              if (!readable.length) return notify("error/no-readable-row");
+              capturing = true;
+              const top = Math.round(rows[0].getBoundingClientRect().top);
+              // The healthy list starts at the safe area and the dock fills to the bottom edge.
+              const minimum = Math.floor((bounds.height - 4) / 55);
+              if (top > 5 || readable.length < minimum || readable.some(row =>
+                row.getBoundingClientRect().height < 44) || area.scrollWidth > area.clientWidth
+                || Math.abs(dockRect.bottom - innerHeight) > 2) {
+                return notify("error/compact-layout-" + top + "-" + readable.length + "-expected-" + minimum + "-dock-" + Math.round(dockRect.bottom) + "-" + innerHeight);
+              }
+              const gate = new RealSocket("${endpoint}/test/visible/" + top + "/" + readable.length);
+              gate.onclose = () => { capturing = false; };
+              window.broadList = true;
+              return;
+            }
+            if (!window.paging) {
+              window.paging = true;
+              const area = q("#main");
+              area.scrollTop = area.scrollHeight;
+              area.dispatchEvent(new Event("scroll"));
+              return;
+            }
+            if (rows.length < 52) return;
+            q("[data-tab=Attention]").click();
             return;
           }
           if (rows.length !== (window.adding ? 4 : 3)) return;
@@ -503,13 +649,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           const studio = rows.find(row => row.textContent.includes("Studio"));
           if (!studio || !office) return notify("error/owner-collision");
           if (!window.dashboardSeen) { window.dashboardSeen = true; notify("dashboard"); return; }
-          if (!window.paging) {
-            window.paging = true;
-            q("#main > button:last-child").click();
-            return;
-          }
           if (!window.invalidated) {
-            if (q("#main").textContent.includes("Loading") || q("#main").textContent.includes("More threads")) return;
             window.invalidated = true;
             notify("activity");
             return;
@@ -528,25 +668,55 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           if (!reviewed) {
             if (q(".recovery button:disabled")) return;
             if (q(".recovery") || q("#main").textContent.includes("More threads")) return notify("error/range");
-            q("#tabs button:nth-child(3)").click();
+            q("[data-tab=Reviews]").click();
             return;
           }
           (readOnly ? studio : office).click();
         }
-        if (!readOnly && q("article")?.textContent.includes("Read-only office")) {
+        if (inDetail && !window.forgeDone && q("#detail-main article")?.textContent.includes("Read-only office")) {
+          const chip = q("#detail-main button.forge-chip");
+          if (!chip || chip.getBoundingClientRect().height < 44 || !q("#detail-main a.forge-chip")) return notify("error/forge-links");
+          if (!q("dialog.forge-sheet")) {
+            capturing = true;
+            const gate = new RealSocket("${endpoint}/test/forge-links");
+            gate.onclose = () => { capturing = false; chip.click(); };
+            return;
+          }
+          const sheet = q("dialog.forge-sheet");
+          if (!sheet.querySelector(".facts")) return;
+          if (!sheet.textContent.includes("Improve the preview") || !sheet.textContent.includes("Last checked")
+            || sheet.scrollWidth > sheet.clientWidth || sheet.querySelector("a").href !== "https://github.com/example/catalog/pull/24")
+            return notify("error/forge-sheet");
+          capturing = true;
+          const gate = new RealSocket("${endpoint}/test/forge-sheet");
+          gate.onclose = () => { window.forgeDone = true; capturing = false; sheet.querySelector("button").click(); };
+          return;
+        }
+        if (inDetail && !readOnly && q("#detail-main article")?.textContent.includes("Read-only office")) {
           if (!q("footer").hidden) return notify("error/office-grants");
-          readOnly = true;
-          q("#back").click();
+          if (q("#back").textContent !== "‹ Review !16") return notify("error/review-back");
+          capturing = true;
+          const gate = new RealSocket("${endpoint}/test/review-thread");
+          gate.onclose = () => {
+            readOnly = true;
+            capturing = false;
+            q("#back").click();
+          };
           return;
         }
         const editor = q("footer .row textarea");
-        if (sent && q("#status").textContent.includes("Offline") && !q("article")) notify("revoked");
+        if (sent && q("#detail-status").textContent.includes("Offline") && !q("#detail-main article")) notify("revoked");
         if (q("footer").hidden) return;
-        if (step === 0 && q("article")) {
-          if (q("article small").textContent !== "Automation") return notify("error/message-origin");
+        if (step === 0 && q("#detail-main article")) {
+          if (q("#detail-main article small").textContent !== "Automation") return notify("error/message-origin");
+          if (!q("#detail-main article h2") || !q("#detail-main article pre code") || !q("#detail-main article li strong") || !q("#detail-main article a")
+            || q("#detail-main").scrollWidth > q("#detail-main").clientWidth) return notify("error/transcript");
           step++;
-          editor.value = "Recover this draft.";
-          q("#send").click();
+          const captured = new RealSocket("${endpoint}/test/transcript");
+          captured.onclose = () => {
+            editor.value = "Recover this draft.";
+            q("#send").click();
+          };
         } else if (step === 1 && action("Check delivery")) {
           step++;
           action("Check delivery").click();
@@ -575,8 +745,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           step++;
           action("Check delivery").click();
         }
-        if (!sent && q("#main").textContent.includes("Back online.") && q("#receipt").textContent === "Sent") {
-          if (q("#title").textContent !== "Renamed thread" || q("#send").disabled) return notify("error/stale-view");
+        if (!sent && q("#detail-main").textContent.includes("Back online.") && q("#receipt").textContent === "Sent") {
+          if (q("#detail-title").textContent !== "Renamed thread" || q("#send").disabled) return notify("error/stale-view");
           sent = true; notify("sent");
         }
       }, 500);
@@ -602,6 +772,9 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
     sim("terminate", device, bundleId);
     raw.close();
   }
+  assert.ok([...seen].some(event => event.startsWith("visible/")));
+  assert.ok(seen.has("locked"));
+  assert.ok(seen.has("storage"));
   assert.ok(origins >= 3);
   assert.equal(refused, 1);
   assert.equal(signIns, 3);

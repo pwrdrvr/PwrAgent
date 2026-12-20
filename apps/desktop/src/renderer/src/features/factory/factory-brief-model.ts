@@ -114,8 +114,6 @@ export function factoryBriefModelSettings(params: {
       ...(providers.length > 0 ? {
         choices: {
           options: providerChoices.options,
-          unavailable: providerChoices.otherOptions,
-          unavailableLabel: providerChoices.otherLabel,
           value: providerValue,
           onChange: (value: string) => {
             if (value === providerValue) return;

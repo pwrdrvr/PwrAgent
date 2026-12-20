@@ -4,6 +4,7 @@ import { expect, it, vi } from "vitest";
 import { PWF3_MAGIC, WireErrorCode } from "../packages/shared/src/contracts/pwf3";
 import { inventory, openViewer, transcriptItems, tuple } from "../packages/federation/relay/viewer";
 import { ConnectBridge } from "../packages/federation/src/pwf3-transport/connect-bridge";
+import { ConnectReads } from "../apps/desktop/src/main/federation/connect-reads";
 import { phoneOptions } from "../packages/federation/src/pwf3-transport/connect-host";
 import { Session, fields } from "../packages/federation/src/pwf3-transport/session";
 import { CollectionRpc } from "../packages/federation/src/pwf3-navigation/rpc";
@@ -38,7 +39,7 @@ function message(lane, type, ...values) {
 async function handshake(grantReduced, navigation = 4) {
   const host = identity(randomUUID()), device = identity("device");
   const sent = [];
-  const closed = vi.fn(), changed = vi.fn();
+  const closed = vi.fn(), changed = vi.fn(), disconnected = vi.fn();
   const socket = Object.assign(new EventTarget(), {
     protocol: "pwragent-fed.v3", bufferedAmount: 0, close: closed,
     send(bytes) { sent.push(bytes); },
@@ -50,7 +51,7 @@ async function handshake(grantReduced, navigation = 4) {
   }
   const opening = openViewer({ ...host, label: "", hostname: "example.com", key: host.key.toString("base64url"),
     provisioned: true, protocol: 3 }, { socket, key: device.key, sign: async data => device.sign(data) },
-    new AbortController().signal, changed, () => {}, grantReduced);
+    new AbortController().signal, changed, disconnected, grantReduced);
   const init = decodeClientInit(await take());
   expect(init.features).toBe(0x120n);
   expect(init.profiles.get(1)).toBe(4);
@@ -65,8 +66,108 @@ async function handshake(grantReduced, navigation = 4) {
   function send(data, epoch = 1) {
     for (const record of tx.send(data, frame(1, 7, epoch))) deliver(record);
   }
-  return { changed, closed, sent, send, tx, rx, take, opening };
+  return { changed, closed, disconnected, sent, send, tx, rx, take, opening };
 }
+
+it.each([1, 5, 20])("resumes the encrypted phone dashboard with %i contributors without rereading the list", async count => {
+  const host = identity(randomUUID()), device = identity("device");
+  const bridge = new ConnectBridge();
+  const machine = { id: host.id, label: "Studio", hostname: "example.com", key: host.key.toString("base64url"),
+    provisioned: true, protocol: 3 };
+  const owners = new Map();
+  let interest = 0, full = 0, validated = 0, bytes = 0;
+  for (let n = 1; n < count; n++) {
+    const revision = Buffer.alloc(32, n);
+    owners.set("peer-" + n, async (_phone, _limit, _cursor, _signal, known) => {
+      if (known) validated++;
+      else full++;
+      return { ok: true, value: known ? {
+        kind: "Unchanged", collection_rev: revision, resume_seq: 0n, metadata: tuple("complete"),
+      } : {
+        kind: "Page", collection_rev: revision, resume_seq: 0n, metadata: tuple("complete"),
+        items: [tuple("same", undefined, undefined, "Remote " + n, undefined, 1, undefined, n)
+          .set(17, "codex").set(18, "recent").set(19, false)],
+      } };
+    });
+  }
+  let title = "Local";
+  const reads = new ConnectReads({
+    ownerName: () => "Studio", gateway: {
+      local: () => "local", owners: () => owners,
+      setEventSubscriptions: (_, subscriptions) => { interest = subscriptions.length; },
+    },
+    index: async () => ({ threads: [{ id: "same", title, source: "codex", updatedAt: 100, inbox: { inInbox: false } }] }),
+    read: async () => ({}), canonicalReview: async () => undefined,
+  });
+  const pins = () => [{ id: "device-" + device.key.toString("base64url"), key: device.key, scopes: 3n }];
+  const calls = [];
+  const options = { identity: host, local: { pins }, connected: bridge.phone, dashboard: true,
+    handle(frame, signal, active) {
+      calls.push(frame.lane);
+      return reads.handle(frame, signal, active);
+    } };
+  expect(phoneOptions(options, pins).profiles.get(13)).toBe(1);
+  const life = new AbortController();
+  async function dial() {
+    const socket = Object.assign(new EventTarget(), {
+      protocol: "pwragent-fed.v3", bufferedAmount: 0, close() { session.close(); },
+      send(chunk) { bytes += chunk.byteLength; session.receive(Buffer.from(chunk)); },
+    });
+    const session = new Session({
+      write(chunk, done) {
+        bytes += chunk.byteLength;
+        socket.dispatchEvent(new MessageEvent("message", { data: Uint8Array.from(chunk).buffer }));
+        done();
+      },
+      pause() {}, resume() {}, close() {},
+    }, phoneOptions(options, pins, true));
+    session.signal.addEventListener("abort", () => reads.closed(session));
+    const viewer = await openViewer(machine, { socket, key: device.key, sign: async data => device.sign(data),
+      onOffers() {}, dashboard: true }, life.signal, () => {}, () => {});
+    expect(viewer.dashboard).toBe(true);
+    expect(viewer.scopes).toBe(3);
+    return viewer;
+  }
+  const ready = vi.fn(), batch = vi.fn(), reset = vi.fn();
+  try {
+    const first = await dial();
+    const page = await first.read("collection.read", tuple(1, tuple("gateway", "summary"), undefined, 50));
+    expect(page.get(6)).toHaveLength(count);
+    expect(page.get(10).get(3)).toBe("local");
+    expect(page.get(10).get(4)).toBe("Studio");
+    first.followDashboard(page.get(3), { ready, batch, reset });
+    await vi.waitFor(() => expect(ready).toHaveBeenCalledOnce(), { interval: 1 });
+    const cycles = Number(process.env.PHONE_RESUME_RUNS ?? 1);
+    const cold = bytes;
+    let current = first;
+    for (let i = 0; i < cycles; i++) {
+      expect(interest).toBe(count - 1);
+      current.close();
+      expect(interest).toBe(0);
+      current = await dial();
+      current.followDashboard(page.get(3), { ready, batch, reset });
+      await vi.waitFor(() => expect(ready).toHaveBeenCalledTimes(i + 2), { interval: 1 });
+    }
+    expect(batch).not.toHaveBeenCalled();
+    expect(calls).toEqual([2, ...Array(cycles + 1).fill(3)]);
+    expect(full).toBe(count - 1);
+    // Each resume reauthorizes. Starting remote demand can also trigger
+    // one coalesced recheck before the next disconnect.
+    expect(validated).toBeGreaterThanOrEqual(cycles * (count - 1));
+    expect(validated).toBeLessThanOrEqual((2 * cycles + 1) * (count - 1));
+    if (process.env.PHONE_RESUME_RUNS) console.log("Connect resume evidence", JSON.stringify({
+      count, cycles, cold, warm: (bytes - cold) / cycles, full, validated,
+    }));
+    title = "Changed";
+    reads.invalidate();
+    await vi.waitFor(() => expect(batch).toHaveBeenCalledOnce(), { interval: 5 });
+    expect(batch.mock.calls[0][0].get(4)[0].get(3)[0].get(2).get(4)).toBe(title);
+    expect(reset).not.toHaveBeenCalled();
+  } finally {
+    life.abort();
+    reads.dispose();
+  }
+});
 
 it("keeps the phone session usable after the real owner deadline aborts a read", async () => {
   const host = identity(randomUUID()), device = identity("device");
@@ -120,8 +221,8 @@ it("keeps the phone session usable after the real owner deadline aborts a read",
   }
 });
 
-it.each(["alive", "silent", "denied"])("shares a probe after concurrent phone read deadlines (%s)", async state => {
-  const { send, opening, take, closed, rx, sent } = await handshake();
+it.each(["alive", "silent", WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_AUTH_FAILED, WireErrorCode.ERR_PEER_REVOKED])("shares a probe after concurrent phone read deadlines (%s)", async state => {
+  const { send, opening, take, closed, rx, sent, disconnected } = await handshake();
   send(message(1, 11, 2, 7));
   const viewer = await opening;
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
@@ -145,11 +246,11 @@ it.each(["alive", "silent", "denied"])("shares a probe after concurrent phone re
     expect(closed).not.toHaveBeenCalled();
     if (state !== "silent") {
       send(message(1, 4, timestamp));
-      const late = state === "denied" ? message(2, 3, WireErrorCode.ERR_SCOPE_DENIED)
+      const late = typeof state === "number" ? message(2, 3, state)
         : message(2, 2, tuple([], undefined, undefined, tuple(1, 0)));
-      late.writeUInt32BE(1, 8);
+      late.writeUInt32BE(typeof state === "number" ? 2 : 1, 8);
       send(late);
-      if (state === "denied") await vi.waitFor(() => expect(closed).toHaveBeenCalled());
+      if (typeof state === "number") await vi.waitFor(() => expect(disconnected).toHaveBeenCalledWith(expect.objectContaining({ code: state })));
       else expect(rx.receive(await take())).toEqual(message(1, 6, 2, 1, late.length));
     }
     vi.advanceTimersByTime(20000);

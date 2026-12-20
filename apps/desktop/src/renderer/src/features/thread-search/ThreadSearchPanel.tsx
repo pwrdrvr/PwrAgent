@@ -12,7 +12,8 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
-import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
   parseThreadSearchQuery,
@@ -626,7 +627,7 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
     if (!results?.length || !props.threads) return live;
     const wanted = new Set(results.map((result) => result.identityKey));
     for (const thread of props.threads) {
-      const key = buildThreadIdentityKey(thread.source, thread.id);
+      const key = threadSummaryIdentityKey(thread);
       if (wanted.has(key)) {
         live.set(key, { isAgent: Boolean(thread.agent), updatedAt: thread.updatedAt });
       }

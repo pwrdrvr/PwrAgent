@@ -234,7 +234,7 @@ describe("PrChip sidebar card merge", () => {
   it("says what a held merge waits for and offers no merge", async () => {
     renderChip(pr(), api({ held: true }));
     const card = await openCard();
-    expect(within(card).getByText("Merge waits for Lab validation")).toBeInTheDocument();
+    expect(within(card).getByText("Merge waits for Lab validation")).not.toHaveAttribute("title");
     expect(within(card).queryByText("Squash merge")).toBeNull();
   });
 
@@ -248,12 +248,13 @@ describe("PrChip sidebar card merge", () => {
     expect(desktopApi.manageThreadDependencies).not.toHaveBeenCalled();
   });
 
-  it("reads nothing and offers nothing when the viewer lacks merge permission", async () => {
+  it("describes only the denied merge permission and offers no action", async () => {
     const desktopApi = api();
     renderChip(pr({ viewerCanMerge: false }), desktopApi);
     const card = await openCard();
     expect(within(card).getByText("Copy URL")).toBeInTheDocument();
-    expect(within(card).queryByText(/merge/i)).toBeNull();
+    expect(within(card).getByText("No merge permission")).toBeInTheDocument();
+    expect(card.querySelector(".pr-status-card__merge-row button")).toBeNull();
     expect(desktopApi.readThreadPullRequestMerge).not.toHaveBeenCalled();
     expect(desktopApi.manageThreadDependencies).not.toHaveBeenCalled();
   });

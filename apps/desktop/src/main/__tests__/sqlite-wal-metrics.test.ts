@@ -290,3 +290,22 @@ it("leaves the real profile storage methods untouched with metrics disabled", as
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+it("counts a late budget attachment exactly once on an initially uninstrumented profile", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "0");
+  try {
+    const db = StateDb.open(":memory:");
+    try {
+      const connection = { db: db.raw, dbPath: db.raw.name };
+      attachSqliteWriteMetrics(connection);
+      attachSqliteWriteMetrics(connection);
+      const { writes } = await measureSqliteWrites(() =>
+        db.raw.transaction(() => db.setMeta("late-budget", "value")).immediate());
+      expect(writes.commits).toBe(1);
+    } finally {
+      db.close();
+    }
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});

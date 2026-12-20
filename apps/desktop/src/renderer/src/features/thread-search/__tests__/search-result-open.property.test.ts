@@ -12,15 +12,17 @@ import { planSearchResultOpen } from "../search-result-open";
 // The rules a click on a search result keeps:
 // - the main window never opens another window: every result, a peer's
 //   included, is shown in place, and a peer's thread carries its owner;
-// - a remote viewer hands a peer's result to the owner's window and shows
-//   its own results in place;
-// - the find bar's deep link names the thread that is shown, by the key the
-//   window selects it under (oracle: the shared identity-key builders).
+// - a remote viewer for owner W shows W's own results in place (with
+//   federationTarget: W and canonical federated threadKey), hands another
+//   peer's result to that peer's window, and hands a local result to the main
+//   window;
+// - the find bar's deep link names the thread that is shown, by the canonical
+//   key the window selects it under (oracle: the shared identity-key builders).
 
 const backend = fc.constantFrom<AppServerBackendKind>("codex", "claude", "acp:grok");
 const threadId = fc.stringMatching(/^[a-z0-9-]{1,12}$/);
 const remoteTarget: fc.Arbitrary<FederationRemoteTarget> = fc
-  .stringMatching(/^[a-z0-9_]{1,10}$/)
+  .constantFrom("pwr_m2_max", "pwr_studio", "pwr_linux")
   .map((instanceId) => ({ scope: "remote", instanceId }));
 const target: fc.Arbitrary<FederationTarget> = fc.oneof(
   remoteTarget,
@@ -52,15 +54,26 @@ describe("planSearchResultOpen", () => {
     }));
   });
 
-  it("sends a peer's result to its owner's window from a remote viewer", () => {
+  it("routes remote-viewer clicks by owner: same owner in-place, other peer to owner-window, local to main-window", () => {
     fc.assert(fc.property(result, remoteTarget, (opened, windowTarget) => {
       const plan = planSearchResultOpen(opened, windowTarget);
       const ref = opened.federation?.ref;
-      if (ref?.target.scope === "remote") {
-        expect(plan).toEqual({ kind: "owner-window", target: ref.target, initialThread: ref });
+      if (!ref || ref.target.scope !== "remote") {
+        expect(plan).toEqual({
+          kind: "main-window",
+          backend: opened.backend,
+          threadId: opened.threadId,
+        });
+      } else if (ref.target.instanceId === windowTarget.instanceId) {
+        expect(plan).toEqual({
+          kind: "this-window",
+          backend: ref.backend,
+          federationTarget: ref.target,
+          threadId: ref.threadId,
+          threadKey: federatedThreadIdentityKey(ref),
+        });
       } else {
-        expect(plan).toMatchObject({ kind: "this-window", threadId: opened.threadId });
-        expect(plan).not.toHaveProperty("federationTarget");
+        expect(plan).toEqual({ kind: "owner-window", target: ref.target, initialThread: ref });
       }
     }));
   });

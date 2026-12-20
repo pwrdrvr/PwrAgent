@@ -1287,6 +1287,63 @@ describe("DesktopMessagingBackendBridge", () => {
     });
   });
 
+  it("passes allowProviderWake: false on passive messaging status, snippet, reply, pending-plan, and remote active-turn reads", async () => {
+    const emptyReplay: AppServerReadThreadResponse["replay"] = {
+      entries: [],
+      messages: [],
+      pagination: { supportsPagination: false, hasPreviousPage: false },
+      threadStatus: "idle",
+    };
+    const localReadThread = vi.fn(async ({ backend, threadId }) => ({
+      backend,
+      fetchedAt: 1,
+      threadId,
+      threadStatus: "idle" as const,
+      replay: emptyReplay,
+    }));
+    const remoteReadThread = vi.fn(async ({ backend, threadId }) => ({
+      backend,
+      fetchedAt: 1,
+      threadId,
+      threadStatus: "idle" as const,
+      replay: emptyReplay,
+    }));
+    const bridge = new DesktopMessagingBackendBridge(
+      {
+        readThread: localReadThread,
+        getActiveTurnForThread: () => undefined,
+      } as never,
+      {
+        connectedPeerTargets: () => [],
+        remoteBackend: () => ({ readThread: remoteReadThread }),
+      } as never,
+    );
+
+    await bridge.readThreadStatus({ backend: "acp:grok", threadId: "t-1" });
+    await bridge.readThreadLastAssistantReply({ backend: "acp:grok", threadId: "t-1" });
+    await bridge.readThreadAssistantReply({
+      backend: "acp:grok", threadId: "t-1", turnId: "turn-1", itemId: "item-1",
+    });
+    await bridge.readThreadPendingPlan({ backend: "acp:grok", threadId: "t-1" });
+    await bridge.readActiveTurn({
+      backend: "acp:grok",
+      threadId: "t-1",
+      federationTarget: { scope: "remote", instanceId: "peer-1" },
+    });
+
+    expect(localReadThread).toHaveBeenCalledTimes(4);
+    for (const [call] of localReadThread.mock.calls) {
+      expect(call.allowProviderWake).toBe(false);
+    }
+    expect(remoteReadThread).toHaveBeenCalledTimes(1);
+    expect(remoteReadThread.mock.calls[0]?.[0]).toMatchObject({
+      backend: "acp:grok",
+      threadId: "t-1",
+      countsAsActivity: false,
+      allowProviderWake: false,
+    });
+  });
+
   it("resolves and shares final assistant images across messaging controllers", async () => {
     const response: AppServerReadThreadResponse = {
       backend: "codex",

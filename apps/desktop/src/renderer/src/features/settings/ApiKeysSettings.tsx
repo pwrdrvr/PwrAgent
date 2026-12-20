@@ -155,6 +155,7 @@ export const OPENCODE_STANDALONE_KEY_PROVIDERS: readonly ApiKeyProvider[] = ["ma
 export function ApiKeysScreen(props: {
   snapshot: DesktopSettingsSnapshot;
   backends?: readonly BackendSummary[];
+  onAddProvider?: (id: string) => void;
   desktopApi?: DesktopApi;
   saving: boolean;
   onApplySnapshot: (snapshot: DesktopSettingsSnapshot) => void;
@@ -355,6 +356,14 @@ export function ApiKeysScreen(props: {
                         <div className="api-key-card__title-row">
                           <span className="api-key-card__name">{entry.name}</span>
                           <span className="api-key-card__fingerprint">{entry.fingerprint}</span>
+                          {props.snapshot.models.codex.providers?.filter((item) => item.apiKeyId === entry.id).map((item) => (
+                            <span key={item.id} className="api-key-chip">Used by {item.name}</span>
+                          ))}
+                          {standaloneOpenCodeLabelByKeyId.has(entry.id) && props.onAddProvider ? (
+                            <button type="button" className="button button--secondary" onClick={() => props.onAddProvider?.(entry.id)}>
+                              Add as provider…
+                            </button>
+                          ) : null}
                           {!entry.secretStored ? (
                             <span
                               className="api-key-chip api-key-chip--danger"

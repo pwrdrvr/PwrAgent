@@ -1,3 +1,5 @@
+import { isRendererBatch } from "@pwragent/shared/renderer-metrics";
+import { recorder, setRecordingListener } from "@pwragent/shared/app-observability";
 import { readRetainedTranscriptAudio } from "../../app-server/transcript-audio";
 import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
 import { LiveCollections } from "../../app-server/pwf3-live-collections";
@@ -421,6 +423,7 @@ export function registerAppServerIpcHandlers(
   readFactoryLinearScopeOptions?: Parameters<typeof registerFactoryIpcHandlers>[5],
   readFactoryAtlassianScopeOptions?: Parameters<typeof registerFactoryIpcHandlers>[6],
 ): void {
+  registerRendererMetrics();
   registerFactoryIpcHandlers(
     appServerService,
     factoryAdmission,
@@ -1061,7 +1064,7 @@ export function registerAppServerIpcHandlers(
     return readCollectionIpc(collections, getDesktopNavigationQueryPool(), bytes);
   });
   ipcMain.removeHandler(OWNER_REQUEST_CHANNEL);
-  ipcMain.handle(OWNER_REQUEST_CHANNEL, async (event, request: OwnerNavigationRequest, consumerId?: string) => {
+  ipcMain.handle(OWNER_REQUEST_CHANNEL, async (event, request: OwnerNavigationRequest, consumerId?: string, sentAt?: number) => {
     const query = request.method === "backend.getNavigationQueryPage" ? request.params : undefined;
     const dispatch = () => withNavigationConsumer(event, consumerId, async (token) => {
       if (request.method !== "backend.getNavigationQueryPage") return ownerNavigationTransport.request(request, token);
@@ -1072,6 +1075,12 @@ export function registerAppServerIpcHandlers(
         && isProjectProofCoordinate(windowProjectProofView) ? { sender: event.sender.id, view: windowProjectProofView } : undefined;
       return windowPageDeltas.encode(token, windowPageBase, page, project);
     });
+    const sink = recorder;
+    if (query && sink) {
+      return sink.refresh("renderer.navigation", "renderer", () =>
+        sink.refresh("ipc.navigation", "renderer", () =>
+          listingDiagnostics.trace("ipc", { ...listingRequestFields(query), sender: event.sender.id }, dispatch)), sentAt);
+    }
     return query
       ? listingDiagnostics.trace("ipc", { ...listingRequestFields(query), sender: event.sender.id }, dispatch)
       : dispatch();
@@ -2113,7 +2122,32 @@ export function registerAppServerIpcHandlers(
   );
 }
 
+function registerRendererMetrics(): void {
+  setRecordingListener(active => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.webContents.isDestroyed()) window.webContents.send("observability:active", active);
+    }
+  });
+  ipcMain.removeHandler("observability:batch");
+  ipcMain.handle("observability:batch", (event, batch?: unknown) => {
+    if (batch === undefined) return Boolean(recorder);
+    if (!recorder || !isRendererBatch(batch)) return false;
+    const sender = event.sender;
+    const id = sender.id;
+    if (!observedWindows.has(sender)) {
+      observedWindows.add(sender);
+      sender.once("destroyed", () => recorder?.renderer(id));
+    }
+    recorder.renderer(id, batch);
+    return true;
+  });
+}
+
+const observedWindows = new WeakSet<Electron.WebContents>();
+
 export async function disposeAppServerIpcHandlers(): Promise<void> {
+  setRecordingListener(undefined);
+  ipcMain.removeHandler("observability:batch");
   disposeFactoryIpcHandlers();
   ipcMain.removeHandler(NAVIGATION_HAS_REMOTE_THREAD_PIN_CHANNEL);
   ipcMain.removeHandler(THREAD_DEPENDENCIES_CHANNEL);

@@ -2,28 +2,56 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
   <title>PwrAgent Mobile</title>
   <link rel="stylesheet" href="style.css">
   <script defer src="client.js"></script>
 </head>
 <body>
-  <nav><button id="back" hidden>Back</button><strong id="title">PwrAgent</strong><button id="watch" hidden aria-label="Watch on this iPhone">☆</button><button id="refresh" hidden aria-label="Refresh">↻</button></nav>
-  <aside id="status" role="status">Opening your computers…</aside>
-  <div id="filters" hidden></div>
-  <div id="page-update" role="status"></div>
-  <main id="main"></main>
-  <button id="latest" hidden>↓ New messages</button>
-  <div id="receipt" role="status"></div>
-  <footer hidden>
-    <div class="row"><textarea rows="2" placeholder="Message" aria-label="Message"></textarea><button class="primary" id="send">Send</button></div>
-  </footer>
-  <div id="tabs" role="navigation" aria-label="Work" hidden>
-    <button><svg viewBox="0 0 24 24"><path d="M4 5h12M4 12h16M4 19h16"/></svg>Attention</button>
-    <button><svg viewBox="0 0 24 24"><path d="M2 4h13v10H8l-4 3v-3H2zM15 8h7v12l-4-3h-7v-3"/></svg>Threads</button>
-    <button><svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="19" r="2"/><circle cx="6" cy="19" r="2"/><path d="M6 7v10m12 0V9q0-4-4-4h-3m3-3-3 3 3 3"/></svg>Reviews</button>
-    <button><svg viewBox="0 0 24 24"><path d="m10 2 4 0 1 3 3-1 3 4-2 2 3 2-1 4-3 0 0 3-4 2-2-2-2 2-4-2v-3H3l-1-4 3-2-2-2 3-4 3 1z"/><circle cx="12" cy="12" r="3"/></svg>Settings</button>
+  <div id="base">
+    <nav><strong id="title" role="heading" aria-level="1">PwrAgent</strong></nav>
+    <button id="status" type="button" aria-haspopup="dialog">Opening your computers…</button>
+    <div id="searchbar" hidden>
+      <input type="search" id="query" aria-label="Search loaded rows" placeholder="Search loaded threads" enterkeyhint="search">
+      <button id="done-search">Done</button>
+    </div>
+    <button id="clear-view" hidden></button>
+    <div id="page-update" role="status"></div>
+    <main id="main"></main>
+    <div id="dock" role="navigation" aria-label="Work" hidden>
+      <button id="projects" aria-haspopup="dialog"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="M9 3v18M5 8h1M5 12h1M5 16h1"/></svg>Projects</button>
+      <div id="tabs" role="group" aria-label="Lenses">
+        <button data-tab="Threads"><svg viewBox="0 0 24 24"><path d="M2 4h13v10H8l-4 3v-3H2zM15 8h7v12l-4-3h-7v-3"/></svg>Threads</button>
+        <button id="attention" data-tab="Attention"><svg viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h12"/></svg>Attention</button>
+        <button data-tab="Reviews"><svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="19" r="2"/><circle cx="6" cy="19" r="2"/><path d="M6 7v10m12 0V9q0-4-4-4h-3m3-3-3 3 3 3"/></svg>Reviews</button>
+      </div>
+      <button id="search"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>Search</button>
+      <button id="options" aria-haspopup="dialog"><svg viewBox="0 0 24 24"><path d="M3 6h18M6 12h12M9 18h6"/></svg>Filters</button>
+    </div>
   </div>
+  <section id="detail" hidden aria-labelledby="detail-title">
+    <nav><button id="back" hidden>Back</button><strong id="detail-title" role="heading" aria-level="1"></strong><button id="watch" hidden aria-label="Watch on this iPhone">☆</button><button id="refresh" hidden aria-label="Refresh">↻</button></nav>
+    <aside id="detail-status" role="status"></aside>
+    <div id="detail-main"></div>
+    <button id="latest" hidden>↓ New messages</button>
+    <div id="receipt" role="status"></div>
+    <footer hidden>
+      <div class="row"><textarea rows="2" placeholder="Message" aria-label="Message"></textarea><button class="primary" id="send">Send</button></div>
+    </footer>
+  </section>
+  <dialog id="filter-sheet" aria-labelledby="filter-title">
+    <div class="row"><strong id="filter-title">Filters</strong><button id="close-filters">Done</button></div>
+    <div id="filters" hidden></div>
+  </dialog>
+  <dialog id="computers-sheet" aria-labelledby="computers-title">
+    <div class="row"><strong id="computers-title">Computers</strong><button id="close-computers">Done</button></div>
+    <div id="computers-list"></div>
+  </dialog>
+  <dialog id="drawer" aria-label="Projects">
+    <div class="row"><strong id="project-title">Projects</strong><button id="close-drawer">Done</button></div>
+    <div id="project-list"></div>
+    <button id="settings">Settings</button>
+  </dialog>
 </body>
 </html>

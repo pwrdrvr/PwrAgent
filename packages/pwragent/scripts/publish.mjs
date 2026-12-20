@@ -28,8 +28,9 @@ function validateArtifact(input) {
 }
 
 const minute = 60_000;
-const firstVerificationDelay = 30 * minute;
 const pendingVerificationDelay = 20 * minute;
+const tagPropagationBudget = 6 * minute;
+const tagReadInterval = 15_000;
 
 function validateReceipt(receipt, base) {
   for (const key of ["version", "tag", "commit", "branch", "integrity"]) {
@@ -83,23 +84,20 @@ export async function publishRelease(input, { readRegistry, publish, recordRecei
   return receipt;
 }
 
-export async function verifyRelease(input, receipt, { readRegistry, previousVerification, now = Date.now,
-  wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
+export async function verifyRelease(input, receipt, { readRegistry, previousVerification, now = Date.now }) {
   const { metadata, expected, receipt: base } = validateArtifact(input);
   validateReceipt(receipt, base);
   const startedAt = now();
-  const firstReadAt = receipt.status === "verified-existing" ? startedAt : receipt.attemptedAt + firstVerificationDelay;
-  let nextCheckAt = Math.max(firstReadAt, receipt.nextCheckAt ?? 0);
+  let nextCheckAt = receipt.nextCheckAt ?? receipt.attemptedAt;
   if (previousVerification) {
     assert.equal(previousVerification.status, "verification-pending", "Only pending verification can postpone a retry");
     validateReceipt({ ...previousVerification, status: receipt.status }, base);
     assert.ok(Number.isFinite(previousVerification.nextCheckAt), "Pending verification timestamp missing");
     nextCheckAt = Math.max(nextCheckAt, previousVerification.nextCheckAt);
   }
-  // Only one observation per job. A future cache deadline outside the existing
-  // runner budget is carried forward without a read or a sleep.
-  if (nextCheckAt < startedAt + 40 * minute) {
-    while (now() < nextCheckAt) await wait(nextCheckAt - now());
+  // A fresh runner makes at most one observation when the receipt is due.
+  // Carry future cache deadlines forward instead of holding the runner idle.
+  if (startedAt >= nextCheckAt) {
     const { document, retryAfterMs = 0 } = await readRegistry();
     const result = checkRegistry(metadata, document, { ...expected, distTag: receipt.distTag }, { verification: true });
     if (result.status === "verified-existing") {
@@ -112,29 +110,38 @@ export async function verifyRelease(input, receipt, { readRegistry, previousVeri
   return { ...receipt, status: "verification-pending", publicationStatus: receipt.status, nextCheckAt };
 }
 
-export async function reconcileNextAfterPublish(input, receipt, { readTags, setNext,
+async function observeTagsUntil(readTags, isReady, { now, wait, deadline, nextCheckAt = 0 }) {
+  for (;;) {
+    const tags = await readTags();
+    if (isReady(tags)) return tags;
+    const observedAt = now();
+    const recheckAt = Math.max(observedAt + tagReadInterval, nextCheckAt);
+    if (recheckAt > deadline) return undefined;
+    await wait(recheckAt - observedAt);
+  }
+}
+
+export async function reconcileNextAfterPublish(input, receipt, { readTags, setNext, now = Date.now,
   wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
   const { metadata, receipt: base } = validateArtifact(input);
   validateReceipt(receipt, base);
   if (receipt.distTag !== "latest" || !["accepted", "verified-existing"].includes(receipt.status)) return;
   const { version } = metadata;
-  // The protected job holds the same concurrency group through submission and
-  // reconciliation. Wait for this publish to become visible on the tag endpoint.
-  for (let attempt = 0; attempt < 7; attempt++) {
-    const { latest, next } = await readTags();
-    if (latest === version) {
-      if (next === undefined || compareVersions(latest, next) <= 0) return;
-      await setNext(version);
-      const observed = await readTags();
-      assert.ok(observed.next && compareVersions(observed.next, version) >= 0,
-        "npm next change is not visible; rerun the failed job to check current tags before retrying");
-      console.log(`Public npm next has reached ${observed.next}`);
-      return;
-    }
-    if (compareVersions(latest, version) >= 0) return;
-    if (attempt < 6) await wait(10_000);
+  // The protected job still holds the shared npm publication concurrency group.
+  const deadline = now() + tagPropagationBudget;
+  const tags = await observeTagsUntil(readTags, ({ latest }) => compareVersions(latest, version) >= 0,
+    { now, wait, deadline, nextCheckAt: receipt.nextCheckAt });
+  if (!tags) {
+    const when = new Date(Math.max(now() + tagReadInterval, receipt.nextCheckAt ?? 0)).toISOString();
+    throw new Error(`Public npm latest has not reached ${version}; retry the failed job after ${when} using the retained attempt`);
   }
-  throw new Error(`npm latest has not reached ${version}; rerun the failed job to recheck current tags`);
+  const { latest, next } = tags;
+  if (next === undefined || compareVersions(latest, next) <= 0) return;
+  await setNext(latest);
+  const observed = await observeTagsUntil(readTags, ({ next }) => next && compareVersions(next, latest) >= 0,
+    { now, wait, deadline });
+  assert.ok(observed, "npm next change is not visible; rerun the failed job to check current tags before retrying");
+  console.log(`Public npm next has reached ${observed.next}`);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

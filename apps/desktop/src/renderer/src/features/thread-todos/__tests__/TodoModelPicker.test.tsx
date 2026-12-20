@@ -45,7 +45,18 @@ async function openPicker() {
   return screen.getByRole("dialog", { name: LABEL });
 }
 
-/** The one-click rows above the editor: This thread, Suggested, Recent. */
+/**
+ * The card opens on its Recent tab: Current with its effort, then the ready
+ * rows. The chosen provider's rail row opens its editor.
+ */
+async function openEditor() {
+  const panel = await openPicker();
+  const providers = within(panel).getByRole("listbox", { name: "Provider" });
+  fireEvent.click(within(providers).getByRole("option", { selected: true }));
+  return panel;
+}
+
+/** The one-click rows under Current: This thread, Suggested, Recent. */
 function readyRows(panel: HTMLElement): HTMLElement[] {
   return within(within(panel).getByRole("listbox", { name: "Ready settings" })).getAllByRole("option");
 }
@@ -75,7 +86,7 @@ describe("to-do dispatch model picker", () => {
     const settings: ThreadTodoModelSettings = { backend: "codex", model: "gpt-6.1-sol" };
     const todo = { ...base, dispatchDefaults: { thread: settings } };
     const { onRun } = setup(todo, [], [{ ...backends[1]!, launchpadOptions: { models: codexCatalogModels() } }]);
-    const panel = await openPicker();
+    const panel = await openEditor();
     expect(composerDropdownOptionLabels(within(panel).getByRole("listbox", { name: "Model" })))
       .toEqual(CURRENT_CODEX_MODEL_LABELS);
     const providers = within(panel).getByRole("listbox", { name: "Provider" });
@@ -90,6 +101,30 @@ describe("to-do dispatch model picker", () => {
     expect(onRun).not.toHaveBeenCalled();
   });
 
+  it("dims a Recent setting whose model provider cannot run, as its rail row is dimmed", async () => {
+    const flint: ThreadTodoModelSettings = { backend: "codex", model: "@flint/qwen3-coder", reasoningEffort: "high" };
+    const catalog = [backends[0]!, {
+      ...backends[1]!,
+      launchpadOptions: { models: [
+        ...backends[1]!.launchpadOptions!.models!,
+        { id: "@flint/qwen3-coder", label: "qwen3-coder", providerId: "flint", providerLabel: "Flint",
+          reasoningEfforts: ["medium", "high"] },
+      ] },
+      codexModelProviders: [{ id: "flint", name: "Flint", status: "unavailable", listedCount: 1, error: "fetch failed" }],
+    } as BackendSummary];
+    setup(base, [flint, codex], catalog);
+    const panel = await openPicker();
+    const rail = within(within(panel).getByRole("listbox", { name: "Provider" })).getByRole("option", { name: /Flint/ });
+    expect(rail.classList.contains("is-unavailable")).toBe(true);
+    const rows = readyRows(panel);
+    const dimmed = rows.find((row) => row.getAttribute("aria-label")?.startsWith("Flint, "));
+    const live = rows.find((row) => row.getAttribute("aria-label")?.startsWith("Codex, "));
+    expect(dimmed?.classList.contains("is-unavailable")).toBe(true);
+    expect(dimmed?.getAttribute("data-tooltip")).toBe(rail.getAttribute("data-tooltip"));
+    expect(rail.getAttribute("data-tooltip")).toMatch(/^Runs on Codex · 1 model · offline\. Flint did not answer/);
+    expect(live?.classList.contains("is-unavailable")).toBe(false);
+  });
+
   it("shares the composer's current models and keeps a selected legacy model under Other", async () => {
     const labels = ["GPT-6-Astra", "GPT-6.1-Sol", "GPT-6-Sol", "GPT-6.1-Terra", "GPT-6-Luna",
       "GPT-5.6-Sol", "GPT-5.6-Terra", "GPT-5.6-Luna"];
@@ -99,7 +134,7 @@ describe("to-do dispatch model picker", () => {
       models: labels.map((label) => ({ id: label.toLowerCase(), label })),
     } }];
     const { onRun } = setup(todo, [], catalog);
-    const panel = await openPicker();
+    const panel = await openEditor();
     expect(composerDropdownOptionLabels(within(panel).getByRole("listbox", { name: "Model" }))).toEqual([
       "GPT-6-Astra", "GPT-6.1-Sol", "GPT-6.1-Terra", "GPT-6-Luna",
     ]);
@@ -118,7 +153,7 @@ describe("to-do dispatch model picker", () => {
     });
   });
 
-  it("always shows the Model fact first and opens This thread, Recent, then the editor with display labels", async () => {
+  it("always shows the Model fact first and opens on Current, tagged This thread, then Recent", async () => {
     const { container, api } = setup();
     // No peer can host it, so the row has no Machine chip; Model leads.
     expect(within(screen.getByRole("group", { name: "Start settings" })).getAllByRole("button")[0]!.getAttribute("aria-label"))
@@ -128,9 +163,12 @@ describe("to-do dispatch model picker", () => {
     expect(screen.getByRole("button", { name: "Model for the new thread: Claude, Opus 5.5, high effort" }).getAttribute("aria-expanded")).toBe("false");
     const panel = await openPicker();
     expect(screen.getByRole("button", { name: /^Model for the new thread:/ }).hasAttribute("data-tooltip")).toBe(false);
-    expect(readyRows(panel).map(rowName)).toEqual([
-      "Claude, Opus 5.5, high effort (This thread)", "Codex, GPT-6.1-Sol, high effort",
-    ]);
+    // Current is this thread's own setting, so no separate This thread row.
+    const current = within(panel).getByRole("region", { name: "Current" });
+    expect(current.textContent).toContain("Claude · Opus 5.5");
+    expect(current.textContent).toContain("This thread");
+    expect(within(current).getByRole("slider", { name: "Effort" }).getAttribute("aria-valuetext")).toBe("high");
+    expect(readyRows(panel).map(rowName)).toEqual(["Codex, GPT-6.1-Sol, high effort"]);
     expect(within(panel).getByRole("group", { name: "Recent" })).toBeTruthy();
     expect(api.listModelSettingsRecents).toHaveBeenCalledWith({ scope: "todo-dispatch", federationTarget: undefined });
     expect(screen.queryByText("Picked for this card")).toBeNull();
@@ -157,6 +195,13 @@ describe("to-do dispatch model picker", () => {
     const { rerender, tree, onRun } = setup();
     const panel = await openPicker();
     fireEvent.click(within(panel).getByRole("option", { name: "Codex, GPT-6.1-Sol, high effort" }));
+    // The pick becomes Current and the panel stays open for its effort; This
+    // thread is now a row to go back to.
+    const current = within(panel).getByRole("region", { name: "Current" });
+    expect(current.textContent).toContain("Codex · GPT-6.1-Sol");
+    expect(current.textContent).not.toContain("This thread");
+    expect(within(panel).getByRole("option", { name: "Claude, Opus 5.5, high effort" })).toBeTruthy();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.getByText("Picked for this card")).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Model for the new thread:/ }).closest(".model-settings")?.className)
@@ -190,7 +235,7 @@ describe("to-do dispatch model picker", () => {
   });
 
   it("walks the ready rows with arrows, Home and End; Escape and Tab out return to the chip", async () => {
-    setup();
+    setup(base, [codex, { ...codex, reasoningEffort: "medium" }]);
     const trigger = screen.getByRole("button", { name: /^Model for the new thread:/ });
     const panel = await openPicker();
     const rows = readyRows(panel);
@@ -203,16 +248,19 @@ describe("to-do dispatch model picker", () => {
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(trigger);
-    // The panel is portalled: Shift+Tab off its first stop and Tab off its
-    // last both land on the chip and close it.
-    await openPicker();
-    fireEvent.keyDown(document.activeElement!, { key: "Tab", shiftKey: true });
+    // The panel is portalled: Shift+Tab off its first stop, the search
+    // field, and Tab off its last both land on the chip and close it.
+    const opened = await openPicker();
+    const search = within(opened).getByRole("textbox", { name: "Search models" });
+    search.focus();
+    fireEvent.keyDown(search, { key: "Tab", shiftKey: true });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(trigger);
+    // On the Recent tab the last stop is the ready rows' own stop.
     const reopened = await openPicker();
-    const slider = within(reopened).getByRole("slider", { name: "Effort" });
-    slider.focus();
-    fireEvent.keyDown(slider, { key: "Tab" });
+    const last = readyRows(reopened).find((row) => row.tabIndex === 0)!;
+    last.focus();
+    fireEvent.keyDown(last, { key: "Tab" });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(trigger);
   });
@@ -243,7 +291,8 @@ describe("to-do dispatch model picker", () => {
       thread, { ...thread, reasoningEffort: "medium" }, { ...thread, reasoningEffort: "xhigh" },
       { ...thread, reasoningEffort: undefined }]);
     const panel = await openPicker();
-    expect(readyRows(panel)).toHaveLength(6);
+    // Suggested is absent and This thread is Current: five Recent rows.
+    expect(readyRows(panel)).toHaveLength(5);
     fireEvent.pointerDown(document.body);
     expect(screen.queryByRole("dialog")).toBeNull();
   });
@@ -255,7 +304,7 @@ describe("to-do dispatch model picker", () => {
       <ThreadTodoCard todo={todo} running={false} onRun={vi.fn()} onResolve={vi.fn()}
         onStartReview={vi.fn()} onSetItemChecked={vi.fn()} />
     </TodoDispatchProvider>);
-    const panel = await openPicker();
+    const panel = await openEditor();
     const fallback = within(within(panel).getByRole("listbox", { name: "Model" })).getByRole("option", { name: "Default model" });
     expect(fallback.getAttribute("aria-selected")).toBe("true");
     expect(fallback.getAttribute("aria-disabled")).toBe("true");
@@ -284,18 +333,48 @@ describe("to-do dispatch model picker", () => {
     await chooseMachine(/^M5 Max/);
     expect(screen.getByTestId("todo-dispatch-machine").textContent).toContain("M5 Max");
     const badge = { name: "Daybreak Blue" };
-    const panel = await openPicker();
+    const panel = await openEditor();
     expect(within(panel).getByRole("img", badge)).toBeTruthy();
     fireEvent.click(within(panel).getByRole("button", badge));
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     await chooseMachine(/^M4 Mini/);
-    expect(within(await openPicker()).queryByRole("img", badge)).toBeNull();
+    expect(within(await openEditor()).queryByRole("img", badge)).toBeNull();
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     await chooseMachine(/^M5 Max/);
     fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
     expect(onRun).toHaveBeenCalledWith(todo, expect.objectContaining({
       startOnInstanceId: "m5", cyberAccessProgram: "daybreakBlue", modelSettings: codex,
     }));
+  });
+
+  it("falls back to standard with an Undo when a search match lacks the card's Daybreak program", async () => {
+    // Regression: the match dropped the program outright, with no Undo, where
+    // the model list falls back to standard and offers one.
+    const todo = { ...base, dispatchDefaults: { thread: codex } };
+    const onRun = vi.fn();
+    const model = backends[1]!.launchpadOptions!.models![0]!;
+    const catalog: BackendSummary[] = [backends[0]!, { ...backends[1]!, launchpadOptions: { models: [
+      { ...model, availableAccessPrograms: { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" } },
+      { id: "terra", label: "GPT-6.1-Terra", reasoningEfforts: ["medium", "high"],
+        availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "available" } },
+    ] } }];
+    render(<TodoDispatchProvider backends={catalog} todos={[todo]}>
+      <ThreadTodoCard todo={todo} running={false} onRun={onRun} onResolve={vi.fn()}
+        onStartReview={vi.fn()} onSetItemChecked={vi.fn()} />
+    </TodoDispatchProvider>);
+    const panel = await openPicker();
+    fireEvent.click(within(panel).getByRole("button", { name: "Daybreak Blue" }));
+    fireEvent.change(within(panel).getByRole("textbox", { name: "Search models" }), { target: { value: "terra" } });
+    fireEvent.click(within(panel).getByRole("option", { name: "Codex, GPT-6.1-Terra" }));
+    expect(screen.getByRole("button", { name: /^Model for the new thread:/ }).getAttribute("aria-label"))
+      .toBe("Model for the new thread: Codex, GPT-6.1-Terra, high effort");
+    expect(within(panel).getByRole("button", { name: "Undo" })).toBeTruthy();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
+    expect(onRun).toHaveBeenCalledWith(todo, expect.objectContaining({
+      modelSettings: { backend: "codex", model: "terra", reasoningEffort: "high" },
+    }));
+    expect(onRun.mock.calls[0]?.[1]?.cyberAccessProgram ?? "standard").toBe("standard");
   });
 
   it("blocks a stale Daybreak choice until the operator clears it", async () => {

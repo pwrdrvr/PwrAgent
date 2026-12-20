@@ -1114,7 +1114,7 @@ jobs:
       - outpost-publish
     if: always()
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read

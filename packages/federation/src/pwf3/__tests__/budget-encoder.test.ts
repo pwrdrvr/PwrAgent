@@ -24,3 +24,22 @@ it.each([-1, 0x100000000, "1", null, 1n << 60n])("rejects invalid Page and Delta
 it.each([-1, 1.5, 0x100000000, NaN])("rejects invalid outbound total %s", total_hint => {
   expect(encodeCollectionPage([], () => ({ ...meta, total_hint })).ok).toBe(false);
 });
+
+it("reserves known projection metadata before admitting rows and finalizing the cursor", () => {
+  const metadata = new Map([[1, Buffer.alloc(5000)]]);
+  const room = 252 * 1024 - encodeCbor(metadata).length;
+  function* items() {
+    yield Buffer.alloc(room - 5);
+    yield 0;
+    throw new Error("read beyond the overflow row");
+  }
+  const page = encodeCollectionPage(items(), count => ({
+    ...meta, metadata, next_cursor: Buffer.from([count]),
+  }), 50, undefined, metadata);
+  if (!page.ok) throw new Error("Expected a bounded page");
+  expect(page.value.count).toBe(1);
+  expect(page.value.bytes.length + 16 + 2).toBeLessThanOrEqual(256 * 1024);
+  expect(decodeCollectionResponse(page.value.bytes)).toMatchObject({
+    ok: true, value: { metadata, next_cursor: Buffer.from([1]) },
+  });
+});

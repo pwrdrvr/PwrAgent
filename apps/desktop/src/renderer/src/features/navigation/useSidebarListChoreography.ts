@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef } from "react";
-import { isNavigationThreadRunning, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { isNavigationThreadRunning, isSubthreadLaunchpadKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import {
   createHoverStableSidebarHydrator,
@@ -31,6 +31,16 @@ type DirectoryThreadMatcher = {
 };
 
 const NO_LEAVING_REASONS: ReadonlyMap<string, ListDepartureReason> = new Map();
+
+function showsProjects(snapshot: HoverStableSidebarSnapshot, directoriesLens: boolean): boolean {
+  // Directories draws a lone selection descriptor. The separate project
+  // index appears with two projects. Inline composers count toward neither.
+  let needed = directoriesLens ? 1 : 2;
+  for (const directory of snapshot.directories) {
+    if (!isSubthreadLaunchpadKey(directory.key) && --needed === 0) return true;
+  }
+  return false;
+}
 
 function sameReasons(a: ReadonlyMap<string, ListDepartureReason>, b: ReadonlyMap<string, ListDepartureReason>): boolean {
   if (a.size !== b.size) return false;
@@ -88,6 +98,18 @@ export function useSidebarListChoreography(params: {
   const sidebarRef = useRef(sidebar);
   sidebarRef.current = sidebar;
   const choreography = useMemo((): HoverStableChoreography<HoverStableSidebarSnapshot> => ({
+    // The lens can land before the project index. Give the first visible
+    // projects their owner ranks and freeze those ranks for later updates.
+    admitArrivals: (shown, latest, held) => {
+      // A selection can supply several descriptors before the first index.
+      // Replace that provisional order only when no visible rows are held.
+      const firstIndex = !shown.directoryIndexReady && latest.directoryIndexReady && !latest.filter;
+      const firstVisible = shown.directories !== latest.directories
+        && !showsProjects(shown, directoriesLens) && showsProjects(latest, directoriesLens);
+      return firstVisible || (firstIndex && !held)
+        ? { ...shown, directories: latest.directories, directoryIndexReady: latest.directoryIndexReady }
+        : shown;
+    },
     sameStructure: sameSidebarStructure,
     leavingKeys: directoriesLens ? sidebarDirectoriesLeavingKeys : sidebarLeavingKeys,
     withSticky: withStickySidebarRows,
@@ -112,11 +134,12 @@ export function useSidebarListChoreography(params: {
  */
 export function useSidebarSnapshot(params: {
   directories: HoverStableSidebarSnapshot["directories"];
+  directoryIndexReady: boolean;
   threads: HoverStableSidebarSnapshot["threads"];
   pageState: Pick<HoverStableSidebarSnapshot, "visibleKeys" | "order">;
   matcher: DirectoryThreadMatcher | undefined;
 }): HoverStableSidebarSnapshot {
-  const { directories, threads, pageState, matcher } = params;
+  const { directories, directoryIndexReady, threads, pageState, matcher } = params;
   const filter = useMemo((): HoverStableSidebarFilter | undefined => matcher ? {
     membership: new Set(threads.filter(matcher.matches).map(threadSummaryIdentityKey)),
     ...(matcher.openKeys ? { openKeys: matcher.openKeys } : {}),
@@ -124,11 +147,12 @@ export function useSidebarSnapshot(params: {
   const { visibleKeys, order } = pageState;
   return useMemo(() => ({
     directories,
+    directoryIndexReady,
     threads,
     visibleKeys,
     order,
     ...(filter ? { filter } : {}),
-  }), [directories, threads, visibleKeys, order, filter]);
+  }), [directories, directoryIndexReady, threads, visibleKeys, order, filter]);
 }
 
 /**

@@ -1,12 +1,12 @@
 import {
-  Pwf3CollectionId as Id, Pwf3CoreFeature, unsupportedInventoryScope, WireErrorCode as E, wireRetryable,
+  Pwf3CollectionId as Id, Pwf3CoreFeature, Pwf3ProfileId, unsupportedInventoryScope, WireErrorCode as E, wireRetryable,
   type CollectionRead, type CollectionResponse, type DetCbor, type Pwf3IpcResult,
 } from "@pwragent/shared/contracts/pwf3";
 import { decodeCollectionResponse, validTotalHint } from "../pwf3/budget-encoder";
 import { failure } from "../pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
 import { fields, type Session } from "../pwf3-transport/session";
-import { route as routeSchema, collections } from "@pwragent/shared/contracts/pwf3-registry";
+import { PeerRole, route as routeSchema, collections } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
 import { collectionRule, denied } from "./policy";
 import { body, readRequest, record, requestMap, responseMap, tuple, uint } from "./wire";
@@ -81,12 +81,17 @@ function inventoryRequest(request: CollectionRead) {
 
 // LiveCollections attaches the owner replay epoch to native snapshots.
 const nativeReads = new WeakSet<CollectionRead>();
+export function connectOwnerRead(request: CollectionRead) {
+  return request.collection_id === Id.THREAD_LIST && request.scope_params instanceof Map
+    && request.scope_params.get(1) === "connect-owner";
+}
+
 export function registeredProjection(request: CollectionRead) {
   if (nativeReads.has(request)) return true;
   const { collection_id: id, scope_params: scope } = request;
   if (!(scope instanceof Map)) return false;
   return (id === Id.PEER_DIRECTORY && scope.get(1) === "visible")
-    || (id === Id.THREAD_LIST && (scope.get(1) === "lens" || scope.get(1) === "exact"))
+    || (id === Id.THREAD_LIST && (scope.get(1) === "lens" || scope.get(1) === "exact" || scope.get(1) === "gateway" || connectOwnerRead(request)))
     || (id === Id.THREAD_QUEUE && scope.get(1) instanceof Map);
 }
 
@@ -95,7 +100,15 @@ export class CollectionRpc {
   private readonly pending = new Map<number, (result: Result) => void>();
   private closed?: E;
 
-  constructor(private readonly nextId: () => number) {}
+  constructor(private readonly nextId: () => number, private readonly connectGrant?: () => number) {}
+
+  private allowsGateway(session: Session, target: DetCbor | undefined) {
+    return !!session.sessionBindingId && target === session.localId && !session.signal.aborted
+      && (session.peerRole === PeerRole.gateway || session.peerRole === PeerRole.dual)
+      && (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) >= 2
+      && (session.receiveScopes & session.peerReceiveScopes & 3n) === 3n
+      && ((this.connectGrant?.() ?? 0) & 3) === 3;
+  }
 
   close(code: E = E.ERR_PEER_DISCONNECTED) {
     if (this.closed !== undefined) return;
@@ -165,9 +178,15 @@ export class CollectionRpc {
       const capture = (bytes: Uint8Array) => { page = bytes; };
       const params = record(envelope.get(3));
       const scopedList = request.collection_id === Id.THREAD_LIST && request.scope_params !== null;
+      const delegated = connectOwnerRead(request);
+      const target = delegated ? record(request.scope_params).get(3) : undefined;
       if (code) result = failure(code);
       else if (!native && (registeredProjection(request) || envelope.has(5))
         || [...params.keys()].some(k => k < 1 || k > 8)) result = failure(E.ERR_INVALID_REQUEST);
+      else if (delegated && (envelope.has(5) || !this.allowsGateway(session, target))) result = failure(E.ERR_SCOPE_DENIED);
+      else if (delegated && request.known_rev && (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 3) {
+        result = failure(E.ERR_PROFILE_UNSUPPORTED);
+      } else if (delegated && request.known_rev && request.cursor) result = failure(E.ERR_INVALID_REQUEST);
       else if (!scopedList && unsupportedInventoryScope(request)) result = failure(E.ERR_SCOPE_DENIED);
       else {
         if (scopedList) decodeValue(collections[Id.THREAD_LIST].scope, request.scope_params);
@@ -181,6 +200,7 @@ export class CollectionRpc {
         && !validTotalHint(result.value.total_hint)) result = failure(E.ERR_INTERNAL);
       const revoked = denied(session, request.collection_id, session.receiveScopes);
       if (revoked) result = failure(revoked);
+      else if (result.ok && delegated && !this.allowsGateway(session, target)) result = failure(E.ERR_SCOPE_DENIED);
     } catch (error) {
       const code = error instanceof Error && "code" in error && typeof error.code === "number"
         && Object.hasOwn(wireRetryable, error.code) ? error.code as E : undefined;

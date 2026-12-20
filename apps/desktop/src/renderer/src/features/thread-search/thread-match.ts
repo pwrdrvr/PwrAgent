@@ -142,7 +142,7 @@ function agentMatchToSearchResult(thread: AgentNavigationThread): ThreadSearchRe
   return {
     backend: thread.source,
     threadId: thread.id,
-    identityKey: buildThreadIdentityKey(thread.source, thread.id),
+    identityKey: navigationThreadIdentityKey(thread),
     title: thread.title,
     ...(thread.titleSource ? { titleSource: thread.titleSource } : {}),
     ...(thread.summary ? { summary: thread.summary } : {}),
@@ -153,6 +153,15 @@ function agentMatchToSearchResult(thread: AgentNavigationThread): ThreadSearchRe
     source: thread.source,
     ...(thread.gitBranch ? { gitBranch: thread.gitBranch } : {}),
     ...(thread.model ? { model: thread.model } : {}),
+    ...(thread.federation
+      ? {
+          federation: {
+            ref: thread.federation.ref,
+            instanceLabel: thread.federation.instanceLabel,
+            ...(thread.federation.peerStatus ? { peerStatus: thread.federation.peerStatus } : {}),
+          },
+        }
+      : {}),
     score: 1,
     confidence: "high",
     matchReasons: [
@@ -181,11 +190,11 @@ export function mergeAgentMatches(
     return response;
   }
   const existingByKey = new Map(
-    response.results.map((result) => [result.identityKey, result]),
+    response.results.map((result) => [searchResultIdentityKey(result), result]),
   );
   const matchedKeys = new Set<string>();
   const agentResults = matchingThreads.map((thread) => {
-    const identityKey = buildThreadIdentityKey(thread.source, thread.id);
+    const identityKey = navigationThreadIdentityKey(thread);
     matchedKeys.add(identityKey);
     const existing = existingByKey.get(identityKey);
     if (!existing) {
@@ -208,7 +217,9 @@ export function mergeAgentMatches(
     ...response,
     results: [
       ...agentResults,
-      ...response.results.filter((result) => !matchedKeys.has(result.identityKey)),
+      ...response.results.filter(
+        (result) => !matchedKeys.has(searchResultIdentityKey(result)),
+      ),
     ],
   };
 }

@@ -1,3 +1,7 @@
+import { rendererFields, type RendererBatch } from "@pwragent/shared/renderer-metrics";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomBytes, randomUUID } from "node:crypto";
+import { installRecorder, type Operation, type Outcome, type Refresh } from "@pwragent/shared/app-observability";
 import { getMainLogger } from "../log";
 
 export const PWF3_OTLP_ENDPOINT_ENV = "PWRAGENT_FEDERATION_OTLP_ENDPOINT";
@@ -11,11 +15,36 @@ const DEFAULT_TIMEOUT_MS = 2_000;
 const MAX_BACKOFF_MS = 120_000;
 const MAX_METRIC_SERIES = 512;
 const MAX_PENDING_LOGS = 64;
+const MAX_REFRESH_SPANS = 65;
+const SLOW_OPERATION_MS = 10;
+let processInstanceId: string | undefined;
 const MAX_ATTRIBUTE_LENGTH = 128;
 
 const RPC_DURATION_BOUNDS_MS = [
   1, 5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 15_000, 60_000,
 ] as const;
+
+// Keep the established RPC buckets. Local operations (especially SQLite)
+// frequently finish in microseconds, well below the first RPC boundary.
+const OPERATION_DURATION_BOUNDS_MS = [
+  0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, ...RPC_DURATION_BOUNDS_MS,
+] as const;
+
+// Count gauges with unit "1" translate to *_ratio in Prometheus. Describe
+// the counted object instead, and leave units out of duration names.
+const rendererGauges = ["transcripts", "items", "retained_bytes"] as const;
+type WindowGauges = Pick<RendererBatch, typeof rendererGauges[number]>;
+const rendererSignals = {
+  commits: ["commits", "{commit}"],
+  paints: ["paints", "{paint}"],
+  long_tasks: ["long_tasks", "{task}"],
+  commit_ms: ["commit.duration", "ms"],
+  paint_ms: ["paint.duration", "ms"],
+  long_task_ms: ["long_task.duration", "ms"],
+  transcripts: ["transcripts", "{transcript}"],
+  items: ["items", "{item}"],
+  retained_bytes: ["retained_bytes", "By"],
+} as const satisfies Record<keyof RendererBatch, readonly [string, string]>;
 
 const log = getMainLogger("pwragent:federation-otlp");
 
@@ -47,8 +76,7 @@ type OtlpSumDataPoint = {
   attributes: OtlpKeyValue[];
   startTimeUnixNano: string;
   timeUnixNano: string;
-  asInt: string;
-};
+} & ({ asInt: string; asDouble?: never } | { asDouble: number; asInt?: never });
 
 type OtlpGaugeDataPoint = {
   attributes: OtlpKeyValue[];
@@ -228,6 +256,7 @@ type HistogramEntry = {
   attributes: OtlpKeyValue[];
   count: number;
   sum: number;
+  bounds: readonly number[];
   buckets: number[];
 };
 
@@ -244,6 +273,41 @@ export interface Pwf3OtlpExporterOptions {
 }
 
 export const FEDERATION_BYTE_ACCOUNTING = "Observed PWF3 data frames and directory deltas before record encryption. Legacy counts encrypted envelopes. Network overhead is excluded.";
+type Measurement = {
+  name: Operation;
+  elapsedMs: number;
+  result: Outcome;
+  reason?: string;
+  endMs: number;
+};
+
+type RefreshTrace = {
+  pending: Array<{ parent: number; measurement?: Measurement }>;
+  writes: Array<{ parent: number; measurement: Measurement }>;
+};
+
+type RefreshContext = {
+  slot: number;
+  trace: RefreshTrace;
+  closed: boolean;
+};
+
+// Only routine writes are expendable leaves. Keeping them separate lets us
+// reclaim a slot in constant time without renumbering any parent references.
+function reserveSpan(trace: RefreshTrace, parent: number): number {
+  if (trace.pending.length >= MAX_REFRESH_SPANS) return -1;
+  if (trace.pending.length + trace.writes.length >= MAX_REFRESH_SPANS) trace.writes.pop();
+  return trace.pending.push({ parent }) - 1;
+}
+
+function isRoutine(name: Operation, elapsedMs: number, result: Outcome): boolean {
+  return name !== "sqlite.rollback" && result === "ok" && elapsedMs < SLOW_OPERATION_MS;
+}
+
+function operationAttributes(name: Operation, result: Outcome, reason?: string) {
+  return [kvString("operation", name), kvString("result", result),
+    ...(reason ? [kvString("trigger", reason)] : [])];
+}
 
 /**
  * Zero-dependency OTLP/HTTP JSON exporter for Federation/PWF3 metrics and
@@ -262,7 +326,6 @@ export class Pwf3OtlpExporter {
   private readonly fetchImpl: OtlpFetch;
   private readonly startTimeMs: number;
   private beforeFlush?: () => void;
-  private instanceId?: string;
   private appVersion?: string;
 
   private readonly wireBytes = new Map<string, CounterEntry>();
@@ -298,7 +361,6 @@ export class Pwf3OtlpExporter {
       Math.min(options.intervalMs ?? DEFAULT_INTERVAL_MS, MAX_INTERVAL_MS),
     );
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.instanceId = options.instanceId;
     this.appVersion = options.appVersion;
     this.now = options.now ?? (() => Date.now());
     this.monotonicNow = options.monotonicNow ?? (() => performance.now());
@@ -312,8 +374,167 @@ export class Pwf3OtlpExporter {
   }
 
   setResourceIdentity(identity: { instanceId?: string; appVersion?: string }): void {
-    if (identity.instanceId) this.instanceId = identity.instanceId;
     if (identity.appVersion) this.appVersion = identity.appVersion;
+  }
+
+  private readonly windows = new Map<number, WindowGauges>();
+  private readonly live: WindowGauges = { transcripts: 0, items: 0, retained_bytes: 0 };
+  private readonly rendererTotals = new Map<keyof RendererBatch, number>();
+
+  renderer(window: number, batch?: RendererBatch): void {
+    if (this.stopped) return;
+    const previous = this.windows.get(window);
+    if (!previous && !batch) return;
+    // The latest snapshot replaces only this window. Heartbeat flushes never
+    // scan inactive windows, and repeated closes cannot subtract twice.
+    const snapshot = previous ?? { transcripts: 0, items: 0, retained_bytes: 0 };
+    for (const key of rendererGauges) {
+      const value = batch?.[key] ?? 0;
+      this.live[key] += value - snapshot[key];
+      snapshot[key] = value;
+    }
+    if (!batch) {
+      this.windows.delete(window);
+    } else {
+      if (!previous) this.windows.set(window, snapshot);
+      for (const key of rendererFields) {
+        if (key === "transcripts" || key === "items" || key === "retained_bytes") continue;
+        this.rendererTotals.set(key, (this.rendererTotals.get(key) ?? 0) + batch[key]);
+      }
+    }
+    this.revision++;
+  }
+
+  private readonly operations = new Map<string, HistogramEntry>();
+  private readonly spans: object[] = [];
+  private detach?: () => void;
+  private heartbeat?: ReturnType<typeof setInterval>;
+  private stalls = 0;
+  private lag = 0;
+
+  private readonly context = new AsyncLocalStorage<RefreshContext>();
+  readonly navigationBytes = new WeakMap<object, number>();
+  private readonly rows = new Map<string, CounterEntry>();
+  private readonly bytes = new Map<string, CounterEntry>();
+
+  async refresh<T>(name: Refresh, trigger: string | undefined, load: () => Promise<T>, sentAt?: number): Promise<T> {
+    if (this.stopped) return load();
+    const signal = this.stopController.signal;
+    const parent = this.activeContext();
+    const trace = parent?.trace ?? { pending: [], writes: [] };
+    const slot = reserveSpan(trace, parent?.slot ?? -1);
+    const context = { slot, trace, closed: false };
+    const start = performance.now();
+    const reason = trigger && ["user", "scheduled", "post-turn", "demand", "refresh", "continuation",
+      "rebaseline", "pins", "renderer", "owner", "remote"].includes(trigger) ? trigger : "other";
+    let outcome: Outcome = "error";
+    try {
+      const value = await this.context.run(context, load);
+      if (signal.aborted) return value;
+      outcome = "ok";
+      try {
+        const record = value as Record<string, unknown> | undefined;
+        const page = record && Array.isArray(record.entries) ? record : undefined;
+        const rows = Array.isArray(value) ? value : page
+          ? [page.modelGroups, page.directories, page.entries].find(Array.isArray)
+          : [record?.threads, record?.prs, record?.projects, record?.observations].find(Array.isArray);
+        const attrs = () => [kvString("operation", name), kvString("trigger", reason)];
+        this.addCounter(this.rows, name + reason, rows?.length ?? 0, attrs, () => [], "other");
+        let bytes = page && this.navigationBytes.get(page);
+        if (bytes === undefined) {
+          bytes = Buffer.byteLength(JSON.stringify(value) ?? "");
+          // Remote and window-delta snapshots may not have a local owner measurement.
+          if (page) this.navigationBytes.set(page, bytes);
+        }
+        this.addCounter(this.bytes, name + reason, bytes, attrs, () => [], "other");
+      } catch {
+        // Non-JSON results must still reach their caller.
+      }
+      return value;
+    } finally {
+      context.closed = true;
+      if (!signal.aborted) {
+        const elapsed = performance.now() - start;
+        const end = this.now();
+        const queued = typeof sentAt === "number" && sentAt <= end && sentAt >= end - 300_000;
+        this.recordOperation(name, queued ? end - sentAt : elapsed, outcome, reason, context, end);
+      }
+      if (!parent) {
+        trace.pending.length = 0;
+        trace.writes.length = 0;
+      }
+    }
+  }
+
+  private activeContext(): RefreshContext | undefined {
+    const current = this.context.getStore();
+    return current && !current.closed && current.trace.pending.length ? current : undefined;
+  }
+
+  recordOperation(name: Operation, elapsedMs: number, result: Outcome, reason?: string,
+    current?: RefreshContext, endMs = this.now()): void {
+    if (this.stopped) return;
+    this.addHistogram(this.operations, OPERATION_DURATION_BOUNDS_MS, name + result + reason, elapsedMs,
+      () => operationAttributes(name, result, reason), () => [], "other");
+    this.revision++;
+    if (this.spans.length >= 512) return;
+    const parent = current ? undefined : this.activeContext();
+    if (parent) {
+      const { pending, writes } = parent.trace;
+      if ((name === "sqlite.write" || name === "sqlite.write.implicit") && isRoutine(name, elapsedMs, result)) {
+        if (pending.length + writes.length < MAX_REFRESH_SPANS) {
+          writes.push({ parent: parent.slot, measurement: { name, elapsedMs, result, reason, endMs } });
+        }
+      } else {
+        const slot = reserveSpan(parent.trace, parent.slot);
+        if (slot >= 0) pending[slot].measurement = { name, elapsedMs, result, reason, endMs };
+      }
+      return;
+    }
+    if (current) {
+      const reserved = current.trace.pending[current.slot];
+      if (!reserved) return;
+      reserved.measurement = { name, elapsedMs, result, reason, endMs };
+      if (current.slot !== 0) return;
+    }
+    // Defer random IDs, timestamps and OTLP objects until the root sampling decision.
+    if (isRoutine(name, elapsedMs, result) && Math.random() >= 1 / 256
+      && !current?.trace.pending.some(({ measurement: child }) =>
+        child && !isRoutine(child.name, child.elapsedMs, child.result))) return;
+    const traceId = randomBytes(16).toString("hex");
+    if (!current) {
+      this.appendSpan(traceId, { name, elapsedMs, result, reason, endMs });
+      return;
+    }
+    const ids: string[] = [];
+    for (const [slot, child] of current.trace.pending.entries()) {
+      if (this.spans.length >= 512) break;
+      // Detached work may still be running when this root finishes.
+      if (!child.measurement || (slot > 0 && !ids[child.parent])) continue;
+      ids[slot] = this.appendSpan(traceId, child.measurement, ids[child.parent]);
+    }
+    // Give outcomes priority even when the global queue has fewer slots left.
+    for (const write of current.trace.writes) {
+      if (this.spans.length >= 512) break;
+      if (ids[write.parent]) this.appendSpan(traceId, write.measurement, ids[write.parent]);
+    }
+  }
+
+  private appendSpan(traceId: string, measurement: Measurement, parentSpanId?: string): string {
+    const { name, elapsedMs, result, reason, endMs } = measurement;
+    const spanId = randomBytes(8).toString("hex");
+    const end = BigInt(toNanoString(endMs));
+    const duration = BigInt(Math.round(elapsedMs * 1_000_000));
+    const attributes = operationAttributes(name, result, reason);
+    if (name.startsWith("sqlite.")) attributes.push(kvString("db.system.name", "sqlite"), kvString("db.connection", "writer"));
+    this.spans.push({
+      traceId, spanId, parentSpanId, name, kind: 1,
+      startTimeUnixNano: (end > duration ? end - duration : 0n).toString(),
+      endTimeUnixNano: end.toString(),
+      attributes,
+      status: { code: result === "ok" ? 0 : 2 },
+    });
+    return spanId;
   }
 
   start(): void {
@@ -322,6 +543,20 @@ export class Pwf3OtlpExporter {
       this.stopController = new AbortController();
     }
     if (this.timer) return;
+    this.detach = installRecorder(this);
+    let previous = this.monotonicNow();
+    this.heartbeat = setInterval(() => {
+      const now = this.monotonicNow();
+      const lag = Math.max(0, now - previous - 1000);
+      previous = now;
+      this.lag = Math.max(this.lag, lag);
+      if (lag > 2000) {
+        this.stalls++;
+        this.recordOperation("event_loop.stall", lag, "ok");
+      }
+      this.revision++;
+    }, 1000);
+    this.heartbeat.unref?.();
     this.timer = setInterval(() => {
       void this.flush();
     }, this.intervalMs);
@@ -329,8 +564,20 @@ export class Pwf3OtlpExporter {
   }
 
   stop(): void {
+    this.detach?.();
+    this.detach = undefined;
+    clearInterval(this.heartbeat);
+    this.spans.length = 0;
+    // Closed windows cannot signal destruction while the recorder is detached.
+    // Preserve cumulative events, but require fresh snapshots on restart.
+    if (this.windows.size) {
+      this.windows.clear();
+      for (const key of rendererGauges) this.live[key] = 0;
+      this.revision++;
+    }
     this.stopped = true;
     this.stopController.abort();
+    this.context.disable();
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
@@ -370,7 +617,6 @@ export class Pwf3OtlpExporter {
     error?: string;
     latencyMs?: number;
   }): void {
-    const peer = sanitizeAttrValue(params.peerId);
     const lane = sanitizeAttrValue(params.lane, 32);
     const frameType = sanitizeAttrValue(params.frameType, 48);
     const wire = safeNonNegInt(params.wireBytes);
@@ -380,17 +626,15 @@ export class Pwf3OtlpExporter {
 
     this.addCounter(
       this.wireBytes,
-      `${peer}\0${params.protocol}\0${params.direction}\0${lane}\0${frameType}`,
+      `${params.protocol}\0${params.direction}\0${lane}\0${frameType}`,
       wire,
       () => [
-        kvString("peer.id", peer),
         kvString("protocol", params.protocol),
         kvString("direction", params.direction),
         kvString("lane", lane),
         kvString("frame.type", frameType),
       ],
       () => [
-        kvString("peer.id", "other"),
         kvString("protocol", params.protocol),
         kvString("direction", params.direction),
         kvString("lane", "other"),
@@ -401,16 +645,14 @@ export class Pwf3OtlpExporter {
 
     this.addCounter(
       this.uncompressedBytes,
-      `${peer}\0${params.protocol}\0${params.direction}\0${lane}`,
+      `${params.protocol}\0${params.direction}\0${lane}`,
       uncompressed,
       () => [
-        kvString("peer.id", peer),
         kvString("protocol", params.protocol),
         kvString("direction", params.direction),
         kvString("lane", lane),
       ],
       () => [
-        kvString("peer.id", "other"),
         kvString("protocol", params.protocol),
         kvString("direction", params.direction),
         kvString("lane", "other"),
@@ -421,10 +663,9 @@ export class Pwf3OtlpExporter {
     const compressedFlag = params.compressed === true;
     this.addCounter(
       this.frames,
-      `${peer}\0${params.protocol}\0${params.direction}\0${lane}\0${frameType}\0${compressedFlag ? "1" : "0"}`,
+      `${params.protocol}\0${params.direction}\0${lane}\0${frameType}\0${compressedFlag ? "1" : "0"}`,
       1,
       () => [
-        kvString("peer.id", peer),
         kvString("protocol", params.protocol),
         kvString("direction", params.direction),
         kvString("lane", lane),
@@ -432,7 +673,6 @@ export class Pwf3OtlpExporter {
         kvBool("compressed", compressedFlag),
       ],
       () => [
-        kvString("peer.id", "other"),
         kvString("protocol", params.protocol),
         kvString("direction", params.direction),
         kvString("lane", "other"),
@@ -446,16 +686,14 @@ export class Pwf3OtlpExporter {
       const method = sanitizeAttrValue(params.method ?? "other", 64);
       const outcome = params.error ? "error" : "ok";
       this.addHistogram(
-        this.rpcDuration,
-        `${peer}\0${method}\0${outcome}`,
+        this.rpcDuration, RPC_DURATION_BOUNDS_MS,
+        `${method}\0${outcome}`,
         params.latencyMs,
         () => [
-          kvString("peer.id", peer),
           kvString("method", method),
           kvString("outcome", outcome),
         ],
         () => [
-          kvString("peer.id", "other"),
           kvString("method", "other"),
           kvString("outcome", outcome),
         ],
@@ -468,15 +706,13 @@ export class Pwf3OtlpExporter {
       const code = sanitizeAttrValue(params.error, 48);
       this.addCounter(
         this.rpcErrors,
-        `${peer}\0${method}\0${code}`,
+        `${method}\0${code}`,
         1,
         () => [
-          kvString("peer.id", peer),
           kvString("method", method),
           kvString("error.code", code),
         ],
         () => [
-          kvString("peer.id", "other"),
           kvString("method", "other"),
           kvString("error.code", "other"),
         ],
@@ -488,15 +724,13 @@ export class Pwf3OtlpExporter {
       const code = sanitizeAttrValue(params.error ?? "unknown", 48);
       this.addCounter(
         this.subResets,
-        `${peer}\0${params.direction}\0${code}`,
+        `${params.direction}\0${code}`,
         1,
         () => [
-          kvString("peer.id", peer),
           kvString("direction", params.direction),
           kvString("error.code", code),
         ],
         () => [
-          kvString("peer.id", "other"),
           kvString("direction", params.direction),
           kvString("error.code", "other"),
         ],
@@ -508,20 +742,17 @@ export class Pwf3OtlpExporter {
   }
 
   recordRefusal(params: { peerId?: string; reason: string; surface?: string }): void {
-    const peer = sanitizeAttrValue(params.peerId ?? "unknown");
     const reason = sanitizeAttrValue(params.reason, 64);
     const surface = sanitizeAttrValue(params.surface ?? "federation", 48);
     this.addCounter(
       this.refusals,
-      `${peer}\0${reason}\0${surface}`,
+      `${reason}\0${surface}`,
       1,
       () => [
-        kvString("peer.id", peer),
         kvString("reason", reason),
         kvString("surface", surface),
       ],
       () => [
-        kvString("peer.id", "other"),
         kvString("reason", "other"),
         kvString("surface", "other"),
       ],
@@ -531,7 +762,6 @@ export class Pwf3OtlpExporter {
       severity: "WARN",
       body: "federation.refusal",
       attributes: {
-        "peer.id": peer,
         reason,
         surface,
       },
@@ -563,7 +793,9 @@ export class Pwf3OtlpExporter {
       body: { stringValue: sanitizeAttrValue(params.body, 128) },
       attributes: attrs,
     });
-    this.revision += 1;
+    // Include an initial gauge snapshot with the runtime enable log. Later
+    // logs have their own queue and do not invalidate cumulative metrics.
+    if (this.revision === 0) this.revision++;
   }
 
   buildMetricsPayload(nowMs = this.now()): OtlpMetricsPayload {
@@ -590,6 +822,8 @@ export class Pwf3OtlpExporter {
       });
     };
 
+    pushSum("pwragent.refresh.rows", "{row}", this.rows);
+    pushSum("pwragent.refresh.bytes", "By", this.bytes);
     pushSum("pwragent.federation.wire.bytes", "By", this.wireBytes, FEDERATION_BYTE_ACCOUNTING);
     pushSum("pwragent.federation.uncompressed.bytes", "By", this.uncompressedBytes);
     pushSum("pwragent.federation.frames", "{frame}", this.frames);
@@ -597,20 +831,54 @@ export class Pwf3OtlpExporter {
     pushSum("pwragent.federation.sub_resets", "{reset}", this.subResets);
     pushSum("pwragent.federation.refusals", "{refusal}", this.refusals);
 
-    if (this.rpcDuration.size > 0) {
+    if (this.detach) {
+      const memory = process.memoryUsage();
+      const gauge = (name: string, unit: string, value: number) => metrics.push({
+        name, unit, gauge: { dataPoints: [{ attributes: [], timeUnixNano: nowNano, asInt: String(Math.round(value)) }] },
+      });
+      for (const key of rendererGauges) {
+        const [suffix, unit] = rendererSignals[key];
+        gauge("pwragent.renderer." + suffix, unit, this.live[key]);
+      }
+      for (const [key, total] of this.rendererTotals) {
+        const [suffix, unit] = rendererSignals[key];
+        metrics.push({
+          name: "pwragent.renderer." + suffix, unit,
+          sum: { aggregationTemporality: 2, isMonotonic: true,
+            dataPoints: [{
+              attributes: [], startTimeUnixNano: startNano, timeUnixNano: nowNano,
+              ...(unit === "ms" ? { asDouble: total } : { asInt: String(Math.round(total)) }),
+            }] },
+        });
+      }
+      gauge("process.memory.usage", "By", memory.rss);
+      gauge("v8js.memory.heap.used", "By", memory.heapUsed);
+      gauge("pwragent.event_loop.lag", "ms", this.lag);
       metrics.push({
-        name: "pwragent.federation.rpc.duration",
+        name: "pwragent.event_loop.stalls", unit: "{stall}",
+        sum: { aggregationTemporality: 2, isMonotonic: true,
+          dataPoints: [{ attributes: [], startTimeUnixNano: startNano, timeUnixNano: nowNano, asInt: String(this.stalls) }] },
+      });
+    }
+
+    for (const [name, values] of [
+      ["pwragent.federation.rpc.duration", this.rpcDuration],
+      ["pwragent.operation.duration", this.operations],
+    ] as const) {
+      if (!values.size) continue;
+      metrics.push({
+        name,
         unit: "ms",
         histogram: {
           aggregationTemporality: 2,
-          dataPoints: [...this.rpcDuration.values()].map((entry) => ({
+          dataPoints: [...values.values()].map((entry) => ({
             attributes: entry.attributes,
             startTimeUnixNano: startNano,
             timeUnixNano: nowNano,
             count: String(entry.count),
-            sum: Number(entry.sum.toFixed(3)),
+            sum: entry.sum,
             bucketCounts: entry.buckets.map(String),
-            explicitBounds: [...RPC_DURATION_BOUNDS_MS],
+            explicitBounds: [...entry.bounds],
           })),
         },
       });
@@ -667,7 +935,7 @@ export class Pwf3OtlpExporter {
     }
     this.beforeFlush?.();
     const isDirty = this.revision !== this.exportedRevision;
-    if (!isDirty && this.pendingLogs.length === 0) {
+    if (!isDirty && this.pendingLogs.length === 0 && this.spans.length === 0) {
       return true;
     }
     this.flushing = true;
@@ -676,13 +944,17 @@ export class Pwf3OtlpExporter {
     const targetRevision = this.revision;
     const logsToSend = this.pendingLogs.splice(0, MAX_PENDING_LOGS);
     let logsDelivered = logsToSend.length === 0;
+    let pendingPeak = 0;
     try {
       if (isDirty) {
         const metricsPayload = this.buildMetricsPayload(now);
+        pendingPeak = this.lag;
+        this.lag = 0;
         await this.postJson(`${this.endpoint}/v1/metrics`, metricsPayload, stopSignal);
         if (this.stopped || stopSignal.aborted) {
           return false;
         }
+        pendingPeak = 0;
         this.exportedRevision = Math.max(this.exportedRevision, targetRevision);
       }
       if (logsToSend.length > 0) {
@@ -692,6 +964,19 @@ export class Pwf3OtlpExporter {
         if (this.stopped || stopSignal.aborted) {
           return false;
         }
+      }
+      if (this.spans.length) {
+        // Keep the in-flight prefix in the bounded queue until acknowledged.
+        // A concurrent recording can only append after this snapshot.
+        const spans = this.spans.slice();
+        await this.postJson(`${this.endpoint}/v1/traces`, {
+          resourceSpans: [{
+            resource: { attributes: this.resourceAttributes() },
+            scopeSpans: [{ scope: { name: "pwragent" }, spans }],
+          }],
+        }, stopSignal);
+        if (stopSignal.aborted) return false;
+        this.spans.splice(0, spans.length);
       }
       if (this.consecutiveFailures > 0) {
         log.info("federation OTLP collector recovered", {
@@ -708,6 +993,9 @@ export class Pwf3OtlpExporter {
       if (this.stopped || stopSignal.aborted) {
         return false;
       }
+      // Heartbeats continue while the POST is in flight. Retain both peaks
+      // until metrics succeed, independently of later log or trace failures.
+      this.lag = Math.max(this.lag, pendingPeak);
       if (!logsDelivered && logsToSend.length > 0) {
         this.requeueLogs(logsToSend);
       }
@@ -753,11 +1041,10 @@ export class Pwf3OtlpExporter {
 
   private resourceAttributes(): OtlpKeyValue[] {
     const attrs: OtlpKeyValue[] = [
-      kvString("service.name", "pwragent"),
-      kvString("pwragent.component", "federation"),
+      kvString("service.instance.id", processInstanceId ??= randomUUID()),
+      kvString("service.name", process.versions.electron ? "pwragent.desktop" : "pwragent.headless"),
     ];
     if (this.appVersion) attrs.push(kvString("service.version", this.appVersion));
-    if (this.instanceId) attrs.push(kvString("pwragent.instance.id", this.instanceId));
     return attrs;
   }
 
@@ -783,6 +1070,7 @@ export class Pwf3OtlpExporter {
 
   private addHistogram(
     map: Map<string, HistogramEntry>,
+    bounds: readonly number[],
     key: string,
     sample: number,
     buildAttrs: () => OtlpKeyValue[],
@@ -796,15 +1084,16 @@ export class Pwf3OtlpExporter {
         attributes: targetKey === key ? buildAttrs() : buildOverflowAttrs(),
         count: 0,
         sum: 0,
-        buckets: new Array<number>(RPC_DURATION_BOUNDS_MS.length + 1).fill(0),
+        bounds,
+        buckets: new Array<number>(bounds.length + 1).fill(0),
       };
       map.set(targetKey, entry);
     }
     entry.count += 1;
     entry.sum += sample;
-    let bucketIndex: number = RPC_DURATION_BOUNDS_MS.length;
-    for (let i = 0; i < RPC_DURATION_BOUNDS_MS.length; i += 1) {
-      if (sample <= RPC_DURATION_BOUNDS_MS[i]) {
+    let bucketIndex: number = bounds.length;
+    for (let i = 0; i < bounds.length; i += 1) {
+      if (sample <= bounds[i]) {
         bucketIndex = i;
         break;
       }

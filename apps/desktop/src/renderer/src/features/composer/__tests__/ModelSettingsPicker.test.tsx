@@ -4,7 +4,7 @@ import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DaybreakIndicator } from "../../DaybreakIndicator";
-import { ModelSettingsPicker, ModelSettingsQuickList } from "../ModelSettingsPicker";
+import { ModelSettingsPicker, type ModelSettingsSearchEntry } from "../ModelSettingsPicker";
 
 afterEach(() => {
   cleanup();
@@ -459,47 +459,84 @@ describe("ModelSettingsPicker composer panel position", () => {
 /**
  * A new thread can start on any provider, so its panel opens on the whole
  * settings recent threads started with, behind a Recent tab at the top of
- * the provider rail. Any provider row, the chosen one's included, opens
- * that provider's editor.
+ * the provider rail. The tab shows the current setting first, with its
+ * effort right under it. Any provider row, the chosen one's included,
+ * opens that provider's editor.
  */
 describe("ModelSettingsPicker Recent tab", () => {
+  type Setting = { provider: "codex" | "claude"; model: string; effort: string };
+  const LABELS = { codex: "OpenAI", claude: "Claude" } as const;
+  const MODELS = {
+    codex: [{ id: "sol", label: "GPT-6.1-Sol" }],
+    claude: [{ id: "opus", label: "Opus 5.5" }, { id: "sonnet", label: "Sonnet 5.5" }],
+  } as const;
+  const SEARCH: ModelSettingsSearchEntry[] = [
+    { key: "c-sol", provider: "OpenAI", providerValue: "codex", model: "GPT-6.1-Sol", modelValue: "sol" },
+    { key: "a-opus", provider: "Claude", providerValue: "claude", model: "Opus 5.5", modelValue: "opus" },
+    { key: "a-sonnet", provider: "Claude", providerValue: "claude", model: "Sonnet 5.5", modelValue: "sonnet" },
+  ];
+
   function renderWithRecents(startOpen: boolean) {
     const onPickRecent = vi.fn();
     const onProvider = vi.fn();
-    render(
-      <ModelSettingsPicker
-        provider={{
-          label: "Claude",
-          showInPill: true,
-          choices: {
-            options: [{ value: "codex", label: "OpenAI" }, { value: "claude", label: "Claude" }],
-            value: "claude",
-            onChange: onProvider,
-          },
-        }}
-        model={{
-          value: "opus", label: "Opus 5.5", kind: "claude",
-          models: [{ id: "opus", label: "Opus 5.5" }, { id: "sonnet", label: "Sonnet 5.5" }],
-          onChange: () => undefined,
-        }}
-        recents={{
-          startOpen,
-          content: (close) => (
-            <ModelSettingsQuickList
-              label="Recent settings"
-              sections={[{ rows: [{
-                key: "r", provider: "OpenAI", model: "GPT-6.1-Sol", effort: "high", effortStops: ["low", "high"],
-                speed: "ultrafast", selected: false,
-                onPick: () => { onPickRecent(); close(); },
-              }] }]}
-            />
-          ),
-        }}
-      />,
-    );
+    const onEffort = vi.fn();
+    const onSearchPick = vi.fn();
+    const recent: Setting = { provider: "codex", model: "sol", effort: "high" };
+    function Host() {
+      const [setting, setSetting] = useState<Setting>({ provider: "claude", model: "opus", effort: "low" });
+      const label = (value: Setting) => MODELS[value.provider].find((entry) => entry.id === value.model)!.label;
+      return (
+        <ModelSettingsPicker
+          provider={{
+            label: LABELS[setting.provider],
+            showInPill: true,
+            choices: {
+              options: [{ value: "codex", label: "OpenAI" }, { value: "claude", label: "Claude", description: "Runs on Claude Code" }],
+              value: setting.provider,
+              onChange: onProvider,
+            },
+          }}
+          model={{
+            value: setting.model, label: label(setting), kind: setting.provider,
+            models: MODELS[setting.provider],
+            onChange: () => undefined,
+          }}
+          effort={{
+            stops: ["low", "medium", "high"],
+            value: setting.effort,
+            onChange: (effort) => {
+              onEffort(effort);
+              setSetting((current) => ({ ...current, effort }));
+            },
+          }}
+          recents={{
+            startOpen,
+            label: "Recent settings",
+            sections: [{ rows: [{
+              key: "r", provider: "OpenAI", model: "GPT-6.1-Sol", effort: "high", effortStops: ["low", "medium", "high"],
+              speed: "ultrafast",
+              selected: setting.provider === recent.provider && setting.model === recent.model && setting.effort === recent.effort,
+              onPick: () => {
+                onPickRecent();
+                setSetting(recent);
+              },
+            }] }],
+          }}
+          search={{
+            entries: () => SEARCH,
+            onPick: (entry) => {
+              onSearchPick(entry.key);
+              setSetting({ provider: entry.providerValue as Setting["provider"], model: entry.modelValue, effort: "medium" });
+            },
+          }}
+        />
+      );
+    }
+    render(<Host />);
     fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
-    return { panel: screen.getByRole("dialog", { name: "Model settings" }), onPickRecent, onProvider };
+    return { panel: screen.getByRole("dialog", { name: "Model settings" }), onPickRecent, onProvider, onEffort, onSearchPick };
   }
+  const current = (panel: HTMLElement) => within(panel).getByRole("region", { name: "Current" });
 
   it("opens on Recent, and a provider row, the chosen one too, opens its editor", () => {
     const { panel } = renderWithRecents(true);
@@ -516,18 +553,95 @@ describe("ModelSettingsPicker Recent tab", () => {
     expect(within(panel).queryByRole("listbox", { name: "Model" })).toBeNull();
   });
 
-  it("picks a whole recent setting in one click and closes", () => {
-    const { panel, onPickRecent, onProvider } = renderWithRecents(true);
+  it("shows the current setting with its effort on the Recent tab, so effort changes there", () => {
+    const { panel, onEffort } = renderWithRecents(true);
+    expect(current(panel)).toHaveTextContent("Claude · Opus 5.5");
+    const slider = within(current(panel)).getByRole("slider", { name: "Effort" });
+    expect(slider).toHaveAttribute("aria-valuetext", "low");
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    expect(onEffort).toHaveBeenCalledWith("medium");
+    expect(within(panel).getByRole("button", { name: "Recent" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("makes a picked recent setting Current and keeps the panel open on it", () => {
+    const { panel, onPickRecent, onProvider, onEffort } = renderWithRecents(true);
     fireEvent.click(within(panel).getByRole("option", { name: /^OpenAI, GPT-6.1-Sol/ }));
     expect(onPickRecent).toHaveBeenCalledTimes(1);
     expect(onProvider).not.toHaveBeenCalled();
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("dialog", { name: "Model settings" })).toBe(panel);
+    expect(current(panel)).toHaveTextContent("OpenAI · GPT-6.1-Sol");
+    // Clicking the row that is already the setting applies nothing again.
+    fireEvent.click(within(panel).getByRole("option", { name: /^OpenAI, GPT-6.1-Sol/ }));
+    expect(onPickRecent).toHaveBeenCalledTimes(1);
+    // The row's effort is one more click away: high to medium.
+    const slider = within(current(panel)).getByRole("slider", { name: "Effort" });
+    expect(slider).toHaveAttribute("aria-valuetext", "high");
+    fireEvent.keyDown(slider, { key: "ArrowLeft" });
+    expect(onEffort).toHaveBeenLastCalledWith("medium");
   });
 
   it("opens on the editor when the host does not ask for Recent", () => {
     const { panel } = renderWithRecents(false);
     expect(within(panel).getByRole("button", { name: "Recent" })).toHaveAttribute("aria-pressed", "false");
     expect(within(panel).getByRole("listbox", { name: "Model" })).toBeTruthy();
+  });
+
+  it("moves a provider's details into its rail row's tooltip", () => {
+    const { panel } = renderWithRecents(true);
+    const claude = within(panel).getByRole("option", { name: "Claude" });
+    expect(claude).toHaveAttribute("data-tooltip", "Runs on Claude Code");
+    expect(claude).not.toHaveTextContent("Runs on Claude Code");
+  });
+
+  it("searches every provider's models and the recent rows, and a match opens its provider's editor", () => {
+    const { panel, onSearchPick } = renderWithRecents(true);
+    const field = within(panel).getByRole("textbox", { name: "Search models" });
+    fireEvent.change(field, { target: { value: "sol" } });
+    const results = within(panel).getByRole("listbox", { name: "Search results" });
+    expect(within(results).getAllByRole("option").map((row) => row.getAttribute("aria-label"))).toEqual([
+      "OpenAI, GPT-6.1-Sol",
+      "OpenAI, GPT-6.1-Sol, high effort, Ultrafast",
+    ]);
+    expect(within(panel).getByRole("button", { name: "Recent" })).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.change(field, { target: { value: "nothing like it" } });
+    expect(within(panel).getByRole("status")).toHaveTextContent("No models match");
+
+    fireEvent.change(field, { target: { value: "claude sonnet" } });
+    fireEvent.click(within(panel).getByRole("option", { name: "Claude, Sonnet 5.5" }));
+    expect(onSearchPick).toHaveBeenCalledWith("a-sonnet");
+    expect(field).toHaveValue("");
+    expect(within(within(panel).getByRole("listbox", { name: "Model" })).getByRole("option", { name: "Sonnet 5.5" }))
+      .toHaveAttribute("aria-selected", "true");
+  });
+
+  it("makes a Recent match Current on the Recent tab, and applies the chosen one nothing again", () => {
+    // Regression: a Recent match applied but left the results up, with its
+    // effort out of reach, and the chosen one applied itself again.
+    const { panel, onPickRecent } = renderWithRecents(true);
+    const field = within(panel).getByRole("textbox", { name: "Search models" });
+    fireEvent.change(field, { target: { value: "sol" } });
+    fireEvent.click(within(panel).getByRole("option", { name: "OpenAI, GPT-6.1-Sol, high effort, Ultrafast" }));
+    expect(onPickRecent).toHaveBeenCalledTimes(1);
+    expect(field).toHaveValue("");
+    expect(within(panel).getByRole("button", { name: "Recent" })).toHaveAttribute("aria-pressed", "true");
+    expect(current(panel)).toHaveTextContent("OpenAI · GPT-6.1-Sol");
+    expect(within(current(panel)).getByRole("slider", { name: "Effort" })).toHaveAttribute("aria-valuetext", "high");
+
+    fireEvent.change(field, { target: { value: "sol" } });
+    fireEvent.click(within(panel).getByRole("option", { name: "OpenAI, GPT-6.1-Sol, high effort, Ultrafast" }));
+    expect(onPickRecent).toHaveBeenCalledTimes(1);
+    expect(field).toHaveValue("");
+    expect(current(panel)).toBeTruthy();
+  });
+
+  it("clears the search when a tab is chosen, and returns to that tab", () => {
+    const { panel } = renderWithRecents(true);
+    const field = within(panel).getByRole("textbox", { name: "Search models" });
+    fireEvent.change(field, { target: { value: "opus" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Recent" }));
+    expect(field).toHaveValue("");
+    expect(current(panel)).toBeTruthy();
   });
 
   it("pairs 200k and 1M Claude variants on one row with inline 200k/1M options", () => {
@@ -615,6 +729,56 @@ describe("ModelSettingsPicker Recent tab", () => {
 // window: the thread's own on the chosen row (no change), otherwise the
 // Default context window's variant, or 200k when the catalog marks neither.
 // A chip always picks its own window. Exactly the lit chip is marked lit.
+describe("ModelSettingsPicker provider rail names", () => {
+  // Every case: the name cut short or not, with details or without, and
+  // the provider able to run or dimmed.
+  it.each([false, true].flatMap((cut) => [false, true].flatMap((details) =>
+    [false, true].map((unavailable) => ({ cut, details, unavailable })))))(
+    "names a cut provider in its tooltip and only then %j",
+    ({ cut, details, unavailable }) => {
+      const label = "Workstation llama.cpp Qwen3 Coder";
+      const measured = (node: HTMLElement, cutWidth: number, wholeWidth: number) =>
+        node.classList.contains("model-settings__option-label") && node.textContent === label && cut
+          ? cutWidth : wholeWidth;
+      vi.spyOn(HTMLElement.prototype, "scrollWidth", "get")
+        .mockImplementation(function (this: HTMLElement) { return measured(this, 221, 80); });
+      vi.spyOn(HTMLElement.prototype, "clientWidth", "get")
+        .mockImplementation(function (this: HTMLElement) { return measured(this, 87, 80); });
+      render(<ModelSettingsPicker
+        provider={{
+          label,
+          choices: {
+            options: [
+              { value: "codex", label: "OpenAI" },
+              {
+                value: "workstation",
+                label,
+                ...(details ? { description: "Runs on Codex · 1 model" } : {}),
+                ...(unavailable ? { unavailable: true } : {}),
+              },
+            ],
+            value: "codex",
+            onChange: vi.fn(),
+          },
+        }}
+        model={{ value: "sol", label: "Sol", kind: "codex", models: [], onChange: vi.fn() }}
+      />);
+      fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+      const row = within(screen.getByRole("listbox", { name: "Provider" })).getByRole("option", { name: label });
+      const tooltip = cut
+        ? [label, details ? "Runs on Codex · 1 model" : undefined].filter(Boolean).join(" — ")
+        : details ? "Runs on Codex · 1 model" : null;
+      expect(row.getAttribute("data-tooltip")).toBe(tooltip);
+      expect(row.classList.contains("tooltip-target")).toBe(tooltip !== null);
+      // A screen reader already hears the whole name; it gets the details only.
+      expect(row.getAttribute("aria-description")).toBe(details ? "Runs on Codex · 1 model" : null);
+      expect(row).not.toHaveTextContent("Runs on Codex");
+      expect(row.classList.contains("is-unavailable")).toBe(unavailable);
+      expect(screen.queryByRole("button", { name: "Unavailable" })).toBeNull();
+    },
+  );
+});
+
 describe("ModelSettingsPicker paired context row clicks", () => {
   type DefaultWindow = "1m" | "standard" | "unmarked";
   const catalog = (defaultWindow: DefaultWindow) => ["opus", "sonnet"].flatMap((model) => [

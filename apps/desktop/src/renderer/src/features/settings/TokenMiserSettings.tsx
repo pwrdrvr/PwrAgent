@@ -36,8 +36,8 @@ import {
 import { sourceBadge } from "./settings-fields";
 import {
   CAPTURE_ORIGINS,
-  CAPTURE_RUNNERS,
   captureRowState,
+  captureRunnerChoices,
   captureRunnerLabel,
   tokenMiserModelChoices,
   withCaptureRow,
@@ -221,20 +221,7 @@ function CaptureOriginRow(props: {
             label: runnerLabel,
             showInPill: true,
             choices: {
-              options: CAPTURE_RUNNERS
-                .filter((runner) => runner === state.backend
-                  || props.backends.some((backend) => backend.kind === runner && backend.available))
-                .map((runner) => ({ value: runner, label: captureRunnerLabel(runner, props.backends) })),
-              unavailable: CAPTURE_RUNNERS
-                .filter((runner) => runner !== state.backend
-                  && !props.backends.some((backend) => backend.kind === runner && backend.available))
-                .map((runner) => ({
-                  value: runner,
-                  label: captureRunnerLabel(runner, props.backends),
-                  disabled: true,
-                  description: "Not connected",
-                })),
-              unavailableLabel: "Not connected",
+              options: captureRunnerChoices(state.backend, props.backends),
               value: state.backend,
               onChange: (backend) => {
                 if (backend === saved?.backend && backend) return;

@@ -1,3 +1,4 @@
+import { Pwf3OtlpExporter } from "../federation/pwf3-otlp-exporter";
 import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -590,7 +591,12 @@ it("counts legacy sockets without projecting them or refreshing gauges on a stal
   runtime.server = server;
   const hub = runtime.pwf3Observability;
   const gauges = vi.fn();
-  Object.assign(hub, { otlp: { setActiveConnections: gauges, recordLogEvent() {} } });
+  let sample: (() => void) | undefined;
+  Object.assign(hub, { otlp: {
+    setActiveConnections: gauges, recordLogEvent() {}, setResourceIdentity() {}, start() {},
+    setBeforeFlush(fn: () => void) { sample = fn; },
+  } });
+  hub.start();
   function accept() {
     const controller = new AbortController();
     const session = { peer: "native", signal: controller.signal, features: 256n } as Session;
@@ -599,6 +605,8 @@ it("counts legacy sockets without projecting them or refreshing gauges on a stal
   }
   const old = accept();
   const current = accept();
+  expect(gauges).not.toHaveBeenCalled();
+  sample!();
   expect(gauges).toHaveBeenCalledWith("legacy", 1);
   expect.soft(enumerate).not.toHaveBeenCalled();
   gauges.mockClear();
@@ -606,5 +614,22 @@ it("counts legacy sockets without projecting them or refreshing gauges on a stal
   expect(gauges).not.toHaveBeenCalled();
   expect(runtime.liveSessions.active.get("native")?.signal).toBe(current.signal);
   current.abort();
+  expect(gauges).not.toHaveBeenCalled();
+  sample!();
   expect(gauges).toHaveBeenCalledWith("pwf3", 0);
+});
+
+it("reports the router code on both telemetry surfaces without exporting the peer", () => {
+  const exporter = new Pwf3OtlpExporter({ endpoint: "http://127.0.0.1:4318" });
+  const hub = new Pwf3ObservabilityHub({ otlpExporter: exporter });
+  hub.recordRefusal({ peerId: "private-peer", surface: "router", reason: "instance_shutting_down" });
+  const health = buildFederationHealthStatus({
+    config: { mode: "gateway", publicUrl: "" },
+    instanceId: "private-instance",
+    peers: [],
+  });
+  expect(hub.snapshotTelemetry({ health }).resetsAndRefusals.refusalsByReason).toEqual({ instance_shutting_down: 1 });
+  const metrics = JSON.stringify(exporter.buildMetricsPayload());
+  expect(metrics).toContain("instance_shutting_down");
+  expect(metrics).not.toContain("private-peer");
 });

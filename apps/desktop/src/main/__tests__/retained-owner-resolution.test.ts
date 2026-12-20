@@ -7,6 +7,18 @@ import { CodexAppServerClient } from "../codex-app-server/desktop-client";
 import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 import { retainedOwnerFixture } from "./helpers/retained-owner-fixture";
 
+vi.mock("@pwrdrvr/codex-discovery", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@pwrdrvr/codex-discovery")>();
+  const { stubbedCodexDiscovery } = await import("./helpers/codex-discovery-stub");
+  return {
+    ...stubbedCodexDiscovery(actual),
+    // The transport resolver calls discovery internally within the package.
+    resolveCodexCommand: async () => {
+      throw new actual.CodexCliNotInstalledError();
+    },
+  };
+});
+
 vi.mock("../log", () => ({ getMainLogger: () => ({ debug() {}, info() {}, warn() {}, error() {} }) }));
 
 function native(id: string) {

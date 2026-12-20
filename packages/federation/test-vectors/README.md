@@ -9,13 +9,13 @@ swift packages/federation/test-vectors/verify-pwf3-application.swift
 
 ## Published baseline
 
-[The shared test](../../shared/src/contracts/__tests__/pwf3-compatibility.test.ts) compares all 433 static registry entries with v1.6.32 (`5d400acd05283ebeddad0c1b556abbfcfba997f3`). That tag and this integration branch's starting point have the same application registry. There are 79 domain reads, 159 dispatches, 159 lookups and 36 other entries. These counts measure wire variants. They say nothing about which operations an owner serves.
+[The shared test](../../shared/src/contracts/__tests__/pwf3-compatibility.test.ts) starts with the 433 static registry entries from v1.6.32 (`5d400acd05283ebeddad0c1b556abbfcfba997f3`). That tag and this integration branch's starting point have the same application registry. There are 79 domain reads, 159 dispatches, 159 lookups and 36 other entries. These counts measure wire variants. They say nothing about which operations an owner serves.
 
 The baseline is the JSON result of applying [fingerprints](../../shared/src/contracts/__tests__/pwf3-fingerprints.ts) to the **tag's** exported `pwf3Operations`. To reproduce it, extract the tag's `packages/shared/src` with `git archive` into an ignored scratch directory and import that registry alongside the test helper. The helper imports only types from the working registry. Tests need no Git history. Each SHA-256 digest covers the family, variant, static gates, errors, request, response and stream descriptors including field names, integer keys, optionality, tagged cases and bounds.
 
 The portable comparison removes just the listed optional suffixes without renumbering fields. A second comparison pins the full signatures of the six affected entries. Two additional digests cover the v4 history response and its nested desktop entry. For an intentional extension, inspect the affected descriptors against the tag, pin its negotiated shape separately and add a mixed-version case. Keep the historical file intact. This check detects drift during development and does not establish a wire freeze.
 
-The separate v1.6.33 line extends the thread list and collection subscription with Connect scopes and adds a dashboard subscription. Those newer operations are outside this branch. Session tests use the published offers in both directions with current implementations. They exercise negotiation and admission, without launching historical binaries.
+The [v1.6.33 Connect signatures](../../shared/src/contracts/__tests__/pwf3-connect-v1.6.33.json) come from the same procedure on v1.6.33. They extend the thread list and collection subscription with Connect scopes and add a dashboard subscription. The test overlays those three signatures on v1.6.32 and checks all 434 resulting entries. Session tests use the published offers in both directions with current implementations. They exercise negotiation and admission, without launching historical binaries.
 
 ## Executable examples
 

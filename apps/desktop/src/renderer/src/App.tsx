@@ -2170,21 +2170,23 @@ function DesktopAppShell(props: {
   });
   const queueMessageLinkRequest = useCallback((request: {
     backend: AppServerBackendKind;
+    federationTarget?: FederationTarget;
     instanceId?: FederationInstanceId;
     messageId?: string;
     threadId: string;
   }): void => {
+    const target = request.federationTarget
+      ?? (request.instanceId
+        ? { scope: "remote" as const, instanceId: request.instanceId }
+        : readRendererFederationTarget());
     setMessageLinkRequest(request.messageId
       ? {
           messageId: request.messageId,
           nonce: ++messageLinkNonceRef.current,
-          threadKey: request.instanceId
+          threadKey: target && isRemoteFederationTarget(target)
             ? federatedThreadIdentityKey({
                 backend: request.backend,
-                target: {
-                  scope: "remote",
-                  instanceId: request.instanceId,
-                },
+                target,
                 threadId: request.threadId,
               })
             : buildThreadIdentityKey(request.backend, request.threadId),
@@ -3091,6 +3093,9 @@ function DesktopAppShell(props: {
     ? navigation.selectedLaunchpad.backend === "codex"
     : Boolean(loadThreadDetail && navigation.selectedThread?.federation
       && navigation.selectedThread.codexSkillProfile);
+  const openProviderSettings = useCallback((focus?: string) => {
+    openSettingsSection("models", focus);
+  }, [openSettingsSection]);
   const openCodexSkillProfiles = useCallback(() => {
     openSettingsSection("models", "codex-skill-profiles");
   }, [openSettingsSection]);
@@ -4145,7 +4150,7 @@ function DesktopAppShell(props: {
         backendError: backendSummaries.error,
         backends: backendSummaries.backends,
         providerHost,
-        onOpenProviderSettings: (focus?: string) => openSettingsSection("models", focus),
+        onOpenProviderSettings: openProviderSettings,
         onRequestAntigravityQuota: backendSummaries.requestAntigravityQuota,
         applications,
         codexFastAllowed:
@@ -4684,6 +4689,7 @@ function DesktopAppShell(props: {
             creatingThread={navigation.creatingThread}
             pagedNavigation={navigation.pagedNavigation}
             pagesAwaitingRows={navigation.pagesAwaitingRows}
+            directoryIndexReady={navigation.directoryIndexReady}
             selectedThreadDirectoryKeys={navigation.pagedNavigation.selectedDirectoryKeys}
             directories={navigation.directories}
             error={navigation.error}
@@ -4997,7 +5003,14 @@ function DesktopAppShell(props: {
                     });
                     return;
                   }
-                  if (plan.federationTarget) {
+                  if (plan.kind === "main-window") {
+                    await desktopApi?.openThreadInMainWindow?.({
+                      backend: plan.backend,
+                      threadId: plan.threadId,
+                    });
+                    return;
+                  }
+                  if (plan.federationTarget && !windowFederationTarget) {
                     // A peer's thread joins this window's sidebar first, as a
                     // thread link or Cmd+K adds it.
                     try {

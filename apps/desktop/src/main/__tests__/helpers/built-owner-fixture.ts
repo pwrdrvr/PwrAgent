@@ -89,6 +89,28 @@ export async function buildOwnerFixture(
     await this.discoverCodexBackend(permit);`,
       ), loader: "ts",
     }));
+    if (transport === "in-process") builder.onLoad({ filter: /[\\/]app-server[\\/]desktop-app-server-service\.ts$/ }, args => {
+      let source = fs.readFileSync(args.path, "utf8");
+      source = replaceOnce(args.path, source,
+        '        if (!this.ownerNavigationActive) return;\n        if (!isCurrent()) continue;\n        if (index.coverage?.state === "checking") return;',
+        `        if (!this.ownerNavigationActive) return;
+        if ((!index.coverage || index.coverage.state === "complete") && process.env.PWRAGENT_TEST_BEFORE_UNREAD_BASELINE_PORT) {
+          const port = process.env.PWRAGENT_TEST_BEFORE_UNREAD_BASELINE_PORT;
+          delete process.env.PWRAGENT_TEST_BEFORE_UNREAD_BASELINE_PORT;
+          if (!await holdOwnerFixtureBoundary(port)) return;
+        }
+        if (!isCurrent()) continue;
+        if (index.coverage?.state === "checking") return;`);
+      source = replaceOnce(args.path, source,
+        "        await Promise.all([this.loadPrStatusRegistry(), this.threadPullRequestLookup.loadPrLookupRegistry()]);",
+        `        if ((!index.coverage || index.coverage.state === "complete") && process.env.PWRAGENT_TEST_AFTER_UNREAD_BASELINE_PORT) {
+          const port = process.env.PWRAGENT_TEST_AFTER_UNREAD_BASELINE_PORT;
+          delete process.env.PWRAGENT_TEST_AFTER_UNREAD_BASELINE_PORT;
+          await holdOwnerFixtureBoundary(port);
+        }
+        await Promise.all([this.loadPrStatusRegistry(), this.threadPullRequestLookup.loadPrLookupRegistry()]);`);
+      return { contents: `import { holdOwnerFixtureBoundary } from ${JSON.stringify(fixture)};\n` + source, loader: "ts" };
+    });
     builder.onLoad({ filter: /codex-discovery-coordinator\.ts$/ }, args => ({
       contents: replaceOnce(args.path, fs.readFileSync(args.path, "utf8"), "export class CodexDiscoveryCoordinator", "class FixtureCoordinatorBase") + `
         export class CodexDiscoveryCoordinator extends FixtureCoordinatorBase {
@@ -111,6 +133,7 @@ export async function buildOwnerFixture(
       });
       builder.onLoad({ filter: /.*/, namespace: "owner-ui-port" }, () => ({ contents: `
         export const subscribersForChannel = () => [];
+        export const onLocalAgentMembershipChange = () => () => {};
         export const createReplayClientsFromEnv = () => undefined;
         export const createOpenThreadInUi = () => async () => undefined;
         export const getDesktopNotificationService = () => new Proxy({}, { get: () => () => {} });

@@ -134,6 +134,7 @@ jobs:
               || path.startsWith(".agents/skills/");
             const isIosOnlyPath = (path) =>
               path.startsWith("apps/ios/") || path === "scripts/connect-ios.test.mjs"
+              || path === "scripts/connect-ios.property.test.mjs"
               || path === "scripts/connect-iphone.test.ts";
             // Keep in sync with the Safari bundle via the esbuild metafile test.
             const iosClientInputs = new Set([
@@ -142,6 +143,7 @@ jobs:
               "packages/federation/src/pwf3/cbor-values.ts",
               "packages/federation/src/pwf3-transport/connect-channel.ts",
               "packages/shared/src/contracts/durable-turn-requests.ts",
+              "packages/shared/src/contracts/forge-references.ts",
               "packages/shared/src/contracts/pwf3-navigation-fields.ts",
               "packages/shared/src/contracts/pwf3-registry.ts",
               "packages/shared/src/contracts/pwf3-schema.ts",
@@ -484,7 +486,7 @@ jobs:
           pnpm lint:property-budget
           pnpm lint:codex-storage
       - name: Test the iOS client and signing settings
-        run: pnpm exec vitest run --config vitest.workspace.mts scripts/connect-ios.test.mjs
+        run: pnpm exec vitest run --config vitest.workspace.mts scripts/connect-ios.test.mjs scripts/connect-ios.property.test.mjs
       - name: Bundle the standalone simulator fixture
         run: >-
           pnpm exec esbuild scripts/connect-iphone.test.ts --bundle --platform=node

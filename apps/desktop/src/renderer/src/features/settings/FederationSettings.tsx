@@ -91,6 +91,7 @@ type FederationSettingsProps = {
   snapshot: DesktopSettingsSnapshot;
   /** Section slug from the Settings nav (`FEDERATION_NAV_SECTIONS`). */
   focusSectionId?: string;
+  onEditSharing?: (id: string) => void;
   onOpenInvites?: () => void;
 };
 
@@ -2262,6 +2263,7 @@ export function FederationSettings(props: FederationSettingsProps) {
       </SettingsSection>
 
       <OutpostModelProxiesSettings
+        onEditSharing={props.onEditSharing}
         desktopApi={props.desktopApi}
         snapshot={props.snapshot}
         peers={effectiveHealth.peers}

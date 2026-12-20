@@ -542,6 +542,19 @@ export class MessagingStore {
     });
   }
 
+  async updatePendingIntentIfActive(
+    pendingIntent: MessagingPendingIntentRecord,
+    now: number,
+  ): Promise<MessagingPendingIntentRecord | undefined> {
+    const sanitized = sanitizePendingIntent(pendingIntent);
+    return await this.withData((data) => {
+      const current = data.pendingIntents[sanitized.id];
+      if (!current || current.expiresAt <= now) return undefined;
+      data.pendingIntents[sanitized.id] = sanitized;
+      return structuredClone(sanitized);
+    });
+  }
+
   async getPendingIntent(
     id: string,
     options?: { now?: number },

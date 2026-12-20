@@ -992,7 +992,7 @@ export class FederationGatewayWebSocketServer {
     return true;
   }
 
-  get activeConnectionCount(): number {
+  activeConnectionCount(): number {
     return this.connections.size;
   }
 

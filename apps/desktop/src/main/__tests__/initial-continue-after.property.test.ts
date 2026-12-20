@@ -81,6 +81,25 @@ const validConditionArb: fc.Arbitrary<InitialThreadDependencyCondition> = fc.one
 );
 
 describe("initial Continue After contract properties", () => {
+  it("takes the longest whole-character prefix of a trimmed source title within 200 UTF-16 units", () => {
+    fc.assert(fc.property(
+      fc.array(fc.constantFrom("界", "𠮷", "🐙", "e\u0301", "👩‍💻", "한"), { minLength: 8, maxLength: 18 }),
+      (characters) => {
+        const prefix = "a".repeat(190);
+        let expected = prefix;
+        for (const character of characters) {
+          if (expected.length + character.length > 200) break;
+          expected += character;
+        }
+        const resolved = resolveInitialThreadContinueAfter(
+          { conditions: [{ when: "marked_done" }], continuation: "Check the result." },
+          { backend: "codex", threadId: "parent", title: `\u3000${prefix}${characters.join("")} ` },
+        );
+        expect(resolved.conditions[0]?.title).toBe(expected);
+      },
+    ));
+  });
+
   it("every parsed and resolved InitialThreadContinueAfter passes validateDependencyCreate (differential oracle)", () => {
     fc.assert(
       fc.property(

@@ -40,6 +40,7 @@ vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime
   connectGateway: () => (state.offline ? undefined : gateway),
   localFederationDisplayName: () => state.name,
   onPeerLabelsChanged: state.labels,
+  onRemoteBackendEvent: () => () => {},
 }) }));
 vi.mock("../federation/cloudflare-security-validation", () => ({ validateCloudflareBoundary: state.boundary }));
 vi.mock("../federation/cloudflare-access-sign-in", () => ({ getCloudflareAccessSignIn: () => ({ probe: state.probe }) }));
@@ -437,6 +438,7 @@ it("requires the exact host and a validated Access assertion even during pairing
 
 it.each([false, true])("restores only explicitly approved phone keys and persists revocation (send=%s)", async send => {
   await prepare();
+  const ingress = vi.spyOn(connectBridge, "phone");
   await getManagedConnect().run({ action: "connect-gateway" });
   const phone = Pwf3IdentityKeyStore.fromPem("test", generateFederationIdentityKeyPair().privateKeyPem);
   const key = Buffer.from(phone.key).toString("base64url");
@@ -483,12 +485,16 @@ it.each([false, true])("restores only explicitly approved phone keys and persist
   const restored = await restore();
   expect(restored.status.devices).toEqual([{ key, send }]);
   const admitted = await connect("device-" + key);
-  expect(admitted).toBeDefined();
-  admitted!.session.request(1, "collection.read", 2000, tuple(Pwf3CollectionId.THREAD_LIST, tuple("lens", "summary", tuple("inventory"))), AbortSignal.timeout(3000));
+  admitted.session.request(1, "collection.read", 2000, tuple(Pwf3CollectionId.THREAD_LIST, tuple("lens", "summary", tuple("inventory"))), AbortSignal.timeout(3000));
   expect(await read.promise).toBe(2);
-  expect(admitted!.session.scopes).toBe(send ? 7n : 3n);
+  expect(ingress).toHaveBeenCalledTimes(1);
+  const [gatewaySession] = ingress.mock.calls[0];
+  expect(gatewaySession.authenticatedConnectIngress).toBe(true);
+  expect(admitted.session.authenticatedConnectIngress).toBe(false);
+  expect(admitted.session.scopes).toBe(send ? 7n : 3n);
   await restored.run({ action: "connect-revoke", key });
-  await admitted!.closed;
+  await admitted.closed;
+  expect(gatewaySession.authenticatedConnectIngress).toBe(false);
   expect(restored.status.compatibility).toBeUndefined();
   await disposeManagedConnect();
   expect((await restore()).status.devices).toEqual([]);

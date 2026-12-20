@@ -11203,12 +11203,32 @@ button.stack-display__thread,
    where the confirm button takes the pill's place under the pointer; a
    status line keeps to the left. */
 .pr-status-card__merge-row {
+  --merge-slot-h: max(24px, calc(1.2em + 9.6px));
+  font-size: 12px;
+  min-height: calc(var(--merge-slot-h) + 2px);
   display: flex;
   min-width: 0;
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
   padding: 2px 6px 0;
+}
+
+.pr-status-card__merge-row :is(.todo-split__pill, .thread-todo-card__button),
+.pr-status-card__merge-checking {
+  min-height: var(--merge-slot-h);
+}
+
+.pr-status-card__merge-checking {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: 999px;
+  color: var(--text-secondary);
+  line-height: 1.2;
+  white-space: nowrap;
 }
 
 .pr-status-card__links {
@@ -11226,6 +11246,14 @@ button.stack-display__thread,
   padding: 3px 0;
   color: var(--text-secondary);
   font-size: 12px;
+}
+
+.pr-status-card__merge-reason {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.2;
 }
 
 /* The chevron's list opens inside the card: a floating menu would take the
@@ -52056,11 +52084,12 @@ div.composer-error-row__toggle {
 /* The DataTooltipLayer portal. One instance serves every declarative
    `data-tooltip` control in the window, so it has to clear every surface
    such a control can sit in: the composer and transcript, the director voice
-   panel (135), and the full-window Settings and Automations layers (120).
-   That is the 140 layer `.pr-status-card` and `.messaging-status-tooltip` use
-   for the same reason. */
+   panel (135), the full-window Settings and Automations layers (120), and
+   the portalled popover layer (150) of the model settings panel on to-do
+   cards and Settings, whose rail and Recent rows explain themselves in
+   tooltips. At 140 those drew under the panel. */
 .viewport-tooltip.data-tooltip-layer {
-  z-index: 140;
+  z-index: 160;
 }
 
 /* A path from PathWrappingText (lib/path-wrapping-text.tsx). Each segment
@@ -66196,7 +66225,43 @@ button.composer__subthread-source-parent:hover {
 }
 
 .model-settings__panel--rail {
-  width: 512px;
+  width: 464px;
+}
+
+/* The search field heads a panel with a provider rail; its placeholder is
+   the panel's only title. */
+.model-settings__search {
+  display: flex;
+  height: 30px;
+  box-sizing: border-box;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
+  padding: 0 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-muted);
+}
+
+.model-settings__search:focus-within {
+  border-color: var(--accent-border);
+}
+
+.model-settings__search-input {
+  min-width: 0;
+  flex: 1 1 auto;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.model-settings__search-input::placeholder {
+  color: var(--text-muted);
 }
 
 /* Portalled under a card or a Settings field; placed from the trigger. */
@@ -66212,7 +66277,7 @@ button.composer__subthread-source-parent:hover {
 .model-settings__grid {
   display: grid;
   height: 320px;
-  grid-template-columns: 156px minmax(0, 1fr);
+  grid-template-columns: 132px minmax(0, 1fr);
 }
 
 .model-settings__rail {
@@ -66354,12 +66419,6 @@ button.composer__subthread-source-parent:hover {
   color: var(--danger-text);
 }
 
-.model-settings__quick {
-  margin-bottom: 4px;
-  padding-bottom: 4px;
-  border-bottom: 1px solid var(--border-subtle);
-}
-
 .model-settings__head {
   display: flex;
   align-items: baseline;
@@ -66466,11 +66525,54 @@ button.composer__subthread-source-parent:hover {
 }
 
 .model-settings__recent {
+  display: flex;
   min-height: 0;
   flex: 1 1 auto;
+  flex-direction: column;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
+}
+
+/* The Recent tab's current setting, with its effort and speed under it,
+   stays put while the rows under it scroll. */
+.model-settings__current {
+  flex: none;
+}
+
+.model-settings__current-row {
+  display: flex;
+  min-height: 30px;
+  box-sizing: border-box;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px 5px 6px;
+  border-radius: 6px;
+  background: var(--bg-row-active);
+  font-size: 13px;
+  line-height: 1.3;
+}
+
+.model-settings__current-row .model-settings__check {
+  color: var(--accent);
+}
+
+.model-settings__recent-rows {
+  min-height: 0;
+  flex: 1 1 auto;
+  margin-top: 4px;
+  padding-top: 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--border-subtle);
+  scrollbar-width: thin;
+}
+
+.model-settings__empty {
+  margin: 0;
+  padding: 12px 10px;
+  color: var(--text-muted);
+  font-size: 12.5px;
 }
 
 /* The chosen row keeps its own paint under the pointer and the focus ring. */
@@ -66602,6 +66704,20 @@ button.composer__subthread-source-parent:hover {
 
 .model-settings__disclosure-mark.is-open {
   transform: rotate(90deg);
+}
+
+/* The rail is 132px: a provider's name stays on one line and, cut short,
+   leads its tooltip. A wrapped name broke mid-word ("Unavailabl / e"). */
+.model-settings__rail .model-settings__option-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A provider that cannot run now keeps its place, dimmed; its tooltip says
+   why. Disabled rows (no model to pick) are already muted. */
+.model-settings__rail .model-settings__option.is-unavailable {
+  color: var(--text-muted);
 }
 
 .model-settings__check {
@@ -67034,6 +67150,26 @@ button.stepped-bar__tick:focus-visible {
 .model-settings__option:hover .model-settings__quick-detail,
 .model-settings__option:focus-visible .model-settings__quick-detail {
   color: var(--text-secondary);
+}
+
+/* A Recent setting whose provider cannot run now is dimmed like the
+   provider's rail row; its tooltip says why, and it can still be picked.
+   Current is dimmed the same way once such a setting is picked; its check
+   keeps the accent. The meter's lit ticks and the speed bolts are dimmed
+   too: in the open composer panel they are otherwise the accent, so the row
+   read as half available. */
+.model-settings__quick-row.is-unavailable,
+.model-settings__quick-row.is-unavailable .model-settings__pill-provider,
+.model-settings__quick-row.is-unavailable .model-settings__pill-effort,
+.model-settings__quick-row.is-unavailable .model-settings__pill-bolt,
+.model-settings__current-row.is-unavailable,
+.model-settings__current-row.is-unavailable .model-settings__pill-provider,
+.model-settings__current-row.is-unavailable .model-settings__pill-bolt {
+  color: var(--text-muted);
+}
+
+.model-settings__quick-row.is-unavailable .model-settings__meter i.is-on {
+  background: var(--text-muted);
 }
 
 .model-settings__footnote {

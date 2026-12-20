@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
 import { threadTurnError } from "@pwragent/shared/turn-error";
 import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   type AppServerThreadEntry,
   type AppServerThreadMessage,
+  type AppServerThreadMessageEntry,
+  type AppServerThreadReplay,
   type AppServerThreadSummary,
   type AppServerBackendKind,
   type LinkedDirectorySummary,
@@ -21,8 +24,10 @@ import {
   type PendingThreadWorkspaceMoveSummary,
   type PwrAgentThreadInspectionErrorCode,
   type PwrAgentThreadInspectionResponse,
+  type ReadThreadToolArgs,
   type ThreadReadEntrySummary,
   type ThreadReadMessageSummary,
+  type ThreadReadResult,
   type ThreadInspectionSummary,
 } from "@pwragent/shared/contracts/thread-tools";
 import { type ThreadSearchFilters, type ThreadSearchResult } from "@pwragent/shared/contracts/thread-search";
@@ -75,6 +80,47 @@ export const MAX_THREAD_PARENT_CHECK_DEPTH = 64;
 export const DEFAULT_THREAD_INSPECTION_READ_ENTRY_CHARS = 4_000;
 export const MAX_THREAD_INSPECTION_READ_ENTRY_CHARS = 20_000;
 
+// String.slice uses UTF-16 indices. A full code point starting one unit
+// before the cut means the cut would leave half a surrogate pair on each page.
+function splitsThreadMessageCharacter(text: string, offset: number): boolean {
+  return (text.codePointAt(offset - 1) ?? 0) > 0xffff;
+}
+
+type IssueTextCursor = (message: AppServerThreadMessage, entry?: AppServerThreadMessageEntry) => string | undefined;
+
+export function readThreadMessagePage(
+  read: ThreadReadResult,
+  replay: Pick<AppServerThreadReplay, "messages" | "entries">,
+  itemId: string,
+  { includeMessages, includeEntries, textOffset = 0 }: ReadThreadToolArgs,
+  cursorFor: IssueTextCursor,
+): PwrAgentThreadInspectionResponse {
+  // Messages and timeline entries can share an ID. Return the text once,
+  // preferring messages unless the caller requested only the timeline.
+  const messages = includeMessages === false ? [] : replay.messages.filter((item) => item.id === itemId);
+  const entries = messages.length || includeEntries === false ? [] : replay.entries.filter(
+    (item): item is AppServerThreadMessageEntry => item.type === "message" && item.id === itemId,
+  );
+  const item = messages[0] ?? entries[0];
+  if (!item) {
+    return threadInspectionFailure("not_found", "Message not found on this page. Repeat the source instanceId, before and limit.");
+  }
+  if (messages.length + entries.length > 1) {
+    return threadInspectionFailure("invalid_arguments", "The message ID is ambiguous on this page.");
+  }
+  if (textOffset > item.text.length || splitsThreadMessageCharacter(item.text, textOffset)) {
+    return threadInspectionFailure("invalid_arguments", "Use a textOffset at a character boundary within the message.");
+  }
+  const page = entries[0]
+    ? { entries: [toThreadReadEntrySummary(entries[0], read.maxCharsPerEntry, read, read.title, textOffset, cursorFor)] }
+    : { messages: [toThreadReadMessageSummary(item, read.maxCharsPerEntry, read, read.title, textOffset, cursorFor)] };
+  return { ok: true, data: { read: { ...read, ...page } } };
+}
+
+export function threadMessageSha256(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
 export function toThreadReadMessageSummary(
   message: AppServerThreadMessage,
   maxCharsPerEntry: number,
@@ -84,19 +130,35 @@ export function toThreadReadMessageSummary(
     threadId: string;
   },
   title?: string,
+  textOffset?: number,
+  cursorFor?: IssueTextCursor,
+  entry?: AppServerThreadMessageEntry,
 ): ThreadReadMessageSummary {
-  const text = truncateThreadInspectionTextWithFlag(
-    message.text,
-    maxCharsPerEntry,
-  );
-  return {
+  const metadata = {
     id: message.id,
     role: message.role,
     ...(message.origin ? { origin: message.origin } : {}),
     ...(message.createdAt !== undefined ? { createdAt: message.createdAt } : {}),
-    text: text.value,
     ...buildThreadMessageLinks(threadLinkRef, message.id, title),
-    ...(text.truncated ? { truncated: true } : {}),
+  };
+  // Existing turns only know the whitespace-normalized summary contract.
+  if (textOffset === undefined) {
+    const summary = truncateThreadInspectionTextWithFlag(message.text, maxCharsPerEntry);
+    return { ...metadata, text: summary.value, ...(summary.truncated ? { truncated: true } : {}) };
+  }
+  // A continuation must concatenate with the original prefix. Keep whitespace
+  // and signal truncation out of band instead of appending a literal ellipsis.
+  let end = Math.min(message.text.length, textOffset + maxCharsPerEntry);
+  if (splitsThreadMessageCharacter(message.text, end)) {
+    // Even a caller bypassing the schema with a one-unit limit must progress.
+    end += end === textOffset + 1 ? 1 : -1;
+  }
+  return {
+    ...metadata,
+    text: message.text.slice(textOffset, end),
+    // Only messages are exportable. Don't rescan full text on each continuation.
+    ...(!entry && textOffset === 0 ? { messageSha256: threadMessageSha256(message.text) } : {}),
+    ...(end < message.text.length ? { truncated: true, nextTextOffset: end, textCursor: cursorFor?.(message, entry) } : {}),
   };
 }
 
@@ -109,32 +171,27 @@ export function toThreadReadEntrySummary(
     threadId: string;
   },
   title?: string,
+  textOffset?: number,
+  cursorFor?: IssueTextCursor,
 ): ThreadReadEntrySummary {
   switch (entry.type) {
     case "message": {
-      const text = truncateThreadInspectionTextWithFlag(
-        entry.text,
-        maxCharsPerEntry,
-      );
       return {
         type: "message",
-        id: entry.id,
-        role: entry.role,
-        ...(entry.origin ? { origin: entry.origin } : {}),
-        text: text.value,
-        ...(entry.createdAt !== undefined ? { createdAt: entry.createdAt } : {}),
+        ...toThreadReadMessageSummary(entry, maxCharsPerEntry, threadLinkRef, title, textOffset, cursorFor, entry),
         ...(entry.phase ? { phase: entry.phase } : {}),
         ...(entry.turn ? { turn: entry.turn } : {}),
-        ...buildThreadMessageLinks(threadLinkRef, entry.id, title),
-        ...(text.truncated ? { truncated: true } : {}),
       };
     }
     case "activity": {
+      const errorMessage = typeof entry.turn?.error?.message === "string" ? entry.turn.error.message : "";
       const activityTurn = entry.turn?.error ? {
         ...entry.turn,
         error: threadTurnError(entry.turn.id, {
           ...entry.turn.error,
-          message: typeof entry.turn.error.message === "string" ? entry.turn.error.message.slice(0, maxCharsPerEntry) : "",
+          message: errorMessage.length > maxCharsPerEntry
+            ? truncateThreadInspectionText(errorMessage, maxCharsPerEntry)
+            : errorMessage,
         }, entry.turn.error.occurredAt),
       } : entry.turn;
       const summary = truncateThreadInspectionTextWithFlag(
@@ -808,8 +865,12 @@ export function truncateThreadInspectionTextWithFlag(
   if (normalized.length <= maxLength) {
     return { value: normalized, truncated: false };
   }
+  let end = Math.max(0, maxLength - 3);
+  if (splitsThreadMessageCharacter(normalized, end)) {
+    end--;
+  }
   return {
-    value: `${normalized.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`,
+    value: `${normalized.slice(0, end).trimEnd()}...`,
     truncated: true,
   };
 }

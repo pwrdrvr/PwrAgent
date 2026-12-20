@@ -16,27 +16,32 @@ import type {
   AppServerReviewTarget,
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { ModelSettingsRecent } from "@pwragent/shared/contracts/agent";
+import type { ModelSettingsRecent, StartReviewRequest } from "@pwragent/shared/contracts/agent";
 import type {
   NavigationDirectorySummary,
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import { findModelOption } from "@pwragent/shared/model-context-variant";
-import type { MessagingBindingRecord, MessagingInboundCallbackEvent, MessagingInboundEvent, MessagingInboundTextEvent, MessagingJsonValue, MessagingPendingIntentRecord, MessagingReviewIntent, MessagingSurfaceAction, MessagingSurfaceRef } from "@pwragent/messaging-interface";
+import type { MessagingBindingRecord, MessagingInboundCallbackEvent, MessagingInboundEvent, MessagingInboundTextEvent, MessagingJsonValue, MessagingPendingIntentRecord, MessagingReviewIntent, MessagingReviewStartNotification, MessagingSurfaceAction, MessagingSurfaceRef } from "@pwragent/messaging-interface";
 import { applyActionCapabilityLimits } from "@pwragent/messaging-interface";
+import { PerKeyAsyncLock } from "../../util/per-key-async-lock.js";
+import { isSameMessagingSurface } from "./messaging-callback-helpers.js";
 import { buildConfirmationIntent, buildErrorIntent, buildReviewStartConfirmationIntent, messagingReviewStartTarget } from "./messaging-renderer.js";
 import { isMessagingThreadContext, type MessagingNavigationContext } from "./messaging-thread-state.js";
 import { resolveExecutionModeForThread, turnSettingsForThread } from "./messaging-inbound-helpers";
 import type { MessagingReviewContext, MessagingReviewSubmission } from "./messaging-review-context";
 
 export class MessagingReviewWorkflow {
+  private readonly pickerLock = new PerKeyAsyncLock();
+  private readonly submittingPickers = new Set<string>();
+
   constructor(private readonly context: MessagingReviewContext) {}
 
   async presentReviewPicker(
     binding: MessagingBindingRecord,
     event: MessagingInboundEvent,
-    options?: { pullRequest?: string },
-  ): Promise<void> {
+    options?: { pullRequest?: string; todoId?: string; targetSurface?: MessagingSurfaceRef },
+  ): Promise<MessagingPendingIntentRecord | undefined> {
     // findPreferredReviewWorkspaceCwd and buildReviewBranchOptions below read
     // thread.gitWorkingState to choose a workspace and infer a base branch, so
     // this picker cannot race the background refresh.
@@ -89,6 +94,8 @@ export class MessagingReviewWorkflow {
       navigation,
       phase: "summary",
       target,
+      todoId: options?.todoId,
+      targetSurface: options?.targetSurface,
       reviewerBackends: await this.listReviewerBackends(federationTargetForBinding(binding)),
       ...(selectedWorkspace
         ? {
@@ -98,11 +105,18 @@ export class MessagingReviewWorkflow {
         : {}),
     });
     const pending = await this.context.host().storePendingIntent(intent, binding, event);
-    const result = await this.context.host().deliver(intent, binding, event);
-    await this.context.store.upsertPendingIntent({
+    const result = await this.context.host().deliver(intent, binding, event).catch(async (error: unknown) => {
+      if (options?.todoId) await this.context.store.deletePendingIntent(pending.id);
+      throw error;
+    });
+    if (options?.todoId && (result.outcome === "failed" || result.outcome === "discarded")) {
+      await this.context.store.deletePendingIntent(pending.id);
+      return undefined;
+    }
+    return await this.context.store.updatePendingIntentIfActive({
       ...pending,
       surface: result.surface ?? pending.surface,
-    });
+    }, this.context.now());
   }
 
   buildReviewIntent(params: {
@@ -122,6 +136,7 @@ export class MessagingReviewWorkflow {
     id?: string;
     createdAt?: number;
     targetSurface?: MessagingSurfaceRef;
+    todoId?: string;
   }): MessagingReviewIntent {
     const thread = findThreadForBinding(params.navigation, params.binding);
     const linkedWorkspaces = (thread?.linkedDirectories ?? []).flatMap((directory) => {
@@ -740,6 +755,7 @@ export class MessagingReviewWorkflow {
         backend: params.binding.backend,
         threadId: params.binding.threadId,
         phase: params.phase,
+        ...(params.todoId ? { todoId: params.todoId } : {}),
         ...(runMode ? { runMode } : {}),
         ...(afterReview ? { afterReview } : {}),
         ...(claudeCodeReview ? { codeReviewLevel } : {}),
@@ -770,6 +786,16 @@ export class MessagingReviewWorkflow {
   }
 
   async handleReviewTextAnswer(
+    pendingIntent: MessagingPendingIntentRecord,
+    event: MessagingInboundTextEvent,
+  ): Promise<boolean> {
+    return await this.pickerLock.run(pendingIntent.id, async () => {
+      const current = await this.context.store.getPendingIntent(pendingIntent.id, { now: this.context.now() });
+      return current ? this.handleCurrentReviewTextAnswer(current, event) : false;
+    });
+  }
+
+  private async handleCurrentReviewTextAnswer(
     pendingIntent: MessagingPendingIntentRecord,
     event: MessagingInboundTextEvent,
   ): Promise<boolean> {
@@ -814,6 +840,26 @@ export class MessagingReviewWorkflow {
   }
 
   async handleReviewAction(
+    pendingIntent: MessagingPendingIntentRecord,
+    event: MessagingInboundCallbackEvent,
+    action: MessagingSurfaceAction,
+  ): Promise<void> {
+    if (this.submittingPickers.has(pendingIntent.id)) return;
+    const submits = action.id === "review:summary:start";
+    if (submits) this.submittingPickers.add(pendingIntent.id);
+    try {
+      await this.pickerLock.run(pendingIntent.id, async () => {
+        const current = await this.context.store.getPendingIntent(pendingIntent.id, { now: this.context.now() });
+        if (current?.intent.kind !== "review") return;
+        const currentAction = current.intent.actions.find((candidate) => candidate.id === action.id);
+        if (currentAction) await this.handleCurrentReviewAction(current, event, currentAction);
+      });
+    } finally {
+      if (submits) this.submittingPickers.delete(pendingIntent.id);
+    }
+  }
+
+  private async handleCurrentReviewAction(
     pendingIntent: MessagingPendingIntentRecord,
     event: MessagingInboundCallbackEvent,
     action: MessagingSurfaceAction,
@@ -1209,13 +1255,14 @@ export class MessagingReviewWorkflow {
       id: pendingIntent.intent.id,
       createdAt: pendingIntent.intent.createdAt,
       targetSurface,
+      todoId: pendingIntent.intent.review.todoId,
     });
     const result = await this.context.host().deliver(intent, binding, event);
-    await this.context.store.upsertPendingIntent({
+    await this.context.store.updatePendingIntentIfActive({
       ...pendingIntent,
       intent,
       surface: result.surface ?? pendingIntent.surface,
-    });
+    }, this.context.now());
   }
 
   async cancelReviewPendingIntent(
@@ -1226,14 +1273,21 @@ export class MessagingReviewWorkflow {
       ? await this.context.store.getBinding(pendingIntent.bindingId)
       : undefined;
     await this.context.store.deletePendingIntent(pendingIntent.id);
+    const surface = pendingIntent.surface ?? event.sourceSurface ?? event.interaction;
+    let restoreFailed = false;
+    if (binding && !binding.revokedAt && pendingIntent.intent.kind === "review" && pendingIntent.intent.review.todoId) {
+      const restore = await this.context.host().finishTodoReviewSetup(binding, event, pendingIntent.id);
+      restoreFailed = restore === "unavailable";
+      if (!restoreFailed && isSameMessagingSurface(surface, binding.todoSurface ?? binding.pinnedTodoSurface)) return;
+    }
     await this.context.host().deliver(
       buildConfirmationIntent({
         id: this.context.host().newIntentId("review-cancelled"),
         capabilityProfile: this.context.capabilityProfile,
         createdAt: this.context.now(),
         title: "Review cancelled",
-        body: "No review was started.",
-        targetSurface: pendingIntent.surface ?? event.interaction,
+        body: restoreFailed ? "No review was started. Use /todos to reopen the navigator." : "No review was started.",
+        targetSurface: surface,
         delivery: {
           mode: "update",
           replaceMarkup: true,
@@ -1308,6 +1362,7 @@ export class MessagingReviewWorkflow {
         : {}),
       targetSurface: pendingIntent.surface,
       pendingIntentId: pendingIntent.id,
+      todoId: pendingIntent.intent.review.todoId,
     });
   }
 
@@ -1407,7 +1462,7 @@ export class MessagingReviewWorkflow {
               source: "thread_default" as const,
             }),
       };
-      const result = await submitReview({
+      const request: StartReviewRequest = {
         backend: params.binding.backend,
         threadId: params.binding.threadId,
         ...(federationTarget ? { federationTarget } : {}),
@@ -1441,34 +1496,11 @@ export class MessagingReviewWorkflow {
                 ? { fastMode: settings.fastMode }
                 : {}),
             }),
-      });
-      if (params.pendingIntentId) {
-        await this.context.store.deletePendingIntent(params.pendingIntentId);
-      }
-      await this.context.host().deliver(
-        buildReviewStartConfirmationIntent({
-          id: this.context.host().newIntentId("review-submitted"),
-          capabilityProfile: this.context.capabilityProfile,
-          createdAt: this.context.now(),
-          notification: {
-            status: result.status,
-            target: messagingReviewStartTarget(target),
-            reviewer,
-          },
-          ...(params.targetSurface
-            ? {
-                targetSurface: params.targetSurface,
-                delivery: {
-                  mode: "update" as const,
-                  replaceMarkup: true,
-                  fallback: "present_new" as const,
-                },
-              }
-            : {}),
-        }),
-        params.binding,
-        params.event,
-      );
+      };
+      const status = params.todoId
+        ? await this.context.host().admitTodoReview(params.binding, params.todoId, request)
+        : (await submitReview(request)).status;
+      await this.presentReviewAdmission(params, status, target, reviewer);
     } catch (error) {
       this.context.logger.warn?.("messaging review submission failed", {
         backend: params.binding.backend,
@@ -1486,6 +1518,50 @@ export class MessagingReviewWorkflow {
         params.binding,
         params.event,
       );
+    }
+  }
+
+  private async presentReviewAdmission(
+    params: MessagingReviewSubmission,
+    status: "started" | "scheduled",
+    target: AppServerReviewTarget,
+    reviewer: MessagingReviewStartNotification["reviewer"],
+  ): Promise<void> {
+    try {
+      if (params.pendingIntentId) await this.context.store.deletePendingIntent(params.pendingIntentId);
+      if (params.todoId && params.pendingIntentId) {
+        await this.context.host().finishTodoReviewSetup(params.binding, params.event, params.pendingIntentId);
+      }
+      await this.context.host().deliver(
+        buildReviewStartConfirmationIntent({
+          id: this.context.host().newIntentId("review-submitted"),
+          capabilityProfile: this.context.capabilityProfile,
+          createdAt: this.context.now(),
+          notification: {
+            status,
+            target: messagingReviewStartTarget(target),
+            reviewer,
+          },
+          ...(params.targetSurface && (!params.todoId || !isSameMessagingSurface(params.targetSurface, params.binding.todoSurface ?? params.binding.pinnedTodoSurface))
+            ? {
+                targetSurface: params.targetSurface,
+                delivery: {
+                  mode: "update" as const,
+                  replaceMarkup: true,
+                  fallback: "present_new" as const,
+                },
+              }
+            : {}),
+        }),
+        params.binding,
+        params.event,
+      );
+    } catch (error) {
+      this.context.logger.warn?.("messaging review admission presentation failed", {
+        backend: params.binding.backend,
+        threadId: params.binding.threadId,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 

@@ -4,10 +4,13 @@ import { desktopEntry } from "../pwf3-history-entry";
 import { serializeSchema } from "../pwf3-schema";
 import { historyWindow, pwf3Operations } from "../pwf3-registry";
 import { fingerprints } from "./pwf3-fingerprints";
-import published from "./pwf3-v1.6.32.json";
+import base from "./pwf3-v1.6.32.json";
+import connect from "./pwf3-connect-v1.6.33.json";
 import extensions from "./pwf3-extensions.json";
 
-it("preserves the published v1.6.32 registry after removing only negotiated optional suffixes", () => {
+it("preserves v1.6.32 with the three published v1.6.33 Connect changes after removing negotiated suffixes", () => {
+  expect(Object.keys(connect)).toEqual(["collection.read/1", "events.subscribe/collection", "events.subscribe/dashboard"]);
+  const published = { ...base, ...connect };
   expect(pwf3Operations).toHaveLength(Object.keys(published).length);
   expect(fingerprints(pwf3Operations, true)).toEqual(published);
   expect(fingerprints(pwf3Operations)).toEqual({ ...published, ...extensions });

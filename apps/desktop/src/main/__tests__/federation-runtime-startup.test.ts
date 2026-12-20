@@ -264,6 +264,51 @@ describe("DesktopFederationRuntime startup lease fence", () => {
     expect(runtime.server).toBeDefined();
   });
 
+  it("starts the local Outpost proxy while the Dual host's upstream gateway is still dialing", async () => {
+    const config = { ...fakeSettings, mode: "dual", gatewayEndpoints: ["wss://upstream.example.test"] } as const;
+    mocks.readFederationConfig.mockReturnValue(config);
+    mocks.getNoiseKeyPair.mockResolvedValue(NOISE_KEY);
+    mocks.getIdentityKeyPair.mockResolvedValue(IDENTITY_KEY);
+    mocks.gatewayServerStart.mockResolvedValue({ url: "ws://127.0.0.1:4321" });
+    const runtime = new DesktopFederationRuntime();
+    const harness = runtime as unknown as StartupHarness & {
+      connectToGateway(): Promise<void>;
+      outpostModelProxyManager: OutpostModelProxyManager;
+    };
+    const dialing = Promise.withResolvers<void>();
+    const dialStarted = Promise.withResolvers<void>();
+    vi.spyOn(harness, "connectToGateway").mockImplementation(() => {
+      dialStarted.resolve();
+      return dialing.promise;
+    });
+    harness.outpostModelProxyManager = new OutpostModelProxyManager({
+      readConfigs: () => expandOutpostProxyGrants([{
+        id: "shared", name: "Shared", authorizedPeerId: "docker",
+        upstreamUrl: "https://model-provider.example.test/v1",
+      }], []),
+      authorizePeer: () => ({ authorized: true, connected: true }),
+      readFederationGate: () => ({ allowed: true }),
+      readPlaceholder: async () => ({ value: "ph_fixture_shared_12345" }),
+      resolveApiKey: async () => ({ status: "ok", keyId: "fixture", value: "fixture-key" }),
+      createListener: () => ({
+        boundPort: 8787, start: async () => ({ boundPort: 8787 }), updateRoutes: () => {}, stop: async () => {},
+      }),
+    });
+
+    const starting = harness.startAfterLeaseAcquired("dual", config);
+    try {
+      await dialStarted.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(runtime.readOutpostModelProxies().proxies).toMatchObject([
+        { id: "shared", authorizedPeerId: "docker", state: "listening" },
+      ]);
+    } finally {
+      dialing.resolve();
+      await starting;
+      await runtime.stop();
+    }
+  });
+
   it("creates no listener when the lease is lost during key material reads", async () => {
     const noise = deferred<typeof NOISE_KEY>();
     mocks.getNoiseKeyPair.mockReturnValue(noise.promise);

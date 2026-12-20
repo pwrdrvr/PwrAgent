@@ -191,6 +191,7 @@ export function OutpostModelProxiesSettings(props: {
   peers: readonly FederationPeerSummary[];
   gatewayId?: string;
   memberRole?: FederationPeerRole;
+  onEditSharing?: (id: string) => void;
   initialRuntime?: OutpostModelProxyRuntimeSnapshot;
   saving: boolean;
   onWriteConfig: (patch: DesktopSettingsConfigPatch) => Promise<boolean>;
@@ -1048,7 +1049,11 @@ export function OutpostModelProxiesSettings(props: {
             <SettingsPathRow
               title={entry.name}
               meta={entry.codexProviderId ? entry.id : `${entry.id} · ${listenAddress}`}
-              path={entry.codexProviderId ? `Codex · ${entry.codexProviderId}` : entry.upstreamUrl}
+              path={entry.codexProviderId ? `Model provider · ${entry.codexProviderId}` : entry.upstreamUrl}
+              extraAction={entry.codexProviderId && props.onEditSharing ? (
+                <button type="button" className="button button--secondary" disabled={disabled || Boolean(draft)}
+                  onClick={() => props.onEditSharing?.(entry.codexProviderId!)}>Edit sharing</button>
+              ) : undefined}
               chips={proxyChips(entry, status)}
               selected={false}
               useLabel="Edit"

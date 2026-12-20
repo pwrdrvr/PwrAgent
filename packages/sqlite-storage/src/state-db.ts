@@ -22,6 +22,7 @@ import { FACTORY_WORK_ITEM_DAG_SCHEMA } from "./factory-work-item-dag-store";
 import { removeUsageActivityIndex } from "./usage-activity-index";
 import { hasSubthreadGroupIndexes, SUBTHREAD_GROUP_INDEXES } from "./subthread-group-sqlite";
 import { ensureSettledTrayDescendantsBackfilled } from "./settled-tray-backfill";
+import { ensureNavigationUnreadSchema } from "./navigation-unread-schema";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -2438,6 +2439,7 @@ export class StateDb {
         }).immediate();
       }
       ensureThreadUsageIndexCleanupV90(db);
+      if (tableExists(db, "meta")) ensureNavigationUnreadSchema(db);
       db.exec(TURN_ROUTING_SCHEMA);
       db.exec(OWNER_JOB_SCHEMA);
       // Converge a profile whose v79 or v80 came from another branch. On a
@@ -2504,17 +2506,8 @@ export class StateDb {
       applySchema();
     }
 
-    // Dev-only write accounting, attached only after schema setup so the
-    // report ranks steady-state writes. Creating a database still commits
-    // once, and an upgrade once per version, which on a suite that opens a
-    // temp db per test would otherwise skew the signal toward whichever file
-    // opened the most databases. Off unless
-    // PWRAGENT_DEV_SQLITE_WRITE_METRICS is set, and
-    // `rejectDevOnlyEnvVarsInProduction` clears that variable on packaged
-    // builds before anything reads it, so a shipped app never patches its db.
-    if (isSqliteWriteMetricsEnabled()) {
-      attachSqliteWriteMetrics({ db, dbPath });
-    }
+    // Runtime telemetry can be enabled after open. WAL sampling stays dev-only.
+    attachSqliteWriteMetrics({ db, dbPath, budgets: isSqliteWriteMetricsEnabled() });
     return new StateDb(db);
   }
 

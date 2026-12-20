@@ -194,7 +194,7 @@ it("serves the model and effort from an accepted peer launch to the next compose
   expect(await viewerStore.getLaunchpadDefaults()).toEqual(viewerDefaults);
   expectSqliteWriteBudget({
     scenario: "federated-launchpad-model-defaults",
-    note: "One peer launch with an explicit model choice, including the ordinary thread creation writes.",
+    note: "One peer launch with an explicit model choice, including ordinary thread creation and one pre-baseline creation record.",
     writes,
   });
 

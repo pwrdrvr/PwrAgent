@@ -177,6 +177,7 @@ import {
   EMBEDDINGS_FOCUS,
   modelServicesByKind,
   PROVIDER_KINDS,
+  THIRD_PARTY_MODELS,
   type ModelServiceEntry,
   type ProviderKindEntry,
 } from "./provider-kinds";
@@ -915,9 +916,53 @@ export function ModelsSettings(props: {
     );
   }
 
+  const refreshProviderCatalogs = props.desktopApi?.refreshCodexModelProviderCatalogs
+    ? async (providerIds?: string[]) => {
+        await props.desktopApi?.refreshCodexModelProviderCatalogs?.(
+          providerIds?.length ? { providerIds } : undefined,
+        );
+        if (!await refreshCatalog(false)) {
+          throw new Error("The model list was read, but this window could not load it. Reopen Settings to see it.");
+        }
+      }
+    : undefined;
+  const providerProps = {
+    backends,
+    desktopApi: props.desktopApi,
+    snapshot: props.snapshot,
+    providers: codex.providers ?? [],
+    saving: props.saving,
+    onApplySnapshot: applySnapshot,
+    onRefresh: props.onRefresh,
+    onRefreshCatalogs: refreshProviderCatalogs
+      ? (providerId: string) => refreshProviderCatalogs([providerId])
+      : undefined,
+    onManageApiKeys: props.onFocusChange ? () => props.onFocusChange?.(API_KEYS_FOCUS) : undefined,
+  };
+
+  if (props.focus === "model-providers" || props.focus?.startsWith("model-providers/")) {
+    return (
+      <SettingsSectionStack paneId="models-providers" aria-label="Model providers settings">
+        {props.onSaveCodexModelProviders ? (
+          <ModelProvidersSettings
+            harness="all"
+            initialAction={props.focus.slice("model-providers/".length)}
+            codexHomesKey={[
+              codex.profiles.effectiveCodexHome,
+              ...codex.profiles.profiles.map((profile) => profile.codexHome),
+            ].join("\n")}
+            {...providerProps}
+            onSave={props.onSaveCodexModelProviders}
+          />
+        ) : null}
+      </SettingsSectionStack>
+    );
+  }
+
   if (props.focus === API_KEYS_FOCUS) {
     return (
       <ApiKeysScreen
+        onAddProvider={(id) => props.onFocusChange?.("model-providers/key/" + id)}
         snapshot={props.snapshot}
         backends={backends}
         desktopApi={props.desktopApi}
@@ -1219,27 +1264,12 @@ export function ModelsSettings(props: {
         {props.onSaveCodexModelProviders ? (
           <ModelProvidersSettings
             harness="codex"
+            onAllProviders={() => props.onFocusChange?.("model-providers")}
             codexHomesKey={[
               codex.profiles.effectiveCodexHome,
               ...codex.profiles.profiles.map((profile) => profile.codexHome),
             ].join("\n")}
-            backends={backends}
-            desktopApi={props.desktopApi}
-            snapshot={props.snapshot}
-            providers={props.snapshot.models.codex.providers ?? []}
-            saving={props.saving}
-            onApplySnapshot={applySnapshot}
-            onRefresh={props.onRefresh}
-            onRefreshCatalogs={props.desktopApi?.refreshCodexModelProviderCatalogs
-              ? async (providerId: string) => {
-                  await props.desktopApi?.refreshCodexModelProviderCatalogs?.({ providerIds: [providerId] });
-                  // The form shows the new list from these summaries, so a
-                  // failed re-list is a failed Refresh.
-                  if (!await refreshCatalog(false)) {
-                    throw new Error("The model list was read, but this window could not load it. Reopen Settings to see it.");
-                  }
-                }
-              : undefined}
+            {...providerProps}
             onSave={props.onSaveCodexModelProviders}
           />
         ) : null}
@@ -1284,16 +1314,6 @@ export function ModelsSettings(props: {
         props.onFocusChange?.(API_KEYS_FOCUS);
       }
     };
-    const refreshOpenCodeProviderCatalogs = props.desktopApi?.refreshCodexModelProviderCatalogs
-      ? async (providerIds?: string[]) => {
-          await props.desktopApi?.refreshCodexModelProviderCatalogs?.(
-            providerIds?.length ? { providerIds } : undefined,
-          );
-          if (!await refreshCatalog(false)) {
-            throw new Error("The model list was read, but this window could not load it. Reopen Settings to see it.");
-          }
-        }
-      : undefined;
     return (
       <SettingsSectionStack
         paneId={`models-${props.focus}`}
@@ -1324,12 +1344,12 @@ export function ModelsSettings(props: {
           onReplaceOpenCodeKey={isOpenCodeFocus
             ? (provider) => openReplaceKeyForId(provider.apiKeyId)
             : undefined}
-          onRefreshOpenCodeProviders={isOpenCodeFocus && refreshOpenCodeProviderCatalogs
+          onRefreshOpenCodeProviders={isOpenCodeFocus && refreshProviderCatalogs
             ? async () => {
                 const ids = (openCodeProviders ?? [])
                   .filter((provider) => provider.source === "provider")
                   .map((provider) => provider.id);
-                await refreshOpenCodeProviderCatalogs(ids.length > 0 ? ids : undefined);
+                await refreshProviderCatalogs(ids.length > 0 ? ids : undefined);
               }
             : undefined}
           onSaveProviderAutomationPolicies={props.onSaveProviderAutomationPolicies}
@@ -1347,23 +1367,10 @@ export function ModelsSettings(props: {
           {isOpenCodeFocus && props.onSaveCodexModelProviders ? (
             <ModelProvidersSettings
               harness="opencode"
+              onAllProviders={() => props.onFocusChange?.("model-providers")}
               anchorId={OPENCODE_MODEL_PROVIDERS_SECTION_ID}
               openNewDraftSignal={openCodeNewDraftSignal}
-              backends={backends}
-              desktopApi={props.desktopApi}
-              snapshot={props.snapshot}
-              providers={props.snapshot.models.codex.providers ?? []}
-              saving={props.saving}
-              onApplySnapshot={applySnapshot}
-              onRefresh={props.onRefresh}
-              onRefreshCatalogs={refreshOpenCodeProviderCatalogs
-                ? async (providerId: string) => {
-                    await refreshOpenCodeProviderCatalogs([providerId]);
-                  }
-                : undefined}
-              onManageApiKeys={props.onFocusChange
-                ? () => props.onFocusChange?.(API_KEYS_FOCUS)
-                : undefined}
+              {...providerProps}
               onReplaceVaultKey={(apiKeyId) => openReplaceKeyForId(apiKeyId)}
               onSave={props.onSaveCodexModelProviders}
             />
@@ -1467,6 +1474,13 @@ export function ModelsSettings(props: {
           }
         />
         <div className="settings-index" aria-label="Provider index">
+          <ProviderKindGroup kind={THIRD_PARTY_MODELS}>
+            <SettingsIndexRow
+              name={THIRD_PARTY_MODELS.name}
+              chip={String(providerProps.providers.length)}
+              onOpen={() => props.onFocusChange?.(THIRD_PARTY_MODELS.focus)}
+            />
+          </ProviderKindGroup>
           <ProviderKindGroup kind={PROVIDER_KINDS[0]}>
             {(() => {
               const codexProviders = [...codexModelProviderLabels(backends).values()];
@@ -1631,7 +1645,7 @@ export function ModelsSettings(props: {
  *  share, which also names them as a group for a screen reader. The nav's
  *  AI Providers sublist uses the same headings in the same order. */
 function ProviderKindGroup(props: {
-  kind: ProviderKindEntry;
+  kind: Pick<ProviderKindEntry, "label" | "description">;
   children: ReactNode;
 }) {
   const headingId = useId();

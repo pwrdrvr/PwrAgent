@@ -2918,6 +2918,7 @@ export class DesktopBackendRegistry {
       redescribeCachedCodexRuntime: (...args: Parameters<typeof this.redescribeCachedCodexRuntime>) => this.redescribeCachedCodexRuntime(...args),
       refreshCodexProviderCatalogs: (...args: Parameters<typeof this.refreshCodexProviderCatalogs>) => this.refreshCodexProviderCatalogs(...args),
       retryCodexProviderCatalogs: () => this.retryCodexProviderCatalogs(),
+      observeProviderCatalogs: () => this.observeProviderCatalogs(),
       applyCodexModelProviderConfigChange: () => this.applyCodexModelProviderConfigChange(),
       registerAcpMcpConnections: (...args: Parameters<ThreadMcpConnections["registerAcpMcpConnections"]>) => this.threadMcpConnections.registerAcpMcpConnections(...args),
       get registrySessionId() { return current().registrySessionId; },
@@ -2953,6 +2954,7 @@ export class DesktopBackendRegistry {
       get resolveSpendAlertPolicyFn() { return current().resolveSpendAlertPolicyFn; },
       get resolveTaskMonitorModelsFn() { return current().resolveTaskMonitorModelsFn; },
       resolveThread: (...args: Parameters<typeof this.resolveThread>) => this.resolveThread(...args),
+      resolveThreadWorkspaceCwd: (...args: Parameters<typeof this.resolveThreadWorkspaceCwd>) => this.resolveThreadWorkspaceCwd(...args),
       resolveThreadEnvironmentCwd: (...args: Parameters<typeof this.resolveThreadEnvironmentCwd>) => this.resolveThreadEnvironmentCwd(...args),
       resolveThreadMcpRootDirectories: (...args: Parameters<ThreadMcpConnections["resolveThreadMcpRootDirectories"]>) => this.threadMcpConnections.resolveThreadMcpRootDirectories(...args),
       get resolveTokenMiserDefaultEnabledFn() { return current().resolveTokenMiserDefaultEnabledFn; },
@@ -7149,6 +7151,10 @@ export class DesktopBackendRegistry {
     return this.startupProviderRefreshStatus;
   }
 
+  initializeNavigationUnreadBaseline(threads: readonly NavigationThreadSummary[]): void {
+    this.overlayStore.initializeNavigationUnreadBaseline?.(threads);
+  }
+
   private async publishRefreshedProviderThreadsToCache(
     refreshes: readonly StartupProviderThreadRefresh[],
     observationSequence = this.reserveThreadInfoObservation(),
@@ -8174,13 +8180,21 @@ export class DesktopBackendRegistry {
       throw new Error(`ACP session not found: ${request.threadId}`);
     }
 
-    const providerReplay = await this.acpBackend.readReplay(backend, request.threadId);
+    const includeTurns = request.includeTurns !== false;
+    const allowProviderWake = request.allowProviderWake !== false && includeTurns;
+    const providerReplay = await this.acpBackend.readReplay(
+      backend,
+      request.threadId,
+      { allowProviderWake, includeTurns },
+    );
     const replay = pageNormalizedReplay(providerReplay, { ...request, backend });
-    const lastError = latestReplayError(request.includeTurns === false ? providerReplay : replay);
     const overlay = await this.overlayStore.getThreadOverlayState({
       backend,
       threadId: request.threadId,
     });
+    const recordedFailure = latestRecordedFailure(overlay?.turnFailureLog);
+    const lastError = latestReplayError(request.includeTurns === false ? providerReplay : replay)
+      ?? (recordedFailure && !request.before ? recordedTurnError(recordedFailure) : undefined);
     // A managed review runs in a hidden child session, so its transcript
     // entries and its usage line live in this thread's overlay rather than in
     // the provider's rollout. Splice them back in on the same terms as the
@@ -12269,6 +12283,7 @@ export class DesktopBackendRegistry {
         () => stackWorktree ? stackWorktree.admit(submit) : submit(),
       ),
       rejection: (error) => userActionableMcpConnectionConfigError(error, mcpConnectionRegistrations),
+      recordAcceptance: (identity) => this.overlayStore.recordNavigationStartupCreation?.(identity),
       bindPdf: ({ threadId }) => { pdfMcpRegistration?.bindThread(threadId); },
       rememberPending: async ({ threadId }) => {
         const pendingThreadKey = buildThreadIdentityKey(backend, threadId);
@@ -12834,7 +12849,10 @@ export class DesktopBackendRegistry {
         throw error;
       }
     }
-    if (backend === "claude" || isAcpBackendId(backend)) await pending?.land(result.threadId, codexEnvironmentStartupFailure);
+    if (backend === "claude" || isAcpBackendId(backend)) {
+      this.recordForkStartupCreation(backend, result.threadId);
+      await pending?.land(result.threadId, codexEnvironmentStartupFailure);
+    }
     const pendingThreadKey = buildThreadIdentityKey(backend, result.threadId);
     this.pendingCreationPlacement.add(pendingThreadKey);
     let gitBranch: string | undefined;
@@ -13031,8 +13049,6 @@ export class DesktopBackendRegistry {
     pending?: PendingThreadStartReporter,
     failure?: CodexEnvironmentStartupFailure,
   ): Promise<{ threadId: string }> {
-    if (!pending) return await client.forkThread!(request);
-
     let activeForks = this.reportedCodexForks.get(client);
     if (!activeForks) {
       activeForks = new Set();
@@ -13042,12 +13058,24 @@ export class DesktopBackendRegistry {
     activeForks.add(announced.promise);
     try {
       const result = await client.forkThread!(request);
-      await pending.land(result.threadId, failure);
+      // Provider inventory can include the fork once this barrier releases.
+      this.recordForkStartupCreation("codex", result.threadId);
+      await pending?.land(result.threadId, failure);
       return result;
     } finally {
       activeForks.delete(announced.promise);
       if (activeForks.size === 0) this.reportedCodexForks.delete(client);
       announced.resolve();
+    }
+  }
+
+  private recordForkStartupCreation(backend: AppServerBackendKind, threadId: string): void {
+    try {
+      this.overlayStore.recordNavigationStartupCreation?.({ backend, threadId });
+    } catch (error) {
+      backendRegistryLog.warn("failed to record accepted fork for startup unread", {
+        backend, threadId, error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
@@ -22859,7 +22887,7 @@ export class DesktopBackendRegistry {
    */
   private codexModelProviderCatalogStates(): Pick<BackendSummary, "codexModelProviders"> {
     const states = this.codexModelProviderCatalog?.catalogStates() ?? [];
-    this.codexProviderCatalogRetry.observe(states);
+    this.observeProviderCatalogs(states);
     return states.length ? { codexModelProviders: states } : {};
   }
 
@@ -22913,7 +22941,7 @@ export class DesktopBackendRegistry {
     this.rememberDiscoveredCodexModels(result.models);
     // A refresh from Settings that finds a provider down arms the automatic
     // retry. The retry's own refresh is ignored here; it observes on return.
-    this.codexProviderCatalogRetry.observe(states);
+    this.observeProviderCatalogs(states);
     if (!this.codexBackendSummary) return { states, published: false };
     const { codexModelProviders: previousStates, ...summary } = this.codexBackendSummary;
     const launchpadOptions = this.buildCodexLaunchpadOptions(result.models);
@@ -22929,6 +22957,49 @@ export class DesktopBackendRegistry {
     return { states, published: true };
   }
 
+  private openCodeOnlyProviders(): CodexModelProviderSettings[] {
+    return this.resolveCodexModelProvidersFn().filter((provider) =>
+      providerRunsOnHarness(provider, "opencode") && !providerRunsOnHarness(provider, "codex"),
+    );
+  }
+
+  // Both harnesses share the same backoff timer. A successful Codex read
+  // must not cancel another provider's outstanding OpenCode retry.
+  private observeProviderCatalogs(codex = this.codexModelProviderCatalog?.catalogStates() ?? []): void {
+    const openCode = this.codexModelProviderCatalog?.catalogStatesForProviders(this.openCodeOnlyProviders()) ?? [];
+    this.codexProviderCatalogRetry.observe([...codex, ...openCode]);
+  }
+
+  private async retryCodexProviderCatalogs(): Promise<readonly CodexModelProviderCatalogState[]> {
+    const catalog = this.codexModelProviderCatalog;
+    if (this.closed || !catalog) return [];
+    const revision = this.codexModelProviderRevision;
+    const providers = this.openCodeOnlyProviders();
+    const before = catalog.catalogStatesForProviders(providers);
+    const failed = providers.filter((_, index) => before[index].status === "unavailable");
+    if (failed.length) {
+      for (const provider of failed) catalog.invalidateProvider(provider.id);
+      await catalog.discoverProviders(failed);
+    }
+    if (this.closed || revision !== this.codexModelProviderRevision) return [];
+    const states = catalog.catalogStates();
+    const unavailable = new Set(states.filter((state) => state.status === "unavailable").map((state) => state.id));
+    const codex = unavailable.size ? await this.retryCodexHarnessCatalogs() : states;
+    if (this.closed || revision !== this.codexModelProviderRevision) return [];
+    const openCode = catalog.catalogStatesForProviders(providers);
+    for (const provider of failed) unavailable.add(provider.id);
+    const results = [...codex, ...openCode];
+    const recovered = new Set(results.filter((state) =>
+      state.status === "ready" && unavailable.has(state.id)).map((state) => state.id));
+    // Either discovery path can restore a provider omitted from OpenCode's launch whitelist.
+    if (recovered.size && this.resolveCodexModelProvidersFn().some((provider) =>
+      recovered.has(provider.id) && providerRunsOnHarness(provider, "opencode"))) {
+      this.acpBackend.invalidateOpenCodeRuntimeConfig();
+      await this.emitOpenCodeProviderStatusUpdated();
+    }
+    return results;
+  }
+
   /**
    * The automatic retry after a failed provider read. With a cached summary,
    * Codex is running and its model list is re-read with the providers'.
@@ -22936,7 +23007,7 @@ export class DesktopBackendRegistry {
    * provider discovery permit to start one, so it reads only the failed
    * providers' endpoints; the pre-discovery summary projects the catalog.
    */
-  private async retryCodexProviderCatalogs(): Promise<readonly CodexModelProviderCatalogState[]> {
+  private async retryCodexHarnessCatalogs(): Promise<readonly CodexModelProviderCatalogState[]> {
     if (this.codexBackendSummary) return await this.refreshCodexProviderCatalogs();
     const catalog = this.codexModelProviderCatalog;
     if (!catalog) return [];
@@ -23013,7 +23084,7 @@ export class DesktopBackendRegistry {
         await this.codexModelProviderCatalog?.listModelOptions().catch(() => []);
         // A provider whose endpoint is down is read again later.
         if (!this.closed && revision === this.codexModelProviderRevision) {
-          this.codexProviderCatalogRetry.observe(this.codexModelProviderCatalog?.catalogStates() ?? []);
+          this.observeProviderCatalogs();
         }
       }
       if (this.closed || revision !== this.codexModelProviderRevision) return;
@@ -23030,13 +23101,17 @@ export class DesktopBackendRegistry {
    * summary once invalidation and discovery have settled.
    */
   private async publishOpenCodeOnlyProviderCatalogs(revision: number): Promise<void> {
-    const openCodeOnly = this.resolveCodexModelProvidersFn().filter((provider) =>
-      providerRunsOnHarness(provider, "opencode") && !providerRunsOnHarness(provider, "codex"),
-    );
+    if (this.closed || revision !== this.codexModelProviderRevision) return;
+    const openCodeOnly = this.openCodeOnlyProviders();
     if (openCodeOnly.length > 0) {
       await this.codexModelProviderCatalog?.discoverProviders(openCodeOnly).catch(() => undefined);
     }
     if (this.closed || revision !== this.codexModelProviderRevision) return;
+    this.observeProviderCatalogs();
+    await this.emitOpenCodeProviderStatusUpdated();
+  }
+
+  private async emitOpenCodeProviderStatusUpdated(): Promise<void> {
     await this.emit({
       backend: "acp:opencode",
       notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
@@ -23077,7 +23152,7 @@ export class DesktopBackendRegistry {
     };
     // The failed model list read never observed these states; a provider
     // whose endpoint is down is read again later.
-    this.codexProviderCatalogRetry.observe(known.states);
+    this.observeProviderCatalogs(known.states);
   }
 
   /** Settles once every saved provider change so far is published. */
@@ -28891,7 +28966,10 @@ export class DesktopBackendRegistry {
       // Search uses the whole in-memory transcript. Background sampling needs only a page.
       ? await this.claudeBackend.readThread(threadId, bounded ? { limit } : undefined)
       : isAcpBackendId(backend)
-        ? pageNormalizedReplay(await this.acpBackend.readReplay(backend, threadId), request)
+        ? pageNormalizedReplay(
+            await this.acpBackend.readReplay(backend, threadId, { allowProviderWake: false }),
+            request,
+          )
         : await this.withCodexThreadClient(threadId,
           async (client) => await client.readThread({ threadId, limit }), undefined, false);
     return { backend, threadId, fetchedAt: Date.now(), replay };

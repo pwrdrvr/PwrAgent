@@ -367,6 +367,18 @@ describe("per-provider harnesses config round-trip and exposure properties", () 
     expect(filterProvidersForHarness(mixed, "opencode").map((p) => p.id)).toEqual(["both", "oc-only"]);
   });
 
+  it("does not resurrect a removed or replaced Outpost grant from cached ACP capabilities", () => {
+    const cached = { models: [
+      { id: "former/old", label: "Removed" },
+      { id: "proxy/old", label: "Replaced" },
+      { id: "manual/keep", label: "Configured manually" },
+    ] };
+    const current = filterOpenCodeLaunchpadOptions(cached, [], [
+      { id: "proxy/new", label: "New", providerId: "proxy" },
+    ], ["manual"]);
+    expect(current?.models?.map((model) => model.id)).toEqual(["manual/keep", "proxy/new"]);
+  });
+
   it("filterOpenCodeLaunchpadOptions and AcpBackendAdapter strip Codex-only models even when none remain", async () => {
     expect(filterOpenCodeLaunchpadOptions(undefined, ["mathos"])).toBeUndefined();
     const mixedOptions = {

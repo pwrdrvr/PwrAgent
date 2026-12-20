@@ -181,7 +181,6 @@ export class Pwf3ObservabilityHub {
     }
     this.otlp?.setBeforeFlush(() => this.syncConnectionGauges());
     this.otlp?.start();
-    this.syncConnectionGauges();
   }
 
   stop(): void {
@@ -284,7 +283,6 @@ export class Pwf3ObservabilityHub {
     this.otlpSource = "runtime";
     this.otlp.setBeforeFlush(() => this.syncConnectionGauges());
     this.otlp.start();
-    this.syncConnectionGauges();
     this.otlp.recordLogEvent({
       severity: "INFO",
       body: "federation.observability.otlp.enabled",
@@ -360,7 +358,6 @@ export class Pwf3ObservabilityHub {
           ? "federation.pwf3.session.migrated"
           : "federation.pwf3.session.connected",
       attributes: {
-        "peer.id": peerId,
         protocol: "pwf3",
         direction,
         zstd: zstdEnabled,
@@ -368,7 +365,6 @@ export class Pwf3ObservabilityHub {
         replaced,
       },
     });
-    this.syncConnectionGauges();
 
     session.signal.addEventListener("abort", () => {
       const disconnectedAt = this.now();
@@ -404,7 +400,6 @@ export class Pwf3ObservabilityHub {
         severity: "INFO",
         body: "federation.pwf3.session.disconnected",
         attributes: {
-          "peer.id": peerId,
           protocol: "pwf3",
           direction,
           "uptime.ms": uptimeMs,
@@ -412,7 +407,6 @@ export class Pwf3ObservabilityHub {
           replaced: tracked.replaced,
         },
       });
-      if (!tracked.replaced && !tracked.detachedByStop) this.syncConnectionGauges();
     }, { once: true });
 
     return {
@@ -437,7 +431,6 @@ export class Pwf3ObservabilityHub {
       severity: "INFO",
       body: "federation.pwf3.migration.negotiated",
       attributes: {
-        "peer.id": peerId,
         protocol: "pwf3",
       },
     });
@@ -475,7 +468,8 @@ export class Pwf3ObservabilityHub {
     });
   }
 
-  syncConnectionGauges(): void {
+  // Sample once at export time, including after a burst of reconnects.
+  private syncConnectionGauges(): void {
     if (!this.otlp) return;
     this.otlp.setActiveConnections("pwf3", this.activeSessions.size);
     if (this.hooks.countLegacyConnections) {
@@ -689,7 +683,6 @@ export class Pwf3ObservabilityHub {
         severity: "WARN",
         body: "federation.pwf3.sub_reset",
         attributes: {
-          "peer.id": peerId,
           direction,
           "error.code": reason,
         },

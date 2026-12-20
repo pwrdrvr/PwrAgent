@@ -66,21 +66,23 @@ export type ConnectHostOptions = {
     subscribe: (refresh: () => void) => () => void;
   };
   handle: Options["handle"];
+  dashboard?: boolean;
   connected?: (session: Session) => void;
   closed?: (session: Session) => void;
   signal: AbortSignal;
   refreshMs?: number;
 };
 
-export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"]): Options {
+export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"], verifiedAccess = false): Options {
   const profiles = new Map([[1, options.local ? 4 : 3], [2, 1]]);
-  if (options.connected) profiles.set(13, 1);
+  const verifiedConnectIngress = verifiedAccess && !!options.local;
+  if (options.connected) profiles.set(13, verifiedConnectIngress && options.dashboard ? 3 : 1);
   return {
     identity: options.identity, role: Pwf3PeerRole.owner, features: 0x120n, profiles, scopes: options.local ? 7n : 3n,
     supportsNative: method => method === "collection.read" || method === "thread.history"
       || method === "events.subscribe" || method === "thread.subscribe"
       || (!!options.local && (method === "command.dispatch" || method === "command.receipt")),
-    pins, ready: options.connected,
+    pins, ready: options.connected, verifiedConnectIngress,
     observePairing: options.local?.observe,
     now: () => performance.now(),
     async handle(frame, abort, active) {
@@ -157,7 +159,9 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
       if (stopped || signal.aborted || (!pins().length && !options.local?.pairing()) || sessions.size >= 16 || socket.destroyed) return socket.destroy();
       socket.setTimeout(0);
       sockets.handleUpgrade(request, socket, head, ws => {
-        const session = bindSocket(ws, phoneOptions(options, pins));
+        // Set this only after Access verification. Private circuits also
+        // use phoneOptions and must never inherit the gateway ingress.
+        const session = bindSocket(ws, phoneOptions(options, pins, !!access));
         sessions.add(session);
         ws.once("close", () => {
           sessions.delete(session);

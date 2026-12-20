@@ -62,8 +62,8 @@ it.each([
         queue.push(() => { remote().receive(bytes); done(); });
       } };
     }
-    // Historical desktop offers. The newer Connect dashboard profile is
-    // outside this branch and must negotiate down independently of history.
+    // Historical desktop offers. Connect v3 shipped in v1.6.33 and
+    // negotiates independently of history and directory metadata.
     const published = {
       profiles: new Map(Array.from({ length: 13 }, (_, i) => [
         i + 1, i === 1 ? 2 : i === 12 && scenario.startsWith("v1.6.33") ? 3 : 1,
@@ -89,7 +89,7 @@ it.each([
         await Promise.resolve();
       } while (queue.length);
       const common = new Map(Array.from({ length: 13 }, (_, i) => [
-        i + 1, i === 1 ? (current ? 4 : 2) : i === 0 && current ? 2 : 1,
+        i + 1, i === 1 ? (current ? 4 : 2) : i === 0 && current ? 2 : i === 12 && !scenario.startsWith("v1.6.32") ? 3 : 1,
       ] as const));
       for (const session of [client, server]) {
         expect(session.features).toBe(bare ? 0x1a9n : current && !uncompressed ? 0x1e9n : 0x1e8n);
