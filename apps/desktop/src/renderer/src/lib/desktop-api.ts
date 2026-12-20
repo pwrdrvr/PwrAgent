@@ -2868,6 +2868,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
    * Saved prompts for the composer's `/` picker: the operator's own, from
    * `~/.pwragent/prompts/`, and the project's `.agents/prompts/`.
    */
+  readWorkerGrants?: (ref: import("@pwragent/shared/assigned-agents").TaskThread) => Promise<string[]>;
   readPersonaDirectory?: () => Promise<PersonaDirectory>;
   mutatePersona?: (input: PersonaMutation) => Promise<PersonaDirectory>;
   listSetupProposals?: () => Promise<SetupProposal[]>;
