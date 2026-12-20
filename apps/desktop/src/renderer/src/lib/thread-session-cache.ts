@@ -95,8 +95,15 @@ export class ThreadSessionCache<T extends RetainedSession> {
   };
   readonly getSummary = () => this.summary;
 
-  retainedSessions() {
-    return this.sessions.values();
+  private retainedListener?: (key: string, session?: T) => void;
+
+  /** One window-local metrics collector. Only enumerate on activation. */
+  watchRetained(listener: (key: string, session?: T) => void) {
+    this.retainedListener = listener;
+    this.sessions.forEach((session, key) => listener(key, session));
+    return () => {
+      if (this.retainedListener === listener) this.retainedListener = undefined;
+    };
   }
 
   get(key: string | undefined) {
@@ -116,6 +123,7 @@ export class ThreadSessionCache<T extends RetainedSession> {
       || (!protectedNow && session.lastTouchedAt !== previous.lastTouchedAt)) {
       this.retain(selected);
     }
+    this.retainedListener?.(key, this.sessions.get(key));
     for (const listener of this.listeners) listener();
   }
 
@@ -123,6 +131,7 @@ export class ThreadSessionCache<T extends RetainedSession> {
     for (const key of keys) {
       if (key === selected) continue;
       this.sessions.delete(key);
+      this.retainedListener?.(key);
       this.updateIndicators(key, undefined, false);
       this.onEvict?.(key);
     }
@@ -160,6 +169,7 @@ export class ThreadSessionCache<T extends RetainedSession> {
         if (index < limit) retained.set(key, session);
         else {
           this.updateIndicators(key, undefined, false);
+          this.retainedListener?.(key);
           this.onEvict?.(key);
         }
       }

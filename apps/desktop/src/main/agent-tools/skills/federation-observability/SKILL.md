@@ -105,8 +105,10 @@ from preload and ends when main finishes dispatch.
   `pwragent.event_loop.lag`. Delays over two seconds emit stall spans.
 - Under `pwragent.renderer`, commits measure render start to layout effect.
   Paints count dirty frames and estimate latency to the next frame callback.
-  Retained bytes estimate UTF-16 JSON size from up to four entries per session.
-  Long tasks cover the whole window. Activity batches arrive after two seconds.
+  Retained bytes estimate UTF-16 text and summary lengths from up to four
+  entries per changed session plus 64 bytes per object. Nested details and
+  attachments are excluded. Long tasks cover the whole window. Activity
+  batches wait two seconds and coalesce while a prior IPC is outstanding.
 - Read `resetsAndRefusals.refusalsByReason` for bounded router codes.
   Compare capability_denied, method_not_found, instance_shutting_down,
   target_unavailable and handler_failed. Use the local journal for peer and method.

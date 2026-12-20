@@ -8235,7 +8235,7 @@ export function useThreadSessionState(params: {
     delete reconciledLaunchpadMessageIdsRef.current[key];
   }, [cancelPendingDeltaFlush]);
   const [sessionCache] = useState(() => new ThreadSessionCache<ThreadSessionEntry>(discardSessionData));
-  useEffect(() => collectTranscriptMetrics(() => sessionCache.retainedSessions(), sessionCache.subscribe), [sessionCache]);
+  useEffect(() => collectTranscriptMetrics(sessionCache), [sessionCache]);
   const selectedSession = useSyncExternalStore(sessionCache.subscribe, () => sessionCache.get(threadKey));
   const {
     thinkingThreadKeys, approvalRequestThreadKeys, inputRequestThreadKeys, staleThinkingRechecks,
