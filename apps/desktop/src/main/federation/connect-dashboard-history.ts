@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
-import { decodeCollectionResponse } from "@pwragent/federation/pwf3/budget-encoder";
-import { responseMap } from "@pwragent/federation/pwf3-navigation/wire";
+import { body, record, seq } from "@pwragent/federation/pwf3-navigation/wire";
 import { ReplayLog, type ReplayCursor } from "@pwragent/federation/pwf3-transport/replay-log";
 import type { CollectionResponse } from "@pwragent/shared/contracts/pwf3";
 import {
@@ -10,9 +9,34 @@ import {
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 
 type Page = Extract<CollectionResponse, { kind: "Page" }>;
-type Baseline = { revision: Buffer; encoded: Buffer };
+export type Baseline = {
+  revision: Buffer;
+  next_cursor?: Buffer;
+  times: BigUint64Array;
+  items: Buffer[];
+  bytes: number;
+};
 const baselineBudget = 1536 * 1024;
 const batch = eventBatch(dashboardChange);
+
+// Retain just enough ordering information to merge without decoding
+// unrelated rows. Charge the rank index and continuation to the same cap.
+function encodeBaseline(page: Page, budget: number): Baseline | undefined {
+  const revision = Buffer.from(page.collection_rev);
+  const next_cursor = page.next_cursor && Buffer.from(page.next_cursor);
+  const times = new BigUint64Array(page.items.length);
+  let bytes = revision.length + (next_cursor?.length ?? 0) + times.byteLength;
+  if (bytes > budget) return;
+  const items: Buffer[] = [];
+  for (const item of page.items) {
+    const encoded = encodeCbor(item);
+    bytes += encoded.length;
+    if (bytes > budget) return;
+    times[items.length] = seq(record(item).get(8) ?? 0);
+    items.push(encoded);
+  }
+  return { revision, next_cursor, times, items, bytes };
+}
 
 function key({ owner, summary }: DashboardItem) {
   return { owner, backend: summary.backend, threadId: summary.threadId };
@@ -30,26 +54,24 @@ export class DashboardHistory {
     return entry && Buffer.from(entry.revision);
   }
 
-  restore(owner: string, revision: Uint8Array) {
+  baseline(owner: string, revision: Uint8Array) {
     const entry = this.baselines.get(owner);
-    if (!entry?.revision.equals(revision)) return;
-    const decoded = decodeCollectionResponse(entry.encoded);
-    return decoded.ok && decoded.value.kind === "Page" ? decoded.value : undefined;
+    return entry?.revision.equals(revision) ? entry : undefined;
   }
 
-  retain(pages: ReadonlyMap<string, Page>) {
+  restore(page: Baseline, index: number) {
+    return body(page.items[index]!);
+  }
+
+  retain(pages: ReadonlyMap<string, Page | Baseline>) {
     if (this.signal.aborted) return;
     const next = new Map<string, Baseline>();
     let left = baselineBudget;
     for (const [owner, page] of pages) {
-      const old = this.baselines.get(owner);
-      const entry = old?.revision.equals(page.collection_rev) ? old : {
-        revision: Buffer.from(page.collection_rev), encoded: encodeCbor(responseMap(page)),
-      };
-      const size = entry.revision.length + entry.encoded.length;
-      if (size > left) continue;
+      const entry = "times" in page ? page : this.baseline(owner, page.collection_rev) ?? encodeBaseline(page, left);
+      if (!entry || entry.bytes > left) continue;
       next.set(owner, entry);
-      left -= size;
+      left -= entry.bytes;
     }
     this.baselines = next;
   }

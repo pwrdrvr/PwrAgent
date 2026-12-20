@@ -333,6 +333,59 @@ it("does not send a retained revision to a replacement link during a queued refr
   m.reads.dispose();
 });
 
+it("skips decoding confirmed rows below a changed head and still pages into them", async () => {
+  const remote = remotePage(10);
+  const readers: NonNullable<ReturnType<DashboardGateway["owners"]>> = new Map();
+  readers.set("older", async (_phone, _n, _cursor, _signal, known) => known ? { ok: true, value: {
+    kind: "Unchanged", collection_rev: known, resume_seq: 0n, metadata: tuple("complete"),
+  } } : remote);
+  const m = model(() => readers);
+  const phone = m.connect();
+  const first = await phone.read();
+  await phone.open(first);
+  const restore = vi.spyOn(DashboardHistory.prototype, "restore");
+  try {
+    m.change();
+    await vi.advanceTimersByTimeAsync(150);
+    const batch = decodeValue(eventBatch(dashboardChange), eventFields(phone.replies[1]!));
+    expect(batch.events[0]!.order.every(item => item.owner === "gateway")).toBe(true);
+    expect(restore).not.toHaveBeenCalled();
+    const tail = await phone.read(batch.events[0]!.nextCursor);
+    expect(tail.page.items.map(item => item instanceof Map && item.get(1)))
+      .toEqual(["gateway", ...Array(10).fill("older")]);
+  } finally {
+    restore.mockRestore();
+    m.reads.dispose();
+  }
+});
+
+it("merges tied owner heads and decodes only the retained rows that make the cut", async () => {
+  const readers: NonNullable<ReturnType<DashboardGateway["owners"]>> = new Map();
+  for (const id of ["a", "z"]) {
+    const page = remotePage(3);
+    page.value.items.forEach((row, index) => row.set(8, [100, 90, 1][index]!));
+    readers.set(id, async (_phone, _n, _cursor, _signal, known) => known ? { ok: true, value: {
+      kind: "Unchanged", collection_rev: known, resume_seq: 0n, metadata: tuple("complete"),
+    } } : page);
+  }
+  const m = model(() => readers);
+  const phone = m.connect();
+  await phone.open(await phone.read());
+  const restore = vi.spyOn(DashboardHistory.prototype, "restore");
+  try {
+    m.change();
+    await vi.advanceTimersByTimeAsync(150);
+    const batch = decodeValue(eventBatch(dashboardChange), eventFields(phone.replies[1]!));
+    const owners = batch.events[0]!.order.map(item => item.owner);
+    expect(owners.slice(0, 3)).toEqual(["a", "gateway", "z"]);
+    expect(owners.slice(12, 15)).toEqual(["a", "gateway", "z"]);
+    expect(restore).toHaveBeenCalledTimes(4);
+  } finally {
+    restore.mockRestore();
+    m.reads.dispose();
+  }
+});
+
 it("bounds retained owner pages and clears revision hints with the view", () => {
   const history = new DashboardHistory();
   const page = remotePage(1).value;
@@ -344,8 +397,8 @@ it("bounds retained owner pages and clears revision hints with the view", () => 
   const retained = [...pages.keys()].filter(owner => history.knownRevision(owner));
   expect(retained.length).toBeGreaterThan(0);
   expect(retained.length * 50 * (1024 + 6 * 160)).toBeLessThanOrEqual(1536 * 1024);
-  expect(history.restore("0", Buffer.alloc(32, 1))).toBeUndefined();
-  expect(history.restore("0", page.collection_rev)?.items).toHaveLength(50);
+  expect(history.baseline("0", Buffer.alloc(32, 1))).toBeUndefined();
+  expect(history.baseline("0", page.collection_rev)?.items).toHaveLength(50);
   history.dispose();
   expect(history.knownRevision("0")).toBeUndefined();
 });

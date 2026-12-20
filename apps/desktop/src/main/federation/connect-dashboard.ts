@@ -4,7 +4,7 @@ import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { encodeCollectionPage } from "@pwragent/federation/pwf3/budget-encoder";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import { record, seq, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
-import type { DashboardHistory } from "./connect-dashboard-history";
+import type { Baseline, DashboardHistory } from "./connect-dashboard-history";
 import type { FederationEventSubscription } from "@pwragent/shared/contracts/federation";
 import {
   Pwf3PeerRole, Pwf3ProfileId as Profile, WireErrorCode as E,
@@ -35,8 +35,8 @@ type Checkpoint = {
 type Candidate = { owner: string; row: DetCbor; time: bigint; backend: string; id: string };
 
 function compare(a: Candidate, b: Candidate) {
-  if (a.time !== b.time) return a.time > b.time ? -1 : 1;
-  if (a.owner !== b.owner) return a.owner < b.owner ? -1 : 1;
+  const order = compareHeads(a, b);
+  if (order) return order;
   if (a.backend !== b.backend) return a.backend < b.backend ? -1 : 1;
   return a.id === b.id ? 0 : a.id < b.id ? -1 : 1;
 }
@@ -59,8 +59,41 @@ function allowed(phone: Session) {
     && (phone.receiveScopes & 3n) === 3n;
 }
 
-// Only retain the position in each owner's stable page. A continuation
-// must revalidate the owners before any summary can be delivered again.
+type Head = { owner: string; source: Page | Baseline; index: number; time: bigint };
+
+// At most one head per owner. Owners already order ties by backend and ID,
+// so only time and owner are needed to choose the next row across links.
+function head(owner: string, source: Page | Baseline, index: number): Head {
+  const time = "times" in source ? source.times[index]! : seq(record(source.items[index]).get(8) ?? 0);
+  return { owner, source, index, time };
+}
+
+function compareHeads(a: Pick<Head, "time" | "owner">, b: Pick<Head, "time" | "owner">) {
+  if (a.time !== b.time) return a.time > b.time ? -1 : 1;
+  return a.owner === b.owner ? 0 : a.owner < b.owner ? -1 : 1;
+}
+
+// Sorting the initial heads builds a heap. Advancing the winning owner
+// can only lower its rank, so repair just that path after each pop.
+function advance(heads: Head[]) {
+  const { owner, source, index } = heads[0]!;
+  if (index + 1 < source.items.length) heads[0] = head(owner, source, index + 1);
+  else {
+    const last = heads.pop()!;
+    if (!heads.length) return;
+    heads[0] = last;
+  }
+  let parent = 0;
+  while (parent * 2 + 1 < heads.length) {
+    let child = parent * 2 + 1;
+    if (child + 1 < heads.length && compareHeads(heads[child + 1]!, heads[child]!) < 0) child++;
+    if (compareHeads(heads[parent]!, heads[child]!) <= 0) break;
+    [heads[parent], heads[child]] = [heads[child]!, heads[parent]!];
+    parent = child;
+  }
+}
+
+// A continuation retains positions only and must revalidate each owner.
 export class ConnectDashboard {
   private readonly checkpoints = new Map<Session | DashboardHistory, Checkpoint>();
   private reading?: Promise<void>;
@@ -183,7 +216,6 @@ export class ConnectDashboard {
     const digest = createHash("sha256");
     const positions = new Map<string, Position>();
     const rows: Candidate[] = [];
-    let boundary: Candidate | undefined;
     for (const [id, page] of contributions) {
       const state = (partial && id === local) || record(page.metadata).get(1) !== "complete" ? "catching-up" : "included";
       coverage.push(tuple(id, state));
@@ -200,31 +232,36 @@ export class ConnectDashboard {
         kind: "Unchanged", collection_rev: rev, resume_epoch: cursor.epoch, resume_seq: cursor.seq,
       } };
     }
-    const pages = new Map<string, Page>();
+    const pages = new Map<string, Page | Baseline>();
+    const heads: Head[] = [];
     for (const [id, reply] of contributions) {
-      const page = reply.kind === "Page" ? reply : history?.restore(id, reply.collection_rev);
+      const page = reply.kind === "Page" ? reply : history?.baseline(id, reply.collection_rev);
       if (!page) return failure(E.ERR_CURSOR_EXPIRED);
       pages.set(id, page);
       const position = { ...prior?.positions.get(id), offset: prior?.positions.get(id)?.offset ?? 0 };
       positions.set(id, position);
       if (position.offset > page.items.length) return failure(E.ERR_CURSOR_EXPIRED);
-      let last: Candidate | undefined;
-      for (const item of page.items.slice(position.offset)) {
-        const row = candidate(id, item);
-        if (last && compare(last, row) >= 0) return failure(E.ERR_INVALID_REQUEST);
-        rows.push(row);
-        last = row;
+      if (!("times" in page)) {
+        let last: Candidate | undefined;
+        for (const item of page.items) {
+          const row = candidate(id, item);
+          if (last && compare(last, row) >= 0) return failure(E.ERR_INVALID_REQUEST);
+          last = row;
+        }
       }
-      // Never emit a lower-ranked row when the next unseen owner page
-      // might precede it. This also handles a byte-truncated upstream page.
-      if (page.next_cursor) {
-        if (!last) return failure(E.ERR_INVALID_REQUEST);
-        if (!boundary || compare(last, boundary) < 0) boundary = last;
-      }
+      if (position.offset < page.items.length) heads.push(head(id, page, position.offset));
+      else if (page.next_cursor) return failure(E.ERR_INVALID_REQUEST);
     }
-    rows.sort(compare);
-    const safe = boundary ? rows.indexOf(boundary) + 1 : rows.length;
-    const items = rows.slice(0, Math.min(safe, limit)).map(item => tuple(item.owner, item.row));
+    heads.sort(compareHeads);
+    while (heads.length && rows.length < limit) {
+      const { owner, source, index } = heads[0]!;
+      const item = "times" in source ? history!.restore(source, index) : source.items[index]!;
+      rows.push(candidate(owner, item));
+      // A byte-truncated owner's next unseen row could precede all other heads.
+      if (index + 1 === source.items.length && source.next_cursor) break;
+      advance(heads);
+    }
+    const items = rows.map(item => tuple(item.owner, item.row));
     let page!: Page;
     const token = randomBytes(32);
     const metadata = tuple(coverage, 90);
