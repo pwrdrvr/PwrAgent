@@ -13,6 +13,7 @@ import { DesktopConfigStore } from "../settings/config-store/desktop-config-stor
 import { DurableConfigSnapshotStore } from "../storage/durable-config-snapshot-store";
 import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { projectSetupSnapshot } from "../factory/factory-project-setup";
 import { createFactorySetupReconciler } from "../factory/factory-setup-reconciliation";
 import { StateDb } from "../state/state-db";
 import { emitCompletedTurn, MockBackendClient, nonRepositoryCwd } from "./helpers/backend-registry-fixture";
@@ -42,16 +43,18 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
   await writeFile(configPath, initial);
   const settings = new DesktopConfigStore({ configPath, storage: new DurableConfigSnapshotStore(db) });
   const save = vi.spyOn(settings, "write");
+  const registered = {
+    directory: nonRepositoryCwd, origin: { host: "github.com", owner: "example", repo: "fixture" },
+    ...parseFactoryPolicy(undefined, { ref: "origin/main", commitOid: "a".repeat(40), found: false }),
+  };
+  const environment = () => ({
+    owner: { instanceId: "fixture", label: "Fixture" }, ownership: { complete: true, warnings: [] },
+    localOnly: false, localThreadRefs: [], repositoryKey: "github.com/example/fixture",
+    config: settings.read("factory"), modelPlan: () => ({ digest: "test", summaries: [], holds: [] }),
+  });
   const engine = createFactorySetupReconciler({
-    readRegisteredPolicy: async () => ({
-      directory: nonRepositoryCwd, origin: { host: "github.com", owner: "example", repo: "fixture" },
-      ...parseFactoryPolicy(undefined, { ref: "origin/main", commitOid: "a".repeat(40), found: false }),
-    }),
-    environment: async () => ({
-      owner: { instanceId: "fixture", label: "Fixture" }, ownership: { complete: true, warnings: [] },
-      localOnly: false, localThreadRefs: [], repositoryKey: "github.com/example/fixture",
-      config: settings.read("factory"), modelPlan: () => ({ digest: "test", summaries: [], holds: [] }),
-    }),
+    readRegisteredPolicy: async () => registered,
+    environment: async () => environment(),
     head: async () => "b".repeat(40), skills: async () => [],
     async save({ assignment, revision, grants, decisionRevision, preserveTracking }) {
       await settings.write({ factory: { projectWorkflow: { projectKey, assignment } } }, ["factory"], {
@@ -98,7 +101,11 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     for (const name of tools) expect(skill).toMatchObject({ text: expect.stringContaining(name) });
     expect((await call("setup_discover")).structuredContent).toMatchObject({ agent: null, plan: { projectKey } });
     const request = await call("setup_request", { projectKey });
-    const [pending] = await operator.list();
+    const proposals = await operator.list();
+    expect(proposals).toHaveLength(1);
+    const [pending] = proposals;
+    expect((await call("setup_request", { projectKey })).structuredContent).toEqual(pending);
+    expect(await operator.list()).toEqual(proposals);
     expect(request.structuredContent).toEqual(pending);
     expect(pending!.plan.requiredGrants).toContain("pr_late");
     expect(registry.getNavigationPendingRequestThreadKeysByKind().approvalRequestThreadKeys.has("codex:" + threadId)).toBe(true);
@@ -116,6 +123,30 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     expect(settings.read("factory").workflowLibrary?.assignments[projectKey]?.workflowId).toBe("pr-late");
     const config = await readFile(configPath, "utf8");
     expect(config).toContain('workflow = "pr-late"');
+    // Re-open the saved assignment and resolve the effective workflow against repository policy.
+    // The available-skill inventory above is deliberately empty. It cannot prove step content.
+    const fresh = new DesktopConfigStore({ configPath, storage: new DurableConfigSnapshotStore(db) });
+    try {
+      const saved = projectSetupSnapshot(projectKey, { ...environment(), config: fresh.read("factory") }, registered);
+      expect(saved.workflow.workflowId).toBe("pr-late");
+      expect(saved.workflow.steps.map(step => [step.id, step.kind, step.enabled, step.gate])).toEqual([
+        ["commit", "commit", true, "auto"], ["investigate", "prompt", true, "auto"],
+        ["review", "review", true, "auto"], ["rebase", "rebase", true, "auto"],
+        ["verify", "verify", true, "auto"], ["open_pr", "open_pr", true, "ask"],
+      ]);
+      const [commit, investigate, review, , , publish] = saved.workflow.steps;
+      expect(commit).toMatchObject({ autoCommitIdleMin: null });
+      expect(investigate).toMatchObject({ when: "always" });
+      expect(investigate?.kind === "prompt" && investigate.text?.match(/`[^`]+`/g)).toEqual([
+        "`model-based-bug-hunt`", "`ge-deterministic-simulation-testing`", "`ge-scaling-audit`",
+      ]);
+      expect(investigate?.kind === "prompt" && investigate.text).toContain("commit signed fixes locally");
+      expect(review).toMatchObject({ resolveFindings: true, fixRounds: 2 });
+      expect(publish).toMatchObject({ draft: false });
+      expect(saved.openPrAuthority).toBe("ask");
+    } finally {
+      fresh.dispose();
+    }
     expect(config).toContain("# Keep my settings");
     expect(config).toContain("require_exact_head_review = false");
     expect(result.outcome?.readback).toContainEqual({ setting: "workflowId", value: "pr-late" });
