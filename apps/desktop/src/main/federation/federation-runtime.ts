@@ -6064,6 +6064,9 @@ export class DesktopFederationRuntime {
         this.localHostInfo = undefined;
       }
       const mode = config.mode;
+      // Host telemetry belongs to this process even when another instance
+      // holds the Federation lease or Federation networking is disabled.
+      this.pwf3Observability.start({ appVersion: this.localHostInfo?.appVersion });
       // The profile-scoped lease decides which app instance may run federation
       // for this profile: instances sharing a profile present the same
       // federation instance identity, so without the lease two of them evict
@@ -6125,10 +6128,6 @@ export class DesktopFederationRuntime {
       this.stopping || this.walkEpoch !== startupEpoch;
 
     const localInstanceId = this.ensureLocalInstanceId();
-    this.pwf3Observability.start({
-      instanceId: localInstanceId,
-      appVersion: this.localHostInfo?.appVersion,
-    });
     const router = new FederationRouter({
       localInstanceId,
       isDraining: () => this.shutdown.draining,
