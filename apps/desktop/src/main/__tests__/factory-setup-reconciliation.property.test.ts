@@ -130,3 +130,79 @@ it("rejects overlapping edits at the guarded save and never reports unverified s
     expect(state.writes).toBeLessThanOrEqual(1);
   }), { numRuns: dstRunCount(12) });
 });
+
+it("does not expand live publication or repair on the previous route when Jev is declined", async () => {
+  const { env, engine, ports } = fixture();
+  const assignment = env.config.workflowLibrary!.assignments[projectKey]!;
+  assignment.workflowId = "pr-late";
+  assignment.automation!.mode = "live";
+  assignment.automation!.mergeAuthority = "observe";
+  assignment.automation!.models.decision = "jev-preview";
+  env.config.projectPolicies = { [projectKey]: { autopilotMode: "semi_auto" } };
+  env.config.tracking = { [projectKey]: true };
+  const plan = await engine.plan(projectKey);
+  let writes = 0;
+  ports.save = async () => { writes++; };
+  const result = await engine.apply(plan, ["repair_push", "open_ready_pr"]);
+  expect(result.status).toBe("partial");
+  expect(writes).toBe(0);
+});
+
+it("never claims success when the owner changes the base policy while saving", async () => {
+  const { env, state, engine, ports } = fixture();
+  const assignment = env.config.workflowLibrary!.assignments[projectKey]!;
+  assignment.workflowId = "pr-late";
+  assignment.openPrAuthority = "auto_ready";
+  assignment.automation!.mode = "live";
+  assignment.automation!.mergeAuthority = "observe";
+  env.config.projectPolicies = { [projectKey]: { autopilotMode: "semi_auto" } };
+  env.config.tracking = { [projectKey]: true };
+  const plan = await engine.plan(projectKey);
+  ports.save = async () => {
+    assignment.automation!.repairAuthority = "auto_push";
+    state.base = "c".repeat(40);
+  };
+  const result = await engine.apply(plan, plan.requiredGrants);
+  expect(result.status).toBe("stale");
+  expect(result.readback).toContainEqual({ setting: "repairAuthority", value: "auto_push" });
+});
+
+it("keeps unrelated profile workflow text private and respects narrower repository gates", async () => {
+  const { env, state, ports, engine } = fixture();
+  env.config.workflowLibrary!.assignments[projectKey]!.override = {
+    basedOnRevision: 1,
+    steps: [{ id: "custom", kind: "prompt", label: "Private", text: "private prompt", gate: "auto" }],
+  };
+  state.markdown = [
+    "---", "autopilot:", "  mode: observe", "workflow:", "  steps:",
+    "    - {id: commit, kind: commit, label: Commit, gate: auto}",
+    "    - {id: open_pr, kind: open_pr, label: Open PR, gate: ask}", "---", "private instructions",
+  ].join("\n");
+  const plan = await engine.plan(projectKey);
+  expect(plan.prerequisites.map((entry) => entry.grant)).toEqual(expect.arrayContaining(["pr_late", "open_ready_pr", "semi_auto"]));
+  let saved: FactorySetupGrant[] = [];
+  ports.save = async ({ grants }) => { saved = grants; };
+  const outcome = await engine.apply(plan, plan.requiredGrants);
+  expect(saved).toEqual(["track_project", "observe_merge"]);
+  expect(JSON.stringify([plan, outcome])).not.toMatch(/private prompt|private instructions/);
+});
+
+it("keeps the actual save behind the last authority check even if discovery succeeded", async () => {
+  const { engine, state } = fixture();
+  const plan = await engine.plan(projectKey);
+  let validations = 0;
+  await expect(engine.apply(plan, plan.requiredGrants, async () => {
+    if (++validations === 2) throw new Error("lease changed");
+  })).rejects.toThrow("lease changed");
+  expect(state.writes).toBe(0);
+});
+
+it("reports failed saves using the actual state without leaking private errors", async () => {
+  const { engine, ports } = fixture();
+  const plan = await engine.plan(projectKey);
+  ports.save = async () => { throw new Error("sensitive settings error"); };
+  const result = await engine.apply(plan, plan.requiredGrants);
+  expect(result.status).toBe("failed");
+  expect(JSON.stringify(result)).not.toContain("sensitive settings error");
+  expect(result.readback).toContainEqual({ setting: "workflowId", value: "pr-early" });
+});

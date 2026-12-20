@@ -18,6 +18,12 @@ type Project = ParsedFactoryPolicy & { directory: string; origin?: FactorySetupO
 type Grant = FactorySetupGrant;
 type Snapshot = FactoryProjectSetupSnapshot;
 
+// Compare repository evidence independently of the local settings just saved.
+// Applying semi-auto can legitimately change the effective mode.
+function repositoryRevision(project: Project) {
+  return setupDigest([project.directory, project.origin, project.policy.source]);
+}
+
 export interface FactoryReconciliationWrite {
   projectKey: string;
   assignment: Snapshot["assignment"];
@@ -124,7 +130,7 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
   const route = selectFactoryDecisionRoute({ ...automation, jevModel: jev, openaiReady: false });
   if ("hold" in route) hold("semi_auto", route.hold);
   const requiredGrants = factorySetupGrants.filter((grant) => changes.some((change) => change.grant === grant));
-  const plan: FactorySetupPlan = {
+  const plan = {
     projectKey, instanceId: owner.instanceId, head, changes, requiredGrants, prerequisites,
     info: [
       { setting: "Branch intake", value: "PR Late checks idle local threads for a linked, clean branch ahead of its base. Unlinked branches are excluded." },
@@ -154,6 +160,7 @@ function describe(snapshot: Snapshot, project: Project, env: FactorySetupEnviron
   };
   return {
     plan, current, snapshot, decisionRevision, jev, revision: factorySettingsRevision(env.config, projectKey),
+    repositoryRevision: repositoryRevision(project),
     // An older project may have opted into tracking through standing merge
     // alone. Revoking it must not also remove the project from Factory.
     preserveTracking: current.tracked && env.config.tracking?.[projectKey] === undefined
@@ -178,6 +185,8 @@ function selectedGrants(state: Observation, approved: readonly Grant[]) {
     if (current.automationMode === "live" && current.autopilotMode === "semi_auto") {
       selected.delete("track_project");
       selected.delete("pr_late");
+      selected.delete("repair_push");
+      selected.delete("open_ready_pr");
     }
     selected.delete("semi_auto");
   }
@@ -228,21 +237,33 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
           : assignment,
       };
       await authorize?.();
-      if (await ports.head(projectKey.slice("directory:".length)).catch(() => undefined) !== plan.head) {
-        return failure("stale", "Project HEAD changed during approval.");
+      const project = await ports.readRegisteredPolicy(projectKey).catch(() => undefined);
+      if (!project || repositoryRevision(project) !== before.repositoryRevision
+        || await ports.head(project.directory).catch(() => undefined) !== plan.head) {
+        return failure("stale", "Project HEAD or repository policy changed during approval.");
       }
       await authorize?.();
       const saved = await ports.save(write).then(() => true, () => false);
       const fresh = await inspect(projectKey).catch(() => undefined);
       if (!fresh) return failure("failed", "Unable to verify saved settings. Refresh before retrying.");
       if (fresh.plan.head !== plan.head || fresh.plan.instanceId !== plan.instanceId || fresh.plan.repositoryKey !== plan.repositoryKey
-        || !fresh.snapshot.ownership.complete || fresh.plan.revision !== plan.revision && !saved) {
+        || fresh.repositoryRevision !== before.repositoryRevision || fresh.decisionRevision !== before.decisionRevision
+        || !fresh.snapshot.ownership.complete || (!saved && fresh.plan.revision !== plan.revision)) {
         return failure("stale", "Project or settings changed during approval. Verify the readback.", fresh);
       }
       if (!saved) return failure("failed", "Factory could not save the approved settings.", fresh);
       after = fresh;
     }
     const remaining = [...after.plan.prerequisites];
+    // A new plan can omit a setting when its prerequisite disappeared. Verify
+    // the original approved values directly against the owner's fresh read.
+    for (const { setting, value } of after.readback) {
+      const change = before.plan.changes.find((entry) => entry.setting === setting);
+      if (change && grants.includes(change.grant) && value !== change.after
+        && !remaining.some((entry) => entry.grant === change.grant)) {
+        remaining.push({ grant: change.grant, reason: "The owner could not confirm " + setting + "." });
+      }
+    }
     for (const grant of after.plan.requiredGrants) {
       if (remaining.some((entry) => entry.grant === grant)) continue;
       const reason = !approved.includes(grant) ? "Not approved."
@@ -252,10 +273,13 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
     }
     return { status: remaining.length ? "partial" : "applied", readback: after.readback, remaining };
   }
-  return { async plan(key: string) { return (await inspect(key)).plan; }, apply };
+  return { async plan(key: string): Promise<FactorySetupPlan> { return (await inspect(key)).plan; }, apply };
 }
 
-export function createDesktopFactorySetupReconciler(service: ReturnType<typeof getDesktopAppServerService>) {
+type SetupService = Pick<ReturnType<typeof getDesktopAppServerService>,
+  "readFactorySetupProject" | "readFactoryReconciliationEnvironment" | "listFactoryProjectSkills" | "saveFactorySetupAssignment">;
+
+export function createDesktopFactorySetupReconciler(service: SetupService) {
   return createFactorySetupReconciler({
     readRegisteredPolicy: (key) => service.readFactorySetupProject(key),
     environment: (key, origin) => service.readFactoryReconciliationEnvironment(key, origin),
