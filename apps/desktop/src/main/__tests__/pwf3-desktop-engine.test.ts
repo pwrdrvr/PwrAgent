@@ -1599,6 +1599,32 @@ it.each([false, true])("reads rich and turnless history once, retaining parent i
   expect(legacy).not.toHaveBeenCalled();
 });
 
+it.each(["claude", "acp:test"] as const)("keeps %s inline images through a single compatibility read", async backend => {
+  const graph = await network(false);
+  const { owner, methods } = graph;
+  const request = { ...thread, backend };
+  const turn = { id: "old" };
+  const dataBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aV0AAAAASUVORK5CYII=";
+  const image = { type: "image" as const, url: "data:image/png;base64," + dataBase64 };
+  const message = { type: "message" as const, id: "q", role: "user" as const, text: "", parts: [image], turn };
+  const entries = [message, { type: "activity" as const, id: "tool", summary: "work", turn, details: [] }];
+  const read = vi.spyOn(owner.desktop.registry, "readThread").mockResolvedValue({
+    ...request, fetchedAt: 0, replay: { entries, messages: [message], pagination: { supportsPagination: false, hasPreviousPage: false } },
+  });
+  Object.assign(owner.desktop.backend, { readThread: (input: typeof request) => readThreadForPeer(owner.desktop.registry, input) });
+  const { rpc, capabilities } = legacyClient(graph, true);
+  capabilities.push("thread_detail");
+  const viewer = new DesktopRemoteBackend(() => graph.client, () => [], rpc);
+  const page = await viewer.readThread(request);
+  expect(page.replay.entries).toMatchObject([{ ...message, parts: [{ type: "image", width: 1, height: 1 }] }, entries[1]]);
+  const part = page.replay.messages[0]?.parts?.[0];
+  if (part?.type !== "image") throw new Error("Missing image");
+  const { readTranscriptImageProtocolRequest } = await import("../transcript-images");
+  expect(await readTranscriptImageProtocolRequest(part.url)).toMatchObject({ dataBase64 });
+  expect(read).toHaveBeenCalledOnce();
+  expect(methods).not.toContain("thread.history");
+});
+
 it("chooses compatibility before asking a portable-only owner for rich history", async () => {
   const { backend, methods } = await network(false, false, undefined, undefined, 3);
   const compat = vi.spyOn(FederationRemoteBackendClient.prototype, "readThread").mockResolvedValue({} as never);

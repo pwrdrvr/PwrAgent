@@ -1,4 +1,4 @@
-import { subscribeLocalTranscript } from "./app-server/owner-capabilities";
+import { ownerCapabilities, subscribeLocalTranscript } from "./app-server/owner-capabilities";
 import { embeddingAgentTool } from "./agent-tools/pwragent-embeddings-tool";
 import { createOwnerEmbeddingRuntime } from "./embeddings/embedding-runtime";
 import { installManagedEmbeddingArtifacts, readManagedEmbeddingArtifacts } from "./embeddings/managed-embedding-artifacts";
@@ -3439,8 +3439,16 @@ export function wireOwnerRendererEvents(): void {
   getDesktopFederationRuntime().setEnvironmentSetupProgressPublisher(
     (event) => host.renderer.environmentSetupProgress(event),
   );
-  unsubscribeRegistryEvents = subscribeLocalTranscript(registry, (event, flushed) => host.renderer.agentEvent(event, flushed));
-
+  const unsubscribe = subscribeLocalTranscript(registry,
+    (event, flushed) => host.renderer.agentEvent(event, flushed), host.renderer.onLocalAgentMembershipChange);
+  unsubscribeRegistryEvents = () => {
+    // Drain the last renderer batch before detaching the delivery sink.
+    try {
+      ownerCapabilities(registry).transcripts.stream.flush();
+    } finally {
+      unsubscribe();
+    }
+  };
 }
 
 export function disposeOwnerRendererEvents(): void {

@@ -144,6 +144,46 @@ it.each([false, true])("shares one owner flush across local and renderer subscri
   }
 });
 
+it("delivers buffered local text to the windows subscribed at receipt", async () => {
+  const { owner } = await network(false);
+  const { AGENT_EVENT_CHANNEL } = await import("../../shared/ipc");
+  const windows = await import("../shell/window-channels");
+  const received: string[] = [];
+  const handlers = new Map<string, () => void>();
+  const window = {
+    webContents: { isDestroyed: () => false },
+    on: (name: string, fn: () => void) => handlers.set(name, fn),
+  };
+  const join = (enabled: boolean) => windows.registerWindowChannels(window as never,
+    windows.WINDOW_KIND_FEDERATION_ACTIVITY, enabled ? [AGENT_EVENT_CHANNEL] : []);
+  const registry = owner.desktop.registry;
+  const stop = subscribeLocalTranscript(registry, event => {
+    if (event.notification.method === "item/agentMessage/delta"
+      && windows.subscribersForChannel(AGENT_EVENT_CHANNEL).includes(window.webContents as never)) {
+      const { delta } = event.notification.params;
+      if (typeof delta !== "string") throw new Error("Expected assistant text");
+      received.push(delta);
+    }
+  }, windows.onLocalAgentMembershipChange);
+  const emit = (delta: string) => { for (const listener of owner.listeners) void listener(text(delta)); };
+  try {
+    emit("before");
+    join(true);
+    emit("during");
+    join(false);
+    emit("after");
+    join(true);
+    emit("closing");
+    handlers.get("close")!();
+    handlers.get("closed")!();
+    ownerCapabilities(registry).transcripts.stream.flush();
+    expect(received).toEqual(["during", "closing"]);
+  } finally {
+    stop();
+    windows._resetWindowChannelsForTests();
+  }
+});
+
 it("opens the live window without walking cold provider pages", async () => {
   const { client, owner } = await network(false);
   const reads = vi.spyOn(owner.desktop.registry, "readThread").mockImplementation(async ({ before }) => {

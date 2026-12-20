@@ -49,6 +49,7 @@ export class Pwf3NavigationBridge {
   private recoveryLifetime = new AbortController();
   private readonly seeded = new AbortController();
   private receiving = false;
+  private retryTimer?: ReturnType<typeof setTimeout>;
   private interested = false;
   private pinned?: ReturnType<typeof projectCollection>;
   private disposed = false;
@@ -112,6 +113,7 @@ export class Pwf3NavigationBridge {
 
   dispose() {
     this.disposed = true;
+    clearTimeout(this.retryTimer);
     this.recoveryLifetime.abort();
     this.seeded.abort();
     this.pinned = undefined;
@@ -269,6 +271,8 @@ export class Pwf3NavigationBridge {
   }
 
   retireDirectory() {
+    clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
     this.generation++;
     this.recoveryLifetime.abort();
     this.recoveryLifetime = new AbortController();
@@ -277,15 +281,19 @@ export class Pwf3NavigationBridge {
   }
 
   startDirectory() {
-    if (this.receiving || !this.binding?.canReceive()) return;
+    if (this.receiving || this.retryTimer || this.disposed || !this.binding?.canReceive()) return;
+    this.requestDirectory(false);
+  }
+
+  private requestDirectory(probe: boolean) {
     this.receiving = true;
     const generation = this.generation;
-    void this.enqueue(() => this.resync(this.session.directorySignal, generation)).catch(() => {
+    void this.enqueue(() => this.resync(this.session.directorySignal, generation, probe)).catch(() => {
       if (generation === this.generation && !this.disposed) this.session.close();
     });
   }
 
-  private async resync(parent: AbortSignal, generation = this.generation) {
+  private async resync(parent: AbortSignal, generation = this.generation, probe = false) {
     const signal = AbortSignal.any([parent, this.recoveryLifetime.signal]);
     const peers = new Map<string, PeerDirectoryEntry>();
     let cursor: Uint8Array | undefined;
@@ -302,7 +310,7 @@ export class Pwf3NavigationBridge {
         // A busy peer should only stall this interest. Retry the same
         // cursor within the original snapshot deadline, including on gaps.
         const delay = Math.max(1, result.error.retry_after_ms ?? 100);
-        if (retries++ < 3 && performance.now() + delay < deadline) {
+        if (!probe && retries++ < 3 && performance.now() + delay < deadline) {
           await new Promise<void>(resolve => {
             const finish = () => {
               clearTimeout(timer);
@@ -318,6 +326,18 @@ export class Pwf3NavigationBridge {
       if (!result.ok && (result.error.code === WireErrorCode.ERR_SCOPE_DENIED || result.error.retryable)) {
         if (this.directory) this.binding?.install([]);
         this.retireDirectory();
+        // Invalidate queued deltas from the failed capture. A busy gateway
+        // may never publish another change, so allow one fresh snapshot per
+        // cooldown, without repeating the initial burst of retries.
+        if (result.error.code !== WireErrorCode.ERR_SCOPE_DENIED && this.binding?.canReceive()) {
+          const delay = Math.min(2_147_483_647, Math.max(15_000, result.error.retry_after_ms ?? 0));
+          this.retryTimer = setTimeout(() => {
+            this.retryTimer = undefined;
+            if (!this.disposed && !this.session.directorySignal.aborted && this.binding?.canReceive()) {
+              this.requestDirectory(true);
+            }
+          }, delay);
+        }
         return;
       }
       if (!result.ok || result.value.kind !== "Page") throw new Error("Directory snapshot unavailable");

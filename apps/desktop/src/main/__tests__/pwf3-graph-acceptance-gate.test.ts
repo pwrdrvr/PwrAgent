@@ -265,7 +265,9 @@ function endpoint(id: NodeId, root: string, trace: Trace, services?: Pick<Federa
       snapshot: log.current, typedState: { dirId, path: "/repo", headShaShort: head, gitFlags: 1,
         ahead: 1, behind: 0, branchCount: 1, commitCount: 2, gitRev: revision },
     }),
-    gitDiff: async () => ({ items: [{ path: "file", patch: "+" + head }] }),
+    gitDiff: async ({ base }) => ({ items: base === "large"
+      ? Array.from({ length: 3 }, (_, i) => ({ path: String(i), patch: "+".repeat(30000) }))
+      : [{ path: "file", patch: "+" + head }] }),
     ptySnapshot: async () => ({ session: shell, screen: Buffer.alloc(0), reset: false }),
   };
   const writes: Partial<OwnerCommands> = {
@@ -1258,8 +1260,15 @@ it("keeps cancellation readable across five stalled TCP relays", async () => {
   start.resolve();
   try {
     await until(() => viewer["pending"] >= 31 * 64 * KiB, "aggregate stall");
-    await fenceRoute(net);
+    // The ordinary RPC crosses the high watermark. Its completion must
+    // reopen the carrier even though the relay readers are still blocked.
+    const diff = ok(await net.phone.app.domain("A")!.read({
+      tag: "git.diff", selector: { dirId: "dir", base: "large", head: "head" },
+    }, budget, signal));
+    expect(diff.items).toHaveLength(3);
+    await until(() => viewer["pending"] === 31 * 64 * KiB, "ordinary response consumed");
     expect(viewer["paused"]).toBe(false);
+    await fenceRoute(net);
     expect(hops.map(debt)).toEqual(Array(3).fill(31 * 64 * KiB));
     net.g1.routes.delete("A");
     net.g1.app.refreshNative();

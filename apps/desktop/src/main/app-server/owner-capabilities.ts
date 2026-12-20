@@ -55,11 +55,19 @@ export function ownerCapabilities(registry: Registry): OwnerCapabilitiesHost {
   return host;
 }
 
-export function subscribeLocalTranscript(registry: Registry, deliver: Parameters<typeof FederationCoordinator.subscribeTranscript>[1]["deliver"]) {
-  return FederationCoordinator.subscribeTranscript(ownerCapabilities(registry).transcripts, {
+export function subscribeLocalTranscript(registry: Registry,
+  deliver: Parameters<typeof FederationCoordinator.subscribeTranscript>[1]["deliver"],
+  onMembershipChange?: (flush: () => void) => () => void) {
+  const { transcripts } = ownerCapabilities(registry);
+  const stop = FederationCoordinator.subscribeTranscript(transcripts, {
     interested: () => true,
     deliver,
   });
+  const detach = onMembershipChange?.(() => transcripts.stream.flush());
+  return () => {
+    detach?.();
+    stop();
+  };
 }
 
 export function localEngine(owner: string, host: OwnerCapabilitiesHost, source?: SidebarSource, ports?: {

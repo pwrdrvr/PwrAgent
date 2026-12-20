@@ -200,6 +200,7 @@ export class Session {
   private writing = false;
   private flushScheduled = false;
   private pending = 0;
+  private pendingRelay = 0;
   private paused = false;
   private closed?: E;
   get closeCode() { return this.closed; }
@@ -967,6 +968,8 @@ export class Session {
     const { lane, streamId } = frame;
     this.inbound.change(lane, streamId, size);
     const retained = Math.max(size, frame.payload.length);
+    const relay = lane === 4 && streamId >= 0x40000000;
+    if (relay) this.pendingRelay += retained;
     this.pending += retained;
     if (!this.paused && this.pending >= receivePauseBytes) {
       this.paused = true;
@@ -997,8 +1000,12 @@ export class Session {
         this.consumed.consume(lane, streamId, size, flush);
       }
       this.pending -= retained;
+      if (relay) this.pendingRelay -= retained;
       this.flushCredit();
-      if (this.paused && this.pending < 512 * 1024) {
+      // A stalled relay can only drain after reading its cancellation.
+      // Keep the aggregate high watermark, but apply hysteresis to the
+      // remaining traffic independently of the credit-bounded relay window.
+      if (this.paused && this.pending < receivePauseBytes && this.pending - this.pendingRelay < 512 * 1024) {
         this.paused = false;
         this.port.resume();
       }

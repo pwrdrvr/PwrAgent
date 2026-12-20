@@ -106,7 +106,7 @@ it("bounds a stalled snapshot by frame count and retires buffered edits on cance
   }
 });
 
-it.each(["recover", "retire", "exhaust"])("keeps the session alive across busy directory reads, %s", async outcome => {
+it.each(["recover", "retire", "exhaust", "withdraw", "denied"])("keeps the session alive across busy directory reads, %s", async outcome => {
   vi.useFakeTimers();
   const controller = new AbortController();
   const { signal } = controller;
@@ -126,15 +126,36 @@ it.each(["recover", "retire", "exhaust"])("keeps the session alive across busy d
     expect(read).toHaveBeenCalledOnce();
     expect(close).not.toHaveBeenCalled();
     if (outcome === "retire") bridge.retireDirectory();
-    if (outcome === "recover") read.mockResolvedValue({
+    if (outcome === "denied") read.mockResolvedValue({
+      ok: false, error: { code: WireErrorCode.ERR_SCOPE_DENIED, retryable: false },
+    });
+    const restore = () => read.mockResolvedValue({
       ok: true, value: { kind: "Page", items: [peerRow(row(1))], resume_epoch: 5n, resume_seq: 1n,
         collection_rev: metadata, range_rev: metadata, baseline_token: metadata },
     });
+    if (outcome === "recover") restore();
     await vi.advanceTimersByTimeAsync(1);
     expect(read).toHaveBeenCalledTimes(outcome === "retire" ? 1 : 2);
     await vi.advanceTimersByTimeAsync(10_000);
     expect(read.mock.calls.length).toBeLessThanOrEqual(4);
     expect(install).toHaveBeenCalledTimes(outcome === "recover" ? 1 : 0);
+    if (outcome === "exhaust") {
+      // Repeated interest changes and updates cannot restart the retry burst.
+      for (let index = 0; index < 12; index++) {
+        bridge.startDirectory();
+        await bridge.handle({ lane: 1, frameType: 8, streamId: 0, flags: 0,
+          payload: encodeCbor(tuple(5, 0, 1, [peerRow(row(1))], [])) }, signal);
+      }
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(read).toHaveBeenCalledTimes(5);
+      expect(vi.getTimerCount()).toBe(1);
+    }
+    const calls = read.mock.calls.length;
+    if (outcome === "withdraw") bridge.retireDirectory();
+    restore();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(read).toHaveBeenCalledTimes(calls + Number(outcome === "exhaust"));
+    expect(install).toHaveBeenCalledTimes(outcome === "recover" || outcome === "exhaust" ? 1 : 0);
     expect(close).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   } finally {

@@ -2336,7 +2336,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   protected override nativeHistory(client: Client) {
     return async (request: Input<"readThread">) => {
       const anchored = request.before?.startsWith(historyPrefix);
-      if (!client.desktopHistory || !representable(request, "limit", "before", "federationTarget")
+      // Only Codex can redeem native transcript image slots. Select the
+      // inline representation before the first read, even on rich peers.
+      if ((request.backend ?? "codex") !== "codex" || !client.desktopHistory
+        || !representable(request, "limit", "before", "federationTarget")
         || (request.before !== undefined && !anchored)
         || (request.limit !== undefined && (!Number.isInteger(request.limit) || request.limit < 1 || request.limit > 200))) {
         if (anchored) throw new CommandError(E.ERR_CURSOR_EXPIRED);
