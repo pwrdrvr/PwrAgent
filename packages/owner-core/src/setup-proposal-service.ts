@@ -174,7 +174,15 @@ export function createSetupProposalService(ports: SetupPorts): {
     const prior = existing();
     if (prior) return prior;
     const record = await prepare(caller, project);
-    return existing() ?? publish(record, record.proposal).proposal;
+    const raced = existing();
+    if (raced) return raced;
+    try {
+      return publish(record, record.proposal).proposal;
+    } catch (error) {
+      const winner = existing();
+      if (winner) return winner;
+      throw error;
+    }
   }
 
   async function decide(input: SetupProposalDecision) {

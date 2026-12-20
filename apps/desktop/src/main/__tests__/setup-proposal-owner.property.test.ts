@@ -1,0 +1,104 @@
+import fc from "fast-check";
+import { expect, it } from "vitest";
+import { createSetupProposalService } from "@pwragent/owner-core/setup-proposal-service";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
+import { agent, approve, caller, fixture, project } from "./helpers/setup-proposal-fixture";
+
+it("rejects foreign identities, unlinked scope, grant insertion and changes after review", async () => {
+  for (const change of ["instanceId", "head", "revision", "repositoryKey", "requiredGrants", "prerequisites", "agent", "origin"]) {
+    const f = fixture();
+    f.ports.candidate = async () => agent;
+    await expect(f.requester.request(caller, "machine:*")).rejects.toThrow();
+    const p = await f.requester.request(caller, project);
+    await expect(f.requester.status({ ...caller, backend: "claude" }, p.id)).rejects.toThrow();
+    await expect(f.operator.decide(approve(p, ["semi_auto"]))).rejects.toThrow();
+    await expect(f.operator.decide(approve(p, ["pr_late", "pr_late"]))).rejects.toThrow();
+    if (change === "agent") f.ports.inspect = async () => ({ ...agent, stamp: "replaced" });
+    else if (change === "origin") f.ports.origin = () => undefined;
+    else if (change === "requiredGrants") f.plan.requiredGrants.pop();
+    else if (change === "prerequisites") f.plan.prerequisites.push({ grant: "pr_late", reason: "missing" });
+    else Object.assign(f.plan, { [change]: "changed" });
+    expect((await f.operator.decide(approve(p))).status, change).toBe("stale");
+    expect(f.effects.applied).toEqual([]);
+  }
+});
+
+it("does not accept a replay after the lease or identity changes during apply", async () => {
+  const f = fixture();
+  const p = await f.requester.request(caller, project);
+  const apply = f.ports.apply;
+  f.ports.apply = (...args) => {
+    f.ports.inspect = async () => null;
+    return apply(...args);
+  };
+  expect((await f.operator.decide(approve(p))).status).toBe("stale");
+  expect(f.effects.applied).toEqual([]);
+  f.ports.owner = () => ({ instanceId: "local", machineId: "other" });
+  await expect(f.operator.decide(approve(p))).rejects.toThrow();
+  expect(await f.operator.list()).toEqual([]);
+});
+
+it("requires a new version and review after expiry or interrupted application", async () => {
+  const clock = createSimulatedClock();
+  try {
+    const f = fixture();
+    const p = await f.requester.request(caller, project);
+    clock.set(p.expiresAt);
+    expect((await f.operator.decide(approve(p))).status).toBe("expired");
+    const next = await f.operator.decide({ ...approve(p), action: "refresh" });
+    await expect(f.operator.decide(approve(p))).rejects.toThrow();
+    const row = f.ports.store.get(next.id)!;
+    f.ports.store.write({ ...row, sequence: row.sequence + 1, applyingPid: 123, proposal: { ...next, status: "applying" } });
+    const restarted = createSetupProposalService({ ...f.ports, alive: () => false });
+    expect((await restarted.operator.list())[0].status).toBe("failed");
+    expect((await restarted.operator.decide({ ...approve(next), action: "retry" })).status).toBe("pending");
+    expect(f.effects.applied).toEqual([]);
+    expect(f.effects.created).toBe(0);
+  } finally {
+    clock.restore();
+  }
+});
+
+it("models one winning decision across reordered requests, approvals, denials and restarts", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(fc.boolean(), { minLength: 2, maxLength: 8 }), async (s, commands) => {
+    const f = fixture();
+    const { plan, create, candidate, inspect, resume } = f.ports;
+    f.ports.plan = s.scheduleFunction(plan);
+    f.ports.create = s.scheduleFunction(create);
+    f.ports.candidate = s.scheduleFunction(candidate);
+    f.ports.inspect = s.scheduleFunction(inspect);
+    f.ports.resume = s.scheduleFunction(resume);
+    const trace = async () => {
+      const [p, other] = await Promise.all([f.requester.request(caller, project), f.requester.request(caller, project)]);
+      expect(other.id).toBe(p.id);
+      const order: boolean[] = [];
+      await Promise.allSettled(commands.map(async yes => {
+        await s.schedule(Promise.resolve(), "decision");
+        order.push(yes);
+        const owner = createSetupProposalService(f.ports);
+        await owner.operator.decide(yes ? approve(p) : { id: p.id, version: p.version, action: "deny" });
+      }));
+      expect((await f.requester.status(caller, p.id)).status).toBe(order[0] ? "partial" : "denied");
+      expect(f.effects.created).toBe(Number(order[0]));
+      expect(f.effects.applied).toEqual(order[0] ? [["pr_late"]] : []);
+      expect(f.effects.wakes).toEqual([{ backend: "codex", threadId: "ordinary" }]);
+    };
+    let done = false;
+    const pending = trace().finally(() => { done = true; });
+    void pending.catch(() => undefined);
+    await drainSchedulerUntil(s, () => done);
+    await pending;
+  }), { numRuns: dstRunCount(20) });
+});
+
+it("replay cost stays independent of competing reads", async () => {
+  for (const n of [8, 16, 32]) {
+    const f = fixture();
+    const p = await f.requester.request(caller, project);
+    await f.operator.decide(approve(p));
+    const plans = f.effects.plans;
+    for (let i = 0; i < n; i++) await f.requester.request(caller, project);
+    expect(f.effects.plans).toBe(plans);
+    expect(f.effects.wakes).toHaveLength(1);
+  }
+});

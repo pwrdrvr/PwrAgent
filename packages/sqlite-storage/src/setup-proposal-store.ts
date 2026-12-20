@@ -1,4 +1,5 @@
 import type { SetupRecord, SetupStore } from "@pwragent/owner-core/setup-proposal-service";
+import { parseThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { SetupThread } from "@pwragent/shared/setup-proposal";
 import type { StateDb } from "./state-db";
 
@@ -10,6 +11,8 @@ export const SETUP_PROPOSAL_SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS setup_by_caller ON setup_proposals(origin, project, created DESC);
   CREATE INDEX IF NOT EXISTS setup_by_time ON setup_proposals(created DESC);
+  CREATE UNIQUE INDEX IF NOT EXISTS setup_open ON setup_proposals(origin, project)
+    WHERE status IN ('pending','blocked','applying');
   CREATE UNIQUE INDEX IF NOT EXISTS setup_applying ON setup_proposals(project) WHERE status = 'applying';
 `;
 
@@ -56,10 +59,10 @@ export class SetupProposalStore implements SetupStore {
 
   // Use the existing thread inventory. Never copy instructions into proposal metadata.
   agents(): SetupThread[] {
-    return this.db.raw.prepare(`SELECT json_extract(payload, '$.backend') AS backend,
-      json_extract(payload, '$.threadId') AS threadId FROM threads
+    const keys = this.db.raw.prepare(`SELECT thread_id FROM threads
       WHERE json_valid(payload) AND json_type(payload, '$.agent') = 'object'
-      ORDER BY thread_id`).all() as SetupThread[];
+      ORDER BY thread_id`).pluck().all() as string[];
+    return keys.flatMap(key => parseThreadIdentityKey(key) ?? []);
   }
 
   isolated(thread: SetupThread) {

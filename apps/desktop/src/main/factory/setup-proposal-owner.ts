@@ -24,9 +24,24 @@ export function wireSetupProposals(
   service: Parameters<typeof createDesktopFactorySetupReconciler>[0],
   owner: SetupPorts["owner"],
 ) {
-  const store = setupProposalStorage();
-  const overlay = getDesktopOverlayStore();
-  const reconciler = createDesktopFactorySetupReconciler(service);
+  const proposals = desktopSetupProposals(
+    registry, setupProposalStorage(), getDesktopOverlayStore(), createDesktopFactorySetupReconciler(service), owner,
+  );
+  registry.setupProposalOperator = proposals.operator;
+  registry.setSetupProposals(proposals.requester);
+  return () => {
+    registry.setSetupProposals(null);
+    registry.setupProposalOperator = undefined;
+  };
+}
+
+export function desktopSetupProposals(
+  registry: DesktopBackendRegistry,
+  store: ReturnType<typeof setupProposalStorage>,
+  overlay: Pick<ReturnType<typeof getDesktopOverlayStore>, "getThreadOverlayState">,
+  reconciler: Pick<SetupPorts, "plan" | "apply">,
+  owner: SetupPorts["owner"],
+) {
   const local = (thread: SetupThread, project: string) => {
     if (!isAppServerBackendKind(thread.backend) || registry.getThreadInfo(thread)?.archived) return;
     const row = registry.getCachedNavigationThread(thread);
@@ -55,7 +70,7 @@ export function wireSetupProposals(
     const stamp = createHash("sha256").update(JSON.stringify([agent, mode, tools, isolated])).digest("hex");
     return { backend: thread.backend, threadId: thread.threadId, name: agent.name, stamp };
   };
-  const proposals = createSetupProposalService({
+  return createSetupProposalService({
     store, owner, inspect, now: Date.now, alive: isProcessAlive,
     plan: project => reconciler.plan(project),
     apply: (plan, grants, authorize) => reconciler.apply(plan, grants, authorize),
@@ -81,17 +96,21 @@ export function wireSetupProposals(
         executionMode: "default", rejectExecutionModePromotion: true, agent: setupAgent,
         prAutoDispatchEnabled: false, mcpConnectionIds: [], mcpProviderServersEnabled: false,
         parentThreadBackend: origin.backend, parentThreadId: origin.threadId,
+        restrictWorker(child) {
+          if (child.backend !== origin.backend || child.threadId === origin.threadId) throw new Error("Unexpected setup worker.");
+          // This edge records creation, not a provider turn. No model sees the receipt.
+          const now = Date.now();
+          roles.start({
+            child, parent: { ...origin, turnId }, roleSlug: "setup-agent", roleName: setupAgent.name,
+            agentMode: "isolated", title: setupAgent.name, startedAt: now, finishedAt: now,
+            model: source.model, status: "completed",
+          }, () => roles.restrict(child, []));
+        },
       });
       const child = { backend: started.backend, threadId: started.threadId };
-      if (child.backend !== origin.backend || child.threadId === origin.threadId) throw new Error("Unexpected setup worker.");
-      // Record worker creation, not a fictitious provider turn. No model sees
-      // the receipt. Only the owner reconciler can consume its exact grants.
-      const now = Date.now();
-      roles.start({
-        child, parent: { ...origin, turnId }, roleSlug: "setup-agent", roleName: setupAgent.name,
-        agentMode: "isolated", title: setupAgent.name, startedAt: now, finishedAt: now,
-        model: source.model, status: "completed",
-      }, () => roles.restrict(child, []));
+      if (child.backend !== origin.backend || child.threadId === origin.threadId || roles.tools(child)?.length !== 0) {
+        throw new Error("Unable to verify setup worker restriction.");
+      }
       return child;
     },
     async resume(p) {
@@ -103,10 +122,4 @@ export function wireSetupProposals(
       await registry.deliverOwnerWakeup({ ...p.origin, text }, "setup:" + p.id + ":" + p.version, "Setup proposal updated", p.id);
     },
   });
-  registry.setupProposalOperator = proposals.operator;
-  registry.setSetupProposals(proposals.requester);
-  return () => {
-    registry.setSetupProposals(null);
-    registry.setupProposalOperator = undefined;
-  };
 }

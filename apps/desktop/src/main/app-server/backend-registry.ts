@@ -11698,6 +11698,8 @@ export class DesktopBackendRegistry {
 
   async startThread(params: {
     backend: AppServerBackendKind;
+    /** Owner-only. Establish a worker ceiling before publishing its Agent metadata. */
+    restrictWorker?: (thread: { backend: AppServerBackendKind; threadId: string }) => void;
     executionMode?: ThreadExecutionMode;
     rejectExecutionModePromotion?: true;
     cwd?: string;
@@ -11935,6 +11937,7 @@ export class DesktopBackendRegistry {
       backend,
       executionMode: requestedExecutionMode = "default",
       rejectExecutionModePromotion,
+      restrictWorker,
       directoryKey,
       linkedDirectories,
       workMode,
@@ -11956,6 +11959,7 @@ export class DesktopBackendRegistry {
       pendingStart: _pendingStart,
       ...request
     } = params;
+    let workerRestricted = !restrictWorker;
     const useAgentToolsMcp = backend === "codex" && this.resolveCodexAgentToolsMcpFn();
     const skillProfile = backend === "codex" && codexSkillProfileId
       ? getDesktopSettingsService().readModelsConfig().codex?.skillProfiles?.find(({ id }) => id === codexSkillProfileId)
@@ -12336,7 +12340,11 @@ export class DesktopBackendRegistry {
         () => stackWorktree ? stackWorktree.admit(submit) : submit(),
       ),
       rejection: (error) => userActionableMcpConnectionConfigError(error, mcpConnectionRegistrations),
-      recordAcceptance: (identity) => this.overlayStore.recordNavigationStartupCreation?.(identity),
+      recordAcceptance: (identity) => {
+        restrictWorker?.(identity);
+        workerRestricted = true;
+        this.overlayStore.recordNavigationStartupCreation?.(identity);
+      },
       bindPdf: ({ threadId }) => { pdfMcpRegistration?.bindThread(threadId); },
       rememberPending: async ({ threadId }) => {
         const pendingThreadKey = buildThreadIdentityKey(backend, threadId);
@@ -12421,6 +12429,7 @@ export class DesktopBackendRegistry {
         ...identity, connectionIds: mcpConnectionIds ?? [], providerServersEnabled: mcpProviderServersEnabled,
       }),
       persistAgent: async (identity) => {
+        if (!workerRestricted) throw new Error("Worker restriction was not persisted.");
         await this.overlayStore.setThreadAgent({ ...identity, agent: request.agent! });
         this.invalidateThreadListCache(backend);
       },
