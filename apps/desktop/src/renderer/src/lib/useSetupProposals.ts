@@ -1,7 +1,8 @@
-import { useSyncExternalStore } from "react";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { useMemo, useSyncExternalStore } from "react";
 import type { SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
-import { type DesktopApi, getDesktopApi } from "../../lib/desktop-api";
-import { isFederationViewerWindow } from "../../lib/federation-window";
+import { type DesktopApi, getDesktopApi } from "./desktop-api";
+import { isFederationViewerWindow } from "./federation-window";
 
 type Snapshot = {
   proposals?: SetupProposal[];
@@ -83,4 +84,25 @@ export function useSetupProposals() {
   }
   const state = useSyncExternalStore(store?.subscribe ?? noopSubscribe, store?.snapshot ?? empty);
   return { state, store, operator: Boolean(api?.decideSetupProposal) };
+}
+
+export function useSetupApprovals() {
+  const { state, operator } = useSetupProposals();
+  const proposals = state?.proposals;
+  return useMemo(() => operator ? proposals?.flatMap(({ origin, status, id, version, plan }) =>
+    status === "pending" || status === "blocked" ? [{
+      key: JSON.stringify(["setup", id, version]),
+      threadKey: buildThreadIdentityKey(origin.backend, origin.threadId),
+      origin, project: plan.projectKey,
+    }] : []) ?? [] : [], [operator, proposals]);
+}
+
+export function useSetupApprovalKeys(base: Record<string, boolean>) {
+  const pending = useSetupApprovals();
+  return useMemo(() => {
+    if (!pending.length) return base;
+    const keys = { ...base };
+    for (const entry of pending) keys[entry.threadKey] = true;
+    return keys;
+  }, [base, pending]);
 }

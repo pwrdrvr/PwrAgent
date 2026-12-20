@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { SetupProposal } from "@pwragent/shared/setup-proposal";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { SetupProposalCard } from "../SetupProposalCard";
-import { setupStore } from "../useSetupProposals";
+import { setupStore } from "../../../lib/useSetupProposals";
 
 afterEach(cleanup);
 
@@ -25,7 +25,7 @@ it("submits precisely the checked independent grants with the displayed version"
   fireEvent.click(screen.getByText("Review each"));
   expect(screen.getByLabelText("route_jev")).toBeDisabled();
   fireEvent.click(screen.getByLabelText("observe_merge"));
-  fireEvent.keyDown(screen.getByLabelText("track_project"), { key: "Enter", metaKey: true });
+  fireEvent.click(screen.getByRole("button", { name: "Approve" }));
   expect(decide).toHaveBeenCalledWith({ action: "approve", id: "setup", version: 3, grants: ["track_project"] });
 });
 
@@ -36,7 +36,8 @@ it("only accepts approvals while pending or independently actionable", () => {
   for (const status of statuses) {
     const decide = vi.fn();
     const view = render(<SetupProposalCard proposal={{ ...proposal, status }} busy={false} decide={decide} />);
-    fireEvent.keyDown(screen.getByRole("article"), { key: "Enter", ctrlKey: true });
+    const approve = screen.queryByRole("button", { name: "Approve" });
+    if (approve) fireEvent.click(approve);
     expect(decide, status).toHaveBeenCalledTimes(["pending", "blocked"].includes(status) ? 1 : 0);
     view.unmount();
   }

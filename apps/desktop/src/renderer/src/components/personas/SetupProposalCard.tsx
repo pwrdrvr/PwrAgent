@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { TaskThread } from "@pwragent/shared/assigned-agents";
 import type { FactorySetupGrant, SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
-import { useSetupProposals } from "./useSetupProposals";
+import { useSetupProposals } from "../../lib/useSetupProposals";
 import "./personas.css";
 
 export type PanelProps = {
@@ -24,6 +24,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
   decide?: (input: SetupProposalDecision) => void;
 } & Partial<PanelProps>) {
   const { plan, origin, agent, id, version, expiresAt, outcome } = proposal;
+  const [reason, setReason] = useState("");
   const [expanded, setExpanded] = useState(false);
   const [excluded, setExcluded] = useState<FactorySetupGrant[]>([]);
   const [expired, setExpired] = useState(() => expiresAt <= Date.now());
@@ -47,41 +48,60 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
     if (canApprove && Date.now() < expiresAt) decide?.({ id, version, action: "approve", grants });
   }
   function deny() {
-    if (pending && !expired && !busy) decide?.({ id, version, action: "deny" });
+    if (pending && !expired && !busy) decide?.({ id, version, action: "deny", ...(reason.trim() ? { reason: reason.trim() } : {}) });
   }
+  const readback = outcome?.readback ?? [];
+  const applied = status === "applied" && readback.length > 0;
+  const before = new Map(plan.changes.map((change) => [change.setting, change.before]));
+  const rows = applied ? readback.map(({ setting, value }) => ({
+    setting, before: before.get(setting), after: value,
+  })) : plan.changes;
+  const raises = plan.changes.filter((item) =>
+    item.grant === "open_ready_pr" || item.grant === "repair_push" || item.grant === "semi_auto");
   return (
-    <article className="persona-card" aria-label="Setup proposal" onKeyDown={(event) => {
-      if (!decide || !pending || !(event.metaKey || event.ctrlKey)
-        || !["Enter", "Backspace"].includes(event.key)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (!event.repeat) {
-        if (event.key === "Enter") approve();
-        else deny();
-      }
-    }}>
-      <header className="persona-row"><strong>Setup proposal · v{version}</strong>
-        <span role="status">{labels[status]}</span>
+    <article className="transcript-request persona-card" aria-label="Setup proposal"
+      data-kind="setup-proposal" data-status={status}>
+      <header className="persona-row">
+        <strong>Setup proposal · Configure PwrAgnt on this machine</strong>
+        {version > 1 && <span className="chip">v{version}</span>}
+        <span role="status">{status === "applying" && <span className="pending-spinner" />}
+          {applied ? "Applied · read back" : labels[status]}
+        </span>
       </header>
-      <div>{agent ? agent.name : "Create Agent"} · {plan.instanceId} · {plan.projectKey}</div>
-      {plan.repositoryKey && <div>Repository · {plan.repositoryKey}</div>}
-      <div>Expires {new Date(expiresAt).toLocaleString()} · Merge observation only</div>
-      <div>Grants · {plan.requiredGrants.join(", ")}</div>
-      {plan.changes.map((change, i) => (
-        <div key={i}><code>{change.setting} · {valueText(change.before)} → {valueText(change.after)}</code> ({change.grant})</div>
-      ))}
-      {plan.prerequisites.map(({ grant, reason }, i) => <div key={i}>Blocked · {grant} · {reason}</div>)}
+      <div>Who applies it · {agent ? agent.name + " · Existing Agent" : "New Setup Agent (created if you approve)"}</div>
+      <div>{plan.instanceId} · {plan.projectKey} {plan.repositoryKey && "· " + plan.repositoryKey}</div>
+      {pending && <div>Approve to apply these changes once. Expires {new Date(expiresAt).toLocaleString()}</div>}
+      <div>Grants · <code>{plan.requiredGrants.join(", ")}</code></div>
+      <section aria-label={applied ? "Actual settings" : "Changes"}>
+        <strong>{applied ? "Actual settings" : "Changes"}</strong>
+        <div className="persona-diff persona-head"><span>Setting</span><span>{applied ? "Was" : "Now"}</span>
+          <span>{applied ? "Effective now" : "Proposed"}</span></div>
+        {rows.map(({ setting, before: previous, after }, i) => <div key={i} className="persona-diff">
+          <code>{setting}</code><code>{applied && !before.has(setting) ? "—" : valueText(previous)}</code>
+          <code>{valueText(after)}</code>
+        </div>)}
+        {plan.info?.map(({ setting, value }, i) => <div key={i}>{setting} · {value}</div>)}
+      </section>
+      {raises.length > 0 && pending && <div><strong>You’re raising</strong>
+        {raises.map(({ setting, after, grant }) => <div key={setting}>
+          {grant === "open_ready_pr" && "Single ready PR · "}<code>{setting} → {valueText(after)}</code>
+        </div>)}
+      </div>}
+      <strong>Not included</strong>
+      <div>Unlinked branches aren’t picked up. Only branches a thread worked on.</div>
+      {plan.prerequisites.map(({ grant, reason }, i) => <div key={i}>{grant} · {reason}</div>)}
+      <div>Merge · Observation only</div>
+      {status === "denied" && <div>No changes made</div>}
       {proposal.reason && <div>{proposal.reason}</div>}
-      {outcome && <section aria-label="Actual settings">
+      {outcome && !applied && readback.length > 0 && <section aria-label="Actual settings">
         <strong>Actual settings</strong>
-        {outcome.readback.map(({ setting, value }, i) => <div key={i}><code>{setting} · {valueText(value)}</code></div>)}
-        {outcome.remaining.map(({ grant, reason }, i) => <div key={i}>{grant} · {reason}</div>)}
+        {readback.map(({ setting, value }) => <div key={setting}><code>{setting} · {valueText(value)}</code></div>)}
       </section>}
+      {outcome?.remaining.map(({ grant, reason }, i) => <div key={i}>{grant} · {reason}</div>)}
       {error && <div role="alert">{error}</div>}
       {decide && <div className="persona-row">
         {(pending || status === "stale") && status !== "expired" && <>
-          <button className="button button--primary" disabled={!canApprove} onClick={approve}
-            aria-keyshortcuts="Meta+Enter Control+Enter">Approve</button>
+          <button className="button button--primary" disabled={!canApprove} onClick={approve}>Approve</button>
           <button className="button button--secondary" aria-expanded={expanded}
             onClick={() => setExpanded(!expanded)}>Review each</button>
           {expanded && <div className="persona-grants">
@@ -92,12 +112,14 @@ export function SetupProposalCard({ proposal, busy, error, decide, onOpenThread 
                   ? prev.filter((item) => item !== grant) : [...prev, grant])} />{grant}</label>
             ))}
           </div>}
-          <button className="button button--secondary" disabled={busy || !pending} onClick={deny}
-            aria-keyshortcuts="Meta+Backspace Control+Backspace">Deny</button>
+          <button className="button button--secondary" disabled={busy || !pending} onClick={deny}>Deny</button>
+          {pending && <input aria-label="Reason for denial" placeholder="Reason for denial (optional)"
+            value={reason} onChange={(event) => setReason(event.target.value)} />}
         </>}
         {["expired", "stale", "blocked", "partial"].includes(status) &&
           <button className="button button--secondary" disabled={busy}
-            onClick={() => decide({ id, version, action: "refresh" })}>Refresh</button>}
+            onClick={() => decide({ id, version, action: "refresh" })}>{status === "partial"
+              ? "Propose remaining changes" : "Refresh proposal"}</button>}
         {status === "failed" && <button className="button button--secondary" disabled={busy}
           onClick={() => decide({ id, version, action: "retry" })}>Retry</button>}
       </div>}
@@ -127,10 +149,6 @@ function SetupList({ origin, onOpenThread }: { origin?: TaskThread } & Partial<P
       ))}
     </section>
   );
-}
-
-export function SetupAttentionMirror() {
-  return <SetupList />;
 }
 
 export function ThreadSetup({ origin }: { origin: TaskThread }) {

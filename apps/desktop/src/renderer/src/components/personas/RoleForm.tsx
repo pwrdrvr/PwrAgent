@@ -58,12 +58,6 @@ export function RoleForm({ draft, directory, busy, save, cancel }: {
   }
   return (
     <form className="persona-card persona-form" ref={form} aria-label={label}
-      onKeyDown={(event) => {
-        if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-          event.preventDefault();
-          if (!event.repeat) event.currentTarget.requestSubmit();
-        }
-      }}
       onSubmit={(event) => {
         event.preventDefault();
         if (!valid || busy || discard) return;

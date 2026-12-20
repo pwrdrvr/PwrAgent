@@ -1,3 +1,4 @@
+import { EffectiveGrants } from "./EffectiveGrants";
 import { useMemo, useRef, useState } from "react";
 import type { AssignedAgent } from "@pwragent/shared/assigned-agents";
 import type { PersonaDirectory, PersonaMutation, PersonaRelationship, PersonaWorker } from "@pwragent/shared/persona-directory";
@@ -36,6 +37,7 @@ function Worker({ worker, role, onOpenThread }: PanelProps & { worker: PersonaWo
       {worker.fullAccess && <span className="chip"><TerminalIcon size={14} /> Full access</span>}
     </div>
     <div>{worker.name} · {worker.status} · {worker.projectKey ?? "All projects"}</div>
+    <EffectiveGrants grants={worker.grants} />
     {worker.blockedReason && <div>{worker.blockedReason}</div>}
     <button className="button button--secondary" onClick={() => onOpenThread(worker.backend, worker.threadId)}>Open thread</button>
   </div>;
@@ -161,7 +163,7 @@ export function AgentsPanel({ onOpenThread }: PanelProps) {
       <div className="persona-detail">
         {draft ? <RoleForm directory={directory} draft={draft} busy={busy} cancel={() => setDraft(undefined)} save={save} />
           : role && <>
-            <button className="button button--secondary persona-back" onClick={() => setSelected(undefined)}>Back</button>
+            <button className="button button--secondary persona-back" onClick={() => setSelected(undefined)}>‹ Agents</button>
             <RoleDetails key={JSON.stringify([role.id, role.updatedAt])} role={role} directory={directory} index={index}
               disabled={busy || !editable} mutate={save} edit={setDraft} onOpenThread={onOpenThread} />
           </>}

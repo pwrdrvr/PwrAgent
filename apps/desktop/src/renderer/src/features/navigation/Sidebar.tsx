@@ -1,4 +1,3 @@
-import { SetupAttentionMirror } from "../../components/personas/SetupProposalCard";
 import { SidebarModelCatalog } from "../DaybreakIndicator";
 import type { ThreadPlacementActionOptions, ThreadPlacementUndoEntry, ThreadPlacementUndoKind } from "../../lib/useThreadActionUndo";
 import {
@@ -4967,7 +4966,6 @@ function SidebarContent(props: SidebarProps) {
             onPointerOut={hoverStableSnapshot.onPointerOut}
             onPointerOver={hoverStableSnapshot.onPointerOver}
           >
-            {props.browseMode === "attention" && !federationViewer ? <SetupAttentionMirror /> : null}
             {attentionScope && props.onAttentionScopeChange ? (
               <AttentionScopeStrip
                 scope={attentionScope}

@@ -1,3 +1,5 @@
+import { getDesktopApi } from "../../lib/desktop-api";
+import { useSetupApprovals } from "../../lib/useSetupProposals";
 import { useCallback, useMemo, useState } from "react";
 import type { SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
@@ -406,6 +408,7 @@ export function useApprovalNotices(
     waits, ciApprovalTodos = NO_TODOS, selectedThreadKey, threadTitleForKey, onReview, respond,
     reviewCiDeployment, runningTodoIds = NO_IDS,
   } = input;
+  const setups = useSetupApprovals();
   const [confirmingKey, setConfirmingKey] = useState<string>();
   const [ciErrors, setCiErrors] = useState<ReadonlyMap<string, string>>(() => new Map());
   const ciApprovals = useMemo(() => ciApprovalTodos.flatMap((todo) => threadTodoCiApprovals(todo)
@@ -429,17 +432,17 @@ export function useApprovalNotices(
   // only pending requests.
   const hide = useCallback((keys: readonly string[]): void => {
     setHiddenKeys((current) => {
-      const pending = new Set([...waits, ...ciApprovals].map((entry) => entry.key));
+      const pending = new Set([...waits, ...ciApprovals, ...setups].map((entry) => entry.key));
       const next = new Set([...current, ...keys].filter((key) => pending.has(key)));
       return next.size === current.size && [...next].every((key) => current.has(key))
         ? current
         : next;
     });
-  }, [waits, ciApprovals]);
+  }, [waits, ciApprovals, setups]);
   const onHide = useCallback((wait: OperatorWait): void => hide([wait.key]), [hide]);
   const onHideAll = useCallback((): void => {
-    hide([...waits.filter(isApprovalNoticeWait), ...ciApprovals].map((entry) => entry.key));
-  }, [hide, waits, ciApprovals]);
+    hide([...waits.filter(isApprovalNoticeWait), ...ciApprovals, ...setups].map((entry) => entry.key));
+  }, [hide, waits, ciApprovals, setups]);
   // A sent answer keeps its notice busy until `respond` settles. Each change
   // drops keys for requests that are gone.
   const setAnswer = useCallback((key: string, answer: ApprovalNoticeAnswer): void => {
@@ -490,6 +493,24 @@ export function useApprovalNotices(
         waits, selectedThreadKey, hiddenKeys, threadTitleForKey, onReview, onHide, onHideAll,
         ...(onAnswer ? { onAnswer, answers } : {}),
       }),
+      ...setups.filter(({ key, threadKey }) => threadKey !== selectedThreadKey && !hiddenKeys.has(key))
+        .map(({ key, threadKey, project, origin }): AppNoticeToastNotice => ({
+          id: approvalNoticeId(key),
+          title: "Setup proposal waiting",
+          message: project,
+          tone: "warning",
+          autoDismiss: false,
+          dismissLabel: "Hide notice. The proposal stays open in its thread.",
+          dismissGroup: {
+            key: "operator-approvals", label: "approval notices", actionLabel: "Hide all", onDismissAll: onHideAll,
+          },
+          threadLink: { ...origin, title: threadTitleForKey(threadKey) },
+          actions: [{
+            label: "Review", tone: "primary",
+            onClick: () => { void getDesktopApi()?.openThreadInMainWindow?.(origin); },
+          }],
+          onDismiss: () => hide([key]),
+        })),
       ...shownCiApprovals.map(({ key, todo, approval, approvable }) => toCiApprovalNotice(key, todo, approval,
         threadTitleForKey, ciTexts, () => hide([key]), onHideAll,
         approvable && reviewCiDeployment
@@ -514,6 +535,6 @@ export function useApprovalNotices(
     ];
   }, [
     waits, selectedThreadKey, hiddenKeys, threadTitleForKey, onReview, onHide, onHideAll,
-    onAnswer, answers, ciApprovals, hide, reviewCiDeployment, confirmingKey, runningTodoIds, ciErrors, setCiError,
+    onAnswer, answers, ciApprovals, setups, hide, reviewCiDeployment, confirmingKey, runningTodoIds, ciErrors, setCiError,
   ]);
 }

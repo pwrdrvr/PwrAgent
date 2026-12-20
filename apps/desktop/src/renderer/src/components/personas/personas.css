@@ -102,7 +102,7 @@
   display: none;
 }
 
-@media (width < 720px) {
+@media (width < 640px) {
   .persona-directory {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -114,5 +114,60 @@
 
   .persona-detail .persona-back {
     display: inline-flex;
+  }
+}
+
+.persona-card.transcript-request {
+  container-type: inline-size;
+  width: auto;
+  border-inline-start: 3px solid var(--accent);
+}
+
+.persona-card:is([data-status="denied"], [data-status="expired"]) {
+  border-inline-start-color: var(--text-muted);
+}
+
+.persona-card:is([data-status="partial"], [data-status="blocked"], [data-status="stale"]) {
+  border-inline-start-color: var(--status-warning);
+}
+
+.persona-card[data-status="failed"] {
+  border-inline-start-color: var(--danger-text);
+}
+
+.persona-card[data-status="applied"] {
+  border-inline-start-color: var(--status-ok);
+}
+
+.persona-diff {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 4px 0;
+}
+
+@container (width < 640px) {
+  .persona-diff {
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  }
+
+  .persona-diff.persona-head {
+    display: none;
+  }
+
+  .persona-diff code:first-child {
+    grid-column: 1 / -1;
+  }
+
+  .persona-diff code:last-child {
+    grid-column: 3;
+    grid-row: 2;
+  }
+
+  .persona-diff::after {
+    content: "→";
+    grid-column: 2;
+    grid-row: 2;
   }
 }
