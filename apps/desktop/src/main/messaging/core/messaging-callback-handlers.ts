@@ -531,6 +531,11 @@ export class MessagingCallbackHandlers {
   ): Promise<MessagingPendingIntentRecord | undefined> {
     const clicked = event.sourceSurface;
     const actionId = event.actionId ?? event.interaction.id;
+    if (actionId.startsWith("review:") && newest?.intent.kind === "review") {
+      const handle = await this.resolveCallbackHandleForEvent(event);
+      if (handle) return handle.pendingIntentId === newest.id ? newest : undefined;
+      if (clicked && !isSameMessagingSurface(clicked, newest.surface)) return undefined;
+    }
     if (actionId.startsWith("approval:")) {
       if (newest?.intent.kind !== "approval") return undefined;
       // Action ids (such as approval:mcp:accept) are shared by every card.

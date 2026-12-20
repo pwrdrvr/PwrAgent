@@ -191,6 +191,16 @@ export class MessagingBackendEventRouter {
       );
     }
     const scheduledAction = scheduledActionForBackendEvent(event);
+    if (scheduledAction?.kind === "review" && scheduledAction.review?.todo
+      && scheduledAction.status !== "dispatching") {
+      await this.context.host().handleThreadTodosChanged?.({
+        backend: event.backend,
+        threadId,
+        at: this.context.now(),
+        federationTarget: event.federationTarget?.scope === "remote" ? event.federationTarget : undefined,
+      });
+      return;
+    }
     if (
       scheduledAction?.origin === "messaging"
       && scheduledAction.status === "failed"

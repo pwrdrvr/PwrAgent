@@ -22,6 +22,7 @@ import {
 } from "@pwragent/shared/contracts/thread-todos";
 import type { AppServerBackendKind, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { StartReviewRequest } from "@pwragent/shared/contracts/agent";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import { findModelOption } from "@pwragent/shared/model-context-variant";
 import type { MessagingActivityStorage } from "@pwragent/owner-core/messaging-activity-storage";
@@ -55,6 +56,7 @@ import type {
 } from "./messaging-callback-helpers";
 import { readStringValue } from "./messaging-command-helpers";
 import { buildConfirmationIntent, buildErrorIntent } from "./messaging-renderer.js";
+import { isSameMessagingSurface } from "./messaging-callback-helpers.js";
 import type { MessagingRequestSource, MessagingStoreLike } from "./messaging-storage";
 import {
   buildTodoAccessPickerIntent,
@@ -163,8 +165,8 @@ export interface MessagingTodoWorkflowHost {
   readonly presentReviewPicker: (
     binding: MessagingBindingRecord,
     event: MessagingInboundEvent,
-    options?: { pullRequest?: string },
-  ) => Promise<void>;
+    options?: { pullRequest?: string; todoId?: string; targetSurface?: MessagingSurfaceRef },
+  ) => Promise<MessagingPendingIntentRecord | undefined>;
   readonly attachStartedThreadToChildConversation: (params: {
     binding: MessagingBindingRecord;
     event: MessagingInboundEvent;
@@ -184,12 +186,15 @@ export interface MessagingTodoWorkflowContext {
     | "findActiveBindingsForThread"
     | "findActivePendingIntentForChannel"
     | "getBinding"
+    | "getPendingIntent"
     | "upsertBinding"
     | "upsertPendingIntent"
   >;
   readonly backend: Pick<
     MessagingBackendBridge,
     | "listBackends"
+    | "createScheduledThreadAction"
+    | "listScheduledThreadActions"
     | "listThreadTodos"
     | "listTodoMachineTargets"
     | "resolveThreadTodo"
@@ -201,6 +206,9 @@ export interface MessagingTodoWorkflowContext {
   readonly logger: MessagingControllerLogger;
   readonly host: () => MessagingTodoWorkflowHost;
 }
+
+// Controllers share the owner queue even when it is visible in several chats.
+const reviewAdmissionLock = new PerKeyAsyncLock();
 
 export class MessagingTodoWorkflow {
   private readonly renderLock = new PerKeyAsyncLock();
@@ -389,8 +397,8 @@ export class MessagingTodoWorkflow {
             id: this.context.host().newIntentId("todos-empty"),
             capabilityProfile: this.context.capabilityProfile,
             createdAt: this.context.now(),
-            title: "No open to-dos",
-            body: "This thread currently has no open to-do cards.",
+            title: "No actionable to-dos",
+            body: "This thread has no to-do cards ready for action.",
           }),
           currentBinding,
           event,
@@ -487,6 +495,12 @@ export class MessagingTodoWorkflow {
       return;
     }
     this.context.host().rememberHumanMessagingSource(binding, event);
+
+    const state = this.getNavigatorState(binding.id);
+    if (state.activeSubmode === "review" && state.activePendingIntentId
+      && await this.context.store.getPendingIntent(state.activePendingIntentId, { now: this.context.now() })) {
+      return;
+    }
 
     if (
       actionId === "todo:refresh"
@@ -1211,18 +1225,32 @@ export class MessagingTodoWorkflow {
     }
 
     if (action.type === "start_review") {
-      this.recordTodoAudit({
-        binding,
-        event,
-        todo,
-        action: actionId,
-        summary: `Opened review picker for to-do: ${todo.title}`,
+      await this.renderLock.run(binding.id, async () => {
+        const current = await this.context.store.getBinding(binding.id);
+        if (!current || current.revokedAt) return;
+        const surface = current.todoSurface ?? current.pinnedTodoSurface;
+        if (event.sourceSurface && !isSameMessagingSurface(event.sourceSurface, surface)) return;
+        const pending = await this.context.host().presentReviewPicker(current, event, {
+          pullRequest: action.pullRequest,
+          todoId: todo.id,
+          targetSurface: this.context.capabilityProfile.text.supportsMessageEdit ? surface : undefined,
+        });
+        if (!pending) return;
+        this.stateByBindingId.set(current.id, {
+          ...this.getNavigatorState(current.id),
+          selectedTodoId: todo.id,
+          activeSubmode: "review",
+          activePendingIntentId: pending.id,
+          lastRenderedFingerprint: undefined,
+        });
+        this.recordTodoAudit({
+          binding: current,
+          event,
+          todo,
+          action: actionId,
+          summary: `Opened review picker for to-do: ${todo.title}`,
+        });
       });
-      await this.context.host().presentReviewPicker(
-        binding,
-        event,
-        action.pullRequest ? { pullRequest: action.pullRequest } : undefined,
-      );
       return false;
     }
 
@@ -1895,6 +1923,60 @@ export class MessagingTodoWorkflow {
     await this.syncBindingNavigator(binding, { automatic: false, event });
   }
 
+  async admitTodoReview(
+    binding: MessagingBindingRecord,
+    todoId: string,
+    request: StartReviewRequest,
+  ): Promise<"started" | "scheduled"> {
+    const backendBridge = this.context.backend;
+    const create = backendBridge.createScheduledThreadAction?.bind(backendBridge);
+    if (!create || !backendBridge.listScheduledThreadActions) {
+      throw new Error("This owner does not support review to-do admission.");
+    }
+    const { backend, threadId, federationTarget, ...review } = request;
+    const key = JSON.stringify([federationTarget, backend, threadId, todoId]);
+    return await reviewAdmissionLock.run(key, async () => {
+      const { todos } = await this.listOpenTodosForBinding(binding);
+      const todo = todos.find((candidate) => candidate.id === todoId);
+      if (todo?.action?.type !== "start_review") {
+        throw new Error("That review to-do is no longer available to start.");
+      }
+      if (threadTodoBlockingItems(todo).length > 0) {
+        throw new Error("Check the remaining required items on the review to-do before starting it.");
+      }
+      const { action } = await create({
+        backend,
+        threadId,
+        federationTarget,
+        kind: "review",
+        origin: "messaging",
+        scheduledFor: this.context.now(),
+        displayText: todo.title,
+        review: { ...review, todo: { id: todoId } },
+      });
+      if (action.status === "failed" || action.status === "cancelled") {
+        throw new Error(action.errorMessage ?? "The owner could not start the review.");
+      }
+      return action.status === "started" ? "started" : "scheduled";
+    });
+  }
+
+  async finishTodoReviewSetup(
+    binding: MessagingBindingRecord,
+    event: MessagingInboundEvent,
+    pendingIntentId: string,
+  ): Promise<void> {
+    const state = this.getNavigatorState(binding.id);
+    if (state.activePendingIntentId === pendingIntentId) {
+      this.stateByBindingId.set(binding.id, {
+        ...state,
+        activePendingIntentId: undefined,
+        activeSubmode: undefined,
+      });
+    }
+    await this.safeSyncBindingNavigator(binding, { automatic: false, event });
+  }
+
   private async executeSimpleDispatch(
     binding: MessagingBindingRecord,
     event: MessagingInboundCallbackEvent,
@@ -2539,7 +2621,7 @@ export class MessagingTodoWorkflow {
       }
     } else if (primarySurface && canEditInPlace) {
       try {
-        await this.context.host().deliver(
+        const result = await this.context.host().deliver(
           buildTodoRetiredIntent({
             id: this.context.host().newIntentId("todo-retire"),
             binding,
@@ -2550,12 +2632,16 @@ export class MessagingTodoWorkflow {
           binding,
           event,
         );
+        if (!retiredText && result.failureReason !== "target_not_found"
+          && (result.outcome === "failed" || result.outcome === "discarded")) return binding;
       } catch (error) {
         this.context.logger.debug?.("messaging todo retirement update failed", {
           bindingId: binding.id,
           error: error instanceof Error ? error.message : String(error),
           threadId: binding.threadId,
         });
+        // Keep the owned surface so a later Refresh can strip its markup.
+        if (!retiredText) return binding;
       }
     }
 
@@ -2907,10 +2993,20 @@ export class MessagingTodoWorkflow {
       status: "open",
       ...(federationTarget?.scope === "remote" ? { federationTarget } : {}),
     });
-    return {
-      todos: response.todos.filter((todo) => todo.status === "open"),
-      mergeMethods: response.mergeMethods,
-    };
+    let todos = response.todos.filter((todo) => todo.status === "open");
+    if (this.context.backend.listScheduledThreadActions && todos.some((todo) => todo.action?.type === "start_review")) {
+      const { actions } = await this.context.backend.listScheduledThreadActions({
+        backend: binding.backend,
+        threadId: binding.threadId,
+        federationTarget,
+      });
+      const admittedIds = new Set(actions.flatMap((action) =>
+        action.review?.todo && (action.status === "scheduled" || action.status === "dispatching" || action.status === "queued" || action.status === "held")
+          ? [action.review.todo.id] : [],
+      ));
+      todos = todos.filter((todo) => !admittedIds.has(todo.id));
+    }
+    return { todos, mergeMethods: response.mergeMethods };
   }
 
   private targetFederationTargetFor(
@@ -3023,7 +3119,7 @@ export class MessagingTodoWorkflow {
         id: this.context.host().newIntentId("todo-stale"),
         createdAt: this.context.now(),
         title: "To-do unavailable",
-        body: "That to-do card is no longer open. Use /todos to view current cards.",
+        body: "That to-do card is no longer actionable. Use /todos to view current cards.",
         recoverable: true,
       }),
       binding,

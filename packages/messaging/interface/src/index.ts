@@ -1246,6 +1246,8 @@ export type MessagingReviewIntent = MessagingBaseSurfaceIntent & {
     backend: AppServerBackendKind;
     threadId: ThreadIdentifier;
     phase: MessagingReviewPhase;
+    /** Owner to-do that opened this picker. */
+    todoId?: string;
     runMode?: ReviewRunMode;
     afterReview?: ReviewAfterAction;
     cwd?: string;

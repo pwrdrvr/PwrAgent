@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import {
   BUILT_IN_ROLES,
   resolveEffectivePermissions,
@@ -70,8 +71,10 @@ function makeTopicChannel(topicId = "topic-100"): MessagingChannelRef {
 
 function makeCallbackEvent(params: {
   actionId: string;
+  handle?: string;
   actorId?: string;
   channel?: MessagingChannelRef;
+  sourceSurface?: MessagingSurfaceRef;
   value?: Record<string, unknown>;
 }): MessagingInboundCallbackEvent {
   return {
@@ -81,9 +84,10 @@ function makeCallbackEvent(params: {
     actor: { platformUserId: params.actorId ?? "user-1", displayName: "Alice" },
     interaction: {
       channel: (params.channel ?? makeTopicChannel()).channel,
-      id: params.actionId,
+      id: params.handle ?? params.actionId,
     },
     actionId: params.actionId,
+    sourceSurface: params.sourceSurface,
     value: params.value as MessagingInboundCallbackEvent["value"],
     receivedAt: 2_000,
   };
@@ -126,6 +130,8 @@ function createRbacProvider(policy: RbacPolicy): MessagingRbacPolicyProvider {
 
 async function createTodoHarness(options: {
   initialTodos?: ThreadTodo[];
+  reviewAdmission?: "started" | "queued" | "failed";
+  failTodoRetirementOnce?: boolean;
   supportsPin?: boolean;
   supportsChildTopics?: boolean;
   rbacPolicy?: RbacPolicy;
@@ -141,6 +147,8 @@ async function createTodoHarness(options: {
   const store = new MessagingStore(path.join(tempDir, "messaging-state.json"));
   const channel = options.channel ?? makeTopicChannel();
   let todos: ThreadTodo[] = [...(options.initialTodos ?? [])];
+  let failTodoRetirement = options.failTodoRetirementOnce;
+  const scheduledActions: ScheduledThreadAction[] = [];
   let surfaceCounter = 0;
   let clock = 5_000;
   const delivered: MessagingSurfaceIntent[] = [];
@@ -162,6 +170,7 @@ async function createTodoHarness(options: {
     toolUse: true,
     approvalRequests: true,
     multiDirectoryThreads: true,
+    startReview: true,
   };
   const defaultExecutionModes = [
     { mode: "default" as const, label: "Default", available: true, isDefault: true },
@@ -225,6 +234,10 @@ async function createTodoHarness(options: {
     capabilityProfile: PERMISSIVE_CAPABILITY_PROFILE,
     deliver: vi.fn(async (intent: MessagingSurfaceIntent): Promise<MessagingDeliveryResult> => {
       delivered.push(intent);
+      if (failTodoRetirement && intent.id.startsWith("todo-retire:")) {
+        failTodoRetirement = false;
+        return { channel: channel.channel, deliveredAt: ++clock, outcome: "failed" };
+      }
       if (intent.kind === "dismiss") {
         return {
           channel: channel.channel,
@@ -298,6 +311,34 @@ async function createTodoHarness(options: {
   });
 
   const backend: MessagingBackendBridge = {
+    getNavigationLaunchpadConfig: vi.fn(async () => ({
+      protocol: 2 as const,
+      revision: "todo-fixture",
+      unchanged: false as const,
+      defaults: { backend: "codex" as const, model: "gpt-5.4", reasoningEffort: "medium", executionMode: "default" as const },
+    })),
+    submitReview: vi.fn(async (req) => ({
+      status: "started" as const,
+      response: { backend: req.backend, threadId: req.threadId, reviewThreadId: req.threadId, turnId: "review-turn" },
+    })),
+    listScheduledThreadActions: vi.fn(async () => ({
+      actions: scheduledActions.filter((action) => action.status === "queued"),
+    })),
+    createScheduledThreadAction: vi.fn(async (request) => {
+      const action: ScheduledThreadAction = {
+        ...request,
+        id: `review-${scheduledActions.length + 1}`,
+        origin: "messaging",
+        status: options.reviewAdmission ?? "queued",
+        createdAt: clock,
+        updatedAt: clock,
+      };
+      scheduledActions.push(action);
+      if (action.status === "started") {
+        todos = todos.map((todo) => todo.id === action.review?.todo?.id ? { ...todo, status: "done" } : todo);
+      }
+      return { action };
+    }),
     getNavigationSnapshot: vi.fn(async () => ({
       backend: "codex" as const,
       fetchedAt: clock,
@@ -446,6 +487,7 @@ async function createTodoHarness(options: {
     delivered,
     resolveCalls,
     runActionCalls,
+    scheduledActions,
     setAccessCalls,
     store,
     setTodos(next: ThreadTodo[]) {
@@ -455,6 +497,125 @@ async function createTodoHarness(options: {
 }
 
 describe("messaging todo navigator workflow", () => {
+  it("hides an admitted queued review across Refresh and reopens it if the owner rejects it", async () => {
+    const todo = makeTodo({ id: "review", action: { type: "start_review" } });
+    const next = makeTodo({ id: "next" });
+    const harness = await createTodoHarness({ initialTodos: [todo, next] });
+    await harness.controller.handleThreadTodosChanged({ backend: "codex", threadId: "thread-1", at: 6000 });
+    const surface = (await harness.store.getBinding(harness.binding.id))?.todoSurface;
+    const open = () => harness.controller.handleInboundEvent(makeCallbackEvent({
+      actionId: "todo:dispatch:start_review", sourceSurface: surface, value: { todoId: todo.id },
+    }));
+    await open();
+    const start = () => harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "review:summary:start" }));
+    await Promise.all([start(), start()]);
+    expect(harness.scheduledActions, JSON.stringify(harness.delivered.at(-1))).toHaveLength(1);
+    expect(harness.scheduledActions[0]?.review?.todo).toEqual({ id: todo.id });
+    expect(harness.resolveCalls).toHaveLength(0);
+    const refresh = () => harness.controller.handleInboundEvent(makeCallbackEvent({
+      actionId: "todo:refresh", sourceSurface: surface, value: { todoId: todo.id },
+    }));
+    await refresh();
+    expect(harness.delivered.at(-1)).toMatchObject({ text: expect.stringContaining(next.title) });
+    await open();
+    await start();
+    expect(harness.scheduledActions).toHaveLength(1);
+
+    const action = harness.scheduledActions[0]!;
+    action.status = "failed";
+    await harness.controller.handleBackendEvent({
+      backend: "codex",
+      notification: { method: "thread/scheduledAction/updated", params: { action } },
+    });
+    await refresh();
+    expect(harness.delivered.at(-1)).toMatchObject({ text: expect.stringContaining(todo.title) });
+  });
+
+  it("retries a failed keyboard cleanup on Refresh without admitting the review again", async () => {
+    const todo = makeTodo({ id: "review", action: { type: "start_review" } });
+    const harness = await createTodoHarness({
+      initialTodos: [todo], reviewAdmission: "started", failTodoRetirementOnce: true,
+    });
+    await harness.controller.handleThreadTodosChanged({ backend: "codex", threadId: "thread-1", at: 6000 });
+    const surface = (await harness.store.getBinding(harness.binding.id))?.todoSurface;
+    await harness.controller.handleInboundEvent(makeCallbackEvent({
+      actionId: "todo:dispatch:start_review", sourceSurface: surface, value: { todoId: todo.id },
+    }));
+    await harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "review:summary:start", sourceSurface: surface }));
+    expect(harness.delivered.at(-1)).toMatchObject({ title: "Review started" });
+    expect((await harness.store.getBinding(harness.binding.id))?.todoSurface).toEqual(surface);
+    const beforeRefresh = harness.delivered.length;
+    await harness.controller.handleInboundEvent(makeCallbackEvent({
+      actionId: "todo:refresh", sourceSurface: surface, value: { todoId: todo.id },
+    }));
+    expect(harness.delivered.slice(beforeRefresh)).toContainEqual(expect.objectContaining({
+      kind: "status", targetSurface: surface, delivery: expect.objectContaining({ replaceMarkup: true }), actions: [],
+    }));
+    expect((await harness.store.getBinding(harness.binding.id))?.todoSurface).toBeUndefined();
+    await harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "review:summary:start", sourceSurface: surface }));
+    expect(harness.scheduledActions).toHaveLength(1);
+  });
+
+  it("keeps the picker available on refused admission and restores the to-do on Cancel", async () => {
+    const todo = makeTodo({ id: "review", action: { type: "start_review" } });
+    const harness = await createTodoHarness({ initialTodos: [todo], reviewAdmission: "failed" });
+    await harness.controller.handleThreadTodosChanged({ backend: "codex", threadId: "thread-1", at: 6000 });
+    const surface = (await harness.store.getBinding(harness.binding.id))?.todoSurface;
+    await harness.controller.handleInboundEvent(makeCallbackEvent({
+      actionId: "todo:dispatch:start_review", sourceSurface: surface, value: { todoId: todo.id },
+    }));
+    const pending = harness.delivered.at(-1)!;
+    await harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "review:summary:start", sourceSurface: surface }));
+    expect(harness.delivered.at(-1)).toMatchObject({ title: "Review could not start", recoverable: true });
+    expect(await harness.store.getPendingIntent(pending.id, { now: 6000 })).toBeDefined();
+    await harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "review:cancel", sourceSurface: surface }));
+    expect(harness.delivered.at(-1)).toMatchObject({ kind: "status", targetSurface: surface, text: expect.stringContaining(todo.title) });
+    expect(harness.resolveCalls).toHaveLength(0);
+  });
+
+  it("rejects a superseded review picker handle even when a newer picker reuses its surface", async () => {
+    const todo = makeTodo({ id: "review", action: { type: "start_review" } });
+    const harness = await createTodoHarness({ initialTodos: [todo] });
+    await harness.controller.handleThreadTodosChanged({ backend: "codex", threadId: "thread-1", at: 6000 });
+    const surface = (await harness.store.getBinding(harness.binding.id))?.todoSurface;
+    const open = () => harness.controller.handleInboundEvent(makeCallbackEvent({
+      actionId: "todo:dispatch:start_review", sourceSurface: surface, value: { todoId: todo.id },
+    }));
+    await open();
+    const oldPicker = harness.delivered.at(-1)!;
+    await harness.store.upsertCallbackHandle({
+      id: "old-picker-handle", handle: "old-picker-handle", actionId: "review:summary:start",
+      channel: harness.channel, bindingId: harness.binding.id, allowedActorIds: ["user-1"],
+      surface, pendingIntentId: oldPicker.id, createdAt: 1_000, updatedAt: 1_000, expiresAt: 10_000,
+    });
+    await harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "review:cancel", sourceSurface: surface }));
+    await open();
+    expect(harness.delivered.at(-1)).toMatchObject({ kind: "review", targetSurface: surface });
+    await harness.controller.handleInboundEvent(makeCallbackEvent({
+      actionId: "review:summary:start", sourceSurface: surface, handle: "old-picker-handle",
+    }));
+    expect(harness.scheduledActions).toHaveLength(0);
+    await harness.controller.handleInboundEvent(makeCallbackEvent({ actionId: "review:summary:start", sourceSurface: surface }));
+    expect(harness.scheduledActions).toHaveLength(1);
+  });
+
+  it("replaces the pinned to-do controls with review setup when Start review is tapped", async () => {
+    const todo = makeTodo({ id: "review", action: { type: "start_review" } });
+    const harness = await createTodoHarness({ initialTodos: [todo] });
+    await harness.controller.handleThreadTodosChanged({ backend: "codex", threadId: "thread-1", at: 6000 });
+    const surface = (await harness.store.getBinding(harness.binding.id))?.todoSurface;
+    expect(surface).toBeDefined();
+    await harness.controller.handleInboundEvent(makeCallbackEvent({
+      actionId: "todo:dispatch:start_review", sourceSurface: surface, value: { todoId: todo.id },
+    }));
+    expect(harness.delivered.at(-1)).toMatchObject({
+      kind: "review",
+      targetSurface: surface,
+      delivery: { mode: "update", replaceMarkup: true },
+    });
+    expect(harness.resolveCalls).toHaveLength(0);
+  });
+
   it("never posts or edits the navigator for a contained agent draft", async () => {
     const card = makeTodo({ id: "proposal", title: "Review", action: { type: "start_thread", prompt: "Review" } });
     const harness = await createTodoHarness({ initialTodos: [card] });

@@ -1629,6 +1629,40 @@ describe("sqlite write metrics", () => {
     }
   });
 
+  it("bounds owner writes when messaging admits a busy thread's review to-do", async () => {
+    const thread = { backend: "codex" as const, threadId: "thread-1" };
+    const todos = new ThreadTodoService({ store: new ThreadTodoStore(stateDb) });
+    const { todo } = todos.add({ ...thread, input: { title: "Review", action: { type: "start_review" } } });
+    const registry = {
+      publishLocalEvent: vi.fn(async () => undefined),
+      submitReview: vi.fn(async () => ({ status: "scheduled", pendingReviewId: "review-1", invokingTurnId: "busy-turn" })),
+    } as unknown as DesktopBackendRegistry;
+    const scheduler = new ScheduledThreadActionService({
+      registry,
+      store: new ScheduledThreadActionStore(stateDb),
+      now: () => 2_000,
+    });
+    try {
+      const { result, writes } = await measureSqliteWrites(() => scheduler.create({
+        ...thread,
+        kind: "review",
+        origin: "messaging",
+        scheduledFor: 2_000,
+        displayText: todo.title,
+        review: { target: { type: "uncommittedChanges" }, todo: { id: todo.id } },
+      }));
+      expect(result.action.status).toBe("queued");
+      expect(todos.get(todo.id).status).toBe("open");
+      expectSqliteWriteBudget({
+        scenario: "messaging-review-todo-admission",
+        note: "One operator dispatch creates, claims and queues the scheduled review. The source to-do resolves only when the review starts.",
+        writes,
+      });
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
   it("holds one queued scheduled action to its write budget", async () => {
     const actionStore = new ScheduledThreadActionStore(stateDb);
     actionStore.create({

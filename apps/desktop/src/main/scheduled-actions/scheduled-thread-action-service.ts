@@ -531,7 +531,11 @@ export class ScheduledThreadActionService {
   ): Promise<ScheduledThreadActionMutationResponse> {
     const current = this.requireAction(request.id);
     if (request.turn) request = { ...request, turn: withOwnerTurnFlags(request.turn, current.turn?.steerFallbackInputSource, current.turn?.reviewFix) };
-    if (request.review) request = { ...request, review: { ...request.review, todo: current.review?.todo } };
+    if (request.review) request = { ...request, review: {
+      ...request.review,
+      todo: current.review?.todo,
+      messagingSource: current.review?.messagingSource,
+    } };
     const candidate = {
       ...current,
       ...request,
@@ -765,6 +769,7 @@ export class ScheduledThreadActionService {
           backend: action.backend,
           threadId: action.threadId,
           idempotencyKey: action.id,
+          messagingSource: action.review.messagingSource,
           target: action.review.target,
           delivery: action.review.delivery ?? "inline",
           runMode: action.review.runMode,
