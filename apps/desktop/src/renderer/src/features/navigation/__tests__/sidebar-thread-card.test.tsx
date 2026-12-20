@@ -715,25 +715,48 @@ describe("sidebar thread card", () => {
     shown = hoverOpen("a");
     fireEvent.click(within(shown).getByRole("button", { name: "More thread actions", hidden: true }));
     expect(screen.getByRole("menu")).toBeInTheDocument();
-    expect(card()).toBeNull();
+    expect(card()).toBe(shown);
   });
 
-  it("opens the card's ⋮ menu beside the row's own ⋮, not where the card was", () => {
-    // The card closes as its menu opens. Anchored to the card's button, the
-    // menu floated out over the transcript with nothing under it.
-    renderSidebar({ threads: [thread("a")], onArchiveThread: async () => undefined });
+  it("hangs the card's ⋮ menu from that ⋮, with the card held up until the menu closes", () => {
+    // Found by the operator: the card closed and the menu opened beside the
+    // row's own ⋮ in the list, away from the button that was clicked.
+    renderSidebar({ threads: [thread("a"), thread("b")], onArchiveThread: async () => undefined });
     const shown = hoverOpen("a");
     const layout = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
     vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
       if (this.classList.contains("thread-row__overflow-button")) return new DOMRect(400, 130, 26, 24);
-      if (this.classList.contains("sidebar-thread-card__icon")) return new DOMRect(900, 600, 28, 28);
+      if (this.classList.contains("sidebar-thread-card__icon")) return new DOMRect(500, 600, 28, 28);
       return layout.call(this);
     });
     fireEvent.click(within(shown).getByRole("button", { name: "More thread actions", hidden: true }));
-    expect(card()).toBeNull();
     const menu = screen.getByRole("menu");
-    expect({ left: menu.style.left, top: menu.style.top }).toEqual({ left: "400px", top: "158px" });
-    expect(row("a").querySelector(".thread-row__overflow-button")).toHaveAttribute("aria-expanded", "true");
+    expect({ left: menu.style.left, top: menu.style.top }).toEqual({ left: "500px", top: "632px" });
+    expect(menu).toHaveClass("thread-context-menu--over-card");
+
+    // Leaving the card for its menu, pressing in the menu, or crossing
+    // another row on the way keeps the card, past every grace and delay.
+    fireEvent.mouseEnter(shown);
+    fireEvent.mouseLeave(shown);
+    fireEvent.pointerDown(menu);
+    move(document.querySelector(".sidebar")!, rowTitle("b"));
+    act(() => vi.advanceTimersByTime(PROJECT_CARD_HOVER_DELAY_MS * 4));
+    expect(card()).toBe(shown);
+    expect(shown).toHaveTextContent("Thread a");
+
+    // Closing the menu, with the pointer away from the card, closes the card.
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(card()).toBeNull();
+  });
+
+  it("takes the card's ⋮ menu with a card that closes under it", () => {
+    renderSidebar({ threads: [thread("a")], onArchiveThread: async () => undefined });
+    fireEvent.click(within(hoverOpen("a")).getByRole("button", { name: "More thread actions", hidden: true }));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    act(() => { window.dispatchEvent(new Event("blur")); });
+    expect(card()).toBeNull();
+    expect(screen.queryByRole("menu")).toBeNull();
   });
 
   // Found by the scaling audit: every hover, and every navigation update
