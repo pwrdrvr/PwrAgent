@@ -588,7 +588,9 @@ export class Pwf3OtlpExporter {
       body: { stringValue: sanitizeAttrValue(params.body, 128) },
       attributes: attrs,
     });
-    this.revision += 1;
+    // Include an initial gauge snapshot with the runtime enable log. Later
+    // logs have their own queue and do not invalidate cumulative metrics.
+    if (this.revision === 0) this.revision++;
   }
 
   buildMetricsPayload(nowMs = this.now()): OtlpMetricsPayload {
@@ -719,14 +721,17 @@ export class Pwf3OtlpExporter {
     const targetRevision = this.revision;
     const logsToSend = this.pendingLogs.splice(0, MAX_PENDING_LOGS);
     let logsDelivered = logsToSend.length === 0;
+    let pendingPeak = 0;
     try {
       if (isDirty) {
         const metricsPayload = this.buildMetricsPayload(now);
+        pendingPeak = this.lag;
         this.lag = 0;
         await this.postJson(`${this.endpoint}/v1/metrics`, metricsPayload, stopSignal);
         if (this.stopped || stopSignal.aborted) {
           return false;
         }
+        pendingPeak = 0;
         this.exportedRevision = Math.max(this.exportedRevision, targetRevision);
       }
       if (logsToSend.length > 0) {
@@ -765,6 +770,9 @@ export class Pwf3OtlpExporter {
       if (this.stopped || stopSignal.aborted) {
         return false;
       }
+      // Heartbeats continue while the POST is in flight. Retain both peaks
+      // until metrics succeed, independently of later log or trace failures.
+      this.lag = Math.max(this.lag, pendingPeak);
       if (!logsDelivered && logsToSend.length > 0) {
         this.requeueLogs(logsToSend);
       }

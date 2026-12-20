@@ -235,7 +235,6 @@ export class Pwf3ObservabilityHub {
     }
     this.otlp?.setBeforeFlush(() => this.syncConnectionGauges());
     this.otlp?.start();
-    this.syncConnectionGauges();
   }
 
   stop(): void {
@@ -341,7 +340,6 @@ export class Pwf3ObservabilityHub {
     this.otlpSource = "runtime";
     this.otlp.setBeforeFlush(() => this.syncConnectionGauges());
     this.otlp.start();
-    this.syncConnectionGauges();
     this.otlp.recordLogEvent({
       severity: "INFO",
       body: "federation.observability.otlp.enabled",
@@ -447,7 +445,6 @@ export class Pwf3ObservabilityHub {
         replaced,
       },
     });
-    this.syncConnectionGauges();
 
     session.signal.addEventListener("abort", () => {
       const stillOwner = this.activeSessions.get(peerId) === tracked;
@@ -494,7 +491,6 @@ export class Pwf3ObservabilityHub {
           replaced: tracked.replaced,
         },
       });
-      this.syncConnectionGauges();
     }, { once: true });
 
     return {
@@ -556,7 +552,8 @@ export class Pwf3ObservabilityHub {
     });
   }
 
-  syncConnectionGauges(): void {
+  // Sample once at export time, including after a burst of reconnects.
+  private syncConnectionGauges(): void {
     if (!this.otlp) return;
     this.otlp.setActiveConnections("pwf3", this.activeSessions.size);
     if (this.hooks.countLegacyConnections) {
