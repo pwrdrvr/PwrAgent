@@ -409,6 +409,7 @@ export function registerFederationIpcHandlers(): void {
         initialThread: request.initialThread
           ? {
               backend: request.initialThread.backend,
+              federationTarget: request.target,
               ...(request.initialThread.messageId
                 ? { messageId: request.initialThread.messageId }
                 : {}),

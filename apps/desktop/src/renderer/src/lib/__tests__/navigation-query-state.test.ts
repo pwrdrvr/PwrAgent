@@ -1,4 +1,6 @@
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type {
   NavigationQueryEntry,
   NavigationQueryPage,
@@ -9,6 +11,7 @@ import {
   applyNavigationPage,
   applyNavigationSelectedDetail,
   beginNavigationPageRead,
+  canonicalizeNavigationSelectionKey,
   createNavigationPageState,
   failNavigationPageRead,
   navigationFallbackAnchor,
@@ -16,6 +19,7 @@ import {
   navigationIdentityFromThreadKey,
   navigationPageErrorCopy,
   navigationSelectionAuthorizesComposer,
+  navigationThreadSelectionKey,
   selectNavigationIdentity,
 } from "../navigation-query-state";
 import type { NavigationSelectionState } from "../navigation-query-state";
@@ -277,5 +281,67 @@ describe("missing navigation anchors", () => {
     expect(navigationPageErrorCopy("Federation peer peer-1 is not connected.")).toBeUndefined();
     expect(navigationPageErrorCopy("Target federation peer is not connected.")).toBeUndefined();
     expect(navigationPageErrorCopy(undefined)).toBeUndefined();
+  });
+});
+
+describe("canonicalizeNavigationSelectionKey", () => {
+  it("is idempotent, agrees with navigationIdentityFromThreadKey, and preserves non-thread keys", () => {
+    const backend = fc.constantFrom("codex", "claude", "acp:grok");
+    const threadId = fc.stringMatching(/^[a-z0-9-]{1,12}$/);
+    const instanceId = fc.constantFrom("pwr_m2_max", "pwr_studio");
+    const windowTarget: fc.Arbitrary<FederationTarget | undefined> = fc.oneof(
+      fc.constant(undefined),
+      fc.constant({ scope: "local" as const }),
+      instanceId.map((id) => ({ scope: "remote" as const, instanceId: id })),
+    );
+    const key = fc.oneof(
+      fc.constant(undefined),
+      fc.tuple(backend, threadId).map(([b, id]) => `${b}:${id}`),
+      fc.tuple(backend, threadId).map(([b, id]) => `local:${b}:${id}`),
+      fc.tuple(instanceId, backend, threadId).map(([inst, b, id]) => `remote:${inst}:${b}:${id}`),
+      fc.constantFrom(
+        "launchpad:directory:/repo",
+        "federated-launchpad:pwr_m2_max",
+        "starting-launchpad:op-1",
+        "pending-thread-start:start-1",
+      ),
+    );
+
+    fc.assert(
+      fc.property(key, windowTarget, (raw, target) => {
+        const canonical = canonicalizeNavigationSelectionKey(raw, target);
+        // Idempotent across repeated canonicalization.
+        expect(canonicalizeNavigationSelectionKey(canonical, target)).toBe(canonical);
+        if (!raw) {
+          expect(canonical).toBeUndefined();
+          return;
+        }
+        const identity = navigationIdentityFromThreadKey(raw, target);
+        if (identity) {
+          const expected = target?.scope === "remote" && !identity.ownerInstanceId
+            ? `local:${navigationThreadSelectionKey(identity)}`
+            : navigationThreadSelectionKey(identity);
+          expect(canonical).toBe(expected);
+          // Re-parsing the canonical key yields the exact same identity.
+          expect(navigationIdentityFromThreadKey(canonical!, target)).toEqual(identity);
+        } else {
+          expect(canonical).toBe(raw);
+        }
+      }),
+      { numRuns: Number(process.env.MBT_RUNS ?? 50) },
+    );
+  });
+
+  // Pinned fast-check counterexample: an explicit local key inside a remote
+  // viewer must remain explicit rather than silently rebinding to the remote owner.
+  it("preserves explicit local prefix under a remote window target", () => {
+    const remote = { scope: "remote" as const, instanceId: "pwr_m2_max" };
+    const canonical = canonicalizeNavigationSelectionKey("local:codex:0", remote);
+    expect(canonical).toBe("local:codex:0");
+    expect(canonicalizeNavigationSelectionKey(canonical, remote)).toBe("local:codex:0");
+    expect(navigationIdentityFromThreadKey(canonical!, remote)).toEqual({
+      backend: "codex",
+      threadId: "0",
+    });
   });
 });
