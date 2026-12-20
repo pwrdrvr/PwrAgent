@@ -119,7 +119,7 @@ export function createSetupProposalService(ports: SetupPorts): {
       await ports.resume(structuredClone(proposal));
     } catch {
       return publish(terminal, {
-        ...proposal, reason: [proposal.reason, "Automatic thread delivery failed. Check setup_status."].filter(Boolean).join(" "),
+        ...proposal, deliveryFailed: true,
       }).proposal;
     }
     return proposal;
@@ -260,6 +260,14 @@ export function createSetupProposalService(ports: SetupPorts): {
 
   return {
     requester: {
+      recordRefusal(caller, id) {
+        const record = store.get(id);
+        if (!record) return;
+        const p = record.proposal;
+        if (!open(p) || p.selfApprovalRefused || expired(p) || !same(identity(caller), p.origin)
+          || !caller.turnId || !ports.origin(p.origin, p.plan.projectKey, caller.turnId)) return;
+        publish(record, { ...p, selfApprovalRefused: true });
+      },
       async discover(caller, project) {
         const { agent, plan } = (await prepare(caller, project)).proposal;
         return { agent, plan };

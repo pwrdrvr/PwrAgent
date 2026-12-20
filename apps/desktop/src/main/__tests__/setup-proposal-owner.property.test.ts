@@ -140,8 +140,8 @@ it("keeps a denied decision terminal when the origin cannot accept its wakeup", 
   f.ports.resume = async () => { throw new Error("offline"); };
   const p = await f.requester.request(caller, project);
   const denied = await f.operator.decide({ id: p.id, version: p.version, action: "deny", reason: "No changes" });
-  expect(denied.reason).toContain("No changes");
-  expect(denied.reason).toContain("delivery failed");
+  expect(denied.reason).toBe("No changes");
+  expect(denied.deliveryFailed).toBe(true);
   expect(await f.operator.decide(approve(p))).toEqual(denied);
   expect(f.effects.applied).toEqual([]);
   expect(f.effects.created).toBe(0);

@@ -26,6 +26,13 @@ it("persists across reopen, excludes racing duplicates and budgets one approved 
     expect(await again.operator.decide(approve(result))).toEqual(result);
     expect(again.effects.applied).toEqual([]);
     const p = await again.requester.request({ ...caller, turnId: "next" }, project);
+    const { writes: refused } = await measureSqliteWrites(async () => {
+      for (const threadId of ["another", caller.threadId, caller.threadId]) {
+        again.requester.recordRefusal?.({ ...caller, threadId, turnId: "next" }, p.id);
+      }
+    });
+    expect(reopened.get(p.id)?.proposal).toEqual({ ...p, selfApprovalRefused: true });
+    expectSqliteWriteBudget({ scenario: "setup-refusal", note: "One refusal notice per version, including repeated attempts.", writes: refused });
     const row = reopened.get(p.id)!;
     expect(reopened.write({ ...row, proposal: { ...p, id: "race" } })).toBe(false);
     expectSqliteWriteBudget({ scenario: "setup-proposal", note: "One request, operator claim, worker binding and effective outcome.", writes });

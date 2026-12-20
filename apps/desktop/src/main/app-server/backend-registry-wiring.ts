@@ -1442,6 +1442,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       : options?.agentToolMcpServer ??
         new AgentToolMcpServer({
           verifyCodexThreadId: true,
+          onSetupRefusal: (context, id) => ports.setupProposals?.requester.recordRefusal?.(context, id),
           // Agents that cannot load skills natively are told where each SKILL.md is.
           ...(writesBundledSkills ? { resolveBundledSkillRoot: writeListedSkillRoot } : {}),
           resolveCallContext: (context) =>

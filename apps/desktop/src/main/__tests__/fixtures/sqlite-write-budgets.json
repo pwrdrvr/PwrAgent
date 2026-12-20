@@ -1,4 +1,5 @@
 {
+  "setup-refusal": {"commits": 1, "note": "One refusal notice per version, including repeated attempts.", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 1},
   "persona-pause": {"commits": 1, "note": "Pause one idle assigned role", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
   "setup-worker": {"commits": 11, "note": "Approve once, including registry creation, lineage and tool ceiling.", "observedWalBytes": 168920, "rowsChanged": 13, "statements": 13},
   "setup-proposal": {"commits": 4, "note": "One request, operator claim, worker binding and effective outcome.", "observedWalBytes": 82432, "rowsChanged": 4, "statements": 4},

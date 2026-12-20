@@ -88,6 +88,10 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     expect(pending!.plan.requiredGrants).toContain("pr_late");
     expect(registry.getNavigationPendingRequestThreadKeysByKind().approvalRequestThreadKeys.has("codex:" + threadId)).toBe(true);
     expect((await call("setup_request", { projectKey, action: "approve" })).isError).toBe(true);
+    expect((await call("setup_approve", { proposalId: pending!.id })).isError).toBe(true);
+    expect((await operator.list())[0]).toMatchObject({
+      id: pending!.id, status: pending!.status, selfApprovalRefused: true, approvedGrants: [],
+    });
     expect(start).toHaveBeenCalledTimes(1);
     expect(save).not.toHaveBeenCalled();
     const decision = { id: pending!.id, version: pending!.version, action: "approve", grants: ["pr_late"] } as const;

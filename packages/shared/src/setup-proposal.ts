@@ -66,6 +66,8 @@ export type SetupProposalDecision = { id: string; version: number } & (
 );
 
 export interface SetupProposalRequester {
+  /** Audit an already refused request. Cannot resolve, refresh or issue a grant. */
+  recordRefusal?(caller: SetupCaller, proposalId: string): void;
   discover(caller: SetupCaller, projectKey: string): Promise<SetupDiscovery>;
   request(caller: SetupCaller, projectKey: string): Promise<SetupProposal>;
   status(caller: SetupCaller, proposalId: string): Promise<SetupProposal>;
