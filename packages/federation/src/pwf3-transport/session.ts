@@ -297,8 +297,43 @@ export class Session {
     this.retiredDirect.set(streamId, (this.retiredDirect.get(streamId) ?? 0n) | scope);
   }
 
+  // The carrier write releases the decoded frame and admits the next
+  // ordered write. The downstream WINDOW_UPDATE releases the inbound
+  // wire charge. Either completion can arrive first.
+  private readonly forwarded = new WeakMap<Pwf3Frame, { consumed: boolean; bytes: number }>();
+  private readonly heldCredit = new Map<number, number>();
+
+  deferRelayCredit(frame: Pwf3Frame) {
+    const { streamId } = frame;
+    const receipt = { consumed: false, bytes: 0 };
+    this.forwarded.set(frame, receipt);
+    return () => {
+      if (receipt.consumed) return;
+      receipt.consumed = true;
+      if (receipt.bytes) this.releaseRelayCredit(streamId, receipt.bytes);
+    };
+  }
+
+  private releaseRelayCredit(streamId: number, bytes: number) {
+    const held = this.heldCredit.get(streamId);
+    if (!held) return; // Retirement already flushed the remainder.
+    if (held === bytes) this.heldCredit.delete(streamId);
+    else this.heldCredit.set(streamId, held - bytes);
+    if (this.closed) return;
+    try {
+      this.consumed.consume(4, streamId, bytes, true);
+      this.flushCredit();
+    } catch (error) {
+      this.close(error === flow ? flow : protocol);
+    }
+  }
+
   retireRelayStream(streamId: number) {
     this.retiredRelays.add(streamId);
+    // Keep the mux charge until the peer returns it, but never run a
+    // retired producer's callbacks or hold the surviving leg's credit.
+    this.realtimeCredit.delete(streamId);
+    this.releaseRelayCredit(streamId, this.heldCredit.get(streamId) ?? 0);
     this.relayLifetimes.get(streamId)?.abort();
     this.relayLifetimes.delete(streamId);
     this.relaySignals.delete(streamId);
@@ -388,6 +423,7 @@ export class Session {
     this.keys?.zeroize();
     this.lifetime.abort();
     this.realtimeCredit.clear();
+    this.heldCredit.clear();
     this.subscriptions.close();
     for (const { task } of this.running.values()) task.abort();
     for (const task of this.dataTasks.values()) task.abort();
@@ -530,14 +566,16 @@ export class Session {
     return new Promise((resolve, reject) => {
       if (this.closed || !this.remoteRole || !(frame.lane === 4 || frame.lane === 5 || isPublication(frame)
         || (frame.lane === 2 && frame.frameType === 5))) throw new Error("Invalid stream send");
+      if (consumed && frame.lane !== 4) throw new Error("Consumption callback requires a realtime stream");
+      const lifetime = frame.lane === 4 && frame.streamId >= 0x40000000
+        ? this.streamSignal(dataScope(frame), frame.streamId) : this.signal;
       const closed = () => complete(false);
       const complete = (sent: boolean) => {
-        this.lifetime.signal.removeEventListener("abort", closed);
+        lifetime.removeEventListener("abort", closed);
         if (sent) resolve();
         else reject(new Error("PWF3 stream interrupted"));
       };
-      this.lifetime.signal.addEventListener("abort", closed, { once: true });
-      if (consumed && frame.lane !== 4) throw new Error("Consumption callback requires a realtime stream");
+      lifetime.addEventListener("abort", closed, { once: true });
       this.enqueue(frame, undefined, complete, consumed);
     });
   }
@@ -727,7 +765,7 @@ export class Session {
       };
     }
     if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, bytes.length);
-    if (frame.lane === 4) {
+    if (frame.lane === 4 && !this.retiredRelays.has(frame.streamId)) {
       const queue = this.realtimeCredit.get(frame.streamId) ?? new Set();
       queue.add({ remaining: bytes.length, done: item.consumed });
       this.realtimeCredit.set(frame.streamId, queue);
@@ -926,8 +964,12 @@ export class Session {
     // on our same-numbered call. Keep its handler off the reply queue,
     // where stream items and the terminal response must stay ordered.
     const key = lane === 2 && frame.frameType === 1 ? "request/" + streamId : lane + "/" + streamId;
-    // RPC_CANCEL must be able to interrupt a handler waiting on its abort signal.
-    const cancel = lane === 2 && frame.frameType === 4;
+    // Resets and explicit cancellation must reach handlers blocked on
+    // their own abort signal. An ordinary TCP EOF stays behind all bytes.
+    const cancel = (lane === 2 && frame.frameType === 4)
+      || (lane === 4 && streamId >= 0x40000000 && (frame.frameType === 6
+        || (frame.frameType === 5 && frame.payload.length === 2
+          && Buffer.from(frame.payload).readUInt16BE() === E.ERR_CANCELLED)));
     const previous = cancel ? undefined : this.deliveries.get(key);
     const run = () => this.closed ? undefined : this.dispatch(frame);
     const work = previous ? previous.then(run) : this.dispatch(frame);
@@ -935,7 +977,13 @@ export class Session {
       if (this.closed) return;
       const stream = (lane === 2 && frame.frameType === 5) || (lane === 3 && frame.frameType === 1);
       const flush = !stream || !!(frame.flags & Pwf3Flag.END_STREAM) || this.deliveries.get(key) === done;
-      this.consumed.consume(lane, streamId, size, flush);
+      const receipt = lane === 4 && this.forwarded.get(frame);
+      if (receipt && !receipt.consumed && !this.retiredRelays.has(streamId)) {
+        receipt.bytes = size;
+        this.heldCredit.set(streamId, (this.heldCredit.get(streamId) ?? 0) + size);
+      } else {
+        this.consumed.consume(lane, streamId, size, flush);
+      }
       this.pending -= retained;
       this.flushCredit();
       if (this.paused && this.pending < 512 * 1024) {
@@ -980,6 +1028,21 @@ export class Session {
     queueMicrotask(() => this.dispatchError(streamId, code, true));
   }
 
+  // A socket connect, write or viewer callback can outlive the binding.
+  // Retirement frees its delivery slot even if the callback never returns.
+  private async deliverRelay(frame: Pwf3Frame, signal: AbortSignal) {
+    let cancel!: () => void;
+    const retired = new Promise<void>(resolve => { cancel = () => resolve(); });
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      await Promise.race([this.options.handle(frame, signal, this), retired]);
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
+  }
+
   private async dispatch(frame: Pwf3Frame) {
     const { lane, streamId, frameType } = frame;
     if (lane !== 2) {
@@ -1013,24 +1076,20 @@ export class Session {
       } else if (scope === 1n) {
         if (frameType !== 5 && !this.navigationAllowed(frame, false)) return this.close(E.ERR_SCOPE_DENIED);
       } else if (lane === 4) {
-        const signal = this.streamSignal(scope, streamId);
         if (!this.realtimeAllowed(scope)) return this.close(E.ERR_PROFILE_UNSUPPORTED);
+        // A late reset can follow a refused setup. Only setup creates a
+        // desktop relay lifetime, never an unbound data or close frame.
+        if (this.options.directionalStreams && streamId >= 0x40000000 && !this.relayLifetimes.has(streamId)) return;
+        const signal = this.streamSignal(scope, streamId);
         if (signal.aborted) {
           // Delayed data and close frames can cross a grant renewal. TCP_OPEN
           // always requests a new binding, even if it reuses a retired ID.
           if (streamId >= 0x40000000 || (frameType !== 3 && ((this.retiredDirect.get(streamId) ?? 0n) & scope))) return;
           return this.close(E.ERR_SCOPE_DENIED);
         }
-        const relay = scope === 128n && this.tcpRelays.get(streamId);
-        if (relay && (frameType === 3 || frameType === 4)) {
-          try {
-            await this.options.handle(frame, relay, this);
-          } catch (error) {
-            // Retirement can destroy a socket during connect or write.
-            // Errors on a still-live binding retain normal failure handling.
-            if (!relay.aborted) throw error;
-          }
-          return;
+        if (streamId >= 0x40000000 && frameType <= 4) {
+          const relay = scope === 128n && this.tcpRelays.get(streamId);
+          return this.deliverRelay(frame, relay || signal);
         }
         return this.options.handle(frame, signal, this);
       } else if (!(this.scopes & scope)) return this.close(E.ERR_SCOPE_DENIED);

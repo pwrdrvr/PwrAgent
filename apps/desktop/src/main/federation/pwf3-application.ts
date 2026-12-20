@@ -300,11 +300,14 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           throw new Error("Access revoked");
         }
         await session.sendStream(frame);
-      }, signal).catch(close).finally(() => {
+      }, signal).catch(() => {
+        if (session.peer !== peer) realtime.stop(session, streamId);
+      }).finally(() => {
         signal.removeEventListener("abort", close);
         close();
-        if (!signal.aborted) session.send(tcpClose(streamId));
-        realtime.stop(session, streamId);
+        if (signal.aborted) return;
+        if (session.peer === peer) session.send(tcpClose(streamId));
+        else realtime.stop(session, streamId, "eof");
       });
     } else if (existing) {
       existing.check();
@@ -553,7 +556,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       async close() {
         if (!remove()) return;
         if (session.peer === peer) await session.sendStream(tcpClose(streamId));
-        else realtime.stop(session, streamId);
+        else realtime.stop(session, streamId, "eof");
       },
     };
   }

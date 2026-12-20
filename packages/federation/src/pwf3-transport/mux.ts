@@ -226,7 +226,13 @@ export class Mux {
     const stream = queue.streams.get(id);
     if (!stream) return;
     const item = stream.items.first?.value;
-    if (lane !== 1 && item && this.credit.streamAllows(lane, id, item.bytes.length)) {
+    // A blocked reader cannot return the credit needed to interrupt it.
+    // Leave room for one PTY_RESET or TCP_CLOSE with its u16 reason. The
+    // reserve only affects eligibility, never the actual wire charge.
+    const type = item?.frame.frameType;
+    const reserve = lane === 4 && id >= 0x40000000 && type && type <= 4
+      ? PWF3_HEADER_BYTES + (type <= 2 ? 0 : 2) : 0;
+    if (lane !== 1 && item && this.credit.streamAllows(lane, id, item.bytes.length + reserve)) {
       queue.list(stream, item.bytes.length);
     } else {
       queue.unlist(stream);
