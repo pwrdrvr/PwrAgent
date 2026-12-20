@@ -592,7 +592,7 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
           return (
             <SettingsPathRow
               key={`vault:${entry.id}`}
-              title={entry.label}
+              title={isOpenCode ? entry.label : entry.name || entry.label}
               meta={entry.id}
               path={entry.baseUrl ?? ""}
               chips={vaultOpenCodeChips(entry)}
@@ -815,6 +815,7 @@ function ProviderOutposts(props: {
   proxy?: OutpostModelProxyConfig;
   sharing: OutpostSharing;
   sharingBlocked: boolean;
+  hasKey: boolean;
   onChange: (sharing: OutpostSharing) => void;
 }) {
   const [health, setHealth] = useState<FederationHealthStatus>();
@@ -853,7 +854,15 @@ function ProviderOutposts(props: {
     <>
       <p className="codex-provider-editor__group">Outposts</p>
       <SettingsField layout="trailing" label="Share with Outposts"
-        help="The host keeps the key. Allow Outpost model proxies on the key in API Keys. All enrolled includes future Outposts."
+        help={(
+          <>
+            {props.hasKey ? (
+              <span className="api-key-chip">{props.sharingBlocked ? "Sharing disabled in API Keys" : "Key allows sharing"}</span>
+            ) : null}
+            {props.sharingBlocked ? " Allow Outpost model proxies on the key in API Keys." : " The host keeps the key."}
+            {" All enrolled includes future Outposts."}
+          </>
+        )}
         control={(
           <SegmentedControl label="Share with Outposts" value={mode} disabled={props.sharingBlocked && mode === "off"}
             options={[{ value: "off", label: "Off" }, { value: "selected", label: "Selected" }, { value: "all", label: "All enrolled" }]}
@@ -896,14 +905,14 @@ function ProviderOutposts(props: {
           operator knows why they are missing, with no switch to try. */}
       {mode !== "off" && unavailable.map((peer) => {
         const label = formatFederationPeerDisplayLabel(peer);
-        const reasons: string[] = [];
-        if (!peer.canRevoke) reasons.push(`Enrolled on ${gatewayLabel}; share from there.`);
-        if (!(peer.capabilities ?? []).includes("outpost_model_sync_v1")) {
-          reasons.push(`Update it to PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION}+ to share with it.`);
-        }
+        const reason = !peer.canRevoke
+          ? `Enrolled on ${gatewayLabel}. Share from there.`
+          : !(peer.capabilities ?? []).includes("outpost_model_sync_v1")
+            ? `Update it to PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION}+ to share with it.`
+            : "Not available here.";
         return (
           <SettingsField key={peer.id} layout="trailing" label={label}
-            help={reasons.join(" ") || "Not available here."}
+            help={reason}
             control={<span className="settings-pathrow__chip">Unavailable</span>}
           />
         );
@@ -916,6 +925,13 @@ function sharingLabel(sharing: OutpostSharing): string {
   if (sharing.mode === "off") return "Not shared";
   return sharing.mode === "all" ? "Shared · All enrolled" : "Shared · " + sharing.ids.join(", ");
 }
+
+const endpointPresets = [
+  ["OpenRouter", "https://openrouter.ai/api/v1"],
+  ["Ollama", "http://localhost:11434/v1"],
+  ["LM Studio", "http://localhost:1234/v1"],
+  ["Custom", ""],
+] as const;
 
 const providerSteps = ["Endpoint", "Key & test", "Where it runs", "Outposts", "Review"].map((label) => ({ label }));
 
@@ -1086,6 +1102,9 @@ function ProviderEditor(props: {
                 </button>
               </div>
             ) : null}
+            {step === 1 && recommendation ? (
+              <p className="settings-field__help">Suggested by test · {recommendation.map((id) => HARNESS_LABELS[id]).join(" + ")}</p>
+            ) : null}
             {props.test && !props.test.running ? (
               <ProviderTestResult
                 test={props.test}
@@ -1113,13 +1132,17 @@ function ProviderEditor(props: {
   );
   const selection = (
     <>
-      {draft.fromApiKeyName ? <p className="settings-field__help">Runs here now · OpenCode</p> : null}
-      {recommendation ? <p className="settings-field__help">Suggested by test · {recommendation.map((id) => HARNESS_LABELS[id]).join(" + ")}</p> : null}
       <SettingsField
         layout="trailing"
         label="Runs on"
         sub="Choose which model pickers list this provider."
-        help={runsOnConflict}
+        help={draft.fromApiKeyName || recommendation || runsOnConflict ? (
+          <>
+            {draft.fromApiKeyName ? <span>Runs here now · OpenCode</span> : null}
+            {recommendation ? <span> Suggested by test · {recommendation.map((id) => HARNESS_LABELS[id]).join(" + ")}</span> : null}
+            {runsOnConflict ? <span> {runsOnConflict}</span> : null}
+          </>
+        ) : undefined}
         searchKeywords={["harness", "harnesses", "codex only", "opencode only", "both"]}
         control={(
           <SegmentedControl
@@ -1143,27 +1166,21 @@ function ProviderEditor(props: {
   const outposts = (
     <>
       {props.desktopApi?.readFederationHealth && props.snapshot?.federation?.memberRole?.value === "full" ? (
-        <>
-          {key ? (
-            <div className="settings-inline-actions">
-              <span className="api-key-chip">{key.allowedFeatures.includes("outpost_model_proxy")
-                ? "Key allows sharing" : "Sharing disabled in API Keys"}</span>
-            </div>
-          ) : null}
-          <ProviderOutposts
-            api={props.desktopApi}
-            federationMode={props.snapshot?.federation?.mode?.value}
-            proxy={props.linked}
-            sharing={sharing}
-            sharingBlocked={Boolean(draft.apiKeyId && !key?.allowedFeatures.includes("outpost_model_proxy"))}
-            onChange={(sharing) => props.onChange({ sharing })}
-          />
-        </>
+        <ProviderOutposts
+          api={props.desktopApi}
+          federationMode={props.snapshot?.federation?.mode?.value}
+          proxy={props.linked}
+          sharing={sharing}
+          hasKey={Boolean(draft.apiKeyId)}
+          sharingBlocked={Boolean(draft.apiKeyId && !key?.allowedFeatures.includes("outpost_model_proxy"))}
+          onChange={(sharing) => props.onChange({ sharing })}
+        />
       ) : step === 3 ? <p className="settings-field__help">Outpost sharing requires a full Federation member.</p> : null}
     </>
   );
 
   if (step >= 0) {
+    const selectedPreset = endpointPresets.find(([, url]) => url === draft.baseUrl.trim())?.[1] ?? "";
     const values = [
       [draft.name, draft.baseUrl].join(" · "),
       key?.name ?? draft.apiKeyId ?? "No API key",
@@ -1176,7 +1193,8 @@ function ProviderEditor(props: {
     return (
       <GuidedSetupFrame
         title="Add provider"
-        crumb={draft.name || "Add provider"}
+        stableHeight
+        crumb={draft.name ? `Add provider · ${draft.name}` : "Add provider"}
         steps={providerSteps}
         currentIndex={step}
         stepKey={String(step)}
@@ -1202,13 +1220,10 @@ function ProviderEditor(props: {
         <div className="settings-fields" data-flow="model-provider">
           {step === 0 ? (
             <div className="settings-inline-actions">
-              {[
-                ["OpenRouter", "https://openrouter.ai/api/v1"],
-                ["Ollama", "http://localhost:11434/v1"],
-                ["LM Studio", "http://localhost:1234/v1"],
-                ["Custom", ""],
-              ].map(([label, baseUrl]) => (
-                <button key={label} type="button" className="button button--secondary"
+              {endpointPresets.map(([label, baseUrl]) => (
+                <button key={label} type="button"
+                  aria-pressed={selectedPreset === baseUrl}
+                  className={selectedPreset === baseUrl ? "button button--primary" : "button button--secondary"}
                   onClick={() => props.onChange({ name: baseUrl ? label : "", baseUrl, local: baseUrl.startsWith("http://localhost") })}>
                   {label}
                 </button>

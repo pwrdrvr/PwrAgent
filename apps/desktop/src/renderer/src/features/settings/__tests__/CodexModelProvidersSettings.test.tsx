@@ -194,7 +194,7 @@ it("offers only directly enrolled Outposts for automatic sharing", async () => {
     expect(screen.queryByRole("switch", { name: /Relayed runner/ })).toBeNull();
     // The sibling stays visible, with why it can't be chosen and no control to try.
     expect(screen.getByText("Relayed runner")).toBeInTheDocument();
-    expect(screen.getByText(/Enrolled on your gateway; share from there\./)).toBeInTheDocument();
+    expect(screen.getByText("Enrolled on your gateway. Share from there.")).toBeInTheDocument();
   }
 });
 
@@ -940,7 +940,9 @@ describe("CodexModelProvidersSettings", () => {
     render(<ModelProvidersSettings harness="all" providers={[]} saving={false}
       onRefresh={vi.fn()} onSave={onSave} />);
     fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    expect(screen.getByRole("dialog")).toContainElement(document.querySelector(".guided-setup--stable"));
     fireEvent.click(screen.getByRole("button", { name: "OpenRouter" }));
+    expect(screen.getByRole("button", { name: "OpenRouter" })).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     expect(screen.getByRole("button", { name: "Next" })).toBeDisabled();
