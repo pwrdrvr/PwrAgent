@@ -9,7 +9,7 @@ type Stage = Pick<FactoryLaunchOwner, "advance">;
 
 export function factoryLaunchStages(
   readSetup: FactoryLaunchOwner["readSetup"],
-  review: Stage & Pick<FactoryLaunchOwner, "onTerminal">,
+  review: Stage & Pick<FactoryLaunchOwner, "onTerminal"> & { validate(input: FactoryLaunchInput): Promise<void> },
   verification: Stage,
   publisher: Stage,
 ): FactoryLaunchOwner {
@@ -22,6 +22,13 @@ export function factoryLaunchStages(
         case "review":
           return review.advance(input);
         case "verify":
+          // Refresh and Verify can be separated by a restart or an operator
+          // pause. A stored review ID alone cannot prove a live verdict.
+          try {
+            await review.validate(input);
+          } catch (error) {
+            return { status: "blocked", reason: error instanceof Error ? error.message : "Cannot confirm managed review." };
+          }
           return verification.advance(input);
         case "rebase":
         case "open_pr":

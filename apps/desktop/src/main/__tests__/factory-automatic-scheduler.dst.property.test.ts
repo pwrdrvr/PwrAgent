@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { createFactoryAutomaticScheduler, type FactoryLaunchInput } from "../factory-automatic-scheduler";
+import { factoryLaunchStages } from "../factory-launch-owner";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 
@@ -473,4 +474,56 @@ it("retains the first approved publication on receipt-only recovery after the br
   expect(item().run?.running).toBeUndefined();
   expect(item().run?.done.at(-1)).toMatchObject({ ...approval, stepId: "open_pr", prNumber: 88, prUrl: "https://example.com/pull/88" });
   expect(ids(events)).toEqual(sequence.slice(0, -1));
+});
+
+it.each(["investigate", "review"])("rejects a %s completion without a provider turn, including after restart", async (id) => {
+  const { ports, events, item, errors } = automaticFixture();
+  const complete = ports.owner.advance;
+  ports.owner.advance = async (input) => {
+    const result = await complete(input);
+    if (input.step.id === id && result.status === "completed") delete result.evidence.turnId;
+    return result;
+  };
+  for (let i = 0; i < 2; i++) {
+    const scheduler = createFactoryAutomaticScheduler(ports);
+    scheduler.request();
+    await scheduler.drain();
+    scheduler.dispose();
+  }
+  expect(errors).toEqual([]);
+  expect(ids(events)).toEqual(sequence.slice(0, sequence.indexOf(id) + 1));
+  expect(item().run?.failed?.stepId).toBe(id);
+});
+
+it.each(["investigate", "review"])("a saved %s placeholder cannot carry later receipts through restart", async (id) => {
+  const { ports, events, item } = automaticFixture("ask");
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  owner.dispose();
+  const prior = item().run!;
+  const stale = structuredClone(prior);
+  stale.done.find((step) => step.stepId === id)!.turnId = "pending:" + prior.threadId;
+  expect(ports.store.compareAndSet(prior, stale)).toBe(true);
+  expect(item().disposition.nextStep).toMatchObject({ stale: true, step: { id } });
+  events.length = 0;
+  const restart = createFactoryAutomaticScheduler(ports);
+  restart.request();
+  await restart.drain();
+  expect(ids(events)).toEqual(sequence.slice(sequence.indexOf(id), -1));
+});
+
+it("rechecks independent review evidence after refresh and before starting local commands", async () => {
+  const { ports, events, errors, item } = automaticFixture();
+  const stages = {
+    ...ports.owner,
+    async validate() { throw new Error("Managed review was dismissed during refresh."); },
+  };
+  ports.owner = factoryLaunchStages(ports.owner.readSetup, stages, stages, stages);
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  expect(errors).toEqual([]);
+  expect(ids(events)).toEqual(["investigate", "review", "rebase"]);
+  expect(item().run?.failed).toMatchObject({ stepId: "verify", reason: expect.stringContaining("dismissed") });
 });

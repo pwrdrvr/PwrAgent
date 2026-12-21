@@ -182,6 +182,14 @@ it("starts without a Factory window and rechecks a real linked checkout and the 
     expect(published.done.at(-1)).toMatchObject({ prNumber: 88, prUrl: "https://example.com/pull/88" });
     const interrupted = events.find((input) => input.step.kind === "verify")!.item.run!;
     expect(ports.store.compareAndSet(published, interrupted)).toBe(true);
+    // Restart may recover a claim, but it cannot use an idle thread as
+    // permission for effects after a newer unsuccessful or unknown turn.
+    events.length = 0;
+    for (status of ["failed", "cancelled", ""]) {
+      await appServerService.requestFactoryLaunch();
+      expect(events).toEqual([]);
+      expect(ports.store.get(identity.backend, identity.threadId)).toEqual(interrupted);
+    }
     git(linked, "commit", "--allow-empty", "-m", "Work after a cancelled turn");
     for (status of ["failed", "cancelled"]) {
       await appServerService.requestFactoryLaunch();

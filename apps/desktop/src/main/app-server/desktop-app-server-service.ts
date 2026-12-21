@@ -6256,7 +6256,7 @@ class DesktopAppServerService {
       || normalizeWorktreePathForComparison(owner.worktreePath) !== normalizeWorktreePathForComparison(cwd)
       || !owner.branches.includes(item.branch) || otherPublisher || (!replay && owner.pullRequests.length)
       || locked || (reservation ? !reservation.ownsReservation()
-        : !activity || activity.working || (!selected.resume && activity.latestStatus !== "completed"))) {
+        : !activity || activity.working || (!selected.reconcileOnly && activity.latestStatus !== "completed"))) {
       throw new Error("Factory could not confirm a single idle owner on the intended branch.");
     }
     const { host, owner: org, repo, remoteName } = project.origin;

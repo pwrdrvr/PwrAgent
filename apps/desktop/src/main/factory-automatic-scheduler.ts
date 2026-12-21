@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
-import { BUILTIN_PR_LATE_WORKFLOW_ID, factoryOpenPrAuthority } from "@pwragent/shared/factory-workflow";
+import { BUILTIN_PR_LATE_WORKFLOW_ID, factoryOpenPrAuthority, hasFactoryTurnReceipt } from "@pwragent/shared/factory-workflow";
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
@@ -204,12 +204,14 @@ function settle(run: FactoryWorkflowRun, input: FactoryLaunchInput, result: Fact
     const valid = evidence.stepId === step.id && evidence.policyKey === policyKey && evidence.headOid && evidence.baseOid
       && (step.kind === "rebase" || evidence.baseOid === baseOid)
       && (step.kind === "prompt" || step.kind === "rebase" || step.kind === "review" || evidence.headOid === headOid)
+      && ((step.kind !== "prompt" && step.kind !== "review") || hasFactoryTurnReceipt(run.threadId, evidence))
       && (step.kind !== "review" || (evidence.reviewId?.trim() && evidence.reviewedHeadOid === evidence.headOid))
       && (step.kind !== "verify" || (evidence.reviewedHeadOid === evidence.headOid
         && evidence.verification?.claimId === input.claimId && evidence.verification.signature
         && evidence.verification.commands.length && evidence.verification.commands.every((command) =>
           command.exitCode === 0 && command.outputDigest)))
       && (!investigation || (step.kind === "review" && investigation.stepId === "investigate"
+        && hasFactoryTurnReceipt(run.threadId, investigation)
         && investigation.policyKey === policyKey && investigation.headOid === evidence.headOid && investigation.baseOid === baseOid));
     if (valid) {
       const original = run.running!.claim!;
@@ -222,7 +224,7 @@ function settle(run: FactoryWorkflowRun, input: FactoryLaunchInput, result: Fact
         step, "passed", evidence.headOid, at, result.detail);
     }
   }
-  const reason = result.status === "blocked" ? result.reason : "The step returned evidence for a different commit, base or policy.";
+  const reason = result.status === "blocked" ? result.reason : "The step returned incomplete or stale evidence. Check the turn, commit, base and policy.";
   return append({ ...stopped, failed: { stepId: step.id, headOid, baseOid, policyKey, reason, at } },
     step, "failed", headOid, at, reason);
 }
