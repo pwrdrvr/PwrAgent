@@ -149,7 +149,7 @@ import {
   createFactoryAutomaticScheduler, type FactoryLaunchOwner, type FactoryLaunchReservation,
 } from "../factory-automatic-scheduler";
 import { reserveFactoryLaunchControl } from "../factory/factory-launch-controls";
-import { confirmFactoryLaunchCheckout, discoverFactoryLaunchThreads } from "../factory/factory-launch-checkout";
+import { confirmFactoryLaunchCheckout, discoverFactoryLaunchThreads, type LaunchBase } from "../factory/factory-launch-checkout";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   advanceFactoryLocalStep,
@@ -5326,11 +5326,13 @@ class DesktopAppServerService {
             : [];
           const withGit = await this.hydrateFactoryLocalThreadSummaries(localThreads, registry, options?.launch);
           if (options?.launch) {
-            const bases = new Map<string, { branch: string; oid: string }>();
+            const bases = new Map<string, LaunchBase>();
             for (const key of projectKeys) {
               const branch = deliveryBase(key);
               const oid = effectivePolicies.get(key)?.source.commitOid;
-              if (branch && oid) bases.set(key, { branch, oid });
+              if (branch && oid) bases.set(key, {
+                branch, oid, excludedThreadRefs: new Set(library.assignments[key]?.automation?.excludedThreadRefs),
+              });
             }
             observation = await discoverFactoryLaunchThreads(withGit.filter((thread) => {
               if (!threadHasOpenPr(thread)) return true;
@@ -6281,11 +6283,12 @@ class DesktopAppServerService {
     if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) return;
     const config = getExistingDesktopConfigStore()?.read("factory");
     const now = Date.now();
+    const exclusions = new Map<string, ReadonlySet<string>>();
     if (items.some((item) => item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && item.prMode === "late"
       && !item.peer && !item.agentRunning && (!item.ownerProjectKey || item.ownerProjectKey === item.projectKey)
       && (item.run?.heldUntil ?? 0) <= now && (item.snoozedUntil ?? 0) <= now
       && (item.disposition.auto || item.run?.running?.claim)
-      && hasFactoryLaunchGrant(item.projectKey, config, item.threadRef))) this.factoryLaunchScheduler?.request();
+      && hasFactoryLaunchGrant(item.projectKey, config, item.threadRef, exclusions))) this.factoryLaunchScheduler?.request();
     const item = items.find((candidate) => {
       const step = candidate.disposition.nextStep?.step;
       if (candidate.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && candidate.prMode === "late") return false;
