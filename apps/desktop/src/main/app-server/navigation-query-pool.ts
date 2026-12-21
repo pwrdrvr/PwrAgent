@@ -1,4 +1,7 @@
+import { admittedDetails, admittedQueues } from "./detail-admission";
 import type { DescribeResult } from "../../shared/pwf3-navigation";
+import { requestMap } from "@pwragent/federation/pwf3-navigation/wire";
+import { registeredProjection } from "@pwragent/federation/pwf3-navigation/rpc";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import type { CollectionRead, CollectionResponse, Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
@@ -22,6 +25,7 @@ import { isThreadLinkNavigationQuery, NAVIGATION_QUERY_MAX_RESULT_BYTES } from "
 import { NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD } from "@pwragent/shared/navigation-query-events";
 import {
   NAVIGATION_REMOTE_OWNER_MAX_BYTES,
+  navigationPageFits,
   navigationQueryPageBudgetBytes,
   navigationQueueProjectionBudgetBytes,
   navigationSelectedDetailBudgetBytes,
@@ -128,7 +132,7 @@ export class NavigationQueryPool {
   private readonly wakeups = new Set<() => void>();
   private readonly admissions = new Map<string, Set<{ key: string; controller: AbortController }>>();
   private readonly admissionsByOwner = new Map<string, Set<AbortController>>();
-  private readonly consumerKeys = new Map<string, string>();
+  private readonly consumerKeys = new Map<string, { key: string }>();
   private readonly slowReadThresholdMs: number;
   private readonly onDiagnosticWarning: (message: string, fields: Record<string, unknown>) => void;
   private lastBusyWarningAt = Number.NEGATIVE_INFINITY;
@@ -145,21 +149,29 @@ export class NavigationQueryPool {
       ?? ((message, fields) => navigationPoolLog.warn(message, fields));
   }
 
-  readCollection(request: CollectionRead, sources: CollectionSources, peerId?: string, encodedPage?: (bytes: Uint8Array) => void) {
-    return this.collections.read(peerId === undefined ? "local" : "federation:" + peerId, request, sources, encodedPage, peerId !== undefined);
+  readCollection(request: CollectionRead, sources: CollectionSources, peerId?: string,
+    encodedPage?: (bytes: Uint8Array) => void, projection?: number) {
+    return this.collections.read(peerId === undefined ? "local" : "federation:" + peerId, request, sources,
+      encodedPage, peerId !== undefined, projection);
   }
 
-  async readPwf3<T extends Pwf3ReadResult>(peerId: string, request: CollectionRead, signal: AbortSignal, load: Load<T>): Promise<T> {
+  async readPwf3<T extends Pwf3ReadResult>(peerId: string | undefined, request: CollectionRead, signal: AbortSignal, load: Load<T>,
+    selection?: { queue?: boolean; projection: number; git: boolean; stackLayers: boolean; thread: { backend: string; threadId: string } }): Promise<T> {
     signal.throwIfAborted();
-    const scopeKey = `federation:${peerId}`;
+    const scopeKey = peerId === undefined ? "local" : `federation:${peerId}`;
     const kind = "pwf3Collection";
     const scope = encodeCbor([request.collection_id, request.scope_params]).toString("base64");
     const consumerId = `pwf3:${++this.nextPwf3Consumer}`;
     const release = () => this.release(consumerId);
     signal.addEventListener("abort", release, { once: true });
     try {
-      return await this.readOperation({ kind, queryKind: kind, scopeKey, ownerKey: ownerKey(), consumerId,
-        key: JSON.stringify([kind, scopeKey, scope]), operationKey: consumerId, load });
+      return await this.readOperation({ kind, queryKind: selection?.queue ? "queue" : kind, scopeKey, ownerKey: ownerKey(), consumerId,
+        key: JSON.stringify([kind, scopeKey, scope, selection?.projection, selection?.git]),
+        threadKey: selection && JSON.stringify([selection.thread.backend, selection.thread.threadId]),
+        detailResource: selection?.stackLayers ? "stackLayers" : undefined,
+        operationKey: selection?.queue
+          ? encodeCbor([registeredProjection(request), requestMap(request)]).toString("base64")
+          : selection ? "selected" : consumerId, load });
     } finally {
       signal.removeEventListener("abort", release);
       release();
@@ -170,6 +182,8 @@ export class NavigationQueryPool {
     consumerId: string;
     /** Authenticated owner-side request scope; never taken from query payloads. */
     scopeKey?: string;
+    /** Only partitions in-flight work. Cursor and Attention scope stay bound to the principal. */
+    connectionId?: number;
     request: NavigationQueryRequest;
     summaryRevision?: number;
     load: Load<NavigationQueryPage>;
@@ -193,7 +207,7 @@ export class NavigationQueryPool {
         navigationQueryShowsStacks(params.request.query, params.request.consumer),
         isArchivePlanningQuery(params.request),
         navigationQueryKey(params.request)]),
-      operationKey: JSON.stringify([params.request.cursor ?? null, params.request.anchor ?? null,
+      operationKey: JSON.stringify([params.connectionId ?? null, params.request.cursor ?? null, params.request.anchor ?? null,
         params.request.completeBaselineRevision ?? null, params.request.retainedRange ?? null, params.request.pageSize ?? 100]),
       deadlineAt: params.request.deadlineAt,
     }));
@@ -271,6 +285,7 @@ export class NavigationQueryPool {
         if (elapsedMs >= this.slowReadThresholdMs) {
           this.reportDiagnostic("slow navigation query", diagnosticFields("ok"));
         }
+        if (params.queryKind === "queue" && wasCancelledByConsumer()) throw navigationReadCancelled();
         return value;
       }, (error: unknown) => {
         const elapsedMs = Date.now() - startedAt;
@@ -302,7 +317,11 @@ export class NavigationQueryPool {
       throw error;
     }
     const key = params.key;
-    this.consumerKeys.set(params.consumerId, key);
+    // A token may be released and reacquired while a sibling still needs
+    // the old load. Only the original registration may receive that result.
+    const previous = this.consumerKeys.get(params.consumerId);
+    const registration = previous?.key === key ? previous : { key };
+    this.consumerKeys.set(params.consumerId, registration);
     // One consumer token owns one canonical query. Changing a search or exact
     // selection cancels superseded queued admissions and releases the previous
     // query instead of retaining every edit.
@@ -413,7 +432,7 @@ export class NavigationQueryPool {
       query.invalidationSequence++;
     }
     query.consumers.add(params.consumerId);
-    const consumerLeft = (): boolean => !query.consumers.has(params.consumerId);
+    const consumerLeft = (): boolean => this.consumerKeys.get(params.consumerId) !== registration;
     const operationKey = params.operationKey;
     let pending = query.reads.get(operationKey);
     // A read whose load began before an invalidation still finishes for the
@@ -480,7 +499,9 @@ export class NavigationQueryPool {
     const owner = ownerKey(target);
     const thread = ref ? JSON.stringify([ref.backend, ref.threadId]) : undefined;
     for (const query of this.queries.values()) {
-      if (query.kind === "query" || query.ownerKey !== owner || (kind && query.kind !== kind)) continue;
+      const resource = query.kind === "pwf3Collection" && query.threadKey
+        ? query.queryKind === "queue" ? "queue" : "detail" : query.kind;
+      if (resource === "query" || query.ownerKey !== owner || (kind && resource !== kind)) continue;
       if (thread && query.threadKey !== thread) continue;
       // Canonical changes invalidate the result, not the consumer's demand.
       // A loading read still finishes for its readers rather than rejecting
@@ -577,21 +598,23 @@ export class NavigationQueryPool {
       signal.throwIfAborted();
       // Native collections account projected backing before encoding their
       // wire-bounded page. Their response can contain CBOR bigints and maps.
-      if (isPwf3) return page;
+      if (params.query.kind === "queue" && admittedQueues.has(page as NavigationQueueProjection)) return page;
+      if (isPwf3 || params.query.kind === "detail" && admittedDetails.has(page as NavigationSelectedDetailResponse)) return page;
       const isQuery = params.query.kind === "query";
       // The budget is the owner's content. Viewer-stamped metadata (`remoteOwner`,
       // remote `ref.ownerInstanceId`, and `thread.federation`) has its own cap.
       const ownerBytes = isQuery
         ? navigationQueryPageBudgetBytes(page as NavigationQueryPage)
         : isRemote && params.query.kind === "detail"
-          ? navigationSelectedDetailBudgetBytes(page as NavigationSelectedDetailResponse)
+          ? navigationSelectedDetailBudgetBytes({ ...page as NavigationSelectedDetailResponse, codecBytes: undefined })
           : isRemote && params.query.kind === "queue"
-            ? navigationQueueProjectionBudgetBytes(page as NavigationQueueProjection)
+            ? navigationQueueProjectionBudgetBytes({ ...page as NavigationQueueProjection, codecBytes: undefined })
             : Buffer.byteLength(JSON.stringify(page), "utf8");
       const viewerExactStampOverflow = isRemote
         && (params.query.kind === "detail" || params.query.kind === "queue")
         && Buffer.byteLength(JSON.stringify(page), "utf8") - ownerBytes > NAVIGATION_REMOTE_OWNER_MAX_BYTES;
-      if (ownerBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES || viewerExactStampOverflow) {
+      const fits = isQuery ? navigationPageFits(page as NavigationQueryPage, ownerBytes) : ownerBytes <= NAVIGATION_QUERY_MAX_RESULT_BYTES;
+      if (!fits || viewerExactStampOverflow) {
         throw new NavigationQueryError("navigation_item_too_large", "Navigation page exceeds its result budget.");
       }
       if (params.read.loadedAt !== params.query.invalidationSequence) {

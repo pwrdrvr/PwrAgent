@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   canonicalDurableTurnRequest,
   canonicalDurableSteerRequest,
@@ -68,6 +69,7 @@ const ALLOWED_DURABLE_STEER_KEYS: ReadonlySet<string> = new Set(
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const STALE_DISPATCH_MS = 5 * 60_000;
+type Guard = { check(attached?: boolean): void; requireAttachments: boolean };
 type Receipt = DurableTurnReceipt | DurableSteerReceipt;
 
 /** Owner-side inbox. No network/provider call runs inside a SQLite transaction.
@@ -85,6 +87,7 @@ export class DurableTurnRequestService {
     /** Refuse steer work before claiming it, while preserving completed replays. */
     admitSteer?: (request: DurableSteerPayload, scope: string) => Promise<void>;
     dispatch: (request: DurableTurnPayload & { queueEntryId: string }, scope: string) => Promise<StartTurnResponse>;
+    onTurnAccepted?: (scope: string, response: StartTurnResponse) => void;
     steer?: (request: DurableSteerPayload & { requestId: string }, scope: string) => Promise<ControlActiveTurnResponse>;
     isQueued?: (receipt: DurableTurnReceipt) => Promise<boolean>;
     now?: () => number;
@@ -92,9 +95,9 @@ export class DurableTurnRequestService {
     maxTotal?: number;
   }) {}
 
-  async submit(scope: string, submission: SubmitDurableTurnRequest, nativePayloadHash?: string): Promise<DurableTurnReceipt> {
+  async submit(scope: string, submission: SubmitDurableTurnRequest, nativePayloadHash?: string, guard?: Guard): Promise<DurableTurnReceipt> {
     if (nativePayloadHash !== undefined && !/^[0-9a-f]{64}$/.test(nativePayloadHash)) this.fail("request_invalid");
-    return this.submitOperation(scope, submission, "startTurn", nativePayloadHash) as Promise<DurableTurnReceipt>;
+    return this.submitOperation(scope, submission, "startTurn", nativePayloadHash, guard) as Promise<DurableTurnReceipt>;
   }
 
   async submitSteer(scope: string, submission: SubmitDurableSteerRequest): Promise<DurableSteerReceipt> {
@@ -107,6 +110,7 @@ export class DurableTurnRequestService {
     submission: SubmitDurableTurnRequest | SubmitDurableSteerRequest,
     operation: "startTurn" | "steerTurn",
     nativePayloadHash?: string,
+    guard?: Guard,
   ): Promise<Receipt> {
     this.validateScope(scope);
     if (!submission || typeof submission !== "object") this.fail("request_invalid");
@@ -154,6 +158,7 @@ export class DurableTurnRequestService {
     if (createHash("sha256").update(canonical).digest("hex") !== clientRequest.payloadHash) this.fail("request_hash_mismatch");
 
     const replay = this.read(scope, clientRequest.id);
+    guard?.check(replay?.requiresBlobGrant);
     if (replay) {
       if (replay.payloadHash !== clientRequest.payloadHash) this.fail("request_conflict");
       if (replay.state !== "accepted" || replay.result) return this.reconcile(scope, replay);
@@ -170,6 +175,7 @@ export class DurableTurnRequestService {
     const admitted = this.transaction(() => {
       const admitNow = this.now();
       const existing = this.read(scope, clientRequest.id);
+      guard?.check(existing?.requiresBlobGrant);
       if (existing) {
         if (existing.payloadHash !== clientRequest.payloadHash) this.fail("request_conflict");
         if (
@@ -192,6 +198,7 @@ export class DurableTurnRequestService {
       const receipt: Receipt = {
         version: 1, id: clientRequest.id, payloadHash: clientRequest.payloadHash,
         ...(nativePayloadHash && { nativePayloadHash }),
+        ...(guard?.requireAttachments && { requiresBlobGrant: true as const }),
         ownerInstanceId: this.options.ownerInstanceId, backend: request.backend, threadId: request.threadId,
         queueEntryId: this.options.queueEntryId?.(scope, clientRequest.id) ?? `durable-${operation === "steerTurn" ? "steer" : "turn"}:${createHash("sha256").update(JSON.stringify([scope, clientRequest.id])).digest("hex")}`,
         state: "accepted", acceptedAt: admitNow, updatedAt: admitNow, expiresAt,
@@ -234,6 +241,9 @@ export class DurableTurnRequestService {
           ? (current.state === "uncertain" ? "uncertain" : "ok" in result && result.ok ? "dispatched" : "uncertain")
           : current.state === "uncertain" ? "uncertain" : current.state === "completed" ? "completed" : current.state === "dispatched" ? "dispatched"
             : "queueStatus" in result && result.queueStatus === "queued" ? "accepted" : "dispatched";
+        // A late queue ACK cannot advance a projection already confirmed
+        // by an earlier start/terminal event in this same dispatch.
+        if (current.requiresBlobGrant && current.state === state && isDeepStrictEqual(current.result, result)) return current;
         const receipt = {
           ...current, result,
           state,
@@ -242,6 +252,9 @@ export class DurableTurnRequestService {
         this.write(scope, receipt);
         return receipt;
       });
+      // Only the claimant attributes the input. An early start may already
+      // have replaced the queue entry in the committed projection.
+      if (!("operation" in settled) && settled.result) this.options.onTurnAccepted?.(scope, settled.result);
       // Shutdown may have retired a committed queued acceptance before the
       // dispatch promise settled. Do not acknowledge a FIFO that no longer exists.
       return await this.reconcile(scope, settled);
@@ -266,20 +279,21 @@ export class DurableTurnRequestService {
     }
   }
 
-  async get(scope: string, request: GetDurableTurnRequest): Promise<DurableTurnReceipt | null> {
-    return this.getReceipt(scope, request) as Promise<DurableTurnReceipt | null>;
+  async get(scope: string, request: GetDurableTurnRequest, check?: Guard["check"]): Promise<DurableTurnReceipt | null> {
+    return this.getReceipt(scope, request, scope, check) as Promise<DurableTurnReceipt | null>;
   }
 
   async getSteer(scope: string, request: GetDurableTurnRequest): Promise<DurableSteerReceipt | null> {
     return this.getReceipt(this.steerScope(scope), request, scope) as Promise<DurableSteerReceipt | null>;
   }
 
-  private async getReceipt(scope: string, request: GetDurableTurnRequest, authorizeScope = scope): Promise<Receipt | null> {
+  private async getReceipt(scope: string, request: GetDurableTurnRequest, authorizeScope = scope, check?: Guard["check"]): Promise<Receipt | null> {
     this.validateScope(scope);
     if (!request || !UUID.test(request.id) || typeof request.backend !== "string" || !request.backend
       || typeof request.threadId !== "string" || !request.threadId || request.threadId.length > 512) this.fail("request_invalid");
     await this.options.authorize(authorizeScope, request);
     const receipt = this.read(scope, request.id);
+    check?.(receipt?.requiresBlobGrant);
     if (!receipt || receipt.expiresAt <= this.now()) return null;
     if (receipt.backend !== request.backend || receipt.threadId !== request.threadId) this.fail("request_conflict");
     return this.reconcile(scope, receipt);
@@ -354,8 +368,39 @@ export class DurableTurnRequestService {
     });
   }
 
+  private readonly listeners = new Set<(scope: string, id: string) => void>();
+  private change?: { scope: string; id: string };
+
+  onReceiptChanged(listener: (scope: string, id: string) => void) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  // Only for a live projection after an authorized get. Never reconciles,
+  // advances the cursor or publishes as a side effect of reading.
+  projection(scope: string, id: string) {
+    const row = this.read(scope, id);
+    return row && row.expiresAt > this.now() && !("operation" in row) ? row : undefined;
+  }
+
   private transaction<T>(work: () => T): T {
-    return this.options.storage.transaction(work);
+    // Each inbox transaction changes at most one receipt. Publish only
+    // committed transitions and drain before another queue event can run.
+    let result: T;
+    try { result = this.options.storage.transaction(work); }
+    catch (error) {
+      this.change = undefined;
+      throw error;
+    }
+    const changed = this.change;
+    this.change = undefined;
+    if (changed) {
+      for (const listener of this.listeners) {
+        try { listener(changed.scope, changed.id); }
+        catch { /* A retired subscriber cannot fail a committed operation. */ }
+      }
+    }
+    return result;
   }
 
   private read(scope: string, id: string): Receipt | undefined {
@@ -363,6 +408,10 @@ export class DurableTurnRequestService {
   }
 
   private write(scope: string, receipt: Receipt): void {
+    if (receipt.requiresBlobGrant) {
+      receipt.receiptRevision = (receipt.receiptRevision ?? 0) + 1;
+      this.change = { scope, id: receipt.id };
+    }
     this.options.storage.write(scope, receipt);
   }
 

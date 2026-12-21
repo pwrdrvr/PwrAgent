@@ -1,3 +1,10 @@
+import { bindOwnerTurnInbox } from "../../federation/owner-turn-inbox";
+import { SqliteDurableTurnRequestStore } from "../../storage/durable-turn-request-store";
+import { FEDERATION_BACKEND_METHOD_CAPABILITIES } from "@pwragent/federation/federation-backend-methods";
+import { federationEnvelopeCodec as codec } from "@pwragent/federation/federation-transport";
+import { FederationRouter } from "@pwragent/federation/federation-router";
+import { registerFederationBackendHandlers, additionalFederationBackendCapabilities, FederationRemoteBackendClient } from "../../federation/federation-backend-bridge";
+import { ownerCapabilities } from "../../app-server/owner-capabilities";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { createHash, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -7,7 +14,7 @@ import { onTestFinished, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import { body } from "@pwragent/federation/pwf3-navigation/wire";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
-import type { FederationCapability } from "@pwragent/shared/contracts/federation";
+import type { FederationCapability, FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { attachSqliteWriteMetrics } from "@pwragent/sqlite-storage/sqlite-write-metrics";
@@ -20,15 +27,18 @@ import { resetPwf3Telemetry } from "../../federation/pwf3-telemetry";
 type Host = Parameters<typeof bindDesktopEngine>[2];
 const thread = { backend: "codex", threadId: "t" } as const;
 export async function network(routed: boolean, queued = false, factoryGrant?: boolean,
-  observe?: (receiver: string, sender: string, frame: Pwf3Frame) => void) {
+  observe?: (receiver: string, sender: string, frame: Pwf3Frame) => void, ownerThreadsVersion?: number) {
   const root = mkdtempSync(join(tmpdir(), "pwf3-engine-"));
   const db = StateDb.open(join(root, "db"));
   attachSqliteWriteMetrics({ db: db.raw, dbPath: db.raw.name });
   const methods: string[] = [];
   const received = vi.fn(async () => true);
-  const submitTurn = vi.fn(async (_request: { input: { text: string; data: string }[] }) => queued ? { status: "queued" } : { status: "started", turnId: "next" });
+  const submitTurn = vi.fn(async (request: { input: { text: string; data: string }[]; queueEntryId?: string }) => {
+    const entry = { ...thread, id: request.queueEntryId };
+    return queued ? { status: "queued", entry } : { status: "started", turnId: "next", entry };
+  });
   const renameThread = vi.fn();
-  const legacy = vi.fn(() => { throw new Error("Unexpected legacy traffic"); });
+  const legacy = vi.fn((_request?: unknown) => { throw new Error("Unexpected legacy traffic"); });
   const close: (() => void)[] = [];
   onTestFinished(() => {
     for (const dispose of close) dispose();
@@ -45,7 +55,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const key = createPublicKey(privateKey).export({ type: "spki", format: "der" }).subarray(-32);
     const identity = { id: local, scopes: 4095n, key, sign: (data: Uint8Array) => sign(null, data, privateKey) };
     const caps: FederationCapability[] = [
-      "gateway_relay", "thread_navigation", "thread_detail", "turn_control", "remote_project_management_v1",
+      "durable_turn_requests_v1", "gateway_relay", "thread_navigation", "thread_detail", "turn_control", "remote_project_management_v1",
       "federated_search", "turn_input_blobs", "messaging_route", "messaging_files", "file_pull", "file_push",
     ];
     if (factoryGrant !== undefined && (local === "owner" || factoryGrant)) caps.push("factory_federation_v2");
@@ -56,6 +66,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     });
     close.push(() => services.dispose());
     const routes = new Map<string, string>();
+    const sourceCapabilities = new Map<string, FederationCapability[]>();
     type Listener = Parameters<Host["desktop"]["registry"]["onEvent"]>[0];
     const listeners = new Set<Listener>();
     const turnViewers = new TurnInputViewers();
@@ -117,6 +128,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       push: { directory: () => join(root, local, "downloads"), onCompleted: vi.fn() },
       inbox: join(root, local, "inbox"), store: new SqliteCommandReceiptStore(db),
       registry: {
+        assertProjectAcceptsThreadMessage: vi.fn(), getTurnError: vi.fn(), hasQueuedTurn: async () => queued,
         getLocalFilePrivateStorageRoots: () => [],
         describeThreadMcpConnections: async () => ({ connections: [{ connectionId: "conn", displayName: "Local" }] }),
         accessAgentMemorySettings: async () => ({ content: "memory", revision: "rev" }),
@@ -135,27 +147,39 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       },
       receiveAttachment: received,
     } as unknown as Host["desktop"];
+    const turnStore = new SqliteDurableTurnRequestStore(db);
+    const binding = bindOwnerTurnInbox(local, desktop.registry, {}, turnViewers, turnStore, () => undefined);
+    desktop.durableTurns = binding.service;
+    close.push(binding.unsubscribe);
     // The viewer created this thread before switching to a gateway.
     if (local === "owner") {
       mkdirSync(join(root, local));
       const name = createHash("sha256").update(JSON.stringify([thread.backend, thread.threadId])).digest("hex");
       writeFileSync(join(root, local, name), "viewer");
     }
+    const connections = new Map<string, Parameters<Host["connected"]>[0]>();
+    const receiveEnvelope = vi.fn((_envelope: FederationProtocolEnvelope): void => legacy());
+    const inheritedOrigin = vi.fn((_actor: string, _via: string): string | undefined => undefined);
     const engine = bindDesktopEngine(policy, carrier, {
-      desktop, originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
+      routedThreadsVersion: () => ownerThreadsVersion ?? carrier.profiles.get(2),
+      desktop, inheritedOrigin, originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
       full: () => true, capabilities: () => caps, permissions: () => permissions,
       routing: { local, next: peer => routes.get(peer), revoked: () => false,
-        source: (peer, via) => routes.get(peer) === via ? caps : undefined },
-      callbacks: () => ({ onEnvelope: legacy }), connected() {}, disconnected() {},
+        source: (peer, via) => routes.get(peer) === via ? sourceCapabilities.get(peer) ?? caps : undefined },
+      callbacks: () => ({ onEnvelope: receiveEnvelope }), connected(connection) { connections.set(connection.peerId, connection); }, disconnected() {},
       todos: async () => [], dependencies: async () => [],
       services: () => services, pty: () => pty, output: vi.fn(),
     });
     close.push(() => engine.dispose());
-    return { identity, pem, engine, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, permissions, listeners, caps, entries, turnViewers, reads };
+    return { identity, pem, engine, inheritedOrigin, connections, receiveEnvelope, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, sourceCapabilities, permissions, listeners, caps, entries, turnViewers, turnStore, reads };
   }
 
   type Node = ReturnType<typeof node>;
   async function link(a: Node, b: Node) {
+    let capture: ((deliver: () => void) => void) | undefined;
+    let dispatch: number | undefined;
+    const receive = vi.fn((envelope: FederationProtocolEnvelope): void => legacy(envelope));
+    let transport: ReturnType<NonNullable<Node["carrier"]["adaptClient"]>> | undefined;
     function connect(here: Node, there: Node, remote: () => Session, dial = false) {
       here.routes.set(there.identity.id, there.identity.id);
       const trusted = trustedPeerPin(there.identity.id, there.pem, "full", here.caps, here.permissions);
@@ -163,18 +187,31 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       const pin = !grants ? there.identity : dial ? { ...trusted, scopes: grants.pinScopes } : trusted;
       return new Session({
         pause() {}, resume() {}, close() {},
-        write(data, done) { queueMicrotask(() => { remote().receive(data); done(); }); },
+        write(data, done) {
+          const deliver = () => { remote().receive(data); done(); };
+          if (!dial && capture) {
+            const hold = capture;
+            capture = undefined;
+            hold(deliver);
+          } else queueMicrotask(deliver);
+        },
       }, {
-        ...here.carrier, identity: here.identity, pins: () => [pin],
+        ...here.carrier,
+        ...(ownerThreadsVersion && here === owner && { profiles: new Map(here.carrier.profiles).set(2, ownerThreadsVersion) }),
+        identity: here.identity, pins: () => [pin],
         scopes: dial && grants ? grants.requestScopes : here.carrier.scopes, receiveScopes: here.carrier.receiveScopes,
         async handle(frame, abort, session) {
           observe?.(here.identity.id, there.identity.id, frame);
           if (frame.lane === 3) methods.push(here.identity.id + ":" + frame.frameType);
-          if (frame.lane === 2 && frame.frameType === 1) methods.push(String(body(frame.payload).get(1)));
+          if (frame.lane === 2 && frame.frameType === 1) {
+            const method = String(body(frame.payload).get(1));
+            if (!dial && method === "command.dispatch") dispatch = frame.streamId;
+            methods.push(method);
+          }
           await here.carrier.handle(frame, abort, session);
         },
         ready(session) {
-          if (dial) here.carrier.adaptClient!(session, { onEnvelope: legacy });
+          if (dial) transport = here.carrier.adaptClient!(session, { onEnvelope: receive });
           here.carrier.ready!(session);
         },
       }, dial ? there.identity : undefined);
@@ -182,7 +219,25 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const server: Session = connect(b, a, () => client);
     const client: Session = connect(a, b, () => server, true);
     await new Promise<void>(resolve => setImmediate(resolve));
-    return { server, client, pin: a.identity, send: vi.spyOn(client, "sendStream") };
+    // Hold the encrypted dispatch reply on the final wire, after forwarding
+    // and authorization. Let staging, probes and all other RPCs run normally.
+    function holdReply() {
+      const held = Promise.withResolvers<() => void>();
+      const send = server.send.bind(server);
+      const spy = vi.spyOn(server, "send").mockImplementation((frame, collection) => {
+        if (frame.lane === 2 && frame.frameType === 2 && frame.streamId === dispatch) {
+          spy.mockRestore();
+          capture = held.resolve;
+        }
+        send(frame, collection);
+      });
+      return held.promise;
+    }
+    function disconnect() {
+      client.close();
+      server.close();
+    }
+    return { server, client, receive, holdReply, disconnect, transport: transport!, pin: a.identity, send: vi.spyOn(client, "sendStream") };
   }
   const viewer = node("viewer");
   const owner = node("owner");
@@ -193,10 +248,88 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     viewer.routes.set("owner", "gateway");
     owner.routes.set("viewer", "gateway");
   }
+  async function alternate(id: string) {
+    const relay = gateway?.identity.id === id ? gateway : node(id);
+    const last = await link(relay, owner);
+    const first = await link(viewer, relay);
+    function select() {
+      viewer.routes.set("owner", id);
+      owner.routes.set("viewer", id);
+    }
+    return { first, last, relay, select };
+  }
   const native = () => viewer.engine.client("owner");
   const openBackend = () => new DesktopRemoteBackend(native, () => [], new FederationRpcEndpoint({
     localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: legacy,
   }), async response => response);
   resetPwf3Telemetry();
-  return { db, reconnect: () => link(viewer, gateway ?? owner), backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
+  return { db, alternate, reconnect: () => link(viewer, gateway ?? owner), backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
+}
+
+type Graph = Awaited<ReturnType<typeof network>>;
+
+export function legacyClient({ owner, first, last, gateway }: Graph, embedded: boolean,
+  transform?: ConstructorParameters<typeof FederationRemoteBackendClient>[1], relayBothWays = false) {
+  const sourcePeerId = gateway?.identity.id ?? "viewer";
+  const router = new FederationRouter({
+    localInstanceId: "owner", trustedRelayPeerId: gateway?.identity.id,
+    methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
+    additionalRequiredCapabilities: additionalFederationBackendCapabilities,
+    authorizeRequest: owner.engine.authorizeEnvelope,
+  });
+  const capabilities: FederationCapability[] = ["turn_control"];
+  const deliver = (envelope: FederationProtocolEnvelope) => {
+    void router.routeEnvelope({ envelope, sourcePeerId });
+  };
+  const relay = relayBothWays && gateway ? new FederationRouter({ localInstanceId: sourcePeerId }) : undefined;
+  const wireVersion = embedded ? 3 : 1;
+  const copy = (envelope: FederationProtocolEnvelope) => codec.decodeEnvelope(codec.encodeEnvelope(envelope))!;
+  const forward = (sourcePeerId: string, envelope: FederationProtocolEnvelope) => {
+    void relay!.routeEnvelope({ sourcePeerId, envelope });
+  };
+  const rpc = new FederationRpcEndpoint({
+    localInstanceId: "viewer", remoteInstanceId: "owner",
+    sendEnvelope(envelope) {
+      if (relay) return embedded ? first.transport.sendEnvelope(envelope) : forward("viewer", copy(envelope));
+      const request = gateway ? { ...envelope, hopCount: 1 } : envelope;
+      if (!embedded) return deliver(request);
+      owner.receiveEnvelope.mockImplementationOnce(deliver);
+      last.transport.sendEnvelope(request);
+    },
+  });
+  if (relay && gateway) {
+    relay.registerConnection({
+      peerId: "owner", capabilities: gateway.caps, wireVersion,
+      sendEnvelope: envelope => embedded ? last.transport.sendEnvelope(envelope) : deliver(copy(envelope)),
+    });
+    relay.registerConnection({
+      peerId: "viewer", capabilities: gateway.caps, wireVersion,
+      sendEnvelope(envelope) {
+        if (embedded) gateway.connections.get("viewer")!.sendEnvelope(envelope);
+        else rpc.receiveEnvelope(copy(envelope));
+      },
+    });
+    if (embedded) {
+      gateway.receiveEnvelope.mockImplementation(envelope => forward("viewer", envelope));
+      owner.receiveEnvelope.mockImplementation(deliver);
+      last.receive.mockImplementation(envelope => forward("owner", envelope));
+      first.receive.mockImplementation(envelope => { rpc.receiveEnvelope(envelope); });
+      last.transport.startReceiving();
+      first.transport.startReceiving();
+    }
+  }
+  router.registerConnection({
+    peerId: sourcePeerId, capabilities, wireVersion,
+    sendEnvelope(envelope) {
+      if (!relay) rpc.receiveEnvelope(envelope);
+      else if (embedded) owner.connections.get(sourcePeerId)!.sendEnvelope(envelope);
+      else forward("owner", copy(envelope));
+    },
+  });
+  registerFederationBackendHandlers({
+    router, backend: owner.desktop.backend as Parameters<typeof registerFederationBackendHandlers>[0]["backend"],
+    ownerHost: () => ownerCapabilities(owner.desktop.registry), envelopeAuthority: owner.engine.envelopeAuthority,
+    durableTurnRequests: owner.desktop.durableTurns,
+  });
+  return { engine: new FederationRemoteBackendClient(rpc, transform), capabilities, router, rpc, relay };
 }

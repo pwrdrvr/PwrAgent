@@ -21,6 +21,7 @@ export interface SubscriptionView<S, T> extends SubscriptionTarget {
   // One view belongs to one authenticated caller for its entire lifetime.
   caller: string;
   read(session: Session, signal: AbortSignal): Promise<Snapshot<S>>;
+  reinstalled?(previous: S, current: S): void;
   apply(state: S, batch: Batch<T>): S;
   failed(error: unknown): void;
 }
@@ -66,8 +67,14 @@ export class NativeSubscriptionClient<S, T> {
         const snapshot = await this.view.read(session, AbortSignal.any([signal, session.signal]));
         if (signal.aborted || session.signal.aborted) return;
         encodeValue(replayCursor, snapshot.cursor);
+        const previous = this.applied;
         this.applied = structuredClone(snapshot);
         this.invalid = false;
+        // A reset may recover a newer snapshot without a subsequent batch.
+        if (previous && (previous.cursor.epoch !== snapshot.cursor.epoch || previous.cursor.seq !== snapshot.cursor.seq)) {
+          this.view.reinstalled?.(previous.state, structuredClone(snapshot.state));
+          if (signal.aborted || session.signal.aborted) return;
+        }
       }
       const route = session.peer === owner ? undefined : {
         destination: owner, path: [this.view.caller], effectiveScopeMask: session.peerReceiveScopes,
@@ -106,8 +113,14 @@ export class NativeSubscriptionClient<S, T> {
         // Only transport failures preserve continuity. Retry an invalid
         // request once, replenishing that allowance only on real progress.
         this.invalid = reason !== E.ERR_PEER_DISCONNECTED && reason !== E.ERR_PEER_OFFLINE;
-        if (reason === E.ERR_CURSOR_EXPIRED || (reason === E.ERR_INVALID_REQUEST && !recoveringInvalid)) {
-          void this.open(session, recoveringInvalid || reason === E.ERR_INVALID_REQUEST);
+        // A command feed is installed by an authorized lookup on the
+        // current ingress. A new gateway may have no producer for this
+        // cursor. Reinstall once, with no reset loop before progress.
+        const missingLog = (topic === "thread" || topic === "command") && reason === E.ERR_RESOURCE_NOT_FOUND;
+        const retryOnce = reason === E.ERR_INVALID_REQUEST || missingLog
+          || (topic === "command" && reason === E.ERR_CURSOR_EXPIRED);
+        if (retryOnce ? !recoveringInvalid : reason === E.ERR_CURSOR_EXPIRED) {
+          void this.open(session, recoveringInvalid || retryOnce);
         } else {
           this.suspend();
           this.view.failed(reason);

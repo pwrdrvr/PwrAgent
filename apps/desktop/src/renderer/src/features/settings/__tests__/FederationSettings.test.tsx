@@ -794,19 +794,19 @@ describe("FederationSettings", () => {
     });
     // Whole-number MB once the magnitude carries the signal...
     expect(
-      screen.getByText(/^Transferred ↑ 500 KB · ↓ 200 MB$/),
+      screen.getByText(/^Observed frames ↑ 500 KB · ↓ 200 MB$/),
     ).toBeInTheDocument();
     // ...one decimal while leading digits are scarce.
     expect(
-      screen.getByText(/^Transferred ↑ 900 B · ↓ 5\.2 MB$/),
+      screen.getByText(/^Observed frames ↑ 900 B · ↓ 5\.2 MB$/),
     ).toBeInTheDocument();
     // Screen readers get worded directions, and the envelope count +
     // counting start live in the long form instead of the visible row.
     expect(
-      screen.getByLabelText(/^Sent 500 KB, received 200 MB across 4,600 envelopes since /),
+      screen.getByLabelText(/^Sent 500 KB, received 200 MB across 4,600 frames since /),
     ).toBeInTheDocument();
     // A peer with no observed traffic gets no transfer line at all.
-    expect(screen.getAllByText(/Transferred ↑/)).toHaveLength(2);
+    expect(screen.getAllByText(/Observed frames ↑/)).toHaveLength(2);
   });
 
   it("saves the ordered gateway endpoint list", async () => {
@@ -3253,3 +3253,24 @@ function settingsSnapshot(): DesktopSettingsSnapshot {
     },
   } as unknown as DesktopSettingsSnapshot;
 }
+
+it.each(["native_unavailable", "explicit_legacy_override"] as const)("shows the gateway decision and operator action for %s", async state => {
+  const diagnostics = outpostDiagnostics("full");
+  const blocked = state === "native_unavailable";
+  diagnostics.health.gatewayProtocol = blocked
+    ? { state, refusal: "migration_pinned" }
+    : { state, negotiated: "legacy" };
+  const onWriteConfig = vi.fn(async () => true);
+  render(<FederationSettings desktopApi={{
+    readFederationDiagnostics: async () => {
+      if (blocked) throw new Error("Diagnostics unavailable");
+      return diagnostics;
+    },
+    readFederationHealth: async () => ({ health: diagnostics.health }),
+  }} snapshot={settingsSnapshot()} saving={false} onSettingsChanged={async () => {}}
+    onClearSecret={async () => true} onReplaceSecret={async () => true} onWriteConfig={onWriteConfig} />);
+  const action = await screen.findByRole("button", { name: blocked ? "Use legacy for all peers" : "Restore automatic protocol selection" });
+  expect(screen.getByText(blocked ? /automatic fallback is blocked/i : /legacy override/i)).toBeInTheDocument();
+  fireEvent.click(action);
+  await waitFor(() => expect(onWriteConfig).toHaveBeenCalledWith({ federation: { protocolMode: blocked ? "legacy" : "auto" } }));
+});

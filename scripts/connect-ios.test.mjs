@@ -76,6 +76,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
     }
     return "";
   }) } } };
+  let append;
   openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline, grantReduced) => {
     opens++;
     const addListener = (map, fn) => {
@@ -91,7 +92,9 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       grantReduced(scopes, offline);
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
-    return active = { navigation, offers, checkLiveness: probe, dashboard: !!followDashboard, followDashboard, closeDashboard() {},
+    return active = {
+      followText(_page, apply) { append = apply; },
+      navigation, offers, checkLiveness: probe, dashboard: !!followDashboard, followDashboard, closeDashboard() {},
       openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
       const exact = method === "collection.read" && args.get(2).get(1) === "exact";
       const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
@@ -107,7 +110,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       const list = method === "collection.read";
       const rows = Array.from({ length: multiple ? 1 : width }, (_, i) => {
         const id = String((list ? cursor : -cursor) * (width - 1) + i);
-        if (!list) return tuple(id, "assistant", id);
+        if (!list) return tuple(id, "assistant", id, "message", 0);
         const row = tuple(id, undefined, undefined, "Thread " + id);
         if (updated) row.set(8, updated);
         row.set(17, "codex");
@@ -135,7 +138,14 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
   const detailStatus = document.getElementById("detail-status");
   const detailTitle = document.getElementById("detail-title");
   await tick();
-  return { main, detail, detailStatus, detailTitle, tick, reads, calls, opened, probe, downgrade: scopes => downgrade(scopes), disconnect: (id, error) => { for (const fn of [...(failures.get(id) ?? [])]) fn(error); }, invalidate: (id = ownerId) => { for (const fn of [...(changes.get(id) ?? [])]) fn(); }, opens: () => opens };
+  return {
+    main, detail, detailStatus, detailTitle, tick, reads, calls, opened, probe,
+    append: (...args) => append(...args),
+    downgrade: scopes => downgrade(scopes),
+    disconnect: (id, error) => { for (const fn of [...(failures.get(id) ?? [])]) fn(error); },
+    invalidate: (id = ownerId) => { for (const fn of [...(changes.get(id) ?? [])]) fn(); },
+    opens: () => opens,
+  };
 }
 
 function pageMore(main) {
@@ -478,8 +488,8 @@ it("clears a revoked transcript without a reconnect or a stale reply", async () 
 
 it("renders ordinary transcript structure without interpreting markup as executable content", async () => {
   const { main, detail, tick } = await phone({ history(_cursor, _limit, rows) {
-    rows[0] = tuple("0", "user", "Review handoff\n" + "Detail ".repeat(50), "automation");
-    rows[1] = tuple("1", "user", "<script>alert(1)</script> [bad](javascript:alert) [local](file:///tmp/test)");
+    rows[0] = tuple("0", "user", "Review handoff\n" + "Detail ".repeat(50), "automation", 0);
+    rows[1] = tuple("1", "user", "<script>alert(1)</script> [bad](javascript:alert) [local](file:///tmp/test)", "message", 0);
     rows[2].set(3, [
       "## Result", "1. **Passed**", "2. *Next* with `code`", "", "- [Docs](https://example.org/docs)",
       "![Chart](https://tracker.example/pixel)", "```html", "<img src=x> **literal**", "```",
@@ -2134,6 +2144,20 @@ it("refreshes age in place without a network read and stops the clock on backgro
   visibility(true);
   await tick(120000);
   expect(row.textContent).toContain("2m");
+});
+
+it("appends a live answer without reloading history or replacing its existing nodes", async () => {
+  const { main, detail, tick, reads, append } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  const previous = detail.querySelector("article");
+  const count = reads.length;
+  expect(append("new", "λ", true)).toBe(true);
+  expect(append("new", "😀", false)).toBe(true);
+  await tick(1000);
+  expect(detail.querySelector("article")).toBe(previous);
+  expect(detail.lastElementChild.textContent).toContain("λ😀");
+  expect(reads).toHaveLength(count);
 });
 
 const selectTab = name => {

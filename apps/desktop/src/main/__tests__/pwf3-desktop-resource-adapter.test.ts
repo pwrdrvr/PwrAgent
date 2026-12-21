@@ -151,7 +151,12 @@ it("reads replay file URLs through bounded transcript validation", async () => {
   const resources = createDesktopResourceAdapter({ inbox: root, canRead: () => true, registry });
   const request = { direction: "download", purpose: "transcriptMedia", target, selector: { itemId: "item", turnId: "turn" } } as const;
   expect(await resources.download!(request, "viewer")).toMatchObject({ bytes, mediaType: "image/png" });
-  const media = desktopHistoryMedia("owner", { registry, canRead: () => true }).capture("viewer", target.thread);
+  const history = desktopHistoryMedia("owner", { registry, canRead: () => true });
+  for (const backend of ["claude", "acp"]) {
+    const resolve = history.capture("viewer", { ...target.thread, backend });
+    expect(await resolve("turn", "item", 0, image.url)).toBeUndefined();
+  }
+  const media = history.capture("viewer", target.thread);
   entry.details[0]!.images.unshift({ type: "image", url: "https://example.com/image.png" });
   const ref = await media("turn", "item", 1, image.url);
   expect(ref).toMatchObject({ mediaType: "image/png", digest: hash(bytes), length: BigInt(bytes.length) });

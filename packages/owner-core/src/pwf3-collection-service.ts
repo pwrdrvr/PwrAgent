@@ -10,7 +10,7 @@ type Metadata = Omit<Extract<CollectionResponse, { kind: "Page" }>, "items" | "k
 export interface CollectionCodec {
   encode(value: DetCbor): Uint8Array;
   fitsInsert(item: DetCbor, depth?: number): boolean;
-  page(items: Iterable<DetCbor>, finalize: (count: number) => Metadata, limit: number):
+  page(items: Iterable<DetCbor>, finalize: (count: number) => Metadata, limit: number, encoded?: readonly (Uint8Array | undefined)[]):
     Pwf3IpcResult<{ bytes: Uint8Array; count: number }>;
 }
 
@@ -24,7 +24,7 @@ export interface CollectionSnapshot {
   length: number;
   anchor?(id: string): number | undefined;
   row(index: number): { revision: Uint8Array } & (
-    | { item: DetCbor; oversized?: false }
+    | { item: DetCbor; oversized?: false; encoded?: Uint8Array }
     | { oversized: true; item?: never }
   );
 }
@@ -41,7 +41,7 @@ export class Pwf3CollectionService {
   constructor(private readonly codec: CollectionCodec, private readonly cache: NavigationBaselineLruCache) {}
 
   read(peer: string, request: CollectionRead, sources: CollectionSources, encodedPage?: (bytes: Uint8Array) => void,
-    rpcEnvelope = false): Pwf3IpcResult<CollectionResponse> {
+    rpcEnvelope = false, projection?: number): Pwf3IpcResult<CollectionResponse> {
     const { collection_id, scope_params, cursor, anchor_id, known_rev, known_baseline, page_limit = 50 } = request;
     if (!Object.values(Pwf3CollectionId).includes(collection_id)
       || !Number.isInteger(page_limit) || page_limit < 1 || page_limit > 200
@@ -51,7 +51,10 @@ export class Pwf3CollectionService {
     }
     let scope: Uint8Array;
     try {
-      scope = this.codec.encode([peer, collection_id, scope_params]);
+      // A replacement session may have the same principal and content.
+      // Bind its continuation to the authenticated projection as well.
+      scope = this.codec.encode(projection === undefined ? [peer, collection_id, scope_params]
+        : [peer, collection_id, scope_params, projection]);
     } catch {
       return failure(WireErrorCode.ERR_INVALID_REQUEST);
     }
@@ -109,6 +112,7 @@ export class Pwf3CollectionService {
 
     const items: DetCbor[] = [];
     const hashes: Uint8Array[] = [];
+    const encodedRows: (Uint8Array | undefined)[] = [];
     // RPC_OK nests CollectionResponse one level deeper than IPC. A wrapped
     // Page row starts at the same depth as an unwrapped Delta insertion.
     const fitsPage = (item: DetCbor) => !rpcEnvelope || this.codec.fitsInsert(item, 3);
@@ -119,6 +123,7 @@ export class Pwf3CollectionService {
         const { item, revision } = row;
         if (revision.length !== 32) throw new RangeError("Expected SHA-256 row revision");
         hashes.push(revision);
+        encodedRows.push(row.encoded);
         items.push(item);
         yield item;
       }
@@ -132,7 +137,7 @@ export class Pwf3CollectionService {
         ...continuation(count),
       };
       return meta;
-    }, page_limit);
+    }, page_limit, encodedRows);
     if (!encoded.ok) return encoded;
     if (start < snapshot.length && items.length === 0) return failure(WireErrorCode.ERR_ITEM_TOO_LARGE);
     const old = key && header && this.cache.get(peer, key)?.subarray(headerSize);

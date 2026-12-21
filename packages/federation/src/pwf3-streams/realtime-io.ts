@@ -34,7 +34,8 @@ export function tcpClose(streamId: number, reason?: number) {
   return frame(streamId, 5, payload);
 }
 
-// The writer resolves on credit, so the source never runs ahead of the receiver.
+// Pull one frame per carrier write. The mux gates each write on available
+// credit. Peer consumption is reported separately by WINDOW_UPDATE.
 export type WriteFrame = (frame: Pwf3Frame, signal: AbortSignal) => Promise<void>;
 
 export async function writeRealtime(

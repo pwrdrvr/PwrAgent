@@ -473,9 +473,13 @@ it.each([
   const router = new FederationRouter({ localInstanceId: "gateway" });
   const sent: FederationProtocolEnvelope[] = [];
   let granted = true;
-  for (const [peerId, pwf3ThreadFiles] of [["sender", incoming], ["owner", outgoing]] as const) {
+  for (const peerId of ["sender", "owner"]) {
     router.registerConnection({
-      peerId, pwf3ThreadFiles: () => granted && pwf3ThreadFiles, streamBarrier: true,
+      peerId, streamBarrier: true,
+      pwf3ThreadFiles: {
+        canReceive: () => peerId === "sender" && granted && incoming,
+        canSend: () => peerId === "owner" && granted && outgoing,
+      },
       capabilities: ["gateway_relay", "turn_input_blobs"],
       sendEnvelope: (item) => { if (peerId === "owner") sent.push(item); },
     });
@@ -505,7 +509,7 @@ it("rechecks the live grant when a queued reference reaches the wire", async () 
   let closes = 0;
   const session = {
     signal: new AbortController().signal, sessionBindingId: Buffer.alloc(32),
-    profiles: new Map([[2, 2]]), scopes: 513n,
+    profiles: new Map([[2, 2]]), receiveScopes: 513n, peerReceiveScopes: 513n,
     close: () => { closes++; },
     allocateRpcId: () => 1,
     request: () => { writes++; throw new Error("unexpected write"); },
@@ -518,7 +522,7 @@ it("rechecks the live grant when a queued reference reaches the wire", async () 
     kind: "request", method: "backend.startTurn",
     params: { input: [{ type: "federationBlob", transferId: "thread-file:1" }] },
   });
-  session.scopes = 1n;
+  session.peerReceiveScopes = 1n;
   await expect(pending).rejects.toThrow(/blob write/);
   expect({ writes, closes }).toEqual({ writes: 0, closes: 0 });
 });
@@ -529,7 +533,7 @@ it.each([[2, 513n, true], [1, 513n, false], [2, 1n, false]] as const)(
     const { EnvelopeLink } = await import("../federation/pwf3-envelope");
     const session = {
       signal: new AbortController().signal, sessionBindingId: Buffer.alloc(32),
-      profiles: new Map([[2, version]]), scopes,
+      profiles: new Map([[2, version]]), receiveScopes: scopes, peerReceiveScopes: scopes,
     };
     const middle = new EnvelopeLink(session as unknown as ConstructorParameters<typeof EnvelopeLink>[0],
       ["gateway_relay", "turn_input_blobs"], { onEnvelope: () => {} });
@@ -539,7 +543,7 @@ it.each([[2, 513n, true], [1, 513n, false], [2, 1n, false]] as const)(
     const next: FederationProtocolEnvelope[] = [];
     const link = {
       capabilities: ["gateway_relay", "turn_input_blobs"] as const,
-      pwf3ThreadFiles: () => true, streamBarrier: true, sendEnvelope: () => {},
+      pwf3ThreadFiles: { canReceive: () => true, canSend: () => true }, streamBarrier: true, sendEnvelope: () => {},
     };
     a.registerConnection({ ...link, peerId: "B" });
     a.registerConnection({ ...link, peerId: "C", pwf3ThreadFiles: middle.client.pwf3ThreadFiles,

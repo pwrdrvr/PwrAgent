@@ -1,3 +1,8 @@
+import { Pwf3Engine } from "./pwf3-thread-engine";
+import { assertPortableTurnInput, createOwnerThreadCommands } from "@pwragent/owner-core/owner-capabilities";
+import type { TurnEngine } from "./federation-coordinator";
+import { FederationCoordinator, type FederationProtocolEngine } from "./federation-coordinator";
+import { singleFlightRpcKey, LegacyV2Engine, legacyTurnContext, registerLegacyThreads, type EnvelopeAuthority } from "./legacy-thread-engine";
 import type { CommandTag, Dispatch, DomainRead, Lookup, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
@@ -31,7 +36,7 @@ export {
   type FederationWireTurnInputItem,
 } from "./federation-turn-ingress";
 import { isAgentMemoryRead } from "@pwragent/shared/contracts/agent-memory";
-import { registerNavigationBackendHandlers, type NavigationBackendOperations } from "./federation-navigation-handlers";
+import { registerNavigationBackendHandlers, type DetailAuthority, type NavigationBackendOperations } from "./federation-navigation-handlers";
 import { startTurnInputOutcome, steerInputOutcome, type TurnInputOutcome } from "./turn-input-viewers";
 import type {
   ManageThreadDependenciesRequest,
@@ -182,8 +187,7 @@ import type {
 import {
   federationReadThreadDedupKey,
   projectFederationThreadRead,
-  materializeFederationThreadRead,
-  type FederationThreadReadData, type FederationThreadReadRequest, type FederationThreadReadResponse,
+  type FederationThreadReadData, type FederationThreadReadRequest,
 } from "./federation-thread-read";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
 import { projectFederatedLaunchpad } from "@pwragent/shared/contracts/navigation";
@@ -479,7 +483,7 @@ import type {
   DurableSteerReceipt,
   FederationSubmitDurableSteerRequest,
 } from "@pwragent/shared/contracts/durable-turn-requests";
-import { DurableTurnRequestError, type DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
+import type { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
 
 export const FEDERATION_RESPONSE_BYTE_BUDGET =
   FEDERATION_MAX_FRAME_BYTES - 64 * 1024;
@@ -835,22 +839,6 @@ function parseTurnAssistantReplyRequest(
     ...(request.itemId ? { itemId: request.itemId } : {}),
     text: request.text,
   };
-}
-
-function assertDurableFederationTurnInput(input: unknown): void {
-  if (!Array.isArray(input)) throw new DurableTurnRequestError("request_invalid");
-  for (const item of input) {
-    if (!item || typeof item !== "object"
-      || item.type === "localImage" || item.type === "localFile") {
-      throw new DurableTurnRequestError("request_invalid");
-    }
-    if (item.type === "image") {
-      let protocol: string;
-      try { protocol = new URL(item.url).protocol; }
-      catch { throw new DurableTurnRequestError("request_invalid"); }
-      if (protocol === "file:") throw new DurableTurnRequestError("request_invalid");
-    }
-  }
 }
 
 export type FederationRefreshThreadPullRequestsRequest =
@@ -1535,6 +1523,11 @@ export const REMOTE_PROJECT_METHODS = {
 } satisfies Record<RemoteProjectAction, FederationBackendMethod>;
 
 export function registerFederationBackendHandlers(params: {
+  historyPaging?: "entry" | "provider";
+  ownerHost?: () => ReturnType<typeof createOwnerThreadCommands>;
+  envelopeAuthority?: EnvelopeAuthority;
+  detailAuthority?: DetailAuthority;
+  sidebarAuthority?: (request: FederationRequestEnvelope, peer: string) => (() => boolean) | undefined;
   router: FederationRouter;
   backend: FederationBackendOperations;
   remoteProjects?: (source: FederationInstanceId, action: RemoteProjectAction, input: unknown) => Promise<RemoteProjectResult>;
@@ -1576,20 +1569,22 @@ export function registerFederationBackendHandlers(params: {
       // Bookkeeping for a later mount must never fail the accepted input.
     }
   };
+  let standalone: ReturnType<typeof createOwnerThreadCommands> | undefined;
+  const ownerHost = params.ownerHost ?? (() => standalone ??= createOwnerThreadCommands(params.backend));
+  const turns = () => ownerHost().turns;
   if (params.durableTurnRequests) {
     const service = params.durableTurnRequests;
-    params.router.registerHandler(FEDERATION_BACKEND_METHODS.submitTurnRequest, async (envelope) => {
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.submitTurnRequest, async (envelope, peer) => {
       const request = envelope.params as FederationSubmitDurableTurnRequest;
-      assertDurableFederationTurnInput(request?.request?.input);
-      return service.submit(durableFederationCallerScope(envelope.sourceInstanceId, request?.callerScope), request);
+      return turns().submit(legacyTurnContext(params, envelope, peer, request?.callerScope), service, request);
     });
-    params.router.registerHandler(FEDERATION_BACKEND_METHODS.getTurnRequest, async (envelope) => {
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.getTurnRequest, async (envelope, peer) => {
       const request = envelope.params as FederationGetDurableTurnRequest;
-      return service.get(durableFederationCallerScope(envelope.sourceInstanceId, request?.callerScope), request);
+      return turns().get(legacyTurnContext(params, envelope, peer, request?.callerScope), service, request);
     });
     params.router.registerHandler(FEDERATION_BACKEND_METHODS.submitSteerRequest, async (envelope) => {
       const request = envelope.params as FederationSubmitDurableSteerRequest;
-      assertDurableFederationTurnInput(request?.request?.input);
+      assertPortableTurnInput(request?.request?.input);
       return service.submitSteer(durableFederationCallerScope(envelope.sourceInstanceId, request?.callerScope), request);
     });
     params.router.registerHandler(FEDERATION_BACKEND_METHODS.getSteerRequest, async (envelope) => {
@@ -1749,34 +1744,11 @@ export function registerFederationBackendHandlers(params: {
     FEDERATION_BACKEND_METHODS.readThread,
     async (envelope) => {
       const request = envelope.params as FederationThreadReadRequest;
-      let response = await params.backend.readThread(request);
-
-      // Federation needs the complete replay to mint reliable cursors for a
-      // backend that does not expose native pagination. Some backends honor
-      // before/limit while still reporting supportsPagination=false, so retry
-      // without those bounds only after the bounded read proves that native
-      // pagination is unavailable.
-      if (
-        request.includeTurns !== false
-        && request.limit !== 0
-        && !response.replay.pagination.supportsPagination
-        && (request.before !== undefined || request.limit !== undefined)
-      ) {
-        const boundedReadDurationMs = response.readDurationMs;
-        const {
-          before: _before,
-          limit: _limit,
-          ...unpagedRequest
-        } = request;
-        response = await params.backend.readThread(unpagedRequest);
-        if (typeof boundedReadDurationMs === "number") {
-          response = {
-            ...response,
-            readDurationMs:
-              boundedReadDurationMs + (response.readDurationMs ?? 0),
-          };
-        }
-      }
+      // The desktop registry owns provider cursors. A host that needs
+      // entry-ID paging declares it at registration, before the only read.
+      const { before: _before, limit: _limit, ...unpaged } = request;
+      const response = await params.backend.readThread(params.historyPaging === "entry"
+        && request.includeTurns !== false && request.limit !== 0 ? unpaged : request);
 
       // Bound non-paginating replays before they reach the federation
       // transport's per-frame receive ceiling.
@@ -2205,7 +2177,8 @@ export function registerFederationBackendHandlers(params: {
   );
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.startTurn,
-    async (envelope) => {
+    async (envelope, peer) => {
+      const context = legacyTurnContext(params, envelope, peer);
       const rawRequest = envelope.params as Omit<
         FederationStartTurnRequest,
         "input"
@@ -2215,16 +2188,17 @@ export function registerFederationBackendHandlers(params: {
         resolveSourceInstance: params.resolveSourceInstance,
         sourceInstanceId: envelope.sourceInstanceId,
       });
+      turns().authorize(context, rawRequest);
       const input = await resolveFederationTurnInput(
         params.resolveTurnInput,
         rawRequest?.input,
         envelope.sourceInstanceId,
       );
       const request = pickFederatedStartTurnIngress(rawRequest, input, messageOrigin);
-      const response = await params.backend.startTurn(
+      const response = await turns().start(context, request, () => params.backend.startTurn(
         request,
         federationTurnInputSource(envelope.sourceInstanceId, messageOrigin, true),
-      );
+      ));
       if (rawRequest.mountCreatedThreads !== false) {
         turnInputAccepted(envelope.sourceInstanceId, { backend: response.backend, threadId: response.threadId },
           startTurnInputOutcome(response));
@@ -2799,7 +2773,7 @@ export function registerFederationBackendHandlers(params: {
   }
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.materializeDirectoryLaunchpad,
-    async (envelope) => {
+    async (envelope, _peer, creation) => {
       const {
         messageOrigin: claimedMessageOrigin,
         input: wireInput,
@@ -2819,6 +2793,7 @@ export function registerFederationBackendHandlers(params: {
           ...(input ? { input } : {}),
         },
         {
+          ...creation,
           ...(wireInput ? { resolveInput: () => resolveFederationTurnInput(
             params.resolveTurnInput,
             wireInput,
@@ -2903,13 +2878,7 @@ export function registerFederationBackendHandlers(params: {
       },
     );
   }
-  params.router.registerHandler(
-    FEDERATION_BACKEND_METHODS.renameThread,
-    async (envelope) =>
-      await params.backend.renameThread(
-        envelope.params as RenameThreadRequest,
-      ),
-  );
+  registerLegacyThreads(params.router, ownerHost, params.envelopeAuthority);
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.applicationWorkspaceExists,
     async (envelope) => await params.backend.applicationWorkspaceExists((envelope.params as { targetPath: string }).targetPath),
@@ -3078,17 +3047,6 @@ export function registerFederationBackendHandlers(params: {
   }
 }
 
-function singleFlightRpcKey(method: string, params: unknown): string {
-  return JSON.stringify([method, params], (key, value: unknown) => {
-    if (key === "deadlineAt" || key === "diagnostic") return undefined;
-    return value && typeof value === "object" && !Array.isArray(value)
-      ? Object.fromEntries(
-          Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)),
-        )
-      : value;
-  });
-}
-
 // Keep the discriminant correlated with the selector, target and typed
 // input. Outpost-only operations never belong to the desktop surface.
 export type DesktopCommand = {
@@ -3096,6 +3054,8 @@ export type DesktopCommand = {
 }[Exclude<CommandTag, `outpost.${string}`>];
 
 export interface DesktopDomainClient {
+  peer?: string;
+  navigation?: import("./pwf3-desktop-navigation").Reader;
   read<Q extends DomainRead>(query: Q, signal?: AbortSignal): Promise<QueryResult<Q["tag"]>>;
   dispatch(command: DesktopCommand, signal?: AbortSignal): Promise<Receipt>;
   receipt(lookup: Lookup, signal?: AbortSignal): Promise<Receipt>;
@@ -3105,7 +3065,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   private readonly pendingThreadReads = new Map<string, Promise<AppServerReadThreadResponse>>();
   constructor(
     private readonly rpc: FederationRpcEndpoint,
-    private readonly transformReadThreadResponse: (
+    protected readonly transformReadThreadResponse: (
       response: AppServerReadThreadResponse,
     ) =>
       | AppServerReadThreadResponse
@@ -3114,6 +3074,32 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     private readonly senderInstanceId?: () => FederationInstanceId,
     private readonly desktop?: () => DesktopDomainClient | undefined,
   ) {}
+
+  protected nativeTurns(_client: DesktopDomainClient, _legacy: TurnEngine): TurnEngine | undefined {
+    return undefined;
+  }
+
+  protected nativeHistory(_client: DesktopDomainClient): FederationProtocolEngine["history"] | undefined {
+    return undefined;
+  }
+
+  protected engines() {
+    const legacy = () => new LegacyV2Engine(this.rpc, async input => {
+      const items = this.qualifyThreadLinks(input);
+      return this.prepareTurnInput ? this.prepareTurnInput(items) : items;
+    });
+    return {
+      native: () => {
+        const client = this.desktop?.();
+        return client && new Pwf3Engine(client, 100, this.nativeTurns(client, legacy().turns), this.nativeHistory(client));
+      },
+      legacy,
+    };
+  }
+
+  protocolEngine(): FederationProtocolEngine {
+    return FederationCoordinator.remote(this.engines());
+  }
 
   // Resolve for every invocation. A window can survive migration, revocation
   // and reconnection. Only the standalone transport has no native domain.
@@ -3160,12 +3146,8 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     request: FederationNavigationPageRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<FederationNavigationPageResult> {
-    return await this.rpc.request<FederationNavigationPageResult>({
-      method: FEDERATION_BACKEND_METHODS.getNavigationQueryPage,
-      params: request,
-      singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.getNavigationQueryPage, request),
-      ...rpcOptions,
-    });
+    const engine = FederationCoordinator.sidebar(request, this.engines());
+    return engine.sidebar(request, rpcOptions);
   }
 
   async releaseNavigationAttentionView(request: NavigationAttentionViewReleaseRequest, rpcOptions?: FederationRpcRequestOptions): Promise<void> {
@@ -3201,32 +3183,14 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     request: NavigationSelectedDetailRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationSelectedDetailResponse> {
-    const method = request.lookup === "thread-link"
-      ? FEDERATION_BACKEND_METHODS.getNavigationThreadLinkDetail
-      : FEDERATION_BACKEND_METHODS.getNavigationSelectedDetail;
-    const params = request.lookup || request.collection
-      ? request
-      : { ...request, supportsPagedEnvironmentActionRuns: true };
-    return await this.rpc.request<NavigationSelectedDetailResponse>({
-      // Older peers must report an unsupported method instead of interpreting
-      // a hover-card request as an ordinary selected-thread read.
-      method,
-      params,
-      singleFlightKey: singleFlightRpcKey(method, params),
-      ...rpcOptions,
-    });
+    return this.protocolEngine().selectedDetail(request, rpcOptions);
   }
 
   async getNavigationQueueProjection(
     request: NavigationQueueProjectionRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationQueueProjection> {
-    return await this.rpc.request<NavigationQueueProjection>({
-      method: FEDERATION_BACKEND_METHODS.getNavigationQueueProjection,
-      params: request,
-      singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.getNavigationQueueProjection, request),
-      ...rpcOptions,
-    });
+    return this.protocolEngine().queue(request, rpcOptions);
   }
 
   async getProjectPage(
@@ -3346,10 +3310,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     const key = federationReadThreadDedupKey(request);
     const pending = this.pendingThreadReads.get(key);
     if (pending) return await pending;
-    const read = this.rpc.request<FederationThreadReadResponse>({
-      method: FEDERATION_BACKEND_METHODS.readThread,
-      params: request,
-    }).then((response) => this.transformReadThreadResponse(materializeFederationThreadRead(response)));
+    const read = this.engines().legacy().history(request).then(response => this.transformReadThreadResponse(response));
     // Share concurrent card/window hydration, without caching a settled replay.
     // The RPC layer still owns admission; cap only this deduplication metadata.
     if (this.pendingThreadReads.size < 32) this.pendingThreadReads.set(key, read);
@@ -3988,23 +3949,15 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   async startTurn(
     request: FederationStartTurnRequest & { mountCreatedThreads?: false },
   ): Promise<StartTurnResponse> {
-    const qualified = this.qualifyThreadLinks(request.input);
-    const input = this.prepareTurnInput
-      ? await this.prepareTurnInput(qualified)
-      : qualified;
-    return await this.rpc.request<StartTurnResponse>({
-      method: FEDERATION_BACKEND_METHODS.startTurn,
-      params: { ...request, input },
-    });
+    return this.protocolEngine().turns.start(request);
   }
 
   async submitTurnRequest(request: FederationSubmitDurableTurnRequest): Promise<DurableTurnReceipt> {
-    // Do not transform attachments: the canonical wire request must stay stable.
-    return this.rpc.request({ method: FEDERATION_BACKEND_METHODS.submitTurnRequest, params: request });
+    return this.protocolEngine().turns.submit(request);
   }
 
   async getTurnRequest(request: FederationGetDurableTurnRequest): Promise<DurableTurnReceipt | null> {
-    return this.rpc.request({ method: FEDERATION_BACKEND_METHODS.getTurnRequest, params: request });
+    return this.protocolEngine().turns.get(request);
   }
 
   async submitSteerRequest(request: FederationSubmitDurableSteerRequest): Promise<DurableSteerReceipt> {
@@ -4821,10 +4774,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   async renameThread(
     request: RenameThreadRequest,
   ): Promise<RenameThreadResponse> {
-    return await this.rpc.request<RenameThreadResponse>({
-      method: FEDERATION_BACKEND_METHODS.renameThread,
-      params: request,
-    });
+    return this.protocolEngine().renameThread(request);
   }
 
   async openApplication(

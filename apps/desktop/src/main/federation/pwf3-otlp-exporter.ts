@@ -98,6 +98,7 @@ type OtlpMetric =
   | {
       name: string;
       unit: string;
+      description?: string;
       sum: {
         aggregationTemporality: 2;
         isMonotonic: true;
@@ -271,6 +272,7 @@ export interface Pwf3OtlpExporterOptions {
   fetchImpl?: OtlpFetch;
 }
 
+export const FEDERATION_BYTE_ACCOUNTING = "Observed PWF3 data frames and directory deltas before record encryption. Legacy counts encrypted envelopes. Network overhead is excluded.";
 type Measurement = {
   name: Operation;
   elapsedMs: number;
@@ -801,11 +803,12 @@ export class Pwf3OtlpExporter {
     const nowNano = toNanoString(Math.max(this.startTimeMs, nowMs));
     const metrics: OtlpMetric[] = [];
 
-    const pushSum = (name: string, unit: string, map: Map<string, CounterEntry>) => {
+    const pushSum = (name: string, unit: string, map: Map<string, CounterEntry>, description?: string) => {
       if (map.size === 0) return;
       metrics.push({
         name,
         unit,
+        ...(description ? { description } : {}),
         sum: {
           aggregationTemporality: 2,
           isMonotonic: true,
@@ -821,7 +824,7 @@ export class Pwf3OtlpExporter {
 
     pushSum("pwragent.refresh.rows", "{row}", this.rows);
     pushSum("pwragent.refresh.bytes", "By", this.bytes);
-    pushSum("pwragent.federation.wire.bytes", "By", this.wireBytes);
+    pushSum("pwragent.federation.wire.bytes", "By", this.wireBytes, FEDERATION_BYTE_ACCOUNTING);
     pushSum("pwragent.federation.uncompressed.bytes", "By", this.uncompressedBytes);
     pushSum("pwragent.federation.frames", "{frame}", this.frames);
     pushSum("pwragent.federation.rpc.errors", "{error}", this.rpcErrors);

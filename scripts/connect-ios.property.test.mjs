@@ -141,6 +141,7 @@ async function mountPhone({ multiple = false, width = 6, page, waapi: enableWaap
     return {
       navigation: 4,
       offers: [],
+      followText() {},
       openOwner: () => Object.assign(new dom.window.EventTarget(), { close() {} }),
       close: () => identity.socket.close(),
       scopes: 7,
@@ -162,7 +163,7 @@ async function mountPhone({ multiple = false, width = 6, page, waapi: enableWaap
         }
         reads.push([_host.id, method, cursor]);
         if (method === "thread.history") {
-          const rows = [tuple("0", "assistant", "Hello from thread")];
+          const rows = [tuple("0", "assistant", "Hello from thread", "message", 0)];
           return tuple([tuple("0", rows)], undefined, undefined, tuple(1, 0));
         }
         const rows = Array.from({ length: width }, (_, i) => {
@@ -257,7 +258,7 @@ it("property (Fix 1): returning from a thread keeps the live dashboard mounted a
       const detail = document.getElementById("detail");
       if (detail) {
         expect(detail.hidden).toBe(false);
-        expect(document.getElementById("detail-main").querySelector("article")).not.toBeNull();
+        expect(document.getElementById("detail-main").querySelector("article")?.textContent).toContain("Hello from thread");
       }
 
       // Dwell past the 90s cache expiry window while a sibling computer updates.

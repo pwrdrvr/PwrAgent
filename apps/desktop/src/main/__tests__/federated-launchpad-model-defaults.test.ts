@@ -1,4 +1,7 @@
+import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
+import { ThreadOrigins } from "../federation/pwf3-thread-origins";
 import { FEDERATION_BACKEND_METHOD_CAPABILITIES } from "@pwragent/federation/federation-backend-methods";
 import { applyNavigationLaunchpadProviderSettingsPatch, type NavigationLaunchpadDraft } from "@pwragent/shared/contracts/navigation";
 import type { AppServerPendingThreadStartReport } from "@pwragent/shared/contracts/normalized-app-server";
@@ -46,7 +49,7 @@ const launchpad = {
   updatedAt: 1,
 } satisfies NavigationLaunchpadDraft;
 
-async function setup(options?: { directoryPath?: string }) {
+async function setup(options?: { directoryPath?: string; originPolicy?: { full: boolean } }) {
   const fixtureLaunchpad: NavigationLaunchpadDraft = options?.directoryPath
     ? { ...launchpad, directoryPath: options.directoryPath }
     : launchpad;
@@ -63,15 +66,16 @@ async function setup(options?: { directoryPath?: string }) {
     ],
   });
   const start = vi.spyOn(codexClient, "startThread");
+  const prepare = vi.fn(async (req: { workMode: NavigationLaunchpadDraft["workMode"] }) => ({
+    cwd: "/fixture/project",
+    workMode: req.workMode,
+  }));
   const makeRegistry = (overlayStore: SqliteOverlayStore | ReturnType<typeof createOverlayStoreMock>, client: MockBackendClient) =>
     createDesktopBackendRegistry({
       codexClient: client, overlayStore, agentToolMcpServer: null, pdfToolMcpServer: null,
       threadTitleGenerationService: null,
       gitDirectoryService: {
-        prepareLaunchpadWorkspace: async (req: { workMode: NavigationLaunchpadDraft["workMode"] }) => ({
-          cwd: "/fixture/project",
-          workMode: req.workMode,
-        }),
+        prepareLaunchpadWorkspace: prepare,
       } as never,
     });
   const owner = makeRegistry(store, codexClient);
@@ -85,7 +89,17 @@ async function setup(options?: { directoryPath?: string }) {
     vi.unstubAllEnvs();
   });
   const detail = new NavigationDetailService(owner);
-  const router = new FederationRouter({ localInstanceId: target.instanceId, methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
+  const originRoot = join(temp.tempDir, "origins");
+  const origins = new ThreadOrigins(originRoot);
+  const bridge = {
+    authority: (actor: string) => decideThreadAuthority({
+      actor, fullThreadAccess: !!options?.originPolicy?.full, canOperate: true, directAdmin: false,
+    }),
+  };
+  const router = new FederationRouter({
+    localInstanceId: target.instanceId, methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
+    authorizeRequest: options?.originPolicy ? (envelope, _peer, capability) => origins.authorize(bridge, envelope, capability) : undefined,
+  });
   registerFederationBackendHandlers({
     router, backend: {
       materializeDirectoryLaunchpad: (request, options) => owner.materializeDirectoryLaunchpad(request, options),
@@ -119,8 +133,38 @@ async function setup(options?: { directoryPath?: string }) {
     if (notification.method === "thread/start/pending") reported.push(notification.params as AppServerPendingThreadStartReport);
   });
   await open(terra, "low");
-  return { start, store, viewer, viewerStore, read, open, edit, submit, reported };
+  return { start, store, viewer, viewerStore, read, open, edit, submit, reported, remote, origins, originRoot, prepare };
 }
+
+it.each(["split", "stored"])("checks the resolved %s launchpad parent before workspace preparation", async mode => {
+  const { remote, store, origins, prepare, start } = await setup({ originPolicy: { full: false } });
+  origins.created(decideThreadAuthority({ actor: "m5", directAdmin: false, fullThreadAccess: false, canOperate: false }),
+    "codex", "parent");
+  const draft = { ...launchpad, directoryPath: "/fixture/project", workMode: "worktree" as const,
+    parentThreadId: "parent", parentThreadBackend: "codex" as const };
+  if (mode === "stored") await store.upsertDirectoryLaunchpad({ ...draft, parentThreadBackend: "claude" });
+  await expect(remote.materializeDirectoryLaunchpad({
+    directoryKey: draft.directoryKey, operationId: "check-parent",
+    ...(mode === "split" && { launchpad: draft, parentThreadBackend: "claude" as const }),
+  })).rejects.toThrow("Thread origin mismatch");
+  expect(prepare).not.toHaveBeenCalled();
+  expect(start).not.toHaveBeenCalled();
+});
+
+it("keeps the first launchpad origin decision when a retry arrives after downgrade", async () => {
+  const policy = { full: true };
+  const { submit, origins, originRoot, start } = await setup({ originPolicy: policy });
+  const record = vi.spyOn(origins, "created");
+  const first = await submit(launchpad, "once");
+  policy.full = false;
+  const retry = await submit(launchpad, "once");
+  expect(retry.threadId).toBe(first.threadId);
+  expect(start).toHaveBeenCalledOnce();
+  expect(record).toHaveBeenCalledOnce();
+  for (const state of [origins, new ThreadOrigins(originRoot)]) {
+    expect(state.get(first.backend, first.threadId)).toBeUndefined();
+  }
+});
 
 it.each([true, false])("reports one owner starting row only for a deduplicated agent launch (agent=%s)", async (agent) => {
   const { submit, start, reported } = await setup({ directoryPath: "/fixture/project" });

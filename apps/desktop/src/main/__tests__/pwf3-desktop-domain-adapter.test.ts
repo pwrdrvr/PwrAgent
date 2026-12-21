@@ -1,3 +1,5 @@
+import { ownerCapabilities } from "../app-server/owner-capabilities";
+import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -52,21 +54,63 @@ function profile() {
   };
 }
 
-it("commits one admission, dispatch and outcome, and reopens without re-executing", async () => {
+it.each(["cancel", "expire"])("refuses a rename if the caller cancels or times out during hashing (%s)", async event => {
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  onTestFinished(() => { clock.mockRestore(); });
+  const renameThread = vi.fn();
+  const owner = profile()({ threadService: ownerCapabilities({ renameThread }).threads, origin: () => "viewer" });
+  const command = await rename();
+  const controller = new AbortController();
+  const caller = {
+    ...context, signal: controller.signal, deadlineAt: start + 1000,
+    threadAuthority: decideThreadAuthority({ actor: "viewer", directAdmin: false, canOperate: true, fullThreadAccess: true }),
+  };
+  const { writes } = await measureSqliteWrites(async () => {
+    // Dispatch runs synchronously through the first check and yields to the digest.
+    const pending = owner.dispatch(command, caller);
+    if (event === "cancel") controller.abort();
+    else clock.mockReturnValue(caller.deadlineAt);
+    await expect(pending).rejects.toMatchObject({ code: event === "cancel" ? E.ERR_CANCELLED : E.ERR_DEADLINE_EXCEEDED });
+  });
+  expect(writes.commits).toBe(0);
+  expect(() => owner.receipt(lookup, { ...context, threadAuthority: caller.threadAuthority }))
+    .toThrow(expect.objectContaining({ code: E.ERR_RESOURCE_NOT_FOUND }));
+  expect(renameThread).not.toHaveBeenCalled();
+});
+
+it("commits one admission, dispatch and outcome, then rechecks rename authority on retry and lookup after reopening", async () => {
   const open = profile();
   const renameThread = vi.fn();
   const registry = { renameThread } as unknown as NonNullable<DesktopDomainOptions["registry"]>;
   const command = await rename();
-  const owner = open({ registry });
+  const context = {
+    authenticatedOrigin: "viewer", role: PeerRole.client, grants: 8191n,
+    threadAuthority: decideThreadAuthority({ actor: "viewer", directAdmin: false, canOperate: true, fullThreadAccess: true }),
+  };
+  const options = { threadService: ownerCapabilities(registry).threads, origin: () => "another-viewer" };
+  const owner = open(options);
+  await expect(owner.dispatch(command, { ...context, signal: AbortSignal.abort() }))
+    .rejects.toMatchObject({ code: E.ERR_CANCELLED });
+  await expect(owner.dispatch(command, { ...context, deadlineAt: Date.now() - 1 }))
+    .rejects.toMatchObject({ code: E.ERR_DEADLINE_EXCEEDED });
+  expect(() => owner.receipt(lookup, context)).toThrow(expect.objectContaining({ code: E.ERR_RESOURCE_NOT_FOUND }));
+  expect(renameThread).not.toHaveBeenCalled();
   const first = await measureSqliteWrites(() => owner.dispatch(command, context));
   expect(first.result).toMatchObject({ state: "completed", outcome: "completed" });
   expect(first.writes.commits).toBe(3);
   expect(renameThread).toHaveBeenCalledWith({ ...target, name: "New" });
-  const restarted = open({ registry });
+  const restarted = open(options);
   const retry = await measureSqliteWrites(() => restarted.dispatch(command, context));
   expect(retry.result).toEqual(first.result);
   expect(retry.writes.commits).toBe(0);
   expect(restarted.receipt(lookup, context)).toEqual(first.result);
+  const restricted = {
+    ...context,
+    threadAuthority: decideThreadAuthority({ actor: "viewer", directAdmin: false, canOperate: true, fullThreadAccess: false }),
+  };
+  await expect(restarted.dispatch(command, restricted)).rejects.toMatchObject({ code: E.ERR_LINK_ORIGIN_FENCED });
+  expect(() => restarted.receipt(lookup, restricted)).toThrow(expect.objectContaining({ code: E.ERR_LINK_ORIGIN_FENCED }));
   expect(renameThread).toHaveBeenCalledOnce();
 });
 
@@ -184,17 +228,18 @@ const inventory: DesktopDomainOptions["inventory"] = async () => ({
 
 it("creates only in the requested viewer-visible checkout and never falls back to scratch", async () => {
   const startThread = vi.fn().mockResolvedValue({ ...target, executionMode: "default" });
-  const stampOrigin = vi.fn();
-  const owner = profile()({ inventory, stampOrigin, registry: { startThread } as unknown as Registry });
+  const recordCreation = vi.fn();
+  const threadAuthority = decideThreadAuthority({ actor: "viewer", directAdmin: false, fullThreadAccess: false, canOperate: true });
+  const owner = profile()({ inventory, recordCreation, registry: { startThread } as unknown as Registry });
   for (const projectKey of ["p", "missing"]) {
     const request: Dispatch = {
       ...lookup, tag: "thread.create", requestId: projectKey, target: { owner: lookup.owner },
       typedInput: { backend: "codex", projectKey }, payloadHash: new Uint8Array(32), createdAtMs: BigInt(Date.now()),
     };
     request.payloadHash = await commandHash(request, encodeCbor);
-    expect(await owner.dispatch(request, context)).toMatchObject({ outcome: projectKey === "p" ? "completed" : "failed" });
+    expect(await owner.dispatch(request, { ...context, threadAuthority })).toMatchObject({ outcome: projectKey === "p" ? "completed" : "failed" });
   }
-  expect(stampOrigin).toHaveBeenCalledExactlyOnceWith("viewer", target);
+  expect(recordCreation).toHaveBeenCalledExactlyOnceWith(threadAuthority, target);
   expect(startThread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ directoryKey: "p", cwd: "/repo" }));
 });
 
@@ -700,21 +745,22 @@ it("rechecks execution overrides and stamps attributed submissions with the auth
 
 it("stamps the fork before renaming and never accepts both fork boundaries", async () => {
   const created = { backend: "codex", threadId: "child" };
-  const stampOrigin = vi.fn();
+  const recordCreation = vi.fn();
+  const threadAuthority = decideThreadAuthority({ actor: "viewer", directAdmin: false, fullThreadAccess: false, canOperate: true });
   const forkThread = vi.fn().mockResolvedValue({ ...created, executionMode: "default", workMode: "local", sourceThreadId: target.threadId });
   const renameThread = vi.fn();
-  const owner = profile()({ stampOrigin, inventory, registry: { forkThread, renameThread } as unknown as Registry });
+  const owner = profile()({ recordCreation, inventory, registry: { forkThread, renameThread } as unknown as Registry });
   const request: Dispatch = {
     ...lookup, tag: "thread.fork", createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32),
     typedInput: { projectKey: "p", beforeTurnId: "turn", deferGoalContinuation: false, title: "child" },
   };
   request.payloadHash = await commandHash(request, encodeCbor);
-  await owner.dispatch(request, context);
+  await owner.dispatch(request, { ...context, threadAuthority });
   expect(forkThread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     sourceThreadId: target.threadId, beforeTurnId: "turn", directoryPath: "/repo", deferGoalContinuation: false,
   }));
-  expect(stampOrigin).toHaveBeenCalledExactlyOnceWith("viewer", created);
-  expect(stampOrigin).toHaveBeenCalledBefore(renameThread);
+  expect(recordCreation).toHaveBeenCalledExactlyOnceWith(threadAuthority, created);
+  expect(recordCreation).toHaveBeenCalledBefore(renameThread);
   request.typedInput.turnId = "turn";
   await expect(commandHash(request, encodeCbor)).rejects.toThrow();
 });

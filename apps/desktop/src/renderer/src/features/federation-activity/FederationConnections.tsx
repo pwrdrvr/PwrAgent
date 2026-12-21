@@ -12,11 +12,13 @@ export function FederationConnections({ health, collapsible = false }: {
   collapsible?: boolean;
 }) {
   const connections = health.enabled && !health.leaseHolder ? health.activeConnections ?? [] : [];
+  const peers = new Map(health.peers.map(peer => [peer.id, peer]));
   const list = connections.length === 0 ? null : <ul aria-label="Active federation connections">
     {connections.map((connection) => {
-      const peer = health.peers.find((candidate) => candidate.id === connection.peerId);
+      const peer = peers.get(connection.peerId);
       return <li key={`${connection.direction}:${connection.peerId}`}>
         <span>{peer ? formatFederationPeerDisplayLabel(peer) : connection.peerId}</span>
+        {connection.protocol ? <code>{connection.protocol === "pwf3" ? "PWF3" : "Legacy"}</code> : null}
         {connection.direction === "outgoing" ? <p>Outgoing · <code>{connection.endpoint ?? "Endpoint unavailable"}</code></p>
           : connection.via === "cloudflare-tunnel" ? <>
             {/* The remote socket is this computer's own cloudflared, which read as a local peer. */}

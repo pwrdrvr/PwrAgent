@@ -35,7 +35,7 @@ it("reserves known projection metadata before admitting rows and finalizing the 
   }
   const page = encodeCollectionPage(items(), count => ({
     ...meta, metadata, next_cursor: Buffer.from([count]),
-  }), 50, metadata);
+  }), 50, undefined, metadata);
   if (!page.ok) throw new Error("Expected a bounded page");
   expect(page.value.count).toBe(1);
   expect(page.value.bytes.length + 16 + 2).toBeLessThanOrEqual(256 * 1024);
