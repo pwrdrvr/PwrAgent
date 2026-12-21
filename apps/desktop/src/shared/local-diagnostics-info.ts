@@ -1,5 +1,6 @@
 import {
   isRemoteFederationTarget,
+  sanitizeFederationAppVersion,
   sanitizeFederationBuildInfo,
   type FederationHealthStatus,
   type FederationHostInfo,
@@ -90,7 +91,7 @@ function buildRemoteAppIdentityLines(
   prefix: string,
 ): string[] {
   if (!host) return [];
-  const version = host.appVersion?.trim();
+  const version = sanitizeFederationAppVersion(host.appVersion);
   const build = sanitizeFederationBuildInfo(host.build);
   return [
     ...(version ? [`${prefix}PwrAgent version: ${version}`] : []),

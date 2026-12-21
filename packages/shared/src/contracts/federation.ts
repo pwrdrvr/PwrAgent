@@ -476,8 +476,15 @@ export type FederationReceiverPermissions = {
 
 export type FederationBuildKind = "packaged" | "development";
 
+export const MAX_FEDERATION_APP_VERSION_LENGTH = 64;
 export const MAX_FEDERATION_BUILD_COMMIT_SHA_LENGTH = 64;
 export const MAX_FEDERATION_BUILD_BRANCH_LENGTH = 80;
+
+export function sanitizeFederationAppVersion(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = value.replace(/[^\x20-\x7E]/g, "").trim().slice(0, MAX_FEDERATION_APP_VERSION_LENGTH);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
 
 const SAFE_COMMIT_SHA_RE = /^[0-9a-f]{7,64}$/;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9._/-]+$/;
@@ -578,12 +585,17 @@ export function sanitizeFederationHostInfo(
   host: FederationHostInfo | undefined,
 ): FederationHostInfo | undefined {
   if (!host || typeof host !== "object") return undefined;
+  const appVersion = sanitizeFederationAppVersion(host.appVersion);
   const build = sanitizeFederationBuildInfo(host.build);
-  if (host.build === undefined && build === undefined) {
+  if (host.appVersion === appVersion && host.build === undefined && build === undefined) {
     return host;
   }
-  const { build: _rawBuild, ...rest } = host;
-  return build ? { ...rest, build } : rest;
+  const { appVersion: _rawVersion, build: _rawBuild, ...rest } = host;
+  return {
+    ...rest,
+    ...(appVersion !== undefined ? { appVersion } : {}),
+    ...(build ? { build } : {}),
+  };
 }
 
 export type FederationHostInfo = {

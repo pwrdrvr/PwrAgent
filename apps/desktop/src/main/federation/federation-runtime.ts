@@ -9304,19 +9304,19 @@ export class DesktopFederationRuntime {
       ) {
         directoryChanged = true;
       }
+      const directConnection = this.router?.getConnection(peerId);
+      const previouslySupportedHostBuild = this.peerSupportsHostBuild(peerId);
       this.remotePeerDirectory.set(peerId, peer);
       if (nextRoute) this.remotePeerRoutes.set(peerId, nextRoute);
       const nextSource = nextSources.get(peerId);
       if (nextSource) this.remotePeerSources.set(peerId, nextSource);
 
-      const directConnection = this.router?.getConnection(peerId);
-      const hadBuildCap = Boolean(previous?.capabilities.includes(HOST_BUILD_IDENTITY_CAPABILITY));
-      const hasBuildCap = Boolean(peer.capabilities.includes(HOST_BUILD_IDENTITY_CAPABILITY));
+      const nextSupportsHostBuild = this.peerSupportsHostBuild(peerId);
       if (
         directConnection?.wireVersion === 3
         && nextSource === peerId
-        && !hadBuildCap
-        && hasBuildCap
+        && !previouslySupportedHostBuild
+        && nextSupportsHostBuild
       ) {
         this.directory.forget(peerId);
         directoryChanged = true;
