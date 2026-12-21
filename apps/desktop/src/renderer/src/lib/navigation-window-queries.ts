@@ -964,6 +964,14 @@ export class NavigationWindowQueries {
       if (!affected) continue;
       if (correlatedPinPublication) resource.pinPublicationPending = true;
       count++;
+      // Start the window at the first affected notice. A deferred proof
+      // may still fence this read when the page arrives. Later notices
+      // cannot extend the deadline, even across a slow owner response.
+      if (this.remoteNoticeIntervalMs && this.visible && !this.disposed && !resource.invalidated
+        && event?.federationTarget?.scope === "remote" && request.federationTarget?.scope === "remote"
+        && !this.remoteNoticeReads.has(resource)) {
+        this.remoteNoticeReads.set(resource, this.collectRemoteNotices());
+      }
       // A complete settled proof can exclude a longer key. Bound only the
       // keys we keep while waiting for a transport response.
       if (git && single && single[0].length <= DIRECTORY_GIT_PROOF_MAX_KEY_LENGTH && event && resource.directoryGitRead && !resource.invalidated
@@ -1041,10 +1049,6 @@ export class NavigationWindowQueries {
       resource.diagnosticTrigger = navigationDiagnosticTrigger(event);
       resource.diagnosticCause = navigationDiagnosticCause(event);
       this.fenceBaseline(resource);
-      if (this.remoteNoticeIntervalMs && this.visible && !this.disposed && event?.federationTarget?.scope === "remote"
-        && request.federationTarget?.scope === "remote") {
-        this.remoteNoticeReads.set(resource, this.collectRemoteNotices());
-      }
       if (fanout) fanout.reconciliationFenced++;
       changed = true;
     }
@@ -2261,6 +2265,8 @@ export class NavigationWindowQueries {
         discardReply();
         resource.membershipRead = undefined;
         resource.directoryGitRead = undefined;
+        // A proof that excludes the notices owes no replacement.
+        if (!resource.invalidated) this.remoteNoticeReads.delete(resource);
         // An invalidation can discard the opening page before it is accepted.
         // Its coalesced replacement still owes the saved depth. Carry the same
         // budget into that read; a fenced response has not finished restoring.
