@@ -14239,6 +14239,11 @@ button.stack-display__thread,
   box-shadow: var(--shadow-popover);
 }
 
+/* From the thread card's ⋮: the card stays up under it, at the PR card's 140. */
+.thread-context-menu--over-card {
+  z-index: 141;
+}
+
 .chip-context-menu {
   min-width: 220px;
 }

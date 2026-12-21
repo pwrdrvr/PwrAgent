@@ -16,6 +16,13 @@ function negotiated(session: Session, request: CollectionRead): CollectionRead {
   return { ...request, known_baseline: undefined };
 }
 
+// Only a successful, bounded codec decode supplies this evidence. Never
+// accept admission metadata from a peer or serialize it into a request.
+const admittedPages = new WeakMap<CollectionResponse, Uint8Array>();
+export function admittedCollectionPage(result: CollectionResponse) {
+  return admittedPages.get(result);
+}
+
 type Result = Pwf3IpcResult<CollectionResponse>;
 export type Read = (request: CollectionRead, signal: AbortSignal, page: (bytes: Uint8Array) => void) => Result | Promise<Result>;
 
@@ -153,6 +160,7 @@ export class CollectionRpc {
           finish(failure());
           return true;
         }
+        if (result.ok && result.value.kind === "Page") admittedPages.set(result.value, bytes);
         finish(result);
       }
       return true;
@@ -198,6 +206,7 @@ export class CollectionRpc {
         && Object.hasOwn(wireRetryable, error.code) ? error.code as E : undefined;
       result = failure(code ?? (error instanceof SchemaError ? E.ERR_SCOPE_DENIED : request ? E.ERR_INTERNAL : E.ERR_INVALID_REQUEST));
     }
+    if (result.ok) page ??= admittedCollectionPage(result.value);
     if (!signal.aborted) {
       session.send({ lane: 2, streamId, flags: 0, frameType: result.ok ? 2 : 3,
         payload: !result.ok ? encodeWireError(result.error)

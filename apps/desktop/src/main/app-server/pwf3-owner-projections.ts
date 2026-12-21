@@ -6,14 +6,14 @@ import { collections, detail, type ThreadKey } from "@pwragent/shared/contracts/
 import { decodeValue, encodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DescribeRequest, DescribeResult } from "../../shared/pwf3-navigation";
 import { navigationAttentionIdentity } from "@pwragent/owner-core/navigation-attention-order";
-import { projectNavigationQuery, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
+import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { projectWorkspaceGitSummary } from "@pwragent/owner-core/pwf3-domain-projections";
 import { CborSizeError, encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
 import { peerRow } from "@pwragent/federation/pwf3-navigation/directory";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { Pwf3CollectionId as Id, WireErrorCode, unsupportedInventoryScope, type CollectionRead, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { inlineWorkspaceLimit, threadListAnchor, type PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
-import { type NavigationDirectorySummary, type NavigationQueryRequest, type NavigationSelectedDetailRequest, type NavigationRow,
+import { type NavigationDirectorySummary, type NavigationRow,
   buildThreadIdentityKey, isAppServerBackendKind, isNavigationThreadRunning, type NavigationSelectedDetailResponse,
   type NavigationThreadSummary, type ThreadQueuedTurnSummary } from "@pwragent/shared/contracts/navigation";
 import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
@@ -21,12 +21,14 @@ import type { ThreadDependency } from "@pwragent/shared/contracts/thread-depende
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import {
   MAX_PWF3_PROJECTION_BYTES, projectCollection, projectWorkspaceBranches, projectWorkspaceDirs,
-  readRetainedProjection, retainProjection, type Pwf3CollectionProjection,
+  readRetainedProjection, readRetainedRanks, retainProjection, retainRanks, type Pwf3CollectionProjection,
 } from "./pwf3-collection-service";
 import { getDesktopNavigationDetailService, orderWorkspaceDirectories } from "./navigation-detail-service";
 import { getDesktopBackendRegistry } from "./backend-registry";
-import { getDesktopNavigationQueryStore, NavigationQueryError } from "./navigation-query-store";
-import { navigationPullRequestProjection } from "./navigation-query-source";
+import { NavigationQueryError } from "./navigation-query-store";
+import { workspaceFields, OwnerOperationError, type DetailSource, type OwnerNavigationService, type SidebarContext } from "@pwragent/owner-core/owner-capabilities";
+import { admittedDescriptions } from "./detail-admission";
+import { localSidebarContext, ownerNavigation } from "./owner-capabilities";
 
 // The host binds these reads to the authenticated viewer before dispatch.
 // A scope selects only within that inventory. It never supplies a path or peer.
@@ -36,31 +38,37 @@ const detailCollections = { [Id.THREAD_SUBAGENTS]: "subAgents", [Id.THREAD_PRS]:
 type DetailCollection = typeof detailCollections[keyof typeof detailCollections];
 
 export interface AuthorizedInventory {
+  sidebar?: { service: OwnerNavigationService; context: SidebarContext };
   origin?(backend: string, threadId: string): string | undefined;
   attentionOrder?(index: NavigationQueryIndex, signal: AbortSignal): AttentionRanks | Promise<AttentionRanks>;
   /** Return a new immutable observation when membership or any row changes. */
   index(signal: AbortSignal, backend?: NavigationThreadSummary["source"]): Promise<NavigationQueryIndex>;
   scopeKey?: string;
-  selected?(request: NavigationSelectedDetailRequest, signal: AbortSignal): Promise<NavigationSelectedDetailResponse>;
+  selected?: DetailSource["read"];
   todos(thread: NavigationThreadSummary): Promise<readonly Pick<ThreadTodo, "id" | "title" | "status">[]>;
   dependencies(thread: NavigationThreadSummary): Promise<readonly Pick<ThreadDependency, "id" | "mode" | "onFailure">[]>;
   detailPage?(this: void, thread: NavigationThreadSummary, name: DetailCollection, cursor: string | undefined,
     signal: AbortSignal): Promise<NavigationSelectedDetailResponse["collectionPage"]>;
   authorizeNavigation?(): void;
   authorizeDetail?(): void;
+  authorizeSelection?(): void;
   gitAllowed?(): boolean;
+  queueGeneration?(ref: { backend: NavigationThreadSummary["source"]; threadId: string }): symbol | undefined;
   queueMode?(thread: NavigationThreadSummary): ReturnType<ReturnType<typeof getDesktopBackendRegistry>["getQueuedExecutionModeForThread"]>;
   queue?(thread: NavigationThreadSummary): Iterable<ThreadQueuedTurnSummary>;
   scheduled?(thread: NavigationThreadSummary, signal: AbortSignal): AsyncIterable<ScheduledThreadAction>;
   peers(): readonly PeerDirectoryEntry[];
 }
 
-export const readPwf3Selection: NonNullable<AuthorizedInventory["selected"]> = (request, signal) =>
-  getDesktopNavigationDetailService().readSelectedDetail(request, { signal, includePendingWakes: true });
+export const readPwf3Selection: NonNullable<AuthorizedInventory["selected"]> = (request, options) =>
+  getDesktopNavigationDetailService().readSelectedDetail(request, { ...options, codecBudget: true });
 
 export const readPwf3DetailPage: NonNullable<AuthorizedInventory["detailPage"]> = async (thread, name, cursor, signal) =>
   (await getDesktopNavigationDetailService().readSelectedDetail({ protocol: 2,
     ref: { backend: thread.source, threadId: thread.id }, collection: { name, cursor } }, { signal })).collectionPage;
+
+export const readPwf3QueueGeneration: NonNullable<AuthorizedInventory["queueGeneration"]> = ref =>
+  getDesktopBackendRegistry().queueGeneration?.(ref);
 
 export const readPwf3QueueMode: NonNullable<AuthorizedInventory["queueMode"]> = thread =>
   getDesktopBackendRegistry().getQueuedExecutionModeForThread({ backend: thread.source, threadId: thread.id });
@@ -93,18 +101,20 @@ type Projection = Pwf3CollectionProjection;
 // Ranks and scoped data belong to a single authorized viewer, even when
 // several viewers share an immutable owner index.
 type Observation = {
-  list?: Projection;
-  lenses?: Map<string, Projection>;
+  // Handles alone survive eviction from the process-wide backing budget.
+  lenses?: Map<string, symbol>;
   hasAttachments?: boolean;
-  pendingList?: { controller: AbortController; result: Promise<Projection>; readers: number };
+  rankKey?: symbol;
+  pendingRanks?: { controller: AbortController; result: Promise<Float64Array>; readers: number };
   lookups: IndexLookups;
   scoped: WeakMap<NavigationThreadSummary, Map<Id, Projection>>;
-  externalKeys: WeakMap<NavigationThreadSummary, Map<Id | "summary", symbol>>;
+  externalKeys: WeakMap<NavigationThreadSummary, Map<Id, symbol>>;
 };
 // Only raw lookup tables are intrinsic to the immutable index. A caller
 // must still acquire that exact index through its authorized inventory.
 type IndexLookups = {
-  threads?: Map<string, NavigationThreadSummary>;
+  positions?: Map<string, number>;
+  roots?: Map<number, string>;
   byPath?: Map<string | undefined, NavigationDirectorySummary>;
 };
 const indexLookups = new WeakMap<NavigationQueryIndex, IndexLookups>();
@@ -157,19 +167,34 @@ function gitProjection(index: NavigationQueryIndex, key: unknown, id: Id, seq: b
   return { ...projection };
 }
 
-// Share the paged rank walk and encoding only within this viewer and index.
-// A cancelled reader must not abort work still needed by another request.
-function readThreadList(observation: Observation, signal: AbortSignal, build: (signal: AbortSignal) => Promise<Projection>) {
-  if (!observation.pendingList) {
-    const controller = new AbortController();
-    observation.pendingList = { controller, result: build(controller.signal), readers: 0 };
+// Only ranks survive live page refreshes. Keep them indexed by position in
+// this immutable observation, independently of the encoded inventory size.
+async function buildRanks(owner: AuthorizedInventory, index: NavigationQueryIndex, key: symbol, signal: AbortSignal) {
+  const order = await owner.attentionOrder!(index, signal);
+  signal.throwIfAborted();
+  const ranks = new Float64Array(order.members.size ? index.threads.length : 0);
+  for (let i = 0; i < ranks.length; i++) {
+    ranks[i] = order.members.get(navigationAttentionIdentity(index.threads[i]))?.rank ?? 0;
   }
-  const pending = observation.pendingList;
+  retainRanks(key, ranks);
+  return ranks;
+}
+
+// A cancelled reader must not abort work still needed by another request.
+function readRanks(owner: AuthorizedInventory, index: NavigationQueryIndex, observation: Observation, signal: AbortSignal) {
+  const key = observation.rankKey ??= Symbol();
+  const cached = readRetainedRanks(key);
+  if (cached) return cached;
+  if (!observation.pendingRanks) {
+    const controller = new AbortController();
+    observation.pendingRanks = { controller, result: buildRanks(owner, index, key, controller.signal), readers: 0 };
+  }
+  const pending = observation.pendingRanks;
   pending.readers++;
-  return new Promise<Projection>((resolve, reject) => {
+  return new Promise<Float64Array>((resolve, reject) => {
     const cancel = () => {
       if (--pending.readers === 0) {
-        observation.pendingList = undefined;
+        observation.pendingRanks = undefined;
         pending.controller.abort();
       }
       reject(signal.reason);
@@ -177,7 +202,7 @@ function readThreadList(observation: Observation, signal: AbortSignal, build: (s
     signal.addEventListener("abort", cancel, { once: true });
     const finish = () => {
       signal.removeEventListener("abort", cancel);
-      if (observation.pendingList === pending) observation.pendingList = undefined;
+      if (observation.pendingRanks === pending) observation.pendingRanks = undefined;
     };
     pending.result.then(
       projection => { finish(); resolve(projection); },
@@ -186,14 +211,40 @@ function readThreadList(observation: Observation, signal: AbortSignal, build: (s
   });
 }
 
-function authorizedThread(owner: AuthorizedInventory, index: NavigationQueryIndex, { backend, threadId: key }: ThreadKey) {
+function threadPositions(index: NavigationQueryIndex, lookups: IndexLookups) {
+  return lookups.positions ??= new Map(index.threads.map((t, i) => [buildThreadIdentityKey(t.source, t.id), i]));
+}
+
+function authorizedPosition(index: NavigationQueryIndex, lookups: IndexLookups, { backend, threadId: key }: ThreadKey) {
   if (!isAppServerBackendKind(backend)) return unavailable();
-  const { threads } = index;
-  const observation = observationFor(owner, index);
-  const byId = observation.lookups.threads ??= new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));
-  const thread = byId.get(buildThreadIdentityKey(backend, key)) ?? unavailable();
+  const position = threadPositions(index, lookups).get(buildThreadIdentityKey(backend, key)) ?? unavailable();
+  const thread = index.threads[position];
   if (thread.source !== backend || thread.id !== key) return unavailable();
-  return thread;
+  return position;
+}
+
+function authorizedThread(owner: AuthorizedInventory, index: NavigationQueryIndex, key: ThreadKey) {
+  return index.threads[authorizedPosition(index, observationFor(owner, index).lookups, key)];
+}
+
+function rootId(index: NavigationQueryIndex, lookups: IndexLookups, position: number) {
+  if (!index.threads[position].parentThreadId) return index.threads[position].id;
+  const roots = lookups.roots ??= new Map();
+  const cached = roots.get(position);
+  if (cached !== undefined) return cached;
+  const path = new Set<number>();
+  while (!roots.has(position) && !path.has(position)) {
+    const thread = index.threads[position];
+    if (!thread.parentThreadId) break;
+    path.add(position);
+    const parent = threadPositions(index, lookups).get(buildThreadIdentityKey(
+      thread.parentThreadBackend ?? thread.source, thread.parentThreadId));
+    if (parent === undefined) break;
+    position = parent;
+  }
+  const root = roots.get(position) ?? index.threads[position].id;
+  for (const child of path) roots.set(child, root);
+  return root;
 }
 
 // Explicit allowlist, including for future properties on the local contracts.
@@ -215,10 +266,7 @@ function navigationFields(thread: NavigationThreadSummary | NavigationRow, shape
     } else fields.set(key, value);
   }
   if (!git) {
-    for (const key of ["gitBranch", "gitOriginUrl", "observedGitBranch", "primaryGitRepository", "checkoutProject",
-      "handoffOrigin", "activePrWatches", "prCiWatches", "prAutoDispatchPending",
-      "workspaceMissing", "workspaceHibernated", "workspaceHandoff", "codexEnvironmentRuntime", "codexEnvironmentOptions",
-      "projectKey", "stackLeadPrKey", "gitWorkingState", "gitWorkingStateFetchedAt", "homeProject", "prs"]) fields.delete(key);
+    for (const key of workspaceFields) fields.delete(key);
     fields.set("linkedDirectories", []);
     if (thread.linkedDirectories.length && "rowRevision" in thread) fields.set("linkedDirectoriesTruncated", true);
   }
@@ -241,45 +289,49 @@ function inlineLinks(thread: NavigationThreadSummary) {
   return links;
 }
 
-const gitCollections = new Set(["prs", "stackLayers", "workspaceDirectories", "retainedBranchDriftPairs",
-  "worktreeSnapshots", "environmentActionRuns"]);
-
 async function describeSelection(owner: AuthorizedInventory, request: DescribeRequest,
   snapshot: DescribeResult["snapshot"], signal: AbortSignal): Promise<DescribeResult> {
   const { backend, threadId } = request.thread;
   if (!owner.selected || !isAppServerBackendKind(backend)) return unavailable();
   const options = request.selection!;
   const git = owner.gitAllowed?.() ?? true;
-  if (!git && (options.probeWorkingStates || options.collection && gitCollections.has(options.collection.name))) return unavailable();
-  owner.authorizeNavigation?.();
-  // The read-only link resolver is also authoritative for archived identities,
-  // which need not be members of the active sidebar inventory.
-  if (!request.viewOnly) {
-    authorizedThread(owner, await owner.index(signal), request.thread);
-    signal.throwIfAborted();
-    owner.authorizeDetail?.();
+  const service = owner.sidebar?.service ?? ownerNavigation;
+  const context = owner.sidebar?.context ?? localSidebarContext("local");
+  let response: NavigationSelectedDetailResponse;
+  try {
+    response = await service.selectedDetail({
+      ...context, signal,
+      current: () => {
+        owner.authorizeNavigation?.();
+        owner.authorizeDetail?.();
+        owner.authorizeSelection?.();
+        return { detail: context.current().navigation, git: owner.gitAllowed?.() ?? true };
+      },
+    }, {
+      ...options, ref: { backend, threadId }, protocol: 2, supportsPagedEnvironmentActionRuns: true,
+      lookup: request.viewOnly ? "thread-link" : undefined,
+    }, {
+      active: async () => {
+        const index = await owner.index(signal);
+        const position = threadPositions(index, observationFor(owner, index).lookups).get(buildThreadIdentityKey(backend, threadId));
+        if (position === undefined) return false;
+        const thread = index.threads[position];
+        if (thread.source !== backend || thread.id !== threadId) return unavailable();
+        return true;
+      },
+      read: owner.selected, peer: true, scopedRevision: true,
+    });
+  } catch (error) {
+    if (error instanceof OwnerOperationError) return unavailable();
+    throw error;
   }
-  // Do not let a less privileged read reuse a baseline containing workspace details.
-  const prefix = git ? "git." : "thread.";
-  const response = await owner.selected({
-    ...options, ref: { backend, threadId }, protocol: 2, supportsPagedEnvironmentActionRuns: true,
-    lookup: request.viewOnly ? "thread-link" : undefined,
-    knownRevision: options.knownRevision?.startsWith(prefix) ? options.knownRevision.slice(prefix.length) : undefined,
-    includeWorkspaceConfiguration: git && options.includeWorkspaceConfiguration,
-  }, signal);
-  signal.throwIfAborted();
-  owner.authorizeNavigation?.();
-  owner.authorizeDetail?.();
   const { thread, identity, readiness, collections, collectionPage, unchanged } = response;
-  if (git && owner.gitAllowed?.() === false || response.ref.backend !== backend || response.ref.threadId !== threadId
-    || thread && (thread.source !== backend || thread.id !== threadId)) return unavailable();
+  if (git && owner.gitAllowed?.() === false) return unavailable();
   const projected = selection.parse(defined({
-    identity, readiness, unchanged, revision: collectionPage ? response.revision : prefix + response.revision,
+    identity, readiness, unchanged, revision: response.revision,
     configuration: thread && navigationFields(thread, configurationFields, git),
-    collections: collections?.filter(item => git || !gitCollections.has(item.name)), collectionPage,
-    workspaceDirectories: git ? response.workspaceDirectories
-      : options.includeWorkspaceConfiguration && thread ? [] : undefined,
-    workspaceDirectoriesIncomplete: git ? response.workspaceDirectoriesIncomplete : undefined,
+    collections, collectionPage, workspaceDirectories: response.workspaceDirectories,
+    workspaceDirectoriesIncomplete: response.workspaceDirectoriesIncomplete,
   }), "encode", []).value;
   return {
     thread: request.thread, snapshot,
@@ -295,7 +347,11 @@ export async function describeThread(owner: AuthorizedInventory, request: Descri
   if (request.selection) {
     const result = await describeSelection(owner, request, snapshot, signal);
     try {
-      if (encodeCbor(encodeValue(detail, result)).length <= 252 * 1024) return result;
+      const bytes = encodeCbor(encodeValue(detail, result));
+      if (bytes.length <= 252 * 1024) {
+        admittedDescriptions.set(result, bytes);
+        return result;
+      }
     } catch (error) {
       if (!(error instanceof CborSizeError)) throw error;
     }
@@ -339,12 +395,8 @@ export async function describeThread(owner: AuthorizedInventory, request: Descri
     }
   }
   if (owner.queue) {
-    const queue = queueProjection(owner, thread, request.thread, snapshot.seq, signal);
+    const queue = queueProjection(owner, thread, request.thread.threadId, true, snapshot.seq, signal, "manifest");
     header.manifest.set(Id.THREAD_QUEUE, { count: queue.length, rev: queue.revision });
-    // A newer manifest invalidates a pending continuation even when the
-    // navigation index didn't change. Do not retain a queue for header-only readers.
-    const pending = observationFor(owner, index).externalKeys.get(thread)?.get("summary");
-    if (pending && readRetainedProjection(pending)) retainProjection(pending, queue);
   }
   const result = { thread: request.thread, header, snapshot };
   owner.authorizeDetail?.();
@@ -364,21 +416,67 @@ export function queueRow(entry: ThreadQueuedTurnSummary) {
   return { ...fields, options: options.value, revision: digest.subarray(0, 16) };
 }
 
-function queueProjection(owner: AuthorizedInventory, thread: NavigationThreadSummary, key: ThreadKey,
-  seq: bigint, signal: AbortSignal) {
-  const rows = new BoundedRows();
-  const anchors = new Map<string, number>();
-  for (const entry of owner.queue?.(thread) ?? thread.queuedTurns ?? []) {
-    signal.throwIfAborted();
-    const { queueEntryId } = entry;
-    anchors.set(queueEntryId, rows.values.length);
-    rows.add(encodeValue(collections[Id.THREAD_QUEUE].item, queueRow(entry)));
+// The live index establishes current membership, not FIFO lifetime. Only
+// handles live here. The process-wide projection LRU owns the row backing.
+const queueHandles = new WeakMap<AuthorizedInventory, Map<string, { slot: symbol; generation?: symbol }>>();
+
+function queueProjection(owner: AuthorizedInventory, thread: NavigationThreadSummary, threadId: string, summary: boolean,
+  seq: bigint, signal: AbortSignal, read: "manifest" | "initial" | "cursor") {
+  const service = owner.sidebar?.service ?? ownerNavigation;
+  const context = owner.sidebar?.context ?? localSidebarContext("local");
+  const ref = { backend: thread.source, threadId };
+  const access = {
+    ...context, signal,
+    current: () => {
+      owner.authorizeNavigation?.();
+      owner.authorizeDetail?.();
+      owner.authorizeSelection?.();
+      return { detail: context.current().navigation, git: owner.gitAllowed?.() ?? true };
+    },
+  };
+  const { git } = service.authorizeDetail(access);
+  let handles = queueHandles.get(owner);
+  if (!handles) queueHandles.set(owner, handles = new Map());
+  const key = JSON.stringify([ref.backend, ref.threadId, summary, git]);
+  const previous = handles.get(key);
+  const generation = owner.queueGeneration?.(ref);
+  if (read === "cursor") {
+    const retained = previous && previous.generation === generation && readRetainedProjection(previous.slot);
+    if (!retained) throw Object.assign(new Error("Queue snapshot expired"), { code: WireErrorCode.ERR_CURSOR_EXPIRED });
+    return { ...retained, seq };
   }
-  const mode = owner.queueMode?.(thread);
-  const metadata = queueMetadata.parse(defined({ queuedExecutionMode: mode?.mode, queuedNativeMode: mode?.nativeMode }), "encode", []);
-  return projectCollection(rows.values, seq, anchors, {
-    scope: tuple(Id.THREAD_QUEUE, tuple(tuple(key.threadId, key.backend), "summary")), metadata: metadata.wire,
+  const result = service.queue(access, ref, {
+    entries: () => owner.queue?.(thread) ?? thread.queuedTurns ?? [],
+    mode: () => summary ? owner.queueMode?.(thread) : undefined,
+  }, (entries, mode) => {
+    const anchors = summary ? new Map<string, number>() : undefined;
+    function* rows() {
+      for (const entry of entries) {
+        signal.throwIfAborted();
+        if (anchors) {
+          const row = queueRow(entry);
+          anchors.set(row.queueEntryId, anchors.size);
+          yield encodeValue(collections[Id.THREAD_QUEUE].item, row);
+        } else {
+          yield tuple(entry.queueEntryId, entry.origin, entry.displayText, entry.createdAt);
+        }
+      }
+    }
+    return projectCollection(rows(), seq, anchors, summary ? {
+      scope: tuple(Id.THREAD_QUEUE, tuple(tuple(ref.threadId, ref.backend), "summary")),
+      metadata: queueMetadata.parse(defined(mode), "encode", []).wire,
+    } : undefined, "queue");
   });
+  if (read !== "manifest" || previous && readRetainedProjection(previous.slot)) {
+    const slot = previous?.slot ?? Symbol();
+    // A delayed description can observe a new generation with an older sequence.
+    // Advance the handle only if the matching rows won the same retention decision.
+    if (retainProjection(slot, result)) {
+      handles.set(key, { slot, generation });
+      if (handles.size > 256) handles.delete(handles.keys().next().value!);
+    }
+  }
+  return { ...result };
 }
 
 function defined(values: object): Record<string, unknown> {
@@ -417,67 +515,85 @@ function listSelector(scope: DetCbor) {
   throw Object.assign(new Error("Unsupported thread list selector"), { code: WireErrorCode.ERR_INVALID_REQUEST });
 }
 
-// The query store owns window-specific rank history and resolves visible PRs
-// against the live registry. Neither is determined solely by index identity.
-async function liveLens(scopeKey: string, index: NavigationQueryIndex, request: NavigationQueryRequest,
-  signal: AbortSignal) {
-  const store = getDesktopNavigationQueryStore();
-  const pullRequests = navigationPullRequestProjection({ kind: "lens", signal, backgroundValidation: true, backend: request.backend });
-  const options = { scopeKey, loadIndex: async () => index, pullRequests, incremental: true };
-  const first = await store.readPage({ ...options, request });
-  const entries = [...first.entries];
-  let cursor = first.nextCursor;
-  while (cursor) {
-    signal.throwIfAborted();
-    const page = await store.readPage({ ...options, request: { ...request, cursor } });
-    entries.push(...page.entries);
-    cursor = page.nextCursor;
-  }
-  return { ...first, entries };
-}
-
-async function selectList(owner: AuthorizedInventory, index: NavigationQueryIndex, list: Projection,
-  selector: ReturnType<typeof listSelector>, scope: DetCbor, seq: bigint, signal: AbortSignal, continuation: boolean) {
+async function selectList(owner: AuthorizedInventory, index: NavigationQueryIndex,
+  selector: ReturnType<typeof listSelector> | undefined, scope: DetCbor, seq: bigint, signal: AbortSignal,
+  continuation: boolean, service: OwnerNavigationService, context: SidebarContext, git: boolean) {
   const observation = observationFor(owner, index);
-  const git = owner.gitAllowed?.() ?? true;
+  const { lookups } = observation;
   const cache = observation.lenses ??= new Map();
-  const key = selector.kind === "lens" ? JSON.stringify([git, selector]) : undefined;
-  const prior = key && cache.get(key);
-  const live = selector.kind === "lens" && owner.scopeKey && (selector.attentionView !== undefined
+  const lens = selector?.kind === "lens" ? selector : undefined;
+  const key = JSON.stringify([git, lens ?? null]);
+  const exact = selector?.kind === "exact" ? authorizedPosition(index, lookups, selector.selector) : undefined;
+  const live = lens && owner.scopeKey && (lens.attentionView !== undefined
     || (observation.hasAttachments ??= index.threads.some(thread => !!thread.prs?.length)));
-  if (prior && (continuation || !live)) return { ...prior, seq };
-  const anchors = new Map<string, number>();
-  function lookup(thread: NavigationThreadSummary | NavigationRow) {
-    const id = threadListAnchor(thread.source, thread.id);
-    const item = list.row(list.anchor?.(id) ?? unavailable()).item;
-    if (!(item instanceof Map)) return unavailable();
-    const copy = new Map(item);
-    copy.delete(16);
-    if (!git) copy.delete(9);
-    return copy;
+  function cached() {
+    if (exact !== undefined || (live && !continuation)) return;
+    const handle = cache.get(key);
+    const result = handle && readRetainedProjection(handle);
+    if (result) return { ...result, seq };
   }
-  if (selector.kind === "exact") {
-    const thread = authorizedThread(owner, index, selector.selector);
-    anchors.set(threadListAnchor(thread.source, thread.id), 0);
-    const item = lookup(thread);
+  const prior = cached();
+  if (prior) return prior;
+  function retain(result: Projection) {
+    if (result.backingBytes <= MAX_PWF3_PROJECTION_BYTES) {
+      const slot = cache.get(key) ?? Symbol();
+      retainProjection(slot, result);
+      cache.set(key, slot);
+      if (cache.size > 8) cache.delete(cache.keys().next().value!);
+    }
+    return result;
+  }
+  // The live store already supplies ranks for its own Attention view.
+  const ranks = !lens?.attentionView && owner.attentionOrder
+    ? await readRanks(owner, index, observation, signal) : undefined;
+  service.authorize(context, git);
+  const shared = cached();
+  if (shared) return shared;
+  function itemAt(position: number) {
+    const thread = index.threads[position];
+    const key = buildThreadIdentityKey(thread.source, thread.id);
+    const pending = index.inputRequestThreadKeys?.has(key) || index.approvalRequestThreadKeys?.has(key)
+      || index.userInputRequestThreadKeys?.has(key) || index.openQuestionThreadKeys?.has(key);
+    const item = tuple(thread.id, thread.parentThreadId, rootId(index, lookups, position), thread.title,
+      (thread.queueHeld ? 2 : 0) | Number(isNavigationThreadRunning(thread)), thread.source === "codex" ? 1 : thread.source === "claude" ? 2 : 3,
+      ranks?.[position] ?? 0, thread.updatedAt ?? 0, git ? thread.primaryGitRepository : undefined, thread.linkedDirectories.length,
+      Number(thread.inbox.inInbox), Number(!!pending), thread.prs?.length, thread.queuedTurns?.length ?? 0);
+    const origin = owner.origin?.(thread.source, thread.id);
+    if (origin) item.set(15, origin);
+    item.set(17, thread.source);
+    return item;
+  }
+  function inventoryItem(position: number) {
+    const item = itemAt(position);
     item.set(16, revision(encodeCbor(item)).subarray(0, 16));
-    return projectCollection([item], seq, anchors);
+    return item;
+  }
+  if (exact !== undefined) {
+    const thread = index.threads[exact];
+    return projectCollection([inventoryItem(exact)], seq, new Map([[threadListAnchor(thread.source, thread.id), 0]]));
+  }
+  if (!lens) {
+    return retain(projectCollection(index.threads.map((_, i) => inventoryItem(i)), seq,
+      threadPositions(index, lookups), undefined, true));
+  }
+  const anchors = new Map<string, number>();
+  function lookup(thread: NavigationRow) {
+    return itemAt(authorizedPosition(index, lookups, { backend: thread.source, threadId: thread.id }));
   }
   const request = {
-    protocol: 2, consumer: "main-sidebar", query: selector.query, backend: selector.backend, attentionView: selector.attentionView,
+    protocol: 2, consumer: "main-sidebar", query: lens.query, backend: lens.backend, attentionView: lens.attentionView,
   } as const;
-  const projected = live && owner.scopeKey ? await liveLens(owner.scopeKey, index, request, signal)
-    : projectNavigationQuery({ index, request });
+  const projected = await service.collection(context, request, index, live ? owner.scopeKey : undefined);
   signal.throwIfAborted();
   const { counts, coverage, collectionSize, attentionReactionFacets, lensReactionFacets } = projected;
   const metadata = lensMetadata.parse(defined({ counts, coverage, collectionSize, attentionReactionFacets,
     lensReactionFacets }), "encode", []).wire;
   const entries = projected.entries.map(entry => ({ entry, item: lookup(entry.row) }));
-  const attention = selector.query.lens === "attention";
-  if (attention && !selector.attentionView) entries.sort((a, b) => Number(b.item.get(7)) - Number(a.item.get(7)));
+  const attention = lens.query.lens === "attention";
+  if (attention && !lens.attentionView) entries.sort((a, b) => Number(b.item.get(7)) - Number(a.item.get(7)));
   const rows = entries.map(({ entry, item }, i) => {
     const { row, placement, orderKey, siblingOrder } = entry;
-    if (selector.attentionView) item.set(7, entry.attentionRank ?? 0);
+    if (lens.attentionView) item.set(7, entry.attentionRank ?? 0);
     if (row.prCount !== undefined) item.set(13, row.prCount);
     else if (live) item.delete(13);
     anchors.set(threadListAnchor(row.source, row.id), i);
@@ -489,12 +605,7 @@ async function selectList(owner: AuthorizedInventory, index: NavigationQueryInde
     item.set(16, revision(encodeCbor(item)).subarray(0, 16));
     return item;
   });
-  const result = projectCollection(rows, seq, anchors, { scope: tuple(Id.THREAD_LIST, scope), metadata });
-  if (key && result.backingBytes <= MAX_PWF3_PROJECTION_BYTES && (cache.get(key)?.seq ?? -1n) <= seq) {
-    cache.set(key, result);
-    if (cache.size > 8) cache.delete(cache.keys().next().value!);
-  }
-  return result;
+  return retain(projectCollection(rows, seq, anchors, { scope: tuple(Id.THREAD_LIST, scope), metadata }, true));
 }
 
 export async function ownerProjection(owner: AuthorizedInventory, request: CollectionRead, seq: bigint, signal: AbortSignal) {
@@ -503,53 +614,27 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   const selector = id === Id.THREAD_LIST && scope !== null ? listSelector(scope) : undefined;
   if (!selector && unsupportedInventoryScope(request)) return unavailable();
   if (id === Id.PEER_DIRECTORY) return projectCollection(owner.peers().map(peerRow), seq);
+  const service = owner.sidebar?.service ?? ownerNavigation;
+  const context = owner.sidebar ? { ...owner.sidebar.context, signal } : {
+    ...localSidebarContext("local", signal),
+    current: () => {
+      owner.authorizeNavigation?.();
+      return { navigation: true, git: owner.gitAllowed?.() ?? true };
+    },
+  };
   const index = await owner.index(signal, selector?.kind === "lens" ? selector.backend : undefined);
   signal.throwIfAborted();
-  const { threads, directories } = index;
+  const { directories } = index;
   if (id === Id.THREAD_LIST) {
-    const observation = observationFor(owner, index);
-    const projection = observation.list ?? await readThreadList(observation, signal, buildList);
-    signal.throwIfAborted();
-    return selector ? selectList(owner, index, projection, selector, scope, seq, signal, !!request.cursor) : { ...projection, seq };
-  }
-
-  async function buildList(sharedSignal: AbortSignal) {
-    const observation = observationFor(owner, index);
-    const order = await owner.attentionOrder?.(index, sharedSignal);
-    sharedSignal.throwIfAborted();
-    const byId = observation.lookups.threads ??= new Map(threads.map(t => [buildThreadIdentityKey(t.source, t.id), t]));
-    const roots = new Map<NavigationThreadSummary, string>();
-    function root(thread: NavigationThreadSummary) {
-      const path = new Set<NavigationThreadSummary>();
-      let current = thread;
-      while (!roots.has(current) && current.parentThreadId && !path.has(current)) {
-        path.add(current);
-        const parent = byId.get(buildThreadIdentityKey(current.parentThreadBackend ?? current.source, current.parentThreadId));
-        if (!parent) break;
-        current = parent;
-      }
-      const id = roots.get(current) ?? current.id;
-      for (const item of path) roots.set(item, id);
-      return id;
+    try {
+      const { git } = service.authorize(context);
+      const projection = await selectList(owner, index, selector, scope, seq, signal, !!request.cursor, service, context, git);
+      service.authorize(context, git);
+      return projection;
+    } catch (error) {
+      if (error instanceof OwnerOperationError) return unavailable();
+      throw error;
     }
-    const rows = threads.map(thread => {
-      const key = buildThreadIdentityKey(thread.source, thread.id);
-      const pending = index.inputRequestThreadKeys?.has(key) || index.approvalRequestThreadKeys?.has(key)
-        || index.userInputRequestThreadKeys?.has(key) || index.openQuestionThreadKeys?.has(key);
-      const row = tuple(thread.id, thread.parentThreadId, root(thread), thread.title,
-        (thread.queueHeld ? 2 : 0) | Number(isNavigationThreadRunning(thread)), thread.source === "codex" ? 1 : thread.source === "claude" ? 2 : 3,
-        order?.members.get(navigationAttentionIdentity(thread))?.rank ?? 0, thread.updatedAt ?? 0,
-        thread.primaryGitRepository, thread.linkedDirectories.length,
-        Number(thread.inbox.inInbox), Number(!!pending), thread.prs?.length, thread.queuedTurns?.length ?? 0);
-      const origin = owner.origin?.(thread.source, thread.id);
-      if (origin) row.set(15, origin);
-      row.set(17, thread.source);
-      row.set(16, revision(encodeCbor(row)).subarray(0, 16));
-      return row;
-    });
-    const projection = projectCollection(rows, seq, new Map(threads.map((t, i) => [threadListAnchor(t.source, t.id), i])));
-    observation.list = projection;
-    return projection;
   }
 
   if (id === Id.PROJECT_DIRS) {
@@ -578,8 +663,10 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   // fresh observation on every initial read. Continuations use its snapshot;
   // the service authenticates the cursor against its revision before paging.
   const retained = detailCollections[id as keyof typeof detailCollections];
-  if (id === Id.THREAD_QUEUE) owner.authorizeDetail?.();
-  const external = id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.THREAD_QUEUE || id === Id.SCHEDULED_ACTIONS
+  if (id === Id.THREAD_QUEUE) {
+    return queueProjection(owner, thread, key, !!summary, seq, signal, request.cursor ? "cursor" : "initial");
+  }
+  const external = id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.SCHEDULED_ACTIONS
     || retained !== undefined && owner.detailPage !== undefined;
   if (external) {
     let keys = observation.externalKeys.get(thread);
@@ -587,15 +674,14 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
       keys = new Map();
       observation.externalKeys.set(thread, keys);
     }
-    const variant = summary ? "summary" : id;
-    const cacheKey = keys.get(variant) ?? Symbol();
-    keys.set(variant, cacheKey);
+    const cacheKey = keys.get(id) ?? Symbol();
+    keys.set(id, cacheKey);
     if (request.cursor) {
       const snapshot = readRetainedProjection(cacheKey);
       if (!snapshot) throw Object.assign(new Error("Collection snapshot expired"), { code: WireErrorCode.ERR_CURSOR_EXPIRED });
       return { ...snapshot, seq };
     }
-    const snapshot = summary ? queueProjection(owner, thread, summary, seq, signal) : retained && owner.detailPage
+    const snapshot = retained && owner.detailPage
       ? await projectRetainedDetail(owner.detailPage, thread, retained, seq, signal)
       : await projectScoped(owner, thread, id, seq, observation, index, signal);
     signal.throwIfAborted();
@@ -667,11 +753,6 @@ async function projectScoped(owner: AuthorizedInventory, thread: NavigationThrea
         return projectWorkspaceGitSummary(git, { dirId: directory?.key ?? link.id, path: link.path,
           gitFlags: 0, gitRev: revision(Buffer.from(JSON.stringify(git))).subarray(0, 16) });
       }), seq);
-    }
-    case Id.THREAD_QUEUE: {
-      const rows = new BoundedRows();
-      for (const q of owner.queue?.(thread) ?? thread.queuedTurns ?? []) rows.add(tuple(q.queueEntryId, q.origin, q.displayText, q.createdAt));
-      return projectCollection(rows.values, seq);
     }
     case Id.THREAD_PRS:
       return projectCollection((thread.prs ?? []).map(p => tuple(p.org, p.repo, p.number, p.title)), seq);

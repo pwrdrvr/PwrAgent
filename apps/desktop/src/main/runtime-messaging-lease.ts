@@ -62,6 +62,7 @@ export class RuntimeMessagingLeaseCoordinator {
   private readonly env?: NodeJS.ProcessEnv;
   private readonly argv?: readonly string[];
   private readonly retry = new RuntimeLeaseRetry();
+  private transitionQueue: Promise<void> = Promise.resolve();
   private shuttingDown = false;
 
   constructor(options: RuntimeMessagingLeaseCoordinatorOptions = {}) {
@@ -117,18 +118,20 @@ export class RuntimeMessagingLeaseCoordinator {
       messagingEnabledOverride: options.messagingEnabledOverride,
     });
     // A stop or newer configuration can supersede an asynchronous secret read.
-    if (!this.retry.isCurrent(generation)) {
+    if (this.shuttingDown || !this.retry.isCurrent(generation)) {
       return { enabled: false, disabledReasonKind: "runtime_stopped" };
     }
-    return this.applyResolvedConfig(runtime, config, {
-      allowStart: options.allowStart ?? true,
-      // Shared secrets can change without a TOML notification in this process.
-      // Retain the loader and session override, never the resolved credentials.
-      recover: () => this.applyLatestConfig(runtime, loadConfig, {
-        ...options,
-        logStartupEligibility: false,
+    return await this.enqueueTransition(() =>
+      this.applyResolvedConfigSerialized(runtime, config, generation, {
+        allowStart: options.allowStart ?? true,
+        // Shared secrets can change without a TOML notification in this process.
+        // Retain the loader and session override, never the resolved credentials.
+        recover: () => this.applyLatestConfig(runtime, loadConfig, {
+          ...options,
+          logStartupEligibility: false,
+        }),
       }),
-    });
+    );
   }
 
   private async loadConfigFailClosed(
@@ -153,7 +156,23 @@ export class RuntimeMessagingLeaseCoordinator {
     } = {},
   ): Promise<RuntimeMessagingLeaseApplyResult> {
     const generation = this.retry.cancel();
-    if (this.shuttingDown) return { enabled: false, disabledReasonKind: "runtime_stopped" };
+    return await this.enqueueTransition(() =>
+      this.applyResolvedConfigSerialized(runtime, config, generation, options),
+    );
+  }
+
+  private async applyResolvedConfigSerialized(
+    runtime: DesktopMessagingRuntime,
+    config: DesktopMessagingConfig,
+    generation: number,
+    options: {
+      allowStart?: boolean;
+      recover?: () => Promise<RuntimeMessagingLeaseApplyResult>;
+    } = {},
+  ): Promise<RuntimeMessagingLeaseApplyResult> {
+    if (this.shuttingDown || !this.retry.isCurrent(generation)) {
+      return { enabled: false, disabledReasonKind: "runtime_stopped" };
+    }
     const desiredMessagingEnabled = config.enabled !== false;
     this.recordStart({
       desiredMessagingEnabled,
@@ -216,13 +235,21 @@ export class RuntimeMessagingLeaseCoordinator {
       await this.releaseAfterStartupFailure(runtime);
       throw error;
     }
+    if (this.shuttingDown) {
+      await this.stopRuntimeAndRelease(runtime, "runtime_stopped");
+      return { enabled: false, disabledReasonKind: "runtime_stopped" };
+    }
     return { enabled: runtime.isEnabled() };
   }
 
   async disableForSession(
     runtime: DesktopMessagingRuntime,
   ): Promise<RuntimeMessagingLeaseApplyResult> {
-    await this.stopRuntimeAndRelease(runtime, "runtime_stopped");
+    const generation = this.retry.cancel();
+    await this.enqueueTransition(async () => {
+      if (this.shuttingDown || !this.retry.isCurrent(generation)) return;
+      await this.stopRuntimeAndRelease(runtime, "runtime_stopped");
+    });
     return {
       enabled: false,
       disabledReasonKind: "runtime_stopped",
@@ -232,7 +259,18 @@ export class RuntimeMessagingLeaseCoordinator {
 
   async shutdown(runtime: DesktopMessagingRuntime): Promise<void> {
     this.stopRecovery();
-    await this.stopRuntimeAndRelease(runtime, "runtime_stopped");
+    await this.enqueueTransition(async () => {
+      await this.stopRuntimeAndRelease(runtime, "runtime_stopped");
+    });
+  }
+
+  private async enqueueTransition<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.transitionQueue.catch(() => undefined).then(operation);
+    this.transitionQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return await run;
   }
 
   stopRecovery(): void {
@@ -276,7 +314,6 @@ export class RuntimeMessagingLeaseCoordinator {
     runtime: DesktopMessagingRuntime,
     disabledReason: AppRuntimeMessagingDisabledReason,
   ): Promise<void> {
-    this.retry.cancel();
     await runtime.stop();
     this.leaseManager.release("messaging");
     this.leaseManager.recordMessagingState({

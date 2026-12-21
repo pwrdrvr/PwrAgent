@@ -1,3 +1,4 @@
+import { localEngine, ownerCapabilities } from "../../app-server/owner-capabilities";
 import { deliverRendererAgentEvent, drainRendererAgentEvents, startRendererPlanStream, stopRendererPlanStream } from "../renderer-agent-event-delivery";
 import { randomUUID } from "node:crypto";
 import type {
@@ -692,27 +693,19 @@ export function registerAgentIpcHandlers(): void {
                 ? { mountCreatedThreads: false as const } : {}),
             });
         }
-        const submitted = await registry.submitTurn({
-          ...request,
-          origin: "manual",
-        }, "desktop");
-        const response: StartTurnResponse =
-          submitted.status === "started"
-            ? {
-                backend: submitted.entry.backend,
-                threadId: submitted.entry.threadId,
-                turnId: submitted.turnId,
-                queueStatus: "started",
-                queueEntryId: submitted.entry.id,
-              }
-            : {
-                backend: submitted.entry.backend,
-                threadId: submitted.entry.threadId,
-                turnId: submitted.entry.id,
-                queueStatus: "queued",
-                queueEntryId: submitted.entry.id,
-                queueEntryCreatedAt: submitted.entry.createdAt,
-              };
+        const response = await localEngine("local", ownerCapabilities(registry), undefined, {
+          async start(input) {
+            const submitted = await registry.submitTurn({ ...input, origin: "manual" }, "desktop");
+            return {
+              backend: submitted.entry.backend,
+              threadId: submitted.entry.threadId,
+              turnId: submitted.status === "started" ? submitted.turnId : submitted.entry.id,
+              queueStatus: submitted.status,
+              queueEntryId: submitted.entry.id,
+              ...(submitted.status === "queued" && { queueEntryCreatedAt: submitted.entry.createdAt }),
+            };
+          },
+        }).turns.start(request);
         logDebug("startTurnResult", {
           backend: response.backend,
           threadId: response.threadId,

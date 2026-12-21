@@ -3,7 +3,7 @@ import { ReadError, inventory, openViewer, readHistory, selectedReview, selected
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { messageArticle } from "./transcript";
-import { connectKey, hostId } from "../../packages/federation/src/connect";
+import { connectAuthor, connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, listControls, reducedMotion } from "./list-controls";
 import { DashboardSupervisor, RetrySchedule } from "./connection-supervisor";
 import { DashboardState, type Tab } from "./dashboard-state";
@@ -2021,7 +2021,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let pairing = invite;
   const backup = computers.find(item => item.id === host.via && item.hostname);
   let ingressVia = activeRoutes.get(host) ?? (!host.hostname ? backup : undefined);
-  type MessageEntry = { role: string; origin: unknown; text: string; answer: boolean; node: HTMLElement };
+  type MessageEntry = { streaming?: boolean; role: string; origin: unknown; text: string; answer: boolean; node: HTMLElement };
   const displayed = new Map<string, MessageEntry>();
   let more: HTMLButtonElement | undefined;
   const draftKey = (thread: Thread) => route(host, thread);
@@ -2358,7 +2358,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         if ((cursor && previous) || incoming.has(key)) continue;
         const role = String(row.get(2)), origin = row.get(4), text = String(row.get(3));
         const answer = index === lastAnswer;
-        if (previous && previous.role === role && previous.origin === origin
+        if (previous && !previous.streaming && previous.role === role && previous.origin === origin
           && previous.text === text && previous.answer === answer) {
           incoming.set(key, previous);
         } else {
@@ -2399,7 +2399,37 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (!displayed.size && !cursor) detailContent.append(element("p", "No messages yet.", "empty-transcript"));
       footer.hidden = (viewer.scopes & 7) !== 7;
       if (!cursor) latest.hidden = true;
-      if (!cursor && !dirty) stale = false;
+      if (!cursor && !dirty) {
+        stale = false;
+        let latestAnswer = lastAnswer < 0 ? undefined : incoming.get(String(rows[lastAnswer].get(1)));
+        session.followText(page, (id, text, fresh) => {
+          if (signal.aborted || session !== viewer || selected !== thread || stale || denied) return false;
+          const bottom = detailContent.scrollHeight - detailContent.scrollTop - detailContent.clientHeight < 70;
+          let entry = displayed.get(id);
+          if (fresh) {
+            if (entry) return false;
+            if (latestAnswer) {
+              latestAnswer.answer = false;
+              latestAnswer.node.classList.remove("latest-answer");
+              latestAnswer.node.querySelector("small")!.textContent = connectAuthor("assistant", latestAnswer.origin);
+            }
+            detailContent.querySelector(":scope > .empty-transcript")?.remove();
+            const node = messageArticle("assistant", "message", "", true, openReview);
+            node.dataset.key = id;
+            entry = { role: "assistant", origin: "message", text: "", answer: true, node };
+            latestAnswer = entry;
+            displayed.set(id, entry);
+            detailContent.append(node);
+          }
+          if (!entry || entry.role !== "assistant" || entry.origin === "automation") return false;
+          // Append once per batch. The next authoritative snapshot renders
+          // Markdown for the completed message, including any split links.
+          entry.streaming = true;
+          entry.node.querySelector(".message-body")!.append(text);
+          if (bottom) detailContent.scrollTop = detailContent.scrollHeight;
+          return true;
+        });
+      }
       send.disabled = stale || !!pending;
       if (cursor) detailContent.scrollTop = top + detailContent.scrollHeight - height;
       else if (wasBottom) detailContent.scrollTop = detailContent.scrollHeight;

@@ -21,7 +21,7 @@ import {
   ServiceStreamBudget, ServiceStreamEndpoint, ServiceStreamScheduler, SERVICE_STREAM_FRAME_BYTES,
 } from "./federation-service-stream";
 
-type OpenTcp = (leaseId: string, port: number, receive: (bytes: Buffer) => Promise<void>, closed: () => void) =>
+type OpenTcp = (leaseId: string, port: number, receive: (bytes: Buffer) => Promise<void>, closed: () => void, signal: AbortSignal) =>
   Promise<{ write(bytes: Uint8Array): Promise<void>; close(): Promise<void> } | undefined>;
 
 export type ServiceRpc = {
@@ -215,31 +215,43 @@ export class FederationServiceForwarder {
   private async startStream(forward: Forward, socket: Socket, openTcp?: OpenTcp) {
     const { leaseId, view } = forward;
     if (openTcp && leaseId) {
+      // Socket failure must interrupt even a write waiting for relay credit.
+      const lifetime = new AbortController();
+      const interrupt = () => lifetime.abort();
+      socket.once("error", interrupt);
+      socket.once("close", interrupt);
       try {
         const stream = await openTcp(leaseId, view.service.port, async bytes => {
           await writeServiceData(socket, bytes, false);
           view.receivedBytes += bytes.length;
           view.error = undefined;
-        }, () => socket.destroy());
+        }, () => socket.destroy(), lifetime.signal);
         if (stream) {
           try {
-            if (socket.destroyed || forward.abort.signal.aborted) return;
+            if (socket.destroyed || forward.abort.signal.aborted) {
+              interrupt();
+              return;
+            }
             for await (const chunk of socket) {
               await stream.write(chunk);
               view.sentBytes += chunk.length;
             }
+            if (!lifetime.signal.aborted) await stream.close();
           } finally {
             forward.sockets.delete(socket);
             socket.destroy();
-            await stream.close();
           }
           return;
         }
       } catch (error) {
+        interrupt();
         if (!forward.abort.signal.aborted) view.error = error instanceof Error ? error.message : "Service connection failed.";
         forward.sockets.delete(socket);
         socket.destroy();
         return;
+      } finally {
+        socket.off("error", interrupt);
+        socket.off("close", interrupt);
       }
     }
     // Only an unsupported carrier can hand the still-paused socket to v2/v1.

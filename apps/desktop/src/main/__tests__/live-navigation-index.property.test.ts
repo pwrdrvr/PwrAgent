@@ -1213,6 +1213,43 @@ it("does not publish an unchanged viewer projection when Federation revalidates 
   } finally { prepared.resolve(); f.close(); }
 });
 
+it.each(["inputRequestThreadKeys", "approvalRequestThreadKeys", "userInputRequestThreadKeys", "openQuestionThreadKeys"] as const)(
+  "publishes changed %s during viewer recovery when rows and set size stay equal", async (field) => {
+    const f = fixture();
+    const gate = Promise.withResolvers<void>();
+    const join = f.join.getMockImplementation()!;
+    let keys = new Set(["codex:a"]);
+    f.join.mockImplementation(async (...args) => ({ ...await join(...args), [field]: keys }));
+    let prepare = Promise.resolve();
+    try {
+      const owner = await f.live.read();
+      const ref = buildFederatedThreadRef({ backend: "codex", threadId: "mount", instanceId: "peer" });
+      const pin = { ...owner.threads[0]!, id: "mount", federation: { ref, instanceLabel: "Peer" } };
+      const viewer = { source: {}, appendsPins: true as const, prepare: async () => {
+        await prepare;
+        return (index: typeof owner) => appendViewerNavigationPins(index, [pin]);
+      } };
+      const former = await f.live.viewer(owner, viewer, "1");
+      expect([...former[field]!]).toEqual(["codex:a"]);
+      prepare = gate.promise;
+      f.emit({ method: "federation/eventStream/changed", params: { instanceId: "peer", epoch: "reconnected" } });
+      expect(await f.live.viewer(owner, viewer, "1")).toBe(former);
+
+      keys = new Set(["codex:b"]);
+      f.emit({ method: "navigation/providerThreads/refreshed", params: { failedProviders: 0 } });
+      const nextOwner = await settledOwner(f.live);
+      expect(nextOwner.threads).toEqual(owner.threads);
+      expect([...nextOwner[field]!]).toEqual(["codex:b"]);
+      expect(f.notified).toHaveBeenCalledTimes(1);
+      f.notified.mockClear();
+
+      gate.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(f.notified).toHaveBeenCalledExactlyOnceWith(undefined, { localOnly: true });
+      expect([...(await f.live.viewer(nextOwner, viewer, "1"))[field]!]).toEqual(["codex:b"]);
+    } finally { gate.resolve(); f.close(); }
+  });
+
 const membershipOperations = fc.array(fc.constantFrom(
   "turn-start", "turn-end", "attach-a", "attach-c", "detach", "pin", "unpin", "read", "unread", "rediscover",
 ), { minLength: 5, maxLength: 16 });

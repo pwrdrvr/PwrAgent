@@ -1,3 +1,4 @@
+import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { commands, PeerRole, queries } from "@pwragent/shared/contracts/pwf3-registry";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
@@ -301,8 +302,9 @@ it("projects the workflow elicitation message within the operator body budget", 
   expect(Buffer.byteLength(items[0]!.text)).toBeLessThanOrEqual(32768);
 });
 
-it("defers launchpad bytes until owner registration and stamps the resulting thread", async () => {
-  const stampOrigin = vi.fn();
+it("defers launchpad bytes and origin recording to the registered owner operation", async () => {
+  const threadAuthority = decideThreadAuthority({ actor: "alice", directAdmin: false, fullThreadAccess: false, canOperate: true });
+  const recordCreation = vi.fn();
   const launchpadInput = vi.fn().mockResolvedValue([{ type: "text", text: "go" }]);
   const materialize = vi.fn(async request => {
     expect(launchpadInput).not.toHaveBeenCalled();
@@ -311,14 +313,15 @@ it("defers launchpad bytes until owner registration and stamps the resulting thr
     await request.resolveInput();
     return thread;
   });
-  const { writes } = handlers({ stampOrigin, launchpadInput, workspace: { materialize } });
+  const { writes } = handlers({ recordCreation, launchpadInput, workspace: { materialize } });
   const resources = [{ owner: "owner", transferId: "id", purpose: "turnInput" as const, digest: new Uint8Array(32),
     length: 1n, lifetime: 10n, name: "file", mediaType: "text/plain" }];
   await expect(writes.launchpadMaterialize({ dirId: "p" }, {
     resources, input: "go", messageOrigin: { kind: "agent", sourceThread: thread },
-  }, caller, work)).resolves.toMatchObject({ result: thread });
-  expect(launchpadInput).toHaveBeenCalledExactlyOnceWith({ ...caller, ...work }, "p", "go", resources);
-  expect(stampOrigin).toHaveBeenCalledExactlyOnceWith("alice", thread);
+  }, { ...caller, threadAuthority }, work)).resolves.toMatchObject({ result: thread });
+  expect(launchpadInput).toHaveBeenCalledExactlyOnceWith({ ...caller, threadAuthority, ...work }, "p", "go", resources);
+  expect(materialize).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ threadAuthority }));
+  expect(recordCreation).not.toHaveBeenCalled();
 });
 
 it("gates PTY acknowledgements and rename by viewer, session, lease and bound stream", async () => {

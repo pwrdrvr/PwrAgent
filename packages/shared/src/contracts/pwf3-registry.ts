@@ -217,10 +217,40 @@ const queueSummary = row({ ...queueFields, options: opt(queueOptions) });
 const queueEntry = row({ ...queueFields, input: body, resources });
 const todo = row({ id, title: label, status: id, thread: threadKey });
 const edge = row({ id, mode: id, onFailure: id, from: threadKey, to: threadKey });
-const peerSummary = row({ peerId: peer, displayName: label, coreFeatures: u64, domainProfiles: profiles, statusFlags: u16 });
-export const peerDirDelta = row({
-  epoch: u64, baseSeq: u64, newSeq: u64, upserts: array(peerSummary, 200), removes: array(peer, 200),
+// NAVIGATION v2 appends desktop routing hints. The compact keys remain
+// unchanged for baseline implementations. None of these fields grant access.
+export const directoryMetadata = row({
+  role: one("gateway", "dual", "client"),
+  status: one("disabled", "listening", "connecting", "handshaking", "connected", "degraded", "rejected", "revoked", "disconnected"),
+  capabilities: array(text(128, 1), 256), permissionRole: opt(one("full", "contained")),
+  protocolVersion: opt(u32), navigationQueryProtocol: opt(lit(2)), resourceCheckoutProtocol: opt(lit(2)),
+  endpoint: opt(text(4096)), profileName: opt(label), celestialIcon: opt(id), notes: opt(text(8192)),
+  receiverPermissions: opt(row({
+    remoteShells: bool, portForwarding: opt(bool), filePush: bool, filePull: opt(bool), filePullOutsideThreadDirectories: opt(bool),
+  })),
+  host: opt(row({
+    appVersion: opt(label), platform: opt(label), osVersion: opt(label), hostname: opt(label), arch: opt(label),
+    cpuCount: opt(u32), cpuModel: opt(label), memoryBytes: opt(u53), diskFreeBytes: opt(u53),
+    machineId: opt(label), virtualMachine: opt(bool),
+    codexSandbox: opt(row({ status: one("ready", "failed"), checkedAt: label, error: opt(text(4096)) })),
+    outpost: opt(row({
+      kind: lit("outpost"), role: lit("remote_agent"), persistence: one("memory_and_disk", "disk_only", "none", "unknown"),
+      retainUntil: opt(u53), threadStorage: lit("owner"), installKind: opt(one("docker", "npm", "unknown")),
+      selfUpdateSupported: opt(bool),
+    })),
+  })),
+  lastConnectedAt: opt(u53), lastActivityAt: opt(u53), revokedAt: opt(u53), unavailableReason: opt(text(4096)),
+  routeRevision: opt(text(64, 1)),
 });
+export type DirectoryMetadata = Infer<typeof directoryMetadata>;
+const peerFields = { peerId: peer, displayName: label, coreFeatures: u64, domainProfiles: profiles, statusFlags: u16 };
+const portablePeer = row(peerFields);
+export const peerSummary = row({ ...peerFields, desktop: opt(directoryMetadata) });
+function directoryDelta<T>(entry: Schema<T>) {
+  return row({ epoch: u64, baseSeq: u64, newSeq: u64, upserts: array(entry, 200), removes: array(peer, 200) });
+}
+const portableDelta = directoryDelta(portablePeer);
+export const peerDirDelta = directoryDelta(peerSummary);
 
 const projection = one("compact", "full");
 function listSelector<const K extends string, T>(kind: K, selector: Schema<T>) {
@@ -401,15 +431,21 @@ export function descriptionFor(request: Infer<typeof describe>) {
 }
 
 export const history = refine(row({
-  thread: threadKey, limit, beforeTurnId: opt(id), gapCursor: opt(cursor),
+  thread: threadKey, limit, beforeTurnId: opt(id), gapCursor: opt(cursor), desktop: opt(lit(true)),
 }), "one history continuation", v => v.beforeTurnId === undefined || v.gapCursor === undefined);
-const segment = row({
+const segment = {
   itemId: id, role: one("user", "assistant", "tool", "system", "developer"),
   content: union(body, resourceRef), origin: id, offset: u32,
+};
+const turn = row({ turnId: id, items: array(row(segment), 512), gapAfterOffset: opt(u32) });
+const desktopTurn = row({
+  turnId: id, items: array(row({ ...segment, entry: opt(bytes(32768, 1)) }), 512), gapAfterOffset: opt(u32),
 });
-const turn = row({ turnId: id, items: array(segment, 512), gapAfterOffset: opt(u32) });
-export const historyWindow = row({
+const portableHistory = row({
   turns: array(turn, 200), earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
+});
+export const historyWindow = row({
+  turns: array(desktopTurn, 200), earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
 });
 
 // §8.9. Each key is a native discriminator. The migration inventory lives
@@ -775,6 +811,9 @@ function buildCommands() {
       before: integer(1, Number.MAX_SAFE_INTEGER), worktreePath: text(4096, 1), repository: text(140, 1),
     })),
     factoryBuilderIsolation: opt(lit(FACTORY_BUILDER_ISOLATION)),
+    durableFiles: opt(row({
+      textIndex: opt(integer(0, 8)), kinds: array(one("file", "sizedFile", "image", "namedImage"), 8, 1),
+    })),
   });
   const pushedFile = row({ path: text(4096, 1), sizeBytes: u32, sha256: text(64, 64) });
   const receiveHandoff = command(2, Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
@@ -853,7 +892,7 @@ function buildCommands() {
     "thread.parent": manage(threadKey, row({ parent: opt(threadKey), revision })),
     "thread.order": manage(threadKey, order),
     "thread.collapse": manage(threadKey, flag),
-    "turn.start": submit(row({ threadId: id, backend: id, factoryAdmission: opt(lit(true)) }), turnInput, row({ turnId: id })),
+    "turn.start": submit(row({ threadId: id, backend: id, factoryAdmission: opt(lit(true)), durableFiles: opt(lit(true)) }), turnInput, row({ turnId: id })),
     "turn.steer": submit(threadKey, row({
       ...message, ...expected, fallback: one("none", "queue", "start"), delivery: opt(one("next", "now")),
       messageOrigin: opt(attribution), mountCreatedThreads: opt(lit(false)),
@@ -1282,6 +1321,8 @@ function buildRegistry() {
             metadata = reviewObservation;
           }
         }
+      } else if (key === Id.PEER_DIRECTORY && (navigationVersion ?? 0) < 2) {
+        projection = portablePeer;
       } else if (key === Id.THREAD_QUEUE) {
         const entry = queueScope.parse(value.scope, "encode", []).value.kind === "entry";
         requiredGrantScopes = entry ? 3n : mask;
@@ -1304,7 +1345,8 @@ function buildRegistry() {
   }
 
   register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
-  register("thread.history", 2, 3n, history, historyWindow);
+  register("thread.history", 2, 3n, history, portableHistory, {}, request =>
+    request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {});
   register("search.content", 1, 3n,
     row({ scope: tagged("kind", 1, [["thread", threadScope], ["project", row({ kind: lit("project"), projectKey: id, backend: opt(id) })]] as const), query: id, limit }), row({ count: u32 }), {
       streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL,
@@ -1337,21 +1379,32 @@ function buildRegistry() {
       variant: tag, additionalProfiles,
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
-    function factoryGate(target: object) {
+    function turnGate(target: object) {
+      if (tag === "turn.start" && "durableFiles" in target) {
+        if ("factoryAdmission" in target) throw new SchemaError("constraint", ["target"], "non-Factory file target");
+        return { profileVersion: 3, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_BLOB_WRITE };
+      }
       return tag === "turn.start" && "factoryAdmission" in target ? {
         requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_FACTORY_OPERATE,
         additionalProfiles: [[8, 1]] as const,
       } : undefined;
     }
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
-      const gate = factoryGate(v.target);
+      const gate = turnGate(v.target);
+      if (tag === "turn.start") {
+        const files = "durableFiles" in v.target;
+        if (files !== ("durableFiles" in v.typedInput)) {
+          throw new SchemaError("constraint", ["typedInput"], "matching durable file markers");
+        }
+        if (files && gate) return gate;
+      }
       if (!attached(v.typedInput)) return gate ?? {};
       return {
         requiredGrantScopes: (gate?.requiredGrantScopes ?? mask) | 512n | (profileId === 7 ? 1n : 0n),
         additionalProfiles: [...(gate?.additionalProfiles ?? additionalProfiles), [2, 2]],
       };
     });
-    register("command.receipt", profileId, mask, lookup, receipt, shared, v => factoryGate(v.target) ?? {});
+    register("command.receipt", profileId, mask, lookup, receipt, shared, v => turnGate(v.target) ?? {});
   }
 
   const bulk = { profileVersion: 2 };
@@ -1450,6 +1503,8 @@ function buildRegistry() {
   register("directory", 1, 1n, row({ kind: lit("visible") }), peerDirDelta, {
     lane: 1, streaming: "server_stream", allowedResponderRoles: gateways,
     coreFeatureBits: Feature.CORE_PEER_DIR_DELTA, streamItemSchema: peerDirDelta,
+  }, (_, navigationVersion) => (navigationVersion ?? 0) >= 2 ? {} : {
+    responseSchema: portableDelta, streamItemSchema: portableDelta,
   });
   return variants;
 }
@@ -1523,7 +1578,10 @@ export function validatePwf3Response(
 ): Receipt;
 export function validatePwf3Response(method: string, request: DetCbor, response: DetCbor, features?: bigint, navigationVersion?: number): unknown;
 export function validatePwf3Response(method: string, request: DetCbor, response: DetCbor, features = CORE_NATIVE, navigationVersion?: number) {
-  const op = resolveOperation(method, request, navigationVersion);
+  const operation = operationFor(method, request);
+  const portableDirectory = method === "collection.read" && operation.variant === Id.PEER_DIRECTORY
+    && !(features & Feature.CORE_PEER_DIR_DELTA);
+  const op = operation.resolve(request, portableDirectory ? undefined : navigationVersion);
   const result = decodeValue(op.responseSchema, response);
   if (request instanceof Map && response instanceof Map) {
     if (method === "command.dispatch" || method === "command.receipt") {

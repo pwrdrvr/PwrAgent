@@ -122,19 +122,32 @@ function displayHost(host: Machine) {
   let retry: ReturnType<typeof setTimeout>;
   let renewal: ReturnType<typeof setTimeout>;
   let stale: ReturnType<typeof setTimeout>;
+  let recovery: ReturnType<typeof setTimeout> | undefined;
+  let latest = false;
   signal.addEventListener("abort", () => {
+    clearTimeout(recovery);
     clearTimeout(retry);
     clearTimeout(renewal);
     clearTimeout(stale);
   });
 
-  async function load(next?: Uint8Array | string) {
+  // Page one can span many screens. A background refresh is safe only
+  // while following the tail, and never while using a paging control.
+  const following = () => latest && document.activeElement !== more && document.activeElement !== update
+    && window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
+
+  async function load(next?: Uint8Array | string, background = false) {
     if (!viewer || signal.aborted) return;
-    if (!next) reset(selected?.title ?? host.label);
+    clearTimeout(recovery);
+    recovery = undefined;
+    latest = !next;
+    if (!next && !background) reset(selected?.title ?? host.label);
     const generation = ++display;
     const thread = selected;
-    more.disabled = true;
-    status.textContent = "Reading from " + host.label + "…";
+    if (!background) {
+      more.disabled = true;
+      status.textContent = "Reading from " + host.label + "…";
+    }
     try {
       const [header, page] = await Promise.all([
         thread && !next ? selectedRow(viewer, thread, "compact") : undefined,
@@ -142,17 +155,24 @@ function displayHost(host: Machine) {
           : viewer.read("collection.read", inventory(next)),
       ]);
       if (generation !== display) return;
+      if (background && !following()) {
+        update.hidden = false;
+        return;
+      }
       const rows = thread ? transcriptItems(page.get(1)) : page.get(6);
       check(Array.isArray(rows));
       if (thread && header) title.textContent = thread.title = String(header.get(4) || "Untitled thread");
       const fragment = new DocumentFragment();
+      const messages = new Map<string, HTMLElement>();
       for (const item of rows) {
         const row = fields(item);
         if (thread) {
           const role = String(row.get(2));
           const article = element("article");
           if (role === "user") article.className = "user";
-          article.append(element("strong", connectAuthor(role, row.get(4))), element("p", String(row.get(3))));
+          const text = element("p", String(row.get(3)));
+          if (role === "assistant") messages.set(String(row.get(1)), text);
+          article.append(element("strong", connectAuthor(role, row.get(4))), text);
           fragment.append(article);
         } else {
           const id = row.get(1), backend = row.get(17);
@@ -168,18 +188,36 @@ function displayHost(host: Machine) {
         }
       }
       const previous = content.firstElementChild;
-      if (thread) content.prepend(fragment);
+      if (background) content.replaceChildren(fragment);
+      else if (thread) content.prepend(fragment);
       else content.append(fragment);
       if (!content.childElementCount) content.append(element("p", thread ? "No messages yet." : "No local threads."));
+      if (thread && !next) viewer.followText(page, (id, text, fresh) => {
+        if (selected !== thread || signal.aborted) return false;
+        let target = messages.get(id);
+        if (fresh) {
+          if (!rows.length && !messages.size) content.replaceChildren();
+          const article = element("article");
+          target = element("p");
+          messages.set(id, target);
+          article.append(element("strong", connectAuthor("assistant", "message")), target);
+          content.append(article);
+        }
+        if (!target) return false;
+        target.append(text);
+        return true;
+      });
       const cursor = page.get(thread ? 2 : 7);
       more.hidden = !cursor;
       more.disabled = false;
       more.textContent = thread ? "Earlier messages" : "More threads";
       more.onclick = () => void load(cursor as string | Uint8Array);
       status.textContent = "Connected · Read only";
-      if (thread && previous) previous.scrollIntoView({ block: "end" });
+      if (background) scrollTo(0, document.documentElement.scrollHeight);
+      else if (thread && previous) previous.scrollIntoView({ block: "end" });
     } catch (error) {
       if (generation !== display) return;
+      if (background) update.hidden = false;
       status.textContent = error instanceof ReadError ? "The computer declined this read. Try refreshing."
         : "Could not load this page.";
       more.disabled = false;
@@ -204,7 +242,18 @@ function displayHost(host: Machine) {
     if (signal.aborted) return;
     status.textContent = "Connecting to " + host.label + "…";
     try {
-      viewer = await openViewer(host, pair, signal, () => { update.hidden = false; }, offline,
+      viewer = await openViewer(host, pair, signal, refreshThread => {
+        if (!refreshThread || !selected || !following()) {
+          update.hidden = false;
+          return;
+        }
+        // The reader may scroll away during the delay or the owner read.
+        recovery ??= setTimeout(() => {
+          recovery = undefined;
+          if (following()) void load(undefined, true);
+          else update.hidden = false;
+        }, 400);
+      }, offline,
         (_scopes, close) => close());
       attempts = 0;
       await load();

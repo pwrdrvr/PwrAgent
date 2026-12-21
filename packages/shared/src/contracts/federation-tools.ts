@@ -510,6 +510,8 @@ export type ConfigureFederationObservabilityResult = {
 };
 
 export type GetFederationTelemetryResult = {
+  /** Scope of wireBytes and transfer counters across mixed connections. */
+  byteAccounting?: string;
   capturedAt: number;
   federationEnabled: boolean;
   localInstanceId?: FederationInstanceId;

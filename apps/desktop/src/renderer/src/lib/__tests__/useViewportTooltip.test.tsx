@@ -8,7 +8,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HOVER_TRANSITION_GRACE_MS } from "../useHoverTransitionGrace";
 import {
@@ -44,6 +44,32 @@ function PinnedCardFixture() {
       <button type="button" onClick={(event) => tooltip.show(event.currentTarget, "Stack")}>
         Stack
       </button>
+      {tooltip.tooltipNode}
+    </div>
+  );
+}
+
+/** An enterable card with a menu it opened beside itself, as the thread card's ⋮. */
+function CardWithMenuFixture() {
+  const menu = useRef<HTMLDivElement>(null);
+  const tooltip = useViewportTooltip({
+    className: "menu-card",
+    interactive: {
+      onPointerEnter: () => {},
+      onPointerLeave: () => {},
+      getNestedSurface: () => menu.current,
+    },
+  });
+  return (
+    <div>
+      <div data-testid="lane">
+        <button type="button" onClick={(event) => tooltip.show(event.currentTarget, "Thread card")}>
+          Row
+        </button>
+      </div>
+      <div ref={menu} role="menu">
+        <button type="button" role="menuitem">Rename Thread</button>
+      </div>
       {tooltip.tooltipNode}
     </div>
   );
@@ -330,6 +356,27 @@ describe("useViewportTooltip", () => {
     act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS - 1));
     expect(screen.getByRole("tooltip")).toBe(card);
     act(() => vi.advanceTimersByTime(1));
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+
+  // Found in review: focus in the thread card's ⋮ menu, outside the card, did
+  // not hold it, so the list moving under it closed the card and its menu.
+  it("holds a card while focus is in the menu it opened beside itself", () => {
+    render(<CardWithMenuFixture />);
+    fireEvent.click(screen.getByRole("button", { name: "Row" }));
+    const card = screen.getByRole("tooltip");
+    const item = screen.getByRole("menuitem", { name: "Rename Thread" });
+    fireEvent.mouseOver(item);
+    act(() => item.focus());
+    fireEvent.scroll(screen.getByTestId("lane"));
+    expect(screen.getByRole("tooltip")).toBe(card);
+  });
+
+  it("lets the list close a card whose menu does not hold focus", () => {
+    render(<CardWithMenuFixture />);
+    fireEvent.click(screen.getByRole("button", { name: "Row" }));
+    fireEvent.mouseOver(screen.getByRole("menuitem", { name: "Rename Thread" }));
+    fireEvent.scroll(screen.getByTestId("lane"));
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   });
 

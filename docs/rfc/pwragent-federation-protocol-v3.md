@@ -546,7 +546,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 
 This section describes the desktop compatibility transport. The desktop still uses this encoding for thread files during the native rollout. The resource contract in §8.7 supersedes it when the resource methods are implemented.
 
-**1.6.x production offer.** The desktop host offers `0x1a8` (`CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL`, `CORE_STREAM_RELAY` and `CORE_NATIVE`) and version 1 of profiles 1 through 13 except for profile 2 (THREADS_CORE), which offers version 2. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
+**1.6.x production offer.** The bound Phase 1 desktop host offers `0x1e9` by default or `0x1e8` with compression disabled. Both include `CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL`, `CORE_BULK_RESUME`, `CORE_STREAM_RELAY` and `CORE_NATIVE`. Only the former includes `CORE_ZSTD`. As in v1.6.32 and v1.6.33, binding the application adds `CORE_BULK_RESUME` to the bare policy mask before the session starts. The host offers NAVIGATION v2, THREADS_CORE v4, CONNECT v3 and v1 of profiles 3 through 12. Negotiate each profile down independently. The v1.6.32 desktop offers NAVIGATION v1 and THREADS_CORE v2. The v1.6.33 desktop also offers CONNECT v3, which selects v3 against this host. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
 
 **Route admission.** Profile key `0x0002` offers version 2 (DetCBOR singleton profile map `a1 02 02`). Apply §6.2 independently on every hop. The selected version MUST be ≥2 and the live grant MUST include `SCOPE_BLOB_WRITE` (bit 9, mask `0x0200`) for both file data and the subsequent references. The owner must advertise `turn_input_blobs` and each receiving router requires that capability from its incoming peer. Normal origin, relay, target and turn authorization still apply. Recheck the current grant after renewal. Peer directory advertisements cannot substitute for session negotiation.
 
@@ -614,9 +614,11 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 1 NAVIGATION | — | 1 / 8 | Q / D | R→O | directory reads / placement and attention commands |
 | 2 THREADS_CORE | — | 1 / 3 | `collection.read` | R→O | queue summary, subagents / audit, queue entry → page variants |
 | 2 THREADS_CORE | — | 1 / 3 | `thread.describe` / `thread.history` | R→O | §8.5 header / history window |
+| 2 THREADS_CORE v4 | — | 3 | `thread.history` | R→O | §8.5 optional desktop entries |
 | 2 THREADS_CORE | — | 3 | `thread.subscribe` | R→O | transcript scope → §8.5 stream |
 | Topic's profile | — | source mask | `events.subscribe` | R→O/G | §8.5 typed topic → stream |
 | 2 THREADS_CORE | — | 1, 3 or 4 / 4, 7 or 8 | Q / D | R→O | thread metadata or sensitive read / operate, submit or manage (§8.6) |
+| 2 THREADS_CORE v3 | — | 519 | D | durable inline turn files and their receipts (§8.6) |
 | 2 THREADS_CORE v2 | 6 for resume | 256 / 512 | `resource.prepare`, `resource.open`, `resource.commit`, `resource.abort`, `resource.status` | R→O | §8.7 download / upload and Lane 5 |
 | 3 THREAD_TODOS | — | 1 / 8 | `collection.read`, Q / D | R→O | todos and reviews / mutations |
 | 4 THREAD_DEPENDENCIES | — | 1 / 8 | `collection.read` / D | R→O | edges / mutations |
@@ -855,6 +857,7 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 - Gateways maintain a monotonic `(directory_epoch: u64, seq: u64)` log.
 - Peer joins, leaves, or profile updates emit coalesced (100 ms debounce) `Control 0x08 PEER_DIR_DELTA { epoch, base_seq, new_seq, upserts: PeerSummary[], removes: PeerId[] }` (`O(P)` work per event!).
 - `PeerSummary` carries compact `(peer_id, display_name, core_features: u64, domain_profiles, status_flags: u16)` (~90 B/peer vs. ~2.5 KiB/peer in v1!).
+- The Phase 1 desktop adds optional key 6 (`directoryMetadata`) to PeerSummary on NAVIGATION v2 and later. It uses this directory path only when `CORE_PEER_DIR_DELTA` is also negotiated. A v1 or unversioned projection keeps the five-field record for both pages and deltas. Without the feature, pages use the five-field record at every version and deltas are disabled. Routed reads carry no end-to-end NAVIGATION version and use that portable record.
 - Only interested, authorized peers receive deltas. Initial sync and epoch or base gaps use a bounded, explicitly requested `PEER_DIRECTORY` snapshot. CollectionResponse key 3 carries the directory epoch and sequence. Atomically install the snapshot and cursor before resuming Control deltas. Exclude PEER_DIRECTORY from Lane 3 collection topics. No periodic replacement broadcast or second legacy publication to the same peer.
 - Directory entries are discovery hints only. Deduplicate by stable owner identity across paths. On route change discard stale support and bindings (§11.3).
 
@@ -862,6 +865,12 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 
 - `thread.describe {1: ThreadKey, 2: viewOnly (bool)}` returns `{1: ThreadKey, 2: ThreadDetailHeader, 3: snapshot (ReplayCursor)}`. Header keys 1–8 are thread ID, optional model, execution mode, provider state and lease, workspace count, inline summaries and manifest (§8.1). Bind the manifest to authorized collection IDs with count and revision. Omit inaccessible sections including Git. Link lookups require view-only. Reads never mark seen, claim activity, resume a provider or undo automatic archival.
 - `thread.history {1: ThreadKey, 2: limit (1..200 turns), 3?: beforeTurnId, 4?: gapCursor}` accepts at most one continuation. Return `{1: turns, 2?: earlierTurnId, 3?: gapCursor, 4: snapshot (ReplayCursor)}`. Page strictly before the anchor in owner order. Each turn carries ID and ordered typed items (item ID, role, text or ResourceRef, origin). Fit the Lane 2 budget with bounded item segments and explicit item offsets. For an oversized turn, preserve the visible ends and mark the missing **interior** with an opaque, snapshot-bound gap cursor. Fetch only that interval, deduplicate by turn/item/offset and never infer history completeness from event replay. Expired gap requires a fresh window.
+
+**Desktop entry projection (THREADS_CORE v4).** An explicitly negotiated desktop reader can append key 5 (`desktop: true`) to the request, including gap fills. Require v4 at each hop and repeat the same projection for a gap. Without this key the original history response schema applies. The subscription schema is unchanged. Desktop viewers that require full entries select compatibility before dispatch when the route lacks this projection. Provider cursors, viewer pagination tokens and wire turn anchors are distinct namespaces.
+
+- An entry starts with one or more segments carrying optional key 6 (1–32,768 bytes), role `tool`, origin `desktop`, empty content and the original item ID. Offsets start at 2³¹ and increase by the byte length of each preceding piece. Message text follows in ordinary low-offset UTF-8 segments, so the live window can apply its committed cut. A new live message can precede its first metadata. Preserve entry order, optional turn membership, root identity and nested tool details. A turnless item uses an owner paging boundary without acquiring a parent in its desktop entry.
+- Reassemble a maximum of 16 MiB per entry record. A four-byte big-endian length precedes the deterministic CBOR header (at most 256 KiB). Use the closed [desktop entry schemas](../../packages/shared/src/contracts/pwf3-history-entry.ts) with consecutive positive keys in declaration order. In depth-first field order, each text value longer than 1,024 UTF-16 code units is represented by a four-byte big-endian byte length in a CBOR byte string. Append those UTF-8 values after the header in the same order. Reject malformed lengths, UTF-8, identities, tags, offsets and unconsumed bytes before applying the projection.
+- The message text field in the record is empty. Image URLs are zero-based decimal slot numbers for authorized ResourceRefs. Ordinary message parts or activity detail images come first, followed by the activity and detail browser screenshots. Never send a local image source URL. Record and text segments share the existing frame and gap rules. A viewer collecting a requested turn count across several frames must verify one snapshot throughout. A failed or oversized read cannot trigger a second protocol dispatch.
 
 **Replay cursor.** `ReplayCursor = {1: epoch (u64), 2: seq (u64)}`. Bind the cursor and cached state to the authenticated owner, caller, topic and canonical scope. The owner assigns a non-repeating epoch per log incarnation and MUST change it before serving a restarted or replaced log without proven continuity. Within one epoch sequence numbers increase monotonically. Gateways MUST preserve the owner's cursor across route changes. Never compare sequences across epochs.
 
@@ -899,6 +908,10 @@ Receipt  = {1: requestId, 2: owner, 3: payloadHash, 4: state, 5: acceptedAtMs,
             6: updatedAtMs, 7: expiresAtMs, 8?: queueEntryId, 9?: result,
             10?: outcome, 11: tag, 12: target, 13: snapshot (ReplayCursor)}
 ```
+
+**Desktop V1 durable file variant (THREADS_CORE v3).** Append optional true `durableFiles` to the turn.start target for both submit and lookup. Append a corresponding optional record to typedInput with key 1 optional zero-based text position and key 2 ordered kinds (1–8 entries, each file, sizedFile, image or namedImage). Supply exactly one committed turnInput ref per kind and at most one text item. Omitted text position requires empty input. An unnamed image uses resource name `image`. Only queue policy queue, optional model, clientUserMessageId and new_turn delivery are supported. No Factory or delegated target. Every hop requires mask 519, turn_control, durable_turn_requests_v1 and turn_input_blobs, including receipt reads. Select compatibility before staging for an older first hop or a different V1 input shape. Probe a routed v3 lookup before upload and refuse an unsupported onward link.
+
+For this variant alone, Dispatch and Receipt carry the V1 canonical SHA-256 digest. The owner verifies the bytes and reconstructs the ordered canonical request, including names, media types, optional sizes, createdAt and destination, before checking its hash and 64 KiB limit in the existing durable inbox. Transfer IDs and temporary paths never enter the digest. Retain the attachment grant and advance the receipt revision in each existing state commit. A lost reply permits lookup only. A queued receipt keeps its queue identity until independent owner evidence of a turn start.
 
 IDs and tags are nonempty text, times u64. Target is a ThreadKey or registered owner, project, service or allocation selector. `command.dispatch` takes Dispatch and returns Receipt. `command.receipt` takes Lookup and returns the same record under the same grants. Both responses include key 13 captured atomically with the returned receipt state in the command topic's log (§8.5). This read metadata is excluded from the payload hash. Bind the outer idempotency key to requestId. Hash the canonical map of keys 1, 2, 6 and 7 with SHA-256 (32 bytes), including preconditions and committed refs. Keep the original payload hash and lookup semantics for retained pre-cutover receipts.
 
@@ -1035,6 +1048,8 @@ The [backend registry](../../packages/federation/src/federation-backend-methods.
 
 The TypeScript codec and [Python oracles](../../packages/federation/test-vectors/) cover the pre-freeze fixtures. Vectors 1–5 and 8–9 retain their inputs. Vector 6 carries an epoch-bound cursor. Vectors 7 and 10 below replace the old handshake and dependent record outputs. Vectors 11–15 specify new application cases. Updating executable fixtures and verifying identical bytes, decoded values and failures in desktop TypeScript and iOS Swift are Tier 1 gates.
 
+See [application compatibility checks](../../packages/federation/test-vectors/README.md) for the published baseline, executable positive and negative examples and remaining coverage limits. Frame `6.scalar` preserves the earlier compatibility encoding separately from vector 6.
+
 Identity keys use RFC 8032 Ed25519 test vector 1 (host seed `9d61b19d...cae7f60`, pk `d75a9801...f707511a`) and test vector 2 (viewer seed `4ccd089b...4fb8a6fb`, pk `3d4017c3...2af4660c`).
 
 ### Vector 1 — Control `PING` Frame (27 bytes)
@@ -1152,7 +1167,7 @@ d7 5a 98 01 82 b1 0a b7 d5 4b fe d3 c9 64 07 3a
 
 ### Vector 11 — Session and operation admission
 
-- A pre-freeze offer or selection of `0xa8` fails with `0x0102`. `0x1a8` includes native and relay support. Client SESSION_ROLE `{1:1,2:0}` encodes as `a2 01 01 02 00`.
+- A pre-freeze offer or selection of `0xa8` fails with `0x0102`. `0x1a8` includes native and relay support. Client SESSION_ROLE `{1:1,2:0}` encodes as `a2 01 01 02 00`. An unknown key or a nonzero client receive mask closes the session with `ERR_PROTOCOL_VIOLATION` (`0x0101`).
 - With `0x1a8`, selected profiles `{1:1,10:1,11:1}` (`a3 01 01 0a 01 0b 01`) and mask 64, relay.pty passes the transport gate and relay.tcp fails with `0x0202`. With mask 64 and only profile 1, relay.pty fails with `0x0303`. With profile 2 v1 and mask 512 reject thread-file prepare until v2.
 - Verify each registered variant with exact success, malformed input, missing profile, denied grant and typed error round trips. Include both directions and narrowing during streaming.
 
@@ -1231,6 +1246,12 @@ Track eligible paths by owner and authenticated next-hop session. Select one pre
 **Realtime streams.** Require `CORE_STREAM_RELAY` on each link for Lane 2 `relay.pty` (PTY scope) or `relay.tcp` (TCP scope). Require profiles 10 and 11 respectively. Use the route above and params `{1: link_stream_id}`. IDs in `0x40000000..0x7fffffff` are reserved for relays. The low bit is 1 for the connection initiator and 0 for the responder. Each gateway pairs the incoming ID with a fresh outgoing ID. The success map `{1: owner_link_stream_id}` returns the final ID through the chain. Limit each session to 64 relay bindings. The setup budget starts at 5000 ms.
 
 Bind the returned ID to §8.8 control, source and final gateway. Forward bytes unchanged, rewriting only the link stream ID. Await downstream credit before releasing inbound credit. PTY_RESET, TCP_CLOSE, scope loss or disconnect retires the binding and signals the surviving leg. Drop late frames. Rebind a live shell only through a fresh authorized snapshot. Resources likewise use independent hop credit, ACKs and aborts with the §8.7 barrier.
+
+For relayed PTY and TCP traffic, queue admission reserves space and carrier completion permits another ordered write. Each gateway can pipeline a window of writes. It returns the inbound charge for each frame only when downstream `WINDOW_UPDATE` covers that frame, including its header, or when the binding retires. This also keeps `TCP_OPEN` and `PTY_RESIZE` in the credit order. The finite RPC rule in §4.4 still permits incremental credit on downstream acceptance under backpressure.
+
+The desktop scheduler leaves room in each relay window for a terminal frame. On relay links it also reserves 1,152 connection bytes for up to 64 interruptions of 18 bytes each. Outstanding realtime relay data is capped at 1,984 KiB so stalled relay readers alone cannot trigger the 2 MiB socket pause. These scheduling limits preserve the wire windows and the receiver's aggregate backpressure thresholds.
+
+An empty `TCP_CLOSE` carries orderly EOF behind preceding bytes. An interruption uses the existing two-byte big-endian reason field with `ERR_CANCELLED` (0x0105). Like `PTY_RESET`, it can interrupt a stalled handler. Older gateways that discard the reason may still serialize closure behind data.
 
 #### 11.3.1 Connect phone circuits
 

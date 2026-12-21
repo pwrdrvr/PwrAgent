@@ -44,6 +44,7 @@ import {
   SidebarThreadCardHost,
   useSidebarThreadCardTriggers,
   type SidebarThreadCardActions,
+  type SidebarThreadCardMenuAnchor,
   type SidebarThreadCardHandle,
   type SidebarThreadCardOptions,
 } from "./SidebarThreadCard";
@@ -2015,9 +2016,20 @@ function SidebarContent(props: SidebarProps) {
         threads: NavigationThreadSummary[];
         /** The thread card's open icons past its row, from the card's ⋯. */
         openIn?: ThreadCardOpenIn;
+        /** Hangs from the thread card's ⋮, over the card that stays up. */
+        overCard?: boolean;
       }
     | undefined
   >();
+  // The thread card's ⋮ menu, by its requested position, which a placed menu
+  // keeps: told when that menu closes or another takes its place.
+  const cardMenuRef = useRef<{ position: ThreadContextMenuPosition; onClose: () => void }>(undefined);
+  useEffect(() => {
+    const held = cardMenuRef.current;
+    if (!held || contextMenu?.requestedPosition === held.position) return;
+    cardMenuRef.current = undefined;
+    held.onClose();
+  }, [contextMenu]);
   /**
    * Directory context menu — parallel to `contextMenu` (the thread
    * context menu) but carries directory-specific actions such as
@@ -3166,6 +3178,7 @@ function SidebarContent(props: SidebarProps) {
     thread: NavigationThreadSummary,
     position: ThreadContextMenuPosition,
     openIn?: ThreadCardOpenIn,
+    overCard?: boolean,
   ): void => {
     rememberMenuOpener(contextMenuOpenerRef, contextMenuRef);
     // Symmetric with `openDirectoryContextMenu`'s
@@ -3183,6 +3196,7 @@ function SidebarContent(props: SidebarProps) {
       thread,
       threads: resolveContextMenuThreads(thread),
       ...(openIn ? { openIn } : {}),
+      ...(overCard ? { overCard } : {}),
     });
   });
 
@@ -3646,6 +3660,7 @@ function SidebarContent(props: SidebarProps) {
     readThread: readThreadForCard,
     rowFacts: threadCardRowFacts,
     actionsFor: threadCardActions,
+    getMenuSurface: () => contextMenuRef.current,
     // Refresh the open card when the row, its owner backend, snooze clock,
     // row marks (queued, draft, command), or handlers change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4372,8 +4387,9 @@ function SidebarContent(props: SidebarProps) {
     setDirectoryContextMenu(undefined);
   };
   // The row whose ⋮ button owns the open menu, for its `aria-expanded`. A PR
-  // chip's right-click menu is a different menu, so it leaves ⋮ collapsed.
-  const actionsMenuThreadKey = contextMenu?.pullRequest
+  // chip's right-click menu is a different menu, so it leaves ⋮ collapsed,
+  // and so does the menu hanging from the thread card's own ⋮.
+  const actionsMenuThreadKey = contextMenu?.pullRequest || contextMenu?.overCard
     ? undefined
     : contextMenuThreadKey;
   const [worktreeAvailability, setWorktreeAvailability] = useState<{ key: string; available: boolean; thread?: NavigationThreadSummary }>();
@@ -4971,24 +4987,32 @@ function SidebarContent(props: SidebarProps) {
     // row's own count answers here, on every hover and update; the loaded
     // rows, which can run ahead of that count, are walked only on a click.
     const hasChildThreads = ordinaryChildCountOf(live) > 0;
-    const openMenu = (): void => {
-      // The card closes as its menu opens, so the menu hangs from the row's
-      // own ⋮, which shows while its menu is open, not from where the card
-      // was. A row without one anchors it to the row itself.
-      const rect = (row.querySelector<HTMLElement>(".thread-row__overflow-button") ?? row).getBoundingClientRect();
+    const openMenu = (from?: SidebarThreadCardMenuAnchor): (() => void) => {
+      // From the card's ⋮, the menu hangs from that button over the card,
+      // which stays up while it is open. From elsewhere (a parent's Archive)
+      // the card closes, so the menu hangs from the row's own ⋮, or the row.
+      const rect = (from?.button ?? row.querySelector<HTMLElement>(".thread-row__overflow-button") ?? row)
+        .getBoundingClientRect();
+      const position: ThreadContextMenuPosition = {
+        x: rect.left,
+        y: rect.bottom + 4,
+        anchorTop: rect.top,
+        anchorLeft: rect.left,
+        anchorRight: rect.right,
+      };
       openThreadContextMenu(
         thread,
-        {
-          x: rect.left,
-          y: rect.bottom + 4,
-          anchorTop: rect.top,
-          anchorLeft: rect.left,
-          anchorRight: rect.right,
-        },
+        position,
         open?.more.length ? { targets: open.more, run: open.run } : undefined,
+        from !== undefined,
       );
-      // The card closes with the menu open; focus goes back to the row.
+      if (from) cardMenuRef.current = { position, onClose: from.onClose };
+      // The card's buttons stay out of the Tab order and close with it, so
+      // focus goes back to the row when the menu closes.
       contextMenuOpenerRef.current = row.querySelector<HTMLElement>(".thread-row__open");
+      // Only the menu this opened: a right-click that ended it has its own
+      // menu up by the time the closing card asks.
+      return () => setContextMenu((current) => current?.requestedPosition === position ? undefined : current);
     };
     const settle = buildThreadCardSettleAction(
       live,
@@ -5640,7 +5664,9 @@ function SidebarContent(props: SidebarProps) {
                 ref={contextMenuRef}
                 className={`thread-context-menu${
                   contextMenuHasCheckSection ? " thread-context-menu--check-column" : ""
-                }${contextMenu.pullRequest ? " thread-context-menu--pull-request" : ""}`}
+                }${contextMenu.pullRequest ? " thread-context-menu--pull-request" : ""}${
+                  contextMenu.overCard ? " thread-context-menu--over-card" : ""
+                }`}
                 role="menu"
                 aria-label={
                   contextMenuIsBulk

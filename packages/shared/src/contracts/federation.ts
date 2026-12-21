@@ -550,10 +550,9 @@ export type FederationLoadStatus = {
 };
 
 /**
- * Locally observed wire-transfer counters for one directly connected
- * peer socket. Not a protocol field — each side counts the envelope
- * frames it sends and receives on its own transport (after encryption,
- * so compression changes show up here as real wire savings), and the
+ * Observed frame bytes for one direct peer. Legacy counts encrypted
+ * envelopes. PWF3 counts encoded data frames and directory deltas
+ * before record encryption. Neither includes network overhead. The
  * counters live only in the observing process: they start at first
  * activity and reset on app restart, never persisted or gossiped.
  *
@@ -563,9 +562,9 @@ export type FederationLoadStatus = {
  * row. Handshake/auth frames and WebSocket keepalives are not counted.
  */
 export type FederationTransferStats = {
-  /** Wire bytes of envelope frames sent to the peer. */
+  /** Observed frame bytes sent to the peer. */
   bytesSent: number;
-  /** Wire bytes of envelope frames received from the peer. */
+  /** Observed frame bytes received from the peer. */
   bytesReceived: number;
   envelopesSent: number;
   envelopesReceived: number;
@@ -884,7 +883,13 @@ export type FederationActiveConnection = {
   pwf3Features?: string[];
 };
 
+/** Local dial policy and actual authenticated upstream transport. Never gossiped. */
+export type FederationGatewayProtocol =
+  | { state: "legacy_allowed" | "native_trial" | "native_required" | "explicit_legacy_override"; negotiated?: "legacy" | "pwf3" }
+  | { state: "native_unavailable"; refusal: "migration_pinned"; negotiated?: never };
+
 export type FederationHealthStatus = {
+  gatewayProtocol?: FederationGatewayProtocol;
   shutdownNotices?: FederationPeerShutdown[];
   /**
    * This client's Cloudflare OAuth grant needs an interactive sign-in.

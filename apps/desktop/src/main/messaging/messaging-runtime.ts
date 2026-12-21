@@ -506,6 +506,8 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
   private readonly namedConnections = new Map<string, DesktopMessagingRuntime>();
   private readonly desiredConnections = new Map<string, string>();
   private connectionConfigRevision = 0;
+  private latestConfigApplyRevision = 0;
+  private pendingAllowStart = false;
   private currentConnectionConfig?: DesktopMessagingConfig;
   private appUpdateControls?: MessagingAppUpdateControls;
   private readonly runningAdapters = new Map<
@@ -689,12 +691,14 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
 
   async start(): Promise<void> {
     const revision = ++this.connectionConfigRevision;
+    this.pendingAllowStart = true;
     this.pendingAdapterStopReason = undefined;
     this.pendingAdapterStartCancellationReasons.clear();
     await this.enqueueLifecycle(async () => {
       const config = await this.loadConfigForLifecycle({
         logStartupEligibility: true,
       });
+      this.pendingAllowStart = false;
       if (revision === this.connectionConfigRevision) this.updateDesiredConnections(config);
       await this.applyConfigWithFailureStatus(config);
     });
@@ -707,6 +711,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     this.pendingAdapterStopReason = reason;
     this.cancelPendingAdapterStarts(reason);
     this.connectionConfigRevision++;
+    this.pendingAllowStart = false;
     this.desiredConnections.clear();
     for (const runtime of this.namedConnections.values()) runtime.cancelPendingAdapterStarts(reason);
     await this.enqueueLifecycle(async () => {
@@ -1179,10 +1184,16 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     options: { allowStart?: boolean } = {},
   ): Promise<void> {
     const revision = ++this.connectionConfigRevision;
+    const applyRevision = ++this.latestConfigApplyRevision;
+    if (options.allowStart !== false) this.pendingAllowStart = true;
     await this.enqueueLifecycle(async () => {
+      if (applyRevision !== this.latestConfigApplyRevision) return;
       const config = await this.loadConfigForLifecycle();
+      if (applyRevision !== this.latestConfigApplyRevision) return;
+      const allowStart = options.allowStart !== false || this.pendingAllowStart;
+      this.pendingAllowStart = false;
       if (revision === this.connectionConfigRevision) this.updateDesiredConnections(config);
-      await this.applyConfigWithFailureStatus(config, options);
+      await this.applyConfigWithFailureStatus(config, { ...options, allowStart });
     });
   }
 
@@ -2553,7 +2564,9 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       if (!this.started) return;
       await this.enqueueLifecycle(async () => {
         if (!this.started || this.runningAdapters.has(channel)) return;
+        const revision = this.connectionConfigRevision;
         const config = await this.loadConfigForLifecycle();
+        if (!this.started || revision !== this.connectionConfigRevision) return;
         await this.applyConfigWithFailureStatus(config);
       });
     }).catch((error: unknown) => {

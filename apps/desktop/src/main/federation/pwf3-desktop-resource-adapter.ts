@@ -1,10 +1,11 @@
+import { replayImages } from "./pwf3-history-entry";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, copyFile, link, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
 import { fields } from "@pwragent/federation/pwf3-transport/session";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import type { AppServerThreadEntry, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import { MCP_RESOURCE_IMAGE_MIME_TYPES, parseTranscriptImageUrl } from "@pwragent/shared/transcript-image-sources";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
@@ -39,11 +40,6 @@ function fail(code: E = E.ERR_SCOPE_DENIED): never {
   throw Object.assign(new Error("Desktop resource unavailable"), { code });
 }
 
-export function replayImages(entry: AppServerThreadEntry) {
-  return entry.type === "message" ? entry.parts?.filter(part => part.type === "image") ?? []
-    : entry.type === "activity" ? entry.details.flatMap(detail => detail.images ?? []) : [];
-}
-
 // History carries a stable selector, never a local URL or an open transport
 // lease. Prepare a fresh, viewer-authorized transfer when the image is used.
 function mediaSelector(turnId: string, itemId: string, index: number) {
@@ -67,7 +63,9 @@ export function desktopHistoryMedia(owner: string, options: Pick<Access, "regist
       // long tool transcripts with multiple screenshots per activity.
       let roots: Promise<string[]> | undefined;
       return async (turnId: string, itemId: string, index: number, url: string): Promise<ResourceRef | undefined> => {
-        if (!canRead(viewer, thread) || !isAppServerBackendKind(thread.backend)) return;
+        // A selector is redeemable only via readThreadTurnReplay, which
+        // currently supports Codex. Other providers keep the image slot.
+        if (thread.backend !== "codex" || !canRead(viewer, thread)) return;
         roots ??= options.registry.getThreadTranscriptImageRoots({ backend: thread.backend, threadId: thread.threadId });
         const allowed = await roots;
         if (!canRead(viewer, thread)) return;

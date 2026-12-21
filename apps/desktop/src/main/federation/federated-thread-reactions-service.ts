@@ -1,5 +1,6 @@
+import { detailReadKey } from "../app-server/detail-admission";
 import { randomUUID } from "node:crypto";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { isArchivedLinkDetail, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import {
   applyThreadReactionMutation,
   diffThreadReactionsForRemoteSync,
@@ -71,19 +72,10 @@ export function createFederatedThreadReactionsHandler(
     const consumerId = `thread-reactions:${randomUUID()}`;
     let summary: NavigationThreadSummary | undefined;
     try {
+      const query = { protocol: 2, ref, federationTarget: match.peer.target } as const;
       const detail = await pool.readExact({
-        kind: "detail",
-        consumerId,
-        owner: match.peer.target,
-        ref,
-        identity: JSON.stringify([ref.backend, ref.threadId]),
-        operation: JSON.stringify([null, false, false]),
-        load: async (rpcOptions) =>
-          activeRuntime.remoteNavigationSelectedDetail(
-            match.peer.target,
-            { protocol: 2, ref, federationTarget: match.peer.target },
-            rpcOptions,
-          ),
+        kind: "detail", consumerId, owner: match.peer.target, ...detailReadKey(query),
+        load: (options) => activeRuntime.remoteNavigationSelectedDetail(match.peer.target, query, options),
       });
       if (
         detail.protocol !== 2
@@ -114,7 +106,7 @@ export function createFederatedThreadReactionsHandler(
       if (detail.identity === "deleted") {
         return undefined;
       }
-      if ((detail.identity !== "present" && detail.identity !== "archived") || !detail.thread) {
+      if ((detail.identity !== "present" && detail.identity !== "archived") || !detail.thread || isArchivedLinkDetail(detail)) {
         throw new PwrAgentFederatedThreadInspectionError(
           "peer_unavailable",
           `Federation instance ${match.peer.label} did not return reaction state for thread ${request.threadId}.`,

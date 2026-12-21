@@ -1,5 +1,6 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
+import { isArchivedLinkDetail } from "../contracts/navigation";
 import type {
   NavigationQueryPage,
   NavigationQueueProjection,
@@ -164,6 +165,20 @@ it("fills every row the owner did not assign elsewhere, and leaves the others al
         .toBe(viewer && Object.hasOwn(viewer, sent.key) ? viewer[sent.key] : sent.directoryThreadsCollapsed);
     }
   }));
+});
+
+it("distinguishes archived link facts from full detail, revision acknowledgments and pages", () => {
+  const archive: NavigationSelectedDetailResponse = {
+    protocol: 2, ref: { backend: "codex", threadId: "a", ownerInstanceId: OWNER },
+    revision: "r", identity: "archived", readiness: "ready",
+  };
+  expect(isArchivedLinkDetail(archive)).toBe(true);
+  expect(isArchivedLinkDetail({ ...archive, collections: [] })).toBe(false);
+  expect(isArchivedLinkDetail({ ...archive, unchanged: true })).toBe(false);
+  expect(isArchivedLinkDetail({ ...archive, collectionPage: {
+    name: "subAgents", revision: "r", complete: true, values: { subAgents: [] },
+  } })).toBe(false);
+  expect(isArchivedLinkDetail({ ...archive, identity: "present" })).toBe(false);
 });
 
 it("measures remote selected detail and queue projections by their owner-authored bytes", () => {

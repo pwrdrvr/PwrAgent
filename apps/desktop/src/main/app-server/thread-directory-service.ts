@@ -1720,6 +1720,15 @@ export class ThreadDirectoryService {
     peerSubmittedLaunchpad?: NavigationLaunchpadDraft,
   ): Promise<MaterializeDirectoryLaunchpadResponse> {
     let launchpad = proxyLaunchpad ?? await this.resolveMaterializedLaunchpad(request, options?.sourceInstanceId);
+    // A peer can override each field independently, including on a stored draft.
+    // Pin the checked values for the pending row and the actual provider start.
+    request = {
+      ...request,
+      parentThreadId: request.parentThreadId ?? launchpad.parentThreadId,
+      parentThreadBackend: request.parentThreadBackend ?? launchpad.parentThreadBackend,
+      parentThreadInstanceId: request.parentThreadInstanceId ?? launchpad.parentThreadInstanceId,
+    };
+    if (request.parentThreadId) options?.authorizeParent?.(request.parentThreadBackend ?? launchpad.backend, request.parentThreadId);
     if (options?.messageOrigin) {
       assertDesktopProviderAutomationAllowed({
         provider: launchpad.backend,
@@ -1790,9 +1799,9 @@ export class ThreadDirectoryService {
       cwd: launchpad.directoryPath,
       model: launchpad.model,
       workMode: launchpad.workMode,
-      parentThreadId: request.parentThreadId ?? launchpad.parentThreadId,
-      parentThreadBackend: request.parentThreadBackend ?? launchpad.parentThreadBackend,
-      parentThreadInstanceId: request.parentThreadInstanceId ?? launchpad.parentThreadInstanceId,
+      parentThreadId: request.parentThreadId,
+      parentThreadBackend: request.parentThreadBackend,
+      parentThreadInstanceId: request.parentThreadInstanceId,
     }, pendingStart, async (pending) => {
       const uncommitted: { rollback?: () => Promise<void> } | undefined = pending ? {} : undefined;
       try {
@@ -2032,11 +2041,9 @@ export class ThreadDirectoryService {
       acpRuntime: launchpad.acpRuntime,
       codexEnvironmentRuntime,
       directoryKey: launchpad.directoryKey,
-      parentThreadId: request.parentThreadId ?? launchpad.parentThreadId,
-      parentThreadBackend:
-        request.parentThreadBackend ?? launchpad.parentThreadBackend,
-      parentThreadInstanceId:
-        request.parentThreadInstanceId ?? launchpad.parentThreadInstanceId,
+      parentThreadId: request.parentThreadId,
+      parentThreadBackend: request.parentThreadBackend,
+      parentThreadInstanceId: request.parentThreadInstanceId,
     }, pending ? {
       setupProgress: pending.setupProgress,
       stage: pending.stage,

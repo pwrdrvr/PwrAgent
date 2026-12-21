@@ -1,3 +1,4 @@
+import { tcpClose } from "@pwragent/federation/pwf3-streams/realtime-io";
 import { body, record, tuple, uint } from "@pwragent/federation/pwf3-navigation/wire";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
@@ -33,7 +34,7 @@ type Binding = {
   kind: Kind;
   other?: Leg;
   allowed(next?: RouteResolver): boolean;
-  stop: (skip?: Session) => void;
+  stop: (skip?: Session, close?: Uint8Array) => void;
 };
 const base = 0x40000000;
 const scope = (kind: Kind) => kind === "relay.pty" ? 64n : 128n;
@@ -89,10 +90,21 @@ export class StreamRelay {
 
   private bind(leg: Leg, peer: string, kind: Kind, allowed: Binding["allowed"], setup: AbortController, other?: Leg) {
     const legs = other ? [leg, other] : [leg];
+    if (!allowed()) throw error(E.ERR_SCOPE_DENIED);
+    for (const { session, id } of legs) {
+      const map = StreamRelay.routes.get(session);
+      if (map && (map.has(id) || map.size >= 64)) throw error(E.ERR_OVERLOADED_BUSY);
+    }
     const signals = legs.map(({ session, id }) => session.streamSignal(scope(kind), id));
+    if (signals.some(signal => signal.aborted)) {
+      // A directional grant can deny just one leg. Release the other
+      // lifetime even though no binding was installed to stop it later.
+      for (const { session, id } of legs) session.retireRelayStream(id);
+      throw error(E.ERR_SCOPE_DENIED);
+    }
     const abort = () => stop();
     let stopped = false;
-    const stop = (skip?: Session) => {
+    const stop = (skip?: Session, close?: Uint8Array) => {
       if (stopped) return;
       stopped = true;
       // Lane 4 reset can overtake the Lane 2 setup reply. Cancel the
@@ -104,16 +116,12 @@ export class StreamRelay {
         session.discardQueuedRealtime(id);
         this.host.clear(session, id, peer);
         if (session !== skip && !session.signal.aborted && !signals[index].aborted) {
-          session.send({ lane: 4, frameType: kind === "relay.pty" ? 6 : 5, streamId: id, flags: 0, payload: Buffer.alloc(0) });
+          if (kind === "relay.pty") session.send({ lane: 4, frameType: 6, streamId: id, flags: 0, payload: Buffer.alloc(0) });
+          else session.send(close ? { ...tcpClose(id), payload: close } : tcpClose(id, E.ERR_CANCELLED));
         }
         session.retireRelayStream(id);
       }
     };
-    if (signals.some(signal => signal.aborted) || !allowed()) throw error(E.ERR_SCOPE_DENIED);
-    for (const { session, id } of legs) {
-      const map = StreamRelay.routes.get(session);
-      if (map && (map.has(id) || map.size >= 64)) throw error(E.ERR_OVERLOADED_BUSY);
-    }
     for (const item of legs) {
       const map = StreamRelay.routes.get(item.session) ?? new Map<number, Binding>();
       StreamRelay.routes.set(item.session, map);
@@ -123,8 +131,8 @@ export class StreamRelay {
     return stop;
   }
 
-  stop(session: Session, id: number) {
-    StreamRelay.routes.get(session)?.get(id)?.stop();
+  stop(session: Session, id: number, reason?: "eof") {
+    StreamRelay.routes.get(session)?.get(id)?.stop(undefined, reason === "eof" ? Buffer.alloc(0) : undefined);
   }
 
   owns(session: Session, id: number, peer: string) {
@@ -141,25 +149,14 @@ export class StreamRelay {
     const pty = frame.frameType <= 2 || frame.frameType === 6;
     if (pty !== (binding.kind === "relay.pty") || !binding.allowed()) return binding.stop();
     if (frame.frameType === 6 && frame.payload.length) return binding.stop();
-    if (frame.frameType === 6 || frame.frameType === 5) return binding.stop(session);
+    if (frame.frameType === 5 && frame.payload.length !== 0 && frame.payload.length !== 2) return binding.stop();
+    if (frame.frameType === 6 || frame.frameType === 5) return binding.stop(session, frame.payload);
     if (!binding.other) return binding.peer;
     const { session: next, id } = binding.other;
     try {
-      const outbound = { ...frame, streamId: id };
-      if (!pty || frame.frameType !== 1) return await next.sendStream(outbound);
-      // A local socket write does not mean the viewer consumed the output.
-      // Hold upstream credit until this frame drains or its binding ends.
-      const signal = next.streamSignal(64n, id);
-      signal.throwIfAborted();
-      const drained = Promise.withResolvers<void>();
-      const release = () => drained.resolve();
-      signal.addEventListener("abort", release, { once: true });
-      try {
-        await next.sendStream(outbound, release);
-        await drained.promise;
-      } finally {
-        signal.removeEventListener("abort", release);
-      }
+      // Keep one ordered carrier writer, with an entire window available
+      // in flight. Open and resize also have wire charges in this FIFO.
+      await next.sendStream({ ...frame, streamId: id }, session.deferRelayCredit(frame));
     } catch {
       binding.stop();
     }

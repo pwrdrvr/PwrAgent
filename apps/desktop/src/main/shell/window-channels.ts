@@ -2,6 +2,7 @@ import {
   recordOperatorWindowFocus,
   setActiveOperatorWindowResolver,
 } from "./native-voice/operator-focus-registry";
+import { AGENT_EVENT_CHANNEL } from "../../shared/ipc";
 import { flushRendererAgentEvents, forgetRendererAgentEvents } from "./renderer-agent-event-delivery";
 import { BrowserWindow, type WebContents } from "electron";
 import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
@@ -91,6 +92,21 @@ export function getLocalMainWindowRegistrationEpoch(): number {
   return localMainRegistrationEpoch;
 }
 
+// Seal owner batches against the old recipient set before changing it.
+let flushLocalAgentEvents: (() => void) | undefined;
+
+export function onLocalAgentMembershipChange(flush: () => void) {
+  flushLocalAgentEvents = flush;
+  return () => {
+    if (flushLocalAgentEvents === flush) flushLocalAgentEvents = undefined;
+  };
+}
+
+function receivesLocalAgentEvents(contents: WebContents) {
+  const entry = entries.get(contents);
+  return !!entry && !entry.federationTarget && entry.channels.has(AGENT_EVENT_CHANNEL);
+}
+
 export function registerWindowChannels(
   window: BrowserWindow,
   kind: WindowKind,
@@ -101,6 +117,9 @@ export function registerWindowChannels(
   const effectiveChannels = federationTarget
     ? channels.filter((channel) => !isLocalOnlyMainWindowEventChannel(channel))
     : channels;
+  if (receivesLocalAgentEvents(webContents) !== (!federationTarget && effectiveChannels.includes(AGENT_EVENT_CHANNEL))) {
+    flushLocalAgentEvents?.();
+  }
   flushRendererAgentEvents(webContents);
   entries.set(webContents, {
     kind,
@@ -143,7 +162,10 @@ export function registerWindowChannels(
       recordFocus();
     }
   }
-  window.on("close", () => flushRendererAgentEvents(webContents));
+  window.on("close", () => {
+    if (receivesLocalAgentEvents(webContents)) flushLocalAgentEvents?.();
+    flushRendererAgentEvents(webContents);
+  });
   window.on("closed", () => {
     forgetRendererAgentEvents(webContents);
     entries.delete(webContents);

@@ -60,6 +60,7 @@ const ORACLE_PAGE: NavigationQueryPage = {
 };
 
 type RuntimeInternals = {
+  directory: { dispose(): void };
   router?: FederationRouter;
   localInstanceId?: string;
   gatewayInstanceId?: string;
@@ -115,6 +116,7 @@ async function createConfiguredRuntime(
   } as unknown as ReturnType<typeof getDesktopSettingsService>);
 
   const runtime = Object.assign(new DesktopFederationRuntime(), {
+    stopping: false,
     localInstanceId,
     gatewayInstanceId: options?.gatewayInstanceId,
     store: () => store,
@@ -141,6 +143,7 @@ async function createConfiguredRuntime(
 
   await expect(runtime.startAfterLeaseAcquired("disabled", {})).rejects.toBe(stop);
   onTestFinished(async () => {
+    runtime.directory.dispose();
     await runtime.filePushReceiver?.dispose();
   });
   return runtime;
@@ -321,6 +324,7 @@ describe("Dual-mode cascading relay oracle", () => {
       peerId: M4_ID,
       capabilities: m5UpstreamClient.capabilities,
       peerDirectoryPaging: m5UpstreamClient.peerDirectoryPaging,
+      peerDirectoryDelta: m5UpstreamClient.peerDirectoryDelta,
       navigationQueryProtocol: m5UpstreamClient.navigationQueryProtocol,
       resourceCheckoutProtocol: m5UpstreamClient.resourceCheckoutProtocol,
       sendEnvelope: (envelope, callbacks) =>
@@ -359,6 +363,7 @@ describe("Dual-mode cascading relay oracle", () => {
       peerId: M4_ID,
       capabilities: siblingClient.capabilities,
       peerDirectoryPaging: siblingClient.peerDirectoryPaging,
+      peerDirectoryDelta: siblingClient.peerDirectoryDelta,
       navigationQueryProtocol: siblingClient.navigationQueryProtocol,
       resourceCheckoutProtocol: siblingClient.resourceCheckoutProtocol,
       sendEnvelope: (envelope, callbacks) =>
@@ -398,6 +403,7 @@ describe("Dual-mode cascading relay oracle", () => {
       peerId: M5_ID,
       capabilities: outpostClient.capabilities,
       peerDirectoryPaging: outpostClient.peerDirectoryPaging,
+      peerDirectoryDelta: outpostClient.peerDirectoryDelta,
       navigationQueryProtocol: outpostClient.navigationQueryProtocol,
       resourceCheckoutProtocol: outpostClient.resourceCheckoutProtocol,
       sendEnvelope: (envelope, callbacks) =>
@@ -1054,6 +1060,7 @@ describe("Dual-mode cascading relay oracle", () => {
       }]),
       HUB_C_ID,
     );
+    await vi.waitFor(() => expect(siblingSent.some(env => env.kind === "notification" && env.method === "federation.peerDirectoryPage")).toBe(true));
     siblingSent.length = 0;
     // Strip gateway_relay from Hub C and deliver another frame; eviction must broadcast to SIBLING.
     m4.router!.getConnection(HUB_C_ID)!.capabilities = ["thread_navigation"];
@@ -1069,10 +1076,10 @@ describe("Dual-mode cascading relay oracle", () => {
       HUB_C_ID,
     );
     expect(m4.visiblePeers().some((peer) => peer.id === OUTPOST_ID && peer.status === "connected")).toBe(false);
-    expect(
+    await vi.waitFor(() => expect(
       siblingSent.some(
         (env) => env.kind === "notification" && env.method === "federation.peerDirectoryPage",
       ),
-    ).toBe(true);
+    ).toBe(true));
   });
 });

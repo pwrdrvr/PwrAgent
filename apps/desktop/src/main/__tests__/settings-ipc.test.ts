@@ -284,6 +284,27 @@ vi.mock("@pwragent/messaging-provider-slack", async (importOriginal) => {
 });
 
 describe("settings ipc", () => {
+  it("persists both directions of explicit Federation recovery and awaits the owner hook", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "protocol-ipc-"));
+    tempRoots.push(root);
+    const configPath = path.join(root, "config.toml");
+    fs.writeFileSync(configPath, '[federation]\nprotocol_mode = "auto"\n');
+    const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const { registerSettingsIpcHandlers } = await import("../shell/ipc/settings");
+    const { SETTINGS_WRITE_CONFIG_CHANNEL } = await import("../../shared/ipc");
+    const modes: string[] = [];
+    registerSettingsIpcHandlers(service, { onConfigPatchWritten: async () => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      modes.push(service.readFederationConfig().protocolMode ?? "legacy");
+    } });
+    const write = (protocolMode: string) => handlers.get(SETTINGS_WRITE_CONFIG_CHANNEL)!({}, { patch: { federation: { protocolMode } } });
+    await write("legacy");
+    expect(modes).toEqual(["legacy"]);
+    expect(fs.readFileSync(configPath, "utf8")).not.toContain("protocol_mode");
+    await write("auto");
+    expect(modes).toEqual(["legacy", "auto"]);
+  });
+
   afterEach(() => {
     for (const db of stateDbs.splice(0)) db.close();
     for (const root of tempRoots.splice(0)) {

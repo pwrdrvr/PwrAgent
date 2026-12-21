@@ -2,25 +2,26 @@ import { createHash } from "node:crypto";
 import { projectBranches } from "@pwragent/owner-core/pwf3-domain-projections";
 import type { WorkspaceGitSummary } from "@pwragent/shared/contracts/pwf3-domain";
 import { encodeCollectionPage } from "@pwragent/federation/pwf3/budget-encoder";
-import { CborSizeError, encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
+import { CborSizeError, encodeCbor, encodePageRow, revision } from "@pwragent/federation/pwf3/cbor";
 import { NavigationBaselineLruCache, baselineByteLimit } from "@pwragent/owner-core/navigation-baseline-lru-cache";
 import { Pwf3CollectionService, type CollectionSnapshot, type CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
-import { Pwf3CollectionId as Id, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, WireErrorCode, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 
 export const MAX_PWF3_PROJECTION_BYTES = 8 * 1024 * 1024;
 export const MAX_RETAINED_PWF3_PROJECTION_BYTES = 16 * 1024 * 1024;
 const MAX_RETAINED_PWF3_PROJECTIONS = 256;
 
 export type Pwf3CollectionProjection = CollectionSnapshot & { backingBytes: number };
+type RankBacking = { ranks: Float64Array; seq: bigint; backingBytes: number };
 
 // A single byte budget across every authorized viewer and owner observation.
 // The per-viewer keys carry no backing and never share a peer's snapshot.
-const retainedProjections = new Map<symbol, Pwf3CollectionProjection>();
+const retainedProjections = new Map<symbol, Pwf3CollectionProjection | RankBacking>();
 let retainedBytes = 0;
 
 export function retainedPwf3ProjectionBytes() { return retainedBytes; }
 
-export function readRetainedProjection(key: symbol) {
+function readBacking(key: symbol) {
   const projection = retainedProjections.get(key);
   if (projection) {
     retainedProjections.delete(key);
@@ -29,10 +30,25 @@ export function readRetainedProjection(key: symbol) {
   return projection;
 }
 
-export function retainProjection(key: symbol, projection: Pwf3CollectionProjection) {
+export function readRetainedProjection(key: symbol) {
+  const entry = readBacking(key);
+  return entry && !("ranks" in entry) ? entry : undefined;
+}
+
+export function readRetainedRanks(key: symbol) {
+  const entry = readBacking(key);
+  return entry && "ranks" in entry ? entry.ranks : undefined;
+}
+
+export function retainRanks(key: symbol, ranks: Float64Array) {
+  const backingBytes = 64 + ranks.byteLength;
+  if (backingBytes <= MAX_PWF3_PROJECTION_BYTES) retainProjection(key, { ranks, backingBytes, seq: 0n });
+}
+
+export function retainProjection(key: symbol, projection: Pwf3CollectionProjection | RankBacking): boolean {
   if (projection.backingBytes > MAX_PWF3_PROJECTION_BYTES) throw new RangeError("Invalid collection backing size");
   const previous = retainedProjections.get(key);
-  if (previous && previous.seq > projection.seq) return;
+  if (previous && previous.seq > projection.seq) return false;
   if (previous) {
     retainedProjections.delete(key);
     retainedBytes -= previous.backingBytes;
@@ -45,6 +61,7 @@ export function retainProjection(key: symbol, projection: Pwf3CollectionProjecti
   }
   retainedProjections.set(key, projection);
   retainedBytes += projection.backingBytes;
+  return true;
 }
 
 // Page items start at depth 2. Delta inserts are nested one level deeper
@@ -64,10 +81,12 @@ export function createCollectionService() {
     new NavigationBaselineLruCache(baselineByteLimit, 2 * 1024 * 1024));
 }
 
-function projectRow(item: DetCbor) {
+function projectRow(item: DetCbor, cache: boolean) {
   try {
-    const bytes = encodeCbor(item);
-    return { item, revision: revision(bytes), backingBytes: bytes.length + 32 };
+    const bytes = cache ? encodePageRow(item) : encodeCbor(item);
+    // Charge both the projected value and any retained wire copy.
+    return { item, revision: revision(bytes), encoded: cache ? bytes : undefined,
+      backingBytes: bytes.length * (cache ? 2 : 1) + 32 };
   } catch (error) {
     if (!(error instanceof CborSizeError)) throw error;
     // Retain only the unservable slot. The CBOR break byte cannot be a
@@ -77,9 +96,9 @@ function projectRow(item: DetCbor) {
 }
 
 // Build once per owner projection change. Read requests only visit the admitted window.
-export function projectCollection(items: readonly DetCbor[], seq: bigint, anchors?: ReadonlyMap<string, number>,
-  projection?: { scope: DetCbor; metadata: DetCbor }): Pwf3CollectionProjection {
-  const rows = items.map(projectRow);
+export function projectCollection(items: Iterable<DetCbor>, seq: bigint, anchors?: ReadonlyMap<string, number>,
+  projection?: { scope: DetCbor; metadata: DetCbor }, cacheRows: boolean | "queue" = false): Pwf3CollectionProjection {
+  const rows: ReturnType<typeof projectRow>[] = [];
   const digest = createHash("sha256");
   let backingBytes = 64;
   if (projection) {
@@ -89,9 +108,33 @@ export function projectCollection(items: readonly DetCbor[], seq: bigint, anchor
     digest.update(revision(encoded));
     backingBytes += encoded.length;
   }
-  for (const row of rows) {
+  // Stream queue projection into the same encoder that produces page rows.
+  // Drop the optional wire cache before refusing a large, otherwise valid FIFO.
+  let keepBytes = !!cacheRows;
+  function checkBudget() {
+    if (cacheRows !== "queue" || backingBytes <= MAX_PWF3_PROJECTION_BYTES) return;
+    if (keepBytes) {
+      keepBytes = false;
+      for (const row of rows) {
+        if (!row.encoded) continue;
+        backingBytes -= row.encoded.length;
+        row.encoded = undefined;
+      }
+    }
+    if (backingBytes > MAX_PWF3_PROJECTION_BYTES) {
+      throw Object.assign(new Error("Queue exceeds projection budget"), { code: WireErrorCode.ERR_OVERLOADED_BUSY });
+    }
+  }
+  for (const item of items) {
+    const row = projectRow(item, keepBytes);
+    rows.push(row);
     digest.update(row.revision);
     backingBytes += row.backingBytes;
+    checkBudget();
+  }
+  if (cacheRows && anchors) {
+    for (const id of anchors.keys()) backingBytes += Buffer.byteLength(id) + 4;
+    checkBudget();
   }
   return {
     revision: digest.digest(), metadata: projection?.metadata,

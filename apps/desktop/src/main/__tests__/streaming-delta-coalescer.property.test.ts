@@ -122,13 +122,26 @@ it.each(methods)("merges adjacent %s chunks until the first chunk's deadline", (
   const frames: AgentEvent[] = [];
   const subject = new StreamingDeltaCoalescer((event) => frames.push(event), time.schedule);
   subject.push(delta(method, "one"));
-  time.advance(54);
+  time.advance(method === "item/agentMessage/delta" ? 49 : 54);
   subject.push(delta(method, "two"));
   expect(frames).toHaveLength(0);
   expect(time.timers.size).toBe(1);
   time.advance(1);
   expect(frames.map((e) => e.notification.params)).toEqual([expect.objectContaining({ delta: "onetwo" })]);
   expect(time.timers.size).toBe(0);
+});
+
+it("batches equal directory scopes without crossing a scope change", () => {
+  const frames: AgentEvent[] = [];
+  const time = clock();
+  const subject = new StreamingDeltaCoalescer(event => frames.push(event), time.schedule);
+  for (const key of ["a", "a", "b"]) {
+    subject.push({ ...delta(methods[0], key), navigationDirectoryScope: { version: 1, directoryKeys: [key] } });
+  }
+  time.advance(50);
+  expect(frames).toEqual(["a", "b"].map(key => ({
+    ...delta(methods[0], key === "a" ? "aa" : "b"), navigationDirectoryScope: { version: 1, directoryKeys: [key] },
+  })));
 });
 
 it("keeps phase, output stream and request metadata and adds byte counts only for compatible chunks", () => {
@@ -213,4 +226,19 @@ it("keeps other owners' bursts pending across visible and filtered owner-wide ba
         .toEqual([{ ...delta(methods[0], "x".repeat(visibility.length)), federationTarget: owner }]);
     }
   }));
+});
+
+it("bounds one oversized assistant delta at UTF-8 scalar boundaries", () => {
+  const time = clock();
+  const frames: string[] = [];
+  const stream = new StreamingDeltaCoalescer(event => {
+    if (event.notification.method === "item/agentMessage/delta" && typeof event.notification.params.delta === "string") {
+      frames.push(event.notification.params.delta);
+    }
+  }, time.schedule);
+  const text = "a".repeat(32767) + "😀".repeat(16384);
+  stream.push(delta(methods[0], text));
+  stream.flush();
+  expect(frames.map(part => Buffer.byteLength(part))).toEqual([32767, 32768, 32768]);
+  expect(frames.join("") === text).toBe(true);
 });

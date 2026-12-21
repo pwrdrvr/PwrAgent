@@ -696,7 +696,9 @@ export function useViewportTooltip(options: {
 
   /**
    * Whether an enterable card holds the operator: the pointer is in it, left
-   * it less than the hover grace ago, or focus is on one of its controls. A
+   * it less than the hover grace ago, or focus is on one of its controls or
+   * in a surface it opened beside itself (`getNestedSurface`, such as its
+   * menu). A
    * held card is no longer about its anchor, so layout under it (a row above
    * gaining a chip, scroll anchoring compensating for it) must not close it
    * while the operator is mid-action.
@@ -706,7 +708,8 @@ export function useViewportTooltip(options: {
     const card = tooltipRef.current;
     return pointerInCardRef.current
       || cardLeaveGraceRef.current !== null
-      || (card !== null && card.contains(document.activeElement));
+      || (card !== null && card.contains(document.activeElement))
+      || interactiveRef.current.getNestedSurface?.()?.contains(document.activeElement) === true;
   }, []);
 
   /** Take the window's one plain-tooltip slot, hiding whoever held it. */

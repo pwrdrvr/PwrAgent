@@ -49,7 +49,18 @@ describe("native and remote owner navigation dispatch", () => {
       expect(read).toHaveBeenLastCalledWith(params, expect.objectContaining({ localConsumerId: identity }));
       const result = await remote(backend, method, params).result;
       expect(result).toMatchObject({ status: "handled", response: { result: response } });
-      expect(read.mock.calls.at(-1)?.[1]).toEqual({ deadlineAt: undefined, requesterInstanceId: "peer" });
+      const options = read.mock.calls.at(-1)?.[1];
+      expect(options).toStrictEqual({
+        deadlineAt: undefined, requesterInstanceId: "peer",
+        ...((method === "backend.getNavigationSelectedDetail" || method === "backend.getNavigationQueueProjection") && { detailContext: {
+          owner: "owner", principal: "peer", route: ["peer"], deadlineAt: undefined,
+          connectionId: expect.any(Number), current: expect.any(Function),
+        } }),
+        ...(method === "backend.getNavigationQueryPage" && { sidebarContext: {
+          owner: "owner", principal: "peer", route: ["peer"], deadlineAt: undefined,
+          connectionId: expect.any(Number), current: expect.any(Function),
+        } }),
+      });
     }));
   });
 

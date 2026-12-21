@@ -1,3 +1,5 @@
+import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
 import { navigationIpcFailure } from "../../shared/navigation-ipc-result";
 import { DescribeRpc, type RelayDescribe } from "./pwf3-describe-rpc";
 import type { DescribeRequest } from "../../shared/pwf3-navigation";
@@ -7,12 +9,11 @@ import { failure } from "@pwragent/federation/pwf3/cbor";
 import { projectCollection } from "../app-server/pwf3-collection-service";
 import { EventStream } from "@pwragent/federation/pwf3-navigation/events";
 import { CollectionRpc, connectOwnerRead, registeredProjection, type CollectionRoute, type RelayRead, type Read } from "@pwragent/federation/pwf3-navigation/rpc";
-import { guardMutation, guardMutations, stampOrigin } from "@pwragent/federation/pwf3-navigation/origin";
-import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { guardMutation, stampOrigin, threadAuthority } from "./pwf3-thread-authority";
 import { peerRow, readDelta, readPeer, type PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
-import { applyPeerDirDelta, type DirectorySnapshot } from "@pwragent/owner-core/pwf3-peer-dir-delta";
+import { acceptsPeerDirDelta, type DirectorySnapshot } from "@pwragent/owner-core/pwf3-peer-dir-delta";
 import { Pwf3PeerRole, Pwf3ProfileId as Profile, Pwf3CollectionId as Id, WireErrorCode, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import type { LiveCollections } from "../app-server/pwf3-live-collections";
 import type { NavigationQueryPool } from "../app-server/navigation-query-pool";
@@ -31,17 +32,35 @@ function directoryProjection(publisher: PeerDirectoryPublisher) {
   return projection;
 }
 
+export interface DirectoryBinding {
+  canServe(): boolean;
+  canReceive(): boolean;
+  install(upserts: readonly PeerDirectoryEntry[], removes?: readonly string[]): void;
+}
+
 export class Pwf3NavigationBridge {
   readonly events: EventStream;
   private readonly descriptions: DescribeRpc;
   private readonly rpc: CollectionRpc;
   private recovering?: Promise<void>;
+  private queuedBytes = 0;
+  private queuedFrames = 0;
+  private generation = 0;
+  private recoveryLifetime = new AbortController();
+  private readonly seeded = new AbortController();
+  private receiving = false;
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private interested = false;
+  private pinned?: ReturnType<typeof projectCollection>;
+  private disposed = false;
   private unsubscribe?: () => void;
   directory?: DirectorySnapshot;
 
   constructor(private readonly session: Session, private readonly pool: Pick<NavigationQueryPool, "readCollection" | "readPwf3">,
     private readonly owner: LiveCollections, nextId: () => number, private readonly publisher?: PeerDirectoryPublisher,
-    private readonly fullThreadAccess?: (sourceInstanceId?: string) => boolean, private readonly connectGrant?: () => number) {
+    private readonly fullThreadAccess?: (sourceInstanceId?: string) => boolean,
+    private readonly binding?: DirectoryBinding,
+    private readonly connectGrant?: () => number) {
     this.descriptions = new DescribeRpc(session, nextId);
     this.rpc = new CollectionRpc(nextId, connectGrant);
     this.events = new EventStream(session, async (request, signal) => {
@@ -52,14 +71,41 @@ export class Pwf3NavigationBridge {
       });
     });
     if (publisher) {
-      this.unsubscribe = publisher.subscribe(payload => session.sendPeerDirDelta(payload));
+      this.unsubscribe = publisher.subscribe(payload => {
+        if (!this.binding || (this.interested && this.binding.canServe())) session.sendPeerDirDelta(payload);
+      });
     }
+  }
+
+  get hasInterest() {
+    return !this.binding || this.interested;
+  }
+
+  directoryReady() {
+    this.seeded.abort();
   }
 
   private async sources(request: CollectionRead, signal: AbortSignal) {
     const publisher = this.publisher;
     if (publisher && request.collection_id === Id.PEER_DIRECTORY) {
-      const snapshot = directoryProjection(publisher);
+      // A read racing the first 100 ms flush must capture the seeded
+      // projection. It cannot force a new publication or subscribe twice.
+      if (this.binding && !this.seeded.signal.aborted) {
+        const ready = AbortSignal.any([this.seeded.signal, signal, this.session.signal]);
+        if (!ready.aborted) await new Promise<void>(resolve => {
+          ready.addEventListener("abort", () => resolve(), { once: true });
+        });
+        signal.throwIfAborted();
+        this.session.signal.throwIfAborted();
+        if (this.disposed || !this.binding.canServe()) throw new Error("Directory interest retired");
+      }
+      // Keep the exact revision across continuation pages while later
+      // control frames are already in flight.
+      const snapshot = request.cursor && this.pinned ? this.pinned : directoryProjection(publisher);
+      if (this.binding) {
+        this.pinned = snapshot;
+        if (!request.cursor && !signal.aborted) this.interested = true;
+      }
       const projection = registeredProjection(request) ? { ...snapshot, epoch: publisher.epoch } : snapshot;
       return { ...this.owner.sources, [Id.PEER_DIRECTORY]: () => projection };
     }
@@ -67,6 +113,12 @@ export class Pwf3NavigationBridge {
   }
 
   dispose() {
+    this.disposed = true;
+    clearTimeout(this.retryTimer);
+    this.recoveryLifetime.abort();
+    this.seeded.abort();
+    this.pinned = undefined;
+    this.directory = undefined;
     this.descriptions.close();
     this.rpc.close(this.session.closeCode);
     this.unsubscribe?.();
@@ -87,11 +139,21 @@ export class Pwf3NavigationBridge {
     guardMutation(this.session, thread, patch, this.originAuthority(sourceInstanceId));
   }
 
-  guardAll(origins: () => Iterable<string | undefined>, patch: object, sourceInstanceId?: string) {
-    guardMutations(this.session, origins, patch, this.originAuthority(sourceInstanceId));
+  authority(actor: string, inheritedOrigin?: string) {
+    return this.threadAccess(actor, inheritedOrigin).threads;
   }
 
-  read(request: CollectionRead, budget: number, signal: AbortSignal, route?: CollectionRoute) {
+  threadAccess(actor: string, inheritedOrigin?: string) {
+    // A matching origin can satisfy the thread fence even without turn control.
+    // Resolve both decisions from the same live hop and viewer permissions.
+    const canControl = this.fullThreadAccess?.(actor) ?? false;
+    const threads = threadAuthority(this.session.peer, this.session.receiveScopes, {
+      actor, inheritedOrigin, fullThreadAccess: canControl,
+    });
+    return { threads, canControl };
+  }
+
+  read(request: CollectionRead, budget: number, signal: AbortSignal, route?: CollectionRoute): ReturnType<CollectionRpc["read"]> {
     // The desktop IPC reader accepts scope bytes. It must never attest a
     // caller chosen by the renderer, even on a fully authorized peer link.
     if (connectOwnerRead(request)) return Promise.resolve(failure(WireErrorCode.ERR_SCOPE_DENIED));
@@ -129,9 +191,14 @@ export class Pwf3NavigationBridge {
   async serveDescription(peer: string | undefined, request: DescribeRequest, signal: AbortSignal, owner = this.owner) {
     if (!peer) return failure(WireErrorCode.ERR_SCOPE_DENIED);
     try {
+      if (request.selection) owner.authorizeRead("thread.describe");
+      const scope = request.selection && owner.selectionScope();
       const value = await this.pool.readPwf3(peer,
         { collection_id: Id.THREAD_LIST, scope_params: encodeValue(describe, request) }, signal,
-        ({ signal: admitted }) => owner.describe(request, admitted));
+        ({ signal: admitted }) => owner.describe(request, admitted),
+        scope && { ...scope, thread: request.thread, stackLayers: request.selection?.collection?.name === "stackLayers" });
+      signal.throwIfAborted();
+      if (scope?.git && !owner.selectionScope().git) return failure(WireErrorCode.ERR_SCOPE_DENIED);
       owner.authorizeRead("thread.describe");
       return { ok: true as const, value };
     } catch (error) {
@@ -146,20 +213,33 @@ export class Pwf3NavigationBridge {
       return true;
     }
     if (frame.lane === 1 && frame.frameType === 8) {
-      const delta = readDelta(frame.payload);
-      const apply = async () => {
-        if (signal.aborted) return;
-        if (this.directory?.epoch === delta.epoch && this.directory.seq >= delta.newSeq) return;
-        const result = this.directory && applyPeerDirDelta(this.directory, delta);
-        if (result?.kind === "applied") this.directory = result.snapshot;
-        else await this.resync(delta.epoch, signal);
-      };
-      const work = (this.recovering ?? Promise.resolve()).then(apply);
-      this.recovering = work;
+      if (this.binding && (!this.receiving || !this.binding.canReceive())) return true;
+      if (this.queuedFrames >= 64 || frame.payload.length > 65536 || this.queuedBytes + frame.payload.length > 512 * 1024) {
+        this.session.close(WireErrorCode.ERR_OVERLOADED_BUSY);
+        return true;
+      }
+      const generation = this.generation;
+      this.queuedFrames++;
+      this.queuedBytes += frame.payload.length;
       try {
-        await work;
+        await this.enqueue(async () => {
+          if (generation !== this.generation || this.disposed || signal.aborted || this.binding && !this.binding.canReceive()) return;
+          const delta = readDelta(frame.payload);
+          const { baseSeq, newSeq, epoch, upserts, removes } = delta;
+          const prior = this.directory;
+          if (prior?.epoch === epoch && baseSeq < newSeq && newSeq <= prior.seq) return;
+          if (!prior || !acceptsPeerDirDelta(prior, delta)) return this.resync(signal);
+          // This bridge exclusively owns the replica. Validate the whole
+          // edit before touching it, then advance its cursor synchronously.
+          this.binding?.install(upserts, removes);
+          const peers = prior.peers instanceof Map ? prior.peers : new Map(prior.peers);
+          for (const id of removes) peers.delete(id);
+          for (const row of upserts) peers.set(row.peerId, row);
+          this.directory = { epoch, seq: newSeq, peers };
+        });
       } finally {
-        if (this.recovering === work) this.recovering = undefined;
+        this.queuedFrames--;
+        this.queuedBytes -= frame.payload.length;
       }
       return true;
     }
@@ -172,6 +252,18 @@ export class Pwf3NavigationBridge {
     return async (request, abort, page) => {
       if (!peer) throw new Error("Unauthenticated navigation");
       try {
+        // Routed collection reads use the caller-bound owner projection.
+        // Only the immediate neighbor can subscribe to this Control log.
+        const directory = !owner && request.collection_id === Id.PEER_DIRECTORY;
+        if (directory && this.binding && !this.binding.canServe()) {
+          return failure(WireErrorCode.ERR_SCOPE_DENIED);
+        }
+
+        if (request.collection_id === Id.THREAD_QUEUE) {
+          const { result, encodedPage } = await (owner ?? this.owner).readQueue(this.pool, request, abort, peer);
+          if (encodedPage) page(encodedPage);
+          return result;
+        }
         const { result, encodedPage } = await this.pool.readPwf3(peer, request, abort, async ({ signal: admitted }) => {
           const sources = owner ? await owner.forRead(request, admitted) : await this.sources(request, admitted);
           admitted.throwIfAborted();
@@ -181,6 +273,10 @@ export class Pwf3NavigationBridge {
           const result = this.pool.readCollection(request, sources, binding, bytes => { encodedPage = bytes; });
           return { result, encodedPage };
         });
+        if (directory && this.binding) {
+          if (!this.binding.canServe()) return failure(WireErrorCode.ERR_SCOPE_DENIED);
+          if (!result.ok || result.value.kind !== "Page" || !result.value.next_cursor) this.pinned = undefined;
+        }
         (owner ?? this.owner).authorizeRead(request.collection_id);
         if (encodedPage) page(encodedPage);
         return result;
@@ -194,25 +290,106 @@ export class Pwf3NavigationBridge {
     };
   }
 
-  private async resync(epoch: bigint, signal: AbortSignal) {
+  private async enqueue(run: () => Promise<void>) {
+    const work = (this.recovering ?? Promise.resolve()).then(run);
+    this.recovering = work;
+    try {
+      await work;
+    } finally {
+      if (this.recovering === work) this.recovering = undefined;
+    }
+  }
+
+  retireDirectory() {
+    clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+    this.generation++;
+    this.recoveryLifetime.abort();
+    this.recoveryLifetime = new AbortController();
+    this.receiving = false;
     this.directory = undefined;
-    const peers = new Map();
+  }
+
+  startDirectory() {
+    if (this.receiving || this.retryTimer || this.disposed || !this.binding?.canReceive()) return;
+    this.requestDirectory(false);
+  }
+
+  private requestDirectory(probe: boolean) {
+    this.receiving = true;
+    const generation = this.generation;
+    void this.enqueue(() => this.resync(this.session.directorySignal, generation, probe)).catch(() => {
+      if (generation === this.generation && !this.disposed) this.session.close();
+    });
+  }
+
+  private async resync(parent: AbortSignal, generation = this.generation, probe = false) {
+    const signal = AbortSignal.any([parent, this.recoveryLifetime.signal]);
+    const peers = new Map<string, PeerDirectoryEntry>();
     let cursor: Uint8Array | undefined;
     let sequence: bigint | undefined;
+    let epoch: bigint | undefined;
     const deadline = performance.now() + 5000;
-    do {
-      const result = await this.read({ collection_id: Id.PEER_DIRECTORY, scope_params: null, cursor, page_limit: 200 },
+    let retries = 0;
+    for (let index = 0; index < 256;) {
+      if (generation !== this.generation || signal.aborted || this.disposed || this.binding && !this.binding.canReceive()) return;
+      const result = await this.read({ collection_id: Id.PEER_DIRECTORY, scope_params: tuple("visible"), cursor, page_limit: 200 },
         Math.ceil(deadline - performance.now()), signal);
-      if (!result.ok || result.value.kind !== "Page" || signal.aborted) return;
+      if (generation !== this.generation || signal.aborted || this.disposed || this.binding && !this.binding.canReceive()) return;
+      if (!result.ok && result.error.retryable && result.error.code !== WireErrorCode.ERR_SCOPE_DENIED) {
+        // A busy peer should only stall this interest. Retry the same
+        // cursor within the original snapshot deadline, including on gaps.
+        const delay = Math.max(1, result.error.retry_after_ms ?? 100);
+        if (!probe && retries++ < 3 && performance.now() + delay < deadline) {
+          await new Promise<void>(resolve => {
+            const finish = () => {
+              clearTimeout(timer);
+              signal.removeEventListener("abort", finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, delay);
+            signal.addEventListener("abort", finish, { once: true });
+          });
+          continue;
+        }
+      }
+      if (!result.ok && (result.error.code === WireErrorCode.ERR_SCOPE_DENIED || result.error.retryable)) {
+        if (this.directory) this.binding?.install([]);
+        this.retireDirectory();
+        // Invalidate queued deltas from the failed capture. A busy gateway
+        // may never publish another change, so allow one fresh snapshot per
+        // cooldown, without repeating the initial burst of retries.
+        if (result.error.code !== WireErrorCode.ERR_SCOPE_DENIED && this.binding?.canReceive()) {
+          const delay = Math.min(2_147_483_647, Math.max(15_000, result.error.retry_after_ms ?? 0));
+          this.retryTimer = setTimeout(() => {
+            this.retryTimer = undefined;
+            if (!this.disposed && !this.session.directorySignal.aborted && this.binding?.canReceive()) {
+              this.requestDirectory(true);
+            }
+          }, delay);
+        }
+        return;
+      }
+      if (!result.ok || result.value.kind !== "Page") throw new Error("Directory snapshot unavailable");
       const page = result.value;
-      if (sequence !== undefined && sequence !== page.resume_seq) return;
+      if (page.resume_epoch === undefined || sequence !== undefined && (sequence !== page.resume_seq || epoch !== page.resume_epoch)) {
+        throw new Error("Inconsistent directory snapshot");
+      }
       sequence = page.resume_seq;
+      epoch = page.resume_epoch;
       for (const item of page.items) {
         const peer = readPeer(item);
+        if (peers.has(peer.peerId)) throw new Error("Duplicate directory identity");
         peers.set(peer.peerId, peer);
       }
+      index++;
       cursor = page.next_cursor;
-    } while (cursor);
-    this.directory = { epoch, seq: sequence, peers };
+      if (!cursor) {
+        this.binding?.install([...peers.values()]);
+        this.directory = { epoch, seq: sequence, peers };
+        return;
+      }
+    }
+    throw new Error("Directory snapshot exceeds page budget");
   }
 }
