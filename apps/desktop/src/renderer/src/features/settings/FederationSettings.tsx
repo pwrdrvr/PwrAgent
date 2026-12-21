@@ -540,6 +540,9 @@ export function FederationSettings(props: FederationSettingsProps) {
         listenPort: Number.parseInt(listenPort, 10) || 0,
         publicUrl,
         gatewayEndpoints,
+        ...(gatewayEndpoints.length === 0 && federation.gatewayUrl.value.trim().length > 0
+          ? { gatewayUrl: "" }
+          : {}),
         advertisedEndpoints,
         cloudflareMtlsEnabled,
         cloudflareAccessServiceAuthEnabled,

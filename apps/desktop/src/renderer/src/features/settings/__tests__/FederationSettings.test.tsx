@@ -854,6 +854,33 @@ describe("FederationSettings", () => {
     ]);
   });
 
+  it("clears legacy gatewayUrl when clearing gateway endpoints", async () => {
+    const onWriteConfig = vi.fn(async (_patch: DesktopSettingsConfigPatch) => true);
+    render(
+      <FederationSettings
+        desktopApi={federationHealthApi()}
+        onClearSecret={vi.fn(async () => true)}
+        onReplaceSecret={vi.fn(async () => true)}
+        saving={false}
+        snapshot={settingsSnapshot()}
+        onSettingsChanged={vi.fn()}
+        onWriteConfig={onWriteConfig}
+      />,
+    );
+
+    const editor = screen.getByLabelText("Gateway endpoints");
+    fireEvent.change(editor, { target: { value: "" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Save federation settings" }),
+    );
+
+    await waitFor(() => expect(onWriteConfig).toHaveBeenCalled());
+    expect(onWriteConfig.mock.calls[0][0].federation).toMatchObject({
+      gatewayEndpoints: [],
+      gatewayUrl: "",
+    });
+  });
+
   it("saves the instance purpose notes", async () => {
     const onWriteConfig = vi.fn(async (_patch: DesktopSettingsConfigPatch) => true);
     render(

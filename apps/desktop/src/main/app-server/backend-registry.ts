@@ -1728,7 +1728,10 @@ export class DesktopBackendRegistry {
   private readonly routingTools?: RegistryDependencies["routingTools"];
   get turnRouting() { return this.routingTools?.service; }
   private appManagementHandler?: PwrAgentAppManagementHandler;
-  private messagingWorkingUpdatesSettings?: Pick<DesktopSettingsService, "readMessagingSettings" | "setDevelopmentWorkingUpdatesDefault">;
+  private messagingWorkingUpdatesSettings?: Pick<
+    DesktopSettingsService,
+    "readDevelopmentWorkingUpdatesDefault" | "setDevelopmentWorkingUpdatesDefault"
+  >;
   private starMapHandler?: PwrAgentStarMapHandler;
   private threadTodoHandler?: PwrAgentThreadTodoHandler;
   private terminalOutputHandler?: TerminalOutputToolHandler;
@@ -3566,7 +3569,7 @@ export class DesktopBackendRegistry {
     if (!settings) return agentToolFailure({ code: "unsupported_operation", message: "Profile settings are unavailable on this owner." });
     try {
       const result = mode === undefined
-        ? settings.readMessagingSettings().toolUpdateMode
+        ? settings.readDevelopmentWorkingUpdatesDefault()
         : await settings.setDevelopmentWorkingUpdatesDefault(mode);
       return agentToolSuccess({ scope: "local_profile", bindingTargetKind: "thread", ...result });
     } catch {

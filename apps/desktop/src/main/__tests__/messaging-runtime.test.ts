@@ -5261,6 +5261,48 @@ describe("DesktopMessagingRuntime", () => {
     expect(runtime.getPlatformStatuses()[0]).not.toHaveProperty("account");
     expect(runtime.getPlatformCredentialMetadata("telegram")).toBeUndefined();
   });
+
+  it("coalesces a burst of concurrent applyLatestConfig calls into bounded config loads", async () => {
+    await prepareRuntimeStore();
+    let releaseFirstLoad!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirstLoad = resolve;
+    });
+    let loadCalls = 0;
+    const adapter = createAdapter("telegram");
+    const adapterFactory = vi.fn(() => [adapter]);
+    const { DesktopMessagingRuntime: Runtime } = await import(
+      "../messaging/messaging-runtime"
+    );
+    const runtime = trackRuntime(new Runtime({
+      adapterFactory,
+      backendBridge: createBackendBridge(),
+      config: async () => {
+        loadCalls += 1;
+        if (loadCalls === 1) {
+          await firstGate;
+        }
+        return {
+          telegram: {
+            channel: "telegram",
+            botToken: "token-burst",
+            authorizedActorIds: [{ id: "user-1", displayName: "" }],
+          },
+        };
+      },
+    }));
+
+    const pending: Promise<void>[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      pending.push(runtime.applyLatestConfig({ allowStart: true }));
+    }
+    releaseFirstLoad();
+    await Promise.all(pending);
+
+    expect(runtime.isEnabled()).toBe(true);
+    expect(loadCalls).toBeLessThanOrEqual(2);
+    expect(adapterFactory.mock.calls.length).toBeLessThanOrEqual(2);
+  });
 });
 
 async function createSlackRejectedRuntimeHarness(): Promise<{
