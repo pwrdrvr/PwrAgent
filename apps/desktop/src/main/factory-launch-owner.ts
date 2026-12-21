@@ -9,7 +9,7 @@ type Stage = Pick<FactoryLaunchOwner, "advance">;
 
 export function factoryLaunchStages(
   readSetup: FactoryLaunchOwner["readSetup"],
-  review: Stage & Pick<FactoryLaunchOwner, "onTerminal">,
+  review: Stage & Pick<FactoryLaunchOwner, "onTerminal"> & { validate(input: FactoryLaunchInput): Promise<void> },
   verification: Stage,
   publisher: Stage,
 ): FactoryLaunchOwner {
@@ -22,7 +22,19 @@ export function factoryLaunchStages(
         case "review":
           return review.advance(input);
         case "verify":
-          return verification.advance(input);
+          // Verify authorizes before preparation, before every command and
+          // before certifying the result. Re-read the pinned verdict each time.
+          try {
+            return await verification.advance({
+              ...input,
+              async authorize() {
+                await review.validate(input);
+                await input.authorize();
+              },
+            });
+          } catch (error) {
+            return { status: "blocked", reason: error instanceof Error ? error.message : "Cannot confirm managed review." };
+          }
         case "rebase":
         case "open_pr":
           return publisher.advance(input);

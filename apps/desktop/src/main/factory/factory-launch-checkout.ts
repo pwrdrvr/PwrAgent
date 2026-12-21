@@ -1,3 +1,4 @@
+import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { isBranchDrifted } from "@pwragent/shared/contracts/branch-drift";
 import { isNavigationThreadRunning, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadGitWorkingState } from "@pwragent/shared/contracts/normalized-app-server";
@@ -9,7 +10,7 @@ import { readFactoryBranchRevision, verifyFactoryReviewRange } from "./factory-b
 import { localDeliveryGit } from "./factory-local-delivery";
 import type { FactoryOwnershipThreadSummary } from "./factory-local-threads";
 
-type LaunchBase = { branch: string; oid: string };
+export type LaunchBase = { branch: string; oid: string; excludedThreadRefs?: ReadonlySet<string> };
 
 async function probe(git: ThreadGitRunner, cwd: string, base: LaunchBase) {
   const raw = await git(cwd, ["--no-optional-locks", "status", "--porcelain=v2", "-z", "--branch",
@@ -51,7 +52,8 @@ export async function discoverFactoryLaunchThreads(
       if (!directory) continue;
       const projectKey = `directory:${directory.path}`;
       const base = bases.get(projectKey);
-      if (!base) continue;
+      if (!base || (base.excludedThreadRefs?.size
+        && base.excludedThreadRefs.has(buildThreadUrl({ backend: thread.source, threadId: thread.id })))) continue;
       const key = `${projectKey}\0${normalize(cwd)}`;
       let observation = byPath.get(key);
       if (!observation) {

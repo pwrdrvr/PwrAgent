@@ -75,7 +75,7 @@ import {
   FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL,
   FACTORY_SET_REFINERY_HOST_CHANNEL,
 } from "../../../shared/ipc";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getFactoryOwner } from "../../federation/owner-access";
 import { resolveFactoryUiCommand } from "../factory-command-bus";
 import {
   factoryDestinationSettingsRoute,
@@ -351,7 +351,7 @@ export function registerFactoryIpcHandlers(
   ipcMain.handle(FACTORY_READ_STAGE_HISTORY_CHANNEL, (event, reference: unknown) => {
     requireFactoryWindow(event);
     const ref = typeof reference === "string" && reference.length <= 1024 ? parseThreadUrl(reference) : undefined;
-    if (!ref?.backend || ref.profile || (ref.instanceId && ref.instanceId !== getDesktopFederationRuntime().localFederationInstanceId())) {
+    if (!ref?.backend || ref.profile || (ref.instanceId && ref.instanceId !== getFactoryOwner().localFederationInstanceId())) {
       throw new Error("Open stage history on the machine that owns this local thread.");
     }
     if (!owner.readFactoryStageHistory) throw new Error("Stage history requires an active owner profile.");
@@ -364,7 +364,7 @@ export function registerFactoryIpcHandlers(
     let localInstanceId: string | undefined;
     if (ref.instanceId) {
       try {
-        localInstanceId = getDesktopFederationRuntime().localFederationInstanceId();
+        localInstanceId = getFactoryOwner().localFederationInstanceId();
       } catch {
         localInstanceId = undefined;
       }

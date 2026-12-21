@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { createFactoryAutomaticScheduler, type FactoryLaunchInput } from "../factory-automatic-scheduler";
+import { factoryLaunchStages } from "../factory-launch-owner";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 
@@ -473,4 +474,103 @@ it("retains the first approved publication on receipt-only recovery after the br
   expect(item().run?.running).toBeUndefined();
   expect(item().run?.done.at(-1)).toMatchObject({ ...approval, stepId: "open_pr", prNumber: 88, prUrl: "https://example.com/pull/88" });
   expect(ids(events)).toEqual(sequence.slice(0, -1));
+});
+
+it.each(["investigate", "review"])("rejects a %s completion without a provider turn, including after restart", async (id) => {
+  const { ports, events, item, errors } = automaticFixture();
+  const complete = ports.owner.advance;
+  ports.owner.advance = async (input) => {
+    const result = await complete(input);
+    if (input.step.id === id && result.status === "completed") delete result.evidence.turnId;
+    return result;
+  };
+  for (let i = 0; i < 2; i++) {
+    const scheduler = createFactoryAutomaticScheduler(ports);
+    scheduler.request();
+    await scheduler.drain();
+    scheduler.dispose();
+  }
+  expect(errors).toEqual([]);
+  expect(ids(events)).toEqual(sequence.slice(0, sequence.indexOf(id) + 1));
+  expect(item().run?.failed?.stepId).toBe(id);
+});
+
+it.each(["investigate", "review"])("a saved %s placeholder cannot carry later receipts through restart", async (id) => {
+  const { ports, events, item } = automaticFixture("ask");
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  owner.dispose();
+  const prior = item().run!;
+  const stale = structuredClone(prior);
+  stale.done.find((step) => step.stepId === id)!.turnId = "pending:" + prior.threadId;
+  expect(ports.store.compareAndSet(prior, stale)).toBe(true);
+  expect(item().disposition.nextStep).toMatchObject({ stale: true, step: { id } });
+  events.length = 0;
+  const restart = createFactoryAutomaticScheduler(ports);
+  restart.request();
+  await restart.drain();
+  expect(ids(events)).toEqual(sequence.slice(sequence.indexOf(id), -1));
+});
+
+it("rechecks independent review evidence after refresh and before starting local commands", async () => {
+  const { ports, events, errors, item } = automaticFixture();
+  const stages = {
+    ...ports.owner,
+    async validate() { throw new Error("Managed review was dismissed during refresh."); },
+  };
+  ports.owner = factoryLaunchStages(ports.owner.readSetup, stages, stages, stages);
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  expect(errors).toEqual([]);
+  expect(ids(events)).toEqual(["investigate", "review", "rebase"]);
+  expect(item().run?.failed).toMatchObject({ stepId: "verify", reason: expect.stringContaining("dismissed") });
+});
+
+// An interrupted effect owns its claim, not the validity of earlier receipts.
+// Losing a prerequisite must never let a replay jump over the current gate.
+async function replayInterruptedStep(step: string, missing: string, duplicates: number) {
+  const { ports, events, errors, item } = automaticFixture();
+  const complete = ports.owner.advance;
+  ports.owner.advance = async (input) => input.step.id === step ? { status: "running" } : complete(input);
+  const before = createFactoryAutomaticScheduler(ports);
+  before.request();
+  await before.drain();
+  before.dispose();
+  const initial = item().run!;
+  expect(initial.running?.stepId).toBe(step);
+  const damaged = structuredClone(initial);
+  damaged.done = damaged.done.filter((row) => row.stepId !== missing);
+  expect(ports.store.compareAndSet(initial, damaged)).toBe(true);
+  events.length = 0;
+  ports.owner.advance = async (input) => {
+    if (input.reconcileOnly) {
+      await expect(input.authorize()).rejects.toThrow();
+      return { status: "running" };
+    }
+    return complete(input);
+  };
+  const after = createFactoryAutomaticScheduler(ports);
+  for (let i = 0; i < duplicates; i++) after.request();
+  await after.drain();
+  after.dispose();
+  expect(errors).toEqual([]);
+  // The verifier is read-only and can be retired. An uncertain publication
+  // or rewrite must be reconciled before any replacement effects.
+  expect(ids(events)).toEqual(step === "verify" ? sequence.slice(sequence.indexOf(missing)) : []);
+  if (step !== "verify") expect(item().run?.running).toEqual(initial.running);
+}
+
+it("a lost review at restart invalidates an interrupted verifier", () => replayInterruptedStep("verify", "review", 2));
+it("an interrupted publisher cannot resume without successful checks", () => replayInterruptedStep("open_pr", "verify", 2));
+it("an interrupted rebase cannot resume without its review", () => replayInterruptedStep("rebase", "review", 2));
+it("an interrupted review cannot start repairs without investigation", () => replayInterruptedStep("review", "investigate", 1));
+it("a single wake cannot rebase without investigation", () => replayInterruptedStep("rebase", "investigate", 1));
+
+it("preserves the prefix of required evidence through restart and duplicate wakes", async () => {
+  const pair = fc.constantFrom("review", "rebase", "verify", "open_pr").chain((step) =>
+    fc.tuple(fc.constant(step), fc.constantFrom(...sequence.slice(0, sequence.indexOf(step)))));
+  await fc.assert(fc.asyncProperty(pair, fc.integer({ min: 1, max: 32 }),
+    ([step, missing], duplicates) => replayInterruptedStep(step, missing, duplicates)), { numRuns: dstRunCount(5) });
 });

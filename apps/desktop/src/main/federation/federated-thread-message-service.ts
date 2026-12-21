@@ -19,17 +19,17 @@ import type {
 } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
 import { getMainLogger } from "../log";
 import type { RemoteThreadTargetStore } from "../storage/remote-thread-target-store";
-import type { FederationBackendOperations } from "./federation-backend-bridge";
+import type { ThreadToolBackend } from "./owner-access";
 import { isFederationPeerUnavailableError } from "./federation-peer-unavailable-error";
 import { hasFederationErrorCode } from "./federation-rpc";
 import { lookupFederationArchivedThreads } from "./federation-collection-client";
 import {
-  getDesktopFederationRuntime,
-  type DesktopFederationRuntime,
-} from "./federation-runtime";
+  getThreadToolsOwner,
+  type ThreadToolsOwner,
+} from "./owner-access";
 
 type ResolvedRemoteThread = {
-  backend: FederationBackendOperations;
+  backend: ThreadToolBackend;
   peer: {
     target: FederationRemoteTarget;
     label: string;
@@ -49,11 +49,11 @@ type FederatedThreadTargetRequest = {
 
 export function createFederatedThreadMessageHandler(
   options: {
-    runtime?: () => DesktopFederationRuntime;
+    runtime?: () => ThreadToolsOwner;
     targetStore?: RemoteThreadTargetStore;
   } = {},
 ): PwrAgentFederatedThreadMessageHandler {
-  const runtime = options.runtime ?? getDesktopFederationRuntime;
+  const runtime = options.runtime ?? getThreadToolsOwner;
   return async (request) => {
     try {
       const match = await resolveRemoteThread(
@@ -95,11 +95,11 @@ export function createFederatedThreadMessageHandler(
 
 export function createFederatedThreadControlHandler(
   options: {
-    runtime?: () => DesktopFederationRuntime;
+    runtime?: () => ThreadToolsOwner;
     targetStore?: RemoteThreadTargetStore;
   } = {},
 ): PwrAgentFederatedThreadControlHandler {
-  const runtime = options.runtime ?? getDesktopFederationRuntime;
+  const runtime = options.runtime ?? getThreadToolsOwner;
   return async (request) => {
     const match = await resolveRemoteThread(
       runtime(),
@@ -113,7 +113,7 @@ export function createFederatedThreadControlHandler(
 }
 
 async function resolveRemoteThread(
-  activeRuntime: DesktopFederationRuntime,
+  activeRuntime: ThreadToolsOwner,
   request: FederatedThreadTargetRequest,
   targetStore: RemoteThreadTargetStore | undefined,
 ): Promise<ResolvedRemoteThread | undefined> {
@@ -221,7 +221,7 @@ async function resolveRemoteThread(
 }
 
 async function resolveThreadOnPeer(
-  runtime: DesktopFederationRuntime,
+  runtime: ThreadToolsOwner,
   peer: ResolvedRemoteThread["peer"],
   request: FederatedThreadTargetRequest,
 ): Promise<ResolvedRemoteThread | undefined> {
@@ -275,7 +275,7 @@ async function sendToRemoteThread(
     throw new Error("Queued message replacement is unavailable on this instance.");
   }
   await request.beforeDelivery?.();
-  let turn: Awaited<ReturnType<FederationBackendOperations["startTurn"]>>;
+  let turn: Awaited<ReturnType<ThreadToolBackend["startTurn"]>>;
   try {
     turn = request.replaceQueueEntryId
       ? await match.backend.replaceQueuedMessage!({

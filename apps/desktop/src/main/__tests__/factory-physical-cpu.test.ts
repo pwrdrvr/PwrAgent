@@ -156,7 +156,7 @@ it("starts the canonical machine ledger from a consent-only manifest", async () 
     const resourceCheckoutRevision = vi.fn();
     const federation = {
       resourceCheckoutRevision,
-      resourceCheckoutInstanceId: () => worker.instanceId,
+      localFederationInstanceId: () => worker.instanceId,
       resourceCheckoutPeers: () => new Map(),
       setResourceCheckoutHandler() {},
       setFactoryCpuHandler(handler: typeof receive) { receive = handler; },

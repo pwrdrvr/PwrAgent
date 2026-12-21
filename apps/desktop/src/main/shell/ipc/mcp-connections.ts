@@ -143,7 +143,7 @@ import {
   type PwrSuiteInstallerService,
 } from "../../mcp-connections/pwrsuite-installer-service";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getToolsOwner } from "../../federation/owner-access";
 import { federationWindowTargetForWebContents } from "../window";
 import { subscribersForChannel } from "../window-channels";
 
@@ -185,7 +185,7 @@ export function registerMcpConnectionIpcHandlers(
         federationWindowTargetForWebContents(event.sender)
         ?? request.federationTarget;
       if (target && isRemoteFederationTarget(target)) {
-        return await getDesktopFederationRuntime()
+        return await getToolsOwner()
           .remoteBackend(target)
           .listMcpConnections();
       }
@@ -529,7 +529,7 @@ export function registerMcpConnectionIpcHandlers(
         ?? request.federationTarget;
       const { federationTarget: _federationTarget, ...ownerRequest } = request;
       if (target && isRemoteFederationTarget(target)) {
-        return await getDesktopFederationRuntime()
+        return await getToolsOwner()
           .remoteBackend(target)
           .setThreadMcpConnections(ownerRequest);
       }
@@ -548,7 +548,7 @@ export function registerMcpConnectionIpcHandlers(
         ?? request.federationTarget;
       const { federationTarget: _federationTarget, ...ownerRequest } = request;
       if (target && isRemoteFederationTarget(target)) {
-        return await getDesktopFederationRuntime()
+        return await getToolsOwner()
           .remoteBackend(target)
           .readThreadMcpConnections(ownerRequest);
       }
@@ -567,7 +567,7 @@ export function registerMcpConnectionIpcHandlers(
         ?? request.federationTarget;
       const { federationTarget: _federationTarget, ...ownerRequest } = request;
       if (target && isRemoteFederationTarget(target)) {
-        return await getDesktopFederationRuntime()
+        return await getToolsOwner()
           .remoteBackend(target)
           .describeThreadMcpConnections(ownerRequest);
       }
@@ -691,7 +691,7 @@ export function registerMcpConnectionIpcHandlers(
         federationWindowTargetForWebContents(event.sender)
         ?? request.federationTarget;
       if (federationTarget && isRemoteFederationTarget(federationTarget)) {
-        return await getDesktopFederationRuntime()
+        return await getToolsOwner()
           .remoteBackend(federationTarget)
           .readPwrSnapConnectionStatus();
       }

@@ -12,6 +12,7 @@ import {
   advanceFactoryLocalStep,
   collectFactoryLocalItems,
   indexFactoryOwnershipThreads,
+  projectFactoryPeerOwnership,
   projectFactoryRepoThreads,
   openFactoryLocalPullRequest,
   reconcileSettledWorkflowRun,
@@ -649,6 +650,30 @@ it.each([false, true])("keeps short issue numbers in the thread's repository (fe
   expect(read("directory:/work/birch", "github.com/other/birch")[0]?.issueReferences).toEqual([]);
 });
 
+it("projects a shared thread once per repository and permits adoption only in its effective clone", () => {
+  const repo = "github.com/fixture/aster";
+  const other = "github.com/fixture/birch";
+  const dirs = [
+    { id: "a", path: "/work/a", label: "A", repositoryKey: repo, gitBranch: "unrelated" },
+    { id: "b", path: "/work/b", label: "B", repositoryKey: repo, gitBranch: "active" },
+    { id: "c", path: "/work/c", label: "C", repositoryKey: other, gitBranch: "other" },
+  ];
+  const thread = {
+    ...makeThread({ projectKey: "directory:/work/a", linkedDirectories: dirs.map((dir) => ({ ...dir, kind: "local" })) }),
+    factoryTurnCwd: "/work/b",
+  };
+  const hasActiveTurn = vi.fn(() => false);
+  const response = projectFactoryPeerOwnership({
+    repositoryKeys: [repo, other], localIndex: indexFactoryOwnershipThreads([thread]), hasActiveTurn,
+    matched: new Map(dirs.map((dir) => [`directory:${dir.path}`, dir.repositoryKey])),
+  });
+  expect(response.deliveryOwnership).toMatchObject({
+    [repo]: [{ adoptionAllowed: true, branches: ["active"] }],
+    [other]: [{ adoptionAllowed: false, branches: ["other"] }],
+  });
+  expect(hasActiveTurn).toHaveBeenCalledTimes(2);
+});
+
 it("indexes every thread workspace once for a fleet of distinct projects", () => {
   const projects = Array.from({ length: 40 }, (_, index) => `/work/project-${index}`);
   let visits = 0;
@@ -697,7 +722,7 @@ it("replans after a base-only change using the shared owner observation without 
   const { policyKey } = await read();
   ports.readWorkflowRun = () => ({
     workflowId: "pr-late", threadId: thread.id, backend: "codex", updatedAt: NOW, resumedGates: [],
-    done: [{ stepId: "investigate", at: NOW, headOid: HEAD_A, baseOid: BASE_COMMIT, policyKey }],
+    done: [{ stepId: "investigate", turnId: "investigate-turn", at: NOW, headOid: HEAD_A, baseOid: BASE_COMMIT, policyKey }],
   });
   expect((await read()).disposition.nextStep?.step.id).toBe("review");
   ports.readLaunchBase = async () => ({ baseTipCommit: HEAD_B, baseAheadCommitCount: 1, baseBehindCommitCount: 1 });

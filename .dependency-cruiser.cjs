@@ -1,6 +1,32 @@
 module.exports = {
   forbidden: [
     {
+      name: "desktop-federation-construction",
+      severity: "error",
+      comment: "Only the owner composition root and federation adapters construct the runtime. Consumers request owner ports.",
+      from: {
+        path: "^apps/desktop/src/(?!main/(?:federation/|owner-services\\.ts$))",
+        pathNot: "(?:^|/)__tests__/|\\.test\\.[cm]?tsx?$",
+      },
+      to: { path: "^apps/desktop/src/main/federation/federation-runtime\\.ts$" },
+    },
+    {
+      name: "desktop-federation-engine-isolation",
+      severity: "error",
+      comment: "Wire selection belongs to federation adapters. An engine cannot depend on the runtime either.",
+      from: {
+        path: "^apps/desktop/src/(?!main/federation/)",
+        pathNot: "(?:^|/)__tests__/|\\.test\\.[cm]?tsx?$",
+      },
+      to: { path: "^apps/desktop/src/main/federation/(?:pwf3-(?:application|desktop-engine|thread-engine|production-policy)|legacy-thread-engine|federation-coordinator|federation-backend-bridge)\\.ts$" },
+    },
+    {
+      name: "desktop-federation-engines-use-ports",
+      severity: "error",
+      from: { path: "^apps/desktop/src/main/federation/(?:pwf3-.*engine|legacy-thread-engine|federation-coordinator|federation-backend-bridge)\\.ts$" },
+      to: { path: "^apps/desktop/src/main/federation/(?:federation-runtime|owner-access)\\.ts$" },
+    },
+    {
       name: "script-guest-and-wire-are-self-contained",
       severity: "error",
       comment: "Guest code and the wire decoder must not depend on privileged modules.",

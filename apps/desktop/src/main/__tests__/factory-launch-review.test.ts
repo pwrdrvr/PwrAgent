@@ -6,8 +6,10 @@ import { FACTORY_PR_LATE_SKILLS, type FactoryLocalItem, type FactoryWorkflowRun 
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { AppServerThreadReviewEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { idleCodexThreadActivity, transition } from "../app-server/codex-thread-activity";
-import { assertFactoryTurnPin, factoryReservation } from "../app-server/factory-turn-pin";
-import type { FactoryLaunchInput } from "../factory-automatic-scheduler";
+import { assertFactoryTurnPin, FactoryDispatchRefused, factoryReservation } from "../app-server/factory-turn-pin";
+import { automaticFixture } from "./helpers/factory-automatic-fixture";
+import { createSimulatedClock } from "./helpers/dst-kit";
+import { createFactoryAutomaticScheduler, type FactoryLaunchInput } from "../factory-automatic-scheduler";
 import { createFactoryLaunchReview } from "../factory/factory-launch-review";
 import type { LaunchReviewPorts } from "../factory/factory-launch-review-ports";
 
@@ -344,4 +346,64 @@ it("holds a superseded review while a later repair is uncertain even after the c
   owner().onTerminal({ ...identity, turnId: "work-1", status: "failed" });
   expect(await owner().advance(stale)).toMatchObject({ status: "blocked", reason: expect.stringContaining("work-1") });
   expect(ports.reserveSpend).toHaveBeenCalledTimes(2);
+});
+
+it.each(["skills", "spend", "reservation", "uncertain"])("recovers only a provably unstarted investigation after a hold during %s", async (phase) => {
+  const clock = createSimulatedClock(100);
+  const launch = automaticFixture();
+  const { ports, owner, input } = fixture("prompt");
+  launch.setup.automation.models = input.automation.models;
+  launch.ports.now = clock.now;
+  launch.ports.store.compareAndSet(undefined, {
+    ...launch.identity, workflowId: "pr-late", heldUntil: 90, updatedAt: 1, done: [], resumedGates: [],
+  });
+  const budget = vi.fn(async () => {});
+  if (phase === "skills") vi.spyOn(ports, "listSkills").mockImplementationOnce(async () => {
+    clock.jump(-20);
+    return FACTORY_PR_LATE_SKILLS.map((name) => ({ name }));
+  });
+  if (phase === "spend") vi.mocked(ports.reserveSpend).mockImplementationOnce(async () => {
+    clock.jump(-20);
+    return budget;
+  });
+  if (phase === "reservation") vi.mocked(ports.startTurn).mockImplementationOnce(async (request) => {
+    clock.jump(-20);
+    try {
+      await request.authorizeReserved!({
+        kind: "turn", turnId: "pending:" + request.threadId, ownsReservation: () => true,
+      });
+    } catch (error) {
+      throw new FactoryDispatchRefused(error);
+    }
+    throw new Error("Held reservation reached the provider");
+  });
+  if (phase === "uncertain") vi.mocked(ports.startTurn).mockImplementationOnce(async () => {
+    clock.jump(-20);
+    throw new Error("Lost provider response");
+  });
+  async function wake() {
+    launch.ports.owner = { ...launch.ports.owner, ...owner() };
+    const scheduler = createFactoryAutomaticScheduler(launch.ports);
+    scheduler.request();
+    await scheduler.drain();
+    scheduler.dispose();
+  }
+  try {
+    await wake();
+    await wake();
+    expect(ports.startTurn).toHaveBeenCalledTimes(phase === "uncertain" || phase === "reservation" ? 1 : 0);
+    clock.advance(20);
+    await wake();
+    expect(launch.errors).toEqual([]);
+    expect(ports.startTurn).toHaveBeenCalledTimes(phase === "reservation" ? 2 : 1);
+    if (phase === "uncertain") {
+      expect(launch.item().run?.failed?.reason).toContain("Lost provider response");
+    } else {
+      expect(launch.item().run?.failed).toBeUndefined();
+      expect(launch.item().run?.running?.turnId).toBe("work-1");
+    }
+    if (phase === "spend") expect(budget.mock.calls).toEqual([[0]]);
+  } finally {
+    clock.restore();
+  }
 });

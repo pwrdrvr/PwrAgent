@@ -625,7 +625,7 @@ describe("DesktopMessagingRuntime", () => {
     const { getDesktopFederationRuntime } = await import("../federation/federation-runtime");
     expect(await runtime.handlePwrAgentMessagingRequest({ operation: "export_messaging_attachment",
       context: { ...context, causalMessagingSource: { ownerId: "remote-profile", requestId: "remote-request",
-        instanceId: `${getDesktopFederationRuntime().messagingSourceInstanceId()}_remote` } }, args: { attachmentId },
+        instanceId: `${getDesktopFederationRuntime().localFederationInstanceId()}_remote` } }, args: { attachmentId },
     })).toMatchObject({ ok: false, error: { code: "unsupported_operation", message: expect.stringContaining("messaging owner") } });
   });
 
@@ -673,7 +673,7 @@ describe("DesktopMessagingRuntime", () => {
     const { runtime } = await createRuntimeHarness();
     const { getDesktopFederationRuntime } = await import("../federation/federation-runtime");
     const federation = getDesktopFederationRuntime();
-    vi.spyOn(federation, "messagingSourceInstanceId").mockReturnValue("pwr_provider_owner");
+    vi.spyOn(federation, "localFederationInstanceId").mockReturnValue("pwr_provider_owner");
     const bytes = Buffer.from("%PDF-1.7 fixture");
     const consume = vi.spyOn(federation, "consumeMessagingFile").mockResolvedValue(bytes);
     const authorize = vi.spyOn(runtime, "authorizeRetainedTool").mockResolvedValue({ allowed: true });
@@ -693,7 +693,7 @@ describe("DesktopMessagingRuntime", () => {
     expect(await handle({ kind: "request", request, file }, "pwr_outpost")).toMatchObject({ ok: false, error: { code: "forbidden" } });
     expect(consume).toHaveBeenCalledTimes(1);
     consume.mockRestore(); authorize.mockRestore(); dispatch.mockRestore();
-    vi.mocked(federation.messagingSourceInstanceId).mockRestore();
+    vi.mocked(federation.localFederationInstanceId).mockRestore();
   });
 
   it("reports history only for implemented native conversation scopes", async () => {

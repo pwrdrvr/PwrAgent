@@ -1,8 +1,8 @@
 import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
 import type { MarkProjectReadResult, MarkProjectReadToolArgs } from "@pwragent/shared/contracts/thread-tools";
-import type { FederationBackendOperations } from "../federation/federation-backend-bridge";
+import type { BackendPort } from "../federation/owner-access";
 
-type ProjectReadBackend = Pick<FederationBackendOperations, "markNavigationDirectorySeen">;
+type ProjectReadBackend = BackendPort<"markNavigationDirectorySeen">;
 
 /** Use the owner's guarded directory action, including its atomic watermark write. */
 export async function markAgentProjectRead(

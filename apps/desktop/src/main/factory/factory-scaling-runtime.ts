@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { factoryWorkItemKey, parseFactoryWorkItem } from "@pwragent/shared/factory-work-item";
-import type { DesktopFederationRuntime } from "../federation/federation-runtime";
+import type { FactoryOwnerPort } from "../federation/owner-access";
 import { createFactoryAdmissionStorage } from "../storage/factory-admission-storage";
 import { isFactoryBranchName, isFactoryIntegrationRef, readFactoryCleanCandidate } from "./factory-branch-evidence";
 import { approvalWorkItem, localFactoryOwner, registeredFactoryProject, sameFactoryOwner } from "./factory-local-authority";
@@ -26,7 +26,7 @@ const request = z.discriminatedUnion("action", [
     previousReceiptId: factoryScalingReceiptId.nullable(), report: factoryScalingReport }),
 ]);
 
-export function createOwnerFactoryScaling(options: { federation: DesktopFederationRuntime; leaseHeld(): boolean }) {
+export function createOwnerFactoryScaling(options: { federation: FactoryOwnerPort; leaseHeld(): boolean }) {
   const admission = createFactoryAdmissionStorage();
   const owner = () => localFactoryOwner(options.federation, () => options.leaseHeld());
   return async (params: unknown) => {

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import fc from "fast-check";
 import { JSDOM } from "jsdom";
 import { afterEach, expect, it, vi } from "vitest";
 import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
@@ -39,7 +40,7 @@ const computerId = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0")
 const ownerId = computerId(1), officeId = computerId(2);
 const phoneKey = "A".repeat(43);
 
-async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard, configureViewer } = {}) {
+async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard, configureViewer, beforeImport, durableVault = false, vaultReply } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
@@ -61,13 +62,15 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
   const changes = new Map();
   let active, downgrade;
   let opens = 0;
-  window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async ({ action, slot, data }) => {
+  const bridge = async ({ action, slot, data }) => {
     if (action === "read" && slot === "hosts") return readHosts(hosts);
     if (action === "read" && pending) return JSON.stringify(pending);
     if (action === "readLocal") return local.get(slot) ?? "";
-    if (action === "writeLocal" || action === "write") await write?.(action, data);
+    if ((action === "writeLocal" || action === "write") && !vaultReply) await write?.(action, data);
     if (action === "writeLocal") local.set(slot, data);
     if (action === "write" && data === "") pending = undefined;
+    // The Keychain receipt survives a reconnect, like the real vault.
+    else if (action === "write" && durableVault) pending = JSON.parse(data);
     if (action === "public") return device;
     if (action === "open") { opened.push(slot); return "ready"; }
     if (action === "read" && failVault) {
@@ -75,8 +78,18 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       throw new Error("Locked during connect");
     }
     return "";
+  };
+  // The native Keychain handler runs synchronously on the main thread, so
+  // with vaultReply every call takes effect in issue order and only its
+  // reply to the page waits.
+  window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async message => {
+    if (!vaultReply) return bridge(message);
+    const result = bridge(message);
+    result.catch(() => {});
+    await vaultReply(message.action);
+    return result;
   }) } } };
-  let append;
+  let live, invalidated;
   openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline, grantReduced) => {
     opens++;
     const addListener = (map, fn) => {
@@ -87,18 +100,27 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
     };
     addListener(failures, offline);
     addListener(changes, invalidate);
+    invalidated = invalidate;
     downgrade = (scopes = 3) => {
       active.scopes = scopes;
       grantReduced(scopes, offline);
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
     active = {
-      followText(_page, apply) { append = apply; },
+      // Like the viewer, a refused change stops the binding and invalidates.
+      followThread(_page, apply) { live = apply; },
+      // The previous binding: one assistant append at a time, anything else
+      // invalidates. Kept so these tests also exercise an older client.
+      followText(_page, apply) {
+        live = change => change.kind === "item" && change.role === "assistant" && apply(change.id, change.text, change.fresh);
+      },
       navigation, offers, checkLiveness: probe, dashboard: !!followDashboard, followDashboard, closeDashboard() {},
       openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
       const exact = method === "collection.read" && args.get(2).get(1) === "exact";
       const target = method === "command.dispatch" ? args.get(6) : method === "thread.history" ? args.get(1) : args;
       calls.push([_host.id, method, target.get(1), target.get(2)]);
+      // Like the viewer, a new selection read retires the previous binding.
+      if (method === "thread.history" && !args.has(3)) live = undefined;
       if (method === "command.dispatch") return reply?.(args.get(3)) ?? tuple(args.get(3), _host.id, args.get(5), "dispatched");
       const cursor = Number(args.get(3) ?? 0);
       if (exact && args.get(2).get(2) === "compact") {
@@ -133,6 +155,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
     return active;
   });
   const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+  beforeImport?.(window);
   await import("../apps/ios/client");
   await tick();
   const main = document.getElementById("main");
@@ -142,13 +165,39 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
   await tick();
   return {
     main, detail, detailStatus, detailTitle, tick, reads, calls, opened, probe,
-    append: (...args) => append(...args),
+    push(...changes) {
+      for (const change of changes) {
+        const apply = live;
+        if (apply?.(change)) continue;
+        live = undefined;
+        invalidated();
+        return false;
+      }
+      return true;
+    },
     downgrade: scopes => downgrade(scopes),
     disconnect: (id, error) => { for (const fn of [...(failures.get(id) ?? [])]) fn(error); },
     invalidate: (id = ownerId) => { for (const fn of [...(changes.get(id) ?? [])]) fn(); },
     opens: () => opens,
+    receipt: () => pending,
   };
 }
+
+// Type the way the operator does, so the composer re-evaluates Send.
+function type(text) {
+  const editor = document.querySelector("footer textarea");
+  editor.value = text;
+  editor.dispatchEvent(new window.Event("input"));
+  return sendBlocked();
+}
+
+// aria-disabled is the presentation of a blocked Send. The button itself
+// stays focusable so VoiceOver can read the reason line.
+const sendBlocked = () => document.getElementById("send").getAttribute("aria-disabled") === "true";
+const readOnly = () => document.querySelector("footer").classList.contains("read-only");
+
+const item = (id, role, text, fresh, origin = "message") => ({ kind: "item", turnId: "live", id, role, origin, text, fresh });
+const answer = (id, text, fresh) => item(id, "assistant", text, fresh);
 
 function pageMore(main) {
   Object.defineProperties(main, {
@@ -433,7 +482,7 @@ it.each(["header", "history"])("honors late %s denial after its sibling times ou
   gate.reject(new ReadError(WireErrorCode.ERR_SCOPE_DENIED));
   await tick();
   expect(detail.querySelector("article")).toBeNull();
-  expect(document.getElementById("send").disabled).toBe(true);
+  expect(sendBlocked()).toBe(true);
   expect(detailStatus.textContent).toContain("No access");
 });
 
@@ -462,14 +511,13 @@ it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_PEER_REVOKED])(
     click("Restore draft");
     await tick();
     expect(writes.at(-1)).toEqual(["write", ""]);
-    expect(document.getElementById("send").disabled).toBe(true);
+    expect(sendBlocked()).toBe(true);
     denied = false;
     document.getElementById("back").click();
     await tick();
     main.querySelectorAll(".thread")[0].click();
     await tick();
-    expect(document.getElementById("send").disabled).toBe(false);
-    expect(calls.some(([, method]) => method.startsWith("command."))).toBe(false);
+    expect(type("Next reply")).toBe(false);
   });
 
 it("clears a revoked transcript without a reconnect or a stale reply", async () => {
@@ -482,7 +530,7 @@ it("clears a revoked transcript without a reconnect or a stale reply", async () 
   detail.firstElementChild.click();
   await tick(30000);
   expect(detail.querySelector("article")).toBeNull();
-  expect(document.getElementById("send").disabled).toBe(true);
+  expect(sendBlocked()).toBe(true);
   expect(detailStatus.textContent).toContain("removed access");
   expect(opens()).toBe(2);
   expect(calls.some(([, method]) => method === "command.dispatch")).toBe(false);
@@ -787,7 +835,7 @@ it("refreshes an active transcript during a steady stream of invalidations", asy
   const historyReads = reads.filter(([method]) => method === "thread.history");
   expect(historyReads.length).toBeGreaterThan(2);
   expect(historyReads.length).toBeLessThanOrEqual(6);
-  expect(document.getElementById("send").disabled).toBe(false);
+  expect(type("Still sendable")).toBe(false);
 });
 
 it("schedules only one reconnect when reading the pending receipt fails and closes the socket", async () => {
@@ -928,7 +976,7 @@ it("keeps colliding routes distinct and scopes writes and failures to their owne
   rows()[1].click();
   await tick();
   expect(calls.at(-1)).toEqual([officeId, "thread.history", "0", "codex"]);
-  expect(document.querySelector("footer").hidden).toBe(true);
+  expect(readOnly()).toBe(true);
   document.getElementById("back").click();
   await tick();
   disconnect(officeId);
@@ -936,8 +984,7 @@ it("keeps colliding routes distinct and scopes writes and failures to their owne
   expect(document.getElementById("status").textContent).toContain("Office offline");
   rows()[0].click();
   await tick();
-  const editor = document.querySelector("footer textarea");
-  editor.value = "One reply";
+  type("One reply");
   document.getElementById("send").click();
   document.getElementById("send").click();
   await tick();
@@ -1524,9 +1571,11 @@ it("immediately disables reply on a directional grant downgrade even with an old
   editor.value = "Do not dispatch";
   downgrade();
   const send = document.getElementById("send");
-  expect(send.disabled).toBe(true);
+  expect(sendBlocked()).toBe(true);
+  expect(readOnly()).toBe(true);
   await tick(500);
-  expect(document.querySelector("footer").hidden).toBe(true);
+  expect(readOnly()).toBe(true);
+  expect(document.getElementById("read-only").textContent).toContain("Read only");
   send.click();
   expect(calls.every(([, method]) => method !== "command.dispatch")).toBe(true);
 });
@@ -1583,7 +1632,7 @@ it("never offers a previous device's receipt for recovery after re-pairing", asy
   main.querySelector(".thread").click();
   await tick();
   expect(document.getElementById("receipt").textContent).toBe("");
-  expect(document.getElementById("send").disabled).toBe(false);
+  expect(type("Fresh reply")).toBe(false);
   expect(calls.map(([, method]) => method)).toEqual(["collection.read", "collection.read", "thread.history"]);
 });
 
@@ -2149,13 +2198,12 @@ it("refreshes age in place without a network read and stops the clock on backgro
 });
 
 it("appends a live answer without reloading history or replacing its existing nodes", async () => {
-  const { main, detail, tick, reads, append } = await phone();
+  const { main, detail, tick, reads, push } = await phone();
   main.querySelector(".thread").click();
   await tick();
   const previous = detail.querySelector("article");
   const count = reads.length;
-  expect(append("new", "λ", true)).toBe(true);
-  expect(append("new", "😀", false)).toBe(true);
+  expect(push(answer("new", "λ", true), answer("new", "😀", false))).toBe(true);
   await tick(1000);
   expect(detail.querySelector("article")).toBe(previous);
   expect(detail.lastElementChild.textContent).toContain("λ😀");
@@ -3096,4 +3144,872 @@ it("rebinds Attention to-do cards to the new live Viewer after reconnect and pre
   submit.click();
   await tick();
   expect(viewerDispatches.some(d => d.tag === "thread.create" && d.project === "proj:abc" && d.backend === "claude")).toBe(true);
+});
+
+// Live transcript and composer. Send depends only on real blockers; pushed
+// items render in place; a gap costs one coalesced snapshot read.
+
+// jsdom has no layout. Give the transcript a height per article and a
+// clamped scrollTop, so "near the bottom" means what it does on a phone.
+function layout(detail, { rowHeight = 100, viewport = 500 } = {}) {
+  let top = 0, client = viewport;
+  Object.defineProperties(detail, {
+    clientHeight: { configurable: true, get: () => client },
+    scrollHeight: { configurable: true, get: () => Math.max(client, detail.querySelectorAll("article").length * rowHeight) },
+    scrollTop: { configurable: true, get: () => top, set: value => { top = Math.max(0, Math.min(value, detail.scrollHeight - client)); } },
+  });
+  return {
+    scroll(value) {
+      detail.scrollTop = value;
+      detail.dispatchEvent(new window.Event("scroll"));
+    },
+    // The keyboard shrinks the transcript without a scroll event.
+    resize(value, event = true) {
+      client = value;
+      detail.scrollTop = top;
+      if (event) window.dispatchEvent(new window.Event("resize"));
+    },
+  };
+}
+const historyReads = reads => reads.filter(([method]) => method === "thread.history").length;
+const dispatches = calls => calls.filter(([, method]) => method === "command.dispatch").length;
+const pill = () => document.getElementById("latest");
+
+it("keeps Send live while scrolled up through owner activity and dispatches once without moving the transcript", async () => {
+  const { main, detail, tick, calls, reads, invalidate } = await phone({ width: 8 });
+  main.querySelector(".thread").click();
+  await tick();
+  const view = layout(detail);
+  view.scroll(120);
+  expect(type("Reply from the phone")).toBe(false);
+  const before = historyReads(reads);
+  for (let i = 0; i < 5; i++) {
+    invalidate();
+    await tick(50);
+    expect(sendBlocked()).toBe(false);
+    expect(document.getElementById("send").disabled).toBe(false);
+  }
+  await tick(400);
+  expect(historyReads(reads)).toBe(before + 1);
+  expect(detail.scrollTop).toBe(120);
+  expect(document.getElementById("detail-status").textContent).not.toContain("Refresh");
+  const send = document.getElementById("send");
+  expect(send.disabled).toBe(false);
+  expect(send.getAttribute("aria-label")).toBe("Send");
+  send.click();
+  send.click();
+  await tick();
+  expect(dispatches(calls)).toBe(1);
+  expect(document.querySelector("footer textarea").value).toBe("");
+  expect(detail.scrollTop).toBe(120);
+  expect(document.getElementById("receipt").textContent).toBe("Sent");
+  await tick(4000);
+  expect(document.getElementById("receipt").textContent).toBe("");
+});
+
+it("renders pushed user and assistant items in place and settles Markdown at the turn boundary", async () => {
+  const { main, detail, tick, reads, push } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  const before = historyReads(reads);
+  const first = detail.querySelector("article");
+  expect(push(
+    { kind: "turn", turnId: "live", fresh: true },
+    item("u1", "user", "Sent from my Mac", true),
+    answer("a1", "Use **bold", true),
+    answer("a1", "** text", false),
+  )).toBe(true);
+  const streaming = detail.querySelector('[data-key="a1"]');
+  expect(streaming.classList.contains("streaming")).toBe(true);
+  expect(streaming.classList.contains("latest-answer")).toBe(true);
+  expect(detail.querySelector('[data-key="u1"]').textContent).toContain("Sent from my Mac");
+  expect(detail.querySelectorAll(".latest-answer")).toHaveLength(1);
+  expect(push({ kind: "turn", turnId: "live", fresh: false })).toBe(true);
+  const settled = detail.querySelector('[data-key="a1"]');
+  expect(settled.classList.contains("streaming")).toBe(false);
+  expect(settled.querySelector("strong")?.textContent).toBe("bold");
+  await tick(1000);
+  expect(historyReads(reads)).toBe(before);
+  expect(detail.querySelector("article")).toBe(first);
+});
+
+it("recovers a mismatched push with exactly one coalesced snapshot read", async () => {
+  const { main, detail, tick, reads, push, invalidate } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  const before = historyReads(reads);
+  // An item the page already shows cannot be fresh again.
+  expect(push(answer("0", "again", true))).toBe(false);
+  for (let i = 0; i < 4; i++) invalidate();
+  await tick(399);
+  expect(historyReads(reads)).toBe(before);
+  await tick(1);
+  await tick(1000);
+  expect(historyReads(reads)).toBe(before + 1);
+  expect(detail.querySelectorAll("article")).toHaveLength(3);
+});
+
+it("counts arrivals while scrolled away and only scrolls when the pill is tapped", async () => {
+  const { main, detail, tick, reads, push } = await phone({ width: 8 });
+  main.querySelector(".thread").click();
+  await tick();
+  const view = layout(detail);
+  view.scroll(0);
+  push(item("u", "user", "One", true));
+  expect(pill().hidden).toBe(false);
+  expect(pill().textContent).toBe("1 new message");
+  push(answer("a", "Two", true), answer("a", " more", false));
+  expect(pill().textContent).toBe("2 new messages");
+  const count = historyReads(reads);
+  pill().click();
+  expect(detail.scrollTop).toBe(detail.scrollHeight - detail.clientHeight);
+  expect(pill().hidden).toBe(true);
+  view.scroll(0);
+  push(answer("a", " growth", false));
+  expect(pill().textContent).toBe("Latest");
+  view.scroll(detail.scrollHeight);
+  expect(pill().hidden).toBe(true);
+  await tick(1000);
+  expect(historyReads(reads)).toBe(count);
+  // At the bottom a push follows instead of raising the pill.
+  push(answer("a", " tail", false));
+  expect(pill().hidden).toBe(true);
+  expect(detail.scrollTop).toBe(detail.scrollHeight - detail.clientHeight);
+});
+
+it("follows the newest message across a keyboard resize", async () => {
+  const { main, detail, tick, push } = await phone({ width: 8 });
+  main.querySelector(".thread").click();
+  await tick();
+  const view = layout(detail);
+  view.scroll(detail.scrollHeight);
+  view.resize(200);
+  expect(detail.scrollTop).toBe(detail.scrollHeight - 200);
+  push(item("u", "user", "Next", true));
+  expect(detail.scrollTop).toBe(detail.scrollHeight - 200);
+  expect(pill().hidden).toBe(true);
+});
+
+it("grows the composer with its text up to the cap and shrinks after sending", async () => {
+  let viewport = 800;
+  const { main, tick } = await phone({ beforeImport(win) {
+    const visual = Object.defineProperty(new win.EventTarget(), "height", { get: () => viewport });
+    Object.defineProperty(win, "visualViewport", { configurable: true, value: visual });
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  const editor = document.querySelector("footer textarea");
+  Object.defineProperty(editor, "scrollHeight", { configurable: true,
+    get: () => (editor.style.height === "auto" ? 22 * editor.value.split("\n").length + 22 : 0) });
+  const height = () => Number.parseFloat(editor.style.height);
+  expect(editor.getAttribute("rows")).toBe("1");
+  type("one");
+  expect(height()).toBe(44);
+  type("one\ntwo\nthree");
+  expect(height()).toBe(88);
+  expect(editor.style.overflowY).toBe("hidden");
+  type(Array.from({ length: 12 }, (_, i) => "line " + i).join("\n"));
+  expect(height()).toBe(154);
+  expect(editor.style.overflowY).toBe("auto");
+  viewport = 500;
+  window.visualViewport.dispatchEvent(new window.Event("resize"));
+  expect(document.documentElement.style.getPropertyValue("--composer-cap")).toBe("132px");
+  type(editor.value + "\nmore");
+  expect(height()).toBe(132);
+  document.getElementById("send").click();
+  await tick();
+  expect(editor.value).toBe("");
+  expect(height()).toBe(44);
+});
+
+it("shows why Send is blocked and keeps the button focusable", async () => {
+  const { main, tick, calls, disconnect } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  const send = document.getElementById("send");
+  const receipt = document.getElementById("receipt");
+  const editor = document.querySelector("footer textarea");
+  expect(type("")).toBe(true);
+  expect(receipt.textContent).toBe("");
+  send.click();
+  expect(document.activeElement).toBe(editor);
+  expect(type("x".repeat(16385))).toBe(true);
+  expect(receipt.textContent).toBe("Too long to send · 16 KiB max");
+  expect(receipt.className).toBe("fail");
+  send.click();
+  await tick();
+  expect(dispatches(calls)).toBe(0);
+  expect(send.disabled).toBe(false);
+  expect(type("Short again")).toBe(false);
+  expect(receipt.textContent).toBe("");
+  disconnect(ownerId);
+  await tick();
+  expect(document.querySelector("footer").hidden).toBe(false);
+  expect(editor.value).toBe("Short again");
+  expect(sendBlocked()).toBe(true);
+  expect(receipt.textContent).toContain("Offline · reconnecting");
+  send.click();
+  await tick();
+  expect(dispatches(calls)).toBe(0);
+});
+
+// Model: the owner's transcript, the draft and the reader's scroll position.
+// Pushes, rotations, gaps, scrolls, resizes and timers interleave freely.
+const liveCommand = fc.oneof(
+  fc.record({ op: fc.constant("user"), text: fc.constantFrom("Hi", "**Why?**", "λ😀") }),
+  fc.record({ op: fc.constant("answer"), text: fc.constantFrom("Ok", "`x`", "- a") }),
+  fc.record({ op: fc.constant("delta"), text: fc.constantFrom(" more", "**", "😀") }),
+  fc.constant({ op: "turn" }),
+  fc.constant({ op: "rotate" }),
+  fc.constant({ op: "mismatch" }),
+  fc.record({ op: fc.constant("scroll"), at: fc.constantFrom(0, 150, 10000) }),
+  fc.record({ op: fc.constant("resize"), height: fc.constantFrom(200, 500) }),
+  fc.record({ op: fc.constant("tick"), ms: fc.constantFrom(0, 150, 450) }),
+  fc.record({ op: fc.constant("type"), text: fc.constantFrom("", " ", "Reply", "x".repeat(16385)) }),
+  fc.constant({ op: "send" }),
+);
+
+// The shrunk counterexample on the previous client: a refused push left
+// Send disabled until a snapshot read, which a scrolled-up reader never got.
+it("keeps Send live after a refused push and the next streamed delta", async () => {
+  const { main, tick, push } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  expect(type("Reply")).toBe(false);
+  push(answer("0", "dup", true));
+  await tick();
+  push(answer("0", " more", false));
+  await tick();
+  expect(document.getElementById("send").disabled).toBe(false);
+  expect(sendBlocked()).toBe(false);
+});
+
+it("keeps Send equal to its blockers and converges to the owner's snapshot", async () => {
+  const { messageArticle } = await import("../apps/ios/transcript");
+  await fc.assert(fc.asyncProperty(fc.array(liveCommand, { minLength: 4, maxLength: 24 }), async commands => {
+    const owner = [{ id: "0", role: "assistant", text: "Start" }];
+    let next = 0, draft = "", sentCount = 0;
+    // The reader: at the bottom or away, and what arrived while away. A
+    // fresh item refused while the binding is down was never shown, even to
+    // a reader at the bottom. The recovering read may count it as new, so it
+    // widens the permitted count until the end of the run.
+    let stick = true, away = 0, unsure = 0;
+    const shown = () => {
+      const label = pill().textContent;
+      return label === "Latest" ? 0 : Number.parseInt(label, 10);
+    };
+    dom?.window.close();
+    vi.resetModules();
+    const { main, detail, tick, calls, push } = await phone({ width: 1, history(cursor, _limit, rows) {
+      if (cursor) return rows.splice(0);
+      rows.splice(0, rows.length, ...owner.map(row => tuple(row.id, row.role, row.text, "message", 0)));
+    } });
+    main.querySelector(".thread").click();
+    await tick();
+    // Tall rows: three messages already scroll, so the reader can be away.
+    const view = layout(detail, { rowHeight: 300 });
+    const last = () => owner.findLast(row => row.role === "assistant");
+    for (const command of commands) {
+      if (command.op === "user" || command.op === "answer") {
+        if (owner.length >= 10) continue;
+        const row = { id: "n" + ++next, role: command.op === "user" ? "user" : "assistant", text: command.text };
+        owner.push(row);
+        if (!push(item(row.id, row.role, row.text, true))) unsure++;
+        else if (!stick) away++;
+      } else if (command.op === "delta") {
+        const row = last();
+        row.text += command.text;
+        push(item(row.id, "assistant", command.text, false));
+      } else if (command.op === "turn") push({ kind: "turn", turnId: "live", fresh: false });
+      else if (command.op === "rotate") {
+        // An owner rotation: an edit the feed cannot express.
+        owner[0].text += "!";
+        push({ kind: "turn", turnId: "live", fresh: false }, answer(owner[0].id, "?", true));
+      } else if (command.op === "mismatch") push(answer(owner[0].id, "dup", true));
+      else if (command.op === "scroll") {
+        view.scroll(command.at);
+        stick = detail.scrollHeight - detail.scrollTop - detail.clientHeight < 70;
+        if (stick) away = 0;
+      }
+      else if (command.op === "resize") view.resize(command.height);
+      else if (command.op === "tick") await tick(command.ms);
+      else if (command.op === "type") {
+        draft = command.text;
+        type(draft);
+      } else {
+        const sendable = !!draft.trim() && new TextEncoder().encode(draft).length <= 16384;
+        document.getElementById("send").click();
+        await tick();
+        if (sendable) {
+          sentCount++;
+          draft = "";
+        }
+        expect(dispatches(calls)).toBe(sentCount);
+      }
+      await tick();
+      const blocked = !draft.trim() || new TextEncoder().encode(draft).length > 16384;
+      expect(sendBlocked()).toBe(blocked);
+      expect(document.getElementById("send").disabled).toBe(false);
+      // The pill is a scroll affordance for a reader who is away.
+      if (stick) expect({ command, pill: pill().hidden }).toEqual({ command, pill: true });
+      else if (!pill().hidden) expect(shown()).toBeLessThanOrEqual(away + unsure);
+    }
+    // Settle the turn and let any coalesced read finish.
+    push({ kind: "turn", turnId: "live", fresh: false });
+    await tick(1000);
+    if (stick) expect(pill().hidden).toBe(true);
+    else if (!pill().hidden) {
+      expect(shown()).toBeGreaterThanOrEqual(away);
+      expect(shown()).toBeLessThanOrEqual(away + unsure);
+    } else expect(away === 0 || detail.scrollHeight - detail.scrollTop - detail.clientHeight <= 100).toBe(true);
+    const latestIndex = owner.findLastIndex(row => row.role === "assistant");
+    const expected = owner.map((row, index) => {
+      const node = messageArticle(row.role, "message", row.text, index === latestIndex, () => {});
+      node.dataset.key = row.id;
+      return node.outerHTML;
+    });
+    expect([...detail.querySelectorAll("article")].map(node => node.outerHTML)).toEqual(expected);
+  }), { numRuns: 5 });
+});
+
+// Model: the durable receipt, the owner's view of that reply and the link.
+// The oracle comes from the promises, not the client's state: Send is blocked
+// exactly when the draft is empty or too long, a receipt is still in the
+// Keychain, or the link is down; a blocked non-empty draft always shows its
+// reason; a reply is dispatched at most once per tap; and a failed turn's text
+// is never lost, staying in the composer or in the unresolved receipt.
+const receiptCommand = fc.oneof(
+  fc.record({ op: fc.constant("type"), text: fc.constantFrom("", "Reply", "λ😀 two", "x".repeat(16385)) }),
+  fc.record({ op: fc.constant("send"), now: fc.constantFrom("dispatched", "queued", "failed", "lost"), later: fc.constantFrom("dispatched", "queued", "failed", "lost") }),
+  fc.record({ op: fc.constant("owner"), state: fc.constantFrom("dispatched", "queued", "failed") }),
+  fc.constant({ op: "check" }),
+  fc.constant({ op: "rotate" }),
+  fc.constant({ op: "offline" }),
+  fc.record({ op: fc.constant("tick"), ms: fc.constantFrom(0, 450, 1100) }),
+);
+
+async function replayReceipts(commands) {
+  const owner = new Map();
+  let answer = "dispatched";
+  const shape = (id, state) => state === "queued"
+    ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
+    : state === "failed"
+      ? tuple(id, ownerId, undefined, "completed", undefined, undefined, undefined, undefined, undefined, "failed")
+      : tuple(id, ownerId, undefined, state === "lost" ? "accepted" : state);
+  dom?.window.close();
+  vi.resetModules();
+  const fixture = await phone({ durableVault: true, reply(id) {
+    owner.set(id, answer.later);
+    if (answer.now === "lost") throw new Error("Lost reply");
+    return shape(id, answer.now);
+  }, configureViewer(viewer) {
+    const read = viewer.read;
+    viewer.read = async (method, args) => {
+      if (method !== "command.receipt") return read(method, args);
+      const state = owner.get(args.get(3));
+      if (state === undefined || state === "lost") throw new Error("Unknown receipt");
+      return shape(args.get(3), state);
+    };
+  } });
+  const { main, tick, calls, reads, push, disconnect, receipt } = fixture;
+  main.querySelector(".thread").click();
+  await tick();
+  const editor = document.querySelector("footer textarea");
+  const line = document.getElementById("receipt");
+  // The thread's dial ends with its history read; the dashboard reconnects
+  // on its own schedule.
+  let link = 0, down = false, taps = 0;
+  const failed = new Set();
+  for (const command of commands) {
+    if (command.op === "type") {
+      // The operator replaces a restored draft on purpose.
+      if (!receipt()) failed.clear();
+      type(command.text);
+    } else if (command.op === "send") {
+      answer = command;
+      const blocked = sendBlocked();
+      const text = editor.value;
+      // Resending a restored draft is the operator's choice.
+      if (!blocked) failed.clear();
+      document.getElementById("send").click();
+      await tick();
+      if (!blocked) taps++;
+      if (!blocked && command.now === "failed") failed.add(text);
+    } else if (command.op === "owner") {
+      for (const id of owner.keys()) owner.set(id, command.state);
+    } else if (command.op === "check") {
+      [...line.querySelectorAll("button")].find(node => node.textContent === "Check delivery")?.click();
+    } else if (command.op === "rotate") push({ kind: "item", turnId: "live", id: "0", role: "assistant", origin: "message", text: "dup", fresh: true });
+    else if (command.op === "offline") {
+      if (!down) disconnect(ownerId);
+      down = true;
+      link = historyReads(reads);
+    } else await tick(command.ms);
+    await tick();
+    if (down && historyReads(reads) > link) down = false;
+    // The facts: the editor, the Keychain receipt and the link.
+    const text = editor.value;
+    const blocked = !text.trim() || new TextEncoder().encode(text).length > 16384 || !!receipt() || down;
+    expect({ step: command, blocked: sendBlocked() }).toEqual({ step: command, blocked });
+    if (blocked && text.trim()) expect({ step: command, reason: line.textContent }).not.toEqual({ step: command, reason: "" });
+    expect(dispatches(calls)).toBeLessThanOrEqual(taps);
+    for (const lost of failed) {
+      const kept = editor.value === lost || receipt()?.text === lost;
+      expect({ step: command, lost, kept }).toEqual({ step: command, lost, kept: true });
+    }
+  }
+}
+
+it("models receipts, owner outcomes and reconnects against Send's blockers", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(receiptCommand, { minLength: 4, maxLength: 20 }), replayReceipts), { numRuns: 5 });
+});
+
+
+// Per-arrival cost: a streamed delta touches only its own message, whatever
+// the history length. Count article insertions and removals in the
+// transcript, not timings.
+it.each([[3, 50], [30, 50], [3, 200], [30, 200]])("streams %i-row history with %i deltas without re-rendering other rows", async (width, deltas) => {
+  const { main, detail, tick, reads, push } = await phone({ width });
+  main.querySelector(".thread").click();
+  await tick();
+  const before = historyReads(reads);
+  let added = 0, removed = 0;
+  const tally = records => {
+    for (const record of records) {
+      added += [...record.addedNodes].filter(node => node.nodeName === "ARTICLE").length;
+      removed += [...record.removedNodes].filter(node => node.nodeName === "ARTICLE").length;
+    }
+  };
+  const observer = new window.MutationObserver(tally);
+  observer.observe(detail, { childList: true });
+  const count = async () => {
+    await tick();
+    tally(observer.takeRecords());
+    return { added, removed };
+  };
+  push({ kind: "turn", turnId: "live", fresh: true }, answer("a", "Start", true));
+  // The new answer demotes the previous latest answer: one re-render.
+  expect(await count()).toEqual({ added: 2, removed: 1 });
+  for (let i = 0; i < deltas; i++) expect(push(answer("a", " **w" + i + "**", false))).toBe(true);
+  expect(await count()).toEqual({ added: 2, removed: 1 });
+  // Markdown renders once, at the turn boundary.
+  push({ kind: "turn", turnId: "live", fresh: false });
+  expect(await count()).toEqual({ added: 3, removed: 2 });
+  expect(detail.querySelector('[data-key="a"] strong')?.textContent).toBe("w0");
+  expect(historyReads(reads)).toBe(before);
+  observer.disconnect();
+});
+
+// DST: the Keychain write, the local draft save, the dispatch reply and the
+// receipt read are real awaits in the client. Under fc.scheduler each one
+// settles only when the generated sequence releases it, so typing, taps,
+// rotations and link loss land between them. Promises, at every step: a
+// reply is dispatched only once its receipt is durable, once per receipt and
+// never two at a time; the tapped text stays in the composer, the Keychain
+// or with an owner that accepted it; and once quiet, Send equals its blockers.
+const seamCommand = fc.oneof(
+  fc.record({ op: fc.constant("type"), text: fc.constantFrom("", "Reply", "λ😀 two") }),
+  fc.record({ op: fc.constant("send"), now: fc.constantFrom("dispatched", "queued", "failed", "lost"), later: fc.constantFrom("dispatched", "queued", "failed") }),
+  fc.record({ op: fc.constant("owner"), state: fc.constantFrom("dispatched", "queued", "failed") }),
+  fc.constant({ op: "check" }),
+  fc.constant({ op: "rotate" }),
+  fc.constant({ op: "offline" }),
+  fc.constant({ op: "step" }),
+  fc.constant({ op: "step" }),
+  fc.record({ op: fc.constant("tick"), ms: fc.constantFrom(0, 450, 1100) }),
+);
+
+async function replaySeams(commands, scheduler) {
+  const owner = new Map(), sent = new Map();
+  let outcome = { now: "dispatched", later: "dispatched" }, inFlight = 0;
+  const shape = (id, state) => state === "queued"
+    ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
+    : state === "failed"
+      ? tuple(id, ownerId, undefined, "completed", undefined, undefined, undefined, undefined, undefined, "failed")
+      : tuple(id, ownerId, undefined, state === "lost" ? "accepted" : state);
+  dom?.window.close();
+  vi.resetModules();
+  let receipt = () => undefined;
+  const fixture = await phone({ durableVault: true,
+    write: action => scheduler.schedule(Promise.resolve(), action),
+    async reply(id) {
+      // A receipt must be durable before its reply leaves the phone.
+      expect(receipt()?.id).toBe(id);
+      expect(owner.has(id)).toBe(false);
+      expect(inFlight).toBe(0);
+      inFlight++;
+      // The owner answers with now; a lost answer leaves it at later.
+      const { now, later } = outcome;
+      owner.set(id, now === "lost" ? later : now);
+      sent.set(id, receipt().text);
+      try {
+        await scheduler.schedule(Promise.resolve(), "dispatch");
+      } finally { inFlight--; }
+      if (now === "lost") throw new Error("Lost reply");
+      return shape(id, now);
+    },
+    configureViewer(viewer) {
+      const read = viewer.read;
+      viewer.read = async (method, args) => {
+        if (method !== "command.receipt") return read(method, args);
+        await scheduler.schedule(Promise.resolve(), "receipt");
+        const state = owner.get(args.get(3));
+        if (state === undefined) throw new Error("Unknown receipt");
+        return shape(args.get(3), state);
+      };
+    } });
+  receipt = fixture.receipt;
+  const { main, tick, calls, reads, push, disconnect } = fixture;
+  const drain = async () => {
+    for (let round = 0; round < 50; round++) {
+      while (scheduler.count()) {
+        await scheduler.waitOne();
+        await tick();
+      }
+      await tick(1100);
+      if (!scheduler.count()) return;
+    }
+  };
+  main.querySelector(".thread").click();
+  await drain();
+  const editor = document.querySelector("footer textarea");
+  const line = document.getElementById("receipt");
+  let link = 0, down = false, taps = 0;
+  const kept = text => editor.value === text || receipt()?.text === text
+    || [...sent].some(([id, value]) => value === text && ["dispatched", "queued"].includes(owner.get(id)));
+  const tapped = new Set();
+  const check = command => {
+    expect(dispatches(calls)).toBeLessThanOrEqual(taps);
+    for (const text of tapped) expect({ command, text, kept: kept(text) }).toEqual({ command, text, kept: true });
+  };
+  for (const command of commands) {
+    if (command.op === "type") {
+      // The operator replaces a restored draft on purpose.
+      if (!receipt()) tapped.clear();
+      type(command.text);
+    } else if (command.op === "send") {
+      outcome = command;
+      const blocked = sendBlocked(), text = editor.value;
+      document.getElementById("send").click();
+      if (!blocked) {
+        taps++;
+        tapped.clear();
+        tapped.add(text);
+      }
+    } else if (command.op === "owner") {
+      // Only a reply the phone still holds a receipt for can change state.
+      const held = receipt()?.id;
+      if (held && owner.has(held)) owner.set(held, command.state);
+    } else if (command.op === "check") {
+      [...line.querySelectorAll("button")].find(node => node.textContent === "Check delivery")?.click();
+    } else if (command.op === "rotate") push(answer("0", "dup", true));
+    else if (command.op === "offline") {
+      if (!down) disconnect(ownerId);
+      down = true;
+      link = historyReads(reads);
+    } else if (command.op === "step") {
+      if (scheduler.count()) await scheduler.waitOne();
+    } else await tick(command.ms);
+    await tick();
+    if (down && historyReads(reads) > link) down = false;
+    check(command);
+  }
+  await drain();
+  if (down && historyReads(reads) > link) down = false;
+  check("quiet");
+  const text = editor.value;
+  const blocked = !text.trim() || !!receipt() || down;
+  expect({ quiet: true, blocked: sendBlocked() }).toEqual({ quiet: true, blocked });
+  if (blocked && text.trim()) expect(line.textContent).not.toBe("");
+}
+
+it("keeps receipts durable and dispatches once across interleaved Keychain, dispatch and receipt awaits", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(seamCommand, { minLength: 4, maxLength: 20 }), fc.scheduler(), replaySeams), { numRuns: 5 });
+});
+
+// DST across views: the operator taps Back, opens another thread or follows
+// "Resolve reply in" while the Keychain, dispatch and receipt awaits are
+// still out. The Keychain applies calls in order, like the native handler;
+// dispatch and receipt replies land whenever the sequence releases them.
+// Promises: one receipt slot is shared by the owner's threads, so a reply
+// is dispatched once per receipt and never two at a time; tapped text stays
+// in a composer, a saved draft, the Keychain or with an owner that accepted
+// it; and a quiet view's Send equals its blockers, including another
+// thread's unconfirmed reply.
+const viewCommand = fc.oneof(
+  { weight: 2, arbitrary: fc.record({ op: fc.constant("type"), text: fc.constantFrom("", "Reply", "λ😀 two") }) },
+  { weight: 2, arbitrary: fc.record({ op: fc.constant("send"), now: fc.constantFrom("dispatched", "queued", "failed", "lost"), later: fc.constantFrom("dispatched", "queued", "failed") }) },
+  // Typing and tapping Send in one step reaches a held receipt sooner.
+  { weight: 3, arbitrary: fc.record({ op: fc.constant("reply"), text: fc.constantFrom("Reply", "λ😀 two"), now: fc.constantFrom("dispatched", "queued", "failed", "lost"), later: fc.constantFrom("dispatched", "queued", "failed") }) },
+  { weight: 1, arbitrary: fc.record({ op: fc.constant("owner"), state: fc.constantFrom("dispatched", "queued", "failed") }) },
+  { weight: 1, arbitrary: fc.constant({ op: "check" }) },
+  { weight: 1, arbitrary: fc.constant({ op: "back" }) },
+  { weight: 2, arbitrary: fc.record({ op: fc.constant("open"), index: fc.constantFrom(0, 1) }) },
+  { weight: 2, arbitrary: fc.constant({ op: "follow" }) },
+  { weight: 3, arbitrary: fc.constant({ op: "step" }) },
+  // Everything out settles, including what it starts.
+  { weight: 3, arbitrary: fc.constant({ op: "settle" }) },
+  { weight: 1, arbitrary: fc.record({ op: fc.constant("tick"), ms: fc.constantFrom(0, 450, 1100) }) },
+  // The owner narrows or restores this device's grant mid-reply.
+  { weight: 2, arbitrary: fc.record({ op: fc.constant("grant"), scopes: fc.constantFrom(3, 7) }) },
+);
+
+async function replayViews(commands, scheduler) {
+  const owner = new Map(), sent = new Map();
+  let outcome = { now: "dispatched", later: "dispatched" }, inFlight = 0;
+  const shape = (id, state) => state === "queued"
+    ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
+    : state === "failed"
+      ? tuple(id, ownerId, undefined, "completed", undefined, undefined, undefined, undefined, undefined, "failed")
+      : tuple(id, ownerId, undefined, state === "lost" ? "accepted" : state);
+  dom?.window.close();
+  vi.resetModules();
+  let receipt = () => undefined;
+  let keychain = Promise.resolve();
+  const local = new Map();
+  const fixture = await phone({ durableVault: true, local,
+    vaultReply: action => keychain = keychain.then(() => scheduler.schedule(Promise.resolve(), action)),
+    async reply(id) {
+      expect(receipt()?.id).toBe(id);
+      expect(owner.has(id)).toBe(false);
+      expect(inFlight).toBe(0);
+      inFlight++;
+      const { now, later } = outcome;
+      owner.set(id, now === "lost" ? later : now);
+      sent.set(id, receipt().text);
+      try {
+        await scheduler.schedule(Promise.resolve(), "dispatch");
+      } finally { inFlight--; }
+      if (now === "lost") throw new Error("Lost reply");
+      return shape(id, now);
+    },
+    configureViewer(viewer) {
+      const read = viewer.read;
+      viewer.read = async (method, args) => {
+        if (method !== "command.receipt") return read(method, args);
+        await scheduler.schedule(Promise.resolve(), "receipt");
+        const state = owner.get(args.get(3));
+        if (state === undefined) throw new Error("Unknown receipt");
+        return shape(args.get(3), state);
+      };
+    } });
+  receipt = fixture.receipt;
+  const { main, tick, calls, downgrade, opens } = fixture;
+  const drain = async () => {
+    for (let round = 0; round < 50; round++) {
+      while (scheduler.count()) {
+        await scheduler.waitOne();
+        await tick();
+      }
+      await tick(1100);
+      if (!scheduler.count()) return;
+    }
+  };
+  await drain();
+  const editor = document.querySelector("footer textarea");
+  const footer = document.querySelector("footer");
+  const line = document.getElementById("receipt");
+  const backButton = document.getElementById("back");
+  const saved = () => JSON.parse(local.get(ownerId) || "{}").drafts ?? [];
+  // The grant of the viewer the open view uses. A new viewer starts full.
+  let view, taps = 0, grant = 7, granted = 0;
+  const open = index => {
+    main.querySelectorAll(".thread")[index].click();
+    view = index;
+  };
+  open(0);
+  await drain();
+  // Tapped text and the thread it was tapped in.
+  const tapped = new Map();
+  const kept = text => (view !== undefined && editor.value === text) || receipt()?.text === text
+    || saved().some(([, value]) => value === text)
+    || [...sent].some(([id, value]) => value === text && ["dispatched", "queued"].includes(owner.get(id)));
+  const check = command => {
+    expect(dispatches(calls)).toBeLessThanOrEqual(taps);
+    for (const text of tapped.keys()) expect({ command, text, kept: kept(text) }).toEqual({ command, text, kept: true });
+  };
+  for (const command of commands) {
+    const typing = command.op === "type" || command.op === "reply";
+    const sending = command.op === "send" || command.op === "reply";
+    if ((typing || sending) && (view === undefined || footer.hidden)) continue;
+    if (typing || sending) {
+      if (typing) {
+        // The operator replaces this thread's draft on purpose.
+        for (const [text, index] of tapped) if (index === view && receipt()?.text !== text) tapped.delete(text);
+        type(command.text);
+      }
+      if (sending) {
+        outcome = command;
+        const blocked = sendBlocked(), text = editor.value, held = receipt()?.id;
+        document.getElementById("send").click();
+        // The Keychain applies the write at once. An unconfirmed reply's
+        // receipt is never replaced, from any of the owner's threads.
+        if (held) expect({ command, view, receipt: receipt()?.id }).toEqual({ command, view, receipt: held });
+        if (!blocked) {
+          taps++;
+          tapped.set(text, view);
+        }
+      }
+    } else if (command.op === "owner") {
+      const held = receipt()?.id;
+      if (held && owner.has(held)) owner.set(held, command.state);
+    } else if (command.op === "check") {
+      [...line.querySelectorAll("button")].find(node => node.textContent === "Check delivery")?.click();
+    } else if (command.op === "back") {
+      if (!backButton.hidden) {
+        backButton.click();
+        view = undefined;
+      }
+    } else if (command.op === "open") {
+      if (!backButton.hidden) {
+        backButton.click();
+        await tick();
+      }
+      open(command.index);
+    } else if (command.op === "follow") {
+      const link = [...line.querySelectorAll("button")].find(node => node.textContent.startsWith("Resolve reply in "));
+      if (link) {
+        view = Number(link.textContent.slice("Resolve reply in Thread ".length));
+        link.click();
+      }
+    } else if (command.op === "grant") {
+      if (view !== undefined && !footer.hidden) {
+        downgrade(command.scopes);
+        grant = command.scopes;
+        granted = opens();
+      }
+    } else if (command.op === "step") {
+      if (scheduler.count()) await scheduler.waitOne();
+    } else if (command.op === "settle") await drain();
+    else await tick(command.ms);
+    await tick();
+    check(command);
+  }
+  await drain();
+  check("quiet");
+  if (view === undefined) return;
+  if (opens() > granted) grant = 7;
+  const text = editor.value;
+  const blocked = !text.trim() || !!receipt() || grant !== 7;
+  expect({ quiet: true, view, blocked: sendBlocked() }).toEqual({ quiet: true, view, blocked });
+  if (blocked && text.trim() && grant === 7) expect(line.textContent).not.toBe("");
+  // Nothing is in flight once quiet, so no line may still claim progress.
+  expect({ quiet: true, line: line.textContent }).not.toEqual({ quiet: true, line: expect.stringMatching(/…$/) });
+}
+
+it("dispatches once and keeps tapped text when the operator leaves or switches threads mid-reply", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(viewCommand, { minLength: 4, maxLength: 24 }), fc.scheduler(), replayViews), { numRuns: 5 });
+});
+
+// Pinned walks the generator reaches rarely. The first fails if a view
+// ignores another thread's unconfirmed receipt and lets a reply replace it.
+it.each([
+  ["replies elsewhere while another thread's receipt is unconfirmed", [
+    { op: "reply", text: "Reply", now: "dispatched", later: "dispatched" }, { op: "open", index: 1 }, { op: "settle" },
+    { op: "reply", text: "Reply", now: "dispatched", later: "dispatched" }, { op: "type", text: "" },
+    { op: "reply", text: "Reply", now: "dispatched", later: "dispatched" }, { op: "back" },
+  ]],
+  ["loses and regains the grant while a reply is dispatching", [
+    { op: "reply", text: "Reply", now: "dispatched", later: "dispatched" }, { op: "step" }, { op: "step" },
+    { op: "grant", scopes: 3 }, { op: "settle" }, { op: "grant", scopes: 7 }, { op: "settle" },
+  ]],
+])("keeps the receipt promises when the operator %s", async (_, commands) => {
+  await replayViews(commands, fc.sample(fc.scheduler(), 1)[0]);
+});
+
+// The iOS keyboard shrinks the visual viewport, not the window. Both the
+// composer's cap and the reader's bottom pin must follow it.
+function keyboardViewport() {
+  let height = 800;
+  return {
+    beforeImport(win) {
+      const visual = Object.defineProperty(new win.EventTarget(), "height", { get: () => height });
+      Object.defineProperty(win, "visualViewport", { configurable: true, value: visual });
+    },
+    open(next = 500) {
+      height = next;
+      window.visualViewport.dispatchEvent(new window.Event("resize"));
+    },
+  };
+}
+
+it("refits a grown draft to the smaller cap when the keyboard opens", async () => {
+  const keyboard = keyboardViewport();
+  const { main, tick } = await phone({ beforeImport: keyboard.beforeImport });
+  main.querySelector(".thread").click();
+  await tick();
+  const editor = document.querySelector("footer textarea");
+  Object.defineProperty(editor, "scrollHeight", { configurable: true,
+    get: () => (editor.style.height === "auto" ? 22 * editor.value.split("\n").length + 22 : 0) });
+  type(Array.from({ length: 6 }, (_, i) => "line " + i).join("\n"));
+  expect([editor.style.height, editor.style.overflowY]).toEqual(["154px", "hidden"]);
+  keyboard.open();
+  // Clipped at 132px with overflow hidden, the last line would be unreachable.
+  expect([editor.style.height, editor.style.overflowY]).toEqual(["132px", "auto"]);
+});
+
+it("keeps a reader at the newest message when the keyboard shrinks the visual viewport", async () => {
+  const keyboard = keyboardViewport();
+  const { main, detail, tick } = await phone({ width: 8, beforeImport: keyboard.beforeImport });
+  main.querySelector(".thread").click();
+  await tick();
+  const view = layout(detail);
+  view.scroll(detail.scrollHeight);
+  // WebKit fires no window resize for the keyboard.
+  view.resize(200, false);
+  keyboard.open();
+  expect(detail.scrollTop).toBe(detail.scrollHeight - 200);
+});
+
+// The page binds as soon as its history arrives. A slower title read must
+// not leave a window in which a pushed change costs another read.
+it("binds pushed changes before a slow title read finishes", async () => {
+  let release, slow = false;
+  const { main, detail, tick, reads, push } = await phone({ header: () => slow && new Promise(resolve => { release = resolve; }) });
+  main.querySelector(".thread").click();
+  await tick();
+  slow = true;
+  const before = historyReads(reads);
+  document.getElementById("refresh").click();
+  await tick();
+  expect(historyReads(reads)).toBe(before + 1);
+  expect(push(item("u", "user", "While the title loads", true))).toBe(true);
+  release();
+  await tick(1000);
+  expect(historyReads(reads)).toBe(before + 1);
+  expect(detail.querySelector('[data-key="u"]')?.textContent).toContain("While the title loads");
+});
+
+// A blocker's reason covers an informational line only while it applies.
+it("restores a failed turn's notice after a too-long draft is trimmed", async () => {
+  const { main, tick } = await phone({ reply: id =>
+    tuple(id, ownerId, undefined, "completed", undefined, undefined, undefined, undefined, undefined, "failed") });
+  main.querySelector(".thread").click();
+  await tick();
+  const receipt = document.getElementById("receipt");
+  type("Reply");
+  document.getElementById("send").click();
+  await tick();
+  const notice = "Turn failed. Draft restored. Check the thread before resending.";
+  expect(receipt.textContent).toContain(notice);
+  type("Reply" + "x".repeat(16385));
+  expect(receipt.textContent).toBe("Too long to send · 16 KiB max");
+  type("Reply");
+  expect(receipt.textContent).toContain(notice);
+  expect(receipt.className).toBe("fail");
+});
+
+it("lets Sent expire while a too-long reason covers it", async () => {
+  const { main, tick } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  const receipt = document.getElementById("receipt");
+  type("Reply");
+  document.getElementById("send").click();
+  await tick();
+  expect(receipt.textContent).toBe("Sent");
+  type("x".repeat(16385));
+  await tick(4000);
+  type("Short");
+  expect(receipt.textContent).toBe("");
 });

@@ -65,7 +65,7 @@ import {
 } from "../../../shared/ipc";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
 import { FederatedResearchService, type ResearchOperation } from "../../federation/federation-research";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getResearchOwner } from "../../federation/owner-access";
 import { getMainLogger } from "../../log";
 import { isDecisionBatchId } from "../../openai-decisions/decision-batch-files";
 import { readDecisionProvidersReadiness } from "../../openai-decisions/decision-provider-targets";
@@ -130,7 +130,7 @@ export function registerResearchIpcHandlers(): void {
   const service = new FederatedResearchService({
     local: localResearchOperations,
     remote: (target, operation, request) =>
-      getDesktopFederationRuntime().requestResearchOperation(target, operation, request),
+      getResearchOwner().requestResearchOperation(target, operation, request),
   });
 
   for (const operation of Object.keys(ROUTED_MAIN_CHANNELS) as Array<keyof typeof ROUTED_MAIN_CHANNELS>) {

@@ -3,6 +3,7 @@ import type { FederationCapability } from "./contracts/federation";
 import type { AppServerBackendKind, ThreadGitWorkingState } from "./contracts/normalized-app-server";
 import type { FactoryAutopilotMode } from "./factory-autopilot";
 import type { FactoryPostMergeContinuationProjection } from "./factory-continuation";
+import { isPendingTurnId } from "./turn-placeholder";
 import { classifyFactoryChangedFileGroup } from "./factory-proof";
 
 export const FACTORY_WORKFLOW_STEP_KINDS = [
@@ -217,6 +218,12 @@ export interface FactoryWorkflowCompletedStep {
   detail?: string;
   prNumber?: number;
   prUrl?: string;
+}
+
+/** A local reservation is not evidence that a provider accepted a Factory turn. */
+export function hasFactoryTurnReceipt(threadId: string, receipt: FactoryWorkflowCompletedStep): boolean {
+  const id = receipt.turnId?.trim();
+  return Boolean(id && !isPendingTurnId(threadId, id));
 }
 
 export interface FactoryWorkflowRunningStep {
@@ -1106,6 +1113,7 @@ export function deriveLocalPrePrPlan(
       && doneRecord.policyKey === thread.policyKey && doneRecord.headOid === head
       && base && doneRecord.baseOid === base && !duplicate.has(step.id)
       && (!failureApplies || failed.stepId !== step.id)
+      && ((step.kind !== "prompt" && step.kind !== "review") || hasFactoryTurnReceipt(run.threadId, doneRecord))
       && (step.kind !== "review" || (doneRecord.reviewId?.trim() && doneRecord.reviewedHeadOid === head
         && thread.review.status !== "running" && thread.review.open === 0))
       && (step.kind !== "verify" || (doneRecord.reviewedHeadOid === head

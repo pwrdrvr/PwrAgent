@@ -1,6 +1,5 @@
 import { TranscriptWindow } from "./pwf3-transcript-window";
 import { OwnerTranscripts } from "@pwragent/owner-core/owner-transcripts";
-import { FederationCoordinator } from "./federation-coordinator";
 import { Pwf3Engine } from "./pwf3-thread-engine";
 import { createHash, type Hash } from "node:crypto";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
@@ -259,8 +258,22 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           // A full item can establish a missing prefix even while the
           // provider is behind. Never substitute a tool's output for text.
           if (!item || typeof item !== "object" || !("id" in item) || typeof item.id !== "string") return reset();
-          window.complete(item.id, "type" in item && item.type === "agentMessage"
-            && "text" in item && typeof item.text === "string" ? item.text : undefined);
+          const text = "type" in item && item.type === "agentMessage"
+            && "text" in item && typeof item.text === "string" ? item.text : undefined;
+          // A streamed answer that completes as exactly its streamed prefix
+          // plus a remainder stays live: followers apply the remainder at its
+          // byte offset instead of rereading the transcript.
+          const live = active && (turnId ?? active) === active ? active : undefined;
+          const rest = live && text !== undefined ? window.finish(item.id, text) : undefined;
+          if (live && rest) {
+            if (!rest.text) return;
+            streamed?.update(rest.text);
+            for (const segment of historySegments([{ itemId: item.id, offset: rest.offset, content: rest.text, role: "assistant", origin: "message" }])) {
+              log.append({ turnId: live, items: [segment] });
+            }
+            return;
+          }
+          window.complete(item.id, text);
           return log.rotate();
         }
         case "turn/completed": {
@@ -491,7 +504,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     if (viewer !== undefined) publishThread(viewer, t, event);
     else notify(threadKey("thread", t));
   }
-  const unsubscribe = transcripts && FederationCoordinator.subscribeTranscript(transcripts,
+  const unsubscribe = transcripts && transcripts.subscribe(
     Pwf3Engine.transcript((backend, threadId) => interests.has(threadKey("thread", { backend, threadId })),
       event => agent(event)));
   queueEvents?.on("operatorRequestsChanged", queueChanged);

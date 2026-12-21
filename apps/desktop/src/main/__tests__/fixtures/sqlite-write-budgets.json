@@ -1,6 +1,7 @@
 {
   "factory-mixed-pr-revocation": {"commits": 2, "note": "One synchronous commit revokes the claim and queue together. One guarded commit applies the latest PR snapshot.", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},
   "factory-base-only-invalidation": {"commits": 1, "note": "One commit to invalidate the saved assessment. Duplicate base notifications make zero writes.", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},
+  "factory-delivery-loop-reconciled-lease-refresh-failed": {"commits": 1, "note": "Persist the reconciled issue batch once when the final ownership check fails.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "persona-dispatch-reconcile-idle": {"commits": 0, "note": "Reconciling with no active dispatches performs zero writes", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "persona-dispatch-duplicate": {"commits": 0, "note": "Idempotent retry of an existing requestId performs zero writes", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "persona-dispatch-first": {"commits": 16, "note": "Admit, run, delegate Reviewer sub-task, and deliver Chief of Staff task", "observedWalBytes": 160680, "rowsChanged": 18, "statements": 18},

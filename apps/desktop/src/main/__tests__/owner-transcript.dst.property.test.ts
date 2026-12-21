@@ -88,3 +88,108 @@ async function replay(commands: string[], scheduler: fc.Scheduler) {
 it("keeps lagging and reordered provider reads at the committed byte boundary", async () => {
   await fc.assert(fc.asyncProperty(operations, fc.scheduler(), replay), { numRuns: Number(process.env.MBT_RUNS ?? 20) });
 });
+
+// Completions through the real coalescer: each answer streams, then
+// completes with exactly its streamed text or an extension. A completion is
+// an ordering barrier that flushes pending deltas first. No completion may
+// rotate the feed, and every read shows exactly the committed text of each
+// answer at the cursor it reports, whatever the provider page already holds.
+const completions = fc.array(fc.constantFrom("a", "λ", "😀", "tick", "jump", "read", "done", "more"), {
+  minLength: 5, maxLength: 35, size: "max",
+});
+
+async function replayCompletions(commands: string[], scheduler: fc.Scheduler) {
+  const clock = createSimulatedClock();
+  const timers = new Map<() => void, number>();
+  let emit!: (event: AgentEvent) => void;
+  let elapsed = 0;
+  const transcripts = new OwnerTranscripts({
+    onEvent(listener) { emit = listener; return () => {}; },
+  }, (run, delay) => {
+    timers.set(run, elapsed + delay);
+    return () => { timers.delete(run); };
+  });
+  const publisher = createDesktopEventPublisher({
+    owner: "owner", transcripts, authorized: () => true,
+    server: new NativeSubscriptionServer({ localId: "owner", authorize: () => undefined }),
+  });
+  const life = new AbortController();
+  const feed = publisher.thread("viewer", thread, life.signal);
+  const { backend, threadId } = thread;
+  emit({ backend, notification: { method: "turn/started", params: { threadId, turn: { id: "u" } } } });
+  const epoch = feed.cursor().epoch;
+  const items: { id: string; raw: string; committed: string }[] = [];
+  let current: { id: string; raw: string; committed: string } | undefined;
+  let deadline = Infinity, seq = 1n;
+  const flush = () => {
+    if (current && current.committed !== current.raw) {
+      current.committed = current.raw;
+      seq++;
+    }
+    deadline = Infinity;
+  };
+  const issue = () => {
+    const page = items.map(item => ({ itemId: item.id, raw: item.raw }));
+    return scheduler.schedule(Promise.resolve(), "history").then(() => {
+      const result = feed.capture({
+        length: 1, snapshotId: "page", snapshot: { epoch: 0n, seq: 0n }, indexOf: () => 0,
+        at: () => ({ turnId: "u", items: historySegments(page.map(({ itemId, raw }) => ({
+          itemId, role: "assistant" as const, origin: "message" as const, offset: 0, content: raw,
+        }))) }),
+      });
+      const shown = new Map<string, string>();
+      for (const item of result.at(0).items) {
+        if (typeof item.content === "string") shown.set(item.itemId, (shown.get(item.itemId) ?? "") + item.content);
+      }
+      const expected = new Map(items.filter(item => item.committed).map(item => [item.id, item.committed]));
+      expect({ seq: result.snapshot.seq, shown }).toEqual({ seq, shown: expected });
+    });
+  };
+  const pending: Promise<void>[] = [];
+  try {
+    for (const op of commands) {
+      if (op === "read") pending.push(issue());
+      else if (op === "jump") clock.jump(-100);
+      else if (op === "tick") {
+        elapsed += 25;
+        clock.advance(25);
+        if (deadline <= elapsed) flush();
+        for (const [run, due] of timers) if (due <= elapsed) run();
+      } else if (op === "done" || op === "more") {
+        // Nothing streamed has nothing to extend; the next delta starts it.
+        if (!current?.raw) continue;
+        flush();
+        const text = current.raw + (op === "more" ? "!" : "");
+        if (text !== current.raw) {
+          current.raw = current.committed = text;
+          seq++;
+        }
+        emit({ backend, notification: { method: "item/completed", params: {
+          threadId, turnId: "u", item: { type: "agentMessage", id: current.id, text },
+        } } } as unknown as AgentEvent);
+        current = undefined;
+      } else {
+        if (!current) {
+          current = { id: "i" + items.length, raw: "", committed: "" };
+          items.push(current);
+        }
+        current.raw += op;
+        deadline = Math.min(deadline, elapsed + 50);
+        emit({ backend, notification: { method: "item/agentMessage/delta", params: { threadId, turnId: "u", itemId: current.id, delta: op } } });
+      }
+      expect({ op, epoch: feed.cursor().epoch, seq: feed.cursor().seq }).toEqual({ op, epoch, seq });
+      if (scheduler.count() && op === "tick") await scheduler.waitOne();
+    }
+    pending.push(issue());
+    await scheduler.waitAll();
+    await Promise.all(pending);
+  } finally {
+    life.abort();
+    publisher.dispose();
+    clock.restore();
+  }
+}
+
+it("completes coalesced answers without rotating the feed and keeps reads at the committed text", async () => {
+  await fc.assert(fc.asyncProperty(completions, fc.scheduler(), replayCompletions), { numRuns: Number(process.env.MBT_RUNS ?? 10) });
+});

@@ -5,6 +5,8 @@ import path from "node:path";
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { resolveFactoryProjectAutomation } from "@pwragent/shared/factory-workflow";
+import { factoryLaunchStages } from "../factory-launch-owner";
+import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import type { FactoryLaunchInput } from "../factory-automatic-scheduler";
 import { factoryLaunchCommands, type FactoryCheckPorts } from "../factory/factory-launch-checks";
 import { createFactoryLaunchVerify } from "../factory/factory-launch-verify";
@@ -169,4 +171,30 @@ it("propagates cancellation to a running check and never accepts its late succes
   await expect(open().verifyRecovery({ ...input, reviewedHeadOid: input.headOid, signal: controller.signal }))
     .rejects.toThrow(/cancelled/);
   expect(signals).toEqual([controller.signal]);
+});
+
+it.each([0, 1, 3])("dismissal after %i checks prevents further commands and a Verify pass", async (after) => {
+  const { input, checks, open } = await fixture();
+  const { owner } = automaticFixture().ports;
+  let dismissed = false;
+  const ran: string[] = [];
+  checks.inspect = async () => {
+    if (ran.length === after) dismissed = true;
+    return [["test"], ["lint"], ["build"]];
+  };
+  checks.run = async (_cwd, args) => {
+    ran.push(args[0]!);
+    return { exitCode: 0, stdout: "Passed", stderr: "" };
+  };
+  const validated: (string | undefined)[] = [];
+  const stages = factoryLaunchStages(owner.readSetup, {
+    ...owner,
+    async validate(current) {
+      validated.push(current.item.run?.done.find((row) => row.stepId === "review")?.reviewId);
+      if (dismissed) throw new Error("Review dismissed.");
+    },
+  }, open(), owner);
+  expect(await stages.advance(input)).toMatchObject({ status: "blocked" });
+  expect(ran).toEqual(["test", "lint", "build"].slice(0, after));
+  expect(new Set(validated)).toEqual(new Set(["review-1"]));
 });

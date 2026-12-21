@@ -20,7 +20,7 @@ import {
   SCHEDULED_ACTIONS_UPDATE_CHANNEL,
 } from "../../../shared/ipc";
 import { getScheduledThreadActionService } from "../../scheduled-actions/scheduled-thread-action-service";
-import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { getToolsOwner } from "../../federation/owner-access";
 import {
   isFederationPeerUnavailableError,
 } from "../../federation/federation-peer-unavailable-error";
@@ -30,7 +30,7 @@ function remoteBackendFor(request: {
 }) {
   return request.federationTarget
     && isRemoteFederationTarget(request.federationTarget)
-    ? getDesktopFederationRuntime().remoteBackend(request.federationTarget)
+    ? getToolsOwner().remoteBackend(request.federationTarget)
     : undefined;
 }
 
@@ -89,7 +89,7 @@ export function registerScheduledActionIpcHandlers(): void {
     }
     const operation = (async () => {
       try {
-        const response = await getDesktopFederationRuntime()
+        const response = await getToolsOwner()
           .remoteBackend(target)
           .listScheduledThreadActions(localRequest);
         cachedRemoteLists.set(cacheKey, response);
