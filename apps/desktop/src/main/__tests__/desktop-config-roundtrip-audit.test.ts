@@ -186,6 +186,11 @@ const ISOLATED_FIELD_CASES: IsolatedCase[] = [
   // --- imageUploads ---
   { name: "imageUploads.pastedImageMaxPatches=1200", patch: { imageUploads: { pastedImageMaxPatches: 1200 } }, read: (c) => c.imageUploads?.pastedImageMaxPatches, expected: 1200 },
 
+  // --- observability ---
+  { name: "observability.otlpEnabled=true", patch: { observability: { otlpEnabled: true } }, read: (c) => c.observability?.otlpEnabled, expected: true },
+  { name: "observability.otlpEndpoint=loopback", patch: { observability: { otlpEndpoint: "http://127.0.0.1:4318" } }, read: (c) => c.observability?.otlpEndpoint, expected: "http://127.0.0.1:4318" },
+  { name: "observability.otlpIntervalMs=30000", patch: { observability: { otlpIntervalMs: 30_000 } }, read: (c) => c.observability?.otlpIntervalMs, expected: 30_000 },
+
   // --- updates ---
   { name: "updates.channel=prerelease", patch: { updates: { channel: "prerelease" } }, read: (c) => c.updates?.channel, expected: "prerelease" },
   { name: "updates.train=beta", patch: { updates: { train: "beta" } }, read: (c) => c.updates?.train, expected: "beta" },
@@ -422,6 +427,7 @@ const COVERED_PATCH_SECTIONS = {
   apiKeys: true,
   experimental: true,
   imageUploads: true,
+  observability: true,
   updates: true,
   integratedTerminal: true,
   network: true,

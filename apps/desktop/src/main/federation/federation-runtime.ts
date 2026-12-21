@@ -24,6 +24,7 @@ import type {
   GetFederationTelemetryResult,
   GetFederationTelemetryToolArgs,
 } from "@pwragent/shared/contracts/federation-tools";
+import type { TelemetryExportStatusRequest } from "@pwragent/shared/otlp-export";
 import { Pwf3LiveSessions } from "./pwf3-live-sessions";
 import { Pwf3ObservabilityHub, pwf3WireErrorName } from "./pwf3-observability";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
@@ -2365,6 +2366,10 @@ export class DesktopFederationRuntime {
   private readonly liveSessions = new Pwf3LiveSessions();
   private readonly pwf3Observability = new Pwf3ObservabilityHub({
     sessions: this.liveSessions,
+    readOtlpSettings: () => {
+      const saved = getDesktopSettingsService().readObservabilityConfig();
+      return { enabled: saved.otlpEnabled, endpoint: saved.otlpEndpoint, intervalMs: saved.otlpIntervalMs };
+    },
     onWireTransfer: (info) => {
       this.transferLedger.record(info);
     },
@@ -3327,6 +3332,32 @@ export class DesktopFederationRuntime {
       instanceId: this.ensureLocalInstanceId(),
       appVersion: this.localHostInfo?.appVersion,
     });
+  }
+
+  /** Apply a changed Telemetry export setting to the live exporter. */
+  refreshObservabilitySettings(): void {
+    this.pwf3Observability.refreshOtlpSettings();
+  }
+
+  /**
+   * Settings → Telemetry export status. `endAgentSession` hands control back
+   * to the saved setting after the operator changes it; `flushNow` is Send now.
+   */
+  async readTelemetryExportStatus(
+    request: TelemetryExportStatusRequest = {},
+  ): Promise<ConfigureFederationObservabilityResult | undefined> {
+    if (request.endAgentSession) this.pwf3Observability.clearOtlpSessionChoice();
+    // A status view must not create a Federation identity on a profile that
+    // never turned Federation on.
+    const instanceId = this.knownLocalInstanceId();
+    const result = await this.pwf3Observability.configureOtlp(
+      { flushNow: request.flushNow === true },
+      {
+        ...(instanceId ? { instanceId } : {}),
+        appVersion: this.localHostInfo?.appVersion,
+      },
+    );
+    return result.ok ? result.data : undefined;
   }
 
   readOutpostModelProxies(): OutpostModelProxyRuntimeSnapshot {

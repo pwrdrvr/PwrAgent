@@ -2292,6 +2292,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   stopCodexProtocolCapture?: () => Promise<
     CodexProtocolCaptureResult | undefined
   >;
+  /** Live Telemetry export state; `flushNow` is Send now. */
+  readTelemetryExportStatus?: (
+    request?: import("@pwragent/shared/otlp-export").TelemetryExportStatusRequest,
+  ) => Promise<
+    import("@pwragent/shared/contracts/federation-tools").ConfigureFederationObservabilityResult | undefined
+  >;
   onHeapSnapshotCaptured?: (
     callback: (result: CaptureHeapSnapshotResult) => void,
   ) => () => void;

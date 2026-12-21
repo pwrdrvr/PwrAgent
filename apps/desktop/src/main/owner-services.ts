@@ -1924,6 +1924,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       };
     },
   }));
+  // Telemetry export applies on save, and on a hand edit of [observability].
+  ownerSubscriptions.add(getDesktopConfigStore().subscribe(["observability"], () => {
+    getDesktopFederationRuntime().refreshObservabilitySettings();
+  }));
   let researchWasEnabled = researchEnabled();
   ownerSubscriptions.add(getDesktopConfigStore().subscribe(["experimental"], () => {
     const next = researchEnabled();

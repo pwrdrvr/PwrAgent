@@ -28,6 +28,7 @@ import {
 import { HotCpuCaptureRulesField } from "./HotCpuCaptureRulesField";
 import { SettingsCopyValue } from "./SettingsCopyValue";
 import { RenderingDiagnosticsSettings } from "./RenderingDiagnosticsSettings";
+import { TelemetryExportSettings, type ObservabilityPatch } from "./TelemetryExportSettings";
 import { formatProcessIds, sourceBadge } from "./settings-fields";
 
 const HOT_CPU_HEAP_SNAPSHOT_LIMIT_OPTIONS: Array<{
@@ -78,6 +79,7 @@ export function TroubleshootingSettings(props: {
   onHotCpuProfilingCaptureChromiumTraceChange: (value: boolean) => Promise<void>;
   onHotCpuProfilingCaptureHeapSnapshotChange: (value: boolean) => Promise<void>;
   onHotCpuProfilingHeapSnapshotLimitChange: (value: number) => Promise<void>;
+  onObservabilityChange: (patch: ObservabilityPatch) => Promise<boolean>;
 }) {
   const [hotCpuCountdownEndsAt, setHotCpuCountdownEndsAt] = useState<
     number | null
@@ -369,6 +371,13 @@ export function TroubleshootingSettings(props: {
           />
         </div>
       </SettingsSection>
+
+      <TelemetryExportSettings
+        desktopApi={props.desktopApi}
+        saving={props.saving}
+        settings={props.snapshot.observability}
+        onChange={props.onObservabilityChange}
+      />
 
       <RenderingDiagnosticsSettings
         desktopApi={props.desktopApi}
