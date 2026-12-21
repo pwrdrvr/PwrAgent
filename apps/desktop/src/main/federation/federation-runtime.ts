@@ -8976,14 +8976,18 @@ export class DesktopFederationRuntime {
     for (const id of stale) this.routeRevisions.delete(id);
   }
 
-  private peerSupportsHostBuild(peerId: FederationInstanceId): boolean {
+  private peerSupportsHostBuild(
+    peerId: FederationInstanceId,
+    storedPeer?: FederationPeerSummary,
+  ): boolean {
     const advertised = this.remotePeerDirectory.get(peerId);
     const liveSelfCaps = advertised && this.remotePeerSources.get(peerId) === peerId
       ? advertised.capabilities
       : undefined;
+    const connection = this.router?.getConnection(peerId);
     const capabilities = liveSelfCaps
-      ?? this.router?.getConnection(peerId)?.capabilities
-      ?? this.safeGetStoredPeer(peerId)?.capabilities;
+      ?? connection?.capabilities
+      ?? storedPeer?.capabilities;
     return Boolean(capabilities?.includes(HOST_BUILD_IDENTITY_CAPABILITY));
   }
 
@@ -8997,7 +9001,7 @@ export class DesktopFederationRuntime {
       const principal = connection.peerId;
       if (this.isPeerLocallyRevoked(principal)) continue;
       const port = connection.wireVersion === 3 ? this.application?.directoryPort(principal) : undefined;
-      const encoded = this.peerSupportsHostBuild(principal)
+      const encoded = port && this.peerSupportsHostBuild(principal)
         ? encodedWithBuild
         : encodedWithoutBuild;
       yield FederationCoordinator.directory({
@@ -9307,25 +9311,26 @@ export class DesktopFederationRuntime {
         directoryChanged = true;
       }
       const directConnection = this.router?.getConnection(peerId);
-      const previousLiveSelfCaps = previous && previousSources.get(peerId) === peerId
-        ? previous.capabilities
-        : undefined;
-      const previouslySupportedHostBuild = Boolean(
-        (previousLiveSelfCaps
-          ?? directConnection?.capabilities
-          ?? this.safeGetStoredPeer(peerId)?.capabilities)?.includes(HOST_BUILD_IDENTITY_CAPABILITY),
-      );
+      const nextSource = nextSources.get(peerId);
+      const checkHostBuildUpgrade =
+        directConnection?.wireVersion === 3 && nextSource === peerId;
+      const previouslySupportedHostBuild = checkHostBuildUpgrade
+        ? Boolean(
+            ((previous && previousSources.get(peerId) === peerId
+              ? previous.capabilities
+              : undefined)
+              ?? directConnection.capabilities
+              ?? storedById?.get(peerId)?.capabilities)?.includes(HOST_BUILD_IDENTITY_CAPABILITY),
+          )
+        : false;
       this.remotePeerDirectory.set(peerId, peer);
       if (nextRoute) this.remotePeerRoutes.set(peerId, nextRoute);
-      const nextSource = nextSources.get(peerId);
       if (nextSource) this.remotePeerSources.set(peerId, nextSource);
 
-      const nextSupportsHostBuild = this.peerSupportsHostBuild(peerId);
       if (
-        directConnection?.wireVersion === 3
-        && nextSource === peerId
+        checkHostBuildUpgrade
         && !previouslySupportedHostBuild
-        && nextSupportsHostBuild
+        && this.peerSupportsHostBuild(peerId, storedById?.get(peerId))
       ) {
         this.directory.forget(peerId);
         directoryChanged = true;
