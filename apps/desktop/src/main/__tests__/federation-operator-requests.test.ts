@@ -30,6 +30,40 @@ function fixture() {
 }
 
 describe("federated operator queue", () => {
+  it("shares simultaneous window refreshes only before capture and within the same target", async () => {
+    const { service, localList, remote } = fixture();
+    const other = { ...target, instanceId: "other" };
+    const results = await Promise.all([
+      ...Array.from({ length: 4 }, () => service.list()),
+      service.list({}, target), service.list({}, target), service.list({}, other),
+      service.list({ backend: "claude" }),
+    ]);
+    expect(results.map(row => row.questions.map(q => q.federationTarget?.instanceId))).toEqual([
+      ...Array.from({ length: 4 }, () => [undefined, "owner"]),
+      ["owner"], ["owner"], ["other"], [],
+    ]);
+    expect(localList).toHaveBeenCalledTimes(2);
+    expect(remote).toHaveBeenCalledTimes(6);
+  });
+
+  it("starts a fresh read after capture even while a previous response is in flight", async () => {
+    const { service, remote } = fixture();
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    remote.mockImplementationOnce(async () => {
+      started.resolve();
+      await release.promise;
+      return { questions: [], serverRequests: [], seenKeys: [] };
+    });
+    const first = service.list({}, target);
+    await started.promise;
+    const second = service.list({}, target);
+    release.resolve();
+    expect((await first).questions).toEqual([]);
+    expect((await second).questions).toEqual([{ ...local.questions[0], federationTarget: target }]);
+    expect(remote).toHaveBeenCalledTimes(4);
+  });
+
   it("aggregates exact mounted threads once and keeps colliding item identities and seen state separate", async () => {
     const { service, remote } = fixture();
     const response = await service.list();

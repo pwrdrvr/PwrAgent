@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
 import type {
@@ -16,6 +17,8 @@ import type { OperatorQuestionOperation, OperatorQuestionOperationRequest, Opera
 
 /** Queue projections never copy remote requests or seen state into the viewer database. */
 export class FederatedOperatorRequestService {
+  private readonly scheduledLists = new Map<string | undefined, Promise<ListOperatorRequestsResponse>>();
+
   constructor(private readonly options: {
     localList: () => ListOperatorRequestsResponse;
     localMarkSeen: (keys: string[]) => void;
@@ -41,6 +44,21 @@ export class FederatedOperatorRequestService {
   }
 
   async list(request: ListOperatorRequestsRequest = {}, windowTarget?: FederationRemoteTarget): Promise<ListOperatorRequestsResponse> {
+    if (Object.keys(request).length) return this.readList(request, windowTarget);
+    // Windows reacting to the same broadcast can share the next snapshot.
+    // Stop sharing before capture so a change during an RPC gets a fresh read.
+    const key = windowTarget?.instanceId;
+    const scheduled = this.scheduledLists.get(key);
+    if (scheduled) return scheduled;
+    const next = setImmediate().then(() => {
+      this.scheduledLists.delete(key);
+      return this.readList({}, windowTarget);
+    });
+    this.scheduledLists.set(key, next);
+    return next;
+  }
+
+  private async readList(request: ListOperatorRequestsRequest, windowTarget?: FederationRemoteTarget): Promise<ListOperatorRequestsResponse> {
     const { federationTarget, ...filter } = request;
     const target = federationTarget ?? windowTarget;
     if (target) return this.readOwner(target, filter);
