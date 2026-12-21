@@ -2769,7 +2769,6 @@ class DirectClient {
 const BoundClient = DirectClient as new (rpc: FederationRpcEndpoint) => DirectClient & DirectBackendOperations;
 
 export class FederationRemoteBackendClient extends BoundClient implements FederationBackendOperations {
-  private readonly pendingThreadReads = new Map<string, Promise<AppServerReadThreadResponse>>();
   constructor(
     rpc: FederationRpcEndpoint,
     protected readonly transformReadThreadResponse: (
@@ -2781,6 +2780,7 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
     private readonly senderInstanceId?: () => FederationInstanceId,
     private readonly desktop?: () => DesktopDomainClient | undefined,
     private readonly preferred?: EngineResolver,
+    private readonly pendingThreadReads = new Map<string, Promise<AppServerReadThreadResponse>>(),
   ) {
     super(rpc);
   }

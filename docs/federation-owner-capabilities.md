@@ -161,3 +161,35 @@ stand-in with 1/4/16 clients and 1,000/2,000/4,000 operations. At 16 clients
 the five-run medians were 0.365/0.775/1.446 ms before and 0.319/0.641/1.306 ms
 after. The serialized request and options stayed at 78 bytes per operation
 with one effect each. This isolates binding overhead and excludes network I/O.
+
+## Follow-up audit of concurrent transcript reads
+
+The app server resolves a backend per read. On the compatibility path this
+gave each caller its own pending-request map, so the original single-client
+test missed duplicate requests. The runtime now shares the existing bounded
+map across adapters for one RPC endpoint. It retains up to 32 pending keys
+and drops each result after hydration or failure. Replacing the endpoint
+isolates new callers. A grant change on a continuing route clears pending
+entries for that peer so later requests go through admission again.
+
+The local probe crossed 4/8/16 distinct page requests with 4/8/16 concurrent
+callers per page, resolving a new adapter per call for three refreshes.
+Each cell counts owner requests before → after. Origin hydrations had
+identical counts. The probe used an in-memory owner with empty replays.
+
+| Distinct pages | 4 callers | 8 callers | 16 callers |
+| --- | ---: | ---: | ---: |
+| 4 | 48 → 12 | 96 → 12 | 192 → 12 |
+| 8 | 96 → 24 | 192 → 24 | 384 → 24 |
+| 16 | 192 → 48 | 384 → 48 | 768 → 48 |
+
+The scheduler in `federation-history-flight.dst.property.test.ts` varied
+endpoint replacement, reply order, hydration order and failures for 500
+runs. Seed `-1926812511`, path `0:0` reduced to one read on the old endpoint
+and two on its replacement. The regression expects two total dispatches.
+A second example uses the RPC endpoint and router. A third exercises grant
+withdrawal without changing routes and failed on the initial sharing fix.
+
+This audit added 15 production lines to the Phase 2 scorecard above. Main
+now has 619,512 lines, including 60,229 under federation and 12,383 in
+the runtime. Method, registration and consumer counts stayed unchanged.

@@ -1993,6 +1993,9 @@ export class DesktopFederationRuntime {
   }
 
   private readonly rpcByPeer = new Map<FederationInstanceId, FederationRpcEndpoint>();
+  // Windows resolve independent adapters. Only share pending compatibility
+  // reads within one endpoint lifetime, including the origin hydration await.
+  private readonly pendingReadsByRpc = new WeakMap<FederationRpcEndpoint, Map<string, Promise<AppServerReadThreadResponse>>>();
   private directory = new OwnerDirectory();
   private readonly directorySenders = new WeakMap<FederationRouterConnection, ReturnType<typeof LegacyV2Engine.directory>>();
   private readonly pendingTerminalRecovery = new Map<string, {
@@ -4366,10 +4369,16 @@ export class DesktopFederationRuntime {
   }
 
   remoteBackend(target: FederationRemoteTarget): FederationRemoteBackendClient {
+    const rpc = this.rpcFor(target);
+    let pendingReads = this.pendingReadsByRpc.get(rpc);
+    if (!pendingReads) {
+      pendingReads = new Map();
+      this.pendingReadsByRpc.set(rpc, pendingReads);
+    }
     return new DesktopRemoteBackend(
       () => this.application?.client(target.instanceId),
       () => getDesktopBackendRegistry().getLocalFilePrivateStorageRoots(),
-      this.rpcFor(target),
+      rpc,
       async (response) =>
         await this.hydrateThreadMessageOrigins(
           rewriteFederatedTranscriptImageUrlsForRenderer(
@@ -4410,6 +4419,7 @@ export class DesktopFederationRuntime {
       },
       () => this.ensureLocalInstanceId(),
       this.preferredEngine && (() => this.preferredEngine?.(target)),
+      pendingReads,
     );
   }
 
@@ -9017,15 +9027,20 @@ export class DesktopFederationRuntime {
       const hints = this.advertisedSupport.get(peer);
       const replaced = (previous && this.advertisedRevision.get(previous)) !== this.advertisedRevision.get(peer);
       if (replaced || !isDeepStrictEqual(previous, peer) || !isDeepStrictEqual(previousHints, hints)) directoryChanged = true;
-      if (replaced) nativeGrantsChanged = true;
-      if (!nativeGrantsChanged && (!previous
+      // Grants may change without replacing the endpoint. A later request
+      // must go through admission again, even during an earlier hydration.
+      const rpc = this.rpcByPeer.get(peerId);
+      const reads = rpc && this.pendingReadsByRpc.get(rpc);
+      const checkGrants = !nativeGrantsChanged || reads?.size;
+      if (replaced || (checkGrants && (!previous
         || previousRoutes.get(peerId) !== nextRoute
         || previous.status !== peer.status
         || previous.revokedAt !== peer.revokedAt
         || previous.permissionRole !== peer.permissionRole
         || previous.capabilities.length !== peer.capabilities.length
-        || previous.capabilities.some((capability, index) => capability !== peer.capabilities[index]))) {
+        || previous.capabilities.some((capability, index) => capability !== peer.capabilities[index])))) {
         nativeGrantsChanged = true;
+        reads?.clear();
       }
       if (
         !previous

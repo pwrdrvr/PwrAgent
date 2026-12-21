@@ -2102,8 +2102,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   constructor(private readonly native: () => Client | undefined,
     private readonly roots: () => readonly string[], rpc: Args[0],
-    transform?: Args[1], prepare?: Args[2], localId?: Args[3], preferred?: EngineResolver) {
-    super(rpc, transform, prepare, localId, native, preferred);
+    transform?: Args[1], prepare?: Args[2], localId?: Args[3], preferred?: EngineResolver, pendingReads?: Args[6]) {
+    super(rpc, transform, prepare, localId, native, preferred, pendingReads);
     this.localId = localId;
   }
 
