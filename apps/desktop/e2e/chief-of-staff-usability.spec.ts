@@ -473,6 +473,8 @@ for (const theme of themes) {
       await app.advance({ stepId: "item-completed-1" });
       await app.advance({ stepId: "turn-completed-1" });
       await expect(delegations).toContainText("Top 3 decisions:");
+      // Wait for durable origin wakeup turn/start (turn-start-wakeup-1) to settle before starting task #2.
+      await expect(delegations.getByRole("button", { name: "Result in conversation" })).toHaveCount(2);
 
       // Send live task #2 ("Follow up on release blocker #3 after restart") and leave turn-live-2 actively running!
       await delegateTrigger.click();
@@ -624,6 +626,314 @@ for (const theme of themes) {
       await expect(panel.getByRole("button", { name: /Instructions release-captain-instructions/ })).toBeVisible();
 
       expect(new Set([alphaKey, betaKey, gammaKey]).size).toBe(3);
+    } finally {
+      await app.close();
+    }
+  });
+
+  test(`Instruction preview & origin delivery states (${theme})`, async () => {
+    if (captureDir) await mkdir(captureDir, { recursive: true });
+    const replayPath = test.info().outputPath(`chief-preview-delivery-${theme}.json`);
+    const previewFixture = buildChiefReplayFixture();
+    // Test 2 starts an active turn on thread-smoke first, then dispatches to worker-chief-1
+    // so the completed worker result queues behind the active turn with zero lock banner.
+    previewFixture.steps = [
+      ...previewFixture.steps.slice(0, 3),
+      {
+        id: "turn-start-smoke",
+        kind: "response",
+        method: "turn/start",
+        result: { threadId: "thread-smoke", turnId: "turn-smoke-active" },
+      },
+      {
+        id: "turn-start-worker",
+        kind: "response",
+        method: "turn/start",
+        result: { threadId: "worker-chief-1", turnId: "turn-worker-1" },
+      },
+      {
+        id: "item-completed-worker",
+        kind: "notification",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "worker-chief-1",
+            turnId: "turn-worker-1",
+            item: { type: "agentMessage", id: "chief-msg-p", text: "PR checklist summarized: 2 blockers remaining." },
+          },
+        },
+      },
+      {
+        id: "turn-completed-worker",
+        kind: "notification",
+        notification: {
+          method: "turn/completed",
+          params: {
+            threadId: "worker-chief-1",
+            turnId: "turn-worker-1",
+            turn: { id: "turn-worker-1", status: "completed" },
+          },
+        },
+      },
+    ];
+    await writeFile(replayPath, JSON.stringify(previewFixture, null, 2));
+
+    let alphaKey = "";
+    const app = await launchElectronApp({
+      fixturePath: replayPath,
+      appearance: { theme },
+      windowSize: { width: 1280, height: 860 },
+      async preLaunchHook(root) {
+        const realRoot = await realpath(root);
+        const alphaCheckout = path.join(realRoot, "project-alpha");
+        alphaKey = "directory:" + alphaCheckout;
+        await mkdir(alphaCheckout, { recursive: true });
+
+        await seedProfileOverlayState(root, {
+          directoryLaunchpads: [
+            {
+              directoryKey: alphaKey,
+              directoryKind: "directory",
+              directoryLabel: "Project Alpha",
+              directoryPath: alphaCheckout,
+              registeredAt: 1,
+              createdAt: 1,
+              updatedAt: 1,
+              backend: "codex",
+              workMode: "local",
+              executionMode: "default",
+              prompt: "",
+            },
+          ],
+          threads: [
+            {
+              backend: "codex",
+              threadId: "thread-smoke",
+              extraLinkedDirectories: [
+                { id: alphaKey, label: "Project Alpha", path: alphaCheckout, kind: "local" },
+              ],
+            },
+            {
+              backend: "codex",
+              threadId: "worker-chief-1",
+              extraLinkedDirectories: [
+                { id: alphaKey, label: "Project Alpha", path: alphaCheckout, kind: "local" },
+              ],
+              agent: { name: "Chief of Staff", instructionLineCount: 2, instructionsTooLong: false, updatedAt: 1 },
+            },
+          ],
+        });
+
+        const promptService = new PromptTemplateService(path.join(root, ".pwragent"));
+        await promptService.upsert({
+          name: "chief-rendered-instructions",
+          body: "Triage unfinished work for {{repo.name}}, delegate an independent review, then return the top three decisions with links.",
+          description: "Chief rendered instructions",
+        });
+        await promptService.upsert({
+          name: "global-coordinator-instructions",
+          body: "Coordinate release readiness for {{repo.name}} and report blockers.",
+          description: "Profile role instructions with project token",
+        });
+        await promptService.upsert({
+          name: "broken-instructions",
+          body: "Follow {{release_policy}} strictly before shipping.",
+          variables: [{ name: "release_policy", required: true }],
+          description: "Missing required variable",
+        });
+        await promptService.upsert({
+          name: "off-instructions",
+          body: "Optional instructions currently turned off.",
+          mode: "skip",
+          description: "Turned off instructions",
+        });
+
+        const db = StateDb.open(stateDbPathForHomeRoot(root));
+        try {
+          const overlays = new SqliteOverlayStore(db);
+          await overlays.setThreadAgent({
+            backend: "codex",
+            threadId: "worker-chief-1",
+            agent: { name: "Chief of Staff" },
+          });
+          const roles = new AssignedAgentStore(db, () => true);
+          const chief = roles.upsert({
+            defaultBackend: "codex",
+            defaultModel: "gpt-5.5",
+            defaultReasoningEffort: "medium",
+            scope: "project",
+            projectKey: alphaKey,
+            mode: "singleton",
+            name: "Chief of Staff",
+            slug: "chief-of-staff",
+            description: "Standing triage and delegation for Project Alpha",
+            instructionsTemplateId: "chief-rendered-instructions",
+            toolAllowlist: [],
+          });
+          roles.upsert({
+            defaultBackend: "codex",
+            defaultModel: "gpt-5.5",
+            defaultReasoningEffort: "medium",
+            scope: "profile",
+            mode: "isolated",
+            name: "Global Coordinator",
+            slug: "global-coordinator",
+            description: "Profile role using project details filled in at send time",
+            instructionsTemplateId: "global-coordinator-instructions",
+            toolAllowlist: [],
+          });
+          roles.upsert({
+            defaultBackend: "codex",
+            defaultModel: "gpt-5.5",
+            defaultReasoningEffort: "medium",
+            scope: "project",
+            projectKey: alphaKey,
+            mode: "isolated",
+            name: "Broken Role",
+            slug: "broken-role",
+            description: "Has a template with an unfilled variable",
+            instructionsTemplateId: "broken-instructions",
+            toolAllowlist: [],
+          });
+          roles.upsert({
+            defaultBackend: "codex",
+            defaultModel: "gpt-5.5",
+            defaultReasoningEffort: "medium",
+            scope: "project",
+            projectKey: alphaKey,
+            mode: "isolated",
+            name: "Off Role",
+            slug: "off-role",
+            description: "Instructions override is turned off",
+            instructionsTemplateId: "off-instructions",
+            toolAllowlist: [],
+          });
+
+          roles.bind(chief, { backend: "codex", threadId: "worker-chief-1" });
+          // Seed failed & uncertain completed deliveries; pending delivery is produced live below
+          // while thread-smoke runs an active turn so no lock banner obscures Delegations.
+          roles.beginDispatch({
+            requestId: "req-deliv-uncertain",
+            roleId: chief.id,
+            roleSlug: chief.slug,
+            roleName: chief.name,
+            projectKey: alphaKey,
+            origin: { backend: "codex", threadId: "thread-smoke" },
+            worker: { backend: "codex", threadId: "worker-chief-1", turnId: "turn-u" },
+            title: "Verify release blockers after crash",
+            status: "completed",
+            deliveryState: "uncertain",
+          });
+          roles.beginDispatch({
+            requestId: "req-deliv-failed",
+            roleId: chief.id,
+            roleSlug: chief.slug,
+            roleName: chief.name,
+            projectKey: alphaKey,
+            origin: { backend: "codex", threadId: "thread-smoke" },
+            worker: { backend: "codex", threadId: "worker-chief-1", turnId: "turn-f" },
+            title: "Post weekly summary while paused",
+            status: "completed",
+            deliveryState: "failed",
+            deliveryError: "This project discards wake-ups while paused.",
+          });
+        } finally {
+          db.close();
+        }
+      },
+      env: { PWRAGENT_GH_ENABLED: "false", PWRAGENT_GLAB_ENABLED: "false" },
+    });
+
+    try {
+      const snap = async (page: typeof app.window, name: string) => {
+        if (!captureDir) return;
+        await page.mouse.move(10, 10);
+        await page.screenshot({ path: path.join(captureDir, `${name}-${theme}.png`) });
+      };
+
+      await app.window.evaluate(async () => {
+        const api = (window as Window & {
+          pwragent?: {
+            openThreadInMainWindow?: (req: { backend: "codex"; threadId: string }) => Promise<void>;
+            startTurn?: (req: { backend: "codex"; threadId: string; input: Array<{ type: "text"; text: string }> }) => Promise<unknown>;
+          };
+        }).pwragent;
+        await api?.openThreadInMainWindow?.({ backend: "codex", threadId: "thread-smoke" });
+        await api?.startTurn?.({
+          backend: "codex",
+          threadId: "thread-smoke",
+          input: [{ type: "text", text: "Working on release notes" }],
+        });
+      });
+      await expect(app.window.getByTestId("composer-stop-turn")).toBeVisible();
+
+      const detailsTab = app.window.getByRole("tab", { name: /Details|Thread info|Thread/i }).first();
+      if (await detailsTab.isVisible().catch(() => false)) await detailsTab.click();
+      await app.window.getByRole("button", { name: "Delegate task…" }).click();
+      const threadPanel = app.window.getByRole("tabpanel", { name: "Thread" });
+      await threadPanel.getByRole("combobox", { name: "Role" }).click();
+      await app.window.getByRole("option", { name: "Chief of Staff" }).click();
+      const delegations = app.window.getByRole("region", { name: "Delegations" });
+      await expect(delegations).toBeVisible();
+      await threadPanel.getByRole("textbox", { name: "Task", exact: true }).fill("Summarize PR checklist");
+      await threadPanel.getByRole("button", { name: "Send", exact: true }).click();
+      await expect(delegations).toContainText("Summarize PR checklist");
+      await app.advance({ stepId: "item-completed-worker" });
+      await app.advance({ stepId: "turn-completed-worker" });
+      await expect(delegations.getByText("Result will post here after the current turn.")).toBeVisible();
+      await expect(delegations.getByText("Couldn’t post the result here.")).toBeVisible();
+      await expect(delegations.getByText("Couldn’t confirm the result posted here. Check above, or open the worker.")).toBeVisible();
+      await expect(delegations.getByRole("button", { name: "Result in conversation" })).toHaveCount(0);
+      await snap(app.window, "delegations-delivery-states");
+
+      // Open Automations -> Agents to capture all 4 Instruction preview states!
+      const [automations] = await Promise.all([
+        app.electronApp.waitForEvent("window"),
+        app.window.getByRole("button", { name: "Open automations" }).first().click(),
+      ]);
+      await expect(automations).toHaveURL(/#automations\?/);
+      await automations
+        .getByRole("navigation", { name: "Automation navigation" })
+        .getByRole("button", { name: "Agents", exact: true })
+        .click();
+      const panel = automations.getByRole("region", { name: "Agents", exact: true });
+
+      // 1. Project role with rendered view selected ("As sent" / "Template" toggle).
+      await panel.getByRole("button", { name: /Chief of Staff/ }).click();
+      const chiefInst = panel.getByRole("button", { name: /Instructions chief-rendered-instructions/ });
+      await chiefInst.click();
+      await expect(panel.getByRole("button", { name: "As sent" })).toHaveAttribute("aria-pressed", "true");
+      await expect(panel.getByText("Sent to the worker before each task.")).toBeVisible();
+      await expect(panel.getByText(/Triage unfinished work for project-alpha/)).toBeVisible();
+      await snap(automations, "instructions-rendered-project");
+
+      // Toggle to Template and confirm focus stays on toggle button and raw token shows.
+      const templateBtn = panel.getByRole("button", { name: "Template", exact: true });
+      await templateBtn.click();
+      await expect(templateBtn).toHaveAttribute("aria-pressed", "true");
+      await expect(templateBtn).toBeFocused();
+      await expect(panel.getByText(/Triage unfinished work for \{\{repo\.name\}\}/)).toBeVisible();
+
+      // 2. Profile role using project details, expanded.
+      await panel.getByRole("button", { name: /Global Coordinator/ }).click();
+      await panel.getByRole("button", { name: /Instructions global-coordinator-instructions/ }).click();
+      await expect(panel.getByText("Project details are filled in when a task is sent.")).toBeVisible();
+      await expect(panel.getByText(/Coordinate release readiness for \{\{repo\.name\}\}/)).toBeVisible();
+      await snap(automations, "instructions-profile-role");
+
+      // 3. Closed button for render-error case (+ blocking line & disabled Send task).
+      await panel.getByRole("button", { name: /Broken Role/ }).click();
+      const brokenClosed = panel.getByRole("button", { name: /Instructions broken-instructions.*Can’t fill in/ });
+      await expect(brokenClosed).toHaveAttribute("aria-expanded", "false");
+      await expect(panel.getByRole("button", { name: "Send task", exact: true })).toBeDisabled();
+      await expect(panel.getByText(/Couldn’t fill in the instructions:/)).toBeVisible();
+      await snap(automations, "instructions-error-closed");
+
+      // 4. Closed button for turned-off ("Off") case.
+      await panel.getByRole("button", { name: /Off Role/ }).click();
+      const offClosed = panel.getByRole("button", { name: /Instructions off-instructions · Off/ });
+      await expect(offClosed).toHaveAttribute("aria-expanded", "false");
+      await snap(automations, "instructions-off-closed");
     } finally {
       await app.close();
     }

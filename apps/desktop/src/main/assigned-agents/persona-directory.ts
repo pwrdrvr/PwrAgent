@@ -1,14 +1,18 @@
+import path from "node:path";
 import { taskKey, taskPhase, type AgentDefinition, type AssignedAgent, type TaskActor, type TaskEdge, type TaskThread } from "@pwragent/shared/assigned-agents";
 import { isAppServerBackendKind, parseThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   PersonaDirectory,
+  PersonaInstructionSummary,
   PersonaMutation,
+  PersonaPromptOption,
   PersonaTaskSummary,
   PersonaToolOption,
   PersonaWorker,
 } from "@pwragent/shared/persona-directory";
 import type { AssignedDispatchRecord } from "@pwragent/sqlite-storage/assigned-agent-store";
+import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
 
 /** Tools that modify role definitions or app lifecycle are never grantable to workers. */
 export const FORBIDDEN_ROLE_WORKER_TOOLS: ReadonlySet<string> = new Set([
@@ -373,6 +377,8 @@ export function describeTasks(input: {
         : "Agents",
       resultExcerpt: input.excerptForRequest?.(d.requestId) ?? (d.worker ? input.excerptForTurn?.(d.worker) : undefined),
       resultDelivered: d.resultDelivered,
+      ...(d.deliveryState !== "none" ? { deliveryState: d.deliveryState } : {}),
+      ...(d.deliveryError ? { deliveryError: d.deliveryError } : {}),
       ...(children?.length ? { children } : {}),
     });
   }
@@ -390,4 +396,99 @@ export function describeTasks(input: {
 
   tasks.sort((a, b) => b.startedAt - a.startedAt);
   return tasks;
+}
+
+const PROJECT_CONTEXT_TOKEN_RE = /\{\{\s*(?:project|repo|git)\b/;
+
+/**
+ * Resolve each role's instructions preview, distinguishing template source from
+ * rendered output (as dispatched to the worker) and surfacing render errors or
+ * turned-off overrides before dispatch.
+ */
+export async function resolveRoleInstructions(
+  root: string,
+  roles: AssignedAgent[],
+  globalPromptMap: ReadonlyMap<string, PersonaPromptOption>,
+): Promise<Record<string, PersonaInstructionSummary>> {
+  const result: Record<string, PersonaInstructionSummary> = {};
+  const projectServices = new Map<string, PromptTemplateService>();
+  const globalService = new PromptTemplateService(root);
+
+  for (const role of roles) {
+    if (!role.instructionsTemplateId) continue;
+    const templateId = role.instructionsTemplateId;
+    const isProjectScoped = role.scope === "project" && Boolean(role.projectKey);
+    let service = globalService;
+    if (isProjectScoped && role.projectKey) {
+      const projectPath = role.projectKey.replace(/^directory:/, "");
+      let scoped = projectServices.get(projectPath);
+      if (!scoped) {
+        scoped = new PromptTemplateService(root, {
+          projectPath,
+          repo: { name: path.basename(projectPath), path: projectPath },
+        });
+        projectServices.set(projectPath, scoped);
+      }
+      service = scoped;
+    }
+
+    let rawBody: string | undefined;
+    let version: string | undefined;
+    let scope: string | undefined;
+    try {
+      const resolved = await service.get(templateId);
+      rawBody = resolved.body;
+      version = resolved.version;
+      scope = resolved.scope;
+    } catch {
+      const globalHit = globalPromptMap.get(templateId);
+      if (globalHit) {
+        rawBody = globalHit.body;
+        version = globalHit.version;
+        scope = globalHit.scope;
+      } else {
+        result[role.id] = { templateId, missing: true };
+        continue;
+      }
+    }
+
+    const dependsOnProject = !isProjectScoped && PROJECT_CONTEXT_TOKEN_RE.test(rawBody);
+    try {
+      const preview = dependsOnProject
+        ? await service.preview(templateId, {
+            context: {
+              projectPath: "/project",
+              repo: { name: "project", path: "/project" },
+              git: { branch: "main", base: "main", diff_stat: "0 files, +0 -0" },
+            },
+          })
+        : await service.preview(templateId);
+      const skipped = preview.receipt.skipped ? true : undefined;
+      const renderError = !skipped && preview.errors.length > 0 ? preview.errors.join("\n") : undefined;
+      const rendered = !skipped && !renderError && !dependsOnProject ? preview.text : undefined;
+      const renderedDiffers = rendered !== undefined && rendered !== rawBody;
+      result[role.id] = {
+        templateId,
+        body: rawBody,
+        ...(rendered !== undefined ? { rendered } : {}),
+        ...(renderedDiffers ? { renderedDiffers: true } : {}),
+        ...(dependsOnProject ? { dependsOnProject: true } : {}),
+        ...(renderError ? { renderError } : {}),
+        ...(skipped ? { skipped: true } : {}),
+        version,
+        scope,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      result[role.id] = {
+        templateId,
+        body: rawBody,
+        ...(dependsOnProject ? { dependsOnProject: true } : {}),
+        renderError: message,
+        version,
+        scope,
+      };
+    }
+  }
+  return result;
 }

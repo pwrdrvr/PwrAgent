@@ -109,6 +109,7 @@ function RoleInstructionsSection({ role, directory }: {
   directory: PersonaDirectory;
 }) {
   const [open, setOpen] = useState(false);
+  const [view, setView] = useState<"rendered" | "source">("rendered");
   const summary = directory.roleInstructions?.[role.id];
   const templateId = role.instructionsTemplateId;
   if (!templateId) {
@@ -117,11 +118,18 @@ function RoleInstructionsSection({ role, directory }: {
       <div className="persona-muted">No instructions. Workers get only the task.</div>
     </section>;
   }
-  const versionSuffix = summary?.missing
+  const hasError = Boolean(summary?.renderError);
+  const isSkipped = Boolean(summary?.skipped);
+  const canToggle = Boolean(summary?.renderedDiffers && !summary?.dependsOnProject && !hasError && !isSkipped && !summary?.missing);
+  const statusSuffix = summary?.missing
     ? "Missing"
-    : summary?.version
-      ? `v${summary.version.slice(0, 8)}`
-      : "Saved";
+    : isSkipped
+      ? "Off"
+      : hasError
+        ? null
+        : summary?.version
+          ? `v${summary.version.slice(0, 8)}`
+          : "Saved";
   return <section className="persona-section" aria-label="Instructions">
     <button
       type="button"
@@ -133,7 +141,11 @@ function RoleInstructionsSection({ role, directory }: {
         <strong className="settings-nav__group-label">Instructions</strong>
         {" "}
         <span className="persona-instructions-meta">
-          <code className="persona-grant-chip">{templateId}</code> · {versionSuffix}
+          <code className="persona-grant-chip">{templateId}</code>
+          {" · "}
+          {hasError
+            ? <span className="persona-instructions-warn">⚠ Can’t fill in</span>
+            : statusSuffix}
         </span>
       </span>
       {" "}
@@ -141,7 +153,54 @@ function RoleInstructionsSection({ role, directory }: {
     </button>
     {open && (summary?.missing
       ? <PersonaWarning>Prompt template “{templateId}” is missing. Edit the role to update its instructions.</PersonaWarning>
-      : <pre className="persona-instructions-body">{summary?.body ?? ""}</pre>)}
+      : hasError
+        ? <div className="persona-field-group">
+            <PersonaWarning>
+              Couldn’t fill in the instructions: {summary?.renderError}. Tasks can’t be sent until this is fixed.
+            </PersonaWarning>
+            <div className="persona-muted">Template</div>
+            <pre className="persona-instructions-body">{summary?.body ?? ""}</pre>
+          </div>
+        : isSkipped
+          ? <div className="persona-field-group">
+              <div className="persona-muted">Instructions are off for this role. Workers get only the task.</div>
+              <div className="persona-muted">Template (not sent)</div>
+              <pre className="persona-instructions-body">{summary?.body ?? ""}</pre>
+            </div>
+          : summary?.dependsOnProject
+            ? <div className="persona-field-group">
+                <div className="persona-muted">Project details are filled in when a task is sent.</div>
+                <pre className="persona-instructions-body">{summary?.body ?? ""}</pre>
+              </div>
+            : canToggle
+              ? <div className="persona-field-group">
+                  <div className="persona-row persona-instructions-bar">
+                    <span className="persona-muted">
+                      {view === "rendered" ? "Sent to the worker before each task." : "Template"}
+                    </span>
+                    <div className="persona-row" role="group" aria-label="Instruction view">
+                      <button
+                        type="button"
+                        className="button button--secondary"
+                        aria-pressed={view === "rendered"}
+                        onClick={() => setView("rendered")}
+                      >As sent</button>
+                      <button
+                        type="button"
+                        className="button button--secondary"
+                        aria-pressed={view === "source"}
+                        onClick={() => setView("source")}
+                      >Template</button>
+                    </div>
+                  </div>
+                  <pre className="persona-instructions-body">
+                    {view === "rendered" ? (summary?.rendered ?? summary?.body ?? "") : (summary?.body ?? "")}
+                  </pre>
+                </div>
+              : <div className="persona-field-group">
+                  <div className="persona-muted">Sent to the worker before each task.</div>
+                  <pre className="persona-instructions-body">{summary?.rendered ?? summary?.body ?? ""}</pre>
+                </div>)}
   </section>;
 }
 
@@ -191,7 +250,9 @@ function RoleDetails({
   const unavailable = Boolean(backend && !backend.discoveryPending && (!backend.available
     || (models?.length && !models.some((item) => item.id === role.defaultModel))));
   const runsAsLabel = runsAs(directory, role);
-  const canSendTask = dispatchable && !role.paused && !unavailable && !disabled;
+  const instructionSummary = directory.roleInstructions?.[role.id];
+  const instructionBlocked = Boolean(instructionSummary?.renderError || instructionSummary?.missing);
+  const canSendTask = dispatchable && !role.paused && !unavailable && !instructionBlocked && !disabled;
 
   useEffect(() => {
     if (confirm !== undefined) {
@@ -274,6 +335,12 @@ function RoleDetails({
     </PersonaWarning>}
     {unavailable && <PersonaWarning>
       {runsAsLabel} is unavailable. Duplicate the role to choose another model.
+    </PersonaWarning>}
+    {instructionSummary?.renderError && <PersonaWarning>
+      Couldn’t fill in the instructions: {instructionSummary.renderError}. Tasks can’t be sent until this is fixed.
+    </PersonaWarning>}
+    {instructionSummary?.missing && <PersonaWarning>
+      Prompt template “{instructionSummary.templateId}” is missing. Edit the role to update its instructions.
     </PersonaWarning>}
 
     {/* 4. Send task inline form */}

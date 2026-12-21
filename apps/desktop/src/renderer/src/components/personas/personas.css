@@ -66,7 +66,7 @@
   overflow-wrap: anywhere;
 }
 
-.persona-role[aria-pressed="true"], .persona-role:hover, .persona-form [aria-pressed="true"] {
+.persona-role[aria-pressed="true"], .persona-role:hover, .persona-form [aria-pressed="true"], .persona-instructions-bar [aria-pressed="true"] {
   background: var(--accent-soft);
 }
 
@@ -429,6 +429,15 @@
   text-transform: none;
   letter-spacing: normal;
   overflow-wrap: anywhere;
+}
+
+.persona-instructions-warn {
+  color: var(--status-warning);
+  font-weight: 500;
+}
+
+.persona-instructions-bar {
+  justify-content: space-between;
 }
 
 .persona-instructions-body {

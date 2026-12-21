@@ -8,6 +8,7 @@ import {
   describeTasks,
   FORBIDDEN_ROLE_WORKER_TOOLS,
   resolveConfigurableRoleTools,
+  resolveRoleInstructions,
   roleChange,
 } from "../assigned-agents/persona-directory";
 import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
@@ -44,7 +45,7 @@ type RecordedWakeup = {
   reference: string;
 };
 
-function createHarness(db: StateDb, tempDir: string, options?: { turnPrefix?: string }) {
+function createHarness(db: StateDb, tempDir: string, options?: { turnPrefix?: string; threadPrefix?: string }) {
   const listeners = new Set<(event: AgentEvent) => void>();
   const threadSummaries = new Map<string, { projectKey?: string; title: string }>([
     ["codex:origin-alpha", { projectKey: PROJECT_A, title: "Alpha planning" }],
@@ -118,7 +119,7 @@ function createHarness(db: StateDb, tempDir: string, options?: { turnPrefix?: st
     isThreadActiveForService: vi.fn(async () => true),
     interruptTurn: vi.fn(async () => undefined),
     startThread: vi.fn(async (params: { backend: string; cwd?: string; workMode?: string; executionMode?: string }) => {
-      const threadId = `worker-${++threadCounter}`;
+      const threadId = `${options?.threadPrefix ?? "worker-"}${++threadCounter}`;
       startedThreads.push({ threadId, cwd: params.cwd, workMode: params.workMode, executionMode: params.executionMode });
       threadSummaries.set(`${params.backend}:${threadId}`, {
         projectKey: params.cwd ? `directory:${params.cwd}` : undefined,
@@ -893,6 +894,308 @@ it("keeps standing queueDepth and task statuses consistent across Running -> Que
     await harness.service.waitForDispatch("req-q-2");
     expect(harness.store.getDispatch("req-q-2")?.status).toBe("completed");
     expect(harness.store.directory().queueDepth[chief.id]).toBeUndefined();
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("compares two distinct roles given identical tasks with empty allowlists before and after true store reopen and verifies source vs rendered preview", async () => {
+  const { dbPath, tempDir } = createTempStateDb("chief-identical-task-");
+  let db = StateDb.open(dbPath);
+  const IDENTICAL_TASK = "Inspect open release work and return the next actions.";
+  const ROLE_A_DESC = "ROLE_A_DESCRIPTION_METADATA_NEVER_SENT";
+  const ROLE_B_DESC = "ROLE_B_DESCRIPTION_METADATA_NEVER_SENT";
+  const ROLE_A_TEMPLATE = "Role A policy for {{repo.name}}: triage unfinished work and return top three decisions.";
+  const ROLE_B_TEMPLATE = "Role B policy for {{repo.name}}: audit security boundaries and return findings.";
+  const EXPECTED_ROLE_A_RENDERED = "Role A policy for project-alpha: triage unfinished work and return top three decisions.";
+  const EXPECTED_ROLE_B_RENDERED = "Role B policy for project-alpha: audit security boundaries and return findings.";
+  const EXPECTED_ROLE_A_PROMPT = EXPECTED_ROLE_A_RENDERED + "\n\n" + IDENTICAL_TASK;
+  const EXPECTED_ROLE_B_PROMPT = EXPECTED_ROLE_B_RENDERED + "\n\n" + IDENTICAL_TASK;
+
+  try {
+    const promptService = new PromptTemplateService(tempDir);
+    await promptService.upsert({
+      name: "role-a-instructions",
+      body: ROLE_A_TEMPLATE,
+      description: "Role A instructions",
+    });
+    await promptService.upsert({
+      name: "role-b-instructions",
+      body: ROLE_B_TEMPLATE,
+      description: "Role B instructions",
+    });
+    await promptService.upsert({
+      name: "profile-project-token-instructions",
+      body: "Coordinate across {{repo.name}} without mutating files.",
+      description: "Profile instructions with repo token",
+    });
+    await promptService.upsert({
+      name: "broken-var-instructions",
+      body: "Always follow {{required_policy}}.",
+      variables: [{ name: "required_policy", required: true }],
+      description: "Missing required variable",
+    });
+    await promptService.upsert({
+      name: "skipped-role-instructions",
+      body: "Suppressed template body.",
+      mode: "skip",
+      description: "Turned off instructions",
+    });
+
+    const harness1 = createHarness(db, tempDir, { turnPrefix: "before-" });
+    const roleA = harness1.store.upsert({
+      name: "Chief of Staff",
+      slug: "chief-of-staff",
+      description: ROLE_A_DESC,
+      mode: "singleton",
+      scope: "project",
+      projectKey: PROJECT_A,
+      defaultBackend: "codex",
+      defaultModel: "test-model",
+      defaultReasoningEffort: "medium",
+      instructionsTemplateId: "role-a-instructions",
+      toolAllowlist: [],
+    });
+    const roleB = harness1.store.upsert({
+      name: "Security Auditor",
+      slug: "security-auditor",
+      description: ROLE_B_DESC,
+      mode: "isolated",
+      scope: "project",
+      projectKey: PROJECT_A,
+      defaultBackend: "codex",
+      defaultModel: "test-model",
+      defaultReasoningEffort: "medium",
+      instructionsTemplateId: "role-b-instructions",
+      toolAllowlist: [],
+    });
+    const profileRole = harness1.store.upsert({
+      name: "Global Coordinator",
+      slug: "global-coordinator",
+      description: "Profile-scoped role",
+      mode: "isolated",
+      scope: "profile",
+      defaultBackend: "codex",
+      defaultModel: "test-model",
+      defaultReasoningEffort: "medium",
+      instructionsTemplateId: "profile-project-token-instructions",
+      toolAllowlist: [],
+    });
+    const brokenRole = harness1.store.upsert({
+      name: "Broken Role",
+      slug: "broken-role",
+      description: "Has unfillable instruction variable",
+      mode: "isolated",
+      scope: "project",
+      projectKey: PROJECT_A,
+      defaultBackend: "codex",
+      defaultModel: "test-model",
+      defaultReasoningEffort: "medium",
+      instructionsTemplateId: "broken-var-instructions",
+      toolAllowlist: [],
+    });
+    const skippedRole = harness1.store.upsert({
+      name: "Off Role",
+      slug: "off-role",
+      description: "Instructions turned off",
+      mode: "isolated",
+      scope: "project",
+      projectKey: PROJECT_A,
+      defaultBackend: "codex",
+      defaultModel: "test-model",
+      defaultReasoningEffort: "medium",
+      instructionsTemplateId: "skipped-role-instructions",
+      toolAllowlist: [],
+    });
+
+    // Verify operator preview BEFORE dispatch distinguishes source vs rendered, profile dependsOnProject, renderError, and skipped!
+    const catalog = await promptService.catalog();
+    const promptMap = new Map(catalog.prompts.map((item) => [item.name, {
+      name: item.name,
+      ...(item.description ? { description: item.description } : {}),
+      scope: item.scope,
+      version: item.version ?? "",
+      body: item.body,
+    }]));
+    const previews = await resolveRoleInstructions(
+      tempDir,
+      [roleA, roleB, profileRole, brokenRole, skippedRole],
+      promptMap,
+    );
+    expect(previews[roleA.id]).toMatchObject({
+      templateId: "role-a-instructions",
+      body: ROLE_A_TEMPLATE,
+      rendered: EXPECTED_ROLE_A_RENDERED,
+      renderedDiffers: true,
+    });
+    expect(previews[roleB.id]).toMatchObject({
+      templateId: "role-b-instructions",
+      body: ROLE_B_TEMPLATE,
+      rendered: EXPECTED_ROLE_B_RENDERED,
+      renderedDiffers: true,
+    });
+    expect(previews[profileRole.id]?.dependsOnProject).toBe(true);
+    expect(previews[profileRole.id]?.rendered).toBeUndefined();
+    expect(previews[profileRole.id]?.renderError).toBeUndefined();
+    expect(previews[brokenRole.id]?.renderError).toMatch(/required_policy/i);
+    expect(previews[skippedRole.id]?.skipped).toBe(true);
+
+    // Pre-reopen controlled dispatch: BOTH roles receive the EXACT SAME IDENTICAL TASK with EMPTY allowlists!
+    await harness1.service.dispatchOperator(
+      {
+        requestId: "req-identical-a-1",
+        roleId: roleA.id,
+        updatedAt: roleA.updatedAt,
+        task: IDENTICAL_TASK,
+        projectKey: PROJECT_A,
+      },
+      { registeredProjects: [PROJECT_A], pwragentRoot: tempDir },
+    );
+    await harness1.service.waitForDispatch("req-identical-a-1");
+
+    await harness1.service.dispatchOperator(
+      {
+        requestId: "req-identical-b-1",
+        roleId: roleB.id,
+        updatedAt: roleB.updatedAt,
+        task: IDENTICAL_TASK,
+        projectKey: PROJECT_A,
+      },
+      { registeredProjects: [PROJECT_A], pwragentRoot: tempDir },
+    );
+    await harness1.service.waitForDispatch("req-identical-b-1");
+
+    // Skipped-instructions role sends ONLY the task text (no suppressed body!).
+    await harness1.service.dispatchOperator(
+      {
+        requestId: "req-identical-off-1",
+        roleId: skippedRole.id,
+        updatedAt: skippedRole.updatedAt,
+        task: IDENTICAL_TASK,
+        projectKey: PROJECT_A,
+      },
+      { registeredProjects: [PROJECT_A], pwragentRoot: tempDir },
+    );
+    await harness1.service.waitForDispatch("req-identical-off-1");
+
+    expect(harness1.turnCalls).toHaveLength(3);
+    const workerAPromptBefore = harness1.turnCalls[0]!.input[0]!.text;
+    const workerBPromptBefore = harness1.turnCalls[1]!.input[0]!.text;
+    const workerOffPrompt = harness1.turnCalls[2]!.input[0]!.text;
+
+    expect(workerAPromptBefore).toBe(EXPECTED_ROLE_A_PROMPT);
+    expect(workerBPromptBefore).toBe(EXPECTED_ROLE_B_PROMPT);
+    expect(workerOffPrompt).toBe(IDENTICAL_TASK);
+    expect(workerAPromptBefore).not.toBe(workerBPromptBefore);
+    expect(workerAPromptBefore).not.toContain(ROLE_A_DESC);
+    expect(workerAPromptBefore).not.toContain(ROLE_B_DESC);
+    expect(workerAPromptBefore).not.toContain("Role B policy");
+    expect(workerBPromptBefore).not.toContain(ROLE_A_DESC);
+    expect(workerBPromptBefore).not.toContain(ROLE_B_DESC);
+    expect(workerBPromptBefore).not.toContain("Role A policy");
+
+    // Zero grants, zero Full Access promotion, zero duplicate dispatch on replay!
+    expect(harness1.startedThreads.every((t) => t.executionMode === "default")).toBe(true);
+    expect(harness1.turnCalls.every((c) => c.executionMode === "default")).toBe(true);
+    expect(harness1.store.tools({ backend: "codex", threadId: "worker-1" }, { liveAssignment: true })).toEqual([]);
+    expect(harness1.store.tools({ backend: "codex", threadId: "worker-2" }, { liveAssignment: true })).toEqual([]);
+    const dupBefore = await harness1.service.dispatchOperator(
+      {
+        requestId: "req-identical-a-1",
+        roleId: roleA.id,
+        updatedAt: roleA.updatedAt,
+        task: IDENTICAL_TASK,
+        projectKey: PROJECT_A,
+      },
+      { registeredProjects: [PROJECT_A], pwragentRoot: tempDir },
+    );
+    expect(dupBefore.duplicate).toBe(true);
+    expect(harness1.turnCalls).toHaveLength(3);
+
+    // TRUE STORE REOPEN: close SQLite handle completely and reopen from disk!
+    db.close();
+    db = StateDb.open(dbPath);
+    const harness2 = createHarness(db, tempDir, { turnPrefix: "after-", threadPrefix: "reopened-worker-" });
+    harness2.threadSummaries.set("codex:worker-1", { projectKey: PROJECT_A, title: "Standing Chief Worker" });
+    harness2.threadExecutionModes.set("codex:worker-1", "default");
+
+    const roleAAfter = harness2.store.getById(roleA.id)!;
+    const roleBAfter = harness2.store.getById(roleB.id)!;
+    expect(roleAAfter.toolAllowlist).toEqual([]);
+    expect(roleBAfter.toolAllowlist).toEqual([]);
+
+    // Replaying pre-restart request IDs after true store reopen MUST NOT duplicate dispatch!
+    const dupAfterA = await harness2.service.dispatchOperator(
+      {
+        requestId: "req-identical-a-1",
+        roleId: roleAAfter.id,
+        updatedAt: roleAAfter.updatedAt,
+        task: IDENTICAL_TASK,
+        projectKey: PROJECT_A,
+      },
+      { registeredProjects: [PROJECT_A], pwragentRoot: tempDir },
+    );
+    const dupAfterB = await harness2.service.dispatchOperator(
+      {
+        requestId: "req-identical-b-1",
+        roleId: roleBAfter.id,
+        updatedAt: roleBAfter.updatedAt,
+        task: IDENTICAL_TASK,
+        projectKey: PROJECT_A,
+      },
+      { registeredProjects: [PROJECT_A], pwragentRoot: tempDir },
+    );
+    expect(dupAfterA.duplicate).toBe(true);
+    expect(dupAfterB.duplicate).toBe(true);
+    expect(harness2.turnCalls).toHaveLength(0);
+
+    // Dispatch the EXACT SAME IDENTICAL TASK to both roles after true store reopen!
+    await harness2.service.dispatchOperator(
+      {
+        requestId: "req-identical-a-2",
+        roleId: roleAAfter.id,
+        updatedAt: roleAAfter.updatedAt,
+        task: IDENTICAL_TASK,
+        projectKey: PROJECT_A,
+      },
+      { registeredProjects: [PROJECT_A], pwragentRoot: tempDir },
+    );
+    await harness2.service.waitForDispatch("req-identical-a-2");
+
+    await harness2.service.dispatchOperator(
+      {
+        requestId: "req-identical-b-2",
+        roleId: roleBAfter.id,
+        updatedAt: roleBAfter.updatedAt,
+        task: IDENTICAL_TASK,
+        projectKey: PROJECT_A,
+      },
+      { registeredProjects: [PROJECT_A], pwragentRoot: tempDir },
+    );
+    await harness2.service.waitForDispatch("req-identical-b-2");
+
+    // Standing Role A reuses worker-1 (0 new threads for Role A); isolated Role B creates a fresh thread!
+    expect(harness2.startedThreads).toHaveLength(1);
+    expect(harness2.turnCalls).toHaveLength(2);
+    expect(harness2.turnCalls[0]!.threadId).toBe("worker-1");
+    expect(harness2.turnCalls[1]!.threadId).not.toBe("worker-2");
+
+    // Exact worker prompts after true store reopen: identical to pre-restart, zero leakage, zero grants, default mode!
+    const workerAPromptAfter = harness2.turnCalls[0]!.input[0]!.text;
+    const workerBPromptAfter = harness2.turnCalls[1]!.input[0]!.text;
+    expect(workerAPromptAfter).toBe(EXPECTED_ROLE_A_PROMPT);
+    expect(workerBPromptAfter).toBe(EXPECTED_ROLE_B_PROMPT);
+    expect(workerAPromptAfter).not.toContain(ROLE_A_DESC);
+    expect(workerAPromptAfter).not.toContain(ROLE_B_DESC);
+    expect(workerAPromptAfter).not.toContain("Role B policy");
+    expect(workerBPromptAfter).not.toContain(ROLE_A_DESC);
+    expect(workerBPromptAfter).not.toContain(ROLE_B_DESC);
+    expect(workerBPromptAfter).not.toContain("Role A policy");
+    expect(harness2.startedThreads.every((t) => t.executionMode === "default")).toBe(true);
+    expect(harness2.turnCalls.every((c) => c.executionMode === "default")).toBe(true);
+    expect(harness2.store.tools({ backend: "codex", threadId: "worker-1" }, { liveAssignment: true })).toEqual([]);
+    expect(harness2.store.tools({ backend: "codex", threadId: harness2.turnCalls[1]!.threadId }, { liveAssignment: true })).toEqual([]);
   } finally {
     db.close();
     removeTempStateDbDir(tempDir);

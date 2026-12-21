@@ -370,3 +370,223 @@ it("excludes roles from other projects in Thread Info Delegate form and renders 
   expect(screen.queryByText("Beta Lead")).toBeNull();
   expect(screen.getByRole("combobox", { name: "Role" })).toHaveFocus();
 });
+
+it("previews rendered vs template instructions, profile dependsOnProject, renderError blocking, and skipped Off", async () => {
+  const richDir: PersonaDirectory = {
+    ...baseDirectory,
+    roles: [
+      ...baseDirectory.roles.map((role) =>
+        role.id === "role-global"
+          ? { ...role, instructionsTemplateId: "global-template" }
+          : role,
+      ),
+      {
+        id: "role-broken",
+        name: "Broken Role",
+        slug: "broken-role",
+        description: "Missing required template variable",
+        scope: "project",
+        projectKey: PROJECT_A,
+        mode: "isolated",
+        defaultBackend: "codex",
+        defaultModel: "gpt-5.5",
+        defaultReasoningEffort: "medium",
+        instructionsTemplateId: "broken-template",
+        toolAllowlist: [],
+        createdAt: 1,
+        updatedAt: 100,
+      },
+      {
+        id: "role-off",
+        name: "Off Role",
+        slug: "off-role",
+        description: "Instructions turned off",
+        scope: "project",
+        projectKey: PROJECT_A,
+        mode: "isolated",
+        defaultBackend: "codex",
+        defaultModel: "gpt-5.5",
+        defaultReasoningEffort: "medium",
+        instructionsTemplateId: "off-template",
+        toolAllowlist: [],
+        createdAt: 1,
+        updatedAt: 100,
+      },
+    ],
+    roleInstructions: {
+      "role-chief": {
+        templateId: "chief-instructions",
+        body: "Triage {{repo.name}} and return decisions.",
+        rendered: "Triage project-alpha and return decisions.",
+        renderedDiffers: true,
+        version: "abc123456789",
+        scope: "global",
+      },
+      "role-global": {
+        templateId: "global-template",
+        body: "Coordinate work for {{repo.name}}.",
+        dependsOnProject: true,
+        version: "def123456789",
+        scope: "global",
+      },
+      "role-broken": {
+        templateId: "broken-template",
+        body: "Use {{missing_var}}.",
+        renderError: "Missing value for missing_var.",
+        version: "bad123456789",
+        scope: "global",
+      },
+      "role-off": {
+        templateId: "off-template",
+        body: "Disabled body.",
+        skipped: true,
+        version: "off123456789",
+        scope: "global",
+      },
+    },
+  };
+  vi.stubGlobal("pwragent", {
+    readPersonaDirectory: async () => richDir,
+    mutatePersona: vi.fn(),
+    dispatchPersona: vi.fn(),
+  });
+
+  render(<AgentsPanel onOpenThread={vi.fn()} />);
+
+  // 1. Project role with renderedDiffers defaults to "As sent" and toggles to "Template" inside expanded body.
+  fireEvent.click(await screen.findByText("Chief of Staff"));
+  const chiefToggle = screen.getByRole("button", { name: /Instructions chief-instructions/ });
+  fireEvent.click(chiefToggle);
+  expect(screen.getByText("Sent to the worker before each task.")).toBeInTheDocument();
+  expect(screen.getByText("Triage project-alpha and return decisions.")).toBeInTheDocument();
+  const asSentBtn = screen.getByRole("button", { name: "As sent" });
+  const templateBtn = screen.getByRole("button", { name: "Template" });
+  expect(asSentBtn).toHaveAttribute("aria-pressed", "true");
+  expect(chiefToggle.contains(templateBtn)).toBe(false);
+  templateBtn.focus();
+  fireEvent.click(templateBtn);
+  expect(templateBtn).toHaveAttribute("aria-pressed", "true");
+  expect(templateBtn).toHaveFocus();
+  expect(screen.getByText("Triage {{repo.name}} and return decisions.")).toBeInTheDocument();
+
+  // 2. Profile role with dependsOnProject shows template by default + plain caption.
+  fireEvent.click(screen.getByText("Profile Helper"));
+  fireEvent.click(screen.getByRole("button", { name: /Instructions global-template/ }));
+  expect(screen.getByText("Project details are filled in when a task is sent.")).toBeInTheDocument();
+  expect(screen.getByText("Coordinate work for {{repo.name}}.")).toBeInTheDocument();
+
+  // 3. Render error shows warning on closed button, disables Send task, and renders blocking line.
+  fireEvent.click(screen.getByText("Broken Role"));
+  const brokenClosed = screen.getByRole("button", { name: /Instructions broken-template.*Can’t fill in/ });
+  expect(brokenClosed).toHaveAttribute("aria-expanded", "false");
+  expect(screen.getByRole("button", { name: "Send task" })).toBeDisabled();
+  expect(screen.getByText(/Couldn’t fill in the instructions: Missing value for missing_var\..*Tasks can’t be sent until this is fixed\./)).toBeInTheDocument();
+
+  // 4. Skipped instructions replace version with "Off" on closed button and explain plainly when expanded.
+  fireEvent.click(screen.getByText("Off Role"));
+  const offClosed = screen.getByRole("button", { name: /Instructions off-template · Off/ });
+  expect(offClosed).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(offClosed);
+  expect(screen.getByText("Instructions are off for this role. Workers get only the task.")).toBeInTheDocument();
+  expect(screen.getByText("Template (not sent)")).toBeInTheDocument();
+});
+
+it("preserves Done status and displays honest pending, failed, and uncertain delivery states in Delegations and Tasks", async () => {
+  const deliveryDir: PersonaDirectory = {
+    ...baseDirectory,
+    tasks: [
+      {
+        id: "dispatch:req-pending",
+        requestId: "req-pending",
+        roleId: "role-chief",
+        roleSlug: "chief-of-staff",
+        roleName: "Chief of Staff",
+        agentMode: "singleton",
+        projectKey: PROJECT_A,
+        title: "Pending delivery task",
+        status: "completed",
+        startedAt: 1700000003000,
+        finishedAt: 1700000003500,
+        parent: { backend: "codex", threadId: "origin-alpha" },
+        child: { backend: "codex", threadId: "worker-chief-1", turnId: "turn-p" },
+        startedByLabel: "Release planning",
+        resultDelivered: false,
+        deliveryState: "pending",
+      },
+      {
+        id: "dispatch:req-failed",
+        requestId: "req-failed",
+        roleId: "role-chief",
+        roleSlug: "chief-of-staff",
+        roleName: "Chief of Staff",
+        agentMode: "singleton",
+        projectKey: PROJECT_A,
+        title: "Failed delivery task",
+        status: "completed",
+        startedAt: 1700000002000,
+        finishedAt: 1700000002500,
+        parent: { backend: "codex", threadId: "origin-alpha" },
+        child: { backend: "codex", threadId: "worker-chief-1", turnId: "turn-f" },
+        startedByLabel: "Release planning",
+        resultDelivered: false,
+        deliveryState: "failed",
+        deliveryError: "This project discards wake-ups while paused.",
+      },
+      {
+        id: "dispatch:req-uncertain",
+        requestId: "req-uncertain",
+        roleId: "role-chief",
+        roleSlug: "chief-of-staff",
+        roleName: "Chief of Staff",
+        agentMode: "singleton",
+        projectKey: PROJECT_A,
+        title: "Uncertain delivery task",
+        status: "completed",
+        startedAt: 1700000001000,
+        finishedAt: 1700000001500,
+        parent: { backend: "codex", threadId: "origin-alpha" },
+        child: { backend: "codex", threadId: "worker-chief-1", turnId: "turn-u" },
+        startedByLabel: "Release planning",
+        resultDelivered: false,
+        deliveryState: "uncertain",
+      },
+    ],
+  };
+
+  vi.stubGlobal("pwragent", {
+    readPersonaDirectory: async () => deliveryDir,
+    mutatePersona: vi.fn(),
+    dispatchPersona: vi.fn(),
+  });
+
+  render(
+    <div>
+      <ThreadDelegations
+        origin={{ backend: "codex", threadId: "origin-alpha" }}
+        onOpenWorker={vi.fn()}
+        onJumpToResult={vi.fn()}
+      />
+      <AgentsPanel onOpenThread={vi.fn()} />
+    </div>,
+  );
+
+  // ThreadDelegations: all 3 keep "Done", NONE show "Result in conversation", exact per-state copy!
+  const delegations = await screen.findByRole("region", { name: "Delegations" });
+  expect(within(delegations).queryByRole("button", { name: "Result in conversation" })).toBeNull();
+  expect(within(delegations).getAllByText("Done")).toHaveLength(3);
+  expect(within(delegations).getByText("Result will post here after the current turn.")).toBeInTheDocument();
+  expect(within(delegations).getByText("Couldn’t post the result here.")).toBeInTheDocument();
+  expect(within(delegations).getByText("This project discards wake-ups while paused.")).toBeInTheDocument();
+  expect(within(delegations).getByText("Couldn’t confirm the result posted here. Check above, or open the worker.")).toBeInTheDocument();
+
+  // Agents -> Chief of Staff -> Tasks: exact Agents copy + Return to conversation kept in every state!
+  const agents = screen.getByRole("region", { name: "Agents" });
+  fireEvent.click(within(agents).getByText("Chief of Staff"));
+  fireEvent.click(within(agents).getByRole("button", { name: /Pending delivery task/ }));
+  fireEvent.click(within(agents).getByRole("button", { name: /Failed delivery task/ }));
+  fireEvent.click(within(agents).getByRole("button", { name: /Uncertain delivery task/ }));
+  expect(within(agents).getByText("Waiting to post the result to Release planning.")).toBeInTheDocument();
+  expect(within(agents).getByText("Couldn’t post the result to Release planning.")).toBeInTheDocument();
+  expect(within(agents).getByText("Couldn’t confirm the result reached Release planning. Check that conversation or the worker thread.")).toBeInTheDocument();
+  expect(within(agents).getAllByRole("button", { name: "Return to conversation" })).toHaveLength(3);
+});

@@ -184,9 +184,12 @@ export function ThreadDelegateSection({
     ? (projects?.get(threadProjectKey)?.name ?? threadProjectKey.replace(/^directory:/, ""))
     : undefined;
 
+  const selectedInstruction = selectedRole ? directory?.roleInstructions?.[selectedRole.id] : undefined;
+  const instructionBlocked = Boolean(selectedInstruction?.renderError || selectedInstruction?.missing);
   const canSend = !sending
     && Boolean(selectedRole)
     && !selectedRole?.paused
+    && !instructionBlocked
     && taskText.trim().length > 0
     && Boolean(effectiveProjectKey);
 
@@ -263,6 +266,12 @@ export function ThreadDelegateSection({
                   onClick={() => void desktopApi.openAutomationsWindow?.({ section: "agents" })}
                 >Open Agents</button>}
               </div>
+            </PersonaWarning>}
+            {selectedInstruction?.renderError && <PersonaWarning>
+              Couldn’t fill in the instructions: {selectedInstruction.renderError}. Tasks can’t be sent until this is fixed.
+            </PersonaWarning>}
+            {selectedInstruction?.missing && <PersonaWarning>
+              Prompt template “{selectedInstruction.templateId}” is missing. Edit the role in Agents to update its instructions.
             </PersonaWarning>}
             {needsProjectChoice && <label>
               Project
@@ -455,7 +464,9 @@ export function ThreadDelegations({
             ?? (task.agentMode === "singleton" ? "Standing worker" : "Task worker"))
           : "Starting";
         const subtasks = task.children ?? [];
-        const hasResult = Boolean(task.resultDelivered || task.status === "completed");
+        const isTerminal = task.status === "completed" || task.status === "failed";
+        const isDelivered = task.deliveryState === "delivered"
+          || (!task.deliveryState && Boolean(task.resultDelivered));
         const shortExcerpt = task.resultExcerpt ? firstLine(task.resultExcerpt).slice(0, 180) : undefined;
         return <div key={task.id} className="persona-task-row" data-status={task.status}>
           <div className="persona-task-row__head">
@@ -475,7 +486,7 @@ export function ThreadDelegations({
               <span>{subtasks.length} {subtasks.length === 1 ? "sub-task" : "sub-tasks"}</span>
             )}
           </div>
-          {hasResult && <div className="persona-row persona-delegation-result">
+          {isTerminal && isDelivered && <div className="persona-row persona-delegation-result">
             {shortExcerpt && <span className="persona-muted">{shortExcerpt}</span>}
             {onJumpToResult && <button
               type="button"
@@ -483,6 +494,19 @@ export function ThreadDelegations({
               onClick={() => onJumpToResult(task)}
             >Result in conversation</button>}
           </div>}
+          {isTerminal && !isDelivered && <>
+            {shortExcerpt && <div className="persona-muted">{shortExcerpt}</div>}
+            {(task.deliveryState === "pending" || task.deliveryState === "submitting") && (
+              <div className="persona-muted">Result will post here after the current turn.</div>
+            )}
+            {task.deliveryState === "failed" && <PersonaWarning>
+              <div>Couldn’t post the result here.</div>
+              {task.deliveryError && <div className="persona-muted">{task.deliveryError}</div>}
+            </PersonaWarning>}
+            {task.deliveryState === "uncertain" && <PersonaWarning>
+              Couldn’t confirm the result posted here. Check above, or open the worker.
+            </PersonaWarning>}
+          </>}
           {isOpen && <div className="persona-task-details">
             {task.error && <PersonaWarning>{task.error}</PersonaWarning>}
             {subtasks.length > 0 && <div className="persona-subtasks">

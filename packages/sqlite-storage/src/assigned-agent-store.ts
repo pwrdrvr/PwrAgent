@@ -44,6 +44,9 @@ export const ASSIGNED_AGENT_SCHEMA = `
     error TEXT,
     owner_pid INTEGER NOT NULL,
     result_delivered INTEGER NOT NULL DEFAULT 0,
+    delivery_state TEXT NOT NULL DEFAULT 'none',
+    delivery_claim TEXT,
+    delivery_error TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   );
@@ -97,6 +100,7 @@ type DescribeTask = (ref: TaskThread) => {
 type LineageOptions = { limit?: number; includeContext?: boolean; latest?: boolean };
 
 export type AssignedDispatchStatus = "queued" | "submitting" | "running" | "completed" | "failed" | "interrupted" | "uncertain";
+export type AssignedDispatchDeliveryState = "none" | "pending" | "submitting" | "delivered" | "failed" | "uncertain";
 
 export type AssignedDispatchRecord = {
   requestId: string;
@@ -111,6 +115,9 @@ export type AssignedDispatchRecord = {
   error?: string;
   ownerPid: number;
   resultDelivered: boolean;
+  deliveryState: AssignedDispatchDeliveryState;
+  deliveryClaim?: string;
+  deliveryError?: string;
   createdAt: number;
   updatedAt: number;
 };
@@ -131,11 +138,16 @@ type RawDispatchRow = {
   error: string | null;
   owner_pid: number;
   result_delivered: number;
+  delivery_state: AssignedDispatchDeliveryState | null;
+  delivery_claim: string | null;
+  delivery_error: string | null;
   created_at: number;
   updated_at: number;
 };
 
 function parseDispatchRow(row: RawDispatchRow): AssignedDispatchRecord {
+  const deliveryState: AssignedDispatchDeliveryState = row.delivery_state
+    ?? (row.result_delivered !== 0 ? "delivered" : "none");
   return {
     requestId: row.request_id,
     roleId: row.role_id,
@@ -158,7 +170,10 @@ function parseDispatchRow(row: RawDispatchRow): AssignedDispatchRecord {
     status: row.status,
     ...(row.error ? { error: row.error } : {}),
     ownerPid: row.owner_pid,
-    resultDelivered: row.result_delivered !== 0,
+    resultDelivered: deliveryState === "delivered",
+    deliveryState,
+    ...(row.delivery_claim ? { deliveryClaim: row.delivery_claim } : {}),
+    ...(row.delivery_error ? { deliveryError: row.delivery_error } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -233,28 +248,58 @@ export class AssignedAgentStore {
     return typeof value === "string" ? JSON.parse(value) as AssignedAgent : undefined;
   }
 
-  /** Reconcile abandoned in-flight operator dispatches lazily; zero writes when none are dead. */
-  reconcileDispatches(): number {
-    const owners = this.state.raw.prepare(`
+  /** Reconcile abandoned in-flight operator dispatches and delivery claims lazily; zero writes when none are dead/stale. */
+  reconcileDispatches(activeDeliveryClaimPrefix?: string): number {
+    const dispatchOwners = this.state.raw.prepare(`
       SELECT DISTINCT owner_pid FROM assigned_dispatches
       WHERE status IN ('queued', 'submitting', 'running')
     `).pluck().all() as number[];
-    const dead = owners.filter((pid) => !this.alive(pid));
-    if (!dead.length) return 0;
+    const deadDispatchOwners = dispatchOwners.filter((pid) => !this.alive(pid));
+
+    const submittingDeliveries = this.state.raw.prepare(`
+      SELECT request_id, owner_pid, delivery_claim FROM assigned_dispatches
+      WHERE delivery_state = 'submitting'
+    `).all() as { request_id: string; owner_pid: number; delivery_claim: string | null }[];
+    const staleDeliveryIds = submittingDeliveries
+      .filter((row) =>
+        !this.alive(row.owner_pid)
+        || (activeDeliveryClaimPrefix !== undefined
+          && (!row.delivery_claim || !row.delivery_claim.startsWith(activeDeliveryClaimPrefix + ":"))),
+      )
+      .map((row) => row.request_id);
+
+    if (!deadDispatchOwners.length && !staleDeliveryIds.length) return 0;
     const now = Date.now();
-    const deadJson = JSON.stringify(dead);
     return this.state.raw.transaction(() => {
-      const info = this.state.raw.prepare(`
-        UPDATE assigned_dispatches
-        SET status = CASE WHEN status = 'submitting' THEN 'uncertain' ELSE 'interrupted' END,
-            error = COALESCE(error, CASE WHEN status = 'submitting'
-              THEN 'Previous dispatch may have reached the provider before restart. Check the worker before retrying.'
-              ELSE 'The task was interrupted before completion.' END),
-            updated_at = ?
-        WHERE status IN ('queued', 'submitting', 'running')
-          AND owner_pid IN (SELECT value FROM json_each(?))
-      `).run(now, deadJson);
-      return info.changes;
+      let changes = 0;
+      if (deadDispatchOwners.length) {
+        const deadJson = JSON.stringify(deadDispatchOwners);
+        const info = this.state.raw.prepare(`
+          UPDATE assigned_dispatches
+          SET status = CASE WHEN status = 'submitting' THEN 'uncertain' ELSE 'interrupted' END,
+              error = COALESCE(error, CASE WHEN status = 'submitting'
+                THEN 'Previous dispatch may have reached the provider before restart. Check the worker before retrying.'
+                ELSE 'The task was interrupted before completion.' END),
+              updated_at = ?
+          WHERE status IN ('queued', 'submitting', 'running')
+            AND owner_pid IN (SELECT value FROM json_each(?))
+        `).run(now, deadJson);
+        changes += info.changes;
+      }
+      if (staleDeliveryIds.length) {
+        const staleJson = JSON.stringify(staleDeliveryIds);
+        const info = this.state.raw.prepare(`
+          UPDATE assigned_dispatches
+          SET delivery_state = 'uncertain',
+              result_delivered = 0,
+              delivery_error = COALESCE(delivery_error, 'Result delivery may have reached the conversation before restart. Check the conversation or worker thread.'),
+              updated_at = ?
+          WHERE delivery_state = 'submitting'
+            AND request_id IN (SELECT value FROM json_each(?))
+        `).run(now, staleJson);
+        changes += info.changes;
+      }
+      return changes;
     }).immediate();
   }
 
@@ -295,7 +340,15 @@ export class AssignedAgentStore {
     return rows.map(parseDispatchRow);
   }
 
-  beginDispatch(record: Omit<AssignedDispatchRecord, "ownerPid" | "resultDelivered" | "createdAt" | "updatedAt">): {
+  beginDispatch(
+    record: Omit<
+      AssignedDispatchRecord,
+      "ownerPid" | "resultDelivered" | "deliveryState" | "deliveryClaim" | "deliveryError" | "createdAt" | "updatedAt"
+    > & {
+      deliveryState?: AssignedDispatchDeliveryState;
+      deliveryError?: string;
+    },
+  ): {
     dispatch: AssignedDispatchRecord;
     duplicate: boolean;
   } {
@@ -307,17 +360,21 @@ export class AssignedAgentStore {
         return { dispatch: parseDispatchRow(existing), duplicate: true };
       }
       const now = Date.now();
+      const deliveryState: AssignedDispatchDeliveryState = record.deliveryState ?? "none";
+      const resultDelivered = deliveryState === "delivered" ? 1 : 0;
       this.state.raw.prepare(`
         INSERT INTO assigned_dispatches (
           request_id, role_id, role_slug, role_name, project_key,
           origin_backend, origin_thread_id, worker_backend, worker_thread_id, worker_turn_id,
-          title, status, error, owner_pid, result_delivered, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+          title, status, error, owner_pid, result_delivered, delivery_state, delivery_claim, delivery_error,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
       `).run(
         record.requestId, record.roleId, record.roleSlug, record.roleName, record.projectKey ?? null,
         record.origin?.backend ?? null, record.origin?.threadId ?? null,
         record.worker?.backend ?? null, record.worker?.threadId ?? null, record.worker?.turnId ?? null,
-        record.title, record.status, record.error ?? null, process.pid, now, now,
+        record.title, record.status, record.error ?? null, process.pid, resultDelivered,
+        deliveryState, record.deliveryError ?? null, now, now,
       );
       const inserted = this.state.raw.prepare("SELECT * FROM assigned_dispatches WHERE request_id = ?")
         .get(record.requestId) as RawDispatchRow;
@@ -331,6 +388,9 @@ export class AssignedAgentStore {
       status?: AssignedDispatchStatus;
       worker?: TaskActor;
       error?: string | null;
+      deliveryState?: AssignedDispatchDeliveryState;
+      deliveryClaim?: string | null;
+      deliveryError?: string | null;
     },
   ): AssignedDispatchRecord | undefined {
     return this.state.raw.transaction(() => {
@@ -338,6 +398,9 @@ export class AssignedAgentStore {
         .get(requestId) as RawDispatchRow | undefined;
       if (!existing) return undefined;
       const now = Date.now();
+      const nextDeliveryState: AssignedDispatchDeliveryState = patch.deliveryState
+        ?? existing.delivery_state
+        ?? (existing.result_delivered !== 0 ? "delivered" : "none");
       this.state.raw.prepare(`
         UPDATE assigned_dispatches
         SET status = ?,
@@ -345,6 +408,10 @@ export class AssignedAgentStore {
             worker_thread_id = ?,
             worker_turn_id = ?,
             error = ?,
+            delivery_state = ?,
+            delivery_claim = ?,
+            delivery_error = ?,
+            result_delivered = ?,
             updated_at = ?
         WHERE request_id = ?
       `).run(
@@ -353,6 +420,10 @@ export class AssignedAgentStore {
         patch.worker ? patch.worker.threadId : existing.worker_thread_id,
         patch.worker?.turnId ?? existing.worker_turn_id,
         patch.error === undefined ? existing.error : patch.error,
+        nextDeliveryState,
+        patch.deliveryClaim === undefined ? existing.delivery_claim : patch.deliveryClaim,
+        patch.deliveryError === undefined ? existing.delivery_error : patch.deliveryError,
+        nextDeliveryState === "delivered" ? 1 : 0,
         now,
         requestId,
       );
@@ -362,11 +433,107 @@ export class AssignedAgentStore {
     }).immediate();
   }
 
-  /** Atomic exactly-once fence for delivering a completed dispatch result back to its origin thread. */
+  /**
+   * Durable at-most-once fence immediately before provider submission for an origin wakeup.
+   * Only succeeds once while delivery_state = 'pending' and delivery_claim IS NULL.
+   */
+  claimDispatchDelivery(
+    requestId: string,
+    origin: TaskThread,
+    claimToken: string,
+  ): AssignedDispatchRecord | undefined {
+    return this.state.raw.transaction(() => {
+      const now = Date.now();
+      const info = this.state.raw.prepare(`
+        UPDATE assigned_dispatches
+        SET delivery_state = 'submitting',
+            delivery_claim = ?,
+            owner_pid = ?,
+            updated_at = ?
+        WHERE request_id = ?
+          AND origin_backend = ?
+          AND origin_thread_id = ?
+          AND status IN ('completed', 'failed')
+          AND delivery_state = 'pending'
+          AND delivery_claim IS NULL
+      `).run(claimToken, process.pid, now, requestId, origin.backend, origin.threadId);
+      if (info.changes === 0) return undefined;
+      const row = this.state.raw.prepare("SELECT * FROM assigned_dispatches WHERE request_id = ?")
+        .get(requestId) as RawDispatchRow;
+      return parseDispatchRow(row);
+    }).immediate();
+  }
+
+  /**
+   * Settle a delivery state without ever modifying the worker task's own status or error.
+   * - 'delivered' | 'uncertain': transitions only from 'submitting' matching claimToken.
+   * - 'failed': transitions only from unclaimed 'pending' (failure strictly before provider submission).
+   */
+  settleDispatchDelivery(
+    requestId: string,
+    result: "delivered" | "uncertain" | "failed",
+    options?: { claimToken?: string; error?: string | null },
+  ): boolean {
+    return this.state.raw.transaction(() => {
+      const now = Date.now();
+      if (result === "failed") {
+        const info = this.state.raw.prepare(`
+          UPDATE assigned_dispatches
+          SET delivery_state = 'failed',
+              result_delivered = 0,
+              delivery_error = ?,
+              updated_at = ?
+          WHERE request_id = ?
+            AND delivery_state = 'pending'
+            AND delivery_claim IS NULL
+        `).run(options?.error ?? null, now, requestId);
+        return info.changes > 0;
+      }
+      const info = options?.claimToken
+        ? this.state.raw.prepare(`
+            UPDATE assigned_dispatches
+            SET delivery_state = ?,
+                result_delivered = ?,
+                delivery_error = ?,
+                updated_at = ?
+            WHERE request_id = ?
+              AND delivery_state = 'submitting'
+              AND delivery_claim = ?
+          `).run(result, result === "delivered" ? 1 : 0, options.error ?? null, now, requestId, options.claimToken)
+        : this.state.raw.prepare(`
+            UPDATE assigned_dispatches
+            SET delivery_state = ?,
+                result_delivered = ?,
+                delivery_error = ?,
+                updated_at = ?
+            WHERE request_id = ?
+              AND delivery_state = 'submitting'
+          `).run(result, result === "delivered" ? 1 : 0, options?.error ?? null, now, requestId);
+      return info.changes > 0;
+    }).immediate();
+  }
+
+  /** List terminal dispatches whose origin delivery is unclaimed and safe to submit/recover. */
+  pendingDeliveries(activeDeliveryClaimPrefix?: string): AssignedDispatchRecord[] {
+    this.reconcileDispatches(activeDeliveryClaimPrefix);
+    const rows = this.state.raw.prepare(`
+      SELECT * FROM assigned_dispatches
+      WHERE origin_backend IS NOT NULL
+        AND origin_thread_id IS NOT NULL
+        AND status IN ('completed', 'failed')
+        AND delivery_state = 'pending'
+        AND delivery_claim IS NULL
+      ORDER BY updated_at ASC
+    `).all() as RawDispatchRow[];
+    return rows.map(parseDispatchRow);
+  }
+
+  /** Legacy helper to mark a seeded/test dispatch delivered without overriding existing delivery claims. */
   markDispatchResultDelivered(requestId: string): boolean {
     const info = this.state.raw.prepare(`
-      UPDATE assigned_dispatches SET result_delivered = 1, updated_at = ?
-      WHERE request_id = ? AND result_delivered = 0
+      UPDATE assigned_dispatches
+      SET result_delivered = 1, delivery_state = 'delivered', delivery_error = NULL, updated_at = ?
+      WHERE request_id = ? AND result_delivered = 0 AND delivery_state IN ('none', 'pending', 'submitting')
     `).run(Date.now(), requestId);
     return info.changes > 0;
   }

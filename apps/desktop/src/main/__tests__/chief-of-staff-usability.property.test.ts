@@ -247,6 +247,7 @@ it("scales describeTasks linearly across 200 dispatches and 400 child edges with
       createdAt: 1000 + i,
       updatedAt: 2000 + i,
       resultDelivered: true,
+      deliveryState: "delivered",
     });
     for (let j = 0; j < 2; j++) {
       recent.push({

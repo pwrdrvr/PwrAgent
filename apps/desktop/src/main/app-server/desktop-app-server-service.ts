@@ -4509,6 +4509,7 @@ class DesktopAppServerService {
     const canonicalize = (url: string) => this.prRepositoryAliases.canonicalizeUrl(url);
     const registry = getDesktopBackendRegistry();
     registry.assignedAgents = new DesktopAssignedAgents(registry);
+    void registry.assignedAgents.recoverPendingDeliveries().catch(() => undefined);
     this.workflows = new WorkflowService(getDesktopBackendRegistry(), (actor, node) =>
       observeWorkflowCondition(actor, node,
         (condition) => this.readDependencyThread(condition),

@@ -20,9 +20,22 @@ export type PersonaRelationship = {
   label: string;
 };
 
+export type PersonaDeliveryState = "none" | "pending" | "submitting" | "delivered" | "failed" | "uncertain";
+
 export type PersonaInstructionSummary = {
   templateId?: string;
+  /** Raw template source text. */
   body?: string;
+  /** Rendered instructions text sent to the worker before each task (when renderable). */
+  rendered?: string;
+  /** True when rendered text differs from the raw template source (fragments/tokens expanded). */
+  renderedDiffers?: boolean;
+  /** True when rendering depends on the project chosen at dispatch time (profile-scoped role). */
+  dependsOnProject?: boolean;
+  /** Render/preview error if the template cannot currently be filled in. */
+  renderError?: string;
+  /** True when instructions are turned off by an override. */
+  skipped?: boolean;
   version?: string;
   scope?: string;
   missing?: boolean;
@@ -64,6 +77,8 @@ export type PersonaTaskSummary = {
   /** Session-only live result excerpt (never persisted to SQLite). */
   resultExcerpt?: string;
   resultDelivered?: boolean;
+  deliveryState?: PersonaDeliveryState;
+  deliveryError?: string;
   children?: PersonaTaskSummary[];
 };
 
@@ -88,6 +103,8 @@ export type PersonaDispatchResult = {
   worker?: TaskThread & { turnId?: string };
   origin?: TaskThread;
   resultExcerpt?: string;
+  deliveryState?: PersonaDeliveryState;
+  deliveryError?: string;
   error?: string;
   duplicate?: boolean;
 };

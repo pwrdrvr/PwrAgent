@@ -1,12 +1,11 @@
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent, type WebContents } from "electron";
-import type { AssignedAgent, TaskThread } from "@pwragent/shared/assigned-agents";
+import type { TaskThread } from "@pwragent/shared/assigned-agents";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { backendDefaultModel, backendDefaultReasoningEffort } from "@pwragent/shared/model-defaults";
 import type {
   PersonaDirectory,
   PersonaDispatchRequest,
   PersonaDispatchResult,
-  PersonaInstructionSummary,
   PersonaMutation,
   PersonaPromptOption,
 } from "@pwragent/shared/persona-directory";
@@ -18,6 +17,7 @@ import {
   describeTasks,
   describeWorkers,
   resolveConfigurableRoleTools,
+  resolveRoleInstructions,
   roleChange,
 } from "../../assigned-agents/persona-directory";
 import { getDesktopAutomationService } from "../../automations/desktop-automation-service";
@@ -59,53 +59,6 @@ function uniqueManagedPromptName(baseName: string, usedNames: ReadonlySet<string
   return `${base.slice(0, 52)}-${Date.now().toString(36)}`;
 }
 
-async function resolveRoleInstructions(
-  root: string,
-  roles: AssignedAgent[],
-  globalPromptMap: ReadonlyMap<string, PersonaPromptOption>,
-): Promise<Record<string, PersonaInstructionSummary>> {
-  const result: Record<string, PersonaInstructionSummary> = {};
-  const projectServices = new Map<string, PromptTemplateService>();
-  for (const role of roles) {
-    if (!role.instructionsTemplateId) continue;
-    const globalHit = globalPromptMap.get(role.instructionsTemplateId);
-    if (role.scope === "project" && role.projectKey) {
-      const projectPath = role.projectKey.replace(/^directory:/, "");
-      let service = projectServices.get(projectPath);
-      if (!service) {
-        service = new PromptTemplateService(root, { projectPath });
-        projectServices.set(projectPath, service);
-      }
-      try {
-        const resolved = await service.get(role.instructionsTemplateId);
-        result[role.id] = {
-          templateId: role.instructionsTemplateId,
-          body: resolved.body,
-          version: resolved.version,
-          scope: resolved.scope,
-        };
-        continue;
-      } catch {
-        // Fall through to missing marker below.
-      }
-    }
-    if (globalHit) {
-      result[role.id] = {
-        templateId: role.instructionsTemplateId,
-        body: globalHit.body,
-        version: globalHit.version,
-        scope: globalHit.scope,
-      };
-    } else {
-      result[role.id] = {
-        templateId: role.instructionsTemplateId,
-        missing: true,
-      };
-    }
-  }
-  return result;
-}
-
 async function directory(event: IpcMainInvokeEvent, input?: PersonaMutation): Promise<PersonaDirectory> {
   const registry = operator(event);
   const [projects, catalog] = await Promise.all([
@@ -116,6 +69,8 @@ async function directory(event: IpcMainInvokeEvent, input?: PersonaMutation): Pr
   const assignedAgents = registry.assignedAgents;
   const store = assignedAgents?.store;
   if (!store || !assignedAgents) throw new Error("Assigned roles unavailable");
+  subscribeAssignedAgents(assignedAgents);
+  await assignedAgents.recoverPendingDeliveries(() => invalidate("personas:changed"));
   const localProjects = projects.filter(project => !project.remoteOnly);
   const keys = localProjects.map(project => project.key);
   const root = resolvePwragentRoot();
@@ -264,6 +219,16 @@ async function dispatch(event: IpcMainInvokeEvent, request: PersonaDispatchReque
 
 let subscribed: SetupProposalOperator | undefined;
 let unsubscribe: (() => void) | undefined;
+let subscribedAssignedAgents: { subscribe: (listener: () => void) => () => void } | undefined;
+let unsubscribeAssignedAgents: (() => void) | undefined;
+
+function subscribeAssignedAgents(service: { subscribe: (listener: () => void) => () => void }) {
+  if (service !== subscribedAssignedAgents) {
+    unsubscribeAssignedAgents?.();
+    subscribedAssignedAgents = service;
+    unsubscribeAssignedAgents = service.subscribe(() => invalidate("personas:changed"));
+  }
+}
 
 function proposals(event: IpcMainInvokeEvent) {
   const service = operator(event).setupProposalOperator;

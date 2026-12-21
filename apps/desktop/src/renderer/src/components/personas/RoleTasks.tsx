@@ -66,22 +66,29 @@ export function createDispatchRequestId(): string {
  * without speaking on initial mount.
  */
 export function useTaskStatusAnnouncement(tasks: readonly PersonaTaskSummary[]): string {
-  const seenRef = useRef<Map<string, string>>(new Map());
+  const seenRef = useRef<Map<string, { status: string; delivery?: string }>>(new Map());
   const initializedRef = useRef(false);
   const [announcement, setAnnouncement] = useState("");
 
   useEffect(() => {
     const previous = seenRef.current;
-    const next = new Map<string, string>();
+    const next = new Map<string, { status: string; delivery?: string }>();
     const changes: string[] = [];
 
     for (const task of tasks) {
       const label = taskStatusLabel(task.status);
-      next.set(task.id, label);
+      const delivery = task.deliveryState;
+      next.set(task.id, { status: label, delivery });
       if (initializedRef.current) {
         const prior = previous.get(task.id);
-        if (prior && prior !== label) {
+        if (prior && prior.status !== label) {
           changes.push(`${task.roleName ?? "Role"} task ${label}`);
+        } else if (prior && prior.delivery !== delivery) {
+          if (delivery === "failed") {
+            changes.push(`${task.roleName ?? "Role"} result couldn’t be posted`);
+          } else if (delivery === "uncertain") {
+            changes.push(`${task.roleName ?? "Role"} result delivery couldn’t be confirmed`);
+          }
         }
       }
     }
@@ -357,6 +364,20 @@ export function RoleTasksList({
             {isOpen && <div className="persona-task-details">
               {task.resultExcerpt && <div className="persona-task-excerpt">{task.resultExcerpt}</div>}
               {task.error && <PersonaWarning>{task.error}</PersonaWarning>}
+              {task.parent && (task.status === "completed" || task.status === "failed") && <>
+                {(task.deliveryState === "pending" || task.deliveryState === "submitting") && (
+                  <div className="persona-muted">
+                    Waiting to post the result to {task.startedByLabel?.trim() || "the conversation"}.
+                  </div>
+                )}
+                {task.deliveryState === "failed" && <PersonaWarning>
+                  <div>Couldn’t post the result to {task.startedByLabel?.trim() || "the conversation"}.</div>
+                  {task.deliveryError && <div className="persona-muted">{task.deliveryError}</div>}
+                </PersonaWarning>}
+                {task.deliveryState === "uncertain" && <PersonaWarning>
+                  Couldn’t confirm the result reached {task.startedByLabel?.trim() || "the conversation"}. Check that conversation or the worker thread.
+                </PersonaWarning>}
+              </>}
               <SubtaskList childrenTasks={subtasks} onOpenThread={onOpenThread} />
               <div className="persona-row">
                 {task.child && <button

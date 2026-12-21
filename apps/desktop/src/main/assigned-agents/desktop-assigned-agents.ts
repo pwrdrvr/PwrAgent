@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
+import path from "node:path";
 import {
   factoryAgent, parseFactorySelection, type FactorySelection, type TurnRouteDecision, type TurnRouteTarget,
 } from "@pwragent/shared/turn-routing";
-import { PromptTemplateService, promptReceipt } from "../saved-prompts/prompt-template-service";
+import { PromptSkipped, PromptTemplateService, promptReceipt } from "../saved-prompts/prompt-template-service";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ModelWorkerBusy } from "@pwragent/owner-core/ordered-model-dispatch";
 import { AssignedAgentService } from "@pwragent/owner-core/assigned-agent-service";
@@ -82,6 +84,61 @@ export class DesktopAssignedAgents {
   private readonly liveExcerpts = new Map<string, string>();
   private readonly liveTurnExcerpts = new Map<string, string>();
   private readonly activeOperatorDispatches = new Map<string, Promise<PersonaDispatchResult>>();
+  private readonly activeDeliveries = new Map<string, Promise<void>>();
+  private readonly deliveryClaimPrefix = randomUUID();
+  private readonly changeListeners = new Set<() => void>();
+
+  subscribe(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  private notifyChanged(extra?: () => void) {
+    extra?.();
+    for (const listener of this.changeListeners) listener();
+  }
+
+  /**
+   * Provider-boundary fence for role-dispatch origin notifications, matching SetupProposal
+   * report delivery: claim durably before calling the provider, settle on acceptance or
+   * uncertain failure, and cancel only while unclaimed before provider dispatch.
+   */
+  readonly deliveryFence = {
+    claim: (entry: TaskThread & { id: string }): ((result: "accepted" | "uncertain") => void) | undefined => {
+      if (!entry.id.startsWith("role-dispatch:")) return undefined;
+      const requestId = entry.id.slice("role-dispatch:".length);
+      if (!requestId) return undefined;
+      const claimToken = `${this.deliveryClaimPrefix}:${requestId}`;
+      const claimed = this.store.claimDispatchDelivery(requestId, entry, claimToken);
+      if (!claimed) return undefined;
+      return (result: "accepted" | "uncertain") => {
+        const settled = this.store.settleDispatchDelivery(
+          requestId,
+          result === "accepted" ? "delivered" : "uncertain",
+          {
+            claimToken,
+            error: result === "uncertain"
+              ? "Result delivery to the conversation could not be confirmed. Check the conversation or worker thread."
+              : null,
+          },
+        );
+        if (settled) this.notifyChanged();
+      };
+    },
+    cancel: (entry: TaskThread & { id: string }, reason?: string): void => {
+      if (!entry.id.startsWith("role-dispatch:")) return;
+      const requestId = entry.id.slice("role-dispatch:".length);
+      if (!requestId) return;
+      const safeReason = reason?.trim()
+        ? redactSecretStringValue(reason.trim()).slice(0, 512)
+        : "Result could not be posted to the conversation.";
+      if (this.store.settleDispatchDelivery(requestId, "failed", { error: safeReason })) {
+        this.notifyChanged();
+      }
+    },
+  };
   private unsubscribe?: () => void;
   private readonly lifecycle: AssignedAgentService;
   private readonly shutdown = new AbortController();
@@ -145,6 +202,8 @@ export class DesktopAssignedAgents {
       ...(record.worker ? { worker: record.worker } : {}),
       ...(record.origin ? { origin: record.origin } : {}),
       ...(this.liveExcerpts.get(record.requestId) ? { resultExcerpt: this.liveExcerpts.get(record.requestId) } : {}),
+      ...(record.deliveryState !== "none" ? { deliveryState: record.deliveryState } : {}),
+      ...(record.deliveryError ? { deliveryError: record.deliveryError } : {}),
       ...(record.error ? { error: record.error } : {}),
       ...(duplicate ? { duplicate: true } : {}),
     };
@@ -694,10 +753,15 @@ export class DesktopAssignedAgents {
               if (live.instructionsTemplateId) {
                 const templateService = new PromptTemplateService(
                   options.pwragentRoot ?? this.pwragentRoot ?? resolvePwragentRoot(),
-                  { projectPath },
+                  { projectPath, repo: { name: path.basename(projectPath), path: projectPath } },
                 );
-                const rendered = await templateService.render(live.instructionsTemplateId);
-                prompt = rendered + "\n\n" + task;
+                try {
+                  const rendered = await templateService.render(live.instructionsTemplateId);
+                  prompt = rendered + "\n\n" + task;
+                } catch (error) {
+                  if (!(error instanceof PromptSkipped)) throw error;
+                  prompt = task;
+                }
               }
             },
             create: async (agent, recheck) => {
@@ -803,8 +867,10 @@ export class DesktopAssignedAgents {
           status: "completed",
           worker: { backend: outcome.backend, threadId: outcome.threadId, turnId: outcome.turnId },
           error: null,
+          deliveryState: origin ? "pending" : "none",
+          deliveryError: null,
         });
-        options.onChanged?.();
+        this.notifyChanged(options.onChanged);
         const finalResult = completed
           ? this.toDispatchResult(completed)
           : {
@@ -816,12 +882,15 @@ export class DesktopAssignedAgents {
               status: "completed" as const,
               worker: { backend: outcome.backend, threadId: outcome.threadId, turnId: outcome.turnId },
               origin,
+              ...(origin ? { deliveryState: "pending" as const } : {}),
               resultExcerpt: excerpt,
             };
         resolveAdmittedOnce(finalResult);
-        if (origin && this.store.markDispatchResultDelivered(requestId)) {
-          await this.deliverDispatchResultToOrigin(origin, role, outcome, excerpt, requestId, title);
-          options.onChanged?.();
+        if (origin && completed) {
+          // Isolated from worker execution: a wake failure must NEVER rewrite a completed worker task as failed.
+          await this.deliverResultForRecord(completed, { excerpt, onChanged: options.onChanged });
+          const refreshed = this.store.getDispatch(requestId);
+          return refreshed ? this.toDispatchResult(refreshed) : finalResult;
         }
         return finalResult;
       } catch (error) {
@@ -830,21 +899,20 @@ export class DesktopAssignedAgents {
           : "Task dispatch failed.";
         const current = this.store.getDispatch(requestId);
         const failedStatus = current?.status === "submitting" ? "uncertain" : "failed";
-        const failed = this.store.updateDispatch(requestId, { status: failedStatus, error: message });
-        options.onChanged?.();
+        const shouldNotifyOrigin = Boolean(origin && resolvedAdmitted && failedStatus === "failed");
+        const failed = this.store.updateDispatch(requestId, {
+          status: failedStatus,
+          error: message,
+          deliveryState: shouldNotifyOrigin ? "pending" : "none",
+          deliveryError: null,
+        });
+        this.notifyChanged(options.onChanged);
         if (!resolvedAdmitted) {
           rejectAdmittedOnce(error instanceof Error ? error : new Error(message));
-        } else if (origin && this.store.markDispatchResultDelivered(requestId)) {
-          await this.host.deliverOwnerWakeup(
-            {
-              ...origin,
-              text: `${role.name} could not finish "${title}": ${message}`,
-            },
-            "role-dispatch:" + requestId,
-            `${role.name} task failed`,
-            requestId,
-          ).catch(() => undefined);
-          options.onChanged?.();
+        } else if (shouldNotifyOrigin && failed) {
+          await this.deliverResultForRecord(failed, { onChanged: options.onChanged });
+          const refreshed = this.store.getDispatch(requestId);
+          if (refreshed) return this.toDispatchResult(refreshed);
         }
         return failed
           ? this.toDispatchResult(failed)
@@ -869,29 +937,103 @@ export class DesktopAssignedAgents {
     return await admitted.promise;
   }
 
-  private async deliverDispatchResultToOrigin(
-    origin: TaskThread,
-    role: AssignedAgent,
-    worker: TaskActor & { text: string },
-    excerpt: string | undefined,
-    requestId: string,
-    title: string,
-  ) {
-    const lineage = this.lineage(worker, { lineageFocus: worker, lineageLimit: 16 });
-    const childLinks = lineage.root.children.map((child) =>
-      `- ${child.roleName ?? child.title} (${child.agentMode === "isolated" ? "Per task" : "Standing"} · ${child.status}): ${formatThreadLink(child.title, child.threadRef)}`,
-    );
+  /**
+   * Recover unclaimed pending origin deliveries and reconcile stale in-flight claims after restart.
+   * Zero writes when idle; never blindly retries claimed/uncertain deliveries; never re-invokes workers.
+   */
+  async recoverPendingDeliveries(onChanged?: () => void): Promise<void> {
+    const reconciled = this.store.reconcileDispatches(this.deliveryClaimPrefix);
+    if (reconciled > 0) this.notifyChanged(onChanged);
+    const pending = this.store.pendingDeliveries(this.deliveryClaimPrefix);
+    for (const record of pending) {
+      await this.deliverResultForRecord(record, {
+        excerpt: this.liveExcerpts.get(record.requestId),
+        onChanged,
+      });
+    }
+  }
+
+  private buildOriginWakeupText(record: AssignedDispatchRecord, excerpt?: string): { text: string; title: string } {
+    if (record.status === "failed") {
+      const reason = record.error?.trim() || "Task dispatch failed.";
+      const lines = [
+        `${record.roleName} could not finish "${record.title}": ${reason}`,
+        ...(record.worker ? [`Worker: ${formatThreadLink(record.roleName, record.worker)}`] : []),
+      ];
+      return { text: lines.join("\n"), title: `${record.roleName} task failed` };
+    }
+    const childLinks = record.worker
+      ? this.lineage(record.worker, { lineageFocus: record.worker, lineageLimit: 16 }).root.children.map((child) =>
+          `- ${child.roleName ?? child.title} (${child.agentMode === "isolated" ? "Per task" : "Standing"} · ${child.status}): ${formatThreadLink(child.title, child.threadRef)}`,
+        )
+      : [];
     const lines = [
-      `${role.name} finished "${title}".`,
-      `Worker: ${formatThreadLink(role.name, worker)}`,
+      `${record.roleName} finished "${record.title}".`,
+      ...(record.worker ? [`Worker: ${formatThreadLink(record.roleName, record.worker)}`] : []),
       ...(childLinks.length ? ["Delegated work:", ...childLinks] : []),
       ...(excerpt ? ["", excerpt] : []),
     ];
-    await this.host.deliverOwnerWakeup(
-      { ...origin, text: lines.join("\n") },
-      "role-dispatch:" + requestId,
-      `${role.name} finished`,
-      requestId,
-    ).catch(() => undefined);
+    return { text: lines.join("\n"), title: `${record.roleName} finished` };
+  }
+
+  private deliverResultForRecord(
+    record: AssignedDispatchRecord,
+    options?: { excerpt?: string; onChanged?: () => void },
+  ): Promise<void> {
+    const { requestId } = record;
+    const inflight = this.activeDeliveries.get(requestId);
+    if (inflight) return inflight;
+    const run = (async () => {
+      const live = this.store.getDispatch(requestId);
+      if (!live || !live.origin || live.deliveryState !== "pending" || live.deliveryClaim) return;
+      const queueEntryId = "role-dispatch:" + requestId;
+      if (this.host.hasQueuedTurn?.({ ...live.origin, queueEntryId })) return;
+
+      const { text, title } = this.buildOriginWakeupText(live, options?.excerpt ?? this.liveExcerpts.get(requestId));
+      const usesHostFence = Boolean(this.host.usesDurableRoleDeliveryFence);
+
+      if (usesHostFence) {
+        try {
+          await this.host.deliverOwnerWakeup({ ...live.origin, text }, queueEntryId, title, requestId);
+        } catch (error) {
+          const safeError = error instanceof Error
+            ? redactSecretStringValue(error.message).slice(0, 512)
+            : "Result could not be posted to the conversation.";
+          const after = this.store.getDispatch(requestId);
+          if (after?.deliveryState === "pending" && !after.deliveryClaim) {
+            this.store.settleDispatchDelivery(requestId, "failed", { error: safeError });
+          } else if (after?.deliveryState === "submitting") {
+            this.store.settleDispatchDelivery(requestId, "uncertain", {
+              claimToken: after.deliveryClaim,
+              error: safeError,
+            });
+          }
+        } finally {
+          this.notifyChanged(options?.onChanged);
+        }
+        return;
+      }
+
+      // Direct/mock host without a turn-queue provider-boundary fence:
+      // claim durably before calling deliverOwnerWakeup, then settle delivered or uncertain.
+      const claimToken = `${this.deliveryClaimPrefix}:${requestId}`;
+      const claimed = this.store.claimDispatchDelivery(requestId, live.origin, claimToken);
+      if (!claimed) return;
+      try {
+        await this.host.deliverOwnerWakeup({ ...live.origin, text }, queueEntryId, title, requestId);
+        this.store.settleDispatchDelivery(requestId, "delivered", { claimToken, error: null });
+      } catch (error) {
+        const safeError = error instanceof Error
+          ? redactSecretStringValue(error.message).slice(0, 512)
+          : "Result delivery to the conversation could not be confirmed.";
+        this.store.settleDispatchDelivery(requestId, "uncertain", { claimToken, error: safeError });
+      } finally {
+        this.notifyChanged(options?.onChanged);
+      }
+    })().finally(() => {
+      this.activeDeliveries.delete(requestId);
+    });
+    this.activeDeliveries.set(requestId, run);
+    return run;
   }
 }
