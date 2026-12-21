@@ -67,7 +67,11 @@ export class FederationNavigationPageDeltas {
   encode(
     requester: string, connection: object, request: FederationNavigationPageRequest, page: NavigationQueryPage,
   ): FederationNavigationPageResult {
-    const key = ownerPageKey(requester, request);
+    // Pin cursors change with each generation. After the authorized read has
+    // validated the cursor, index that page by its owner-provided offset.
+    const key = request.readReason === "pins" && request.query.kind === "group-members"
+      ? ownerPageKey(requester, { ...request, cursor: undefined }) + ":" + (page.rangeStart ?? 0)
+      : ownerPageKey(requester, request);
     const kind = collection(page);
     const scope = JSON.stringify([page.ownerEpoch, page.queryKey, page.rangeStart ?? 0, kind]);
     // Two reads can echo the same token and finish in either order. Keep

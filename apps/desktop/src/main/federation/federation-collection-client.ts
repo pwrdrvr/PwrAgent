@@ -16,14 +16,16 @@ import { expandOwnerPage } from "./federation-navigation-page-deltas";
 import { FEDERATION_COLLECTION_PAGE_ROWS } from "./federation-collection-reads";
 import { hasFederationErrorCode, type FederationRpcRequestOptions } from "./federation-rpc";
 
+type PinPageBases = Map<number, { token: string; page: NavigationQueryPage }>;
+
 /** One retained complete baseline per bounded root query; replaced atomically after a successful read. */
 export type PinnedNavigationReadState = Map<string, {
   queryKey: string;
   revision: string;
   ownerEpoch: string;
   directoryGitProof?: NavigationDirectoryGitProof;
-  /** Raw single-page owner projection. Its rows are shared with threads, before viewer stamping. */
-  patchBase?: { token: string; page: NavigationQueryPage };
+  /** Raw owner pages by starting offset, sharing rows with threads before viewer stamping. */
+  patchBases?: PinPageBases;
   threads: NavigationThreadSummary[];
 }>;
 
@@ -78,7 +80,7 @@ export async function readFederationPinnedSnapshot(
         const batch = roots.slice(offset, offset + NAVIGATION_QUERY_MAX_PAGE_ROWS);
         const batchKey = JSON.stringify(batch);
         const baseline = state?.get(batchKey);
-        let patchBase: { token: string; page: NavigationQueryPage } | undefined;
+        let patchBases: PinPageBases = new Map();
         const batchThreads: NavigationThreadSummary[] = [];
         let batchProof: NavigationDirectoryGitProof | undefined;
         let ownerEpoch: string | undefined;
@@ -88,21 +90,22 @@ export async function readFederationPinnedSnapshot(
         let revision: string | undefined;
         const cursors = new Set<string>();
         do {
-          // Continuations belong to an immutable generation. Never offer a prior
-          // generation's first page as their base or retain a partial group.
-          const offer = pageDeltas && state && !cursor;
+          // Follow only this generation's cursor. A previous complete read can
+          // supply rows for the same offset, never a cursor or a partial group.
+          const offer = pageDeltas && state !== undefined;
+          const base = baseline?.patchBases?.get(batchThreads.length);
           const request: FederationNavigationPageRequest = {
             protocol: 2, consumer: "main-sidebar", inventory: "owner", readReason: "pins",
             query: { kind: "group-members", roots: batch },
             pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS,
             ...(cursor ? { cursor } : baseline ? { completeBaselineRevision: baseline.revision } : {}),
-            ...(offer && { ownerPageBase: baseline?.patchBase?.token ?? "" }),
+            ...(offer && { ownerPageBase: base?.token ?? "" }),
           };
           let wire = await read(request);
           let page: NavigationQueryPage | undefined = wire;
           if (wire.ownerPagePatch) {
             if (!offer) throw new Error("Pinned navigation returned an unexpected page patch.");
-            page = expandOwnerPage(wire, baseline?.patchBase);
+            page = expandOwnerPage(wire, base);
             if (!page) {
               // Repair once, without either proof. Charge both replies to the
               // same collection and never install a second dependent delta.
@@ -127,7 +130,7 @@ export async function readFederationPinnedSnapshot(
             batchThreads.push(...baseline.threads);
             if (ownerEpoch === baseline.ownerEpoch) {
               batchProof = baseline.directoryGitProof;
-              if (offer) patchBase = baseline.patchBase;
+              if (offer && baseline.patchBases) patchBases = baseline.patchBases;
             }
             batchRevision = baseline.revision;
             batchQueryKey = baseline.queryKey;
@@ -140,8 +143,8 @@ export async function readFederationPinnedSnapshot(
             throw new Error("Pinned navigation returned an oversized, incomplete or inconsistent collection.");
           }
           revision = pageRevision;
-          if (wire.ownerPagePatch && page.complete && (page.rangeStart ?? 0) === 0) {
-            patchBase = { token: wire.ownerPagePatch.token, page };
+          if (wire.ownerPagePatch && (page.rangeStart ?? 0) === batchThreads.length) {
+            patchBases.set(batchThreads.length, { token: wire.ownerPagePatch.token, page });
           }
           if (state && !batchProof) batchProof = readDirectoryGitProof(page.directoryGitProof);
           batchThreads.push(...page.entries.map(({ row }) => row));
@@ -154,10 +157,10 @@ export async function readFederationPinnedSnapshot(
         if (batchRevision && batchQueryKey && ownerEpoch) {
           // Charge a full admitted page plus its token, avoiding another serialization
           // of the retained group on every compact acknowledgement.
-          if (patchBase) patchBytes += NAVIGATION_QUERY_MAX_RESULT_BYTES + 1024;
+          patchBytes += patchBases.size * (NAVIGATION_QUERY_MAX_RESULT_BYTES + 1024);
           nextState.set(batchKey, {
             queryKey: batchQueryKey, revision: batchRevision, ownerEpoch, threads: batchThreads,
-            directoryGitProof: batchProof, patchBase,
+            directoryGitProof: batchProof, patchBases,
           });
           if (batchProof) proofBytes += Buffer.byteLength(JSON.stringify({ directoryGitProof: batchProof })) - 1;
         }
@@ -180,7 +183,7 @@ export async function readFederationPinnedSnapshot(
           && rowBytes + proofBytes <= 16 * 1024 * 1024;
         for (const [key, baseline] of nextState) {
           if (!admitProofs) delete baseline.directoryGitProof;
-          if (rowBytes + proofBytes + patchBytes > 16 * 1024 * 1024) delete baseline.patchBase;
+          if (rowBytes + proofBytes + patchBytes > 16 * 1024 * 1024) delete baseline.patchBases;
           state.set(key, baseline);
         }
       }
