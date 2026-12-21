@@ -987,3 +987,141 @@ it("still requires a snapshot when a completion rewrites streamed text", async (
   const { types } = await completeAnswer("Different");
   expect(types).toContain(SUB_RESET);
 });
+
+// A model of one turn of sequential assistant messages. The provider streams
+// deltas, completes each message with exactly its streamed text or an
+// extension of it, and serves history pages that may lag by any suffix. The
+// oracle: a follower folding every batch through cursor s holds exactly what
+// a snapshot captured at s shows, and in the end the provider's text. Turn
+// completion compares its output with every streamed byte in arrival order,
+// so interleaved messages and rewriting completions still rotate; examples
+// above cover those, and this model excludes them.
+type AnswerOp =
+  | { kind: "delta"; text: string }
+  | { kind: "complete"; extra: string }
+  | { kind: "read"; lag: number[] }
+  | { kind: "end" };
+const answerOp: fc.Arbitrary<AnswerOp> = fc.oneof(
+  fc.record({ kind: fc.constant("delta" as const), text: fc.constantFrom("x", "λ", "😀", " ") }),
+  fc.record({ kind: fc.constant("complete" as const), extra: fc.constantFrom("", ".", "é!") }),
+  fc.record({ kind: fc.constant("read" as const), lag: fc.array(fc.nat(4), { minLength: 4, maxLength: 4 }) }),
+  fc.constant({ kind: "end" as const }),
+);
+
+async function replayAnswers(ops: AnswerOp[]) {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const { backend, threadId } = thread;
+  const receiver = await watch("a", "thread", thread, feed.cursor());
+  const send = (method: string, params: object) =>
+    publisher.agent("a", { backend, notification: { method, params: { threadId, ...params } } } as unknown as AgentEvent);
+  send("turn/started", { turn: { id: "t" } });
+  const provider = new Map<string, string>();
+  let current = 0;
+  const captures: { seq: bigint; items: Map<string, string> }[] = [];
+  try {
+    for (const op of ops) {
+      if (op.kind === "end") break;
+      const itemId = "m" + current;
+      if (op.kind === "delta") {
+        provider.set(itemId, (provider.get(itemId) ?? "") + op.text);
+        send("item/agentMessage/delta", { turnId: "t", itemId, delta: op.text });
+      } else if (op.kind === "complete") {
+        if (!provider.has(itemId)) continue;
+        const text = provider.get(itemId)! + op.extra;
+        provider.set(itemId, text);
+        send("item/completed", { turnId: "t", item: { type: "agentMessage", id: itemId, text } });
+        current++;
+      } else {
+        // The page holds each message's provider text minus a lagging suffix.
+        const segments = [...provider].map(([id, text], index) => {
+          const chars = [...text];
+          return { itemId: id, role: "assistant", origin: "message", offset: 0,
+            content: chars.slice(0, Math.max(0, chars.length - (op.lag[index] ?? 0))).join("") };
+        });
+        const view = feed.capture({
+          length: 1, snapshotId: "page", snapshot: { epoch: 0n, seq: 0n }, indexOf: () => 0,
+          at: () => ({ turnId: "t", items: historySegments(segments) }),
+        });
+        const items = new Map<string, string>();
+        for (const item of view.at(0).items) {
+          if (typeof item.content === "string") items.set(item.itemId, (items.get(item.itemId) ?? "") + item.content);
+        }
+        captures.push({ seq: view.snapshot.seq, items });
+      }
+    }
+    send("turn/completed", { turnId: "t", turn: { id: "t", status: "completed",
+      output: [{ type: "text", text: [...provider.values()].join("") }] } });
+    const target = feed.cursor().seq;
+    type Batch = { newSeq: bigint; events: { items: { itemId: string; offset: number; content: unknown }[] }[] };
+    await vi.waitFor(() => expect((receiver.batches() as Batch[]).at(-1)?.newSeq).toBe(target));
+    expect(receiver.types().filter(type => type === SUB_RESET)).toEqual([]);
+    const fold = (through: bigint) => {
+      const text = new Map<string, string>();
+      for (const batch of receiver.batches() as Batch[]) {
+        if (batch.newSeq > through) break;
+        for (const item of batch.events.flatMap(event => event.items)) {
+          const known = text.get(item.itemId) ?? "";
+          // Every append starts exactly at the follower's byte length.
+          expect({ item: item.itemId, offset: item.offset }).toEqual({ item: item.itemId, offset: Buffer.byteLength(known) });
+          if (typeof item.content === "string") text.set(item.itemId, known + item.content);
+        }
+      }
+      return text;
+    };
+    for (const capture of captures) expect({ seq: capture.seq, items: capture.items }).toEqual({ seq: capture.seq, items: fold(capture.seq) });
+    expect(fold(target)).toEqual(provider);
+  } finally {
+    publisher.dispose();
+  }
+}
+
+it("keeps a lagging snapshot equal to the live fold across sequential completions", () => replayAnswers([
+  { kind: "delta", text: "λ" },
+  { kind: "complete", extra: "é!" },
+  { kind: "read", lag: [3, 0, 0, 0] },
+  { kind: "delta", text: "x" },
+  { kind: "delta", text: "😀" },
+  { kind: "read", lag: [0, 1, 0, 0] },
+  { kind: "complete", extra: "" },
+  { kind: "read", lag: [2, 2, 0, 0] },
+]));
+
+it("models live completions against snapshot parity", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(answerOp, { minLength: 4, maxLength: 24, size: "max" }), replayAnswers), {
+    numRuns: Number(process.env.MBT_RUNS ?? 10),
+  });
+});
+
+// Completed answers stay in the live window so a lagging page cannot shorten
+// them, but they must never cost a still-streaming answer its window: a new
+// reader would then need a provider page that has caught up with it.
+it("keeps a streaming answer readable after earlier completions fill the live window", () => {
+  const { publisher, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const { backend, threadId } = thread;
+  const send = (method: string, params: object) =>
+    publisher.agent("a", { backend, notification: { method, params: { threadId, ...params } } } as unknown as AgentEvent);
+  try {
+    send("turn/started", { turn: { id: "t" } });
+    const done = "d".repeat(100 * 1024);
+    for (const itemId of ["a", "b"]) {
+      send("item/agentMessage/delta", { turnId: "t", itemId, delta: done });
+      send("item/completed", { turnId: "t", item: { type: "agentMessage", id: itemId, text: done } });
+    }
+    const streaming = "s".repeat(80 * 1024);
+    send("item/agentMessage/delta", { turnId: "t", itemId: "c", delta: streaming });
+    // The provider has the completed answers but not yet the streaming one.
+    const view = feed.capture({
+      length: 1, snapshotId: "page", snapshot: { epoch: 0n, seq: 0n }, indexOf: () => 0,
+      at: () => ({ turnId: "t", items: historySegments(["a", "b"].map(itemId => ({
+        itemId, role: "assistant", origin: "message", offset: 0, content: done,
+      }))) }),
+    });
+    const text = (id: string) => view.at(0).items.filter(item => item.itemId === id).map(item => item.content).join("");
+    expect({ a: text("a").length, b: text("b").length, c: text("c").length })
+      .toEqual({ a: done.length, b: done.length, c: streaming.length });
+  } finally {
+    publisher.dispose();
+  }
+});

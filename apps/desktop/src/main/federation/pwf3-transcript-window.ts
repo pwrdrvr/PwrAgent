@@ -5,7 +5,7 @@ import type { ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
 import { historySegments, type HistorySegment, type HistorySnapshot } from "../app-server/pwf3-history-projection";
 
 type Pending = { itemId: string };
-type Item = { offset: number; chunks?: string[]; prefix?: "missing" | "recovered" };
+type Item = { offset: number; chunks?: string[]; prefix?: "missing" | "recovered"; finished?: true };
 
 // A provider page may contain some, all or none of the dirty run. Expose
 // only committed bytes. The very next log record then starts at precisely
@@ -49,7 +49,9 @@ export class TranscriptWindow {
     if (!text.startsWith(streamed)) return;
     const rest = text.slice(streamed.length);
     if (this.retained + Buffer.byteLength(rest) > this.budget) return;
-    return { offset: rest ? this.store(itemId, rest) : item.offset, text: rest };
+    const offset = rest ? this.store(itemId, rest) : item.offset;
+    item.finished = true;
+    return { offset, text: rest };
   }
 
   append(itemId: string, delta: string) {
@@ -62,6 +64,7 @@ export class TranscriptWindow {
     if (missingPrefix) item.prefix = "missing";
     const offset = item.offset;
     const bytes = Buffer.byteLength(delta);
+    if (item.chunks && this.retained + bytes > this.budget) this.release(itemId, bytes);
     if (item.chunks && this.retained + bytes <= this.budget) {
       item.chunks.push(delta);
       this.retained += bytes;
@@ -72,6 +75,18 @@ export class TranscriptWindow {
     item.offset += bytes;
     this.items.set(itemId, item);
     return offset;
+  }
+
+  // A finished message gives up its retained text before a streaming one
+  // does. It keeps its committed offset, so a reader still needs a provider
+  // page through that offset and never sees it shortened.
+  private release(itemId: string, bytes: number) {
+    for (const [id, item] of this.items) {
+      if (this.retained + bytes <= this.budget) return;
+      if (id === itemId || !item.finished || !item.chunks) continue;
+      this.retained -= item.offset;
+      item.chunks = undefined;
+    }
   }
 
   capture(view: HistorySnapshot, snapshot: ReplayCursor, turnId?: string, pending?: Pending): HistorySnapshot {
