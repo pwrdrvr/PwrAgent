@@ -1,7 +1,8 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
+import { compactStackMembership, type StackSummary } from "@pwragent/shared/stacks/stack-status";
 import { StarMapThreadCard } from "../StarMapThreadCard";
 
 const { renderChips } = vi.hoisted(() => ({ renderChips: vi.fn() }));
@@ -129,5 +130,171 @@ describe("StarMapThreadCard render boundary", () => {
     fireEvent.pointerUp(window, { clientX: 120, clientY: 110 });
     expect(initial.onToggleSelect).not.toHaveBeenCalled();
     expect(initial.drag!.onCommitOffset).toHaveBeenCalledWith({ dx: 12, dy: 8 });
+  });
+});
+
+describe("StarMapThreadCard stacked pull request visibility", () => {
+  function stackedFixture(options: { includeUnheldOpen?: boolean; includeMerged?: boolean } = {}) {
+    const heldOpen: PrSummary = {
+      provider: "github.com",
+      org: "example",
+      repo: "greenhouse",
+      number: 5691,
+      url: "https://github.com/example/greenhouse/pull/5691",
+      title: "feat(sensor): supervise gateway handoffs",
+      state: "passing",
+      checkState: "passing",
+      lifecycleState: "open",
+      reviewState: "ready_for_review",
+      mergeState: "conflicting",
+      baseRefName: "sensor/base",
+      headRefName: "sensor/supervisor",
+    };
+    const unheldOpen: PrSummary = {
+      provider: "github.com",
+      org: "example",
+      repo: "greenhouse",
+      number: 5689,
+      url: "https://github.com/example/greenhouse/pull/5689",
+      title: "feat(sensor): base calibration",
+      state: "pending",
+      checkState: "pending",
+      lifecycleState: "open",
+      reviewState: "ready_for_review",
+      baseRefName: "main",
+      headRefName: "sensor/base",
+    };
+    const merged: PrSummary = {
+      provider: "github.com",
+      org: "example",
+      repo: "greenhouse",
+      number: 5688,
+      url: "https://github.com/example/greenhouse/pull/5688",
+      title: "feat(sensor): earlier merged change",
+      state: "merged",
+      lifecycleState: "merged",
+    };
+    const stack: StackSummary = {
+      key: "greenhouse-stack",
+      name: "sensor/base",
+      repository: "github.com:example/greenhouse",
+      trunk: "main",
+      inferred: false,
+      layers: [
+        {
+          branch: "sensor/base",
+          parent: "main",
+          health: "in_sync",
+          role: "holder",
+          pullRequest: { number: unheldOpen.number, lifecycleState: "open" },
+          thread: { key: "codex:base", title: "Base" },
+        },
+        {
+          branch: "sensor/supervisor",
+          parent: "sensor/base",
+          health: "held",
+          heldBy: { branch: "sensor/base", number: unheldOpen.number, reason: "CI running" },
+          role: "holder",
+          pullRequest: { number: heldOpen.number, lifecycleState: "open" },
+          thread: { key: "codex:fixture", title: "Fixture" },
+        },
+      ],
+    };
+    const prs: PrSummary[] = [
+      ...(options.includeMerged ? [merged] : []),
+      ...(options.includeUnheldOpen ? [unheldOpen] : []),
+      heldOpen,
+    ];
+    const stackMemberships = [
+      ...(options.includeUnheldOpen ? [compactStackMembership(stack, 1, true)!] : []),
+      compactStackMembership(stack, 2, true)!,
+    ];
+    return { heldOpen, unheldOpen, merged, prs, stackMemberships };
+  }
+
+  it.each([false, true])(
+    "keeps a held open stacked PR visible with its warning tag (terminalPullRequests: %s)",
+    (terminalPullRequests) => {
+      const { heldOpen, merged, prs, stackMemberships } = stackedFixture({ includeMerged: true });
+      const base = cardProps();
+      const { container } = render(
+        <StarMapThreadCard
+          {...base}
+          cardFields={{ ...base.cardFields, terminalPullRequests }}
+          thread={{ ...base.thread, prs, stackMemberships }}
+        />,
+      );
+      const chipUrls = [...container.querySelectorAll("[data-pr-url]")]
+        .map((node) => node.getAttribute("data-pr-url"));
+      expect(chipUrls).toEqual(terminalPullRequests ? [merged.url, heldOpen.url] : [heldOpen.url]);
+      const tag = screen.getByRole("button", { name: "Stack position 2 of 2 for #5691" });
+      expect(tag.getAttribute("data-warning")).toBe("true");
+    },
+  );
+
+  it("shows both unheld and held open stack layers on a multi-layer thread card", () => {
+    const { heldOpen, unheldOpen, prs, stackMemberships } = stackedFixture({ includeUnheldOpen: true });
+    const base = cardProps();
+    const { container } = render(
+      <StarMapThreadCard
+        {...base}
+        thread={{ ...base.thread, prs, stackMemberships }}
+      />,
+    );
+    const chipUrls = [...container.querySelectorAll("[data-pr-url]")]
+      .map((node) => node.getAttribute("data-pr-url"));
+    expect(chipUrls).toEqual([unheldOpen.url, heldOpen.url]);
+    expect(screen.getByRole("button", { name: "Stack position 1 of 2 for #5689" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Stack position 2 of 2 for #5691" }).getAttribute("data-warning")).toBe("true");
+  });
+
+  it("keeps a reopened PR (lifecycleState open with stale state closed) visible and distinguishes same org/repo across providers", () => {
+    const reopenedGithub: PrSummary = {
+      provider: "github.com",
+      org: "example",
+      repo: "greenhouse",
+      number: 42,
+      url: "https://github.com/example/greenhouse/pull/42",
+      state: "closed",
+      lifecycleState: "open",
+    };
+    const sameNumberGitlab: PrSummary = {
+      provider: "gitlab.com",
+      org: "example",
+      repo: "greenhouse",
+      number: 42,
+      url: "https://gitlab.com/example/greenhouse/-/merge_requests/42",
+      state: "passing",
+      lifecycleState: "open",
+    };
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const base = cardProps();
+      const { container, rerender } = render(
+        <StarMapThreadCard
+          {...base}
+          thread={{ ...base.thread, prs: [reopenedGithub, sameNumberGitlab] }}
+        />,
+      );
+      const chipUrls = [...container.querySelectorAll("[data-pr-url]")]
+        .map((node) => node.getAttribute("data-pr-url"));
+      expect(chipUrls).toEqual([reopenedGithub.url, sameNumberGitlab.url]);
+      const duplicateKeyLogged = errorSpy.mock.calls.some(
+        ([first]) => typeof first === "string" && first.includes("Encountered two children with the same key"),
+      );
+      expect(duplicateKeyLogged).toBe(false);
+
+      // Removing the first PR keeps the second PR's chip cleanly rendered.
+      rerender(
+        <StarMapThreadCard
+          {...base}
+          thread={{ ...base.thread, prs: [sameNumberGitlab] }}
+        />,
+      );
+      expect([...container.querySelectorAll("[data-pr-url]")].map((node) => node.getAttribute("data-pr-url")))
+        .toEqual([sameNumberGitlab.url]);
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });
