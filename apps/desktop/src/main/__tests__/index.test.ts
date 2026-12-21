@@ -1100,6 +1100,8 @@ describe("bootstrapApp", async () => {
       ...(hostName === "desktop" && process.platform === "darwin" && process.arch === "arm64" ? ["config.subscribe"] : []),
       "config.subscribe",
       "config.subscribe",
+      // [observability]: a saved Telemetry export change reaches the hub.
+      "config.subscribe",
       "config.subscribe",
       "config.subscribeCodexModelProviders",
       "config.subscribe",
