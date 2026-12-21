@@ -40,7 +40,7 @@ const computerId = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0")
 const ownerId = computerId(1), officeId = computerId(2);
 const phoneKey = "A".repeat(43);
 
-async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard, configureViewer, beforeImport, durableVault = false } = {}) {
+async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard, configureViewer, beforeImport, durableVault = false, vaultReply } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
@@ -62,11 +62,11 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
   const changes = new Map();
   let active, downgrade;
   let opens = 0;
-  window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async ({ action, slot, data }) => {
+  const bridge = async ({ action, slot, data }) => {
     if (action === "read" && slot === "hosts") return readHosts(hosts);
     if (action === "read" && pending) return JSON.stringify(pending);
     if (action === "readLocal") return local.get(slot) ?? "";
-    if (action === "writeLocal" || action === "write") await write?.(action, data);
+    if ((action === "writeLocal" || action === "write") && !vaultReply) await write?.(action, data);
     if (action === "writeLocal") local.set(slot, data);
     if (action === "write" && data === "") pending = undefined;
     // The Keychain receipt survives a reconnect, like the real vault.
@@ -78,6 +78,16 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       throw new Error("Locked during connect");
     }
     return "";
+  };
+  // The native Keychain handler runs synchronously on the main thread, so
+  // with vaultReply every call takes effect in issue order and only its
+  // reply to the page waits.
+  window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async message => {
+    if (!vaultReply) return bridge(message);
+    const result = bridge(message);
+    result.catch(() => {});
+    await vaultReply(message.action);
+    return result;
   }) } } };
   let live, invalidated;
   openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline, grantReduced) => {
@@ -3715,6 +3725,196 @@ async function replaySeams(commands, scheduler) {
 
 it("keeps receipts durable and dispatches once across interleaved Keychain, dispatch and receipt awaits", async () => {
   await fc.assert(fc.asyncProperty(fc.array(seamCommand, { minLength: 4, maxLength: 20 }), fc.scheduler(), replaySeams), { numRuns: 5 });
+});
+
+// DST across views: the operator taps Back, opens another thread or follows
+// "Resolve reply in" while the Keychain, dispatch and receipt awaits are
+// still out. The Keychain applies calls in order, like the native handler;
+// dispatch and receipt replies land whenever the sequence releases them.
+// Promises: one receipt slot is shared by the owner's threads, so a reply
+// is dispatched once per receipt and never two at a time; tapped text stays
+// in a composer, a saved draft, the Keychain or with an owner that accepted
+// it; and a quiet view's Send equals its blockers, including another
+// thread's unconfirmed reply.
+const viewCommand = fc.oneof(
+  { weight: 2, arbitrary: fc.record({ op: fc.constant("type"), text: fc.constantFrom("", "Reply", "λ😀 two") }) },
+  { weight: 2, arbitrary: fc.record({ op: fc.constant("send"), now: fc.constantFrom("dispatched", "queued", "failed", "lost"), later: fc.constantFrom("dispatched", "queued", "failed") }) },
+  // Typing and tapping Send in one step reaches a held receipt sooner.
+  { weight: 3, arbitrary: fc.record({ op: fc.constant("reply"), text: fc.constantFrom("Reply", "λ😀 two"), now: fc.constantFrom("dispatched", "queued", "failed", "lost"), later: fc.constantFrom("dispatched", "queued", "failed") }) },
+  { weight: 1, arbitrary: fc.record({ op: fc.constant("owner"), state: fc.constantFrom("dispatched", "queued", "failed") }) },
+  { weight: 1, arbitrary: fc.constant({ op: "check" }) },
+  { weight: 1, arbitrary: fc.constant({ op: "back" }) },
+  { weight: 2, arbitrary: fc.record({ op: fc.constant("open"), index: fc.constantFrom(0, 1) }) },
+  { weight: 2, arbitrary: fc.constant({ op: "follow" }) },
+  { weight: 3, arbitrary: fc.constant({ op: "step" }) },
+  // Everything out settles, including what it starts.
+  { weight: 3, arbitrary: fc.constant({ op: "settle" }) },
+  { weight: 1, arbitrary: fc.record({ op: fc.constant("tick"), ms: fc.constantFrom(0, 450, 1100) }) },
+  // The owner narrows or restores this device's grant mid-reply.
+  { weight: 2, arbitrary: fc.record({ op: fc.constant("grant"), scopes: fc.constantFrom(3, 7) }) },
+);
+
+async function replayViews(commands, scheduler) {
+  const owner = new Map(), sent = new Map();
+  let outcome = { now: "dispatched", later: "dispatched" }, inFlight = 0;
+  const shape = (id, state) => state === "queued"
+    ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
+    : state === "failed"
+      ? tuple(id, ownerId, undefined, "completed", undefined, undefined, undefined, undefined, undefined, "failed")
+      : tuple(id, ownerId, undefined, state === "lost" ? "accepted" : state);
+  dom?.window.close();
+  vi.resetModules();
+  let receipt = () => undefined;
+  let keychain = Promise.resolve();
+  const local = new Map();
+  const fixture = await phone({ durableVault: true, local,
+    vaultReply: action => keychain = keychain.then(() => scheduler.schedule(Promise.resolve(), action)),
+    async reply(id) {
+      expect(receipt()?.id).toBe(id);
+      expect(owner.has(id)).toBe(false);
+      expect(inFlight).toBe(0);
+      inFlight++;
+      const { now, later } = outcome;
+      owner.set(id, now === "lost" ? later : now);
+      sent.set(id, receipt().text);
+      try {
+        await scheduler.schedule(Promise.resolve(), "dispatch");
+      } finally { inFlight--; }
+      if (now === "lost") throw new Error("Lost reply");
+      return shape(id, now);
+    },
+    configureViewer(viewer) {
+      const read = viewer.read;
+      viewer.read = async (method, args) => {
+        if (method !== "command.receipt") return read(method, args);
+        await scheduler.schedule(Promise.resolve(), "receipt");
+        const state = owner.get(args.get(3));
+        if (state === undefined) throw new Error("Unknown receipt");
+        return shape(args.get(3), state);
+      };
+    } });
+  receipt = fixture.receipt;
+  const { main, tick, calls, downgrade, opens } = fixture;
+  const drain = async () => {
+    for (let round = 0; round < 50; round++) {
+      while (scheduler.count()) {
+        await scheduler.waitOne();
+        await tick();
+      }
+      await tick(1100);
+      if (!scheduler.count()) return;
+    }
+  };
+  await drain();
+  const editor = document.querySelector("footer textarea");
+  const footer = document.querySelector("footer");
+  const line = document.getElementById("receipt");
+  const backButton = document.getElementById("back");
+  const saved = () => JSON.parse(local.get(ownerId) || "{}").drafts ?? [];
+  // The grant of the viewer the open view uses. A new viewer starts full.
+  let view, taps = 0, grant = 7, granted = 0;
+  const open = index => {
+    main.querySelectorAll(".thread")[index].click();
+    view = index;
+  };
+  open(0);
+  await drain();
+  // Tapped text and the thread it was tapped in.
+  const tapped = new Map();
+  const kept = text => (view !== undefined && editor.value === text) || receipt()?.text === text
+    || saved().some(([, value]) => value === text)
+    || [...sent].some(([id, value]) => value === text && ["dispatched", "queued"].includes(owner.get(id)));
+  const check = command => {
+    expect(dispatches(calls)).toBeLessThanOrEqual(taps);
+    for (const text of tapped.keys()) expect({ command, text, kept: kept(text) }).toEqual({ command, text, kept: true });
+  };
+  for (const command of commands) {
+    const typing = command.op === "type" || command.op === "reply";
+    const sending = command.op === "send" || command.op === "reply";
+    if ((typing || sending) && (view === undefined || footer.hidden)) continue;
+    if (typing || sending) {
+      if (typing) {
+        // The operator replaces this thread's draft on purpose.
+        for (const [text, index] of tapped) if (index === view && receipt()?.text !== text) tapped.delete(text);
+        type(command.text);
+      }
+      if (sending) {
+        outcome = command;
+        const blocked = sendBlocked(), text = editor.value, held = receipt()?.id;
+        document.getElementById("send").click();
+        // The Keychain applies the write at once. An unconfirmed reply's
+        // receipt is never replaced, from any of the owner's threads.
+        if (held) expect({ command, view, receipt: receipt()?.id }).toEqual({ command, view, receipt: held });
+        if (!blocked) {
+          taps++;
+          tapped.set(text, view);
+        }
+      }
+    } else if (command.op === "owner") {
+      const held = receipt()?.id;
+      if (held && owner.has(held)) owner.set(held, command.state);
+    } else if (command.op === "check") {
+      [...line.querySelectorAll("button")].find(node => node.textContent === "Check delivery")?.click();
+    } else if (command.op === "back") {
+      if (!backButton.hidden) {
+        backButton.click();
+        view = undefined;
+      }
+    } else if (command.op === "open") {
+      if (!backButton.hidden) {
+        backButton.click();
+        await tick();
+      }
+      open(command.index);
+    } else if (command.op === "follow") {
+      const link = [...line.querySelectorAll("button")].find(node => node.textContent.startsWith("Resolve reply in "));
+      if (link) {
+        view = Number(link.textContent.slice("Resolve reply in Thread ".length));
+        link.click();
+      }
+    } else if (command.op === "grant") {
+      if (view !== undefined && !footer.hidden) {
+        downgrade(command.scopes);
+        grant = command.scopes;
+        granted = opens();
+      }
+    } else if (command.op === "step") {
+      if (scheduler.count()) await scheduler.waitOne();
+    } else if (command.op === "settle") await drain();
+    else await tick(command.ms);
+    await tick();
+    check(command);
+  }
+  await drain();
+  check("quiet");
+  if (view === undefined) return;
+  if (opens() > granted) grant = 7;
+  const text = editor.value;
+  const blocked = !text.trim() || !!receipt() || grant !== 7;
+  expect({ quiet: true, view, blocked: sendBlocked() }).toEqual({ quiet: true, view, blocked });
+  if (blocked && text.trim() && grant === 7) expect(line.textContent).not.toBe("");
+  // Nothing is in flight once quiet, so no line may still claim progress.
+  expect({ quiet: true, line: line.textContent }).not.toEqual({ quiet: true, line: expect.stringMatching(/…$/) });
+}
+
+it("dispatches once and keeps tapped text when the operator leaves or switches threads mid-reply", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(viewCommand, { minLength: 4, maxLength: 24 }), fc.scheduler(), replayViews), { numRuns: 5 });
+});
+
+// Pinned walks the generator reaches rarely. The first fails if a view
+// ignores another thread's unconfirmed receipt and lets a reply replace it.
+it.each([
+  ["replies elsewhere while another thread's receipt is unconfirmed", [
+    { op: "reply", text: "Reply", now: "dispatched", later: "dispatched" }, { op: "open", index: 1 }, { op: "settle" },
+    { op: "reply", text: "Reply", now: "dispatched", later: "dispatched" }, { op: "type", text: "" },
+    { op: "reply", text: "Reply", now: "dispatched", later: "dispatched" }, { op: "back" },
+  ]],
+  ["loses and regains the grant while a reply is dispatching", [
+    { op: "reply", text: "Reply", now: "dispatched", later: "dispatched" }, { op: "step" }, { op: "step" },
+    { op: "grant", scopes: 3 }, { op: "settle" }, { op: "grant", scopes: 7 }, { op: "settle" },
+  ]],
+])("keeps the receipt promises when the operator %s", async (_, commands) => {
+  await replayViews(commands, fc.sample(fc.scheduler(), 1)[0]);
 });
 
 // The iOS keyboard shrinks the visual viewport, not the window. Both the
