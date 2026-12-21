@@ -333,7 +333,7 @@ function gatewayDiagnosticError(error: unknown): string {
 // these families makes this table fail typecheck until discovery covers it.
 type GatewayFamily = "opus" | "sonnet" | "haiku";
 type GatewayRelease = Extract<SDKAssistantMessage["message"]["model"], `claude-${GatewayFamily}-${string}`>;
-const GATEWAY_RELEASES = {
+const SDK_GATEWAY_RELEASES = {
   "claude-opus-5-5": true, "claude-haiku-5-5": true, "claude-sonnet-5-5": true,
   "claude-opus-5": true, "claude-opus-4-8": true, "claude-opus-4-7": true,
   "claude-opus-4-6": true, "claude-sonnet-5": true, "claude-sonnet-4-6": true,
@@ -341,6 +341,12 @@ const GATEWAY_RELEASES = {
   "claude-sonnet-4-5": true, "claude-sonnet-4-5-20250929": true,
   "claude-opus-4-5": true, "claude-opus-4-5-20251101": true,
 } satisfies Record<GatewayRelease, true>;
+// Releases the bundled CLI serves before the Messages SDK names them. An entry
+// stops compiling once the SDK's Model union has it; then move it above.
+type NewerGatewayRelease = Exclude<"claude-opus-5-6", GatewayRelease>;
+const NEWER_GATEWAY_RELEASES: readonly NewerGatewayRelease[] = ["claude-opus-5-6"];
+// Newest first, so the validation deadline cuts off the oldest releases.
+const GATEWAY_RELEASES = [...NEWER_GATEWAY_RELEASES, ...Object.keys(SDK_GATEWAY_RELEASES)];
 
 /** Let the signed-in CLI validate each missing wire ID before using its selected row. */
 async function checkMissingGatewayModels(
@@ -354,7 +360,7 @@ async function checkMissingGatewayModels(
   const represented = new Set(catalog.filter((model) => model.value !== "default")
     .flatMap((model) => [model.value, model.resolvedModel ?? model.value])
     .map(releaseOf));
-  const missing = Object.keys(GATEWAY_RELEASES).filter((id) => !represented.has(releaseOf(id)));
+  const missing = GATEWAY_RELEASES.filter((id) => !represented.has(releaseOf(id)));
   // Leave time to return confirmed rows before the metadata session is closed.
   const validationDeadline = Math.min(Date.now() + 45_000, deadline - 1_000);
   const verified: ModelInfo[] = [];

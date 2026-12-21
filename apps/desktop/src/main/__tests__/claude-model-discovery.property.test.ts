@@ -215,6 +215,31 @@ describe("Claude model discovery under a gateway sign-in", () => {
       .toEqual(mode === "dated only" ? [alias, dated] : mode === "both IDs" ? [alias] : []);
   });
 
+  // The CLI serves a release before the bundled Messages SDK's Model union names it.
+  it("offers a gateway release newer than the Messages SDK names", async () => {
+    let selected: string | undefined;
+    let override: ModelInfo[] | undefined;
+    const setModel = vi.fn(async (id: string) => {
+      if (id !== "claude-opus-5-6") throw new Error("model not served");
+      selected = id;
+    });
+    const picker = await discoverClaudeModels({
+      executable: "/fixture/claude", context: { authMethod: "gateway" },
+      env: { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1", CLAUDE_CONFIG_DIR: "/fixture/claude-config" },
+      query: ({ options }) => ({
+        supportedModels: async () => { await writeFile(options!.debugFile!, GATEWAY_LOG); return builtIn; },
+        applyFlagSettings: async ({ modelPicker }: Parameters<Query["applyFlagSettings"]>[0]) => {
+          override = modelPicker?.options.map(({ model: id, label }) => model(id, label ?? id));
+        },
+        reinitialize: async () => ({ models: selected ? [model(selected, selected)] : override ?? builtIn }),
+        setModel, close: vi.fn(),
+      } as unknown as Query),
+    });
+    expect(setModel.mock.calls[0]).toEqual(["claude-opus-5-6"]);
+    expect(picker.filter((row) => !row.other).map((row) => row.id).slice(0, 2))
+      .toEqual(["claude-opus-5-6[200k]", "claude-opus-5-6[1m]"]);
+  });
+
   it("returns the initial and confirmed models before the discovery deadline after slow initialization", async () => {
     vi.useFakeTimers();
     const stalled = Promise.withResolvers<void>();
@@ -245,7 +270,7 @@ describe("Claude model discovery under a gateway sign-in", () => {
       const result = discovery.then((rows) => rows.map((row) => row.id), (error: Error) => error.message);
       await stalled.promise;
       await vi.advanceTimersByTimeAsync(40_000);
-      expect(await result).toEqual(["claude-opus-5-5[200k]", "claude-opus-5-5[1m]", "sonnet[200k]", "sonnet[1m]", "opus[200k]", "opus[1m]"]);
+      expect(await result).toEqual(["claude-opus-5-6[200k]", "claude-opus-5-6[1m]", "sonnet[200k]", "sonnet[1m]", "opus[200k]", "opus[1m]"]);
     } finally {
       vi.useRealTimers();
     }
