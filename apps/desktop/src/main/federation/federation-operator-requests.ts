@@ -1,11 +1,14 @@
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
 import type {
+  FederationOperatorQueueRead,
   ListOperatorRequestsRequest,
   ListOperatorRequestsResponse,
   MarkOperatorItemsSeenRequest,
+  OperatorRequestThread,
 } from "@pwragent/shared/contracts/operator-requests";
 import {
+  OPERATOR_REQUEST_BATCH_SIZE,
   parseRemoteOperatorItemKey,
   projectOperatorItemKey,
 } from "@pwragent/shared/contracts/operator-requests";
@@ -19,25 +22,28 @@ export class FederatedOperatorRequestService {
     remote: <K extends OperatorQuestionOperation>(target: FederationRemoteTarget, operation: K,
       request: OperatorQuestionOperationRequest<K>) => Promise<OperatorQuestionOperationResponse<K>>;
     peerLabel?: (instanceId: string) => string;
+    supportsOperatorRequestBatch?: (target: FederationRemoteTarget) => boolean;
     mountedThreads: () => Promise<Array<{ target: FederationRemoteTarget; backend: AppServerBackendKind; threadId: string }>>;
     onUnavailable?: (error: unknown) => void;
   }) {}
 
+  private async readOwner(target: FederationRemoteTarget, filter: FederationOperatorQueueRead): Promise<ListOperatorRequestsResponse> {
+    const [response, serverRequests] = await Promise.all([
+      this.options.remote(target, "list", filter),
+      this.options.remote(target, "listPending", filter),
+    ]);
+    return {
+      ...response,
+      serverRequests: serverRequests.map((entry) => ({ ...entry, federationTarget: target })),
+      questions: response.questions.map((entry) => ({ ...entry, federationTarget: target })),
+      seenKeys: response.seenKeys.map((key) => projectOperatorItemKey(key, target)),
+    };
+  }
+
   async list(request: ListOperatorRequestsRequest = {}, windowTarget?: FederationRemoteTarget): Promise<ListOperatorRequestsResponse> {
     const { federationTarget, ...filter } = request;
     const target = federationTarget ?? windowTarget;
-    if (target) {
-      const [response, serverRequests] = await Promise.all([
-        this.options.remote(target, "list", filter),
-        this.options.remote(target, "listPending", filter),
-      ]);
-      return {
-        ...response,
-        serverRequests: serverRequests.map((entry) => ({ ...entry, federationTarget: target })),
-        questions: response.questions.map((entry) => ({ ...entry, federationTarget: target })),
-        seenKeys: response.seenKeys.map((key) => projectOperatorItemKey(key, target)),
-      };
-    }
+    if (target) return this.readOwner(target, filter);
     const local = this.options.localList();
     const response: ListOperatorRequestsResponse = {
       ...local,
@@ -47,15 +53,31 @@ export class FederatedOperatorRequestService {
       serverRequests: local.serverRequests.filter((entry) => (!filter.backend || entry.backend === filter.backend)
         && (!filter.threadId || entry.notification.params.threadId === filter.threadId)),
     };
-    const mounts = new Map((await this.options.mountedThreads()).filter((mount) =>
-      (!filter.backend || mount.backend === filter.backend) && (!filter.threadId || mount.threadId === filter.threadId))
-      .map((mount) => [JSON.stringify([mount.target.instanceId, mount.backend, mount.threadId]), mount]));
-    const remote = await Promise.all([...mounts.values()].map(async (mount) => {
+    const owners = new Map<string, { target: FederationRemoteTarget; threads: Map<string, OperatorRequestThread> }>();
+    for (const { target, backend, threadId } of await this.options.mountedThreads()) {
+      if ((filter.backend && filter.backend !== backend) || (filter.threadId && filter.threadId !== threadId)) continue;
+      let owner = owners.get(target.instanceId);
+      if (!owner) {
+        owner = { target, threads: new Map() };
+        owners.set(target.instanceId, owner);
+      }
+      owner.threads.set(JSON.stringify([backend, threadId]), { backend, threadId });
+    }
+    const reads: Array<{ target: FederationRemoteTarget; query: FederationOperatorQueueRead }> = [];
+    for (const { target, threads } of owners.values()) {
+      const size = threads.size > 1 && this.options.supportsOperatorRequestBatch?.(target) ? OPERATOR_REQUEST_BATCH_SIZE : 1;
+      const rows = [...threads.values()];
+      for (let i = 0; i < rows.length; i += size) {
+        const additionalThreads = rows.slice(i + 1, i + size);
+        reads.push({ target, query: additionalThreads.length ? { ...rows[i]!, additionalThreads } : rows[i]! });
+      }
+    }
+    const remote = await Promise.all(reads.map(async ({ target, query }) => {
       try {
-        return await this.list({ backend: mount.backend, threadId: mount.threadId, federationTarget: mount.target });
+        return await this.readOwner(target, query);
       } catch (error) {
         this.options.onUnavailable?.(error);
-        (response.errors ??= []).push(`${this.options.peerLabel?.(mount.target.instanceId) ?? "Unknown peer"}: ${error instanceof Error ? error.message : String(error)}`);
+        (response.errors ??= []).push(`${this.options.peerLabel?.(target.instanceId) ?? "Unknown peer"}: ${error instanceof Error ? error.message : String(error)}`);
         return undefined;
       }
     }));

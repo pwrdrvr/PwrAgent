@@ -260,6 +260,8 @@ export const FEDERATION_CAPABILITIES = [
    * (`backend.syncFactoryRefineryAssignment`).
    */
   "factory_federation_v2",
+  /** Both operator queue reads accept a bounded set of additional exact threads. */
+  "operator_request_batch_v1",
 ] as const;
 
 export const FEDERATION_SHUTDOWN_METHOD = "federation/shutdown";

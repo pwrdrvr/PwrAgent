@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { FederatedOperatorRequestService } from "../federation/federation-operator-requests";
+import { disposeOperatorRequestService, installOperatorRequestService, localOperatorQuestionOperations } from "../operator-requests/operator-request-runtime";
 import { projectOperatorItemKey } from "@pwragent/shared/contracts/operator-requests";
 import os from "node:os";
 import path from "node:path";
@@ -153,6 +154,37 @@ function createService(existing?: StateDb) {
 }
 
 describe("OperatorRequestService", () => {
+  it("projects only the requested backend/thread pairs, with one pending scan and no repeated question reads for approvals", () => {
+    const { registry, service, store } = createService();
+    installOperatorRequestService(service);
+    cleanups.push(disposeOperatorRequestService);
+    service.start();
+    for (const threadId of ["first", "second", "other"]) {
+      registry.emit(askedEvent(threadId, "msg"));
+      registry.pending.push({ backend: "codex", notification: approval(threadId, "ask") });
+      service.markSeen([operatorQuestionItemKey("codex", threadId, "msg"), operatorServerRequestItemKey("codex", threadId, "ask")]);
+    }
+    registry.pending.push({ backend: "claude", notification: approval("first", "collision") });
+    const first = { backend: "codex" as const, threadId: "first" };
+    const second = { ...first, threadId: "second" };
+    const expected = [service.list(first), service.list(second)];
+    const pending = vi.spyOn(registry, "listPendingServerRequests");
+    const questions = vi.spyOn(store, "listOpenQuestions");
+    const filter = { ...first, additionalThreads: [second] };
+    const listed = localOperatorQuestionOperations.list(filter);
+    expect(listed.questions).toEqual(expected.flatMap(row => row.questions));
+    expect(listed.serverRequests).toEqual([]);
+    expect(listed.seenKeys.sort()).toEqual(expected.flatMap(row => row.seenKeys).sort());
+    expect(pending).toHaveBeenCalledOnce();
+    questions.mockClear();
+    pending.mockClear();
+    expect(localOperatorQuestionOperations.listPending(filter)).toEqual(expected.flatMap(row => row.serverRequests));
+    expect(pending).toHaveBeenCalledOnce();
+    expect(questions).not.toHaveBeenCalled();
+    expect(() => localOperatorQuestionOperations.list({ ...first, additionalThreads: Array(128).fill(second) })).toThrow();
+    expect(() => localOperatorQuestionOperations.listPending({ ...first, additionalThreads: [{ ...second, threadId: "" }] })).toThrow();
+  });
+
   it("names requests from owner metadata without a loaded navigation row", () => {
     const { registry, service } = createService();
     registry.titles.set("codex:thread-a", "Warm CI dependencies");

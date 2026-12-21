@@ -61,6 +61,13 @@ export type ListOperatorRequestsRequest = {
   federationTarget?: FederationRemoteTarget;
 };
 
+/** Negotiated only between Federation peers. The first exact thread stays in the original fields. */
+export const OPERATOR_REQUEST_BATCH_SIZE = 128;
+export type OperatorRequestThread = Pick<OperatorAsyncQuestion, "backend" | "threadId">;
+export type FederationOperatorQueueRead = ListOperatorRequestsRequest & {
+  additionalThreads?: OperatorRequestThread[];
+};
+
 export type MarkOperatorItemsSeenRequest = {
   federationTarget?: FederationRemoteTarget;
   keys: string[];

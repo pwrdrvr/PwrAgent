@@ -20,6 +20,7 @@ const fixture = vi.hoisted(() => {
     remoteListener: undefined as ((event: AgentEvent) => void) | undefined,
     peerListener: undefined as ((instanceId: string) => void) | undefined,
     mountedCounts: new Map<string, { live: number; revoked: number }>(),
+    pins: [] as Array<{ ref: { target: typeof target; backend: string; threadId: string } }>,
   };
 });
 
@@ -28,7 +29,7 @@ vi.mock("electron", () => ({ ipcMain: {
   handle: (channel: string, handler: (event: unknown, request: unknown) => Promise<unknown>) => fixture.handlers.set(channel, handler),
 } }));
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({
-  listRemoteThreadPins: async () => [],
+  listRemoteThreadPins: async () => fixture.pins,
   countRemoteThreadPinsByInstance: async () => fixture.mountedCounts,
 }) }));
 vi.mock("../operator-requests/operator-request-runtime", () => ({
@@ -36,6 +37,7 @@ vi.mock("../operator-requests/operator-request-runtime", () => ({
 }));
 vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({
   requestOperatorQuestionOperation: fixture.remote,
+  supportsOperatorRequestBatch: (target: { instanceId: string }) => target.instanceId === "owner",
   onRemoteBackendEvent: (listener: (event: AgentEvent) => void) => { fixture.remoteListener = listener; return () => {}; },
   onPeerStatusChanged: (listener: (instanceId: string) => void) => { fixture.peerListener = listener; return () => {}; },
 }) }));
@@ -64,6 +66,7 @@ function registerTestWindows(): void {
 beforeEach(() => {
   vi.clearAllMocks();
   fixture.mountedCounts.clear();
+  fixture.pins.length = 0;
   registerTestWindows();
   registerOperatorRequestIpcHandlers({
     operatorRequests: { list: () => ({ serverRequests: [], questions: [], seenKeys: [] }), markSeen: vi.fn() },
@@ -74,6 +77,30 @@ beforeEach(() => {
 const question = { backend: "codex", threadId: "thread-1", messageId: "question-1" };
 
 describe("operator question IPC ownership", () => {
+  it("reads one pair per bounded owner batch while older owners keep exact thread reads", async () => {
+    const older = { ...fixture.target, instanceId: "older" };
+    for (const target of [fixture.target, older]) {
+      for (const threadId of ["a", "b", "a"]) fixture.pins.push({ ref: { target, backend: "codex", threadId } });
+    }
+    const list = fixture.handlers.get(OPERATOR_REQUESTS_LIST_CHANNEL)!;
+    fixture.remote.mockImplementation(async (_target, operation) =>
+      operation === "list" ? { serverRequests: [], questions: [], seenKeys: [] } : []);
+    try {
+      await list({ sender: fixture.windows[0] }, {});
+      for (const operation of ["list", "listPending"]) {
+        expect(fixture.remote).toHaveBeenCalledWith(fixture.target, operation, {
+          backend: "codex", threadId: "a", additionalThreads: [{ backend: "codex", threadId: "b" }],
+        });
+        for (const threadId of ["a", "b"]) {
+          expect(fixture.remote).toHaveBeenCalledWith(older, operation, { backend: "codex", threadId });
+        }
+      }
+      expect(fixture.remote).toHaveBeenCalledTimes(6);
+    } finally {
+      fixture.remote.mockRestore();
+    }
+  });
+
   it.each([false, true])("routes a dismissal and its saved state to the owner (remote window: %s)", async (remoteWindow) => {
     const sender = fixture.windows[remoteWindow ? 1 : 0];
     const request = { ...question, ...(!remoteWindow ? { federationTarget: fixture.target } : {}) };

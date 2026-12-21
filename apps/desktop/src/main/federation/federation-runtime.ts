@@ -993,6 +993,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "thread_todo_access",
   "operator_questions",
   "operator_requests",
+  "operator_request_batch_v1",
   "thread_display_bulk_reads",
   "thread_pr_watch_control_v1",
   "thread_pull_request_merge_v1",
@@ -4289,6 +4290,10 @@ export class DesktopFederationRuntime {
     });
   }
 
+  supportsOperatorRequestBatch(target: FederationRemoteTarget): boolean {
+    return this.remotePeerAdvertisesCapability(target.instanceId, "operator_request_batch_v1");
+  }
+
   async requestOperatorQuestionOperation<K extends OperatorQuestionOperation>(
     target: FederationRemoteTarget, operation: K, request: OperatorQuestionOperationRequest<K>,
   ): Promise<OperatorQuestionOperationResponse<K>> {
@@ -5459,13 +5464,9 @@ export class DesktopFederationRuntime {
     target: FederationRemoteTarget,
     capability: FederationCapability,
   ): TodoUnavailableInstance | undefined {
-    let peer: FederationPeerSummary | undefined;
-    try {
-      peer = this.visiblePeers().find((candidate) => candidate.id === target.instanceId);
-    } catch {
-      // Direct connections are also authoritative during startup.
-    }
-    const connected = this.router?.getConnection(target.instanceId) || peer?.status === "connected";
+    const direct = this.router?.getConnection(target.instanceId);
+    const peer = direct ? undefined : this.visiblePeerForCapabilities(target.instanceId);
+    const connected = direct || peer?.status === "connected";
     const reason = !connected ? "disconnected"
       : !this.viewerCapabilitiesFor(target.instanceId, peer).includes(capability) ? "unsupported"
         : undefined;
@@ -5476,18 +5477,17 @@ export class DesktopFederationRuntime {
     instanceId: FederationInstanceId,
     capability: FederationCapability,
   ): boolean {
-    let visiblePeer: FederationPeerSummary | undefined;
+    const direct = this.router?.getConnection(instanceId);
+    return (direct?.capabilities ?? this.visiblePeerForCapabilities(instanceId)?.capabilities ?? []).includes(capability);
+  }
+
+  private visiblePeerForCapabilities(instanceId: FederationInstanceId): FederationPeerSummary | undefined {
     try {
-      visiblePeer = this.visiblePeers().find(
-        (candidate) => candidate.id === instanceId,
-      );
+      return this.visiblePeers(new Set([instanceId]))[0];
     } catch {
-      // Direct connection metadata remains available during early boot and
-      // in store-injected harnesses where the app-state database is absent.
+      // The peer store may be unavailable early in startup.
+      return undefined;
     }
-    return this.viewerCapabilitiesFor(instanceId, visiblePeer).includes(
-      capability,
-    );
   }
 
   private async stampRemotePinnedSummaryPage(

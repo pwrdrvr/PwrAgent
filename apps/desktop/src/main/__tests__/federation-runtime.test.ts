@@ -2979,10 +2979,15 @@ describe("DesktopFederationRuntime", () => {
     harness.router = new FederationRouter({ localInstanceId: "viewer" });
     const send = vi.fn();
     const target = { scope: "remote" as const, instanceId: "owner" };
-    harness.router.registerConnection(createConnection({ peerId: "owner", capabilities: ["thread_detail", "operator_requests"], sendEnvelope: send }));
+    const listPeers = vi.fn(() => []);
+    harness.store = () => ({ listPeers, getPeer: () => undefined });
+    harness.router.registerConnection(createConnection({ peerId: "owner", capabilities: ["thread_detail", "operator_requests", "operator_request_batch_v1"], sendEnvelope: send }));
+    expect(runtime.supportsOperatorRequestBatch(target)).toBe(true);
     await expect(runtime.requestOperatorQuestionOperation(target, "listPending", {})).resolves.toEqual([]);
+    expect(listPeers).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
     harness.router.registerConnection(createConnection({ peerId: "owner", capabilities: ["thread_detail", "turn_control", "operator_questions"], sendEnvelope: send }));
+    expect(runtime.supportsOperatorRequestBatch(target)).toBe(false);
     await expect(runtime.requestOperatorQuestionOperation(target, "list", {})).resolves.toMatchObject({
       questions: [], serverRequests: [], seenKeys: [],
       unavailableInstances: [{ instanceId: "owner", reason: "unsupported" }],

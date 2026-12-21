@@ -1,10 +1,11 @@
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import type {
   DismissOperatorQuestionRequest,
+  FederationOperatorQueueRead,
   OperatorQuestionThreadRequest,
-  ListOperatorRequestsRequest,
   MarkOperatorItemsSeenRequest,
 } from "@pwragent/shared/contracts/operator-requests";
+import { OPERATOR_REQUEST_BATCH_SIZE } from "@pwragent/shared/contracts/operator-requests";
 import type { SubmitThreadReplyRequest, SubmitThreadReplyResponse } from "@pwragent/shared/contracts/agent";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { OperatorRequestService } from "./operator-request-service";
@@ -46,11 +47,19 @@ function localService(request: OperatorQuestionThreadRequest): OperatorRequestSe
   return service;
 }
 
-function queueService(request: ListOperatorRequestsRequest): OperatorRequestService {
+function queueService(request: FederationOperatorQueueRead): OperatorRequestService {
   if (request.federationTarget !== undefined
     || (request.backend !== undefined && !isAppServerBackendKind(request.backend))
     || (request.threadId !== undefined && (typeof request.threadId !== "string" || !request.threadId))) {
     throw new Error("Invalid owner-local operator request.");
+  }
+  if (request.additionalThreads !== undefined) {
+    const threads = request.additionalThreads;
+    if (!request.backend || !request.threadId || !Array.isArray(threads) || threads.length >= OPERATOR_REQUEST_BATCH_SIZE
+      || threads.some(thread => !isAppServerBackendKind(thread?.backend)
+        || typeof thread.threadId !== "string" || !thread.threadId)) {
+      throw new Error("Invalid operator request thread batch.");
+    }
   }
   if (!service) throw new Error("Operator request service is not ready.");
   return service;
@@ -65,11 +74,11 @@ export const localOperatorQuestionOperations = {
     return { backend: submitted.entry.backend, threadId: submitted.entry.threadId,
       queueStatus: submitted.status, queueEntryId: submitted.entry.id };
   },
-  list: (request: ListOperatorRequestsRequest) => {
+  list: (request: FederationOperatorQueueRead) => {
     const response = queueService(request).list(request);
     return { ...response, serverRequests: [] };
   },
-  listPending: (request: ListOperatorRequestsRequest) => queueService(request).list(request).serverRequests,
+  listPending: (request: FederationOperatorQueueRead) => queueService(request).listPending(request),
   markSeen: (request: MarkOperatorItemsSeenRequest): void => {
     const current = queueService(request);
     if (!Array.isArray(request.keys) || request.keys.length > 500
