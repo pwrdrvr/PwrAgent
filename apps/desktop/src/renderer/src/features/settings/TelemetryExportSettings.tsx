@@ -254,7 +254,7 @@ export function TelemetryExportSettings(props: {
             label="Collector URL"
             labelId={`${inputId}-label`}
             sub="localhost, 127.0.0.1 or ::1 only. A remote collector needs PWRAGENT_FEDERATION_OTLP_ALLOW_REMOTE=1 at launch."
-            error={error}
+            error={error ?? (draft === undefined ? settings.otlpEndpoint.error : undefined)}
             control={
               <input
                 aria-labelledby={`${inputId}-label`}

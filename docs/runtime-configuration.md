@@ -177,8 +177,10 @@ It exports content-free metrics, traces and session lifecycle logs to a local Op
   ```
 
   Saved endpoints must be loopback; `PWRAGENT_FEDERATION_OTLP_ALLOW_REMOTE`
-  does not apply to them. Turning export off or choosing defaults removes the
-  keys. Changes apply immediately, without a restart.
+  does not apply to them. Turning export off removes `otlp_enabled` and keeps
+  the collector for the next switch-on; the default interval removes
+  `otlp_interval_ms`. A saved non-loopback collector is ignored, and the card
+  says why. Changes apply immediately, without a restart.
 - Precedence: an agent's session choice, then the environment variables (which
   lock the Settings card), then the saved setting, then off. Saving in Settings
   ends the agent's session choice. That choice survives a Federation stop/start

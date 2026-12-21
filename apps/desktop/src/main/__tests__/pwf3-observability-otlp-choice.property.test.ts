@@ -234,4 +234,39 @@ describe("Pwf3ObservabilityHub OTLP choice", () => {
       hub.stop();
     }
   });
+
+  it("resumes the saved collector when an agent turns export on without a URL", async () => {
+    const hub = new Pwf3ObservabilityHub({
+      env: {},
+      onTrafficRecord: () => {},
+      readOtlpSettings: () => ({ enabled: false, endpoint: "http://127.0.0.1:18889", intervalMs: 5_000 }),
+    });
+    hub.start();
+    try {
+      const read = await hub.configureOtlp({ otlpEnabled: true });
+      expect(read.ok && read.data.otlpExporter).toMatchObject({
+        enabled: true,
+        source: "runtime",
+        endpoint: "http://127.0.0.1:18889",
+        intervalMs: 5_000,
+      });
+    } finally {
+      hub.stop();
+    }
+  });
+
+  it("refuses an agent's enable without a URL when the saved collector is remote", async () => {
+    const hub = new Pwf3ObservabilityHub({
+      env: {},
+      onTrafficRecord: () => {},
+      readOtlpSettings: () => ({ enabled: false, endpoint: "https://collector.example.test:4318" }),
+    });
+    hub.start();
+    try {
+      const read = await hub.configureOtlp({ otlpEnabled: true });
+      expect(read.ok).toBe(false);
+    } finally {
+      hub.stop();
+    }
+  });
 });

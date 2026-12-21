@@ -97,4 +97,14 @@ describe("Telemetry export settings", () => {
     expect(otlpEnabled).toMatchObject({ value: false, source: "env" });
     expect(otlpEnabled.error).toMatch(/this machine/);
   });
+
+  it("explains why a hand-edited remote collector is not used", async () => {
+    const { service: settings } = service(
+      {},
+      "[observability]\notlp_enabled = true\notlp_endpoint = \"https://otel.example.test\"\n",
+    );
+    const { otlpEndpoint } = (await settings.readSettingsProjection()).observability!;
+    expect(otlpEndpoint).toMatchObject({ value: "https://otel.example.test", source: "config" });
+    expect(otlpEndpoint.error).toMatch(/this machine/);
+  });
 });

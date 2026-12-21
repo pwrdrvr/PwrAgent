@@ -441,10 +441,15 @@ export class Pwf3ObservabilityHub {
     }
 
     const envResolved = resolvePwf3OtlpConfig(this.hooks.env);
+    // With export off, an enable without a URL resumes the operator's saved
+    // collector. It is checked as loopback below like any other.
+    const saved = this.readOtlpSettings();
+    const savedEndpoint = saved?.endpoint?.trim() || undefined;
     const candidateEndpoint =
       args.otlpEndpoint
       ?? this.otlp?.status().endpoint
-      ?? (envResolved.enabled ? envResolved.endpoint : undefined);
+      ?? (envResolved.enabled ? envResolved.endpoint : undefined)
+      ?? savedEndpoint;
     if (!candidateEndpoint) {
       return {
         ok: false,
@@ -458,7 +463,8 @@ export class Pwf3ObservabilityHub {
     const candidateInterval =
       args.otlpIntervalMs
       ?? this.otlp?.status().intervalMs
-      ?? (envResolved.enabled ? envResolved.intervalMs : undefined);
+      ?? (envResolved.enabled ? envResolved.intervalMs : undefined)
+      ?? (savedEndpoint ? saved?.intervalMs : undefined);
     const validated = resolvePwf3OtlpConfig({
       [PWF3_OTLP_ENDPOINT_ENV]: candidateEndpoint,
       ...(candidateInterval !== undefined

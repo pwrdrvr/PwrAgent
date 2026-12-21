@@ -6187,6 +6187,9 @@ export class DesktopSettingsService {
         },
       };
     }
+    const savedEndpoint = config?.otlpEndpoint?.trim()
+      ? normalizeOtlpEndpoint(config.otlpEndpoint)
+      : undefined;
     return {
       otlpEnabled: {
         value: config?.otlpEnabled ?? false,
@@ -6195,6 +6198,10 @@ export class DesktopSettingsService {
       otlpEndpoint: {
         value: config?.otlpEndpoint ?? "",
         source: config?.otlpEndpoint === undefined ? "default" : "config",
+        // Export ignores a saved collector it cannot use; say why.
+        ...(savedEndpoint && !savedEndpoint.ok
+          ? { error: describeOtlpEndpointRejection(savedEndpoint.reason) }
+          : {}),
       },
       otlpIntervalMs: {
         value: clampOtlpExportIntervalMs(config?.otlpIntervalMs),

@@ -3364,7 +3364,16 @@ export class DesktopFederationRuntime {
     request: TelemetryExportStatusRequest = {},
   ): Promise<ConfigureFederationObservabilityResult | undefined> {
     if (request.endAgentSession) this.pwf3Observability.clearOtlpSessionChoice();
-    const result = await this.configureFederationObservability({ flushNow: request.flushNow === true });
+    // A status view must not create a Federation identity on a profile that
+    // never turned Federation on.
+    const instanceId = this.knownLocalInstanceId();
+    const result = await this.pwf3Observability.configureOtlp(
+      { flushNow: request.flushNow === true },
+      {
+        ...(instanceId ? { instanceId } : {}),
+        appVersion: this.localHostInfo?.appVersion,
+      },
+    );
     return result.ok ? result.data : undefined;
   }
 
