@@ -249,7 +249,7 @@ describe("Claude model discovery under a gateway sign-in", () => {
   ];
   it("tries every served release that the gateway catalog lacks", async () => {
     await fc.assert(fc.asyncProperty(fc.subarray(SERVED_RELEASES), async (listed) => {
-      const setModel = vi.fn(async () => { throw new Error("model not served"); });
+      const setModel = vi.fn(async (id: string) => { throw new Error(`${id} not served`); });
       const catalog = [...builtIn, ...listed.map((id) => model(id, id))];
       let override: ModelInfo[] | undefined;
       await discoverClaudeModels({
