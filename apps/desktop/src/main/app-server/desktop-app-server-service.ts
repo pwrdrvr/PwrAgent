@@ -17380,7 +17380,7 @@ class DesktopAppServerService {
         : owned;
       const remoteResponse = await manageRemoteThreadDependencies(remoteOwned, federationTarget, localInstanceId, runtime, {
         ...provenance,
-        ...(source ? { causalMessagingSource: { ...source, instanceId: source.instanceId ?? runtime.messagingSourceInstanceId() } } : {}),
+        ...(source ? { causalMessagingSource: { ...source, instanceId: source.instanceId ?? runtime.localFederationInstanceId() } } : {}),
       });
       return isAgent ? compactAgentDependencyResponse(remoteResponse, remoteOwned) : remoteResponse;
     }

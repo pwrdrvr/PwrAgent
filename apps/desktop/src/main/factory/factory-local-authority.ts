@@ -11,7 +11,7 @@ export interface FactoryTrackingConfigSlice {
   projectPolicies?: Readonly<Record<string, FactoryLocalProjectPolicy>>;
 }
 
-export function localFactoryOwner(federation: FactoryOwnerPort, leaseHeld: () => boolean): FactoryOwner | undefined {
+export function localFactoryOwner(federation: Pick<FactoryOwnerPort, "factoryLocalIdentity">, leaseHeld: () => boolean): FactoryOwner | undefined {
   if (!leaseHeld()) return undefined;
   const { instanceId, machineId } = federation.factoryLocalIdentity();
   return machineId ? { instanceId, machineId } : undefined;

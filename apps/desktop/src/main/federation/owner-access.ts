@@ -22,7 +22,7 @@ export type ThreadOwner = Port<
   "assertRemoteNavigationQueryProtocol" | "connectedOwnerGrants" | "connectedPeerTargets" | "factoryLocalIdentity"
   | "health" | "hydrateThreadMessageOrigins" | "knownLocalInstanceId"
   | "listFactoryPlacementPeers" | "listVisiblePeers" | "localFederationInstanceId"
-  | "localPlacementHostInfo" | "messagingSourceInstanceId" | "navigationActionOwnerLabel"
+  | "localPlacementHostInfo" | "navigationActionOwnerLabel"
   | "peerChildSource" | "publishThreadTodosChanged" | "remoteMarkNavigationDirectorySeen"
   | "remoteNavigationLaunchpadConfig" | "remoteNavigationOwner"
   | "remoteNavigationQueueProjection" | "remoteNavigationReader"
@@ -48,7 +48,7 @@ export const getFactoryOwner = (): FactoryOwnerPort => getDesktopFederationRunti
 export const existingFactoryOwner = (): FactoryOwnerPort | undefined => getExistingDesktopFederationRuntime();
 
 export type MessagingOwner = Port<
-  "consumeMessagingFile" | "knownLocalInstanceId" | "messagingSourceInstanceId"
+  "consumeMessagingFile" | "knownLocalInstanceId" | "localFederationInstanceId"
   | "receiverPermissions" | "requestMessagingAttachments" | "requestMessagingDestination"
 > & Remote & import("../messaging/desktop-backend-bridge").DesktopMessagingFederationBridge;
 export const getMessagingOwner = (): MessagingOwner => getDesktopFederationRuntime();
@@ -62,7 +62,7 @@ export type QueueOwner = Port<
 
 export type CheckoutOwner = Port<
   "onPeerStatusChanged" | "remoteThreadSummaries" | "requestFactoryCpu"
-  | "requestResourceCheckout" | "resourceCheckoutInstanceId"
+  | "requestResourceCheckout" | "localFederationInstanceId"
   | "resourceCheckoutPeerConnected" | "resourceCheckoutPeers" | "resourceCheckoutRevision"
   | "setFactoryCpuHandler" | "setResourceCheckoutHandler"
 >;
@@ -124,10 +124,12 @@ export const getTelemetryOwner = (): TelemetryOwner => getDesktopFederationRunti
 
 export type GatewayOwner = Port<
   "applyCloudflareGatewaySetting" | "clientEnrollment" | "cloudflareClientConnection"
-  | "cloudflareGatewayStatus" | "cloudflareSecurityProbes" | "generateInvite" | "health"
+  | "cloudflareSecurityProbes" | "generateInvite" | "health"
   | "importInvite" | "loopbackListenPort" | "restart" | "revokeEnrollment"
-  | "setCloudflareSignInPending" | "startCloudflareGateway" | "stopCloudflareGateway"
->;
+  | "setCloudflareSignInPending"
+> & {
+  readonly cloudflareGateway: Pick<DesktopFederationRuntime["cloudflareGateway"], "status" | "start" | "stop">;
+};
 export const getGatewayOwner = (): GatewayOwner => getDesktopFederationRuntime();
 
 export type PairingOwner = Port<
@@ -227,3 +229,9 @@ export function threadCommands(target: FederationTarget | undefined,
     local, remote: peer => getDesktopFederationRuntime().remoteBackend(peer),
   });
 }
+
+export type OutpostOwner = Port<
+  "health" | "localOutpostHostPolicy" | "submitDurableTurnRequest" | "getDurableTurnRequest"
+  | "readOutpostModelProxies" | "importInvite" | "revokePeer" | "whenRestartSettled"
+  | "generateInvite" | "factoryLocalIdentity"
+>;

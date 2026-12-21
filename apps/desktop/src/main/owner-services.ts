@@ -157,6 +157,7 @@ import { disposeDesktopAppServerService, getDesktopAppServerService, initializeD
 import { GithubPrFetcher, setGithubThreadMergeObserver } from "./pr-status/github-pr-fetcher";
 import { setGitLabThreadMergeObserver } from "./pr-status/gitlab-pr-fetcher";
 import { createGitHubRepositoryParentLookup } from "./pr-status/github-repository-parent";
+import type { OutpostOwner } from "./federation/owner-access";
 import { initializeDesktopFederationRuntime } from "./federation/federation-runtime";
 import { disposeManagedConnect, getManagedConnect } from "./federation/connect-service";
 import { initializeDesktopMessagingRuntime } from "./messaging/messaging-runtime";
@@ -1926,7 +1927,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   }));
   // Telemetry export applies on save, and on a hand edit of [observability].
   ownerSubscriptions.add(getDesktopConfigStore().subscribe(["observability"], () => {
-    getDesktopFederationRuntime().refreshObservabilitySettings();
+    federationRuntime.refreshObservabilitySettings();
   }));
   let researchWasEnabled = researchEnabled();
   ownerSubscriptions.add(getDesktopConfigStore().subscribe(["experimental"], () => {
@@ -2016,7 +2017,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   // A thread handoff_task creates here is mounted on the viewers whose input
   // the calling turn carried, as create_instance_thread's threads are.
   getDesktopBackendRegistry().setAgentCreatedThreadObserver((turn, created) => {
-    void getDesktopFederationRuntime().mountCreatedThreadOnTurnViewers({ turn, created });
+    void federationRuntime.mountCreatedThreadOnTurnViewers({ turn, created });
   });
   // The same tools, for the Star Map [+] intake agent — built per intake
   // rather than once, because two of its options are properties of the one
@@ -2053,7 +2054,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     }),
   );
   getDesktopBackendRegistry().setLocalFederationInstanceId(
-    () => getDesktopFederationRuntime().knownLocalInstanceId(),
+    () => federationRuntime.knownLocalInstanceId(),
   );
   getDesktopBackendRegistry().setFederatedThreadInspectionHandler(
     createFederatedThreadInspectionHandler({
@@ -2079,7 +2080,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   // children on other instances, and its pins and read marks reach every
   // window the way a click does.
   getDesktopBackendRegistry().setAgentThreadActions({
-    markProjectRead: async (args) => await markAgentProjectRead(getDesktopFederationRuntime(), args),
+    markProjectRead: async (args) => await markAgentProjectRead(federationRuntime, args),
     archiveThread: async (request) =>
       await appServerService.archiveThread(request),
     setThreadPin: async (request) =>
@@ -2253,7 +2254,7 @@ wireOwnerRendererEvents();
 
   ownerSubscriptions.add(subscribeFederationConfig(
     getDesktopConfigStore(),
-    getDesktopFederationRuntime(),
+    federationRuntime,
     (error) => {
       mainLog.error("federation runtime config refresh failed", {
         error: error instanceof Error ? error.message : String(error),
@@ -2278,7 +2279,7 @@ wireOwnerRendererEvents();
     }));
   }
 
-  void getDesktopFederationRuntime().restart().catch((error) => {
+  void federationRuntime.restart().catch((error) => {
     mainLog.error("federation runtime failed during startup", {
       error: error instanceof Error ? error.message : String(error),
     });
@@ -2929,8 +2930,9 @@ wireOwnerRendererEvents();
     return runtime;
   })() : undefined;
   if (bootMode === "active-profile") void getManagedConnect().run({ action: "restore" });
+  const outpost: OutpostOwner = federationRuntime;
   return {
-    isRunning, registry, service, config, settings, embeddings, managedEmbeddings, federationRuntime, messagingRuntime,
+    isRunning, registry, service, config, settings, embeddings, managedEmbeddings, federationRuntime: outpost, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,
     queues, resourceCheckouts, factoryAdmission, factoryBranchReview, factoryScaling,
     factoryPublication: factoryCommands?.factoryPublication,
@@ -3226,7 +3228,8 @@ export function wireAppServerOwnerServices(): void {
   });
   unsubscribeWorkingStateEvents?.();
   unsubscribeNavigationRemoteEvents?.();
-  unsubscribeNavigationRemoteEvents = getDesktopFederationRuntime().onRemoteBackendEvent((event) => {
+  const federationRuntime = getDesktopFederationRuntime();
+  unsubscribeNavigationRemoteEvents = federationRuntime.onRemoteBackendEvent((event) => {
     invalidateNavigationEvent(event);
     void appServerService.handlePeerEventForDependencies(event);
   });
@@ -3256,7 +3259,6 @@ export function wireAppServerOwnerServices(): void {
   getDesktopBackendRegistry().setForgeProjectLabelResolver(
     async (repository) => forgeRuleProjectLabel(await readLocalNavigationDirectoryIndex(), repository),
   );
-  const federationRuntime = getDesktopFederationRuntime();
   if (
     typeof federationRuntime.localFederationInstanceId === "function"
     && typeof federationRuntime.ownerTerminalOutputSource === "function"
@@ -3314,7 +3316,7 @@ export function wireAppServerOwnerServices(): void {
     await appServerService.listThreadPendingWakes(thread, 0, activePrWatches));
   setSettledThreadsReleaser(async (threads) => await appServerService.releaseSettledThreads(threads));
   unsubscribeSettledPeerCatchUp?.();
-  unsubscribeSettledPeerCatchUp = getDesktopFederationRuntime().onPeerStatusChanged((instanceId, status) => {
+  unsubscribeSettledPeerCatchUp = federationRuntime.onPeerStatusChanged((instanceId, status) => {
     if (status === "connected") {
       void appServerService.catchUpPeerTurns(instanceId);
       void appServerService.catchUpPeerWaitsOnSettledThreads(instanceId);
@@ -3333,9 +3335,9 @@ export function wireAppServerOwnerServices(): void {
   ownerSubscriptions.add(observeFactoryRevisions(
     onFactoryWorkflowRevision,
     listener => getDesktopConfigStore().subscribe(["factory"], listener),
-    kind => getDesktopFederationRuntime().factoryRevision(kind),
+    kind => federationRuntime.factoryRevision(kind),
   ));
-  getDesktopFederationRuntime().setFactoryPeerHandler({
+  federationRuntime.setFactoryPeerHandler({
     readPeerLocalItems: async (request) => await appServerService.readFactoryPeerLocalItemsForFederation(request),
     readPeerPrStates: async (request) => await appServerService.readFactoryPeerPrStatesForFederation(request),
     advanceLocalStep: async (request) => await appServerService.advanceFactoryLocalStepForOwner(request),
@@ -3455,8 +3457,9 @@ export function wireOwnerRendererEvents(): void {
   const registry = getDesktopBackendRegistry();
   const host = getOwnerHostServices();
   unsubscribeRegistryEvents?.();
-  getDesktopFederationRuntime().setAgentEventPublisher((...args) => host.renderer.agentEvent(...args));
-  getDesktopFederationRuntime().setEnvironmentSetupProgressPublisher(
+  const federationRuntime = getDesktopFederationRuntime();
+  federationRuntime.setAgentEventPublisher((...args) => host.renderer.agentEvent(...args));
+  federationRuntime.setEnvironmentSetupProgressPublisher(
     (event) => host.renderer.environmentSetupProgress(event),
   );
   const unsubscribe = subscribeLocalTranscript(registry,

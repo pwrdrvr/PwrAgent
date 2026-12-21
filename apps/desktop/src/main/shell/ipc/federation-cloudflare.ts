@@ -48,8 +48,8 @@ const setup = new CloudflareSetupService({
   connectorInstalled: () => cloudflareConnector.installed(),
   connectorRunning: () => cloudflareConnector.running(),
   gatewayEnabled: () => getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled !== false,
-  startConnector: () => getGatewayOwner().startCloudflareGateway(),
-  stopConnector: () => getGatewayOwner().stopCloudflareGateway(),
+  startConnector: () => getGatewayOwner().cloudflareGateway.start(),
+  stopConnector: () => getGatewayOwner().cloudflareGateway.stop(),
   publishUrl: async (url) => {
     await getDesktopSettingsService().writeConfigPatchTargeted({ federation: { publicUrl: url } });
     await getGatewayOwner().restart();
@@ -163,7 +163,7 @@ async function describe(message?: string, options: { refreshConnector?: boolean 
   const gatewayListening = status.listenPort !== undefined
     && getGatewayOwner().loopbackListenPort() === status.listenPort;
   const gatewayEnabled = federation.cloudflareGatewayEnabled !== false;
-  const gatewayConnection = await getGatewayOwner().cloudflareGatewayStatus(options.refreshConnector);
+  const gatewayConnection = await getGatewayOwner().cloudflareGateway.status(options.refreshConnector);
   return {
     ...status, connectorVersion, connectorUpdate, connectorHealth, gatewayListening, gatewayEnabled, gatewayConnection,
     draft, signIn, clientConnection, signInPending, gatewayProgress,
@@ -457,7 +457,7 @@ export function registerCloudflareSetupIpc(): void {
           }
           const state = await setup.assertShareable();
           if (!state.teamDomain || !state.applicationAud || state.hostname !== request.hostname
-            || (await getGatewayOwner().cloudflareGatewayStatus()).state !== "connected") {
+            || (await getGatewayOwner().cloudflareGateway.status()).state !== "connected") {
             throw new Error("Check this gateway’s connection and Access settings before pairing.");
           }
           setup.requirePhonePairingAllowed();

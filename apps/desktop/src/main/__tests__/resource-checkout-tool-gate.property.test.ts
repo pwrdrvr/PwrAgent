@@ -500,7 +500,7 @@ describe("resource checkout tool gate", () => {
     const resourceCheckoutRevision = vi.fn();
     const service = await initializeResourceCheckouts({
       resourceCheckoutRevision,
-      resourceCheckoutInstanceId: () => "studio", resourceCheckoutPeers: () => new Map(),
+      localFederationInstanceId: () => "studio", resourceCheckoutPeers: () => new Map(),
       setResourceCheckoutHandler() {}, setFactoryCpuHandler() {}, onPeerStatusChanged: () => () => {},
     } as unknown as Parameters<typeof initializeResourceCheckouts>[0], undefined, false, undefined, () => enabled);
     registry.setResourceCheckoutHandler(createResourceCheckoutToolHandler(service), undefined, () => enabled);

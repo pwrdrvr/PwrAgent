@@ -57,7 +57,7 @@ export async function initializeResourceCheckouts(
     readOrCreateFederationMachineId({ rootDir: root }), readMachineCheckoutEvidence(),
   ]);
   const profile = resolveActiveProfileName();
-  const instanceId = federation.resourceCheckoutInstanceId();
+  const instanceId = federation.localFederationInstanceId();
   const warn = (error: unknown) => {
     getMainLogger("pwragent:resource-checkouts").warn("Checkout authority unavailable", { error: String(error) });
   };
