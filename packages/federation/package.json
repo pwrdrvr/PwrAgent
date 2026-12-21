@@ -9,12 +9,12 @@
   },
   "dependencies": {
     "@pwragent/shared": "workspace:*",
-    "ws": "8.23.1",
+    "ws": "8.23.2",
     "@xterm/headless": "6.1.0-beta.335",
-    "@xterm/addon-serialize": "0.15.0-beta.331",
+    "@xterm/addon-serialize": "0.15.0-beta.334",
     "@xterm/addon-unicode11": "0.10.0-beta.334",
     "fflate": "^0.8.2",
-    "tar": "8.1.6"
+    "tar": "8.1.8"
   },
   "devDependencies": {
     "@types/ws": "8.18.2"
