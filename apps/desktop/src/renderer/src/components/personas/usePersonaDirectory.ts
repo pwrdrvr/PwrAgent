@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { PersonaDirectory, PersonaMutation } from "@pwragent/shared/persona-directory";
+import type {
+  PersonaDirectory,
+  PersonaDispatchRequest,
+  PersonaDispatchResult,
+  PersonaMutation,
+} from "@pwragent/shared/persona-directory";
 import { useDesktopApi } from "../../lib/desktop-api";
 
 export function usePersonaDirectory() {
@@ -25,12 +30,14 @@ export function usePersonaDirectory() {
   const invalidate = useCallback(() => { serial.current++; }, []);
   useEffect(() => {
     void refresh();
+    const unsubscribe = api?.onPersonaDirectoryChanged?.(() => { void refresh(); });
     window.addEventListener("focus", refresh);
     return () => {
       invalidate();
+      unsubscribe?.();
       window.removeEventListener("focus", refresh);
     };
-  }, [refresh, invalidate]);
+  }, [api, refresh, invalidate]);
   async function mutate(input: PersonaMutation) {
     if (!api?.mutatePersona || mutating.current) return;
     mutating.current = true;
@@ -48,5 +55,20 @@ export function usePersonaDirectory() {
       setBusy(false);
     }
   }
-  return { directory, error, busy, refresh, mutate, editable: Boolean(api?.mutatePersona) };
+  async function dispatch(input: PersonaDispatchRequest): Promise<PersonaDispatchResult> {
+    if (!api?.dispatchPersona) throw new Error("Task delegation is unavailable.");
+    const result = await api.dispatchPersona(input);
+    void refresh();
+    return result;
+  }
+  return {
+    directory,
+    error,
+    busy,
+    refresh,
+    mutate,
+    dispatch,
+    editable: Boolean(api?.mutatePersona),
+    dispatchable: Boolean(api?.dispatchPersona),
+  };
 }

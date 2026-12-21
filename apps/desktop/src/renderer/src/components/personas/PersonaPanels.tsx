@@ -1,14 +1,22 @@
-import { AllowlistChip, RoleAllowlist } from "./RoleAllowlist";
-import { EffectiveGrants } from "./EffectiveGrants";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { AssignedAgent } from "@pwragent/shared/assigned-agents";
-import type { PersonaDirectory, PersonaMutation, PersonaRelationship, PersonaWorker } from "@pwragent/shared/persona-directory";
+import type {
+  PersonaDirectory,
+  PersonaDispatchRequest,
+  PersonaDispatchResult,
+  PersonaMutation,
+  PersonaRelationship,
+  PersonaWorker,
+} from "@pwragent/shared/persona-directory";
 import { AgentThreadChip } from "../../features/navigation/AgentThreadChip";
 import { TerminalIcon } from "../../icons";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { indexDirectory, workerKey } from "./directory";
+import { EffectiveGrants } from "./EffectiveGrants";
 import { PersonaWarning, ProjectLabel, projectIndex, runsAs, type ProjectIndex } from "./PersonaLabels";
+import { AllowlistChip, RoleAllowlist } from "./RoleAllowlist";
 import { RoleForm, type RoleDraft } from "./RoleForm";
+import { RoleTasksList, SendTaskForm } from "./RoleTasks";
 import type { PanelProps } from "./SetupProposalCard";
 import { usePersonaDirectory } from "./usePersonaDirectory";
 import "./personas.css";
@@ -65,10 +73,12 @@ function Worker({ worker, projects, role, onOpenThread, onBack }: PanelProps & {
   </div>;
 }
 
-function DeleteMenu({ remove }: { remove: () => void }) {
+function DeleteMenu({ remove, triggerRef }: {
+  remove: () => void;
+  triggerRef: React.RefObject<HTMLButtonElement | null>;
+}) {
   const [open, setOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
   useMenuNavigation({ open, menuRef, triggerRef, onClose: () => setOpen(false) });
   return <>
     <button ref={triggerRef} className="button button--secondary" aria-label="Role actions" aria-haspopup="menu"
@@ -94,71 +104,220 @@ function RoleSummary({ role, projects, queue, detail }: {
   </span>;
 }
 
-function RoleDetails({ role, directory, projects, index, disabled, mutate, edit, onOpenThread, onBack }: PanelProps & {
+function RoleInstructionsSection({ role, directory }: {
+  role: AssignedAgent;
+  directory: PersonaDirectory;
+}) {
+  const [open, setOpen] = useState(false);
+  const summary = directory.roleInstructions?.[role.id];
+  const templateId = role.instructionsTemplateId;
+  if (!templateId) {
+    return <section className="persona-section" aria-label="Instructions">
+      <strong className="settings-nav__group-label">Instructions</strong>
+      <div className="persona-muted">No instructions. Workers get only the task.</div>
+    </section>;
+  }
+  const versionSuffix = summary?.missing
+    ? "Missing"
+    : summary?.version
+      ? `v${summary.version.slice(0, 8)}`
+      : "Saved";
+  return <section className="persona-section" aria-label="Instructions">
+    <button
+      type="button"
+      className="persona-disclosure"
+      aria-expanded={open}
+      onClick={() => setOpen((prev) => !prev)}
+    >
+      <strong className="settings-nav__group-label">
+        Instructions · {templateId} · {versionSuffix}
+      </strong>
+      <span className="persona-muted">{open ? "Hide" : "Show"}</span>
+    </button>
+    {open && (summary?.missing
+      ? <PersonaWarning>Prompt template “{templateId}” is missing. Edit the role to update its instructions.</PersonaWarning>
+      : <pre className="persona-instructions-body">{summary?.body ?? ""}</pre>)}
+  </section>;
+}
+
+function RoleDetails({
+  role,
+  directory,
+  projects,
+  index,
+  disabled,
+  dispatchable,
+  mutate,
+  dispatch,
+  edit,
+  onOpenThread,
+  onBack,
+}: PanelProps & {
   onBack: () => void;
   role: AssignedAgent;
   directory: PersonaDirectory;
   projects: ProjectIndex;
   index: ReturnType<typeof indexDirectory>;
   disabled: boolean;
+  dispatchable: boolean;
   mutate: (input: PersonaMutation) => void;
+  dispatch: (input: PersonaDispatchRequest) => Promise<PersonaDispatchResult>;
   edit: (draft: RoleDraft) => void;
 }) {
   const [confirm, setConfirm] = useState<string>();
+  const [sendingTask, setSendingTask] = useState(false);
+  const [focusRequestId, setFocusRequestId] = useState<string>();
+  const sendButtonRef = useRef<HTMLButtonElement>(null);
+  const deleteMenuRef = useRef<HTMLButtonElement>(null);
+  const confirmHeadingRef = useRef<HTMLElement>(null);
+
   const identity = { id: role.id, updatedAt: role.updatedAt };
   const workers = index.workers.get(role.id) ?? [];
   const links = index.links.get(role.id) ?? [];
+  const roleTasks = useMemo(
+    () => (directory.tasks ?? []).filter((task) => task.roleId === role.id),
+    [directory.tasks, role.id],
+  );
   const backend = directory.backends.find((entry) => entry.kind === role.defaultBackend);
   const models = backend?.launchpadOptions?.models;
-  const unavailable = backend && !backend.discoveryPending && (!backend.available
-    || (models?.length && !models.some((item) => item.id === role.defaultModel)));
+  const unavailable = Boolean(backend && !backend.discoveryPending && (!backend.available
+    || (models?.length && !models.some((item) => item.id === role.defaultModel))));
+  const runsAsLabel = runsAs(directory, role);
+  const canSendTask = dispatchable && !role.paused && !unavailable && !disabled;
+
+  useEffect(() => {
+    if (confirm !== undefined) {
+      confirmHeadingRef.current?.focus();
+    }
+  }, [confirm]);
+
+  const closeConfirm = () => {
+    const wasDelete = confirm === "";
+    setConfirm(undefined);
+    if (wasDelete) {
+      requestAnimationFrame(() => deleteMenuRef.current?.focus());
+    }
+  };
+
   return <article className="persona-card">
+    {/* 1. Header, description, summary, Runs as */}
     <header className="persona-row">
       <AgentsBack onBack={onBack} />
       <strong>{role.name}</strong>
       <AllowlistChip tools={role.toolAllowlist} />
     </header>
     <div>{role.description}</div>
-    <div><RoleSummary role={role} projects={projects} queue={directory.queueDepth[role.id]} detail /> {role.paused && <span className="chip">Paused</span>}</div>
-    {!disabled && <div className="persona-row">
-      <button className="button button--secondary" onClick={() => mutate({
-        ...identity, action: role.paused ? "resume" : "pause",
-      })}>{role.paused ? "Resume" : "Pause"}</button>
-      <button className="button button--secondary" onClick={() => edit({ action: "duplicate", role })}>Duplicate</button>
-      <button className="button button--secondary" onClick={() => edit({ action: "edit", role })}>Edit</button>
-      <DeleteMenu remove={() => setConfirm("")} />
-    </div>}
-    {confirm !== undefined && !disabled && <div className="persona-card">
-      {confirm ? <strong>Revoke {confirm}?</strong> : <>
-        <strong>Delete {role.name}?</strong>
+    <div>
+      <RoleSummary role={role} projects={projects} queue={directory.queueDepth[role.id]} detail />
+      {" "}
+      {role.paused && <span className="chip">Paused</span>}
+    </div>
+    <strong className="settings-nav__group-label">Runs as</strong>
+    <div className="persona-row">{runsAsLabel}
+      {unavailable ? <span className="chip persona-warn">Unavailable</span>
+        : backend?.available && models?.some((item) => item.id === role.defaultModel)
+          ? <span className="chip">Available</span> : null}
+    </div>
+
+    {/* 2. Actions: Send task (only primary button), Pause/Resume, Duplicate, Edit, ⋯ */}
+    <div className="persona-row persona-action-bar">
+      {dispatchable && <button
+        ref={sendButtonRef}
+        type="button"
+        className="button button--primary"
+        disabled={!canSendTask}
+        onClick={() => setSendingTask(true)}
+      >Send task</button>}
+      {!disabled && <>
+        <button className="button button--secondary" onClick={() => mutate({
+          ...identity, action: role.paused ? "resume" : "pause",
+        })}>{role.paused ? "Resume" : "Pause"}</button>
+        <button className="button button--secondary" onClick={() => edit({ action: "duplicate", role })}>Duplicate</button>
+        <button className="button button--secondary" onClick={() => edit({ action: "edit", role })}>Edit</button>
+        <DeleteMenu triggerRef={deleteMenuRef} remove={() => setConfirm("")} />
+      </>}
+    </div>
+
+    {confirm !== undefined && !disabled && <div className="persona-subcard" role="alertdialog" aria-label={confirm ? `Revoke ${confirm}` : `Delete ${role.name}`}>
+      {confirm ? <strong ref={confirmHeadingRef} tabIndex={-1}>Revoke {confirm}?</strong> : <>
+        <strong ref={confirmHeadingRef} tabIndex={-1}>Delete {role.name}?</strong>
         {workers.length > 0 && <div>Worker threads continue · {workers.map((worker) => worker.name).join(", ")}</div>}
         {links.length > 0 && <div>References may stop resolving · {links.map((link) => link.label).join(", ")}</div>}
       </>}
       <div className="persona-row">
-        <button className="button button--secondary" onClick={() => setConfirm(undefined)}>Cancel</button>
+        <button className="button button--secondary" onClick={closeConfirm}>Cancel</button>
         <button className="button button--secondary" onClick={() => {
           mutate(confirm ? { ...identity, action: "revoke", grant: confirm } : { ...identity, action: "remove" });
           setConfirm(undefined);
         }}>{confirm ? "Revoke" : "Delete"}</button>
       </div>
     </div>}
-    <strong className="settings-nav__group-label">Runs as</strong>
-    <div className="persona-row">{runsAs(directory, role)}
-      {unavailable ? <span className="chip persona-warn">Unavailable</span>
-        : backend?.available && models?.some((item) => item.id === role.defaultModel)
-          ? <span className="chip">Available</span> : null}
-    </div>
+
+    {/* 3. Blocking line (Paused or Unavailable; Not loaded worker never blocks) */}
+    {role.paused && <PersonaWarning>
+      <div className="persona-row">
+        <span>Paused. Resume to send tasks.</span>
+        {!disabled && <button
+          type="button"
+          className="button button--secondary"
+          onClick={() => mutate({ ...identity, action: "resume" })}
+        >Resume</button>}
+      </div>
+    </PersonaWarning>}
+    {unavailable && <PersonaWarning>
+      {runsAsLabel} is unavailable. Duplicate the role to choose another model.
+    </PersonaWarning>}
+
+    {/* 4. Send task inline form */}
+    {sendingTask && canSendTask && <SendTaskForm
+      role={role}
+      directory={directory}
+      projects={projects}
+      queueDepth={directory.queueDepth[role.id]}
+      dispatch={dispatch}
+      onAccepted={(result) => {
+        setSendingTask(false);
+        setFocusRequestId(result.requestId);
+      }}
+      onCancel={() => {
+        setSendingTask(false);
+        requestAnimationFrame(() => sendButtonRef.current?.focus());
+      }}
+    />}
+
+    {/* 5. Tasks */}
+    <RoleTasksList
+      tasks={roleTasks}
+      projects={projects}
+      focusRequestId={focusRequestId}
+      onFocusedRequest={() => setFocusRequestId(undefined)}
+      onOpenThread={onOpenThread}
+    />
+
+    {/* 6. Instructions (collapsed by default) */}
+    <RoleInstructionsSection role={role} directory={directory} />
+
+    {/* 7. Permissions: Tool allowlist, Worker access, Effective grants */}
+    <RoleAllowlist
+      roleName={role.name}
+      tools={role.toolAllowlist}
+      availableTools={directory.availableTools}
+      busy={disabled}
+      onGrant={disabled ? undefined : (tools) => mutate({ ...identity, action: "grant", tools })}
+      onRevoke={disabled ? undefined : setConfirm}
+    />
     {workers.slice(0, role.mode === "singleton" ? 1 : 5).map((worker) => <div key={workerKey(worker)}>
       <Worker projects={projects} worker={worker} role={role} onOpenThread={onOpenThread} />
       <Relationships links={index.links.get(workerKey(worker)) ?? []} onOpenThread={onOpenThread} />
     </div>)}
-    <RoleAllowlist tools={role.toolAllowlist} onRevoke={disabled ? undefined : setConfirm} />
+
+    {/* 8. Relationships */}
     <Relationships links={links} onOpenThread={onOpenThread} />
   </article>;
 }
 
 export function AgentsPanel({ onOpenThread }: PanelProps) {
-  const { directory, busy, error, refresh, mutate, editable } = usePersonaDirectory();
+  const { directory, busy, error, refresh, mutate, dispatch, editable, dispatchable } = usePersonaDirectory();
   const [selected, setSelected] = useState<{ roleId: string } | { agentKey: string }>();
   const [draft, setDraft] = useState<RoleDraft>();
   const index = useMemo(() => directory && indexDirectory(directory), [directory]);
@@ -208,7 +367,8 @@ export function AgentsPanel({ onOpenThread }: PanelProps) {
         {draft ? <RoleForm projects={projects} directory={directory} draft={draft} busy={busy} cancel={() => setDraft(undefined)} save={save} />
           : (role || agent) && <>
             {role && <RoleDetails key={JSON.stringify([role.id, role.updatedAt])} role={role} directory={directory} projects={projects} index={index}
-              onBack={() => setSelected(undefined)} disabled={busy || !editable} mutate={save} edit={setDraft} onOpenThread={onOpenThread} />}
+              onBack={() => setSelected(undefined)} disabled={busy || !editable} dispatchable={dispatchable}
+              mutate={save} dispatch={dispatch} edit={setDraft} onOpenThread={onOpenThread} />}
             {agent && <article className="persona-card">
               <Worker projects={projects} worker={agent} onBack={() => setSelected(undefined)} onOpenThread={onOpenThread} />
               <Relationships agent links={index.links.get(workerKey(agent)) ?? []} onOpenThread={onOpenThread} />

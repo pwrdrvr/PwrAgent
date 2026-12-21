@@ -1,4 +1,5 @@
 import { ThreadSetup } from "../../components/personas/SetupProposalCard";
+import { ThreadDelegations, useDelegationResultJump } from "../../components/personas/ThreadDelegations";
 import { transcriptDirectoryPaths } from "../../lib/transcript-directory-paths";
 import {
   assertNever,
@@ -1948,6 +1949,11 @@ export function ThreadView(props: ThreadViewProps) {
     visibleEntries: visibleTranscriptEntries,
     visiblePagination: visibleTranscriptPagination,
   } = transcriptWindow;
+  const delegationJump = useDelegationResultJump(
+    props.transcriptEntries,
+    expandTranscriptEntryLimit,
+    selectedThreadKey,
+  );
   useEffect(() => {
     const target = pendingTranscriptTurnTarget;
     if (!target) {
@@ -3732,9 +3738,9 @@ export function ThreadView(props: ThreadViewProps) {
                 : undefined}
               onRetryLoad={props.onReloadThread}
               loadingMore={props.loadingMore}
-              linkedTurnId={props.linkedTurnId}
-              linkedMessageId={props.linkedMessageId}
-              linkedMessageRequestKey={props.linkedMessageRequestKey}
+              linkedTurnId={delegationJump.linked?.turnId ?? props.linkedTurnId}
+              linkedMessageId={delegationJump.linked?.messageId ?? props.linkedMessageId}
+              linkedMessageRequestKey={delegationJump.linked?.key ?? props.linkedMessageRequestKey}
               pagination={visibleTranscriptPagination}
               peerCapabilities={selectedThread?.federation?.capabilities}
               parentThreadId={selectedThread!.id}
@@ -3777,7 +3783,10 @@ export function ThreadView(props: ThreadViewProps) {
               pendingUsageActivityEntry={pendingUsageActivityEntry}
               threadId={`${selectedThread!.source}:${selectedThread!.id}`}
               onLoadOlder={loadOlderTranscript}
-              onLinkedMessageHandled={props.onLinkedMessageHandled}
+              onLinkedMessageHandled={() => {
+                delegationJump.clear();
+                props.onLinkedMessageHandled?.();
+              }}
               onOpenImage={openImageGallery}
               sentAsyncQuestionAnswers={threadSentAsyncQuestionAnswers}
               onAnswerAsyncQuestions={
@@ -4041,6 +4050,13 @@ export function ThreadView(props: ThreadViewProps) {
               {primaryContent}
               {selectedThread && threadOwnerTarget?.scope !== "remote" ? (
                 <ThreadSetup origin={{ backend: selectedThread.source, threadId: selectedThread.id }} />
+              ) : null}
+              {selectedThread && threadOwnerTarget?.scope !== "remote" ? (
+                <ThreadDelegations
+                  origin={{ backend: selectedThread.source, threadId: selectedThread.id }}
+                  onOpenWorker={(worker) => void props.desktopApi?.openThreadInMainWindow?.(worker)}
+                  onJumpToResult={delegationJump.jumpToResult}
+                />
               ) : null}
               {selectedThread && props.turnRecovery ? (
                 <TurnRecoveryBanner

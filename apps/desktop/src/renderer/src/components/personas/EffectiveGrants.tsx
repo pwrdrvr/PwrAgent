@@ -4,9 +4,11 @@ import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-
 import { getDesktopApi } from "../../lib/desktop-api";
 
 export function EffectiveGrants({ grants }: { grants: string[] }) {
-  return grants.length ? <div>
-    <strong>Effective grants</strong>
-    {grants.map((grant) => <div key={grant}><code>{grant}</code></div>)}
+  return grants.length ? <div className="persona-effective-grants">
+    <strong className="settings-nav__group-label">Effective grants</strong>
+    <div className="persona-row">
+      {grants.map((grant) => <code className="chip persona-grant-chip" key={grant}>{grant}</code>)}
+    </div>
   </div> : null;
 }
 

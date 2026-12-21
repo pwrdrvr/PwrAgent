@@ -105,7 +105,7 @@ it("starts created roles with an explicit empty list", async () => {
   const { mutate } = await open();
   fireEvent.click(screen.getByText("Create"));
   expect(screen.getByText("No owner tools")).toBeInTheDocument();
-  expect(screen.getByText("Saved as an empty allowlist. Tools are added outside this form.")).toBeInTheDocument();
+  expect(screen.getByText("Add owner tools from the role’s page after creating it.")).toBeInTheDocument();
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Tester" } });
   fireEvent.change(screen.getByLabelText("Description"), { target: { value: "Fixture" } });
   fireEvent.click(screen.getByRole("button", { name: "Create role" }));
@@ -179,7 +179,7 @@ it("resolves only directory-listed projects and preserves unresolved keys in det
   expect(screen.getByText("directory:/missing/App").tagName).toBe("CODE");
 });
 
-it("uses the catalog labels throughout and offers only name and description for editing", async () => {
+it("uses the catalog labels throughout and offers name, description, and instructions for editing", async () => {
   const backend = {
     kind: "codex", available: true, label: "Fixture provider",
     launchpadOptions: { models: [{ id: "fixture", label: "Fixture model" }] },
@@ -188,7 +188,11 @@ it("uses the catalog labels throughout and offers only name and description for 
   expect(screen.getByRole("article")).toHaveTextContent("Fixture provider · Fixture model");
   fireEvent.click(screen.getByText("Edit"));
   expect(screen.getByRole("form")).toHaveTextContent("Fixture provider · Fixture model");
-  expect(screen.getAllByRole("textbox")).toEqual([screen.getByLabelText("Name"), screen.getByLabelText("Description")]);
+  expect(screen.getAllByRole("textbox")).toEqual([
+    screen.getByLabelText("Name"),
+    screen.getByLabelText("Description"),
+    screen.getByLabelText("Instructions"),
+  ]);
   expect(screen.getByText("coordinator").tagName).toBe("CODE");
   fireEvent.click(screen.getByText("Cancel"));
   for (const action of ["Duplicate", "Create"]) {

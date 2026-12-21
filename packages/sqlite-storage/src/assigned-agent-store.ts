@@ -28,6 +28,27 @@ export const ASSIGNED_AGENT_SCHEMA = `
   CREATE INDEX IF NOT EXISTS task_running_owner ON task_edges(json_extract(metadata, '$.ownerPid'))
     WHERE json_extract(metadata, '$.status') = 'running';
   CREATE INDEX IF NOT EXISTS task_parent ON task_edges(parent_backend, parent_thread, json_extract(metadata, '$.parent.turnId'));
+  CREATE TABLE IF NOT EXISTS assigned_dispatches (
+    request_id TEXT PRIMARY KEY,
+    role_id TEXT NOT NULL,
+    role_slug TEXT NOT NULL,
+    role_name TEXT NOT NULL,
+    project_key TEXT,
+    origin_backend TEXT,
+    origin_thread_id TEXT,
+    worker_backend TEXT,
+    worker_thread_id TEXT,
+    worker_turn_id TEXT,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT,
+    owner_pid INTEGER NOT NULL,
+    result_delivered INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS assigned_dispatches_role ON assigned_dispatches(role_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS assigned_dispatches_origin ON assigned_dispatches(origin_backend, origin_thread_id, created_at DESC);
 `;
 
 // An expression index on threads.payload dirties a page even for a seen
@@ -75,11 +96,80 @@ type DescribeTask = (ref: TaskThread) => {
 
 type LineageOptions = { limit?: number; includeContext?: boolean; latest?: boolean };
 
+export type AssignedDispatchStatus = "queued" | "submitting" | "running" | "completed" | "failed" | "interrupted" | "uncertain";
+
+export type AssignedDispatchRecord = {
+  requestId: string;
+  roleId: string;
+  roleSlug: string;
+  roleName: string;
+  projectKey?: string;
+  origin?: TaskThread;
+  worker?: TaskActor;
+  title: string;
+  status: AssignedDispatchStatus;
+  error?: string;
+  ownerPid: number;
+  resultDelivered: boolean;
+  createdAt: number;
+  updatedAt: number;
+};
+
+type RawDispatchRow = {
+  request_id: string;
+  role_id: string;
+  role_slug: string;
+  role_name: string;
+  project_key: string | null;
+  origin_backend: string | null;
+  origin_thread_id: string | null;
+  worker_backend: string | null;
+  worker_thread_id: string | null;
+  worker_turn_id: string | null;
+  title: string;
+  status: AssignedDispatchStatus;
+  error: string | null;
+  owner_pid: number;
+  result_delivered: number;
+  created_at: number;
+  updated_at: number;
+};
+
+function parseDispatchRow(row: RawDispatchRow): AssignedDispatchRecord {
+  return {
+    requestId: row.request_id,
+    roleId: row.role_id,
+    roleSlug: row.role_slug,
+    roleName: row.role_name,
+    ...(row.project_key ? { projectKey: row.project_key } : {}),
+    ...(row.origin_backend && row.origin_thread_id
+      ? { origin: { backend: row.origin_backend as TaskThread["backend"], threadId: row.origin_thread_id } }
+      : {}),
+    ...(row.worker_backend && row.worker_thread_id
+      ? {
+          worker: {
+            backend: row.worker_backend as TaskThread["backend"],
+            threadId: row.worker_thread_id,
+            ...(row.worker_turn_id ? { turnId: row.worker_turn_id } : {}),
+          },
+        }
+      : {}),
+    title: row.title,
+    status: row.status,
+    ...(row.error ? { error: row.error } : {}),
+    ownerPid: row.owner_pid,
+    resultDelivered: row.result_delivered !== 0,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 export class AssignedAgentStore {
   constructor(private readonly state: StateDb, private readonly alive: (pid: number) => boolean) {}
 
   /** Local operator directory. Read the actual bindings, never join a worker by display name. */
   directory() {
+    this.reconcileDispatches();
     const roles = (this.state.raw.prepare("SELECT definition FROM assigned_agents ORDER BY slug, project")
       .pluck().all() as string[]).map(value => JSON.parse(value) as AssignedAgent);
     const agents = this.state.raw.prepare(`SELECT thread_id AS key, json_extract(payload, '$.agent.name') AS name
@@ -91,7 +181,8 @@ export class AssignedAgentStore {
     const queues = this.state.raw.prepare("SELECT agent, count(*) AS depth FROM assigned_waiters GROUP BY agent")
       .all() as { agent: string; depth: number }[];
     const queueDepth = Object.fromEntries(queues.map(row => [row.agent, row.depth]));
-    return { roles, agents, recent, queueDepth };
+    const dispatches = this.listDispatches({ limit: 100 });
+    return { roles, agents, recent, queueDepth, dispatches };
   }
 
   /** Compare and change under the same writer lock across all desktop instances. */
@@ -118,6 +209,150 @@ export class AssignedAgentStore {
     return typeof value === "string" ? JSON.parse(value) as AssignedAgent : undefined;
   }
 
+  getById(id: string): AssignedAgent | undefined {
+    const value = this.state.raw.prepare("SELECT definition FROM assigned_agents WHERE id = ?")
+      .pluck().get(id);
+    return typeof value === "string" ? JSON.parse(value) as AssignedAgent : undefined;
+  }
+
+  /** Reconcile abandoned in-flight operator dispatches lazily; zero writes when none are dead. */
+  reconcileDispatches(): number {
+    const owners = this.state.raw.prepare(`
+      SELECT DISTINCT owner_pid FROM assigned_dispatches
+      WHERE status IN ('queued', 'submitting', 'running')
+    `).pluck().all() as number[];
+    const dead = owners.filter((pid) => !this.alive(pid));
+    if (!dead.length) return 0;
+    const now = Date.now();
+    const deadJson = JSON.stringify(dead);
+    return this.state.raw.transaction(() => {
+      const info = this.state.raw.prepare(`
+        UPDATE assigned_dispatches
+        SET status = CASE WHEN status = 'submitting' THEN 'uncertain' ELSE 'interrupted' END,
+            error = COALESCE(error, CASE WHEN status = 'submitting'
+              THEN 'Previous dispatch may have reached the provider before restart. Check the worker before retrying.'
+              ELSE 'The task was interrupted before completion.' END),
+            updated_at = ?
+        WHERE status IN ('queued', 'submitting', 'running')
+          AND owner_pid IN (SELECT value FROM json_each(?))
+      `).run(now, deadJson);
+      return info.changes;
+    }).immediate();
+  }
+
+  getDispatch(requestId: string): AssignedDispatchRecord | undefined {
+    this.reconcileDispatches();
+    const row = this.state.raw.prepare("SELECT * FROM assigned_dispatches WHERE request_id = ?")
+      .get(requestId) as RawDispatchRow | undefined;
+    return row ? parseDispatchRow(row) : undefined;
+  }
+
+  listDispatches(filter: { roleId?: string; origin?: TaskThread; limit?: number } = {}): AssignedDispatchRecord[] {
+    this.reconcileDispatches();
+    const limit = Math.max(1, Math.min(200, filter.limit ?? 50));
+    if (filter.roleId && filter.origin) {
+      const rows = this.state.raw.prepare(`
+        SELECT * FROM assigned_dispatches
+        WHERE role_id = ? AND origin_backend = ? AND origin_thread_id = ?
+        ORDER BY created_at DESC LIMIT ?
+      `).all(filter.roleId, filter.origin.backend, filter.origin.threadId, limit) as RawDispatchRow[];
+      return rows.map(parseDispatchRow);
+    }
+    if (filter.roleId) {
+      const rows = this.state.raw.prepare(`
+        SELECT * FROM assigned_dispatches WHERE role_id = ? ORDER BY created_at DESC LIMIT ?
+      `).all(filter.roleId, limit) as RawDispatchRow[];
+      return rows.map(parseDispatchRow);
+    }
+    if (filter.origin) {
+      const rows = this.state.raw.prepare(`
+        SELECT * FROM assigned_dispatches WHERE origin_backend = ? AND origin_thread_id = ?
+        ORDER BY created_at DESC LIMIT ?
+      `).all(filter.origin.backend, filter.origin.threadId, limit) as RawDispatchRow[];
+      return rows.map(parseDispatchRow);
+    }
+    const rows = this.state.raw.prepare(`
+      SELECT * FROM assigned_dispatches ORDER BY created_at DESC LIMIT ?
+    `).all(limit) as RawDispatchRow[];
+    return rows.map(parseDispatchRow);
+  }
+
+  beginDispatch(record: Omit<AssignedDispatchRecord, "ownerPid" | "resultDelivered" | "createdAt" | "updatedAt">): {
+    dispatch: AssignedDispatchRecord;
+    duplicate: boolean;
+  } {
+    this.reconcileDispatches();
+    return this.state.raw.transaction(() => {
+      const existing = this.state.raw.prepare("SELECT * FROM assigned_dispatches WHERE request_id = ?")
+        .get(record.requestId) as RawDispatchRow | undefined;
+      if (existing) {
+        return { dispatch: parseDispatchRow(existing), duplicate: true };
+      }
+      const now = Date.now();
+      this.state.raw.prepare(`
+        INSERT INTO assigned_dispatches (
+          request_id, role_id, role_slug, role_name, project_key,
+          origin_backend, origin_thread_id, worker_backend, worker_thread_id, worker_turn_id,
+          title, status, error, owner_pid, result_delivered, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+      `).run(
+        record.requestId, record.roleId, record.roleSlug, record.roleName, record.projectKey ?? null,
+        record.origin?.backend ?? null, record.origin?.threadId ?? null,
+        record.worker?.backend ?? null, record.worker?.threadId ?? null, record.worker?.turnId ?? null,
+        record.title, record.status, record.error ?? null, process.pid, now, now,
+      );
+      const inserted = this.state.raw.prepare("SELECT * FROM assigned_dispatches WHERE request_id = ?")
+        .get(record.requestId) as RawDispatchRow;
+      return { dispatch: parseDispatchRow(inserted), duplicate: false };
+    }).immediate();
+  }
+
+  updateDispatch(
+    requestId: string,
+    patch: {
+      status?: AssignedDispatchStatus;
+      worker?: TaskActor;
+      error?: string | null;
+    },
+  ): AssignedDispatchRecord | undefined {
+    return this.state.raw.transaction(() => {
+      const existing = this.state.raw.prepare("SELECT * FROM assigned_dispatches WHERE request_id = ?")
+        .get(requestId) as RawDispatchRow | undefined;
+      if (!existing) return undefined;
+      const now = Date.now();
+      this.state.raw.prepare(`
+        UPDATE assigned_dispatches
+        SET status = ?,
+            worker_backend = ?,
+            worker_thread_id = ?,
+            worker_turn_id = ?,
+            error = ?,
+            updated_at = ?
+        WHERE request_id = ?
+      `).run(
+        patch.status ?? existing.status,
+        patch.worker ? patch.worker.backend : existing.worker_backend,
+        patch.worker ? patch.worker.threadId : existing.worker_thread_id,
+        patch.worker?.turnId ?? existing.worker_turn_id,
+        patch.error === undefined ? existing.error : patch.error,
+        now,
+        requestId,
+      );
+      const updated = this.state.raw.prepare("SELECT * FROM assigned_dispatches WHERE request_id = ?")
+        .get(requestId) as RawDispatchRow;
+      return parseDispatchRow(updated);
+    }).immediate();
+  }
+
+  /** Atomic exactly-once fence for delivering a completed dispatch result back to its origin thread. */
+  markDispatchResultDelivered(requestId: string): boolean {
+    const info = this.state.raw.prepare(`
+      UPDATE assigned_dispatches SET result_delivered = 1, updated_at = ?
+      WHERE request_id = ? AND result_delivered = 0
+    `).run(Date.now(), requestId);
+    return info.changes > 0;
+  }
+
   private writable(agent: AssignedAgent) {
     // Both callers hold the writer lock. Check all owners before deleting
     // anything so a live ticket never causes speculative queue writes.
@@ -138,9 +373,13 @@ export class AssignedAgentStore {
   private writeDefinition(input: AgentDefinition, previous: AssignedAgent | undefined, paused: boolean | undefined) {
     if (previous) this.writable(previous);
     const now = Math.max(Date.now(), (previous?.updatedAt ?? 0) + 1);
+    const sameOrNarrowedTools = previous?.toolAllowlist === undefined
+      ? true
+      : input.toolAllowlist !== undefined
+        && input.toolAllowlist.every(tool => previous.toolAllowlist!.includes(tool));
     const keep = previous?.mode === "singleton" && input.mode === "singleton"
       && previous.defaultBackend === input.defaultBackend
-      && JSON.stringify(previous.toolAllowlist) === JSON.stringify(input.toolAllowlist);
+      && sameOrNarrowedTools;
     const agent: AssignedAgent = {
       ...input, paused, id: previous?.id ?? randomUUID(), createdAt: previous?.createdAt ?? now, updatedAt: now,
       activeSingletonThreadRef: keep ? previous.activeSingletonThreadRef : undefined,

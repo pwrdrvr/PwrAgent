@@ -124,7 +124,7 @@ test("manage a role without granting tools or dispatching a worker", async () =>
     });
     await button("Pause").click();
     await expect(app.window.locator("body")).toHaveAttribute("data-role-changes", "1");
-    await button("Resume").click();
+    await button("Resume").first().click();
     await expect(app.window.locator("body")).toHaveAttribute("data-role-changes", "2");
     await app.electronApp.evaluate(({ BrowserWindow }) => {
       BrowserWindow.getAllWindows().find(item => item.webContents.getURL().includes("#automations?"))!.setSize(1180, 1040);

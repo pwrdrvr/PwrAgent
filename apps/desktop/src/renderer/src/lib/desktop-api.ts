@@ -2871,6 +2871,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   readWorkerGrants?: (ref: import("@pwragent/shared/assigned-agents").TaskThread) => Promise<string[]>;
   readPersonaDirectory?: () => Promise<PersonaDirectory>;
   mutatePersona?: (input: PersonaMutation) => Promise<PersonaDirectory>;
+  dispatchPersona?: (
+    input: import("@pwragent/shared/persona-directory").PersonaDispatchRequest,
+  ) => Promise<import("@pwragent/shared/persona-directory").PersonaDispatchResult>;
   listSetupProposals?: () => Promise<SetupProposal[]>;
   decideSetupProposal?: (input: SetupProposalDecision) => Promise<SetupProposal>;
   onPersonaDirectoryChanged?: (listener: () => void) => () => void;

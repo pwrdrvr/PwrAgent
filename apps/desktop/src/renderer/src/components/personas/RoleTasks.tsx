@@ -1,0 +1,379 @@
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import type { AssignedAgent, TaskThread } from "@pwragent/shared/assigned-agents";
+import type {
+  PersonaDirectory,
+  PersonaDispatchRequest,
+  PersonaDispatchResult,
+  PersonaTaskSummary,
+} from "@pwragent/shared/persona-directory";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { Select } from "../Select";
+import { PersonaWarning, ProjectLabel, type ProjectIndex } from "./PersonaLabels";
+
+export type OpenPersonaThread = (
+  backend: TaskThread["backend"],
+  threadId: string,
+  turnId?: string,
+  focusDelegations?: boolean,
+) => void;
+
+const ACTIVE_STATUSES = new Set(["submitting", "queued", "running"]);
+const RECENT_PAGE_LIMIT = 5;
+
+export function taskStatusLabel(status: string): "Queued" | "Running" | "Done" | "Failed" | "Stopped" {
+  switch (status) {
+    case "queued":
+      return "Queued";
+    case "submitting":
+    case "running":
+      return "Running";
+    case "completed":
+      return "Done";
+    case "failed":
+      return "Failed";
+    default:
+      return "Stopped";
+  }
+}
+
+export function isTaskActive(status: string): boolean {
+  return ACTIVE_STATUSES.has(status);
+}
+
+export function formatTaskTime(timestamp: number): string {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return "";
+  try {
+    return new Date(timestamp).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  } catch {
+    return "";
+  }
+}
+
+export function firstLine(text: string): string {
+  const line = text.split(/\r?\n/, 1)[0]?.trim() ?? "";
+  return line || text.trim();
+}
+
+export function createDispatchRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Announces status transitions for operator-sent tasks in a polite live region,
+ * without speaking on initial mount.
+ */
+export function useTaskStatusAnnouncement(tasks: readonly PersonaTaskSummary[]): string {
+  const seenRef = useRef<Map<string, string>>(new Map());
+  const initializedRef = useRef(false);
+  const [announcement, setAnnouncement] = useState("");
+
+  useEffect(() => {
+    const previous = seenRef.current;
+    const next = new Map<string, string>();
+    const changes: string[] = [];
+
+    for (const task of tasks) {
+      const label = taskStatusLabel(task.status);
+      next.set(task.id, label);
+      if (initializedRef.current) {
+        const prior = previous.get(task.id);
+        if (prior && prior !== label) {
+          changes.push(`${task.roleName ?? "Role"} task ${label}`);
+        }
+      }
+    }
+
+    seenRef.current = next;
+    if (!initializedRef.current) {
+      initializedRef.current = true;
+      return;
+    }
+    if (changes.length > 0) {
+      setAnnouncement(changes[changes.length - 1] ?? "");
+    }
+  }, [tasks]);
+
+  return announcement;
+}
+
+export function SendTaskForm({
+  role,
+  directory,
+  projects,
+  queueDepth,
+  dispatch,
+  onAccepted,
+  onCancel,
+}: {
+  role: AssignedAgent;
+  directory: PersonaDirectory;
+  projects: ProjectIndex;
+  queueDepth?: number;
+  dispatch: (request: PersonaDispatchRequest) => Promise<PersonaDispatchResult>;
+  onAccepted: (result: PersonaDispatchResult) => void;
+  onCancel: () => void;
+}) {
+  const taskId = useId();
+  const [taskText, setTaskText] = useState("");
+  const [selectedProject, setSelectedProject] = useState(
+    role.scope === "project" ? (role.projectKey ?? "") : "",
+  );
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string>();
+  const [discardOpen, setDiscardOpen] = useState(false);
+  const requestIdRef = useRef(createDispatchRequestId());
+  const formRef = useRef<HTMLFormElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    textareaRef.current?.focus();
+  }, []);
+
+  const dirty = taskText.trim().length > 0
+    || (role.scope === "profile" && selectedProject.length > 0);
+
+  const requestClose = () => {
+    if (sending) return;
+    if (dirty) setDiscardOpen(true);
+    else onCancel();
+  };
+
+  useDismissableLayer({
+    open: true,
+    surfaceRef: formRef,
+    onDismiss: requestClose,
+  });
+
+  const projectOptions = useMemo(
+    () => [
+      { value: "", label: "Choose project…" },
+      ...directory.projects.map((key) => ({
+        value: key,
+        label: projects.get(key)?.name ?? key,
+      })),
+    ],
+    [directory.projects, projects],
+  );
+
+  const effectiveProject = role.scope === "project" ? role.projectKey : selectedProject;
+  const canSubmit = !sending
+    && taskText.trim().length > 0
+    && Boolean(effectiveProject);
+
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!canSubmit || discardOpen) return;
+    setSending(true);
+    setError(undefined);
+    try {
+      const result = await dispatch({
+        requestId: requestIdRef.current,
+        roleId: role.id,
+        updatedAt: role.updatedAt,
+        task: taskText.trim(),
+        title: firstLine(taskText).slice(0, 120),
+        projectKey: effectiveProject,
+      });
+      requestIdRef.current = createDispatchRequestId();
+      onAccepted(result);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return <form ref={formRef} className="persona-subcard persona-form" onSubmit={(event) => void handleSubmit(event)}>
+    <div className="persona-row">
+      <strong>Send task to {role.name}</strong>
+    </div>
+    <label htmlFor={taskId}>
+      Task
+      <textarea
+        ref={textareaRef}
+        id={taskId}
+        rows={3}
+        value={taskText}
+        disabled={sending}
+        placeholder="Describe what this role should do…"
+        onChange={(event) => setTaskText(event.target.value)}
+      />
+    </label>
+    {role.scope === "project" ? (
+      <div className="persona-row">
+        <span className="persona-muted">Project:</span>
+        <ProjectLabel projects={projects} projectKey={role.projectKey} detail />
+      </div>
+    ) : (
+      <label>
+        Project
+        <Select
+          aria-label="Project"
+          value={selectedProject}
+          disabled={sending}
+          options={projectOptions}
+          onChange={setSelectedProject}
+        />
+      </label>
+    )}
+    {role.mode === "singleton" && (queueDepth ?? 0) > 0 && (
+      <div className="persona-muted">Runs after {queueDepth} queued</div>
+    )}
+    {error && <div role="alert" className="persona-warning-row">{error}</div>}
+    {discardOpen && <div className="persona-subcard" role="alertdialog" aria-label="Discard task draft">
+      <strong>Discard changes?</strong>
+      <div className="persona-row">
+        <button type="button" className="button button--secondary" onClick={() => setDiscardOpen(false)}>Keep editing</button>
+        <button type="button" className="button button--secondary" onClick={onCancel}>Discard</button>
+      </div>
+    </div>}
+    <div className="persona-row">
+      <button type="submit" className="button button--primary" disabled={!canSubmit}>
+        {sending ? "Sending…" : "Send"}
+      </button>
+      <button type="button" className="button button--secondary" disabled={sending} onClick={requestClose}>
+        Cancel
+      </button>
+    </div>
+  </form>;
+}
+
+function SubtaskList({ childrenTasks, onOpenThread }: {
+  childrenTasks: readonly PersonaTaskSummary[];
+  onOpenThread: OpenPersonaThread;
+}) {
+  if (!childrenTasks.length) return null;
+  return <div className="persona-subtasks">
+    <strong className="settings-nav__group-label">Delegated work</strong>
+    {childrenTasks.map((sub) => {
+      const modeLabel = sub.agentMode === "singleton" ? "Standing" : "Per task";
+      const status = taskStatusLabel(sub.status);
+      return <div key={sub.id} className="persona-subtask-row">
+        <div className="persona-row">
+          <span>{sub.roleName ?? sub.title} · {modeLabel} · {status}</span>
+          {sub.child && <button
+            type="button"
+            className="button button--secondary"
+            onClick={() => onOpenThread(sub.child!.backend, sub.child!.threadId, sub.child!.turnId)}
+          >Open thread</button>}
+        </div>
+        {sub.resultExcerpt && <div className="persona-muted">{sub.resultExcerpt}</div>}
+        {sub.error && <PersonaWarning>{sub.error}</PersonaWarning>}
+      </div>;
+    })}
+  </div>;
+}
+
+export function RoleTasksList({
+  tasks,
+  projects,
+  focusRequestId,
+  onFocusedRequest,
+  onOpenThread,
+}: {
+  tasks: readonly PersonaTaskSummary[];
+  projects: ProjectIndex;
+  focusRequestId?: string;
+  onFocusedRequest?: () => void;
+  onOpenThread: OpenPersonaThread;
+}) {
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [showOlder, setShowOlder] = useState(false);
+  const rowRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const announcement = useTaskStatusAnnouncement(tasks);
+
+  const sorted = useMemo(() => {
+    const active: PersonaTaskSummary[] = [];
+    const recent: PersonaTaskSummary[] = [];
+    for (const task of tasks) {
+      if (isTaskActive(task.status)) active.push(task);
+      else recent.push(task);
+    }
+    active.sort((a, b) => b.startedAt - a.startedAt);
+    recent.sort((a, b) => b.startedAt - a.startedAt);
+    return { active, recent };
+  }, [tasks]);
+
+  const visibleRecent = showOlder ? sorted.recent : sorted.recent.slice(0, RECENT_PAGE_LIMIT);
+  const olderCount = sorted.recent.length - visibleRecent.length;
+  const visible = [...sorted.active, ...visibleRecent];
+
+  useEffect(() => {
+    if (!focusRequestId) return;
+    const match = tasks.find((task) => task.requestId === focusRequestId || task.id === focusRequestId);
+    if (!match) return;
+    const button = rowRefs.current.get(match.id);
+    if (button) {
+      button.focus();
+      onFocusedRequest?.();
+    }
+  }, [focusRequestId, tasks, onFocusedRequest]);
+
+  return <section className="persona-section" aria-label="Tasks">
+    <strong className="settings-nav__group-label">Tasks</strong>
+    <div className="sr-only" role="status" aria-live="polite">{announcement}</div>
+    {visible.length === 0 ? (
+      <div className="persona-muted">No tasks yet.</div>
+    ) : (
+      <div className="persona-task-list">
+        {visible.map((task) => {
+          const isOpen = Boolean(expanded[task.id]);
+          const status = taskStatusLabel(task.status);
+          const originLabel = task.parent
+            ? `From ${task.startedByLabel?.trim() || "conversation"}`
+            : "From Agents";
+          const timeLabel = formatTaskTime(task.finishedAt ?? task.startedAt);
+          const subtasks = task.children ?? [];
+          return <div key={task.id} className="persona-task-row" data-status={task.status}>
+            <div className="persona-task-row__head">
+              <button
+                ref={(node) => {
+                  if (node) rowRefs.current.set(task.id, node);
+                  else rowRefs.current.delete(task.id);
+                }}
+                type="button"
+                className="persona-task-toggle"
+                aria-expanded={isOpen}
+                onClick={() => setExpanded((prev) => ({ ...prev, [task.id]: !prev[task.id] }))}
+              >
+                <span className="persona-task-title">{firstLine(task.title)}</span>
+                <span className="chip">{status}</span>
+              </button>
+            </div>
+            <div className="persona-task-meta">
+              {task.projectKey && <ProjectLabel projects={projects} projectKey={task.projectKey} />}
+              <span>{originLabel}</span>
+              {subtasks.length > 0 && <span>{subtasks.length} {subtasks.length === 1 ? "sub-task" : "sub-tasks"}</span>}
+              {timeLabel && <span>{timeLabel}</span>}
+            </div>
+            {isOpen && <div className="persona-task-details">
+              {task.resultExcerpt && <div className="persona-task-excerpt">{task.resultExcerpt}</div>}
+              {task.error && <PersonaWarning>{task.error}</PersonaWarning>}
+              <SubtaskList childrenTasks={subtasks} onOpenThread={onOpenThread} />
+              <div className="persona-row">
+                {task.child && <button
+                  type="button"
+                  className="button button--secondary"
+                  onClick={() => onOpenThread(task.child!.backend, task.child!.threadId, task.child!.turnId)}
+                >Open thread</button>}
+                {task.parent && <button
+                  type="button"
+                  className="button button--secondary"
+                  onClick={() => onOpenThread(task.parent!.backend, task.parent!.threadId, undefined, true)}
+                >Return to conversation</button>}
+              </div>
+            </div>}
+          </div>;
+        })}
+      </div>
+    )}
+    {olderCount > 0 && <button
+      type="button"
+      className="button button--secondary"
+      onClick={() => setShowOlder(true)}
+    >Show older tasks ({olderCount})</button>}
+  </section>;
+}
