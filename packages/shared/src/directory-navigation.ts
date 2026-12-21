@@ -150,6 +150,8 @@ function pathFromDirectoryKey(directoryKey: string): string | undefined {
   return directoryPath?.trim() || undefined;
 }
 
+const LEGACY_SCRATCH_DIR_NAME = /^\d{4}-\d{2}-\d{2}-[0-9a-f]{6}$/i;
+
 function matchScratchProjectsRoot(value: string): string | undefined {
   const scratchWorkspaceRootMatch = value.match(
     /^(.*[\\/]\.pwrag(?:ent|nt)(?:[\\/]profiles[\\/][^\\/]+)?[\\/]projects)$/,
@@ -161,7 +163,14 @@ function matchScratchProjectsRoot(value: string): string | undefined {
   const scratchWorkspaceMatch = value.match(
     /^(.*[\\/]\.pwrag(?:ent|nt)(?:[\\/]profiles[\\/][^\\/]+)?[\\/]projects)[\\/][^\\/]+$/,
   );
-  return scratchWorkspaceMatch?.[1];
+  if (scratchWorkspaceMatch) {
+    return scratchWorkspaceMatch[1];
+  }
+
+  const outpostScratchWorkspaceMatch = value.match(
+    /^(.*[\\/]\.pwragent[\\/]projects[\\/][^\\/]+)[\\/][^\\/]+$/,
+  );
+  return outpostScratchWorkspaceMatch?.[1];
 }
 
 /** Match scratch paths against the owning instance's configured roots. Sibling
@@ -174,19 +183,44 @@ export function findConfiguredScratchProjectsRoot(
   const path = normalizeComparablePath(pathname);
   if (!path) return undefined;
 
-  for (const candidate of workspaceRoots) {
-    const root = normalizeComparablePath(candidate);
-    if (!root) continue;
+  const normalizedRoots = workspaceRoots
+    .map((candidate) => normalizeComparablePath(candidate))
+    .filter((root): root is string => Boolean(root));
+
+  for (const root of normalizedRoots) {
     const ignoreCase = /^(?:[a-z]:\/|\/\/)/i.test(root);
     const rootKey = navigationPathIdentity(root, ignoreCase);
     const pathKey = navigationPathIdentity(path, ignoreCase);
     if (isScratchProjectsPath(pathKey, rootKey, includeDescendants)) return root;
 
     const profilesPrefix = rootKey.match(/^(.*\/profiles\/)[^/]+\/projects$/)?.[1];
-    if (!profilesPrefix || !pathKey.startsWith(profilesPrefix)) continue;
-    const sibling = pathKey.slice(profilesPrefix.length).match(/^([^/]+\/projects)(?:\/|$)/)?.[1];
-    if (!sibling) continue;
-    const siblingKey = profilesPrefix + sibling;
+    if (profilesPrefix && pathKey.startsWith(profilesPrefix)) {
+      const sibling = pathKey.slice(profilesPrefix.length).match(/^([^/]+\/projects)(?:\/|$)/)?.[1];
+      if (sibling) {
+        const siblingKey = profilesPrefix + sibling;
+        if (isScratchProjectsPath(pathKey, siblingKey, includeDescendants)) return path.slice(0, siblingKey.length);
+      }
+      continue;
+    }
+
+    // Outpost scratch roots live outside `profiles/` at `<root>/projects/<profile>`.
+    // Require a child segment after the sibling profile name so legacy
+    // `<root>/projects/<scratch>` paths stay matched by `<root>/projects`.
+    // When `<root>/projects` is itself an active configured root (default profile)
+    // and `includeDescendants` is enabled, do not mistake a legacy
+    // `<YYYY-MM-DD>-<hex>` scratch workspace for a sibling profile.
+    const projectsPrefix = rootKey.match(/^(.*\/projects\/)[^/]+$/)?.[1];
+    if (!projectsPrefix || !pathKey.startsWith(projectsPrefix)) continue;
+    const siblingProfile = pathKey.slice(projectsPrefix.length).match(/^([^/]+)\//)?.[1];
+    if (!siblingProfile) continue;
+    const legacyProjectsKey = projectsPrefix.slice(0, -1);
+    const hasActiveLegacyProjectsRoot = normalizedRoots.some(
+      (candidate) => navigationPathIdentity(candidate, ignoreCase) === legacyProjectsKey,
+    );
+    if (includeDescendants && hasActiveLegacyProjectsRoot && LEGACY_SCRATCH_DIR_NAME.test(siblingProfile)) {
+      continue;
+    }
+    const siblingKey = projectsPrefix + siblingProfile;
     if (isScratchProjectsPath(pathKey, siblingKey, includeDescendants)) return path.slice(0, siblingKey.length);
   }
   return undefined;
