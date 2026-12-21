@@ -151,6 +151,7 @@ class ControllableSdkQuery {
   closed = false;
   inFlightReconfigures = 0;
   maxConcurrentReconfigures = 0;
+  completedMcpUpdates = 0;
   interruptCalls = 0;
   private waiter?: ReturnType<typeof deferred<IteratorResult<SDKMessage, void>>>;
 
@@ -258,7 +259,20 @@ class ControllableSdkQuery {
           this.inFlightReconfigures -= 1;
         }
       },
-      setMcpServers: async () => ({ added: [], removed: [], errors: {} }),
+      setMcpServers: async (servers: NonNullable<Options["mcpServers"]>) => {
+        this.inFlightReconfigures += 1;
+        this.maxConcurrentReconfigures = Math.max(this.maxConcurrentReconfigures, this.inFlightReconfigures);
+        try {
+          if (this.hooks.scheduler) {
+            await this.hooks.scheduler.schedule(Promise.resolve(), `setMcpServers:${this.id}`);
+          }
+          this.completedMcpUpdates += 1;
+          const added = Object.keys(servers).filter((name) => name !== "offline");
+          return { added, removed: [], errors: Object.hasOwn(servers, "offline") ? { offline: "fixture refusal" } : {} };
+        } finally {
+          this.inFlightReconfigures -= 1;
+        }
+      },
       interrupt: async (_opts?: { cancelQueued?: boolean }) => {
         this.interruptCalls += 1;
         if (this.hooks.onInterrupt) {
@@ -317,7 +331,7 @@ function makeSuccessResult(sessionId: string, uuids: string[]): SDKMessage {
 const THREAD_ID = "claude-dst-thread-1";
 
 type ClaudeDstOp =
-  | { kind: "startTurn"; model: "claude-sonnet-4-6" | "claude-opus-4-6"; instructions: string }
+  | { kind: "startTurn"; model: "claude-sonnet-4-6" | "claude-opus-4-6"; instructions: string; offlineMcp: boolean }
   | { kind: "steerTurn"; delivery: "next" | "now" }
   | { kind: "interruptTurn"; keepTasks: boolean }
   | { kind: "emitTaskStarted" }
@@ -333,6 +347,7 @@ const claudeOpArb: fc.Arbitrary<ClaudeDstOp> = fc.oneof(
       kind: fc.constant("startTurn" as const),
       model: fc.constantFrom("claude-sonnet-4-6" as const, "claude-opus-4-6" as const),
       instructions: fc.constantFrom("inst-a", "inst-b"),
+      offlineMcp: fc.boolean(),
     }),
   },
   {
@@ -437,6 +452,7 @@ describe("ClaudeBackend DST", () => {
                   scheduler,
                   onPrompt: (_msg, q) => {
                     if (q.receivedPrompts.length === 1) {
+                      if (q.completedMcpUpdates !== 1) invariantErrors.push(`first prompt preceded MCP setup on query ${q.id}`);
                       q.push(makeInitMessage(sdkSessionId));
                     }
                   },
@@ -477,6 +493,10 @@ describe("ClaudeBackend DST", () => {
                     input: [{ type: "text", text: `turn-${idx}` }],
                     model: op.model,
                     instructions: op.instructions,
+                    mcpServers: {
+                      healthy: { type: "stdio", command: "fixture-healthy" },
+                      ...(op.offlineMcp ? { offline: { type: "stdio" as const, command: "fixture-offline" } } : {}),
+                    },
                     onSessionClosed: () => {
                       releaseCounts[slot] = (releaseCounts[slot] ?? 0) + 1;
                     },

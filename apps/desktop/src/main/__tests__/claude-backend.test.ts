@@ -544,7 +544,7 @@ describe("Claude SDK backend", () => {
     }
   });
 
-  it.skipIf(process.platform !== "darwin")("keeps the native MCP server when an optional server fails during startup", async () => {
+  it.skipIf(process.platform !== "darwin").each([8, 16, 32])("hands off %i optional servers once and keeps the native MCP connection", async (count) => {
     const setMcpServers = vi.fn().mockResolvedValue({ added: [], removed: [], errors: {} })
       .mockResolvedValueOnce({ added: ["pwragent"], removed: [], errors: { other: "fixture connection refused" } });
     const mcpServerStatus = vi.fn().mockResolvedValue([{ name: "pwragent", status: "connected" }]);
@@ -576,9 +576,12 @@ describe("Claude SDK backend", () => {
     const http = { type: "http" as const, url: "http://127.0.0.1:9/mcp" };
     const other = { ...http, url: http.url + "/other" };
     const extra = { ...http, url: http.url + "/extra" };
+    const optionalServers = Object.fromEntries(Array.from({ length: count - 1 }, (_, index) => [
+      `server-${index}`, { ...http, url: `${http.url}/server-${index}` },
+    ]));
     try {
       const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
-      const catalogs: Array<Record<string, typeof http>> = [{ pwragent: http, other }, { pwragent: http, other, extra }];
+      const catalogs = [{ ...optionalServers, pwragent: http, other }, { ...optionalServers, pwragent: http, other, extra }];
       for (const mcpServers of catalogs) {
         await backend.startTurn({ threadId, input: [{ type: "text", text: "Continue" }], mcpServers, registerOwnedMcp });
         await f.waitForTurn();
@@ -586,12 +589,46 @@ describe("Claude SDK backend", () => {
       expect(f.run).toHaveBeenCalledOnce();
       expect(registerOwnedMcp).toHaveBeenCalledOnce();
       expect(mcpServerStatus).toHaveBeenCalled();
-      expect(setMcpServers.mock.calls).toEqual([[{ pwragent: server, other }], [{ pwragent: server, other, extra }]]);
+      expect(setMcpServers.mock.calls).toEqual([
+        [{ ...optionalServers, pwragent: server, other }], [{ ...optionalServers, pwragent: server, other, extra }],
+      ]);
+      const startupDeliveries = Object.keys(f.queries[0].mcpServers ?? {}).length
+        + Object.keys(setMcpServers.mock.calls[0][0]).length;
+      expect(startupDeliveries).toBe(count + 1);
       expect(revoke).not.toHaveBeenCalled();
     } finally {
       await backend.close();
     }
     expect(revoke).toHaveBeenCalledOnce();
+  });
+
+  it("retries a refused PwrAgent MCP catalog change on a Claude session with active tasks", async () => {
+    const pwragent = { type: "http" as const, url: "http://127.0.0.1:9/mcp" };
+    const setMcpServers = vi.fn().mockResolvedValue({ added: ["pwragent"], removed: [], errors: {} })
+      .mockResolvedValueOnce({ added: [], removed: [], errors: { pwragent: "fixture refusal" } });
+    const f = await fixture(async function* (_options, prompt) {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield { type: "system", subtype: "task_started", task_id: "task-1", description: "build",
+        task_type: "local_bash", is_backgrounded: true } as SDKMessage;
+      for await (const message of prompt) {
+        yield { type: "result", subtype: "success", is_error: false, result: "OK",
+          user_message_uuids: [message.uuid] } as unknown as SDKMessage;
+      }
+    }, { setMcpServers });
+    try {
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Start" }], mcpServers: { pwragent } });
+      await f.waitForTurn();
+      const updated = { pwragent: { ...pwragent, url: `${pwragent.url}/updated` } };
+      const next = { threadId, input: [{ type: "text" as const, text: "Continue" }], mcpServers: updated };
+      await expect(f.backend.startTurn(next)).rejects.toThrow("could not connect to PwrAgent's MCP server");
+      await f.backend.startTurn(next);
+      await f.waitForTurn();
+      expect(setMcpServers.mock.calls).toEqual([[updated], [updated]]);
+      expect(f.run).toHaveBeenCalledOnce();
+    } finally {
+      await f.backend.close();
+    }
   });
 
   it.skipIf(process.platform !== "darwin").each([
