@@ -1091,7 +1091,7 @@ BSD-2-Clause
 ~~~~~~~~~~~~
 - entities@6.0.1 | https://github.com/fb55/entities
 - entities@9.0.0 | https://github.com/fb55/entities
-- http-cache-semantics@4.2.0 | https://github.com/kornelski/http-cache-semantics
+- http-cache-semantics@4.3.0 | https://github.com/kornelski/http-cache-semantics
 - json-schema-typed@8.0.2 | https://github.com/RemyRylan/json-schema-typed
 - webidl-conversions@3.0.1 | jsdom/webidl-conversions
 
@@ -9844,13 +9844,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-http-cache-semantics@4.2.0 (BSD-2-Clause)
+http-cache-semantics@4.3.0 (BSD-2-Clause)
 -----------------------------------------
 
 Applies to:
-- http-cache-semantics@4.2.0 (BSD-2-Clause)
+- http-cache-semantics@4.3.0 (BSD-2-Clause)
 
-Representative file: http-cache-semantics@4.2.0/LICENSE
+Representative file: http-cache-semantics@4.3.0/LICENSE
 
 Copyright 2016-2018 Kornel Lesiński
 
