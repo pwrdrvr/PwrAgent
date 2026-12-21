@@ -9,4 +9,6 @@ export type WindowShowThreadRequest = {
   messageId?: string;
   turnId?: string;
   threadId: string;
+  /** Scroll to and focus the thread's Delegations card after opening. */
+  focusDelegations?: boolean;
 };

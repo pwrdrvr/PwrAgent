@@ -21,8 +21,18 @@ export function AutomationsWindow() {
       protocol: 2, consumer: "settings", query: { kind: "messaging-threads", agentOnly: true, filter: "" }, pageSize: 100,
     } : undefined,
   });
-  const openThread = useCallback((backend: WindowShowThreadRequest["backend"], threadId: string, turnId?: string) => {
-    void api?.openThreadInMainWindow?.({ backend, threadId, turnId });
+  const openThread = useCallback((
+    backend: WindowShowThreadRequest["backend"],
+    threadId: string,
+    turnId?: string,
+    focusDelegations?: boolean,
+  ) => {
+    void api?.openThreadInMainWindow?.({
+      backend,
+      threadId,
+      ...(turnId ? { turnId } : {}),
+      ...(focusDelegations ? { focusDelegations: true } : {}),
+    });
   }, [api]);
   const link = (target: Parameters<NonNullable<DesktopApi["openAutomationsLink"]>>[0]) => {
     setError("");

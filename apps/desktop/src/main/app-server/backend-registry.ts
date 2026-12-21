@@ -4101,12 +4101,15 @@ export class DesktopBackendRegistry {
     return this.deliverOwnerWakeup(params, "decision-batch:" + params.batchId, "Decision batch finished", params.batchId);
   }
 
+  readonly usesDurableRoleDeliveryFence = true;
+
   async deliverOwnerWakeup(
     params: { backend: string; threadId: string; text: string },
     queueEntryId: string,
     title: string,
     reference: string,
   ): Promise<void> {
+    const isFencedReport = queueEntryId.startsWith("setup:") || queueEntryId.startsWith("role-dispatch:");
     const wake = {
       backend: params.backend as AppServerBackendKind,
       threadId: params.threadId,
@@ -4126,7 +4129,7 @@ export class DesktopBackendRegistry {
     }
     const project = this.resolvePausedThreadProject(wake);
     if (project) {
-      if (queueEntryId.startsWith("setup:") && project.automation.wakeupPolicy === "discard") {
+      if (isFencedReport && project.automation.wakeupPolicy === "discard") {
         throw new ThreadTurnQueueDispatchRefused("This project discards wake-ups while paused.");
       }
       await this.deliverProjectPausedWakeup({
@@ -4138,7 +4141,7 @@ export class DesktopBackendRegistry {
       });
       return;
     }
-    await this.submitTurn({ ...wake, queueEntryId, ...(queueEntryId.startsWith("setup:") ? { delivery: "new_turn" as const } : {}) });
+    await this.submitTurn({ ...wake, queueEntryId, ...(isFencedReport ? { delivery: "new_turn" as const } : {}) });
   }
 
   /**
@@ -4893,6 +4896,10 @@ export class DesktopBackendRegistry {
     if ((event.type === "cancelled" || event.type === "failed") && event.entry.id.startsWith("setup:")) {
       const item = event.entry.input.at(-1);
       this.setupReports?.cancel(event.entry, item?.type === "text" ? item.text : undefined);
+    }
+    if ((event.type === "cancelled" || event.type === "failed") && event.entry.id.startsWith("role-dispatch:")) {
+      const reason = event.type === "failed" ? event.error.message : event.reason;
+      this.assignedAgents?.deliveryFence.cancel(event.entry, reason);
     }
     if (event.type === "started") {
       this.managedReviewService.rebindDeferredReviewStartsForStartedTurn({
@@ -5859,14 +5866,20 @@ export class DesktopBackendRegistry {
         threadId,
       });
     // Remembered summaries survive list-cache invalidation. ACP mode changes
-    // are owned by the session store; a selected-detail read must not restore
-    // the old mode from a remembered row after its canonical update event.
+    // are owned by the session store and live turn/Codex status by turnState;
+    // a selected-detail read must not restore stale mode or threadStatus from a
+    // remembered row after its canonical update or turn completion event.
     const appliedSession = session ?? (observed && isAcpBackendId(observed.source)
       ? this.acpBackend.getSession(observed.source, threadId)
       : undefined);
-    return observed && appliedSession
+    const withSession = observed && appliedSession
       ? { ...observed, acpRuntime: appliedSession.acpRuntime, executionMode: appliedSession.executionMode ?? observed.executionMode }
       : observed;
+    if (!withSession || !this.context || !this.managedReviewService) return withSession;
+    const threadStatus = this.navigationThreadStatus(withSession);
+    return threadStatus !== withSession.threadStatus
+      ? { ...withSession, threadStatus }
+      : withSession;
   }
 
   /** Last-observed title and activity, without hydrating ACP access or capabilities. */
@@ -8612,6 +8625,16 @@ export class DesktopBackendRegistry {
     entry: Parameters<DesktopBackendRegistry["startTurnNow"]>[0] | undefined,
     start: () => Promise<T>,
   ): Promise<T> {
+    if (entry?.id?.startsWith("role-dispatch:")) {
+      const settle = entry.messageOrigin?.kind === "pwragent" && entry.origin === "automation"
+        && this.assignedAgents?.deliveryFence.claim({
+          backend: entry.backend,
+          threadId: entry.threadId,
+          id: entry.id,
+        });
+      if (!settle) throw new ThreadTurnQueueDispatchRefused("Role task result has no matching pending delivery.");
+      return this.submitClaimedReport(start, settle);
+    }
     if (!entry?.id?.startsWith("setup:")) return start();
     const item = entry.input.at(-1);
     const settle = entry.messageOrigin?.kind === "pwragent" && entry.origin === "automation"
@@ -16398,7 +16421,7 @@ export class DesktopBackendRegistry {
     const retryableCodexTurnStart: CodexRetryableTurnStart | undefined =
       // Generic recovery rebuilds the turn without its queue id. A setup report
       // may only be submitted through its durable claim.
-      params.backend === "codex" && !params.invalidIdRecoveryAttempted && !factoryBuilder && !factoryPin && !params.id?.startsWith("setup:")
+      params.backend === "codex" && !params.invalidIdRecoveryAttempted && !factoryBuilder && !factoryPin && !params.id?.startsWith("setup:") && !params.id?.startsWith("role-dispatch:")
         ? {
             kind: "turn",
             turnId: syntheticStartedTurnId,

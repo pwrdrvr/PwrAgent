@@ -3402,6 +3402,20 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     }
     db.exec("CREATE INDEX IF NOT EXISTS workflow_event_cooldown ON workflow_event_claims(scope, slug, rule_key, at)");
     db.exec(ASSIGNED_AGENT_SCHEMA);
+    if (!tableColumnExists(db, "assigned_dispatches", "delivery_state")) {
+      db.exec("ALTER TABLE assigned_dispatches ADD COLUMN delivery_state TEXT NOT NULL DEFAULT 'none'");
+      db.exec("ALTER TABLE assigned_dispatches ADD COLUMN delivery_claim TEXT");
+      db.exec("ALTER TABLE assigned_dispatches ADD COLUMN delivery_error TEXT");
+      db.exec("UPDATE assigned_dispatches SET delivery_state = 'delivered' WHERE result_delivered != 0");
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS assigned_dispatches_active_owner ON assigned_dispatches(owner_pid)
+        WHERE status IN ('queued', 'submitting', 'running');
+      CREATE INDEX IF NOT EXISTS assigned_dispatches_delivery_submitting ON assigned_dispatches(owner_pid)
+        WHERE delivery_state = 'submitting';
+      CREATE INDEX IF NOT EXISTS assigned_dispatches_delivery_pending ON assigned_dispatches(updated_at)
+        WHERE delivery_state = 'pending';
+    `);
     db.exec(SETUP_PROPOSAL_SCHEMA);
     db.exec(SETUP_BOOTSTRAP_SCHEMA);
     if (tableExists(db, "threads") && !tableColumnExists(db, "task_handoffs", "parent_turn")) {
@@ -5055,6 +5069,7 @@ function tableColumnExists(
   db: BetterSqlite3.Database,
   tableName:
     | "app_runtime_instances"
+    | "assigned_dispatches"
     | "assigned_waiters"
     | "task_handoffs"
     | "automation_savings"
@@ -5174,6 +5189,7 @@ function readTableInfo(
   db: BetterSqlite3.Database,
   tableName:
     | "app_runtime_instances"
+    | "assigned_dispatches"
     | "assigned_waiters"
     | "task_handoffs"
     | "automation_savings"
@@ -5209,6 +5225,8 @@ function readTableInfo(
       return db.prepare("PRAGMA table_info(workflow_event_claims)").all() as Array<{ name: string }>;
     case "assigned_waiters":
       return db.prepare("PRAGMA table_info(assigned_waiters)").all() as Array<{ name: string }>;
+    case "assigned_dispatches":
+      return db.prepare("PRAGMA table_info(assigned_dispatches)").all() as Array<{ name: string }>;
     case "task_handoffs":
       return db.prepare("PRAGMA table_info(task_handoffs)").all() as Array<{ name: string }>;
     case "app_runtime_instances":

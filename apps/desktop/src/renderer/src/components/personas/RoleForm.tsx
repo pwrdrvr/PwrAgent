@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AssignedAgent } from "@pwragent/shared/assigned-agents";
 import type { PersonaDirectory, PersonaMutation } from "@pwragent/shared/persona-directory";
 import { useSettingsDraft } from "../../features/settings/useSettingsDraft";
@@ -25,10 +25,16 @@ export function RoleForm({ draft, directory, projects, busy, save, cancel }: {
   const edit = draft.action === "edit";
   const duplicate = draft.action === "duplicate";
   const defaults = role ?? directory.defaults;
+  const existingInstruction = role ? directory.roleInstructions?.[role.id] : undefined;
+  const initialInstructionsText = edit ? (existingInstruction?.body ?? "") : "";
+  const initialTemplateId = edit ? (role?.instructionsTemplateId ?? "") : "";
   const { values, set, dirty } = useSettingsDraft({
     name: role ? duplicate ? role.name.slice(0, 55) + " copy" : role.name : "",
     slug: role ? role.slug + (duplicate ? "-copy" : "") : "",
     description: role?.description ?? "",
+    instructionMode: "write" as "write" | "saved",
+    instructionsText: initialInstructionsText,
+    instructionsTemplateId: initialTemplateId,
     mode: role?.mode ?? "isolated",
     project: role?.projectKey ?? "",
     backend: defaults.defaultBackend,
@@ -37,17 +43,28 @@ export function RoleForm({ draft, directory, projects, busy, save, cancel }: {
   });
   const [manual, setManual] = useState(Boolean(role));
   const [discard, setDiscard] = useState(false);
+  const [copiedSourceInstructions, setCopiedSourceInstructions] = useState(false);
   const form = useRef<HTMLFormElement>(null);
+  const nameInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    nameInputRef.current?.focus();
+  }, []);
+
   const dismiss = () => {
     if (busy) return;
     if (dirty) setDiscard(true);
     else cancel();
   };
   useDismissableLayer({ open: true, surfaceRef: form, onDismiss: dismiss });
-  const { project, backend, model, effort, mode } = values;
+  const { project, backend, model, effort, mode, instructionMode } = values;
   const name = values.name.trim();
   const slug = manual ? values.slug.trim() : slugFor(name);
   const description = values.description.trim();
+  const instructionsText = values.instructionsText.trim();
+  const selectedTemplateId = values.instructionsTemplateId.trim();
+  const prompts = directory.prompts ?? [];
+  const selectedPrompt = prompts.find((item) => item.name === selectedTemplateId);
   const collision = !edit && directory.roles.some((entry) =>
     entry.slug === slug && (entry.projectKey ?? "") === project);
   const catalog = directory.backends.find((item) => item.kind === backend)?.launchpadOptions;
@@ -59,38 +76,146 @@ export function RoleForm({ draft, directory, projects, busy, save, cancel }: {
   function changeName(value: string) {
     set("name", value.slice(0, 60));
   }
-  return (
-    <form className="persona-card persona-form" ref={form} aria-label={label}
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (!valid || busy || discard) return;
-        if (edit && role) {
-          save({ action: "edit", id: role.id, updatedAt: role.updatedAt, name, description });
-          return;
+
+  function submitForm(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!valid || busy || discard) return;
+    if (edit && role) {
+      const instructionEdit: Partial<Extract<PersonaMutation, { action: "edit" }>> = {};
+      if (instructionMode === "saved") {
+        if (selectedTemplateId !== initialTemplateId) {
+          instructionEdit.instructionsTemplateId = selectedTemplateId || null;
         }
-        save({ action: "create", definition: {
-          name, description, slug, mode, scope: project ? "project" : "profile",
-          ...(project ? { projectKey: project } : {}),
-          defaultBackend: backend, defaultModel: model, defaultReasoningEffort: effort,
-          toolAllowlist: [],
-        } });
-      }}>
+      } else if (instructionsText !== initialInstructionsText.trim()) {
+        if (instructionsText) {
+          instructionEdit.instructions = instructionsText;
+        } else if (role.instructionsTemplateId) {
+          instructionEdit.instructionsTemplateId = null;
+        }
+      }
+      save({
+        action: "edit",
+        id: role.id,
+        updatedAt: role.updatedAt,
+        name,
+        description,
+        ...instructionEdit,
+      });
+      return;
+    }
+    const useSaved = instructionMode === "saved" && selectedTemplateId;
+    const useWrite = instructionMode === "write" && instructionsText;
+    save({
+      action: "create",
+      definition: {
+        name,
+        description,
+        slug,
+        mode,
+        scope: project ? "project" : "profile",
+        ...(project ? { projectKey: project } : {}),
+        defaultBackend: backend,
+        defaultModel: model,
+        defaultReasoningEffort: effort,
+        ...(useSaved ? { instructionsTemplateId: selectedTemplateId } : {}),
+        toolAllowlist: [],
+      },
+      ...(useWrite ? { instructions: instructionsText } : {}),
+    });
+  }
+
+  return (
+    <form className="persona-card persona-form" ref={form} aria-label={label} onSubmit={submitForm}>
       <header className="persona-row">
         <strong>{duplicate ? "Duplicate role" : label}</strong>
         {edit && <AllowlistChip tools={role?.toolAllowlist} />}
       </header>
-      {!role && directory.presets.length > 0 && <Select aria-label="Name from preset" value=""
-        placeholder="Name from preset"
-        options={directory.presets.map((item) => ({ value: item.id, label: item.name }))}
-        onChange={(id) => changeName(directory.presets.find((item) => item.id === id)?.name ?? "")} />}
-      <label>Name<input required maxLength={60} value={values.name} onChange={(e) => changeName(e.target.value)} /></label>
+      {!role && directory.presets.length > 0 && <>
+        <Select aria-label="Start from preset" value=""
+          placeholder="Start from preset"
+          options={directory.presets.map((item) => ({ value: item.id, label: item.name }))}
+          onChange={(id) => {
+            const preset = directory.presets.find((item) => item.id === id);
+            if (!preset) return;
+            changeName(preset.name);
+            if (preset.instructions) {
+              set("instructionMode", "write");
+              set("instructionsText", preset.instructions);
+            }
+          }} />
+        <div className="persona-muted">Presets fill the name and instructions. Owner tools stay off.</div>
+      </>}
+      <label>Name<input ref={nameInputRef} required maxLength={60} value={values.name} onChange={(e) => changeName(e.target.value)} /></label>
       {edit ? <div>Slug · <code>{slug}</code></div> : <label>Slug<input required maxLength={80} value={slug} onChange={(e) => {
         setManual(true);
         set("slug", e.target.value);
       }} /></label>}
       {collision && <div role="alert">Slug in use in {project || "All projects"}</div>}
-      <label>Description<textarea required maxLength={2048} rows={3} value={values.description}
+      <label>Description<textarea required maxLength={2048} rows={2} value={values.description}
         onChange={(e) => set("description", e.target.value)} /></label>
+
+      <div className="persona-field-group">
+        <div className="persona-row">
+          <span>Instructions</span>
+          <div className="persona-row" role="group" aria-label="Instructions source">
+            <button type="button" className="button button--secondary" aria-pressed={instructionMode === "write"}
+              onClick={() => set("instructionMode", "write")}>Write</button>
+            <button type="button" className="button button--secondary" aria-pressed={instructionMode === "saved"}
+              disabled={prompts.length === 0}
+              onClick={() => set("instructionMode", "saved")}>Use saved prompt</button>
+          </div>
+        </div>
+        {duplicate && !copiedSourceInstructions && (
+          <div className="persona-row">
+            <span className="persona-muted">Instructions aren’t copied.</span>
+            {existingInstruction?.body && (
+              <button type="button" className="button button--secondary" onClick={() => {
+                set("instructionMode", "write");
+                set("instructionsText", existingInstruction.body ?? "");
+                setCopiedSourceInstructions(true);
+              }}>Copy instructions</button>
+            )}
+          </div>
+        )}
+        {instructionMode === "write" ? (
+          <>
+            <textarea
+              aria-label="Instructions"
+              maxLength={16000}
+              rows={4}
+              placeholder="Tell this role how to work, delegate, and report results"
+              value={values.instructionsText}
+              onChange={(e) => set("instructionsText", e.target.value)}
+            />
+            {!instructionsText && (
+              <div className="persona-muted">No instructions. Workers get only the task.</div>
+            )}
+          </>
+        ) : (
+          <>
+            <Select
+              aria-label="Saved prompt"
+              value={selectedTemplateId}
+              placeholder="Choose a saved prompt"
+              options={prompts.map((item) => ({
+                value: item.name,
+                label: item.name,
+                description: item.description,
+              }))}
+              onChange={(value) => set("instructionsTemplateId", value)}
+            />
+            {selectedPrompt ? (
+              <pre className="persona-instructions-body">{selectedPrompt.body}</pre>
+            ) : (
+              <div className="persona-muted">No instructions. Workers get only the task.</div>
+            )}
+          </>
+        )}
+        {edit && (
+          <div className="persona-muted">Tasks already running keep the instructions they started with.</div>
+        )}
+      </div>
+
       {edit && role ? <>
         <div>{mode === "singleton" ? "Standing" : "Per task"} · {role.scope === "profile"
           ? "All projects" : <ProjectLabel projects={projects} projectKey={project} detail />}</div>
@@ -131,7 +256,7 @@ export function RoleForm({ draft, directory, projects, busy, save, cancel }: {
         <Select aria-label="Effort" value={effort} placeholder={effort || "Default"}
           options={efforts.map((value) => ({ value, label: value }))} onChange={(value) => set("effort", value)} />
         <div className="persona-row"><span>Owner tools</span><span className="chip">No owner tools</span></div>
-        {!duplicate && <div>Saved as an empty allowlist. Tools are added outside this form.</div>}
+        {!duplicate && <div>Add owner tools from the role’s page after creating it.</div>}
         {duplicate && <div>The tool allowlist isn’t copied. The copy starts with no owner tools.</div>}
       </>}
       <div className="persona-row">

@@ -10,6 +10,7 @@ import { FederationShutdownNotices } from "./features/notifications/FederationSh
 import { AgentThreadRenameNotice } from "./features/notifications/AgentThreadRenameNotice";
 import { CloudflareSignInNotice, CLOUDFLARE_SIGN_IN_NOTICE_ID } from "./features/notifications/CloudflareSignInNotice";
 import { CodexAuthProfileLoginDialog } from "./features/settings/CodexAuthProfileSelect";
+import { notifyDelegationsFocus } from "./components/personas/ThreadDelegations";
 import { FactoryReturnBar } from "./features/settings/FactoryReturnBar";
 import { SettingsSheet } from "./features/settings/SettingsSheet";
 import { XrayMode } from "./features/navigation/XrayBadge";
@@ -3569,6 +3570,9 @@ function DesktopAppShell(props: {
             });
           } else queueMessageLinkRequest(request);
           await navigation.showThread(request);
+          if (request.focusDelegations) {
+            notifyDelegationsFocus(buildThreadIdentityKey(request.backend, request.threadId));
+          }
           // A command selecting the current thread still needs a fresh UI
           // acknowledgement; main must not accept a stale focus snapshot.
           setOperatorFocusPublishRevision((revision) => revision + 1);

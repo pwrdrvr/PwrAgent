@@ -840,6 +840,7 @@ export function registerAppServerIpcHandlers(
       threadId: request.threadId,
       ...(typeof request.messageId === "string" ? { messageId: request.messageId } : {}),
       ...(typeof request.turnId === "string" ? { turnId: request.turnId } : {}),
+      ...(request.focusDelegations === true ? { focusDelegations: true } : {}),
     }));
   ipcMain.removeHandler(APP_SERVER_INSPECT_TOKEN_MISER_OUTPUT_CHANNEL);
   ipcMain.handle(APP_SERVER_INSPECT_TOKEN_MISER_OUTPUT_CHANNEL,

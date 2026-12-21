@@ -2845,6 +2845,10 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke("personas:read"),
   mutatePersona: async (input: PersonaMutation): Promise<PersonaDirectory> =>
     await ipcRenderer.invoke("personas:change", input),
+  dispatchPersona: async (
+    input: import("@pwragent/shared/persona-directory").PersonaDispatchRequest,
+  ): Promise<import("@pwragent/shared/persona-directory").PersonaDispatchResult> =>
+    await ipcRenderer.invoke("personas:dispatch", input),
   listSetupProposals: async (): Promise<SetupProposal[]> =>
     await ipcRenderer.invoke("setup-proposals:list"),
   decideSetupProposal: async (input: SetupProposalDecision): Promise<SetupProposal> =>
