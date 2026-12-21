@@ -9,6 +9,7 @@ import {
   type MouseEvent,
 } from "react";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { CompactStackMembership } from "@pwragent/shared/stacks/stack-status";
 import { CloseIcon } from "../../icons";
 import {
   cardIsBesideSidebar,
@@ -96,6 +97,13 @@ type PrChipProps = {
   onCardOpenChange?: (open: boolean) => void;
   stackThread?: NavigationThreadSummary;
   /**
+   * Optional pre-indexed stack membership (`null` = checked and absent),
+   * avoiding O(P * M) scans on surfaces that render every PR chip for a thread.
+   */
+  stackMember?: CompactStackMembership | null;
+  /** Optional precomputed `showsStackTag` result paired with `stackMember`. */
+  stackShowsTag?: boolean;
+  /**
    * The chip's thread, for its own menu (no `onOpenContextMenu`): that menu
    * then offers the thread's watch actions as well as the copy items.
    */
@@ -106,7 +114,9 @@ type PrChipProps = {
 
 export const PrChip = memo(function PrChip(props: PrChipProps) {
   const { pr, stackThread } = props;
-  const stack = stackThread && stackMembershipForPr(stackThread, pr);
+  const stack = props.stackMember !== undefined
+    ? (props.stackMember ?? undefined)
+    : (stackThread && stackMembershipForPr(stackThread, pr));
   const contextMenuInvokerRef = useRef<HTMLSpanElement>(null);
   const onVisibilityChange = props.onVisibilityChange;
   useEffect(() => {
@@ -339,7 +349,10 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
     props.onDetach?.(pr);
   };
 
-  const separated = props.showStackTag && stack && stackThread && showsStackTag(stack, pr, stackThread);
+  const separated = props.showStackTag
+    && stack
+    && stackThread
+    && (props.stackShowsTag ?? showsStackTag(stack, pr, stackThread));
   // The pointer shortcut stays inside the number on an ordinary chip.
   // A stacked chip gives the tag its own focus stop before the shortcut.
   const detach = props.onDetach && !props.hideDetachButton ? (

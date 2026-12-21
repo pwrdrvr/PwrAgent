@@ -115,4 +115,18 @@ describe("star map view preferences", () => {
       },
     ));
   });
+
+  it("treats lifecycleState as authoritative when state lags on a reopened PR", () => {
+    const reopened: PrSummary = {
+      provider: "github.com",
+      org: "example",
+      repo: "greenhouse",
+      number: 77,
+      url: "https://github.com/example/greenhouse/pull/77",
+      state: "closed",
+      lifecycleState: "open",
+    };
+    expect(isOpenPullRequest(reopened)).toBe(true);
+    expect(visiblePullRequests([reopened], DEFAULT_STAR_MAP_PREFERENCES.cardFields)).toEqual([reopened]);
+  });
 });

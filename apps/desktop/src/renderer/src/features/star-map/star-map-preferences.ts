@@ -1,4 +1,5 @@
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import { resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
 import type { StarMapWorkspaceLayout } from "@pwragent/shared/contracts/star-map";
 
 /**
@@ -129,12 +130,7 @@ export function writeStoredPreferences(value: StarMapViewPreferences): void {
 
 /** A pull request that still wants attention (not merged, not closed). */
 export function isOpenPullRequest(pr: PrSummary): boolean {
-  return (
-    pr.state !== "merged"
-    && pr.state !== "closed"
-    && pr.lifecycleState !== "merged"
-    && pr.lifecycleState !== "closed"
-  );
+  return resolveLifecycleState(pr) === "open";
 }
 
 export function visiblePullRequests(

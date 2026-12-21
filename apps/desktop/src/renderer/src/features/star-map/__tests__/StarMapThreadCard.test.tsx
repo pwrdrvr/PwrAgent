@@ -247,4 +247,45 @@ describe("StarMapThreadCard stacked pull request visibility", () => {
     expect(screen.getByRole("button", { name: "Stack position 1 of 2 for #5689" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Stack position 2 of 2 for #5691" }).getAttribute("data-warning")).toBe("true");
   });
+
+  it("keeps a reopened PR (lifecycleState open with stale state closed) visible and distinguishes same org/repo across providers", () => {
+    const reopenedGithub: PrSummary = {
+      provider: "github.com",
+      org: "example",
+      repo: "greenhouse",
+      number: 42,
+      url: "https://github.com/example/greenhouse/pull/42",
+      state: "closed",
+      lifecycleState: "open",
+    };
+    const sameNumberGitlab: PrSummary = {
+      provider: "gitlab.com",
+      org: "example",
+      repo: "greenhouse",
+      number: 42,
+      url: "https://gitlab.com/example/greenhouse/-/merge_requests/42",
+      state: "passing",
+      lifecycleState: "open",
+    };
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const base = cardProps();
+      const { container } = render(
+        <StarMapThreadCard
+          {...base}
+          thread={{ ...base.thread, prs: [reopenedGithub, sameNumberGitlab] }}
+        />,
+      );
+      const chipUrls = [...container.querySelectorAll("[data-pr-url]")]
+        .map((node) => node.getAttribute("data-pr-url"));
+      expect(chipUrls).toEqual([reopenedGithub.url, sameNumberGitlab.url]);
+      expect(errorSpy).not.toHaveBeenCalledWith(
+        expect.stringContaining("Encountered two children with the same key"),
+        expect.anything(),
+        expect.anything(),
+      );
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
 });

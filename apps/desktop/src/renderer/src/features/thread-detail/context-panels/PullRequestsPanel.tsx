@@ -1,5 +1,5 @@
 import { describeStackAutomationBlock } from "@pwragent/shared/stacks/stack-automation";
-import { stackHoldForPr } from "../../stacks/stack-presentation";
+import { indexStackMemberships } from "../../stacks/stack-pr-data";
 import { memo, useContext, useEffect, useState } from "react";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadPrWatchHistoryEntry } from "@pwragent/shared/contracts/thread-pr-watches";
@@ -213,6 +213,7 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
     void detachPr(pr);
   };
 
+  const stackIndex = prs.length > 0 ? indexStackMemberships(props.thread) : undefined;
   return (
     <section className="context-panel__section">
       <h3>Pull requests</h3>
@@ -231,7 +232,8 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
             const checkState = resolveCheckState(pr);
             const statusKey = buildPullRequestStatusKey(pr);
             const prWatches = watches?.filter((watch) => watch.prKey === statusKey) ?? NO_WATCHES;
-            const held = stackHoldForPr(props.thread, pr);
+            const stackMember = stackIndex?.forPr(pr);
+            const held = stackIndex?.holdForPr(pr);
             const chipWatch = resolvePrChipWatch(chipWatches, pr, autoFixRepository);
             // The project, not main's election, decides a hands-off PR.
             const handsOff = describePrHandsOff(projectAutomation, pr);
@@ -244,6 +246,8 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
                     onOpen={openExternalUrl}
                     withStatusPills
                     stackThread={props.thread}
+                    stackMember={stackMember ?? null}
+                    stackShowsTag={stackMember ? stackIndex?.showsTag(stackMember, pr) : false}
                     statusOverride={held ? describeStackAutomationBlock(held, " · ") : undefined}
                     watch={chipWatch}
                     onDetach={requestDetachPr}
