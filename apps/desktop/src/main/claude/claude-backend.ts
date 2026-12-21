@@ -748,7 +748,7 @@ type LiveSession = {
   done?: Promise<void>;
   input: ClaudeInputStream;
   inputWrites: Promise<void>;
-  config: ClaudeSessionConfig;
+  config: Omit<ClaudeSessionConfig, "mcpKey"> & { mcpKey: string | undefined };
   jobMonitorCatalogRefresh?: Promise<void>;
   /** The desktop turn now open, if any. */
   turn?: RunningTurn;
@@ -2565,6 +2565,8 @@ export class ClaudeBackend {
         const effectiveServers = live.ownedMcp && servers[PWRAGENT_TOOL_NAMESPACE]
           ? { ...servers, [PWRAGENT_TOOL_NAMESPACE]: live.ownedMcp.server }
           : servers;
+        // Claude can apply part of an update before reporting a failure.
+        live.config.mcpKey = undefined;
         const result = await query.setMcpServers(effectiveServers);
         checkClaudeMcpServerResults(effectiveServers, result.errors, live.session.thread.id);
         live.config.mcpServers = config.mcpServers;

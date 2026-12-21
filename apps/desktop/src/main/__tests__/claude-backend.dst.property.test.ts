@@ -465,15 +465,24 @@ describe("ClaudeBackend DST", () => {
 
           let pendingOps = 0;
           const opPromises: Array<Promise<unknown>> = [];
-          const spawnOp = (label: string, fn: () => Promise<void>) => {
+          const spawnOp = (label: string, kind: ClaudeDstOp["kind"], fn: () => Promise<void>) => {
             pendingOps += 1;
             const p = scheduler
               .schedule(Promise.resolve(), label)
               .then(async () => {
                 try {
                   await fn();
-                } catch {
-                  // Expected concurrency rejections (ClaudeTurnActiveError, closing, no active turn).
+                } catch (error) {
+                  // The model races starts with active turns, interrupts, and close.
+                  // A provider setup failure must still fail the property.
+                  if (kind === "startTurn" && !(error instanceof ClaudeTurnActiveError)
+                    && !(error instanceof Error && [
+                      "Claude backend is closing.",
+                      "Claude turn cancelled before sending the prompt.",
+                      "Claude stopped before the message was sent.",
+                    ].includes(error.message))) {
+                    invariantErrors.push(`${label} unexpectedly rejected: ${String(error)}`);
+                  }
                 } finally {
                   pendingOps -= 1;
                 }
@@ -482,7 +491,7 @@ describe("ClaudeBackend DST", () => {
           };
 
           for (const [idx, op] of ops.entries()) {
-            spawnOp(`op:${idx}:${op.kind}`, async () => {
+            spawnOp(`op:${idx}:${op.kind}`, op.kind, async () => {
               const currentQuery = queries.at(-1);
               switch (op.kind) {
                 case "startTurn": {

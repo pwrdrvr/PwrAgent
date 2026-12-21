@@ -602,10 +602,13 @@ describe("Claude SDK backend", () => {
     expect(revoke).toHaveBeenCalledOnce();
   });
 
-  it("retries a refused PwrAgent MCP catalog change on a Claude session with active tasks", async () => {
+  it.each(["retry", "restore"] as const)("can %s the MCP catalog after a partial update with active Claude tasks", async (recovery) => {
     const pwragent = { type: "http" as const, url: "http://127.0.0.1:9/mcp" };
+    const original = { pwragent, previous: { ...pwragent, url: `${pwragent.url}/previous` } };
+    const updated = { pwragent: { ...pwragent, url: `${pwragent.url}/updated` },
+      replacement: { ...pwragent, url: `${pwragent.url}/replacement` } };
     const setMcpServers = vi.fn().mockResolvedValue({ added: ["pwragent"], removed: [], errors: {} })
-      .mockResolvedValueOnce({ added: [], removed: [], errors: { pwragent: "fixture refusal" } });
+      .mockResolvedValueOnce({ added: ["replacement"], removed: ["previous"], errors: { pwragent: "fixture refusal" } });
     const f = await fixture(async function* (_options, prompt) {
       yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
       yield { type: "system", subtype: "task_started", task_id: "task-1", description: "build",
@@ -617,14 +620,14 @@ describe("Claude SDK backend", () => {
     }, { setMcpServers });
     try {
       const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
-      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Start" }], mcpServers: { pwragent } });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Start" }], mcpServers: original });
       await f.waitForTurn();
-      const updated = { pwragent: { ...pwragent, url: `${pwragent.url}/updated` } };
       const next = { threadId, input: [{ type: "text" as const, text: "Continue" }], mcpServers: updated };
       await expect(f.backend.startTurn(next)).rejects.toThrow("could not connect to PwrAgent's MCP server");
-      await f.backend.startTurn(next);
+      const requested = recovery === "retry" ? updated : original;
+      await f.backend.startTurn({ ...next, mcpServers: requested });
       await f.waitForTurn();
-      expect(setMcpServers.mock.calls).toEqual([[updated], [updated]]);
+      expect(setMcpServers.mock.calls).toEqual([[updated], [requested]]);
       expect(f.run).toHaveBeenCalledOnce();
     } finally {
       await f.backend.close();
