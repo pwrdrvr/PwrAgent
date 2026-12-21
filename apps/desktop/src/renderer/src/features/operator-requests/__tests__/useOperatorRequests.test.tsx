@@ -136,6 +136,54 @@ describe("operator queue owner identity", () => {
 });
 
 describe("operator queue refresh", () => {
+  it("unions changes received during a read and lets a later mount change override that set", async () => {
+    const { api, changed } = fixture();
+    const { result } = renderHook(() => useOperatorRequests(api));
+    await waitFor(() => expect(result.current.ready).toBe(true));
+    vi.useFakeTimers();
+    try {
+      for (const remount of [false, true]) {
+        const gate = Promise.withResolvers<ListOperatorRequestsResponse>();
+        api.listOperatorRequests.mockReturnValueOnce(gate.promise);
+        let refresh!: Promise<void>;
+        act(() => { refresh = result.current.refresh(); });
+        for (const instanceId of ["two", "one", "two"]) {
+          act(() => changed({ reason: "requests", federationTarget: { ...target, instanceId } }));
+          await act(() => vi.advanceTimersByTimeAsync(25));
+        }
+        if (remount) act(() => changed({ reason: "questions", mountsChanged: true }));
+        await act(async () => {
+          gate.resolve({ questions: [], serverRequests: [], seenKeys: [] });
+          await refresh;
+        });
+        expect(api.listOperatorRequests.mock.calls.at(-1)).toEqual(remount ? [] : [{ refreshOwners: ["one", "two"] }]);
+      }
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("preserves another owner's waits and seen keys until its own invalidation or a new baseline", async () => {
+    const { api, changed } = fixture();
+    const other = { ...target, instanceId: "other" };
+    const seen = operatorQuestionItemKey("codex", "same", "same", other);
+    api.listOperatorRequests.mockResolvedValueOnce({ questions: [question, { ...question, federationTarget: target },
+      { ...question, federationTarget: other }], serverRequests: [], seenKeys: [seen] });
+    const { result } = renderHook(() => useOperatorRequests(api));
+    await waitFor(() => expect(result.current.waits).toHaveLength(3));
+    api.listOperatorRequests.mockResolvedValueOnce({ questions: [], serverRequests: [], seenKeys: [], refreshedOwners: ["owner"] });
+    act(() => {
+      changed({ reason: "questions", federationTarget: target });
+      changed({ reason: "seen", federationTarget: target });
+    });
+    await waitFor(() => expect(result.current.waits).toHaveLength(1));
+    expect(api.listOperatorRequests).toHaveBeenCalledTimes(2);
+    expect(api.listOperatorRequests).toHaveBeenLastCalledWith({ refreshOwners: ["owner"] });
+    expect(result.current.waits[0]?.federationTarget).toEqual(other);
+    expect(result.current.seenKeys.has(seen)).toBe(true);
+    await act(async () => changed({ reason: "questions", mountsChanged: true }));
+    expect(api.listOperatorRequests).toHaveBeenLastCalledWith();
+    expect(result.current.seenKeys.has(seen)).toBe(false);
+  });
+
   it("reads the initial queue once when StrictMode replays the effect and still refreshes on invalidation", async () => {
     const { api, changed } = fixture();
     const { result } = renderHook(() => useOperatorRequests(api), { wrapper: StrictMode });

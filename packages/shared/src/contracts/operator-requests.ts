@@ -46,6 +46,8 @@ export type OperatorAsyncQuestion = {
 };
 
 export type ListOperatorRequestsResponse = {
+  /** IPC only. Replaces local rows and these mounted owners. Absent on full reads. */
+  refreshedOwners?: string[];
   /** Mounted owners whose queues could not be read. */
   errors?: string[];
   unavailableInstances?: TodoUnavailableInstance[];
@@ -56,6 +58,8 @@ export type ListOperatorRequestsResponse = {
 };
 
 export type ListOperatorRequestsRequest = {
+  /** IPC only. Restrict mounted reads to owners whose queue changed. */
+  refreshOwners?: string[];
   backend?: AppServerBackendKind;
   threadId?: string;
   federationTarget?: FederationRemoteTarget;
@@ -85,6 +89,7 @@ export type DismissOperatorQuestionRequest = OperatorQuestionThreadRequest & {
 
 /** Marker event; listeners refetch with the list call. */
 export type OperatorRequestsChangedEvent = {
+  mountsChanged?: boolean;
   reason: "requests" | "questions" | "seen";
   backend?: AppServerBackendKind;
   threadId?: string;

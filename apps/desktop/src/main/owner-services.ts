@@ -2200,7 +2200,7 @@ wireOwnerRendererEvents();
   });
   ownerSubscriptions.add(registry.onEvent((event) => {
     if (changesOperatorQueueMounts(event)) {
-      queues.events.emit("operatorRequestsChanged", { reason: "questions" });
+      queues.events.emit("operatorRequestsChanged", { reason: "questions", mountsChanged: true });
     }
   }));
   const onThreadTodosChanged = (event: ThreadTodosChangedEvent) => {

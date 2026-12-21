@@ -17,7 +17,7 @@ import type { OperatorQuestionOperation, OperatorQuestionOperationRequest, Opera
 
 /** Queue projections never copy remote requests or seen state into the viewer database. */
 export class FederatedOperatorRequestService {
-  private readonly scheduledLists = new Map<string | undefined, Promise<ListOperatorRequestsResponse>>();
+  private readonly scheduledLists = new Map<string, Promise<ListOperatorRequestsResponse>>();
 
   constructor(private readonly options: {
     localList: () => ListOperatorRequestsResponse;
@@ -48,27 +48,30 @@ export class FederatedOperatorRequestService {
   }
 
   async list(request: ListOperatorRequestsRequest = {}, windowTarget?: FederationRemoteTarget): Promise<ListOperatorRequestsResponse> {
-    if (Object.keys(request).length) return this.readList(request, windowTarget);
+    if (Object.keys(request).some(key => key !== "refreshOwners")) return this.readList(request, windowTarget);
     // Windows reacting to the same broadcast can share the next snapshot.
     // Stop sharing before capture so a change during an RPC gets a fresh read.
-    const key = windowTarget?.instanceId;
+    const refreshOwners = windowTarget ? undefined : request.refreshOwners;
+    const key = JSON.stringify([windowTarget?.instanceId, refreshOwners]);
     const scheduled = this.scheduledLists.get(key);
     if (scheduled) return scheduled;
     const next = setImmediate().then(() => {
       this.scheduledLists.delete(key);
-      return this.readList({}, windowTarget);
+      return this.readList({ refreshOwners }, windowTarget);
     });
     this.scheduledLists.set(key, next);
     return next;
   }
 
   private async readList(request: ListOperatorRequestsRequest, windowTarget?: FederationRemoteTarget): Promise<ListOperatorRequestsResponse> {
-    const { federationTarget, ...filter } = request;
+    const { federationTarget, refreshOwners, ...filter } = request;
     const target = federationTarget ?? windowTarget;
     if (target) return this.readOwner(target, filter);
     const local = this.options.localList();
+    const changed = refreshOwners && new Set(refreshOwners);
     const response: ListOperatorRequestsResponse = {
       ...local,
+      ...(changed ? { refreshedOwners: [...changed] } : {}),
       seenKeys: [...local.seenKeys],
       questions: local.questions.filter((entry) => (!filter.backend || entry.backend === filter.backend)
         && (!filter.threadId || entry.threadId === filter.threadId)),
@@ -76,7 +79,8 @@ export class FederatedOperatorRequestService {
         && (!filter.threadId || entry.notification.params.threadId === filter.threadId)),
     };
     const owners = new Map<string, { target: FederationRemoteTarget; threads: Map<string, OperatorRequestThread> }>();
-    for (const { target, backend, threadId } of await this.options.mountedThreads()) {
+    for (const { target, backend, threadId } of changed?.size === 0 ? [] : await this.options.mountedThreads()) {
+      if (changed && !changed.has(target.instanceId)) continue;
       if ((filter.backend && filter.backend !== backend) || (filter.threadId && filter.threadId !== threadId)) continue;
       let owner = owners.get(target.instanceId);
       if (!owner) {

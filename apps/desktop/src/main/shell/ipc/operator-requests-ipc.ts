@@ -79,6 +79,7 @@ export function registerOperatorRequestIpcHandlers({ operatorRequests, events }:
       && event.notification.method !== "thread/operatorRequestDetails/changed"
       && event.notification.method !== "federation/eventStream/changed") return;
     broadcastOperatorRequestsChanged({ reason: "questions",
+      ...(!event.federationTarget && { mountsChanged: true }),
       ...(event.notification.method !== "federation/eventStream/changed" ? event.notification.params : {}),
       federationTarget: event.federationTarget?.scope === "remote" ? event.federationTarget : undefined,
     });

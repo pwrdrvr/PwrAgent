@@ -30,6 +30,24 @@ function fixture() {
 }
 
 describe("federated operator queue", () => {
+  it.each([16, 32, 64])("avoids refreshing %i unrelated mounted owners on a scoped change", async count => {
+    const remote = vi.fn(async (_peer, op) => op === "list" ? { ...local, serverRequests: [] } : []);
+    const mountedThreads = vi.fn(async () => Array.from({ length: count + 1 }, (_, i) => ({
+      target: i ? { ...target, instanceId: String(i) } : target, backend: "codex" as const, threadId: "thread",
+    })));
+    const service = new FederatedOperatorRequestService({ localList: () => structuredClone(local), localMarkSeen: vi.fn(),
+      remote: remote as ConstructorParameters<typeof FederatedOperatorRequestService>[0]["remote"], mountedThreads });
+    await service.list({ refreshOwners: [] });
+    expect(remote).not.toHaveBeenCalled();
+    expect(mountedThreads).not.toHaveBeenCalled();
+    const results = await Promise.all(Array.from({ length: 4 }, () => service.list({ refreshOwners: ["owner"] })));
+    expect(remote).toHaveBeenCalledTimes(2);
+    expect(results[0]?.questions.map(q => q.federationTarget?.instanceId)).toEqual([undefined, "owner"]);
+    const window = await service.list({ refreshOwners: [] }, target);
+    expect(window.questions).toEqual([{ ...local.questions[0], federationTarget: target }]);
+    expect(remote).toHaveBeenLastCalledWith(target, "listPending", {});
+  });
+
   it("unions 256,000 batched seen keys without a function argument per key", async () => {
     const keys = Array.from({ length: 256_000 }, (_, i) => "todo:" + i);
     const service = new FederatedOperatorRequestService({
