@@ -37,7 +37,6 @@ vi.mock("../operator-requests/operator-request-runtime", () => ({
 }));
 vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({
   requestOperatorQuestionOperation: fixture.remote,
-  supportsOperatorRequestBatch: (target: { instanceId: string }) => target.instanceId === "owner",
   onRemoteBackendEvent: (listener: (event: AgentEvent) => void) => { fixture.remoteListener = listener; return () => {}; },
   onPeerStatusChanged: (listener: (instanceId: string) => void) => { fixture.peerListener = listener; return () => {}; },
 }) }));
@@ -83,17 +82,18 @@ describe("operator question IPC ownership", () => {
       for (const threadId of ["a", "b", "a"]) fixture.pins.push({ ref: { target, backend: "codex", threadId } });
     }
     const list = fixture.handlers.get(OPERATOR_REQUESTS_LIST_CHANNEL)!;
-    fixture.remote.mockImplementation(async (_target, operation) =>
-      operation === "list" ? { serverRequests: [], questions: [], seenKeys: [] } : []);
+    fixture.remote.mockImplementation(async (target, operation) => {
+      const value = operation === "list" ? { serverRequests: [], questions: [], seenKeys: [] } : [];
+      return target === fixture.target ? { batch: "complete", value } : value;
+    });
     try {
       await list({ sender: fixture.windows[0] }, {});
       for (const operation of ["list", "listPending"]) {
         expect(fixture.remote).toHaveBeenCalledWith(fixture.target, operation, {
-          backend: "codex", threadId: "a", additionalThreads: [{ backend: "codex", threadId: "b" }],
+          backend: "codex", threadId: "a", batchThreads: [{ backend: "codex", threadId: "b" }],
         });
-        for (const threadId of ["a", "b"]) {
-          expect(fixture.remote).toHaveBeenCalledWith(older, operation, { backend: "codex", threadId });
-        }
+        expect(fixture.remote).toHaveBeenCalledWith(older, operation, expect.objectContaining({ backend: "codex", threadId: "a" }));
+        expect(fixture.remote).toHaveBeenCalledWith(older, operation, { backend: "codex", threadId: "b" });
       }
       expect(fixture.remote).toHaveBeenCalledTimes(6);
     } finally {

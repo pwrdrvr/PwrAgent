@@ -993,7 +993,6 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "thread_todo_access",
   "operator_questions",
   "operator_requests",
-  "operator_request_batch_v1",
   "thread_display_bulk_reads",
   "thread_pr_watch_control_v1",
   "thread_pull_request_merge_v1",
@@ -4290,25 +4289,25 @@ export class DesktopFederationRuntime {
     });
   }
 
-  supportsOperatorRequestBatch(target: FederationRemoteTarget): boolean {
-    return this.remotePeerAdvertisesCapability(target.instanceId, "operator_request_batch_v1");
-  }
-
   async requestOperatorQuestionOperation<K extends OperatorQuestionOperation>(
     target: FederationRemoteTarget, operation: K, request: OperatorQuestionOperationRequest<K>,
   ): Promise<OperatorQuestionOperationResponse<K>> {
     const queueOperation = operation === "list" || operation === "listPending" || operation === "markSeen" || operation === "reply";
     const unavailable = this.todoQueueUnavailableInstance(target, queueOperation ? "operator_requests" : "operator_questions");
+    // A local refusal covers every scope. A plain reply would cause a
+    // compatibility retry for each thread against the same unavailable peer.
+    const emptyRead = (value: unknown) => ("batchThreads" in request && request.batchThreads
+      ? { batch: "complete", value } : value) as OperatorQuestionOperationResponse<K>;
     if (unavailable) {
       if (operation === "list") {
-        return { serverRequests: [], questions: [], seenKeys: [], unavailableInstances: [unavailable] } as OperatorQuestionOperationResponse<K>;
+        return emptyRead({ serverRequests: [], questions: [], seenKeys: [], unavailableInstances: [unavailable] });
       }
-      if (operation === "listPending") return [] as OperatorQuestionOperationResponse<K>;
+      if (operation === "listPending") return emptyRead([]);
       if (unavailable.reason === "disconnected") throw new Error(`${unavailable.label} is disconnected.`);
       throw new Error(`This Federation owner does not support ${queueOperation ? "the operator request queue" : "question dismissals"}. Update that PwrAgent instance.`);
     }
     if (operation === "listPending" && !this.remotePeerAdvertisesCapability(target.instanceId, "pending_request_control")) {
-      return [] as OperatorQuestionOperationResponse<K>;
+      return emptyRead([]);
     }
     return await this.rpcFor(target).request({
       method: FEDERATION_OPERATOR_QUESTION_METHODS[operation], params: request,

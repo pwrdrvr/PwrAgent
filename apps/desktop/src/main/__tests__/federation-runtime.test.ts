@@ -2981,13 +2981,14 @@ describe("DesktopFederationRuntime", () => {
     const target = { scope: "remote" as const, instanceId: "owner" };
     const listPeers = vi.fn(() => []);
     harness.store = () => ({ listPeers, getPeer: () => undefined });
-    harness.router.registerConnection(createConnection({ peerId: "owner", capabilities: ["thread_detail", "operator_requests", "operator_request_batch_v1"], sendEnvelope: send }));
-    expect(runtime.supportsOperatorRequestBatch(target)).toBe(true);
+    harness.router.registerConnection(createConnection({ peerId: "owner", capabilities: ["thread_detail", "operator_requests"], sendEnvelope: send }));
     await expect(runtime.requestOperatorQuestionOperation(target, "listPending", {})).resolves.toEqual([]);
+    await expect(runtime.requestOperatorQuestionOperation(target, "listPending", {
+      backend: "codex", threadId: "first", batchThreads: [{ backend: "codex", threadId: "second" }],
+    })).resolves.toEqual({ batch: "complete", value: [] });
     expect(listPeers).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
     harness.router.registerConnection(createConnection({ peerId: "owner", capabilities: ["thread_detail", "turn_control", "operator_questions"], sendEnvelope: send }));
-    expect(runtime.supportsOperatorRequestBatch(target)).toBe(false);
     await expect(runtime.requestOperatorQuestionOperation(target, "list", {})).resolves.toMatchObject({
       questions: [], serverRequests: [], seenKeys: [],
       unavailableInstances: [{ instanceId: "owner", reason: "unsupported" }],
@@ -3011,14 +3012,16 @@ describe("DesktopFederationRuntime", () => {
     });
     for (const response of [await runtime.requestThreadTodoOperation(target, "listTodos", {}),
       await runtime.requestOperatorQuestionOperation(target, "list", {})]) {
+      if ("batch" in response) throw new Error("Ordinary queue reads must preserve the original response shape");
       expect(response.unavailableInstances).toMatchObject([{ instanceId: "owner", label: expect.stringContaining("Studio Mac"), reason: "disconnected" }]);
       expect(response.errors).toBeUndefined();
     }
     harness.router.registerConnection(createConnection({ peerId: "owner", capabilities: ["thread_detail"], sendEnvelope: send }));
     expect((await runtime.requestThreadTodoOperation(target, "listTodos", {})).unavailableInstances)
       .toMatchObject([{ instanceId: "owner", reason: "unsupported" }]);
-    expect((await runtime.requestOperatorQuestionOperation(target, "list", {})).unavailableInstances)
-      .toMatchObject([{ instanceId: "owner", reason: "unsupported" }]);
+    await expect(runtime.requestOperatorQuestionOperation(target, "list", {})).resolves.toMatchObject({
+      unavailableInstances: [{ instanceId: "owner", reason: "unsupported" }],
+    });
     await expect(runtime.requestThreadTodoOperation(target, "resolveTodo", { id: "card", status: "done" }))
       .rejects.toThrow("does not support To-dos");
     expect(send).not.toHaveBeenCalled();

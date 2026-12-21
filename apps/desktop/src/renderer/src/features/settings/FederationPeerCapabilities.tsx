@@ -69,7 +69,6 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   // Storing an Access pick rides on turn_control, which the operator grants.
   thread_todo_access: "",
   operator_requests: "operator request queue",
-  operator_request_batch_v1: "",
   operator_questions: "dismiss async questions",
   thread_mcp_connections: "Thread MCP connections",
   thread_job_monitor_control: "Change thread Job Monitor settings",

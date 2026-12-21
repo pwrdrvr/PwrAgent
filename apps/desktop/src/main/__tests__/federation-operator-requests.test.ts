@@ -30,6 +30,22 @@ function fixture() {
 }
 
 describe("federated operator queue", () => {
+  it("unions 256,000 batched seen keys without a function argument per key", async () => {
+    const keys = Array.from({ length: 256_000 }, (_, i) => "todo:" + i);
+    const service = new FederatedOperatorRequestService({
+      localList: () => ({ questions: [], serverRequests: [], seenKeys: ["local"] }),
+      localMarkSeen: vi.fn(),
+      mountedThreads: async () => Array.from({ length: 128 }, (_, i) => ({ target, backend: "codex", threadId: String(i) })),
+      remote: vi.fn(async (_target, op) => ({ batch: "complete", value: op === "list" ? {
+        questions: [], serverRequests: [], seenKeys: keys,
+      } : [] })) as ConstructorParameters<typeof FederatedOperatorRequestService>[0]["remote"],
+    });
+    const { seenKeys } = await service.list();
+    expect(seenKeys).toHaveLength(keys.length + 1);
+    expect(seenKeys[0]).toBe("local");
+    expect(keys.every((key, i) => seenKeys[i + 1] === projectOperatorItemKey(key, target))).toBe(true);
+  });
+
   it("shares simultaneous window refreshes only before capture and within the same target", async () => {
     const { service, localList, remote } = fixture();
     const other = { ...target, instanceId: "other" };

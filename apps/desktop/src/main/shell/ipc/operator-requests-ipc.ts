@@ -66,7 +66,6 @@ export function registerOperatorRequestIpcHandlers({ operatorRequests, events }:
     localList: () => operatorRequests.list(),
     localMarkSeen: (keys) => operatorRequests.markSeen(keys),
     remote: (target, operation, request) => runtime.requestOperatorQuestionOperation(target, operation, request),
-    supportsOperatorRequestBatch: target => runtime.supportsOperatorRequestBatch(target),
     peerLabel: (id) => runtime.peerErrorLabel(id),
     mountedThreads: async () => (await getDesktopOverlayStore().listRemoteThreadPins())
       .filter((pin) => pin.ref.target.scope === "remote")

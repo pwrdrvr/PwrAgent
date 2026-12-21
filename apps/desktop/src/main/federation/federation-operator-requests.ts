@@ -2,7 +2,7 @@ import { setImmediate } from "node:timers/promises";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
 import type {
-  FederationOperatorQueueRead,
+  OperatorServerRequest,
   ListOperatorRequestsRequest,
   ListOperatorRequestsResponse,
   MarkOperatorItemsSeenRequest,
@@ -13,7 +13,7 @@ import {
   parseRemoteOperatorItemKey,
   projectOperatorItemKey,
 } from "@pwragent/shared/contracts/operator-requests";
-import type { OperatorQuestionOperation, OperatorQuestionOperationRequest, OperatorQuestionOperationResponse } from "./federation-operator-questions";
+import type { OperatorQuestionOperation, OperatorQuestionOperationRequest, OperatorQuestionOperationResponse, QueueRead, QueueReply } from "./federation-operator-questions";
 
 /** Queue projections never copy remote requests or seen state into the viewer database. */
 export class FederatedOperatorRequestService {
@@ -25,22 +25,26 @@ export class FederatedOperatorRequestService {
     remote: <K extends OperatorQuestionOperation>(target: FederationRemoteTarget, operation: K,
       request: OperatorQuestionOperationRequest<K>) => Promise<OperatorQuestionOperationResponse<K>>;
     peerLabel?: (instanceId: string) => string;
-    supportsOperatorRequestBatch?: (target: FederationRemoteTarget) => boolean;
     mountedThreads: () => Promise<Array<{ target: FederationRemoteTarget; backend: AppServerBackendKind; threadId: string }>>;
     onUnavailable?: (error: unknown) => void;
   }) {}
 
-  private async readOwner(target: FederationRemoteTarget, filter: FederationOperatorQueueRead): Promise<ListOperatorRequestsResponse> {
-    const [response, serverRequests] = await Promise.all([
-      this.options.remote(target, "list", filter),
-      this.options.remote(target, "listPending", filter),
+  private async readOwner(target: FederationRemoteTarget, filter: QueueRead): Promise<ListOperatorRequestsResponse> {
+    const [lists, approvals] = await Promise.all([
+      readParts<ListOperatorRequestsResponse>(filter, query => this.options.remote(target, "list", query)),
+      readParts<OperatorServerRequest[]>(filter, query => this.options.remote(target, "listPending", query)),
     ]);
-    return {
-      ...response,
-      serverRequests: serverRequests.map((entry) => ({ ...entry, federationTarget: target })),
-      questions: response.questions.map((entry) => ({ ...entry, federationTarget: target })),
-      seenKeys: response.seenKeys.map((key) => projectOperatorItemKey(key, target)),
-    };
+    const result: ListOperatorRequestsResponse = { questions: [], serverRequests: [], seenKeys: [] };
+    for (const list of lists) {
+      for (const entry of list.questions) result.questions.push({ ...entry, federationTarget: target });
+      for (const key of list.seenKeys) result.seenKeys.push(projectOperatorItemKey(key, target));
+      for (const error of list.errors ?? []) (result.errors ??= []).push(error);
+      for (const peer of list.unavailableInstances ?? []) (result.unavailableInstances ??= []).push(peer);
+    }
+    for (const part of approvals) {
+      for (const entry of part) result.serverRequests.push({ ...entry, federationTarget: target });
+    }
+    return result;
   }
 
   async list(request: ListOperatorRequestsRequest = {}, windowTarget?: FederationRemoteTarget): Promise<ListOperatorRequestsResponse> {
@@ -81,13 +85,13 @@ export class FederatedOperatorRequestService {
       }
       owner.threads.set(JSON.stringify([backend, threadId]), { backend, threadId });
     }
-    const reads: Array<{ target: FederationRemoteTarget; query: FederationOperatorQueueRead }> = [];
+    const reads: Array<{ target: FederationRemoteTarget; query: QueueRead }> = [];
     for (const { target, threads } of owners.values()) {
-      const size = threads.size > 1 && this.options.supportsOperatorRequestBatch?.(target) ? OPERATOR_REQUEST_BATCH_SIZE : 1;
+      const size = OPERATOR_REQUEST_BATCH_SIZE;
       const rows = [...threads.values()];
       for (let i = 0; i < rows.length; i += size) {
-        const additionalThreads = rows.slice(i + 1, i + size);
-        reads.push({ target, query: additionalThreads.length ? { ...rows[i]!, additionalThreads } : rows[i]! });
+        const batchThreads = rows.slice(i + 1, i + size);
+        reads.push({ target, query: batchThreads.length ? { ...rows[i]!, batchThreads } : rows[i]! });
       }
     }
     const remote = await Promise.all(reads.map(async ({ target, query }) => {
@@ -101,11 +105,11 @@ export class FederatedOperatorRequestService {
     }));
     for (const listed of remote) {
       if (!listed) continue;
-      response.questions.push(...listed.questions);
-      response.serverRequests.push(...listed.serverRequests);
-      response.seenKeys.push(...listed.seenKeys);
-      if (listed.errors?.length) (response.errors ??= []).push(...listed.errors);
-      if (listed.unavailableInstances?.length) (response.unavailableInstances ??= []).push(...listed.unavailableInstances);
+      for (const question of listed.questions) response.questions.push(question);
+      for (const request of listed.serverRequests) response.serverRequests.push(request);
+      for (const key of listed.seenKeys) response.seenKeys.push(key);
+      for (const error of listed.errors ?? []) (response.errors ??= []).push(error);
+      for (const peer of listed.unavailableInstances ?? []) (response.unavailableInstances ??= []).push(peer);
     }
     if (response.unavailableInstances) response.unavailableInstances = [...new Map(
       response.unavailableInstances.map((instance) => [instance.instanceId, instance]),
@@ -133,4 +137,27 @@ export class FederatedOperatorRequestService {
       else this.options.localMarkSeen(keys);
     }));
   }
+}
+
+// Never infer support from a saved migration or a routed directory entry.
+// Questions and approvals are independently authorized and independently split.
+async function readParts<T extends object>(query: QueueRead, read: (request: QueueRead) => Promise<QueueReply<T>>): Promise<T[]> {
+  const reply = await read(query);
+  const rest = query.batchThreads;
+  if (!("batch" in reply)) {
+    if (!rest?.length) return [reply];
+    // An older owner returned just the first thread. Reuse it and issue
+    // ordinary single-thread reads for the remaining exact pairs.
+    const remaining = await Promise.all(rest.map(thread => readParts(thread, read)));
+    return [reply, ...remaining.flat()];
+  }
+  if (reply.batch === "complete") return [reply.value];
+  if (reply.batch !== "split" || !rest?.length || !query.backend || !query.threadId) {
+    throw new Error("Invalid operator queue batch response.");
+  }
+  const rows = [{ backend: query.backend, threadId: query.threadId }, ...rest];
+  const middle = Math.ceil(rows.length / 2);
+  const parts = await Promise.all([rows.slice(0, middle), rows.slice(middle)].map(([first, ...tail]) =>
+    readParts(tail.length ? { ...first!, batchThreads: tail } : first!, read)));
+  return parts.flat();
 }
