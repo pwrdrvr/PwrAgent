@@ -108,6 +108,34 @@ it("sends only a visible unread edit and then acknowledges the retained first pa
     expect(viewer.results.map(page => page.entries.length)).toEqual([8, 1, 0]);
   } finally { window.dispose(); }
 });
+
+it("sends one changed row across a viewer range when the owner rotates its cursors", async () => {
+  const f = fixture(208);
+  const viewer = f.connect("viewer");
+  const window = new NavigationWindowQueries(viewer.windowApi);
+  const rows = () => window.getSnapshot().resources.get("inbox")!.state.page!.entries.map(entry => entry.row);
+  try {
+    window.setDemand(new Map([["inbox", request(8)]]));
+    await window.refresh();
+    await window.loadMore("inbox");
+    await window.loadMore("inbox");
+    const before = rows();
+    expect(before).toHaveLength(208);
+    f.threads[9] = { ...f.threads[9]!, title: "changed at the owner" };
+    f.publish();
+    window.invalidate(undefined, [target], { backend: "codex", federationTarget: target,
+      notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/name/updated", threadId: "9" } } });
+    await window.refresh(undefined, [target], true);
+    expect(rows().map(row => [row.id, row.title])).toEqual(f.threads.map(row => [row.id, row.title]));
+    const cursor = viewer.results[0]!.nextCursor;
+    expect(viewer.results[3]!.nextCursor).not.toBe(cursor);
+    expect(viewer.results.map(page => page.entries.length)).toEqual([8, 100, 100, 0, 1, 0]);
+    // The older cursor still selects its immutable snapshot.
+    const old = await viewer.read({ ...request(100), cursor });
+    expect(old.entries.map(entry => entry.row.title)).toEqual(before.slice(8, 108).map(row => row.title));
+  } finally { window.dispose(); }
+});
+
 it("keeps owner cursors immutable through edits, and falls back on restart, reconnect and viewer eviction", async () => {
   const f = fixture(32);
   const viewer = f.connect("viewer", true, 1);
