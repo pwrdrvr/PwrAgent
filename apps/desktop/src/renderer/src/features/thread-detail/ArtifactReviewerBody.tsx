@@ -527,7 +527,7 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
           </label>
           <textarea
             id={feedbackFieldId}
-            className="artifact-review__textarea artifact-review__textarea--footer"
+            className="artifact-review__textarea"
             rows={compact ? 2 : 3}
             value={generalFeedback}
             disabled={!canReview || busy}
