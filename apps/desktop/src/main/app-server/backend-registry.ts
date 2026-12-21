@@ -5866,14 +5866,20 @@ export class DesktopBackendRegistry {
         threadId,
       });
     // Remembered summaries survive list-cache invalidation. ACP mode changes
-    // are owned by the session store; a selected-detail read must not restore
-    // the old mode from a remembered row after its canonical update event.
+    // are owned by the session store and live turn/Codex status by turnState;
+    // a selected-detail read must not restore stale mode or threadStatus from a
+    // remembered row after its canonical update or turn completion event.
     const appliedSession = session ?? (observed && isAcpBackendId(observed.source)
       ? this.acpBackend.getSession(observed.source, threadId)
       : undefined);
-    return observed && appliedSession
+    const withSession = observed && appliedSession
       ? { ...observed, acpRuntime: appliedSession.acpRuntime, executionMode: appliedSession.executionMode ?? observed.executionMode }
       : observed;
+    if (!withSession) return undefined;
+    const threadStatus = this.navigationThreadStatus(withSession);
+    return threadStatus !== withSession.threadStatus
+      ? { ...withSession, threadStatus }
+      : withSession;
   }
 
   /** Last-observed title and activity, without hydrating ACP access or capabilities. */

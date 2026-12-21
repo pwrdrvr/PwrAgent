@@ -145,3 +145,31 @@ it("fences a point observation that finishes after a newer complete listing", as
   await older;
   expect(Boolean(await resolve("native"))).toBe(active.has("native"));
 });
+
+it.each([
+  { remembered: "active" as const, method: "turn/completed" as const, expected: "idle" as const },
+  { remembered: "active" as const, method: "turn/failed" as const, expected: "idle" as const },
+  { remembered: "active" as const, method: "turn/cancelled" as const, expected: "idle" as const },
+  { remembered: "idle" as const, method: "turn/started" as const, expected: "active" as const },
+  { remembered: "notLoaded" as const, method: "turn/started" as const, expected: "active" as const },
+])("overlays live navigationThreadStatus onto remembered getCachedThreadSummary rows ($remembered -> $method => $expected)", async ({ remembered, method, expected }) => {
+  const { active, list, registry, resolve } = fixture();
+  active.add("native");
+  list.mockImplementation(async params => params?.archived ? [] : [...active].map(id => ({ ...native(id), threadStatus: remembered })));
+  const initial = await resolve("native");
+  expect(initial?.threadStatus).toBe(remembered);
+
+  await registry.publishLocalEvent({
+    backend: "codex",
+    notification: method === "turn/started"
+      ? { method, params: { threadId: "native", turn: { id: "turn-1", status: "inProgress" } } }
+      : method === "turn/failed"
+        ? { method, params: { threadId: "native", turnId: "turn-1", turn: { id: "turn-1", status: "failed", error: { message: "fixture failure" } } } }
+        : { method, params: { threadId: "native", turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] } } },
+  } as Parameters<typeof registry.publishLocalEvent>[0]);
+
+  const cached = registry.getCachedThreadSummary({ backend: "codex", threadId: "native" });
+  expect(cached).toBeDefined();
+  expect(cached?.threadStatus).toBe(expected);
+  expect(cached?.threadStatus).toBe(registry.navigationThreadStatus(initial!));
+});

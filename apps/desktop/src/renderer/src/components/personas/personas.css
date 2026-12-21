@@ -437,7 +437,7 @@
 
 .persona-instructions-warn {
   color: var(--status-warning);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
 .persona-instructions-bar {
@@ -517,7 +517,7 @@
 }
 
 .persona-task-title {
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   min-width: 0;
   overflow-wrap: anywhere;
 }
