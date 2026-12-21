@@ -183,10 +183,23 @@ export function findConfiguredScratchProjectsRoot(
     if (isScratchProjectsPath(pathKey, rootKey, includeDescendants)) return root;
 
     const profilesPrefix = rootKey.match(/^(.*\/profiles\/)[^/]+\/projects$/)?.[1];
-    if (!profilesPrefix || !pathKey.startsWith(profilesPrefix)) continue;
-    const sibling = pathKey.slice(profilesPrefix.length).match(/^([^/]+\/projects)(?:\/|$)/)?.[1];
-    if (!sibling) continue;
-    const siblingKey = profilesPrefix + sibling;
+    if (profilesPrefix && pathKey.startsWith(profilesPrefix)) {
+      const sibling = pathKey.slice(profilesPrefix.length).match(/^([^/]+\/projects)(?:\/|$)/)?.[1];
+      if (sibling) {
+        const siblingKey = profilesPrefix + sibling;
+        if (isScratchProjectsPath(pathKey, siblingKey, includeDescendants)) return path.slice(0, siblingKey.length);
+      }
+      continue;
+    }
+
+    // Outpost scratch roots live outside `profiles/` at `<root>/projects/<profile>`.
+    // Require a child segment after the sibling profile name so legacy
+    // `<root>/projects/<scratch>` paths stay matched by `<root>/projects`.
+    const projectsPrefix = rootKey.match(/^(.*\/projects\/)[^/]+$/)?.[1];
+    if (!projectsPrefix || !pathKey.startsWith(projectsPrefix)) continue;
+    const siblingProfile = pathKey.slice(projectsPrefix.length).match(/^([^/]+)\//)?.[1];
+    if (!siblingProfile) continue;
+    const siblingKey = projectsPrefix + siblingProfile;
     if (isScratchProjectsPath(pathKey, siblingKey, includeDescendants)) return path.slice(0, siblingKey.length);
   }
   return undefined;
