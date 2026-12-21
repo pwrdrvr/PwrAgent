@@ -11124,7 +11124,8 @@ export class DesktopFederationRuntime {
       this.remoteThreadSummaryCache?.invalidate(sourceInstanceId, event);
     }
     const ownerFlushed = notification.params.ownerFlushed === true && isStreamingDeltaMethod(event.notification.method);
-    this.publishReceivedBackendEvent(event, ownerFlushed);
+    this.publishReceivedBackendEvent(event.notification.method === "navigation/invalidated"
+      ? listingDiagnostics.receiveReconciliation(event) : event, ownerFlushed);
     return true;
   }
 

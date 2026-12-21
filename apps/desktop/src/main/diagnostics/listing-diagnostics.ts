@@ -3,10 +3,14 @@ import { createHmac, randomBytes } from "node:crypto";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { safeNavigationDiagnosticTrigger } from "../../shared/navigation-diagnostic-cause";
 import type { NavigationQueryRequest } from "@pwragent/shared/contracts/navigation";
+import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD } from "@pwragent/shared/navigation-query-events";
+import { NAVIGATION_RECONCILIATION_MAX_PROOF_KEYS, readNavigationReconciliationDiagnostic,
+  type NavigationReconciliationDiagnostic, type NavigationReconciliationEvidence } from "@pwragent/shared/navigation-reconciliation-diagnostics";
 
-export type ListingStage = "ipc" | "navigation" | "owner-page" | "owner-read" | "index" | "viewer-index" | "registry" | "provider" | "provider-rpc" | "workflow" | "federation";
+export type ListingStage = "ipc" | "navigation" | "owner-page" | "owner-read" | "index" | "viewer-index" | "registry" | "provider" | "provider-rpc" | "workflow" | "federation" | "reconciliation";
 type Phase = "start" | "end" | "coalesced" | "cache-hit" | "invalidate" | "overtaken" | "cancel" | "cursor-hit" | "send" | "receive";
 export type ListingFields = {
+  reconciliation?: NavigationReconciliationDiagnostic;
   subjectTag?: number;
   ownerTag?: number;
   peerTag?: number;
@@ -115,6 +119,37 @@ export class ListingDiagnostics {
     if (fields) this.record("federation", phase, fields);
   }
 
+  publishReconciliation(evidence: NavigationReconciliationEvidence): NavigationReconciliationDiagnostic | undefined {
+    if (!this.enabled) return undefined;
+    const reconciliation = { ...evidence, notice: randomBytes(8).toString("hex"),
+      proofKeys: Math.min(evidence.proofKeys, NAVIGATION_RECONCILIATION_MAX_PROOF_KEYS) };
+    this.record("reconciliation", "invalidate", { source: "local", reconciliation });
+    return reconciliation;
+  }
+
+  /** Relay only sanitized evidence. Older or unmonitored owners can still be
+   * joined to this receiver's renderer with a receiver-local opaque token. */
+  receiveReconciliation(event: AgentEvent): AgentEvent {
+    if (event.notification.method !== "navigation/invalidated"
+      || event.notification.params?.sourceMethod !== NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) return event;
+    const supplied = event.notification.params.reconciliationDiagnostic;
+    if (!this.enabled && supplied === undefined) return event;
+    const admitted = readNavigationReconciliationDiagnostic(supplied);
+    // Only the owner can publish reconciliation across this boundary. Viewer
+    // pin recovery and receiver-assigned evidence are local to their host.
+    let reconciliation = admitted?.producer === "owner-reconcile" && admitted.localOnly !== true
+      && admitted.reason !== "pin-recovery" && admitted.reason !== "unknown" ? admitted : undefined;
+    if (this.enabled) {
+      reconciliation ??= { notice: randomBytes(8).toString("hex"), producer: "unattributed", reason: "unknown", provider: "unknown",
+        proof: "unknown", proofKeys: 0 };
+      this.record("reconciliation", "receive", { source: "remote", reconciliation });
+    }
+    const params = { ...event.notification.params, sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD,
+      reconciliationDiagnostic: reconciliation };
+    if (!reconciliation) delete params.reconciliationDiagnostic;
+    return { ...event, notification: { method: "navigation/invalidated", params } };
+  }
+
   record(stage: ListingStage, phase: Phase, fields: ListingFields = {}, id?: number, parentId?: number): number {
     if (!this.enabled) return 0;
     const context = this.context.getStore();
@@ -139,6 +174,7 @@ export class ListingDiagnostics {
     if (typeof fields.detailOnly === "boolean") event.detailOnly = fields.detailOnly;
     if (typeof fields.archived === "boolean") event.archived = fields.archived;
     if (typeof fields.cursor === "boolean") event.cursor = fields.cursor;
+    if (fields.reconciliation) event.reconciliation = readNavigationReconciliationDiagnostic(fields.reconciliation);
     this.ring[this.next] = JSON.stringify(event);
     this.next = (this.next + 1) % CAPACITY;
     this.recorded += 1;

@@ -3378,6 +3378,8 @@ export type AppServerNotification =
         /** Complete Git-only delta of one provider's reconciled inventory. */
         directoryGitBackend?: AppServerBackendScope;
         directoryGitChanges?: readonly { key: string; revisions: NavigationDirectoryGitRevisions }[];
+        /** Capture-only reconciliation correlation. Never used as a navigation proof. */
+        reconciliationDiagnostic?: import("../navigation-reconciliation-diagnostics").NavigationReconciliationDiagnostic;
         threadId?: string;
         threadIds?: string[];
         settled?: boolean;

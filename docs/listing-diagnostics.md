@@ -34,6 +34,7 @@ logical request as another physical execution.
 | `owner-page` | One admitted page operation, including capacity wait. It loads once, whatever lands during it. |
 | `owner-read` | An actual owner load attempt after admission. |
 | `index` | Shared local membership-index construction, pending reuse, or completed reuse. |
+| `reconciliation` | One broad live-index notice published or received by the main process. |
 | `registry` | Registry listing execution, pending reuse, or completed listing cache hit. |
 | `provider` | A Codex listing scan, or a join to that scan. |
 | `provider-rpc` | An actual `thread/list` RPC attempt. `page` and `attempt` distinguish pagination from protocol fallback. |
@@ -87,6 +88,32 @@ how many events collapsed before dispatch; preceding invalidation records
 retain their sequence. Queue wait and API duration are separate milliseconds.
 Attempts correlate with main through `(origin, view, effect, logical, attempt)`;
 no new request fields are sent over IPC or Federation.
+
+For `navigation/liveIndex/reconciled`, join main `reconciliation` records and
+renderer `invalidate` records by `reconciliation.notice`. This random token is
+generated once per recorded publication and travels with the existing notice.
+An updated receiver can assign its own token for an older or unmonitored
+publisher or when the notice carries attribution reserved for local use.
+In those cases the producer and proof shape are unknown. The evidence
+reports whether the notice came from owner reconciliation or viewer pin
+recovery, the change category, whether a gap was involved, whether publication
+was local-only, and the provider scope. Proof evidence reports absence, a
+directory Git delta, an unusable delta, or exceeded key/byte bounds.
+`proofKeys` is the number of candidate keys seen,
+capped at 101. Early fallback may stop counting before the end of the inventory.
+
+For the joined renderer batch, `proofAdmitted` says the notice's directory
+proof parsed. `reconciliationProofs` counts resources whose settled proof was
+consulted, including those it excluded. `reconciliationFallbacks` counts
+affected resources that took the conservative path, including resources an
+earlier event already fenced. `reconciliationDeferred` counts affected
+resources waiting for a pending page's proof. `reconciliationFenced` counts
+new fences at this notice. Use the existing `batch` to count dispatches that
+carry that fence. A deferred read may later dispatch a replacement with the
+same batch, and an overlapping notice may affect many resources without
+adding any dispatches. Count `owner-page` starts in the main ring separately.
+The reconciliation summary adds one main slot per publication or receipt and
+reuses the existing renderer invalidation slot regardless of resource count.
 
 A successful `settled` event times the API response. A separate `reply` event
 records the renderer's acceptance or discard, linked by the same opaque read
