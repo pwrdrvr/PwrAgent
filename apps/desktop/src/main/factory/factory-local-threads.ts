@@ -25,6 +25,8 @@ import {
 import { formatFactoryHarnessLabel } from "@pwragent/shared/factory-projection";
 import {
   BUILTIN_PR_LATE_WORKFLOW_ID,
+  FACTORY_PEER_LOCAL_ITEMS_LIMIT,
+  type FactoryPeerLocalItemsResponse,
   factoryWorkflowPolicyKey,
   dedupeProjectSkills,
   deriveLocalPrePrPlan,
@@ -580,34 +582,89 @@ export function indexFactoryOwnershipThreads(threads: readonly FactoryOwnershipT
   ];
 }
 
-export function projectFactoryRepoThreads(input: {
+interface RepoThreadProjection {
   projectKey: string;
   repositoryKey?: string;
   localHostLabel: string;
   threads: readonly FactoryOwnershipThreadSummary[];
   hasActiveTurn: FactoryLocalItemsPorts["hasActiveTurn"];
-}): FactoryRepoThread[] {
-  const projected: FactoryRepoThread[] = [];
-  const projectPath = input.projectKey.startsWith("directory:") ? input.projectKey.slice("directory:".length) : undefined;
+}
+
+export function projectFactoryRepoThreads(input: RepoThreadProjection): FactoryRepoThread[] {
+  return [...iterateFactoryRepoThreads(input)];
+}
+
+export function projectFactoryPeerOwnership(input: {
+  repositoryKeys: readonly string[];
+  matched: ReadonlyMap<string, string>;
+  localIndex: ReturnType<typeof indexFactoryOwnershipThreads>;
+  hasActiveTurn: FactoryLocalItemsPorts["hasActiveTurn"];
+}): FactoryPeerLocalItemsResponse {
+  const projectsByRepo = new Map<string, string[]>(input.repositoryKeys.map((repo) => [repo, []]));
+  for (const [key, repo] of input.matched) projectsByRepo.get(repo)?.push(key);
+
+  let count = 0;
+  const deliveryOwnership: Record<string, FactoryRepoThread[]> = {};
+  for (const [repositoryKey, keys] of projectsByRepo) {
+    const byThread = new Map<string, FactoryRepoThread>();
+    const seen = new Set<FactoryOwnershipThreadSummary>();
+    if (!keys.length) keys.push(`repo:${repositoryKey}`);
+    for (const [index, projectKey] of keys.entries()) {
+      // Include the repository bucket once. Later checkouts can still
+      // contribute threads known only by their directory.
+      for (const thread of iterateFactoryRepoThreads({
+        projectKey, repositoryKey, localHostLabel: "This machine", hasActiveTurn: input.hasActiveTurn,
+        threads: input.localIndex(projectKey, index === 0 ? repositoryKey : undefined),
+        peerProjects: input.matched, seen,
+      })) {
+        const existing = byThread.get(thread.threadRef);
+        if (existing) {
+          if (!existing.adoptionAllowed && thread.adoptionAllowed) byThread.set(thread.threadRef, thread);
+          continue;
+        }
+        if (count >= FACTORY_PEER_LOCAL_ITEMS_LIMIT) {
+          return { items: [], truncated: true, deliveryOwnership: Object.fromEntries(input.repositoryKeys.map((key) => [key, []])) };
+        }
+        byThread.set(thread.threadRef, thread);
+        count += 1;
+      }
+    }
+    deliveryOwnership[repositoryKey] = [...byThread.values()];
+  }
+  return { items: [], deliveryOwnership };
+}
+
+function* iterateFactoryRepoThreads(input: RepoThreadProjection & {
+  peerProjects?: ReadonlyMap<string, string>;
+  seen?: Set<FactoryOwnershipThreadSummary>;
+}): Generator<FactoryRepoThread> {
   const matchesRepo = (key: string | undefined) => Boolean(input.repositoryKey
     && normalizeCanonicalRepositoryKey(key) === input.repositoryKey);
   for (const thread of input.threads) {
+    if (input.seen?.has(thread)) continue;
+    input.seen?.add(thread);
     if (thread.archivedAt !== undefined || thread.settledAt !== undefined) continue;
     const target = thread.federation?.ref.target;
     const instanceId = target?.scope === "remote" ? target.instanceId : undefined;
-    const primary = thread.linkedDirectories[0];
-    const belongsToLocalProject = !instanceId && normalizeFactoryLocalProjectKey(thread) === input.projectKey;
-    const directory = (!instanceId ? thread.linkedDirectories.find((dir) => dir.path === projectPath) : undefined)
-      ?? (belongsToLocalProject ? primary : undefined)
-      ?? thread.linkedDirectories.find((dir) => matchesRepo(dir.repositoryKey) || dir.repositoryKeys?.some(matchesRepo));
-    if (!belongsToLocalProject && !directory
-      && !matchesRepo(thread.primaryGitRepository) && !matchesRepo(thread.gitOriginUrl)) continue;
     // A linked directory is only ownership evidence. Adoption needs the same
     // checkout that the backend's next turn will actually use.
     const effectivePath = thread.factoryTurnCwd && normalizeWorktreePathForComparison(thread.factoryTurnCwd);
     const effectiveDirectory = effectivePath ? thread.linkedDirectories.find((dir) =>
       normalizeWorktreePathForComparison(dir.worktreePath ?? dir.path) === effectivePath
     ) : undefined;
+    // A peer returns one row per repository and thread. Prefer its effective
+    // checkout over the first matching project, without projecting every clone.
+    const effectiveKey = effectiveDirectory && `directory:${effectiveDirectory.path}`;
+    const projectKey = effectiveKey && input.repositoryKey && input.peerProjects?.get(effectiveKey) === input.repositoryKey
+      ? effectiveKey : input.projectKey;
+    const projectPath = projectKey.startsWith("directory:") ? projectKey.slice("directory:".length) : undefined;
+    const primary = thread.linkedDirectories[0];
+    const belongsToLocalProject = !instanceId && normalizeFactoryLocalProjectKey(thread) === projectKey;
+    const directory = (!instanceId ? thread.linkedDirectories.find((dir) => dir.path === projectPath) : undefined)
+      ?? (belongsToLocalProject ? primary : undefined)
+      ?? thread.linkedDirectories.find((dir) => matchesRepo(dir.repositoryKey) || dir.repositoryKeys?.some(matchesRepo));
+    if (!belongsToLocalProject && !directory
+      && !matchesRepo(thread.primaryGitRepository) && !matchesRepo(thread.gitOriginUrl)) continue;
     const adoptionAllowed = Boolean(projectPath && !instanceId && effectiveDirectory?.path === projectPath);
 
     const isPrimary = directory === undefined || directory === primary;
@@ -625,7 +682,7 @@ export function projectFactoryRepoThreads(input: {
     const offline = Boolean(instanceId && thread.federation?.peerStatus !== "connected");
     const active = isNavigationThreadRunning(thread)
       || (!instanceId && input.hasActiveTurn({ backend: thread.source, threadId: thread.id }));
-    projected.push({
+    yield {
       threadRef: buildThreadUrl({ backend: thread.source, threadId: thread.id, ...(instanceId ? { instanceId } : {}) }),
       title: thread.title.trim() || branches[0] || "Untitled thread",
       hostLabel: thread.federation?.instanceLabel || input.localHostLabel,
@@ -641,9 +698,8 @@ export function projectFactoryRepoThreads(input: {
         number: pr.number, title: pr.title, headBranch: pr.headRefName, url: pr.url,
         repositoryKey: normalizeCanonicalRepositoryKey(`${pr.provider}/${pr.org}/${pr.repo}`),
       })),
-    });
+    };
   }
-  return projected;
 }
 
 async function readLaunchBase(

@@ -1,3 +1,4 @@
+import path from "node:path";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -806,25 +807,53 @@ describe("factory-federation-peer", () => {
       }
     });
 
-    it.each([0, 100, 101])("bounds replies for %i distinct peer owners, even without a registered project", async (count) => {
+    async function peerInventory(count: number, checkouts: number, directoryOnly = false) {
+      resetAppServerServiceForTests();
       const repo = "github.com/pwrdrvr/pwragent";
       const local = appServerService as unknown as {
         listLocalFactoryProjects(): Promise<FactoryProjectOption[]>;
         readFactoryOwnershipObservation(): Promise<ReturnType<typeof indexFactoryOwnershipThreads>>;
       };
-      const rows = Array.from({ length: count }, (_, id) => ({
-        id: `owner-${id}`, source: "codex", title: "Fixture", primaryGitRepository: repo, linkedDirectories: [],
-      } as unknown as NavigationThreadSummary));
-      vi.spyOn(local, "listLocalFactoryProjects").mockResolvedValue([]);
+      const projects = Array.from({ length: checkouts }, (_, n) => ({
+        key: `directory:/checkout/${n}`, label: "Repo", path: `/checkout/${n}`, tracked: true, repositoryKey: repo,
+      }));
+      const rows = Array.from({ length: count }, (_, id) => {
+        const project = projects[id % checkouts];
+        const repositoryKey = directoryOnly ? undefined : repo;
+        return {
+          id: `owner-${id}`, source: "codex", title: `Thread ${id}`, primaryGitRepository: repositoryKey,
+          factoryTurnCwd: project?.path,
+          linkedDirectories: project ? [{ path: project.path, repositoryKey }] : [],
+        } as unknown as NavigationThreadSummary;
+      });
+      vi.spyOn(local, "listLocalFactoryProjects").mockResolvedValue(projects);
       vi.spyOn(local, "readFactoryOwnershipObservation").mockResolvedValue(indexFactoryOwnershipThreads(rows));
+      const active = vi.fn(() => undefined);
       vi.spyOn(registryModule, "getDesktopBackendRegistry").mockReturnValue({
-        getActiveTurnForThread: () => undefined,
+        getActiveTurnForThread: active,
       } as unknown as ReturnType<typeof registryModule.getDesktopBackendRegistry>);
       const response = await appServerService.readFactoryPeerLocalItemsForFederation({
         repositoryKeys: [repo], deliveryOwnership: true,
       });
-      expect(Boolean(response.truncated)).toBe(count > 100);
-      if (count <= 100) expect(response.deliveryOwnership?.[repo]).toHaveLength(count);
+      return { truncated: Boolean(response.truncated), threads: response.deliveryOwnership?.[repo], probes: active.mock.calls.length };
+    }
+
+    it.each([0, 100, 101, 200])("bounds replies for %i distinct peer owners, even without a registered project", async (count) => {
+      const { truncated, threads, probes } = await peerInventory(count, 0);
+      expect(truncated).toBe(count > 100);
+      if (count <= 100) expect(threads).toHaveLength(count);
+      expect(probes).toBe(Math.min(count, 101));
+    });
+
+    it.each([true, false])("projects each peer owner once and retains its adoption path (directory only=%s)", async (directoryOnly) => {
+      const { threads, probes } = await peerInventory(6, 3, directoryOnly);
+      expect(threads).toHaveLength(6);
+      for (let id = 0; id < 6; id++) {
+        expect(threads?.find((thread) => thread.title === `Thread ${id}`)).toMatchObject({
+          adoptionAllowed: true, worktreePath: path.join(path.sep, "checkout", String(id % 3)),
+        });
+      }
+      expect(probes).toBe(6);
     });
 
     it("resolves untracked sidebar peer repo origin and .pwragent/factory.toml workflows without local Factory tracking", async () => {
