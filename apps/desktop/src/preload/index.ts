@@ -1041,6 +1041,7 @@ import type { StarMapIntakeDispatchRequest } from "../shared/star-map-intake";
 import type { RendererErrorReport } from "../shared/renderer-error";
 import type { RendererDiagnosticLogRequest } from "../shared/renderer-diagnostic";
 import {
+  readAllMachinesWindowFromArgv,
   readFederationWindowLabelFromArgv,
   readFederationWindowTargetFromArgv,
 } from "../shared/federation-window";
@@ -1356,6 +1357,7 @@ import {
   FEDERATION_GENERATE_INVITE_CHANNEL,
   FEDERATION_IMPORT_INVITE_CHANNEL,
   FEDERATION_OPEN_WINDOW_CHANNEL,
+  FEDERATION_OPEN_ALL_MACHINES_WINDOW_CHANNEL,
   FEDERATION_PIN_IMPACT_CHANNEL,
   FEDERATION_RESET_ENROLLMENT_CHANNEL,
   FEDERATION_SET_PEER_ROLE_CHANNEL,
@@ -2314,6 +2316,8 @@ const desktopApi = Object.freeze({
     request: OpenFederationWindowRequest,
   ): Promise<OpenFederationWindowResponse> =>
     await ipcRenderer.invoke(FEDERATION_OPEN_WINDOW_CHANNEL, request),
+  openAllMachinesWindow: async (): Promise<{ opened: boolean; windowId: number }> =>
+    await ipcRenderer.invoke(FEDERATION_OPEN_ALL_MACHINES_WINDOW_CHANNEL),
   readFederationActivity: async (request?: ReadFederationActivityRequest): Promise<ReadFederationActivityResponse> =>
     await ipcRenderer.invoke(FEDERATION_READ_ACTIVITY_CHANNEL, request),
   setFederationTrafficCapture: async (enabled: boolean): Promise<ReadFederationActivityResponse> =>
@@ -5167,6 +5171,9 @@ const bootstrapFederationTarget = readFederationWindowTargetFromArgv(
 const bootstrapFederationLabel = readFederationWindowLabelFromArgv(
   process.argv,
 );
+const bootstrapAllMachinesWindow = readAllMachinesWindowFromArgv(
+  process.argv,
+);
 
 // Decode the OS home directory passed from main via
 // `webPreferences.additionalArguments`. The sandboxed preload can't call
@@ -5253,6 +5260,10 @@ if (process.contextIsolated) {
   contextBridge.exposeInMainWorld(
     "__pwragentFederationLabel",
     bootstrapFederationLabel,
+  );
+  contextBridge.exposeInMainWorld(
+    "__pwragentAllMachinesWindow",
+    bootstrapAllMachinesWindow,
   );
   recordPreloadLog("debug", "exposed context bridge", {
     keyCount: Object.keys(desktopApi).length

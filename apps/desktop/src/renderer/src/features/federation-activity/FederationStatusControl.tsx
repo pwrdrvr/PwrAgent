@@ -55,6 +55,13 @@ export function FederationStatusControl(props: {
   const openActivity = props.desktopApi?.openFederationActivity
     ? () => { void props.desktopApi!.openFederationActivity!().then(() => setOpen(false)).catch(fail); }
     : undefined;
+  const openAllMachines = props.desktopApi?.openAllMachinesWindow
+    ? () => {
+        cancelDismiss();
+        setOpen(false);
+        void props.desktopApi?.openAllMachinesWindow?.().catch(fail);
+      }
+    : undefined;
   const openStarMap = () => { cancelDismiss(); setOpen(false); props.onOpen(); };
   const openInstance = (instanceId: string) => {
     if (!props.desktopApi?.openStarMapWindow) { openStarMap(); return; }
@@ -165,8 +172,9 @@ export function FederationStatusControl(props: {
             {snapshot ? (
               <div className="federation-status-control__body">
                 <FederationStarMapPreview chips={chips}
+                  localLabel={snapshot.health.localShortLabel ?? snapshot.health.localLabel}
                   serving={Boolean(snapshot.health.enabled && !snapshot.health.leaseHolder)} peerSeries={snapshot.activity.peers}
-                  onOpen={openStarMap} onOpenInstance={openInstance} />
+                  onOpen={openStarMap} onOpenAllMachines={openAllMachines} onOpenInstance={openInstance} />
                 {leaseHolder ? <p className="federation-status-control__note">
                   Federation for this profile runs in another PwrAgent window{leaseWhere ? ` (${leaseWhere})` : ""}.
                   Its instances appear here once it stops.

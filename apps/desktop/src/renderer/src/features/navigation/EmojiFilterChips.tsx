@@ -73,26 +73,39 @@ export function EmojiFilterCardSection(props: {
   facets: readonly NavigationReactionFacet[];
   filter: NavigationReactionFilter | undefined;
   onChange: (filter: NavigationReactionFilter | undefined) => void;
+  /** True in keyboard dialog mode so controls enter the Tab order. */
+  interactive?: boolean;
+  /** Show "any of" hint beside the section eyebrow (Directories card). */
+  anyOfHint?: boolean;
 }) {
   const active = isNavigationReactionFilterActive(props.filter);
   if (!props.facets.length && !active) return null;
+  const inert = !props.interactive;
   return (
-    <div className="attention-card__section emoji-filter-card" role="group" aria-label="Filter by emoji">
+    <div className="attention-card__section emoji-filter-card" role="group" aria-label="Emoji: any of">
       <div className="emoji-filter-card__header">
-        <span className="emoji-filter-card__label">Emoji</span>
+        <span className="emoji-filter-card__label">
+          Emoji
+          {props.anyOfHint ? <span className="tri-filter-section__hint">any of</span> : null}
+        </span>
         {active ? (
           <button
             type="button"
-            tabIndex={-1}
+            tabIndex={inert ? -1 : undefined}
             className="emoji-filter__clear"
-            onMouseDown={keepFocus}
+            onMouseDown={inert ? keepFocus : undefined}
             onClick={() => props.onChange(undefined)}
           >
             Clear
           </button>
         ) : null}
       </div>
-      <EmojiFilterChips {...props} inert />
+      <EmojiFilterChips
+        facets={props.facets}
+        filter={props.filter}
+        onChange={props.onChange}
+        inert={inert}
+      />
     </div>
   );
 }

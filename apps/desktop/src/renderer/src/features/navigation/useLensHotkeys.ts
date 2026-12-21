@@ -17,6 +17,8 @@ export function useLensHotkeys(options: {
   browseMode: NavigationBrowseMode;
   onBrowseModeChange: (mode: NavigationBrowseMode) => void;
   threadLensesEmpty: boolean;
+  onOpenDirectoryFilter?: () => void;
+  onOpenAllMachines?: () => void;
 }): void {
   const current = useRef(options);
   const returnLens = useRef<NavigationBrowseMode | null>(null);
@@ -33,6 +35,16 @@ export function useLensHotkeys(options: {
       const target = event.target instanceof Element ? event.target : null;
       if (target?.closest("[aria-modal='true'], [role='menu'], [role='dialog'], [role='listbox']")) return;
       const inField = isEditableTarget(event);
+      if (keydownMatchesAction(event, "window.open_all_machines", inField)) {
+        event.preventDefault();
+        if (!event.repeat) current.current.onOpenAllMachines?.();
+        return;
+      }
+      if (keydownMatchesAction(event, "navigation.directory_filter", inField)) {
+        event.preventDefault();
+        if (!event.repeat) current.current.onOpenDirectoryFilter?.();
+        return;
+      }
       const toggle = keydownMatchesAction(event, "navigation.toggle_attention", inField);
       const { browseMode, onBrowseModeChange, threadLensesEmpty } = current.current;
       let nextMode: NavigationBrowseMode | undefined;

@@ -55,10 +55,17 @@ export function LensCardBody(props: {
   children?: ReactNode;
   /** Drawn only when some thread carries an emoji or a selection is active. */
   reactions?: LensCardReactions;
+  /** Extra note shown between the Emoji section and the footer (e.g. offline/v1 peers). */
+  note?: string;
+  /** True in keyboard dialog mode so controls enter the Tab order. */
+  interactive?: boolean;
+  /** Show "any of" hint in the Emoji section header. */
+  reactionsAnyOfHint?: boolean;
   footer?: string;
   /** Makes the footer a button: the way to the whole lens from its card. */
   onFooter?: () => void;
 }) {
+  const inert = !props.interactive;
   return (
     <>
       <div className="attention-card__eyebrow">{props.title}</div>
@@ -69,15 +76,20 @@ export function LensCardBody(props: {
           facets={props.reactions.facets}
           filter={props.reactions.filter}
           onChange={props.reactions.onChange}
+          interactive={props.interactive}
+          anyOfHint={props.reactionsAnyOfHint}
         />
+      ) : null}
+      {props.note ? (
+        <div className="attention-card__footnote">{props.note}</div>
       ) : null}
       {props.footer && props.onFooter ? (
         <div className="attention-card__footer attention-card__footer--pick">
           <button
             type="button"
-            tabIndex={-1}
+            tabIndex={inert ? -1 : undefined}
             className="attention-card__show-all"
-            onMouseDown={keepFocusOnTrigger}
+            onMouseDown={inert ? keepFocusOnTrigger : undefined}
             onClick={props.onFooter}
           >
             {props.footer}

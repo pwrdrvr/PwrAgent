@@ -1,10 +1,16 @@
 import type {
   AppServerBackendKind,
   AppServerBackendScope,
+  AppServerThreadStatus,
   AppServerThreadTitleSource,
   LinkedDirectorySummary,
+  ThreadGitWorkingState,
   ThreadIdentifier,
 } from "./normalized-app-server";
+import type {
+  NavigationThreadFilter,
+  ThreadInboxState,
+} from "./navigation";
 import type {
   FederatedThreadRef,
   FederationPeerSummary,
@@ -85,6 +91,10 @@ export type ThreadSearchFilters = {
   directoryIds?: string[];
   directoryPaths?: string[];
   models?: string[];
+  /** v2 state / working-tree / emoji filter applied across local and capable peers. */
+  threadFilter?: NavigationThreadFilter;
+  /** Window-local machine allowlist (instance IDs). */
+  machines?: string[];
 };
 
 export type ThreadSearchRequest = {
@@ -141,6 +151,10 @@ export type ThreadSearchResult = {
   linkedDirectories: LinkedDirectorySummary[];
   source: AppServerBackendKind;
   gitBranch?: string;
+  gitWorkingState?: ThreadGitWorkingState;
+  threadStatus?: AppServerThreadStatus;
+  inbox?: ThreadInboxState;
+  reactions?: string[];
   model?: string;
   /** Relaxed projection matches score below zero. Legacy exact scores are positive. */
   score: number;
@@ -168,6 +182,8 @@ export type ThreadSearchRemoteInstance = {
   cancelled?: boolean;
   failed?: boolean;
   error?: string;
+  /** True when the peer predates `thread_search_filter_v1` and results were filtered locally. */
+  filteredLocally?: boolean;
 };
 
 export type ThreadSearchResponse = {

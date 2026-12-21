@@ -1008,6 +1008,8 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "questionnaire_answer_images_v1",
   "factory_federation_v1",
   "factory_federation_v2",
+  "navigation_thread_filter_v2",
+  "thread_search_filter_v1",
 ];
 
 const REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID =
@@ -6013,10 +6015,33 @@ export class DesktopFederationRuntime {
     signal?: AbortSignal,
   ): Promise<ThreadSearchResponse> {
     const visible = this.visiblePeers();
-    return await searchFederatedContent({ request, local, signal, onProgress,
-      peers: visible.filter((peer) => peer.status === "connected" && peer.capabilities.includes("thread_detail"))
-        .map((peer) => ({ instanceId: peer.id, label: formatFederationPeerDisplayLabel(peer),
-          backend: this.remoteBackend({ scope: "remote", instanceId: peer.id }) })),
+    const localInstanceId = this.localInstanceId ?? "local";
+    const localLabel = this.readRuntimeConfig().instanceLabel || defaultInstanceLabel();
+    const localShortLabel = this.localInstanceId
+      ? this.shortNames.shortNameFor(this.localInstanceId, localLabel)?.shortLabel
+      : undefined;
+    return await searchFederatedContent({
+      request,
+      local,
+      localInstance: {
+        instanceId: localInstanceId,
+        label: localLabel,
+        shortLabel: localShortLabel,
+      },
+      signal,
+      onProgress,
+      peers: visible
+        .filter((peer) =>
+          peer.status === "connected"
+          && peer.capabilities.includes("thread_detail"),
+        )
+        .map((peer) => ({
+          instanceId: peer.id,
+          label: formatFederationPeerDisplayLabel(peer),
+          shortLabel: peer.shortLabel,
+          supportsThreadFilter: peer.capabilities.includes("thread_search_filter_v1"),
+          backend: this.remoteBackend({ scope: "remote", instanceId: peer.id }),
+        })),
     });
   }
 
@@ -6038,6 +6063,7 @@ export class DesktopFederationRuntime {
             instanceId: peer.id,
             label: formatFederationPeerDisplayLabel(peer),
             status: peer.status,
+            supportsThreadFilter: peer.capabilities.includes("thread_search_filter_v1"),
             backend: this.remoteBackend({
               scope: "remote",
               instanceId: peer.id,

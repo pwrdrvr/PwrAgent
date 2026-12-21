@@ -12,14 +12,39 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
-import { type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import {
+  NAVIGATION_GIT_FILTER_KINDS,
+  type NavigationAttentionScope,
+  type NavigationGitFilterKind,
+  type NavigationGitStateCounts,
+  type NavigationThreadSummary,
+} from "@pwragent/shared/contracts/navigation";
+import {
+  cycleNavigationThreadFilterGit,
+  cycleNavigationThreadFilterState,
+  navigationThreadFilterGitMode,
+  navigationThreadFilterStateMode,
+  passesNavigationThreadFilter,
+  type NavigationDirectoryStateKind,
+} from "@pwragent/shared/navigation-thread-filter";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
-  parseThreadSearchQuery,
+  matchesThreadSearchMachineFilter,
+  parseThreadSearchFilterQuery,
+  serializeThreadSearchFilterQuery,
   threadSearchTextTerms,
   matchesThreadSearchProjects,
+  type ThreadSearchMachineOption,
 } from "@pwragent/shared/thread-search-query";
+import {
+  ATTENTION_SCOPE_LABELS,
+  AttentionIndicator,
+  attentionScopeIndicator,
+  GIT_FILTER_SHORT_LABELS,
+  GitFilterIndicator,
+} from "../navigation/AttentionSignals";
+import { AllMachinesTag } from "../federation/AllMachinesControls";
 import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { type MessagingChannelKind } from "@pwragent/shared/contracts/messaging";
 import {
@@ -43,7 +68,15 @@ import { useThreadProviderLabel } from "../../lib/thread-provider-label";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
 import { ProjectSearchInput } from "./ProjectSearchInput";
 import { mergeAgentMatches, mergePrNumberMatches } from "./thread-match";
-import { BranchIcon, FolderIcon, PopoutIcon, SearchIcon, WorktreeIcon } from "../../icons";
+import {
+  BranchIcon,
+  FolderIcon,
+  PopoutIcon,
+  SearchIcon,
+  UncommittedChangesIcon,
+  UnpushedCommitsIcon,
+  WorktreeIcon,
+} from "../../icons";
 
 /** Result order: the search's own ranking, or the latest activity first. */
 export type ThreadSearchSort = "relevance" | "latest";
@@ -151,6 +184,11 @@ type ThreadSearchPanelProps = {
    * matching the title-bar Back button. Fires even with a typed query.
    */
   onClose?: () => void;
+  /** All Machines mode badge and federated machine chips. */
+  allMachines?: boolean;
+  machineOptions?: readonly ThreadSearchMachineOption[];
+  stateCounts?: Partial<Record<NavigationAttentionScope, number>>;
+  gitCounts?: NavigationGitStateCounts;
   /**
    * Window panel toggles + relocated masthead, threaded straight through to
    * the shared {@link ThreadPlaceholderHeader} so search wears the same title
@@ -371,6 +409,27 @@ const ThreadSearchResultItem = memo(function ThreadSearchResultItem(props: {
                 <span className="thread-search-result__meta-text">{result.gitBranch}</span>
               </span>
             ) : null}
+            {result.gitWorkingState && ((result.gitWorkingState.dirtyFiles ?? 0) > 0
+              || (result.gitWorkingState.untrackedFiles ?? 0) > 0
+              || (result.gitWorkingState.unpushedCommits ?? 0) > 0) ? (
+              <span
+                className="thread-search-result__meta-item thread-search-result__meta-item--mono thread-search-result__git"
+                title={`${result.gitWorkingState.dirtyFiles ?? 0} changed, ${result.gitWorkingState.untrackedFiles ?? 0} untracked · ${result.gitWorkingState.unpushedCommits ?? 0} unpushed`}
+              >
+                {((result.gitWorkingState.dirtyFiles ?? 0) > 0 || (result.gitWorkingState.untrackedFiles ?? 0) > 0) ? (
+                  <span className="thread-search-result__git-part">
+                    <UncommittedChangesIcon size={11} aria-hidden />
+                    {Math.max(result.gitWorkingState.dirtyFiles ?? 0, result.gitWorkingState.untrackedFiles ?? 0)}
+                  </span>
+                ) : null}
+                {(result.gitWorkingState.unpushedCommits ?? 0) > 0 ? (
+                  <span className="thread-search-result__git-part">
+                    <UnpushedCommitsIcon size={11} aria-hidden />
+                    {result.gitWorkingState.unpushedCommits}
+                  </span>
+                ) : null}
+              </span>
+            ) : null}
             {result.model ? (
               <span className="thread-search-result__meta-item thread-search-result__meta-item--mono thread-search-result__meta-item--muted">
                 <span className="thread-search-result__meta-text">{result.model}</span>
@@ -447,11 +506,21 @@ function ThreadSearchRemoteViewerButton(props: {
   );
 }
 
+/** The chip's state and what its next click does, as the card and strip say. */
+function triStateChipDescription(mode: "include" | "exclude" | "neutral"): string {
+  return mode === "include"
+    ? "showing only these. Click to hide these instead."
+    : mode === "exclude"
+      ? "hidden. Click to stop filtering on this."
+      : "not filtered. Click to show only these.";
+}
+
 function describeRemoteInstance(instance: ThreadSearchRemoteInstance): string {
   if (instance.failed) return `${instance.instanceLabel} unavailable`;
   if (instance.cancelled) return `${instance.instanceLabel} stopped`;
   if (instance.searching) return `${instance.instanceLabel} searching`;
-  return `${instance.instanceLabel} (${instance.resultCount})`;
+  const localNote = instance.filteredLocally ? " · filtered here" : "";
+  return `${instance.instanceLabel} (${instance.resultCount}${localNote})`;
 }
 
 /**
@@ -571,6 +640,154 @@ function ThreadSearchForm(props: {
   );
 }
 
+function ThreadSearchFilterGrid(props: {
+  state: ThreadSearchPanelState;
+  machineOptions?: readonly ThreadSearchMachineOption[];
+  stateCounts?: Partial<Record<NavigationAttentionScope, number>>;
+  gitCounts?: NavigationGitStateCounts;
+  onSearchTrigger: () => void;
+}): ReactElement {
+  const query = useSyncExternalStore(props.state.subscribe, () => props.state.getSnapshot().query);
+  const parsed = useMemo(
+    () => parseThreadSearchFilterQuery(query, props.machineOptions),
+    [query, props.machineOptions],
+  );
+  const applyFilter = (next: {
+    threadFilter?: typeof parsed.threadFilter;
+    machines?: typeof parsed.machines;
+  }) => {
+    const serialized = serializeThreadSearchFilterQuery({
+      query: parsed.query,
+      projects: parsed.projects,
+      threadFilter: next.threadFilter,
+      machines: next.machines,
+      machineOptions: props.machineOptions,
+    });
+    props.state.setQuery(serialized);
+    if (serialized.trim()) {
+      queueMicrotask(props.onSearchTrigger);
+    }
+  };
+  const stateKinds: NavigationDirectoryStateKind[] = [
+    "active",
+    "review",
+    ...(
+      ["approval", "input", "held", "delivery", "blocked", "question", "failed", "waiting"] as const
+    ).filter((kind) =>
+      (props.stateCounts?.[kind] ?? 0) > 0
+      || navigationThreadFilterStateMode(parsed.threadFilter, kind) !== "neutral",
+    ),
+  ];
+  const includedMachines = parsed.machines?.include ?? [];
+  return (
+    <div className="thread-search-filters" data-testid="thread-search-filters">
+      {parsed.unknownTokens.length > 0 ? (
+        <div className="thread-search-filters__unknown" role="status">
+          Not a filter: <span className="thread-search-filters__unknown-token">{parsed.unknownTokens.join(", ")}</span> — searched as text.
+        </div>
+      ) : null}
+      <div className="thread-search-filters__row" role="group" aria-label="State filter">
+        <span className="thread-search-filters__label">State</span>
+        <div className="thread-search-filters__chips">
+          {stateKinds.map((kind) => {
+            const mode = navigationThreadFilterStateMode(parsed.threadFilter, kind);
+            const count = props.stateCounts?.[kind];
+            const label = ATTENTION_SCOPE_LABELS[kind];
+            return (
+              <button
+                key={kind}
+                type="button"
+                className={`thread-search-filters__chip thread-search-filters__chip--${mode}`}
+                data-tri-state={mode}
+                aria-label={`State ${label}: ${triStateChipDescription(mode)}`}
+                onClick={() =>
+                  applyFilter({
+                    threadFilter: cycleNavigationThreadFilterState(parsed.threadFilter, kind),
+                    machines: parsed.machines,
+                  })
+                }
+              >
+                {mode === "exclude" ? <span className="dir-strip__minus" aria-hidden="true">−</span> : null}
+                <AttentionIndicator kind={attentionScopeIndicator(kind)} count={count ?? 1} />
+                <span>{label}</span>
+                {count !== undefined ? <span className="thread-search-filters__count">{count}</span> : null}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <div className="thread-search-filters__row" role="group" aria-label="Working tree filter">
+        <span className="thread-search-filters__label">Working tree</span>
+        <div className="thread-search-filters__chips">
+          {NAVIGATION_GIT_FILTER_KINDS.map((kind: NavigationGitFilterKind) => {
+            const mode = navigationThreadFilterGitMode(parsed.threadFilter, kind);
+            const count = props.gitCounts?.[kind];
+            const label = GIT_FILTER_SHORT_LABELS[kind];
+            return (
+              <button
+                key={kind}
+                type="button"
+                className={`thread-search-filters__chip thread-search-filters__chip--${mode}`}
+                data-tri-state={mode}
+                aria-label={`Working tree ${label}: ${triStateChipDescription(mode)}`}
+                onClick={() =>
+                  applyFilter({
+                    threadFilter: cycleNavigationThreadFilterGit(parsed.threadFilter, kind),
+                    machines: parsed.machines,
+                  })
+                }
+              >
+                {mode === "exclude" ? <span className="dir-strip__minus" aria-hidden="true">−</span> : null}
+                <GitFilterIndicator kind={kind} count={count ?? 1} />
+                <span>{label}</span>
+                {count !== undefined ? <span className="thread-search-filters__count">{count}</span> : null}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      {props.machineOptions && props.machineOptions.length > 1 ? (
+        <div className="thread-search-filters__row" role="group" aria-label="Machines filter">
+          <span className="thread-search-filters__label">Machines</span>
+          <div className="thread-search-filters__chips">
+            {props.machineOptions.map((machine) => {
+              const active = includedMachines.includes(machine.instanceId);
+              const name = machine.shortLabel ?? machine.label;
+              return (
+                <button
+                  key={machine.instanceId}
+                  type="button"
+                  aria-pressed={active}
+                  className={`thread-search-filters__chip thread-search-filters__chip--${active ? "include" : "neutral"}`}
+                  onClick={() => {
+                    const nextInclude = active
+                      ? includedMachines.filter((id) => id !== machine.instanceId)
+                      : [...includedMachines, machine.instanceId];
+                    const nextExclude = (parsed.machines?.exclude ?? []).filter(
+                      (id) => active || id !== machine.instanceId,
+                    );
+                    applyFilter({
+                      threadFilter: parsed.threadFilter,
+                      machines: nextInclude.length || nextExclude.length
+                        ? {
+                            ...(nextInclude.length ? { include: nextInclude } : {}),
+                            ...(nextExclude.length ? { exclude: nextExclude } : {}),
+                          }
+                        : undefined,
+                    });
+                  }}
+                >
+                  <span>{name}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
   const localState = useThreadSearchPanelState();
   const store = props.state ?? localState;
@@ -642,8 +859,8 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
   );
   const searchedQuery = response?.query;
   const highlightQuery = useMemo(
-    () => (searchedQuery === undefined ? "" : parseThreadSearchQuery(searchedQuery).query),
-    [searchedQuery],
+    () => (searchedQuery === undefined ? "" : parseThreadSearchFilterQuery(searchedQuery, props.machineOptions).query),
+    [searchedQuery, props.machineOptions],
   );
   const searchedInstances = response?.remoteInstances;
   const remoteInstances = useMemo(
@@ -687,17 +904,53 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
     setCancelled(false);
     setResponse(undefined);
     setError(undefined);
-    const parsed = parseThreadSearchQuery(trimmed);
-    const scopedThreads = props.threads?.filter((thread) => matchesThreadSearchProjects(thread, parsed.projects));
+    const parsed = parseThreadSearchFilterQuery(trimmed, props.machineOptions);
+    const localMachineOption = props.machineOptions?.find((option) => option.isLocal);
+    const machineOptionsById = new Map(
+      (props.machineOptions ?? []).map((option) => [option.instanceId, option]),
+    );
+    const scopedThreads = props.threads?.filter((thread) => {
+      if (!matchesThreadSearchProjects(thread, parsed.projects)) return false;
+      if (parsed.threadFilter && !passesNavigationThreadFilter(thread, parsed.threadFilter)) {
+        return false;
+      }
+      if (parsed.machines?.include?.length || parsed.machines?.exclude?.length) {
+        const target = thread.federation?.ref.target;
+        const isRemote = target !== undefined && isRemoteFederationTarget(target);
+        const instanceId = isRemote
+          ? target.instanceId
+          : (localMachineOption?.instanceId ?? "local");
+        const option = machineOptionsById.get(instanceId);
+        if (
+          !matchesThreadSearchMachineFilter(
+            {
+              instanceId,
+              label: option?.label ?? thread.federation?.instanceLabel,
+              shortLabel: option?.shortLabel,
+              isLocal: !isRemote,
+            },
+            { queryMachines: parsed.machines },
+          )
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
     const accept = (result: ThreadSearchResponse): void => {
       if (searchGeneration.current !== generation) return;
       store.settleSearchRequest();
       setResponse(mergeAgentMatches(mergePrNumberMatches(result, parsed.query, scopedThreads), parsed.query, scopedThreads));
     };
+    const machineIds = parsed.machines?.include?.length ? parsed.machines.include : undefined;
     try {
       accept(await props.desktopApi.searchThreads({
         contentMode: "available",
-        filters: { includeArchived: false },
+        filters: {
+          includeArchived: false,
+          ...(parsed.threadFilter ? { threadFilter: parsed.threadFilter } : {}),
+          ...(machineIds ? { machines: machineIds } : {}),
+        },
         limit: 25,
         query: trimmed,
       }, accept));
@@ -772,6 +1025,11 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
       />
 
       <div className="thread-search__body" ref={bodyRef}>
+        {props.allMachines ? (
+          <div className="thread-search__all-machines-badge">
+            <AllMachinesTag />
+          </div>
+        ) : null}
         {props.remotePeerOffline ? (
           <div className="thread-peer-offline-notice" role="status">
             <span className="thread-peer-offline-notice__dot" aria-hidden="true" />
@@ -798,10 +1056,19 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
           onToggleHelp={() => setHelpOpen((open) => !open)}
         />
 
+        <ThreadSearchFilterGrid
+          state={store}
+          machineOptions={props.machineOptions}
+          stateCounts={props.stateCounts}
+          gitCounts={props.gitCounts}
+          onSearchTrigger={() => void runSearchRef.current()}
+        />
+
         {helpOpen ? (
           <div id={helpId} className="thread-search__help" role="region" aria-label="Search syntax">
             <strong>Search tips</strong>
             <p>Type <code>@</code> or <code>in:@</code> to choose a project. Use ↑ / ↓ to browse and Enter or Tab to select. Add another mention to search multiple projects.</p>
+            <p>Filters — <code>has:uncommitted</code> <code>has:unpushed</code> <code>is:active</code> <code>is:review</code> <code>on:m2max</code>; put <code>-</code> in front to hide: <code>-has:unpushed</code>. A filter alone lists matching threads by recency.</p>
             <p>Search titles, message content, branches, PR numbers (like #779), or Agent names. Use <code>"ad hoc"</code> to search a phrase.</p>
             <p><code>build @disk</code> or <code>build in:@disk</code> searches projects whose names start with “disk”. Names are case-insensitive.</p>
             <p><code>build @PwrAgent @PwrSnap</code> searches either project. Use <code>@"My Project"</code> for spaces, or a full path to distinguish checkouts.</p>

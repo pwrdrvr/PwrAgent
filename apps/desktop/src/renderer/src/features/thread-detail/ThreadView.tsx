@@ -149,6 +149,7 @@ import {
   type ComposerSlotLineage,
 } from "./composer-slot";
 import { buildThreadOwnerKey, readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
+import { AllMachinesStaleBanner } from "../federation/AllMachinesControls";
 import { useBackendSummaries } from "../../lib/useBackendSummaries";
 import { isThreadRemoteWorkHere } from "../navigation/ThreadRowStatus";
 import type { IntegratedTerminalsController } from "../../lib/useIntegratedTerminals";
@@ -902,6 +903,18 @@ export type ThreadViewProps = {
   launchpadMachine?: LaunchpadMachineControl;
   /** The selected thread's machine, for the header; see `ThreadHeader`. */
   threadMachine?: MachineChipValue;
+  /** All Machines names the machine a reply runs on in the composer. */
+  replyMachineLabel?: string;
+  /** Shown in All Machines window to jump into a remote thread's peer viewer. */
+  openInOwnerWindow?: {
+    label: string;
+    onOpen: () => void;
+  };
+  /** Shown in All Machines window when the selected thread's owner is stale. */
+  staleOwnerNotice?: {
+    machineLabel: string;
+    staleSinceMs?: number;
+  };
   selectedThread?: NavigationThreadSummary;
   threads?: NavigationThreadSummary[];
   pendingForkEnvironmentSetup?: PendingForkEnvironmentSetup;
@@ -3430,6 +3443,7 @@ export function ThreadView(props: ThreadViewProps) {
           </div>
         </div>
       ) : <Composer
+        replyMachineLabel={props.replyMachineLabel}
         backends={props.backends}
         applications={props.applications}
         integratedTerminal={integratedTerminal}
@@ -3679,6 +3693,13 @@ export function ThreadView(props: ThreadViewProps) {
               loadingMore={props.loadingMore}
               onLoadOlder={loadOlderTranscript}
               onClose={() => props.onFindOpenChange?.(false)}
+            />
+          ) : null}
+
+          {props.staleOwnerNotice ? (
+            <AllMachinesStaleBanner
+              machineLabel={props.staleOwnerNotice.machineLabel}
+              staleSinceMs={props.staleOwnerNotice.staleSinceMs}
             />
           ) : null}
 
@@ -4492,6 +4513,7 @@ function renderThreadViewHeader({
       onRevealSelectedThreadInList={props.onRevealSelectedThreadInList}
       titleRename={props.titleRename}
       rewind={rewind}
+      openInOwnerWindow={props.openInOwnerWindow}
     />
   );
 }

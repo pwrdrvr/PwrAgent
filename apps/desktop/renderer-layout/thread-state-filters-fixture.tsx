@@ -4,14 +4,19 @@ import { flushSync } from "react-dom";
 import type { NavigationAttentionScope, NavigationDirectorySummary, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import "../src/renderer/src/styles/fonts.css";
 import "../src/renderer/src/styles/app.css";
+import { AllMachinesSelector } from "../src/renderer/src/features/federation/AllMachinesControls";
 import { FixtureSidebar } from "../src/renderer/src/test/navigation-presentation-fixture";
 
 // The sidebar with Held, Waiting and Failed threads in three projects, on
 // any lens, optionally with a Directories filter: `?lens=directories&state=held`.
+// Also supports `?allMachines=1&width=390&platform=darwin` for All Machines masthead checks.
 const params = new URLSearchParams(location.search);
 const html = document.documentElement;
 html.dataset.theme = params.get("theme") ?? "dark";
-html.dataset.platform = "linux";
+html.dataset.platform = params.get("platform") ?? "linux";
+if (params.get("fullscreen") === "1") {
+  html.dataset.fullscreen = "true";
+}
 html.dataset.density = "comfortable";
 
 const now = 1_795_700_000_000;
@@ -45,11 +50,26 @@ const directories: NavigationDirectorySummary[] = ["dormer", "pwragnt", "riser"]
 
 const lens = (params.get("lens") ?? "directories") as "attention" | "directories";
 const state = params.get("state") as NavigationAttentionScope | null;
-const shellStyle = { "--sidebar-width": "340px", height: "100vh" } as CSSProperties;
+const allMachines = params.get("allMachines") === "1";
+const sidebarWidth = params.get("width") ?? "340";
+const shellStyle = { "--sidebar-width": `${sidebarWidth}px`, height: "100vh" } as CSSProperties;
+
+const allMachinesHeader = allMachines ? (
+  <AllMachinesSelector
+    machines={[
+      { instanceId: "local", label: "M5 Max", isLocal: true, status: "online", celestialIcon: "moon" },
+      { instanceId: "peer-1", label: "M2 Max", isLocal: false, status: "online", celestialIcon: "ringed-planet" },
+      { instanceId: "peer-2", label: "M4 Mini", isLocal: false, status: "offline", celestialIcon: "sun" },
+    ]}
+    onChange={noop}
+  />
+) : undefined;
 
 flushSync(() => createRoot(document.getElementById("root")!).render(
   <div className="app-shell" style={shellStyle}>
     <FixtureSidebar
+      allMachines={allMachines}
+      allMachinesHeader={allMachinesHeader}
       backends={[]}
       browseMode={lens}
       directories={directories}
@@ -58,6 +78,9 @@ flushSync(() => createRoot(document.getElementById("root")!).render(
       selectedItemKey={undefined}
       snoozeClockNow={now}
       directoryFilter={state ? { state } : undefined}
+      mastheadVoiceControl={<button type="button" aria-label="Voice" className="sidebar__icon-button">V</button>}
+      onOpenAutomations={noop}
+      onOpenSettings={noop}
       onBrowseModeChange={noop}
       onAttentionScopeChange={noop}
       onReactionFilterChange={noop}

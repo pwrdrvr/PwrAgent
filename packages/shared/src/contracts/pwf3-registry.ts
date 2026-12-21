@@ -551,7 +551,8 @@ const attribution = row({
   threadTodo: opt(row({ id, title: opt(label) })),
 });
 const reactions = row({ include: opt(array(text(128), 32)), exclude: opt(array(text(128), 32)) });
-const threadFilter = row({ state: opt(id), reactions: opt(reactions) });
+const triIds = row({ include: opt(array(id, 32)), exclude: opt(array(id, 32)) });
+const threadFilter = row({ state: opt(id), reactions: opt(reactions), states: opt(triIds), git: opt(triIds) });
 const messagingFilter = {
   filter: opt(label), agentOnly: opt(bool), allowedBackends: opt(array(id, 64)), excludeFullAccess: opt(bool), directoryKey: opt(id),
 };
@@ -588,6 +589,7 @@ const workspaceMetadata = row({
       approval: opt(u32), input: opt(u32), question: opt(u32), failed: opt(u32), held: opt(u32),
       delivery: opt(u32), blocked: opt(u32), waiting: opt(u32),
     })),
+    threadGitStates: opt(row({ uncommitted: u32, unpushed: u32, unknown: u32 })),
   }),
   coverage: row({ state: one("checking", "degraded", "complete"), failedProviders: opt(u32), pendingProviders: opt(u32) }),
   collectionSize: opt(u32), attentionReactionFacets: opt(array(workspaceFacet, 64)), lensReactionFacets: opt(array(workspaceFacet, 64)),
@@ -701,7 +703,7 @@ function buildQueries() {
     })),
     "search.metadata": metadata(row({
       query: label, limit, backend: opt(id), includeArchived: opt(bool), projectKeys: opt(array(id, 100)),
-      updatedAfter: opt(u64), updatedBefore: opt(u64),
+      updatedAfter: opt(u64), updatedBefore: opt(u64), threadFilter: opt(threadFilter),
     }), row({ threads: array(fullRow, 200), totalCount: u32, truncated: bool })),
     "files.resolve": query(2, 257n)(row({ thread: threadKey, references: array(text(4096, 1), 100, 1) }),
       row({ files: array(row({ reference: text(4096, 1), path: text(4096, 1), line: opt(u32), endLine: opt(u32),

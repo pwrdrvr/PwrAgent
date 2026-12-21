@@ -10,6 +10,7 @@ export const THREAD_SEARCH_CHANNEL = "thread-search:search";
 export const THREAD_SEARCH_PROGRESS_CHANNEL = "thread-search:progress";
 export const THREAD_SEARCH_CANCEL_CHANNEL = "thread-search:cancel";
 export const FEDERATION_OPEN_WINDOW_CHANNEL = "federation:open-window";
+export const FEDERATION_OPEN_ALL_MACHINES_WINDOW_CHANNEL = "federation:open-all-machines-window";
 export const FEDERATION_GET_HEALTH_CHANNEL = "federation:get-health";
 export const FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL = "federation:read-outpost-host-policy";
 export const FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL = "federation:read-outpost-model-proxies";

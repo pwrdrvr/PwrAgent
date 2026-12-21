@@ -40,6 +40,7 @@ import {
   type CSSProperties,
   type Dispatch,
   type PointerEvent,
+  type ReactNode,
   type RefObject,
   type SetStateAction,
 } from "react";
@@ -209,9 +210,17 @@ import { useDesktopApi, type DesktopApi } from "./lib/desktop-api";
 import { remoteApplicationInstanceIdFor, useDesktopApplications } from "./lib/useDesktopApplications";
 import { useEventCallback } from "./lib/useEventCallback";
 import {
+  isAllMachinesViewerWindow,
   readRendererFederationLabel,
   readRendererFederationTarget,
 } from "./lib/federation-window";
+import {
+  AllMachinesSelector,
+  AllMachinesViewContext,
+  type AllMachinesViewContextValue,
+} from "./features/federation/AllMachinesControls";
+import { useAllMachinesNavigation } from "./features/federation/useAllMachinesNavigation";
+import { buildAllMachinesDirectoryActions } from "./features/federation/all-machines-directory-actions";
 import { useFederationPeerConnectivity } from "./lib/useFederationPeerConnectivity";
 import { resolveRemotePeerOfflineState } from "./lib/federation-peer-offline";
 import { useFederationHealth } from "./lib/useFederationHealth";
@@ -557,6 +566,503 @@ function useDesktopClaudeSignIn(
       suppressToast,
     },
   );
+}
+
+function resolveAllMachinesSelectedDirectoryKeys(
+  isAllMachinesWindow: boolean,
+  selected: NavigationThreadSummary | undefined,
+  directories: ReturnType<typeof useAllMachinesNavigation>["directories"],
+  consolidatedGroups: ReturnType<typeof useAllMachinesNavigation>["consolidatedGroups"],
+  localInstanceId: string | undefined,
+): string[] | undefined {
+  if (!isAllMachinesWindow) return undefined;
+  if (!selected) return [];
+  const selectedKey = threadSummaryIdentityKey(selected);
+  const matched = new Set<string>();
+  for (const dir of directories) {
+    if (dir.threadKeys.includes(selectedKey)) {
+      matched.add(dir.key);
+    }
+  }
+  if (matched.size === 0) {
+    const target = selected.federation?.ref.target;
+    const ownerId = target && isRemoteFederationTarget(target)
+      ? target.instanceId
+      : (localInstanceId ?? "local");
+    const linkedPaths = new Set(
+      selected.linkedDirectories.flatMap((d) =>
+        [d.path, d.worktreePath].filter((value): value is string => Boolean(value)),
+      ),
+    );
+    for (const group of consolidatedGroups) {
+      for (const member of group.members) {
+        if (member.instanceId !== ownerId) continue;
+        if (
+          (member.path && linkedPaths.has(member.path))
+          || member.checkoutPaths?.some((p) => linkedPaths.has(p))
+          || (selected.projectKey && member.directoryKey === selected.projectKey)
+          || (selected.linkedDirectories.length === 0 && group.kind === "unlinked")
+        ) {
+          matched.add(group.groupKey);
+          break;
+        }
+      }
+    }
+  }
+  return [...matched];
+}
+
+function buildAllMachinesThreadViewExtras(
+  isAllMachinesWindow: boolean,
+  thread: NavigationThreadSummary | undefined,
+  localMachine: { shortLabel?: string; label: string },
+  allMachinesNav: ReturnType<typeof useAllMachinesNavigation>,
+  desktopApi: DesktopApi | undefined,
+) {
+  if (!isAllMachinesWindow || !thread) {
+    return {
+      replyMachineLabel: undefined,
+      openInOwnerWindow: undefined,
+      staleOwnerNotice: undefined,
+    };
+  }
+  const target = thread.federation?.ref.target;
+  if (!target || !isRemoteFederationTarget(target)) {
+    return {
+      replyMachineLabel: localMachine.shortLabel ?? localMachine.label,
+      openInOwnerWindow: undefined,
+      staleOwnerNotice: undefined,
+    };
+  }
+  const machine = allMachinesNav.machinesById.get(target.instanceId);
+  const label = machine?.shortLabel
+    ?? machine?.label
+    ?? thread.federation?.instanceLabel
+    ?? target.instanceId;
+  return {
+    replyMachineLabel: label,
+    openInOwnerWindow: {
+      label,
+      onOpen: () => {
+        void desktopApi?.openFederationWindow?.({
+          target,
+          initialThread: { target, backend: thread.source, threadId: thread.id },
+        });
+      },
+    },
+    staleOwnerNotice: allMachinesNav.staleMachineIds.has(target.instanceId)
+      ? { machineLabel: label, staleSinceMs: machine?.staleSinceMs }
+      : undefined,
+  };
+}
+
+function buildAllMachinesSidebarExtras(
+  isAllMachinesWindow: boolean,
+  allMachinesNav: ReturnType<typeof useAllMachinesNavigation>,
+  navigation: ReturnType<typeof useThreadNavigation>,
+  allMachinesSelectedDirectoryKeys: string[] | undefined,
+) {
+  if (!isAllMachinesWindow) {
+    return {
+      allMachines: false,
+      allMachinesHeader: undefined,
+      allMachinesOwnerCounts: undefined,
+      allMachinesAttentionReactionFacets: undefined,
+      allMachinesLensReactionFacets: undefined,
+      allMachinesFilterMatches: undefined,
+      allMachinesPartialCounts: undefined,
+      allMachinesFilterCardNote: undefined,
+      machineFilter: undefined,
+      onMachineFilterChange: undefined,
+      allMachinesList: undefined,
+      threadLensesEmpty: navigation.threadLensesEmpty,
+      pagedNavigation: navigation.pagedNavigation,
+      pagesAwaitingRows: navigation.pagesAwaitingRows,
+      directoryIndexReady: navigation.directoryIndexReady,
+      selectedThreadDirectoryKeys: navigation.pagedNavigation.selectedDirectoryKeys,
+      directories: navigation.directories,
+      inboxThreads: navigation.inboxThreads,
+      recentThreads: navigation.recentThreads,
+    };
+  }
+  return {
+    allMachines: true,
+    allMachinesHeader: (
+      <AllMachinesSelector
+        machines={allMachinesNav.machines}
+        filter={allMachinesNav.machineFilter}
+        onChange={allMachinesNav.setMachineFilter}
+      />
+    ),
+    allMachinesOwnerCounts: allMachinesNav.ownerCounts,
+    allMachinesAttentionReactionFacets: allMachinesNav.attentionReactionFacets,
+    allMachinesLensReactionFacets: allMachinesNav.lensReactionFacets,
+    allMachinesFilterMatches: allMachinesNav.filterMatches,
+    allMachinesPartialCounts: allMachinesNav.hasPartialCounts,
+    allMachinesFilterCardNote: allMachinesNav.filterCardNote,
+    machineFilter: allMachinesNav.machineFilter,
+    onMachineFilterChange: allMachinesNav.setMachineFilter,
+    allMachinesList: allMachinesNav.machines,
+    threadLensesEmpty: allMachinesNav.threads.length === 0 && allMachinesNav.directories.length === 0,
+    pagedNavigation: undefined,
+    pagesAwaitingRows: undefined,
+    directoryIndexReady: allMachinesNav.ownerCounts !== undefined,
+    selectedThreadDirectoryKeys: allMachinesSelectedDirectoryKeys,
+    directories: allMachinesNav.directories,
+    inboxThreads: allMachinesNav.threads,
+    recentThreads: allMachinesNav.threads,
+  };
+}
+
+function buildSearchMachineOptions(
+  isAllMachinesWindow: boolean,
+  allMachinesNav: ReturnType<typeof useAllMachinesNavigation>,
+  health: ReturnType<typeof useFederationHealth>["health"],
+) {
+  if (isAllMachinesWindow) {
+    return allMachinesNav.machines.filter((m) => m.status !== "offline");
+  }
+  if (!health?.peers?.length) return undefined;
+  return [
+    {
+      instanceId: health.instanceId ?? "local",
+      label: health.localLabel || "This Mac",
+      shortLabel: health.localShortLabel ?? health.localLabel ?? "This Mac",
+      isLocal: true,
+    },
+    ...health.peers
+      .filter((peer) => peer.status === "connected")
+      .map((peer) => ({
+        instanceId: peer.id,
+        label: peer.label,
+        shortLabel: peer.shortLabel ?? peer.label,
+      })),
+  ];
+}
+
+function useAllMachinesShell(params: {
+  enabled: boolean;
+  desktopApi: DesktopApi | undefined;
+  health: ReturnType<typeof useFederationHealth>["health"];
+  composerDraftStore: ReturnType<typeof useRecoverableComposerDraftStore>;
+  navigation: ReturnType<typeof useThreadNavigation>;
+  attentionPromoteOnTurnEnd: boolean;
+}) {
+  const isAllMachinesWindow = useMemo(() => isAllMachinesViewerWindow(), []);
+  const expandedGroupKeys = useMemo(() => {
+    if (!isAllMachinesWindow) return undefined;
+    const keys: string[] = [];
+    for (const [key, open] of Object.entries(params.navigation.directoryDisclosure.expandedByKey)) {
+      if (open) keys.push(key);
+    }
+    return keys.sort();
+  }, [isAllMachinesWindow, params.navigation.directoryDisclosure.expandedByKey]);
+  const allMachinesNav = useAllMachinesNavigation({
+    enabled: params.enabled && isAllMachinesWindow,
+    desktopApi: params.desktopApi,
+    health: params.health,
+    composerDraftStore: params.composerDraftStore,
+    browseMode: params.navigation.browseMode,
+    directoryFilter: params.navigation.directoryFilter,
+    attentionScope: params.navigation.attentionScope,
+    reactionFilter: params.navigation.reactionFilter,
+    expandedGroupKeys,
+    attentionPromoteOnTurnEnd: params.attentionPromoteOnTurnEnd,
+  });
+  const selectedDirectoryKeys = useMemo(
+    () => resolveAllMachinesSelectedDirectoryKeys(
+      isAllMachinesWindow,
+      params.navigation.selectedThread,
+      allMachinesNav.directories,
+      allMachinesNav.consolidatedGroups,
+      params.health?.instanceId,
+    ),
+    [
+      isAllMachinesWindow,
+      params.navigation.selectedThread,
+      allMachinesNav.directories,
+      allMachinesNav.consolidatedGroups,
+      params.health?.instanceId,
+    ],
+  );
+  const sidebarExtras = buildAllMachinesSidebarExtras(
+    isAllMachinesWindow,
+    allMachinesNav,
+    params.navigation,
+    selectedDirectoryKeys,
+  );
+  const directoryActions = useMemo(
+    () => buildAllMachinesDirectoryActions({
+      isAllMachinesWindow,
+      consolidatedGroups: allMachinesNav.consolidatedGroups,
+      navigation: params.navigation,
+      refreshLocal: allMachinesNav.refreshLocalNow,
+    }),
+    [
+      isAllMachinesWindow,
+      allMachinesNav.consolidatedGroups,
+      params.navigation,
+      allMachinesNav.refreshLocalNow,
+    ],
+  );
+  const searchExtras = {
+    allMachines: isAllMachinesWindow,
+    machineOptions: buildSearchMachineOptions(isAllMachinesWindow, allMachinesNav, params.health),
+    stateCounts: isAllMachinesWindow ? allMachinesNav.ownerCounts?.threadStates : undefined,
+    gitCounts: isAllMachinesWindow ? allMachinesNav.ownerCounts?.threadGitStates : undefined,
+  };
+  return {
+    isAllMachinesWindow,
+    allMachinesNav,
+    windowThreads: isAllMachinesWindow ? allMachinesNav.threads : params.navigation.threads,
+    sidebarExtras,
+    directoryActions,
+    searchExtras,
+  };
+}
+
+function buildLaunchpadMachineControl(params: {
+  selectedLaunchpad: ReturnType<typeof useThreadNavigation>["selectedLaunchpad"];
+  selectedDirectory: ReturnType<typeof useThreadNavigation>["selectedDirectory"];
+  directories: ReturnType<typeof useThreadNavigation>["directories"];
+  newThreadFederationTargets: ReturnType<typeof useAppFederationProjects>["newThreadFederationTargets"];
+  federationMachines: ReturnType<typeof useAppFederationProjects>["federationMachines"];
+  localMachine: ReturnType<typeof useShellHostMachines>["localMachine"];
+  checkFederationTargetProject: LaunchpadMachineControl["checkProject"];
+  planLaunchpadMachineRetarget: ReturnType<typeof useThreadNavigation>["planLaunchpadMachineRetarget"];
+}): LaunchpadMachineControl | undefined {
+  const windowTarget = readRendererFederationTarget();
+  const { selectedLaunchpad } = params;
+  if (!selectedLaunchpad || (!windowTarget && params.newThreadFederationTargets.length === 0)) {
+    return undefined;
+  }
+  const windowOwner = windowTarget
+    ? params.federationMachines.find((candidate) => candidate.instanceId === windowTarget.instanceId)
+    : undefined;
+  const launchpadTarget = selectedLaunchpad.federationTarget;
+  const currentInstanceId =
+    launchpadTarget && isRemoteFederationTarget(launchpadTarget)
+      && launchpadTarget.instanceId !== windowTarget?.instanceId
+      ? launchpadTarget.instanceId
+      : undefined;
+  const projectRow = params.selectedDirectory;
+  const project: FederationProjectDirectory = projectRow
+    ? {
+        kind: projectRow.kind,
+        label: projectRow.label,
+        ...(projectRow.path !== undefined ? { path: projectRow.path } : {}),
+        ...(projectRow.repositoryKey !== undefined ? { repositoryKey: projectRow.repositoryKey } : {}),
+        ...(projectRow.repositoryKeys !== undefined ? { repositoryKeys: projectRow.repositoryKeys } : {}),
+      }
+    : {
+        kind: selectedLaunchpad.directoryKind,
+        label: selectedLaunchpad.directoryLabel,
+        ...(selectedLaunchpad.directoryPath !== undefined ? { path: selectedLaunchpad.directoryPath } : {}),
+      };
+  const movable = !selectedLaunchpad.directoryKey.startsWith(SUBTHREAD_LAUNCHPAD_KEY_PREFIX);
+  return {
+    ...(currentInstanceId ? { currentInstanceId } : {}),
+    local: windowTarget
+      ? {
+          label: windowOwner?.label ?? readRendererFederationLabel() ?? windowTarget.instanceId,
+          ...(windowOwner?.shortLabel ? { shortLabel: windowOwner.shortLabel } : {}),
+          instanceId: windowTarget.instanceId,
+          remote: true,
+          ...(windowOwner ? { availability: windowOwner.availability } : {}),
+          ...(windowOwner?.celestialIcon ? { celestialIcon: windowOwner.celestialIcon } : {}),
+        }
+      : params.localMachine,
+    targets: params.newThreadFederationTargets,
+    project,
+    localHasProject:
+      project.kind === "workspace"
+      || Boolean(findPeerCounterpartDirectory(project, params.directories)),
+    checkProject: params.checkFederationTargetProject,
+    ...(movable
+      ? {
+          planRetarget: (instanceId: string | undefined) =>
+            params.planLaunchpadMachineRetarget(
+              project,
+              instanceId,
+              params.newThreadFederationTargets.find((candidate) => candidate.instanceId === instanceId)?.label,
+            ),
+        }
+      : {}),
+  };
+}
+
+function useDesktopComposerDirectoryHandlers(navigation: ReturnType<typeof useThreadNavigation>) {
+  const handleSelectDirectoryFromPicker = useEventCallback((directory: NavigationDirectorySummary) => {
+    const federationTarget = navigation.selectedLaunchpad?.federationTarget;
+    if (federationTarget && isRemoteFederationTarget(federationTarget)) {
+      void navigation.openFederatedDirectoryLaunchpad(federationTarget, directory);
+      return;
+    }
+    void navigation.openDirectoryLaunchpad(directory);
+  });
+  const handleSelectNoDirectoryFromPicker = useEventCallback(() => {
+    const federationTarget = navigation.selectedLaunchpad?.federationTarget;
+    if (federationTarget && isRemoteFederationTarget(federationTarget)) {
+      void navigation.openFederatedWorkspaceLaunchpad(federationTarget);
+      return;
+    }
+    void navigation.openWorkspaceLaunchpad();
+  });
+  const handlePickAndRegisterDirectory = useEventCallback(() => {
+    void navigation.pickAndRegisterDirectory();
+  });
+  const handlePickAndAttachDirectoryToThread = useEventCallback(() => {
+    void navigation.pickAndAttachDirectoryToSelectedThread();
+  });
+  const handlePickDirectoryForReference = useEventCallback(() => navigation.pickDirectoryForReference());
+  return {
+    handleSelectDirectoryFromPicker,
+    handleSelectNoDirectoryFromPicker,
+    handlePickAndRegisterDirectory,
+    handlePickAndAttachDirectoryToThread,
+    handlePickDirectoryForReference,
+  };
+}
+
+function useAllMachinesViewContext(
+  isAllMachinesWindow: boolean,
+  machinesById: ReturnType<typeof useAllMachinesNavigation>["machinesById"],
+  localMachine: ReturnType<typeof useShellHostMachines>["localMachine"],
+): AllMachinesViewContextValue | undefined {
+  return useMemo<AllMachinesViewContextValue | undefined>(
+    () => (isAllMachinesWindow
+      ? {
+          machinesById,
+          localMachine: {
+            instanceId: localMachine.instanceId,
+            icon: localMachine.celestialIcon,
+            label: localMachine.shortLabel ?? localMachine.label,
+          },
+        }
+      : undefined),
+    [
+      isAllMachinesWindow,
+      machinesById,
+      localMachine.instanceId,
+      localMachine.celestialIcon,
+      localMachine.shortLabel,
+      localMachine.label,
+    ],
+  );
+}
+
+function useDesktopComposerFocus(params: {
+  mainView: MainView;
+  selectedItemKey: string | undefined;
+}) {
+  const { mainView, selectedItemKey } = params;
+  const [composerFocusRequest, setComposerFocusRequest] =
+    useState<ThreadViewProps["composerFocusRequest"]>();
+  const composerFocusRequestIdRef = useRef(0);
+  const handleComposerFocusRequestHandled = useEventCallback((id: number) => {
+    setComposerFocusRequest((current) => current?.id === id ? undefined : current);
+  });
+  const requestComposerFocus = (threadKey: string, origin: HTMLElement, trigger?: "sidebar-escape"): void => {
+    setComposerFocusRequest({
+      threadKey,
+      id: ++composerFocusRequestIdRef.current,
+      origin,
+      trigger,
+    });
+  };
+  const handleSidebarComposerFocus = useEventCallback((origin: HTMLElement) => {
+    if (mainView === "thread" && selectedItemKey) {
+      requestComposerFocus(selectedItemKey, origin, "sidebar-escape");
+    }
+  });
+  const mainRef = useRef<HTMLElement>(null);
+  const parkJumpFocus = (): void => {
+    mainRef.current?.focus({ preventScroll: true });
+  };
+  const requestJumpComposerFocus = (thread: NavigationThreadSummary): void => {
+    const origin = mainRef.current;
+    if (!origin || document.activeElement !== origin) return;
+    requestComposerFocus(threadSummaryIdentityKey(thread), origin);
+  };
+  useEffect(() => {
+    if (!composerFocusRequest) {
+      return;
+    }
+    const request = composerFocusRequest;
+    if (mainView !== "thread" || selectedItemKey !== request.threadKey
+      || document.activeElement !== request.origin) {
+      handleComposerFocusRequestHandled(request.id);
+      return;
+    }
+    const handleFocusIn = (event: FocusEvent): void => {
+      if (event.target !== request.origin) {
+        handleComposerFocusRequestHandled(request.id);
+      }
+    };
+    document.addEventListener("focusin", handleFocusIn, true);
+    return () => document.removeEventListener("focusin", handleFocusIn, true);
+  }, [composerFocusRequest, mainView, selectedItemKey, handleComposerFocusRequestHandled]);
+  return {
+    mainRef,
+    composerFocusRequest,
+    setComposerFocusRequest,
+    requestComposerFocus,
+    handleComposerFocusRequestHandled,
+    handleSidebarComposerFocus,
+    parkJumpFocus,
+    requestJumpComposerFocus,
+  };
+}
+
+function buildDesktopMastheadActions(params: {
+  voiceControl: ReactNode;
+  notificationsControl: ReactNode;
+  desktopApi: DesktopApi | undefined;
+  navigation: ReturnType<typeof useThreadNavigation>;
+  mainView: MainView;
+  automationsSchedulingStatus: ReturnType<typeof useAutomationSchedulingStatus>;
+  newThreadFederationTargets: ReturnType<typeof useAppFederationProjects>["listedNewThreadFederationTargets"];
+  remoteProjectActions: ReturnType<typeof useRemoteProjects>[0];
+  addProjectDirectory: () => Promise<void>;
+  setMainView: (view: MainView) => void;
+  openSettingsSection: (section: SettingsSection | undefined) => void;
+  toggleGlobalThreadSearch: () => void;
+  createThreadOnFederationTarget: (instanceId: string, directory?: FederationProjectDirectory) => Promise<void>;
+}) {
+  return {
+    voiceControl: params.voiceControl,
+    notificationsControl: params.notificationsControl,
+    addingProjectDirectory: params.navigation.pickingDirectory,
+    automationsActive: false,
+    automationsSchedulingStatus: params.automationsSchedulingStatus,
+    settingsActive: params.mainView === "settings",
+    threadSearchActive: params.mainView === "search",
+    creatingThread: Boolean(params.navigation.creatingThread),
+    newThreadDirectoryLabel: params.navigation.newThreadDirectoryLabel,
+    newThreadFederationTargets: params.newThreadFederationTargets,
+    remoteProjectActions: params.remoteProjectActions,
+    onAddProjectDirectory: readRendererFederationTarget()
+      ? undefined
+      : params.addProjectDirectory,
+    onOpenAutomations: () => {
+      void params.desktopApi?.openAutomationsWindow?.();
+    },
+    onOpenSettings: () => {
+      params.openSettingsSection(undefined);
+    },
+    onToggleThreadSearch: () => {
+      params.toggleGlobalThreadSearch();
+    },
+    onCreateThread: async () => {
+      params.setMainView("thread");
+      await params.navigation.createThread();
+    },
+    onCreateThreadWithoutDirectory: async () => {
+      params.setMainView("thread");
+      await params.navigation.createThread(undefined, undefined, { forceWorkspace: true });
+    },
+    onCreateThreadOnFederationTarget: params.createThreadOnFederationTarget,
+  };
 }
 
 function DesktopAppShell(props: {
@@ -1800,18 +2306,33 @@ function DesktopAppShell(props: {
     ? settings.snapshot.models.providerDefaults ?? {}
     : undefined, [settings.snapshot]);
   const archiveGroupConfirmation = useArchiveGroupConfirmation();
+  const [directoryFilterDialogRequest, setDirectoryFilterDialogRequest] = useState(0);
+  const attentionPromoteOnTurnEnd = settings.snapshot?.general.attentionPromoteOnTurnEnd?.value ?? true;
   const navigation = useThreadNavigation(desktopApi, {
     confirmArchiveGroup: archiveGroupConfirmation.confirm,
     enabled: normalAppEnabled,
     composerDraftStore,
     providerModelDefaults,
-    attentionPromoteOnTurnEnd: settings.snapshot?.general.attentionPromoteOnTurnEnd?.value ?? true,
+    attentionPromoteOnTurnEnd,
     pinnedThreadsOnTop: settings.snapshot?.general.pinnedThreadsOnTop?.value,
     onThreadActionError: handleThreadActionError,
     progressiveInitialRefresh: true,
     threadViewVisible: mainView === "thread",
     localFederationInstanceId: liveFederationHealth?.instanceId,
   });
+  // The All Machines sidebar lists the fan-out's merged rows, not this owner's
+  // pages. Per-row consumers (peer event subscriptions, draft and queued
+  // chips, thread links) read the population the sidebar shows, or remote
+  // rows there never refresh live and never show their drafts.
+  const allMachinesShell = useAllMachinesShell({
+    enabled: normalAppEnabled,
+    desktopApi,
+    health: liveFederationHealth,
+    composerDraftStore,
+    navigation,
+    attentionPromoteOnTurnEnd,
+  });
+  const { isAllMachinesWindow, allMachinesNav, windowThreads } = allMachinesShell;
   const sidebarThreadActions = useSidebarThreadActions(desktopApi, showAppNotice, navigation.refresh);
   const unbindMessagingBinding = useEventCallback(
     async (
@@ -1909,13 +2430,13 @@ function DesktopAppShell(props: {
   }, [copySelectedThreadDiagnosticsInfo, desktopApi]);
   const recentRemoteThreads = useRecentRemoteThreads({
     selectedThread: navigation.selectedThread,
-    threads: navigation.threads,
+    threads: windowThreads,
   });
   const scheduledActionFederationTargets = useFederationThreadEventSubscriptions({
     desktopApi,
     enabled: true,
     selectedThread: navigation.selectedThread,
-    threads: navigation.threads,
+    threads: windowThreads,
     retainedRemoteThreads: recentRemoteThreads,
   });
   const { api: directorVoiceApi, openSettings: openDirectorVoiceSettings } =
@@ -2021,7 +2542,7 @@ function DesktopAppShell(props: {
   const { windowFederationTarget, windowBackendSummaries, backendSummaries } = useShellBackendSummaries(
     desktopApi, normalAppEnabled, activeFederationTarget, remoteReadsSuspended, !sidebarHidden,
   );
-  const remoteSidebarBackends = useSidebarOwnerBackends(desktopApi, navigation.threads, {
+  const remoteSidebarBackends = useSidebarOwnerBackends(desktopApi, windowThreads, {
     enabled: normalAppEnabled,
     windowInstanceId: windowFederationTarget?.instanceId,
   });
@@ -2352,6 +2873,15 @@ function DesktopAppShell(props: {
     browseMode: navigation.browseMode,
     onBrowseModeChange: navigation.setBrowseMode,
     threadLensesEmpty: navigation.threadLensesEmpty,
+    onOpenDirectoryFilter: () => {
+      if (navigation.browseMode !== "directories") {
+        navigation.setBrowseMode("directories");
+      }
+      setDirectoryFilterDialogRequest((count) => count + 1);
+    },
+    onOpenAllMachines: () => {
+      void desktopApi?.openAllMachinesWindow?.();
+    },
   });
   // ⌘⇧F / ⌃⇧F opens the global thread search screen; ⌘F is the focus-sensitive
   // context find; ⌘K always lands on the thread-list quick search.
@@ -2479,13 +3009,13 @@ function DesktopAppShell(props: {
   // key so it threads down beside approvalRequestThreadKeys.
   const queuedMessageThreadKeys = useThreadQueuedMessageIndicators({
     composerDraftStore,
-    threads: navigation.threads,
+    threads: windowThreads,
   });
   // Per-thread "Draft" chip state and the Drafts lens's population, from the
   // same store. Local to this window by design — see useThreadDraftIndicators.
   const draftThreadKeys = useThreadDraftIndicators({
     composerDraftStore,
-    threads: navigation.threads,
+    threads: windowThreads,
   });
   const unassignedThreadDraftCount = useUnassignedThreadDraftCount(composerDraftStore);
   const mountedTodoThreadKeys = useMemo(() => navigation.threads.filter((thread) => thread.federation)
@@ -2695,7 +3225,7 @@ function DesktopAppShell(props: {
   }, [selectThreadNavigation, setActiveContextTabPersisted, setContextRailPinnedPersisted, setMainView]);
   const showStackThread = navigation.showThread;
   const stackNavigation = useMemo(() => ({
-    findThread: createStackThreadFinder(navigation.threads),
+    findThread: createStackThreadFinder(windowThreads),
     openThread: (owner: NavigationThreadSummary, key: string) => {
       const target = parseThreadIdentityKey(key);
       if (!target) return;
@@ -2706,7 +3236,7 @@ function DesktopAppShell(props: {
         federationTarget: owner.federation?.ref.target ?? readRendererFederationTarget(),
       }).catch((error) => console.warn("Opening the stack thread failed.", error));
     },
-  }), [navigation.threads, setMainView, showStackThread]);
+  }), [setMainView, showStackThread, windowThreads]);
   // A request whose thread never came on screen must not fire when the
   // operator opens that thread some other way later.
   useEffect(() => {
@@ -2769,7 +3299,7 @@ function DesktopAppShell(props: {
   );
   const offscreenQuestionAnswers = useOffscreenQuestionAnswers({
     submitThreadReply: desktopApi?.submitThreadReply,
-    findThread: (threadKey) => navigation.threads.find((candidate) =>
+    findThread: (threadKey) => windowThreads.find((candidate) =>
       threadSummaryIdentityKey(candidate) === threadKey),
     onUserRepliedToThread: reportUserRepliedToThread,
   });
@@ -3379,7 +3909,7 @@ function DesktopAppShell(props: {
       return undefined;
     }
     const identityKey = threadSummaryIdentityKey(sendToMachineThread);
-    const live = navigation.threads.find((thread) =>
+    const live = windowThreads.find((thread) =>
       threadSummaryIdentityKey(thread) === identityKey) ?? sendToMachineThread;
     const linked = live.linkedDirectories[0];
     const project = handoffProjectFor(live);
@@ -3473,13 +4003,13 @@ function DesktopAppShell(props: {
     threadKey: string,
     entry: { flyFrom?: DOMRect; initialChoice?: ThreadHandoffChoice },
   ): void => {
-    const thread = navigation.threads.find((candidate) =>
+    const thread = windowThreads.find((candidate) =>
       threadSummaryIdentityKey(candidate) === threadKey)
       ?? handoffThreadsRef.current.get(threadKey);
     if (!thread) return;
     setSendToMachineEntry(entry);
     setSendToMachineThread(thread);
-  }, [navigation.threads]);
+  }, [windowThreads]);
   const closeSendToMachine = (): void => {
     if (sendToMachineKey) {
       for (const transfer of Object.values(handoffTransfers)) {
@@ -3752,124 +4282,40 @@ function DesktopAppShell(props: {
     windowBackendSummaries,
     desktopApi,
   );
-  const selectedLaunchpadForMachine = navigation.selectedLaunchpad;
-  const launchpadMachine = ((): LaunchpadMachineControl | undefined => {
-    const windowTarget = readRendererFederationTarget();
-    // A viewer must name its owner even before health arrives or when it has
-    // no other peers. Ordinary local windows need the chip only with peers.
-    if (!selectedLaunchpadForMachine
-      || (!windowTarget && newThreadFederationTargets.length === 0)) {
-      return undefined;
-    }
-    const windowOwner = windowTarget
-      ? federationMachines.find((candidate) =>
-          candidate.instanceId === windowTarget.instanceId)
-      : undefined;
-    const launchpadTarget = selectedLaunchpadForMachine.federationTarget;
-    // Undefined is the window's default owner, including in a remote viewer.
-    // Normalize an explicitly stamped owner to the same dropdown choice.
-    const currentInstanceId =
-      launchpadTarget && isRemoteFederationTarget(launchpadTarget)
-        && launchpadTarget.instanceId !== windowTarget?.instanceId
-        ? launchpadTarget.instanceId
-        : undefined;
-    const projectRow = navigation.selectedDirectory;
-    const project: FederationProjectDirectory = projectRow
-      ? {
-          kind: projectRow.kind,
-          label: projectRow.label,
-          ...(projectRow.path !== undefined ? { path: projectRow.path } : {}),
-          ...(projectRow.repositoryKey !== undefined
-            ? { repositoryKey: projectRow.repositoryKey }
-            : {}),
-          ...(projectRow.repositoryKeys !== undefined
-            ? { repositoryKeys: projectRow.repositoryKeys }
-            : {}),
-        }
-      : {
-          kind: selectedLaunchpadForMachine.directoryKind,
-          label: selectedLaunchpadForMachine.directoryLabel,
-          ...(selectedLaunchpadForMachine.directoryPath !== undefined
-            ? { path: selectedLaunchpadForMachine.directoryPath }
-            : {}),
-        };
-    // A sub-thread's parent decides where it runs; the chip only reports.
-    const movable = !selectedLaunchpadForMachine.directoryKey.startsWith(
-      SUBTHREAD_LAUNCHPAD_KEY_PREFIX,
-    );
-    return {
-      ...(currentInstanceId ? { currentInstanceId } : {}),
-      local: windowTarget
-        ? {
-            label: windowOwner?.label
-              ?? readRendererFederationLabel()
-              ?? windowTarget.instanceId,
-            ...(windowOwner?.shortLabel ? { shortLabel: windowOwner.shortLabel } : {}),
-            instanceId: windowTarget.instanceId,
-            remote: true,
-            ...(windowOwner ? { availability: windowOwner.availability } : {}),
-            ...(windowOwner?.celestialIcon
-              ? { celestialIcon: windowOwner.celestialIcon }
-              : {}),
-          }
-        : localMachine,
-      targets: newThreadFederationTargets,
-      project,
-      localHasProject:
-        project.kind === "workspace"
-        || Boolean(findPeerCounterpartDirectory(project, navigation.directories)),
-      checkProject: checkFederationTargetProject,
-      ...(movable
-        ? {
-            planRetarget: (instanceId: string | undefined) =>
-              navigation.planLaunchpadMachineRetarget(
-                project,
-                instanceId,
-                newThreadFederationTargets.find((candidate) =>
-                  candidate.instanceId === instanceId)?.label,
-              ),
-          }
-        : {}),
-    };
-  })();
+  const allMachinesViewContext = useAllMachinesViewContext(
+    isAllMachinesWindow,
+    allMachinesNav.machinesById,
+    localMachine,
+  );
+  const launchpadMachine = buildLaunchpadMachineControl({
+    selectedLaunchpad: navigation.selectedLaunchpad,
+    selectedDirectory: navigation.selectedDirectory,
+    directories: navigation.directories,
+    newThreadFederationTargets,
+    federationMachines,
+    localMachine,
+    checkFederationTargetProject,
+    planLaunchpadMachineRetarget: navigation.planLaunchpadMachineRetarget,
+  });
   const [remoteProjectActions, remoteProjectDialog] = useRemoteProjects(
     liveFederationHealth, federationMachines, desktopApi?.remoteProject,
     navigation.openRegisteredFederatedProject, () => setMainView("thread"),
   );
-  const mastheadActions = {
+  const mastheadActions = buildDesktopMastheadActions({
     voiceControl: directorVoiceControl,
     notificationsControl: agentNotices.control,
-    addingProjectDirectory: navigation.pickingDirectory,
-    automationsActive: false,
+    desktopApi,
+    navigation,
+    mainView,
     automationsSchedulingStatus,
-    settingsActive: mainView === "settings",
-    threadSearchActive: mainView === "search",
-    creatingThread: Boolean(navigation.creatingThread),
-    newThreadDirectoryLabel: navigation.newThreadDirectoryLabel,
     newThreadFederationTargets: listedNewThreadFederationTargets,
     remoteProjectActions,
-    onAddProjectDirectory: readRendererFederationTarget()
-      ? undefined
-      : addProjectDirectory,
-    onOpenAutomations: () => {
-      void desktopApi?.openAutomationsWindow?.();
-    },
-    onOpenSettings: () => {
-      openSettingsSection(undefined);
-    },
-    onToggleThreadSearch: () => {
-      toggleGlobalThreadSearch();
-    },
-    onCreateThread: async () => {
-      setMainView("thread");
-      await navigation.createThread();
-    },
-    onCreateThreadWithoutDirectory: async () => {
-      setMainView("thread");
-      await navigation.createThread(undefined, undefined, { forceWorkspace: true });
-    },
-    onCreateThreadOnFederationTarget: createThreadOnFederationTarget,
-  };
+    addProjectDirectory,
+    setMainView,
+    openSettingsSection,
+    toggleGlobalThreadSearch,
+    createThreadOnFederationTarget,
+  });
   const starMapControls = appStarMapControls(desktopApi, () => openSettingsSection("federation"));
   useEffect(() => {
     const thread = navigation.selectedThread;
@@ -3882,36 +4328,13 @@ function DesktopAppShell(props: {
   }, [navigation.selectedThread, session.response?.pricing?.lines]);
 
   // Keep composer event identities stable across unrelated shell updates.
-  const handleSelectDirectoryFromPicker = useEventCallback((directory: NavigationDirectorySummary) => {
-    const federationTarget = navigation.selectedLaunchpad?.federationTarget;
-    if (federationTarget && isRemoteFederationTarget(federationTarget)) {
-      void navigation.openFederatedDirectoryLaunchpad(
-        federationTarget,
-        directory,
-      );
-      return;
-    }
-    void navigation.openDirectoryLaunchpad(directory);
-  });
-
-  const handleSelectNoDirectoryFromPicker = useEventCallback(() => {
-    const federationTarget = navigation.selectedLaunchpad?.federationTarget;
-    if (federationTarget && isRemoteFederationTarget(federationTarget)) {
-      void navigation.openFederatedWorkspaceLaunchpad(federationTarget);
-      return;
-    }
-    void navigation.openWorkspaceLaunchpad();
-  });
-
-  const handlePickAndRegisterDirectory = useEventCallback(() => {
-    void navigation.pickAndRegisterDirectory();
-  });
-
-  const handlePickAndAttachDirectoryToThread = useEventCallback(() => {
-    void navigation.pickAndAttachDirectoryToSelectedThread();
-  });
-
-  const handlePickDirectoryForReference = useEventCallback(() => navigation.pickDirectoryForReference());
+  const {
+    handleSelectDirectoryFromPicker,
+    handleSelectNoDirectoryFromPicker,
+    handlePickAndRegisterDirectory,
+    handlePickAndAttachDirectoryToThread,
+    handlePickDirectoryForReference,
+  } = useDesktopComposerDirectoryHandlers(navigation);
 
   const handleDismissFullAccessRiskWarning = useEventCallback(async () => {
     const saved = await settings.writeConfig({
@@ -3935,60 +4358,19 @@ function DesktopAppShell(props: {
   // draft's composer it runs the discard itself, exactly as Cancel does.
   const [launchpadCancelRequest, setLaunchpadCancelRequest] =
     useState<{ directoryKey: string; id: number }>();
-  // The shell keeps focus requests alive across composer unmounts and delayed loads.
-  const [composerFocusRequest, setComposerFocusRequest] =
-    useState<ThreadViewProps["composerFocusRequest"]>();
-  const composerFocusRequestIdRef = useRef(0);
-  const handleComposerFocusRequestHandled = useEventCallback((id: number) => {
-    setComposerFocusRequest((current) => current?.id === id ? undefined : current);
+  const {
+    mainRef,
+    composerFocusRequest,
+    setComposerFocusRequest,
+    requestComposerFocus,
+    handleComposerFocusRequestHandled,
+    handleSidebarComposerFocus,
+    parkJumpFocus,
+    requestJumpComposerFocus,
+  } = useDesktopComposerFocus({
+    mainView,
+    selectedItemKey: navigation.selectedItemKey,
   });
-  const requestComposerFocus = (threadKey: string, origin: HTMLElement, trigger?: "sidebar-escape"): void => {
-    setComposerFocusRequest({
-      threadKey,
-      id: ++composerFocusRequestIdRef.current,
-      origin,
-      trigger,
-    });
-  };
-  const handleSidebarComposerFocus = useEventCallback((origin: HTMLElement) => {
-    if (mainView === "thread" && navigation.selectedItemKey) {
-      requestComposerFocus(navigation.selectedItemKey, origin, "sidebar-escape");
-    }
-  });
-  // A ⌘K jump picks a thread to work in, so the keyboard goes to its
-  // composer. Focus waits on the main pane: left alone, the closing palette
-  // hands it back to its opener, usually the outgoing thread's composer, and
-  // a palette opened from nothing leaves it on <body>. The composer takes it
-  // from there once it shows the thread, unless the operator moves on first.
-  const mainRef = useRef<HTMLElement>(null);
-  const parkJumpFocus = (): void => {
-    mainRef.current?.focus({ preventScroll: true });
-  };
-  const requestJumpComposerFocus = (thread: NavigationThreadSummary): void => {
-    const origin = mainRef.current;
-    if (!origin || document.activeElement !== origin) return;
-    requestComposerFocus(threadSummaryIdentityKey(thread), origin);
-  };
-  useEffect(() => {
-    if (!composerFocusRequest) {
-      return;
-    }
-    const request = composerFocusRequest;
-    if (mainView !== "thread" || navigation.selectedItemKey !== request.threadKey
-      || document.activeElement !== request.origin) {
-      handleComposerFocusRequestHandled(request.id);
-      return;
-    }
-    // Moving to another row, a row action, or another field cancels the
-    // handoff permanently, even if focus returns before the thread is ready.
-    const handleFocusIn = (event: FocusEvent): void => {
-      if (event.target !== request.origin) {
-        handleComposerFocusRequestHandled(request.id);
-      }
-    };
-    document.addEventListener("focusin", handleFocusIn, true);
-    return () => document.removeEventListener("focusin", handleFocusIn, true);
-  }, [composerFocusRequest, mainView, navigation.selectedItemKey, handleComposerFocusRequestHandled]);
   const handleDiscardSubthreadDraft = useEventCallback((draft: SubthreadLaunchpadDraft) => {
     const composerOwnsDraft =
       navigation.selectedItemKey === draft.selectionKey
@@ -4121,6 +4503,16 @@ function DesktopAppShell(props: {
     if (thread) await navigation.sendThreadPrAutoDispatchNow(thread, fingerprint);
   });
 
+  // In All Machines every thread can live on a different machine, so the
+  // selected thread's owner names the reply target, the stale notice, and the
+  // jump into that owner's own window.
+  const allMachinesThreadExtras = buildAllMachinesThreadViewExtras(
+    isAllMachinesWindow,
+    navigation.selectedThread,
+    localMachine,
+    allMachinesNav,
+    desktopApi,
+  );
   const threadViewProps = buildThreadViewProps();
 
   function buildThreadViewProps() {
@@ -4282,8 +4674,11 @@ function DesktopAppShell(props: {
         selectedLaunchpad: navigation.selectedLaunchpad,
         launchpadMachine,
         threadMachine,
+        replyMachineLabel: allMachinesThreadExtras.replyMachineLabel,
+        openInOwnerWindow: allMachinesThreadExtras.openInOwnerWindow,
+        staleOwnerNotice: allMachinesThreadExtras.staleOwnerNotice,
         selectedThread: navigation.selectedThread,
-        threads: navigation.threads,
+        threads: windowThreads,
         suppressBranchDriftDialog: mainView === "settings",
         directories: navigation.launchpadDirectories,
         fullAccessRiskWarningDismissed:
@@ -4524,7 +4919,7 @@ function DesktopAppShell(props: {
         activeThread={navigation.selectedThread}
         onOpenRemoteViewer={openRemoteViewerFromLink}
         onShowThread={showThreadFromLink}
-        threads={navigation.threads}
+        threads={windowThreads}
       >
         <EvacuationHost
           desktopApi={desktopApi}
@@ -4624,6 +5019,7 @@ function DesktopAppShell(props: {
           starMap={starMapControls}
           actions={mastheadActions}
         />
+        <AllMachinesViewContext.Provider value={allMachinesViewContext}>
         <ContextMoonPreferencesProvider
           style={
             settings.snapshot?.general.appearance.contextMoon?.value
@@ -4686,19 +5082,13 @@ function DesktopAppShell(props: {
             onReactionFilterChange={navigation.setReactionFilter}
             directoryFilter={navigation.directoryFilter}
             onDirectoryFilterChange={navigation.setDirectoryFilter}
+            directoryFilterDialogRequest={directoryFilterDialogRequest}
+            {...allMachinesShell.sidebarExtras}
             pinnedThreadsOnTop={navigation.pinnedThreadsOnTop}
             pinnedGroupCollapsed={navigation.pinnedGroupCollapsed}
             onSetPinnedGroupCollapsed={navigation.setPinnedGroupCollapsed}
-            threadLensesEmpty={navigation.threadLensesEmpty}
             creatingThread={navigation.creatingThread}
-            pagedNavigation={navigation.pagedNavigation}
-            pagesAwaitingRows={navigation.pagesAwaitingRows}
-            directoryIndexReady={navigation.directoryIndexReady}
-            selectedThreadDirectoryKeys={navigation.pagedNavigation.selectedDirectoryKeys}
-            directories={navigation.directories}
             error={navigation.error}
-            inboxThreads={navigation.inboxThreads}
-            recentThreads={navigation.recentThreads}
             attentionPromoteOnTurnEnd={
               settings.snapshot?.general.attentionPromoteOnTurnEnd?.value ?? true
             }
@@ -4730,7 +5120,7 @@ function DesktopAppShell(props: {
             selectedItemKey={navigation.selectedItemKey}
             thinkingThreadKeys={session.thinkingThreadKeys}
             agentCommandThreadKeys={session.agentCommandThreadKeys}
-            threads={navigation.threads}
+            threads={windowThreads}
             automationsActive={false}
             automationsSchedulingStatus={automationsSchedulingStatus}
             threadSearchActive={mainView === "search"}
@@ -4791,7 +5181,7 @@ function DesktopAppShell(props: {
             jumpPaletteSettings={jumpPaletteSettings}
             onOpenLaunchpad={async (directory, preferredBackend) => {
               setMainView("thread");
-              await navigation.openDirectoryLaunchpad(directory, preferredBackend);
+              await allMachinesShell.directoryActions.openDirectoryLaunchpad(directory, preferredBackend);
             }}
             onOpenSettings={() => {
               openSettingsSection(undefined);
@@ -4820,7 +5210,7 @@ function DesktopAppShell(props: {
             onJumpToProject={(directory) => {
               setSidebarHiddenPersisted(false);
               setMainView("thread");
-              void navigation.openDirectoryLaunchpad(directory);
+              void allMachinesShell.directoryActions.openDirectoryLaunchpad(directory);
             }}
             onJumpToThread={(thread) => {
               setMainView("thread");
@@ -4903,18 +5293,18 @@ function DesktopAppShell(props: {
             onUnlinkThreads={navigation.unlinkThreads}
             onUpdateSubthreadOrder={navigation.updateSubthreadOrder}
             onSetSubthreadsCollapsed={navigation.setSubthreadsCollapsed}
-            onSetDirectoryPin={navigation.setDirectoryPin}
+            onSetDirectoryPin={allMachinesShell.directoryActions.setDirectoryPin}
             onSetProjectCheckoutGroup={desktopApi?.setProjectCheckoutGroup}
             onPickProjectCheckout={desktopApi?.pickDirectoryFromDisk ? async () => {
               const picked = await desktopApi.pickDirectoryFromDisk!();
               return picked.canceled ? undefined : picked.path;
             } : undefined}
-            onReorderDirectoryPins={navigation.reorderDirectoryPins}
+            onReorderDirectoryPins={allMachinesShell.directoryActions.reorderDirectoryPins}
             onSetDirectoryThreadsCollapsed={
-              navigation.setDirectoryThreadsCollapsed
+              allMachinesShell.directoryActions.setDirectoryThreadsCollapsed
             }
-            onSetDirectorySettledCollapsed={navigation.setDirectorySettledCollapsed}
-            onSetDirectorySnoozedCollapsed={navigation.setDirectorySnoozedCollapsed}
+            onSetDirectorySettledCollapsed={allMachinesShell.directoryActions.setDirectorySettledCollapsed}
+            onSetDirectorySnoozedCollapsed={allMachinesShell.directoryActions.setDirectorySnoozedCollapsed}
             onSetThreadSettled={desktopApi?.setThreadSettled ? threadPlacementActions.settle : undefined}
             onThreadPlacementUndo={threadPlacementActions.offer}
             onSetThreadSnooze={desktopApi?.setThreadSnooze ? threadPlacementActions.snooze : undefined}
@@ -4923,7 +5313,7 @@ function DesktopAppShell(props: {
             federationOwnerSettle={federationOwnerSettle}
             onSetProjectForgeAutomation={
               desktopApi?.setProjectForgeAutomation
-                ? navigation.setProjectForgeAutomation
+                ? allMachinesShell.directoryActions.setProjectForgeAutomation
                 : undefined
             }
             onListProjectHeldWakeups={navigation.listProjectHeldWakeups}
@@ -4931,7 +5321,7 @@ function DesktopAppShell(props: {
             federationOwnerForgeAutomation={federationOwnerForgeAutomation}
             peerForgeAutomationInstanceIds={peerForgeAutomationInstanceIds}
             onRemoveDirectory={(directory) =>
-              navigation.removeDirectory(directory.key)}
+              allMachinesShell.directoryActions.removeDirectory(directory)}
             onOpenForgePermissions={readRendererFederationTarget()
               ? undefined
               : (repository) => openSettingsSection("git", encodeForgeRulesRoute(repository))}
@@ -4987,7 +5377,8 @@ function DesktopAppShell(props: {
                 history={historyNav}
                 remotePeerOffline={remotePeerOffline}
                 state={threadSearchState}
-                threads={navigation.threads}
+                threads={windowThreads}
+                {...allMachinesShell.searchExtras}
                 onClose={() => {
                   // Esc pops the search screen off the history stack (same as the
                   // title-bar Back button); if there's nowhere to go back to,
@@ -5163,7 +5554,6 @@ function DesktopAppShell(props: {
 
           {desktopApi?.scriptWorkbench && !readRendererFederationTarget() && <ScriptWorkbenchHost desktopApi={desktopApi} />}
 
-
           {onboardingOpen !== null && settings.snapshot ? (
             <Suspense fallback={null}>
               <LazyGetStarted
@@ -5327,6 +5717,7 @@ function DesktopAppShell(props: {
           ) : null}
         </div>
         </ContextMoonPreferencesProvider>
+        </AllMachinesViewContext.Provider>
 
         {todoFullAccessRiskDialog}
       </TranscriptLinkProvider>

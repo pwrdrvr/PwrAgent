@@ -1142,7 +1142,7 @@ describe("Sidebar", () => {
     const directoriesCard = await screen.findByRole("tooltip");
     expect(directoriesCard.querySelector(".attention-card__caption"))
       .toHaveTextContent("Threads grouped by linked Git directory");
-    expect(within(directoriesCard).queryByRole("group", { name: "Filter by emoji" })).toBeNull();
+    expect(within(directoriesCard).queryByRole("group", { name: "Emoji: any of" })).toBeNull();
   });
 
   it("disables the thread lenses, but keeps them explainable, when there are no threads", async () => {
@@ -5872,7 +5872,7 @@ describe("Sidebar", () => {
       fireEvent.focus(screen.getByRole("tab", { name: tab }));
       return screen.getByRole("tooltip");
     };
-    const emojiSection = (card: HTMLElement) => within(card).getByRole("group", { name: "Filter by emoji" });
+    const emojiSection = (card: HTMLElement) => within(card).getByRole("group", { name: "Emoji: any of" });
     const chipIn = (container: HTMLElement, emoji: string) => within(container)
       .getByRole("button", { name: new RegExp(`^${emoji}:`) });
     const chipFaces = (card: HTMLElement) => within(emojiSection(card)).getAllByRole("button")
@@ -6016,7 +6016,7 @@ describe("Sidebar", () => {
 
     it("adds no emoji section to the card while no Attention thread has an emoji", () => {
       renderFiltered({ threads: [plain] });
-      expect(within(openCard()).queryByRole("group", { name: "Filter by emoji" })).toBeNull();
+      expect(within(openCard()).queryByRole("group", { name: "Emoji: any of" })).toBeNull();
     });
 
     // Each owner read hands the sidebar new page objects, though most change

@@ -1031,14 +1031,49 @@ export const NAVIGATION_ATTENTION_SCOPES = [
   "waiting",
 ] as const satisfies readonly NavigationAttentionScope[];
 
+export const NAVIGATION_GIT_FILTER_KINDS = [
+  "uncommitted",
+  "unpushed",
+] as const;
+
+export type NavigationGitFilterKind = (typeof NAVIGATION_GIT_FILTER_KINDS)[number];
+
+/** Tri-state list for any facet: includes OR; excludes veto. */
+export type NavigationTriList<K extends string = string> = {
+  include?: K[];
+  exclude?: K[];
+};
+
 /**
- * The Directories lens's thread filter: one state kind and an emoji
- * selection, ANDed. Each project lists only its matching threads outside
- * Settled, and a project with none is left out. Window-local view state:
- * never persisted, never federated as a preference.
+ * Window-local machine filter for the All Machines viewer (include-only).
+ * Never sent to an owner: it decides which owners are queried.
+ */
+export type NavigationMachineFilter = {
+  include?: FederationInstanceId[];
+};
+
+/**
+ * Counts of ordinary non-settled threads by Git working-tree state on the
+ * directory index. `unknown` counts threads without `gitWorkingState`.
+ */
+export type NavigationGitStateCounts = {
+  uncommitted: number;
+  unpushed: number;
+  unknown: number;
+};
+
+/**
+ * The Directories lens's thread filter: v2 tri-state `states`, `git` (working
+ * tree), and `reactions` facets ANDed together (within a facet, includes OR
+ * and excludes veto). Legacy `state` is still read (folded into
+ * `states.include`) and written only to v1 owners. Each project lists only its
+ * matching threads outside Settled, and a project with none is left out.
+ * Window-local view state: never persisted, never federated as a preference.
  */
 export type NavigationThreadFilter = {
   state?: NavigationAttentionScope;
+  states?: NavigationTriList<NavigationAttentionScope>;
+  git?: NavigationTriList<NavigationGitFilterKind>;
   reactions?: NavigationReactionFilter;
 };
 
@@ -2887,6 +2922,13 @@ export type NavigationCounts = {
    * on the directory index; absent from older owners.
    */
   threadStates?: Partial<Record<NavigationAttentionScope, number>>;
+  /**
+   * The Directories lens card's working-tree counts across ordinary threads
+   * outside Settled: uncommitted (`dirtyFiles > 0 || untrackedFiles > 0`),
+   * unpushed (`unpushedCommits > 0`), and unknown (no `gitWorkingState`). Set
+   * only on the directory index; absent from older owners.
+   */
+  threadGitStates?: NavigationGitStateCounts;
   /**
    * Distinct providers among the counted threads, sorted. Set only on the
    * directory index and the whole-map Star Map page, which count every

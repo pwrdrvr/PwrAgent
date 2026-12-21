@@ -192,6 +192,7 @@ import { threadActionErrorContext, type ThreadActionErrorContext } from "./threa
 import { projectForgeAutomationRequestTarget } from "../features/forge-automation/forge-automation-view";
 import { fileLabelFromPath } from "./directory-references";
 import {
+  isAllMachinesViewerWindow,
   readRendererFederationLabel,
   readRendererFederationTarget,
 } from "./federation-window";
@@ -3952,6 +3953,9 @@ export function useThreadNavigation(
   const enabled = options.enabled ?? true;
   const rendererFederationTarget = useMemo(readRendererFederationTarget, []);
   const isRendererFederationWindow = Boolean(rendererFederationTarget);
+  // The All Machines viewer is a second local window: its selection and
+  // disclosure are view state and must not overwrite the main window's resume.
+  const isAllMachinesWindow = useMemo(isAllMachinesViewerWindow, []);
   const threadViewVisible = options.threadViewVisible ?? true;
   const [browseMode, setBrowseMode] = useRecoverableState<BrowseMode>("navigation.browseMode", readBridgedBrowseMode);
   // Window-local, like the lens itself, and never persisted: a narrowed
@@ -4026,6 +4030,7 @@ export function useThreadNavigation(
   const [pendingSeenThreadKey, setPendingSeenThreadKey] = useState<string>();
   const [retainedUnreadThread, setRetainedUnreadThread] =
     useState<NavigationThreadSummary>();
+  const [selectedSummarySnapshot, setSelectedSummarySnapshot] = useState<NavigationThreadSummary>();
   const [optimisticThread, setOptimisticThread] = useState<NavigationThreadSummary>();
   // A failed launch still owns its unsent input after another thread starts.
   // The single optimistic selection below is replaced on every materialization.
@@ -6949,7 +6954,7 @@ export function useThreadNavigation(
     setSelectedItemKey(undefined);
   }, [selectedItemKey, selectedDetail.state?.detail, boundedNavigation.resources, initialSelectionEstablishedRef, setSelectedItemKey]);
   useEffect(() => {
-    if (!enabled || isRendererFederationWindow || !desktopApi?.setNavigationResumeState
+    if (!enabled || isRendererFederationWindow || isAllMachinesWindow || !desktopApi?.setNavigationResumeState
       || !initialSelectionEstablishedRef.current || initialFallbackSelectionKey) return;
     if (!isPendingThreadStartSelectionKey(selectedItemKey)) {
       lastResumeSelectionRef.current = selectedItemKey ? navigationIdentityFromThreadKey(selectedItemKey) ?? null : null;
@@ -6968,7 +6973,7 @@ export function useThreadNavigation(
       if (lastSavedResumeRef.current === serialized) lastSavedResumeRef.current = undefined;
       console.warn("Saving navigation state failed.", error);
     });
-  }, [enabled, isRendererFederationWindow, desktopApi, selectedItemKey, initialFallbackSelectionKey,
+  }, [enabled, isRendererFederationWindow, isAllMachinesWindow, desktopApi, selectedItemKey, initialFallbackSelectionKey,
     directoryDisclosure.expandedByKey, directoryDisclosure.unpinnedExpandedByKey, loadedRowsByQuery,
     initialSelectionEstablishedRef]);
 
@@ -7005,14 +7010,32 @@ export function useThreadNavigation(
     });
   }, [selectedThreadKey]);
 
+  // An owner that answers deleted, denied, or unresolved retires the snapshot.
+  const selectedDetailAnswer = selectedDetail.state?.detail;
+  const selectedDetailIdentity = selectedDetailAnswer
+    && navigationThreadSelectionKey(selectedDetailAnswer.ref) === selectedThreadKey
+    ? selectedDetailAnswer.identity
+    : undefined;
+  const selectedSnapshotIdentityLive = selectedDetailIdentity === undefined
+    || selectedDetailIdentity === "present"
+    || selectedDetailIdentity === "archived";
+  // A surface listing rows this hook did not load (the All Machines fan-out)
+  // hands selectThread the whole summary. It answers for the row until the
+  // owner's selected-detail read does, so the thread frame never blanks.
   const selectedRow = useMemo<NavigationThreadSummary | undefined>(
     () =>
       selectedThreadKey
         ? threads.find(
             (thread) => threadSummaryIdentityKey(thread) === selectedThreadKey
+          ) ?? (
+            selectedSummarySnapshot
+            && threadSummaryIdentityKey(selectedSummarySnapshot) === selectedThreadKey
+            && selectedSnapshotIdentityLive
+              ? selectedSummarySnapshot
+              : undefined
           )
         : undefined,
-    [selectedThreadKey, threads]
+    [selectedSnapshotIdentityLive, selectedSummarySnapshot, selectedThreadKey, threads]
   );
 
   useEffect(() => {
@@ -7382,6 +7405,7 @@ export function useThreadNavigation(
     setArchiveThreadError(undefined);
     setSetThreadExecutionModeError(undefined);
     setSetThreadModelSettingsError(undefined);
+    setSelectedSummarySnapshot(thread);
     setSelectedItemKey(threadKey);
     // The operator opened it, so this window is showing it: leaving will read
     // the revision they opened. The retention effect advances that revision

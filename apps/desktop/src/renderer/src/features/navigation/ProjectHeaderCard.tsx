@@ -33,6 +33,11 @@ import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels"
 import type { MoveProjectTarget } from "./MoveProjectDialog";
 import { tildifyPath } from "../../lib/tildify-path";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
+import type { ConsolidatedProjectGroup } from "@pwragent/shared/federation-project-consolidation";
+import {
+  ConsolidatedProjectCheckouts,
+  useAllMachinesViewContext,
+} from "../federation/AllMachinesControls";
 import type { FederationThreadTarget } from "../chrome/federation-thread-targets";
 import { splitPrBranch } from "../pr-status/pr-branch-split";
 import { useProjectForgeLinks } from "./project-forge-links-store";
@@ -265,6 +270,10 @@ export function ProjectHeaderCard(props: {
   onContentResize?: () => void;
 }): ReactElement {
   const { directory, options, onDone } = props;
+  const allMachinesCtx = useAllMachinesViewContext();
+  const consolidatedGroup = "consolidatedGroup" in directory
+    ? (directory.consolidatedGroup as ConsolidatedProjectGroup | undefined)
+    : undefined;
   const [copied, setCopied] = useState(false);
   const copiedTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
@@ -357,6 +366,12 @@ export function ProjectHeaderCard(props: {
         <div className="project-card__caption">
           Not set up on this machine. Start a thread on a machine that has it, or use Add Directory to connect it here.
         </div>
+      ) : null}
+      {allMachinesCtx && consolidatedGroup ? (
+        <ConsolidatedProjectCheckouts
+          members={consolidatedGroup.members}
+          machinesById={allMachinesCtx.machinesById}
+        />
       ) : null}
       {/* Pointer shortcuts, out of the Tab order like the PR card's: the
           keyboard reaches Copy Path and Show in Finder from the project's

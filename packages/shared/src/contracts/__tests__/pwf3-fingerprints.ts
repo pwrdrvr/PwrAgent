@@ -32,6 +32,8 @@ const optionalSuffixes = new Map([
   ["directory", ["desktop/6"]],
   ["command.dispatch/turn.start", ["durableFiles/4", "durableFiles/22"]],
   ["command.receipt/turn.start", ["durableFiles/4"]],
+  ["domain.read/navigation.workspace", ["states/3", "git/4", "threadGitStates/16"]],
+  ["domain.read/search.metadata", ["threadFilter/8"]],
   ["events.subscribe/command", ["durableFiles/4"]],
   ["thread.history", ["desktop/5"]],
 ]);
