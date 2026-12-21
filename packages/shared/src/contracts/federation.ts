@@ -271,6 +271,13 @@ export const FEDERATION_CAPABILITIES = [
    * (`search.metadata`) and applies it before ranking and limiting.
    */
   "thread_search_filter_v1",
+  /**
+   * The peer understands optional `host.build` startup build diagnostics on
+   * PWF3 directory entries (`directoryMetadata.host` key 14). Older peers
+   * reject unknown keys in closed DetCBOR records, so senders omit
+   * `host.build` on PWF3 until the recipient advertises this capability.
+   */
+  "host_build_identity_v1",
 ] as const;
 
 export const FEDERATION_SHUTDOWN_METHOD = "federation/shutdown";
@@ -467,6 +474,130 @@ export type FederationReceiverPermissions = {
   filePullOutsideThreadDirectories?: boolean;
 };
 
+export type FederationBuildKind = "packaged" | "development";
+
+export const MAX_FEDERATION_APP_VERSION_LENGTH = 64;
+export const MAX_FEDERATION_BUILD_COMMIT_SHA_LENGTH = 64;
+export const MAX_FEDERATION_BUILD_BRANCH_LENGTH = 80;
+
+export function sanitizeFederationAppVersion(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = value.replace(/[^\x20-\x7E]/g, "").trim().slice(0, MAX_FEDERATION_APP_VERSION_LENGTH);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+const SAFE_COMMIT_SHA_RE = /^[0-9a-f]{7,64}$/;
+const SAFE_BRANCH_RE = /^[A-Za-z0-9._/-]+$/;
+const SENSITIVE_BRANCH_PREFIXES = [
+  "ghp_",
+  "gho_",
+  "ghs_",
+  "ghu_",
+  "github_pat_",
+  "glpat-",
+  "sk-",
+  "xoxb-",
+  "xoxp-",
+  "akia",
+];
+
+/**
+ * Startup build diagnostics captured once at process start and carried via
+ * `FederationHostInfo`. Never includes local filesystem paths (`appPath`,
+ * `checkoutPath`), private content, or credentials.
+ */
+export type FederationBuildInfo = {
+  kind: FederationBuildKind;
+  /** Startup Git commit SHA (lowercase hex, 7-64 chars) for development builds. */
+  commitSha?: string;
+  /**
+   * Startup Git branch name for development builds, omitted on detached HEAD
+   * or when unavailable/unsafe. Bounded and sanitized for enrolled peers;
+   * deliberately omitted from external OTLP export for branch privacy.
+   */
+  branch?: string;
+  /** True when a development build started on a detached HEAD. */
+  detachedHead?: boolean;
+};
+
+export function sanitizeFederationBuildCommitSha(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (
+    normalized.length < 7
+    || normalized.length > MAX_FEDERATION_BUILD_COMMIT_SHA_LENGTH
+    || !SAFE_COMMIT_SHA_RE.test(normalized)
+  ) {
+    return undefined;
+  }
+  return normalized;
+}
+
+export function sanitizeFederationBuildBranch(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === "HEAD") return undefined;
+  if (
+    trimmed.startsWith("/")
+    || trimmed.startsWith("~")
+    || trimmed.startsWith("-")
+    || trimmed.includes("..")
+    || trimmed.includes("//")
+    || !SAFE_BRANCH_RE.test(trimmed)
+  ) {
+    return undefined;
+  }
+  const lower = trimmed.toLowerCase();
+  if (SENSITIVE_BRANCH_PREFIXES.some((prefix) => lower.includes(prefix))) {
+    return undefined;
+  }
+  const bounded = trimmed
+    .slice(0, MAX_FEDERATION_BUILD_BRANCH_LENGTH)
+    .replace(/[/.]+$/, "");
+  return bounded.length > 0 ? bounded : undefined;
+}
+
+export function sanitizeFederationBuildInfo(
+  value: unknown,
+): FederationBuildInfo | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const candidate = value as Partial<FederationBuildInfo>;
+  if (candidate.kind === "packaged") {
+    return { kind: "packaged" };
+  }
+  if (candidate.kind !== "development") {
+    return undefined;
+  }
+  const commitSha = sanitizeFederationBuildCommitSha(candidate.commitSha);
+  const detachedHead = candidate.detachedHead === true
+    || (typeof candidate.branch === "string" && candidate.branch.trim() === "HEAD");
+  const branch = detachedHead
+    ? undefined
+    : sanitizeFederationBuildBranch(candidate.branch);
+  return {
+    kind: "development",
+    ...(commitSha ? { commitSha } : {}),
+    ...(detachedHead ? { detachedHead: true } : branch ? { branch } : {}),
+  };
+}
+
+export function sanitizeFederationHostInfo(
+  host: FederationHostInfo | undefined,
+): FederationHostInfo | undefined {
+  if (!host || typeof host !== "object") return undefined;
+  const appVersion = sanitizeFederationAppVersion(host.appVersion);
+  const build = sanitizeFederationBuildInfo(host.build);
+  if (host.appVersion === appVersion && host.build === undefined && build === undefined) {
+    return host;
+  }
+  const { appVersion: _rawVersion, build: _rawBuild, ...rest } = host;
+  return {
+    ...rest,
+    ...(appVersion !== undefined ? { appVersion } : {}),
+    ...(build ? { build } : {}),
+  };
+}
+
 export type FederationHostInfo = {
   /** Startup probe through Codex's native workspace-write sandbox. Older
    * peers omit this; a failed probe leaves the Outpost reachable for reads. */
@@ -492,6 +623,8 @@ export type FederationHostInfo = {
   };
   /** PwrAgent version running on this instance (e.g. "1.6.20"). Absent on older peers. */
   appVersion?: string;
+  /** Startup build diagnostics (packaged/development, commit SHA, branch). Absent on older peers. */
+  build?: FederationBuildInfo;
   platform?: string;
   osVersion?: string;
   hostname?: string;
@@ -577,6 +710,7 @@ export type FederationTransferStats = {
 export type FederationPeerRole = "full" | "contained";
 
 export const PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY = "peer_directory_split_horizon_v1" satisfies FederationCapability;
+export const HOST_BUILD_IDENTITY_CAPABILITY = "host_build_identity_v1" satisfies FederationCapability;
 
 export const OUTPOST_HOST_POLICY_CAPABILITY = "outpost_host_policy_v1" satisfies FederationCapability;
 export const OUTPOST_HOST_POLICY_METHOD = "federation.outpostHostPolicy.read.v1";

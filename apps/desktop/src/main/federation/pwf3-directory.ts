@@ -1,6 +1,11 @@
 import type { DirectoryRow } from "@pwragent/owner-core/owner-directory";
 import { isCelestialIconId } from "@pwragent/shared/contracts/celestial";
-import { isFederationCapability, type FederationPeerSummary } from "@pwragent/shared/contracts/federation";
+import {
+  isFederationCapability,
+  sanitizeFederationBuildInfo,
+  sanitizeFederationHostInfo,
+  type FederationPeerSummary,
+} from "@pwragent/shared/contracts/federation";
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
 
 function defined<T extends object>(value: T) {
@@ -8,15 +13,24 @@ function defined<T extends object>(value: T) {
   return value;
 }
 
-const entries = new WeakMap<DirectoryRow, PeerDirectoryEntry>();
+const entriesWithBuild = new WeakMap<DirectoryRow, PeerDirectoryEntry>();
+const entriesWithoutBuild = new WeakMap<DirectoryRow, PeerDirectoryEntry>();
 
-export function nativeEntry(row: DirectoryRow): PeerDirectoryEntry {
-  const cached = entries.get(row);
+export function nativeEntry(
+  row: DirectoryRow,
+  options?: { includeHostBuild?: boolean },
+): PeerDirectoryEntry {
+  const includeHostBuild = options?.includeHostBuild === true;
+  const cache = includeHostBuild ? entriesWithBuild : entriesWithoutBuild;
+  const cached = cache.get(row);
   if (cached) return cached;
   const { peer, features, profiles } = row;
   const { role, status, capabilities, permissionRole, protocolVersion, navigationQueryProtocol, resourceCheckoutProtocol,
     endpoint, profileName, celestialIcon, notes, receiverPermissions, host, lastConnectedAt, lastActivityAt,
     revokedAt, unavailableReason } = peer;
+  const sanitizedBuild = includeHostBuild
+    ? sanitizeFederationBuildInfo(host?.build)
+    : undefined;
   const entry = {
     peerId: peer.id, displayName: peer.label, domainProfiles: profiles, coreFeatures: features,
     statusFlags: status === "connected" ? 1 : 0,
@@ -26,12 +40,14 @@ export function nativeEntry(row: DirectoryRow): PeerDirectoryEntry {
       endpoint, profileName, celestialIcon, notes, receiverPermissions: receiverPermissions && defined({ ...receiverPermissions }), lastConnectedAt, lastActivityAt,
       revokedAt, unavailableReason,
       host: host && defined({
-        ...host, codexSandbox: host.codexSandbox && defined({ ...host.codexSandbox }),
+        ...host,
+        build: sanitizedBuild && defined({ ...sanitizedBuild }),
+        codexSandbox: host.codexSandbox && defined({ ...host.codexSandbox }),
         outpost: host.outpost && defined({ ...host.outpost, retainUntil: host.outpost.retainUntil ?? undefined }),
       }),
     }),
   };
-  entries.set(row, entry);
+  cache.set(row, entry);
   return entry;
 }
 
@@ -43,6 +59,9 @@ export function directorySummary(row: PeerDirectoryEntry): FederationPeerSummary
     ...fields, id: row.peerId, label: row.displayName,
     capabilities: meta.capabilities.filter(isFederationCapability),
     celestialIcon: isCelestialIconId(celestialIcon) ? celestialIcon : undefined,
-    host: host && { ...host, outpost: host.outpost && { ...host.outpost, retainUntil: host.outpost.retainUntil ?? null } },
+    host: host && sanitizeFederationHostInfo({
+      ...host,
+      outpost: host.outpost && { ...host.outpost, retainUntil: host.outpost.retainUntil ?? null },
+    }),
   };
 }

@@ -81,11 +81,13 @@ import {
 } from "@pwragent/shared/provider-automation-policy";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import {
+  HOST_BUILD_IDENTITY_CAPABILITY,
   OUTPOST_HOST_POLICY_CAPABILITY,
   OUTPOST_HOST_POLICY_METHOD,
   OUTPOST_SELF_UPDATE_CAPABILITY,
   OUTPOST_SELF_UPDATE_METHOD,
   PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY,
+  sanitizeFederationHostInfo,
   type FederationPeerRole,
   type ReadOutpostHostPolicyResponse,
   type TriggerOutpostUpdateRequest,
@@ -2256,6 +2258,15 @@ export class DesktopFederationRuntime {
     countLegacyConnections: () =>
       (this.server?.activeConnectionCount() ?? 0)
       + (this.client && !this.pwf3Session ? 1 : 0),
+    readPeerIdentity: (peerId) => {
+      const advertised = this.remotePeerDirectory.get(peerId);
+      const stored = this.safeGetStoredPeer(peerId);
+      const host = (advertised && this.remotePeerSources.get(peerId) === peerId
+        ? advertised.host
+        : undefined) ?? stored?.host ?? advertised?.host;
+      if (!host?.appVersion && !host?.build) return undefined;
+      return { appVersion: host.appVersion, build: host.build };
+    },
     isStopping: () => this.stopping,
   });
   private gatewayListenerError?: string;
@@ -3187,6 +3198,7 @@ export class DesktopFederationRuntime {
     return this.pwf3Observability.snapshotTelemetry({
       health,
       localAppVersion: this.localHostInfo?.appVersion,
+      localBuild: this.localHostInfo?.build,
       peerId: args?.peerId,
       topTalkersLimit: args?.topTalkersLimit,
       includeCounters: args?.includeCounters,
@@ -3202,6 +3214,7 @@ export class DesktopFederationRuntime {
     return this.pwf3Observability.configureOtlp(args, {
       instanceId: this.ensureLocalInstanceId(),
       appVersion: this.localHostInfo?.appVersion,
+      build: this.localHostInfo?.build,
     });
   }
 
@@ -3226,6 +3239,7 @@ export class DesktopFederationRuntime {
       {
         ...(instanceId ? { instanceId } : {}),
         appVersion: this.localHostInfo?.appVersion,
+        build: this.localHostInfo?.build,
       },
     );
     return result.ok ? result.data : undefined;
@@ -5929,7 +5943,10 @@ export class DesktopFederationRuntime {
       const mode = config.mode;
       // Host telemetry belongs to this process even when another instance
       // holds the Federation lease or Federation networking is disabled.
-      this.pwf3Observability.start({ appVersion: this.localHostInfo?.appVersion });
+      this.pwf3Observability.start({
+        appVersion: this.localHostInfo?.appVersion,
+        build: this.localHostInfo?.build,
+      });
       // The profile-scoped lease decides which app instance may run federation
       // for this profile: instances sharing a profile present the same
       // federation instance identity, so without the lease two of them evict
@@ -6564,6 +6581,7 @@ export class DesktopFederationRuntime {
               const gateway = this.configuredGatewayInstanceId();
               return this.directory.snapshot(peer => peer.id === localInstanceId || this.visibleTo(peer, principal, gateway));
             },
+            supportsHostBuild: peer => this.peerSupportsHostBuild(peer),
             installDirectory: (peer, rows, removes) => this.installNativeDirectory(peer, rows, removes),
             todos: async thread => (await localThreadTodoOperations.listTodos({
               backend: thread.source, threadId: thread.id, status: "all",
@@ -7040,6 +7058,13 @@ export class DesktopFederationRuntime {
           return;
         }
         this.client = undefined;
+        if (!this.pwf3Session) {
+          this.pwf3Observability.recordLegacySessionDisconnected({
+            peerId: gatewayInstanceId,
+            direction: "outgoing",
+            replaced: info?.code === FEDERATION_CLOSE_REPLACED_CODE,
+          });
+        }
         // 4001 is the gateway's "another connection authenticated with
         // your instance id" eviction — the signature of a cloned profile
         // state.db. Say so instead of the generic transport message, or
@@ -7282,6 +7307,13 @@ export class DesktopFederationRuntime {
       isPwf3: Boolean(preferred),
       migrated: Boolean(trial),
     });
+    if (!preferred) {
+      this.pwf3Observability.recordLegacySessionConnected({
+        peerId: gatewayInstanceId,
+        direction: "outgoing",
+        replaced: replacingGateway,
+      });
+    }
     this.publishPeerStatus(gatewayInstanceId, "connected");
     // Dual mode: advertise already-connected downstream peers to the newly
     // connected upstream gateway without waiting for a downstream reconnect.
@@ -7716,6 +7748,13 @@ export class DesktopFederationRuntime {
     // A transport blip that healed inside the reap grace keeps the peer's
     // remote PTY sessions alive.
     this.ptyService?.notifyPeerConnected(connection.peerId);
+    if (connection.wireVersion !== 3) {
+      this.pwf3Observability.recordLegacySessionConnected({
+        peerId: connection.peerId,
+        direction: "incoming",
+        replaced: replacingPeer,
+      });
+    }
     this.publishPeerStatus(connection.peerId, "connected");
     if (replacingPeer && connection.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY)) this.publishHealthChanged();
     this.replayRelayedEventSubscriptions(connection.peerId);
@@ -7746,6 +7785,12 @@ export class DesktopFederationRuntime {
     const activeConnection = this.router?.getConnection(connection.peerId);
     if (activeConnection?.sendEnvelope !== connection.sendEnvelope) {
       return;
+    }
+    if (connection.wireVersion !== 3) {
+      this.pwf3Observability.recordLegacySessionDisconnected({
+        peerId: connection.peerId,
+        direction: "incoming",
+      });
     }
     const provisioned = connection.capabilities.includes(OUTPOST_SYNC_CAPABILITY) && this.canProvisionOutpost(connection.peerId);
     this.recordRecentPeerDisconnect(connection.peerId, {
@@ -8753,15 +8798,34 @@ export class DesktopFederationRuntime {
     for (const id of stale) this.routeRevisions.delete(id);
   }
 
+  private peerSupportsHostBuild(
+    peerId: FederationInstanceId,
+    storedPeer?: FederationPeerSummary,
+  ): boolean {
+    const advertised = this.remotePeerDirectory.get(peerId);
+    const liveSelfCaps = advertised && this.remotePeerSources.get(peerId) === peerId
+      ? advertised.capabilities
+      : undefined;
+    const connection = this.router?.getConnection(peerId);
+    const capabilities = liveSelfCaps
+      ?? connection?.capabilities
+      ?? storedPeer?.capabilities;
+    return Boolean(capabilities?.includes(HOST_BUILD_IDENTITY_CAPABILITY));
+  }
+
   private *directorySubscribers(): IterableIterator<DirectorySink> {
     if (!this.canOriginateNotification(FEDERATION_PEER_DIRECTORY_PAGE_METHOD)) return;
     const local = this.ensureLocalInstanceId();
-    const encoded = new Map<string, Uint8Array>();
+    const encodedWithBuild = new Map<string, Uint8Array>();
+    const encodedWithoutBuild = new Map<string, Uint8Array>();
     const gateway = this.configuredGatewayInstanceId();
     for (const connection of this.router?.listConnections() ?? []) {
       const principal = connection.peerId;
       if (this.isPeerLocallyRevoked(principal)) continue;
       const port = connection.wireVersion === 3 ? this.application?.directoryPort(principal) : undefined;
+      const encoded = port && this.peerSupportsHostBuild(principal)
+        ? encodedWithBuild
+        : encodedWithoutBuild;
       yield FederationCoordinator.directory({
         principal, binding: connection,
         visible: row => row.peer.id === local || this.visibleTo(row.peer, principal, gateway),
@@ -8904,8 +8968,13 @@ export class DesktopFederationRuntime {
         if (!sourceHasSplitHorizon && this.router?.getConnection(peer.id)) continue;
         if (!sourceHasSplitHorizon && this.isLegacyEchoedPeer(peer, source, now, storedById)) continue;
       }
-      const { routeRevision, ...summary } = peer;
-      const entry = { ...summary, canRevoke: false };
+      const { routeRevision, host: rawHost, ...summary } = peer;
+      const sanitizedHost = sanitizeFederationHostInfo(rawHost);
+      const entry = {
+        ...summary,
+        ...(sanitizedHost !== undefined ? { host: sanitizedHost } : {}),
+        canRevoke: false,
+      };
       const revision = native ? native[index].desktop?.routeRevision : sourceConnection?.peerDirectoryDelta && routeRevision;
       if (typeof revision === "string" && revision.length <= 64) this.advertisedRevision.set(entry, revision);
       if (native) this.advertisedSupport.set(entry, native[index]);
@@ -8940,6 +9009,7 @@ export class DesktopFederationRuntime {
     }
     const previousPeers = subset(this.remotePeerDirectory);
     const previousRoutes = subset(this.remotePeerRoutes);
+    const previousSources = subset(this.remotePeerSources);
     const nextPeers = new Map<FederationInstanceId, FederationPeerSummary>();
     const nextRoutes = new Map<FederationInstanceId, FederationInstanceId>();
     const nextSources = new Map<FederationInstanceId, FederationInstanceId>();
@@ -9012,6 +9082,7 @@ export class DesktopFederationRuntime {
     let policyReadInvalidated = false;
     let directoryChanged = previousPeers.size !== nextPeers.size;
     let nativeGrantsChanged = directoryChanged;
+    let hostBuildCapabilitiesChanged = false;
 
     this.connectedDefaultLabels = undefined;
     for (const id of previousPeers.keys()) {
@@ -9066,12 +9137,47 @@ export class DesktopFederationRuntime {
       ) {
         directoryChanged = true;
       }
+      const directConnection = this.router?.getConnection(peerId);
+      const nextSource = nextSources.get(peerId);
+      const checkHostBuildUpgrade =
+        directConnection?.wireVersion === 3 && nextSource === peerId;
+      const previouslySupportedHostBuild = checkHostBuildUpgrade
+        ? Boolean(
+            ((previous && previousSources.get(peerId) === peerId
+              ? previous.capabilities
+              : undefined)
+              ?? directConnection.capabilities
+              ?? storedById?.get(peerId)?.capabilities)?.includes(HOST_BUILD_IDENTITY_CAPABILITY),
+          )
+        : false;
       this.remotePeerDirectory.set(peerId, peer);
       if (nextRoute) this.remotePeerRoutes.set(peerId, nextRoute);
-      const nextSource = nextSources.get(peerId);
       if (nextSource) this.remotePeerSources.set(peerId, nextSource);
 
-      const direct = Boolean(this.router?.getConnection(peerId));
+      if (
+        checkHostBuildUpgrade
+        && !previouslySupportedHostBuild
+        && this.peerSupportsHostBuild(peerId, storedById?.get(peerId))
+      ) {
+        this.directory.forget(peerId);
+        directoryChanged = true;
+        hostBuildCapabilitiesChanged = true;
+      }
+
+      const direct = Boolean(directConnection);
+      if (peer.status === "connected") {
+        const protocol = directConnection
+          ? directConnection.wireVersion === 3 ? "pwf3" : "legacy"
+          : "relayed";
+        this.pwf3Observability.recordPeerIdentity({
+          peerId,
+          protocol,
+          appVersion: peer.host?.appVersion,
+          build: peer.host?.build,
+        });
+      } else if (!direct) {
+        this.pwf3Observability.clearPeerIdentity(peerId);
+      }
       if (peer.status === "connected") {
         if (!direct && previous?.status !== "connected") {
           this.ptyService?.notifyPeerConnected(peerId);
@@ -9168,8 +9274,16 @@ export class DesktopFederationRuntime {
     }
     // Propagate updated directory views to other directly connected peers
     // using the winning source for split horizon, including withdrawals.
-    if ((directoryChanged || nativeGrantsChanged || changedIds?.size) && this.server && options.changedSourcePeerId) {
-      this.broadcastPeerDirectory(changedIds);
+    // Client-only PWF3 instances also re-broadcast their own row when the
+    // gateway newly advertises host_build_identity_v1.
+    if (
+      options.changedSourcePeerId
+      && (
+        ((directoryChanged || nativeGrantsChanged || changedIds?.size) && this.server)
+        || (hostBuildCapabilitiesChanged && this.application)
+      )
+    ) {
+      this.broadcastPeerDirectory(hostBuildCapabilitiesChanged ? undefined : changedIds);
     }
   }
 

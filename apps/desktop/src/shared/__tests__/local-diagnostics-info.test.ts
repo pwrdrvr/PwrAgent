@@ -435,4 +435,145 @@ describe("local diagnostics info", () => {
       "Codex profile path: Unavailable",
     ].join("\n"));
   });
+
+  it("includes remote owner and remote viewer build identity without exposing remote paths", () => {
+    const output = buildLocalThreadDiagnosticsInfo(
+      {
+        backend: "codex",
+        threadId: "thread-remote",
+        federationWindowTarget: { scope: "remote", instanceId: "viewer-host" },
+        federation: {
+          ref: {
+            backend: "codex",
+            target: { scope: "remote", instanceId: "owner-host" },
+            threadId: "thread-remote",
+          },
+          instanceLabel: "Owner Mac",
+          peerStatus: "connected",
+        },
+        federationHealth: {
+          enabled: true,
+          role: "dual",
+          status: "listening",
+          peers: [
+            {
+              id: "viewer-host",
+              label: "Viewer Host",
+              role: "gateway",
+              status: "connected",
+              capabilities: [],
+              host: {
+                appVersion: "1.6.33",
+                build: { kind: "packaged" },
+              },
+            },
+            {
+              id: "owner-host",
+              label: "Owner Mac",
+              role: "client",
+              status: "connected",
+              capabilities: [],
+              host: {
+                appVersion: "1.6.33",
+                hostname: "owner-mac.local",
+                build: {
+                  kind: "development",
+                  commitSha: "b565dfdc1234567890abcdef1234567890abcdef",
+                  branch: "feat/build-diagnostics",
+                },
+              },
+            },
+          ],
+        },
+      },
+      metadata,
+    );
+
+    expect(output).toContain("Remote viewer target PwrAgent version: 1.6.33");
+    expect(output).toContain("Remote viewer target PwrAgent build: Packaged");
+    expect(output).not.toContain("Remote viewer target PwrAgent development");
+    expect(output).toContain("Thread owner PwrAgent version: 1.6.33");
+    expect(output).toContain("Thread owner PwrAgent build: Development");
+    expect(output).toContain("Thread owner PwrAgent development branch (startup): feat/build-diagnostics");
+    expect(output).toContain(
+      "Thread owner PwrAgent development commit SHA (startup): b565dfdc1234567890abcdef1234567890abcdef",
+    );
+    expect(output).not.toContain("Thread owner PwrAgent development app path");
+    expect(output).not.toContain("Thread owner PwrAgent development checkout path");
+  });
+
+  it("handles detached HEAD and older peers missing build metadata in remote thread diagnostics", () => {
+    const detachedOutput = buildLocalThreadDiagnosticsInfo(
+      {
+        backend: "codex",
+        threadId: "thread-detached",
+        federation: {
+          ref: {
+            backend: "codex",
+            target: { scope: "remote", instanceId: "detached-owner" },
+            threadId: "thread-detached",
+          },
+          instanceLabel: "Detached Owner",
+        },
+        federationHealth: {
+          enabled: true,
+          role: "client",
+          status: "connected",
+          peers: [
+            {
+              id: "detached-owner",
+              label: "Detached Owner",
+              role: "gateway",
+              status: "connected",
+              capabilities: [],
+              host: {
+                appVersion: "1.6.33",
+                build: {
+                  kind: "development",
+                  commitSha: "abcdef1234567",
+                  detachedHead: true,
+                },
+              },
+            },
+          ],
+        },
+      },
+      metadata,
+    );
+    expect(detachedOutput).toContain("Thread owner PwrAgent development branch (startup): Detached HEAD");
+    expect(detachedOutput).toContain("Thread owner PwrAgent development commit SHA (startup): abcdef1234567");
+
+    const olderPeerOutput = buildLocalThreadDiagnosticsInfo(
+      {
+        backend: "codex",
+        threadId: "thread-old",
+        federation: {
+          ref: {
+            backend: "codex",
+            target: { scope: "remote", instanceId: "old-owner" },
+            threadId: "thread-old",
+          },
+          instanceLabel: "Old Owner",
+        },
+        federationHealth: {
+          enabled: true,
+          role: "client",
+          status: "connected",
+          peers: [
+            {
+              id: "old-owner",
+              label: "Old Owner",
+              role: "gateway",
+              status: "connected",
+              capabilities: [],
+              host: { appVersion: "1.6.20" },
+            },
+          ],
+        },
+      },
+      metadata,
+    );
+    expect(olderPeerOutput).toContain("Thread owner PwrAgent version: 1.6.20");
+    expect(olderPeerOutput).not.toContain("Thread owner PwrAgent build:");
+  });
 });

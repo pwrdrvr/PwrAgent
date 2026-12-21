@@ -5,7 +5,12 @@ import {
   Pwf3Lane,
   WireErrorCode,
 } from "@pwragent/shared/contracts/pwf3";
-import type { FederationHealthStatus } from "@pwragent/shared/contracts/federation";
+import {
+  sanitizeFederationAppVersion,
+  sanitizeFederationBuildInfo,
+  type FederationBuildInfo,
+  type FederationHealthStatus,
+} from "@pwragent/shared/contracts/federation";
 import type { FederationSessionAuditKind } from "@pwragent/shared/contracts/federation-storage";
 import type {
   ConfigureFederationObservabilityResult,
@@ -80,6 +85,49 @@ function sanitizeIdentifier(value: string | undefined, maxLen = 128): string {
   return cleaned.length > 0 ? cleaned.slice(0, maxLen) : "unknown";
 }
 
+function sanitizeVersion(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const cleaned = value.replace(/[^\x20-\x7E]/g, "").trim().slice(0, 64);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+/**
+ * Content-free peer build attributes for OTLP connection lifecycle events.
+ * Deliberately omits branch names and paths for privacy.
+ */
+function otlpPeerBuildAttributes(remote?: {
+  appVersion?: string;
+  build?: FederationBuildInfo;
+}): Record<string, string | boolean | undefined> {
+  const version = sanitizeVersion(remote?.appVersion);
+  const build = sanitizeFederationBuildInfo(remote?.build);
+  return {
+    ...(version ? { "peer.version": version } : {}),
+    ...(build ? { "peer.build.kind": build.kind } : {}),
+    ...(build?.kind === "development" && build.commitSha
+      ? { "peer.build.commit": build.commitSha }
+      : {}),
+    ...(build?.kind === "development" && build.detachedHead
+      ? { "peer.build.detached_head": true }
+      : {}),
+  };
+}
+
+function peerIdentitySignature(remote?: {
+  appVersion?: string;
+  build?: FederationBuildInfo;
+}): string {
+  const version = sanitizeVersion(remote?.appVersion) ?? "";
+  const build = sanitizeFederationBuildInfo(remote?.build);
+  if (!version && !build) return "";
+  return [
+    version,
+    build?.kind ?? "",
+    build?.kind === "development" ? build.commitSha ?? "" : "",
+    build?.kind === "development" && build.detachedHead ? "1" : "",
+  ].join("|");
+}
+
 const NOOP_FRAME_OBSERVER: FrameObserver = {
   selected: () => {},
   sent: () => {},
@@ -115,6 +163,7 @@ export interface Pwf3ObservabilityHooks {
     detail?: string;
   }) => void;
   countLegacyConnections?: () => number;
+  readPeerIdentity?: (peerId: string) => { appVersion?: string; build?: FederationBuildInfo } | undefined;
   isStopping?: () => boolean;
   now?: () => number;
   otlpExporter?: Pwf3OtlpExporter;
@@ -149,6 +198,7 @@ export class Pwf3ObservabilityHub {
   }
 
   private readonly compressionByPeer = new Map<string, PeerCompressionCounters>();
+  private readonly lastLoggedPeerIdentity = new Map<string, string>();
   private subResetsSent = 0;
   private subResetsReceived = 0;
   private readonly subResetsByReason = new Map<string, number>();
@@ -171,7 +221,7 @@ export class Pwf3ObservabilityHub {
   private readonly warnedInvalid = new Set<string>();
   /** Between stop() and the next start(): keep the choice, run no timers. */
   private suspended = false;
-  private lastIdentity?: { instanceId?: string; appVersion?: string };
+  private lastIdentity?: { instanceId?: string; appVersion?: string; build?: FederationBuildInfo };
 
   constructor(private readonly hooks: Pwf3ObservabilityHooks = {}) {
     this.sessions = hooks.sessions ?? new Pwf3LiveSessions();
@@ -186,7 +236,7 @@ export class Pwf3ObservabilityHub {
     }
   }
 
-  start(identity?: { instanceId?: string; appVersion?: string }): void {
+  start(identity?: { instanceId?: string; appVersion?: string; build?: FederationBuildInfo }): void {
     if (identity) {
       this.lastIdentity = { ...this.lastIdentity, ...identity };
     }
@@ -304,11 +354,15 @@ export class Pwf3ObservabilityHub {
             intervalMs: desired.intervalMs,
             instanceId: this.lastIdentity?.instanceId,
             appVersion: this.lastIdentity?.appVersion,
+            build: this.lastIdentity?.build,
             now: this.now,
             fetchImpl: this.hooks.otlpFetch,
           });
       this.otlpKey = key;
       replaced = true;
+      // A newly created or replaced exporter has never seen prior peer identity
+      // events; clear deduplication state so active peers are reported to it.
+      this.lastLoggedPeerIdentity.clear();
       if (!desired) log.info("federation OTLP exporter disabled");
     } else if (this.otlp && this.lastIdentity) {
       this.otlp.setResourceIdentity(this.lastIdentity);
@@ -341,7 +395,7 @@ export class Pwf3ObservabilityHub {
 
   async configureOtlp(
     args: ConfigureFederationObservabilityToolArgs,
-    identity?: { instanceId?: string; appVersion?: string },
+    identity?: { instanceId?: string; appVersion?: string; build?: FederationBuildInfo },
   ): Promise<
     | { ok: true; data: ConfigureFederationObservabilityResult }
     | { ok: false; message: string }
@@ -483,21 +537,33 @@ export class Pwf3ObservabilityHub {
       });
     }
 
-    this.otlp?.recordLogEvent({
-      severity: "INFO",
-      body: direction === "incoming"
-        ? "federation.pwf3.session.accepted"
-        : options?.migrated
-          ? "federation.pwf3.session.migrated"
-          : "federation.pwf3.session.connected",
-      attributes: {
-        protocol: "pwf3",
-        direction,
-        zstd: zstdEnabled,
-        features: features.join(","),
-        replaced,
-      },
-    });
+    const remoteIdentity = this.hooks.readPeerIdentity?.(peerId);
+    if (this.otlp) {
+      const remoteSignature = peerIdentitySignature(remoteIdentity);
+      if (remoteSignature) {
+        this.rememberLoggedPeerIdentity(peerId, remoteSignature);
+      } else {
+        this.lastLoggedPeerIdentity.delete(peerId);
+      }
+
+      this.otlp.recordLogEvent({
+        severity: "INFO",
+        body: direction === "incoming"
+          ? "federation.pwf3.session.accepted"
+          : options?.migrated
+            ? "federation.pwf3.session.migrated"
+            : "federation.pwf3.session.connected",
+        attributes: {
+          ...(this.otlp.peerAlias ? { peer: this.otlp.peerAlias(peerId) } : {}),
+          protocol: "pwf3",
+          direction,
+          zstd: zstdEnabled,
+          features: features.join(","),
+          replaced,
+          ...otlpPeerBuildAttributes(remoteIdentity),
+        },
+      });
+    }
 
     session.signal.addEventListener("abort", () => {
       const disconnectedAt = this.now();
@@ -529,10 +595,15 @@ export class Pwf3ObservabilityHub {
         });
       }
 
+      if (!tracked.replaced) {
+        this.lastLoggedPeerIdentity.delete(peerId);
+      }
+
       this.otlp?.recordLogEvent({
         severity: "INFO",
         body: "federation.pwf3.session.disconnected",
         attributes: {
+          ...(this.otlp.peerAlias ? { peer: this.otlp.peerAlias(peerId) } : {}),
           protocol: "pwf3",
           direction,
           "uptime.ms": uptimeMs,
@@ -553,6 +624,105 @@ export class Pwf3ObservabilityHub {
     };
   }
 
+  recordLegacySessionConnected(params: {
+    peerId: string;
+    direction: "incoming" | "outgoing";
+    replaced?: boolean;
+    appVersion?: string;
+    build?: FederationBuildInfo;
+  }): void {
+    if (!this.otlp) return;
+    const peerId = sanitizeIdentifier(params.peerId);
+    const remoteIdentity = params.appVersion !== undefined || params.build !== undefined
+      ? { appVersion: params.appVersion, build: params.build }
+      : this.hooks.readPeerIdentity?.(peerId);
+    const signature = peerIdentitySignature(remoteIdentity);
+    if (signature) {
+      this.rememberLoggedPeerIdentity(peerId, signature);
+    } else {
+      this.lastLoggedPeerIdentity.delete(peerId);
+    }
+    this.otlp.recordLogEvent({
+      severity: "INFO",
+      body: params.direction === "incoming"
+        ? "federation.legacy.session.accepted"
+        : "federation.legacy.session.connected",
+      attributes: {
+        ...(this.otlp.peerAlias ? { peer: this.otlp.peerAlias(peerId) } : {}),
+        protocol: "legacy",
+        direction: params.direction,
+        replaced: Boolean(params.replaced),
+        ...otlpPeerBuildAttributes(remoteIdentity),
+      },
+    });
+  }
+
+  recordLegacySessionDisconnected(params: {
+    peerId: string;
+    direction: "incoming" | "outgoing";
+    replaced?: boolean;
+  }): void {
+    const peerId = sanitizeIdentifier(params.peerId);
+    if (!params.replaced) {
+      this.lastLoggedPeerIdentity.delete(peerId);
+    }
+    this.otlp?.recordLogEvent({
+      severity: "INFO",
+      body: "federation.legacy.session.disconnected",
+      attributes: {
+        ...(this.otlp.peerAlias ? { peer: this.otlp.peerAlias(peerId) } : {}),
+        protocol: "legacy",
+        direction: params.direction,
+        replaced: Boolean(params.replaced),
+      },
+    });
+  }
+
+  /**
+   * Record a remote peer's build identity when learned or updated via directory
+   * updates (such as PWF3 `PEER_DIR_DELTA`, relays, or peer replacements).
+   * Deduplicates unchanged identities so routine refreshes emit no log noise.
+   */
+  recordPeerIdentity(params: {
+    peerId: string;
+    protocol: "pwf3" | "legacy" | "relayed";
+    appVersion?: string;
+    build?: FederationBuildInfo;
+  }): void {
+    if (!this.otlp) return;
+    const peerId = sanitizeIdentifier(params.peerId);
+    const signature = peerIdentitySignature(params);
+    if (!signature) {
+      this.lastLoggedPeerIdentity.delete(peerId);
+      return;
+    }
+    if (this.lastLoggedPeerIdentity.get(peerId) === signature) {
+      return;
+    }
+    this.rememberLoggedPeerIdentity(peerId, signature);
+    this.otlp.recordLogEvent({
+      severity: "INFO",
+      body: "federation.peer.identity",
+      attributes: {
+        ...(this.otlp.peerAlias ? { peer: this.otlp.peerAlias(peerId) } : {}),
+        protocol: params.protocol,
+        ...otlpPeerBuildAttributes(params),
+      },
+    });
+  }
+
+  clearPeerIdentity(peerId: string): void {
+    this.lastLoggedPeerIdentity.delete(sanitizeIdentifier(peerId));
+  }
+
+  private rememberLoggedPeerIdentity(peerId: string, signature: string): void {
+    if (!this.lastLoggedPeerIdentity.has(peerId) && this.lastLoggedPeerIdentity.size >= MAX_TRACKED_PEERS) {
+      const oldest = this.lastLoggedPeerIdentity.keys().next().value;
+      if (oldest !== undefined) this.lastLoggedPeerIdentity.delete(oldest);
+    }
+    this.lastLoggedPeerIdentity.set(peerId, signature);
+  }
+
   recordMigrationNegotiated(params: { peerId: string; sessionId: string }): void {
     const peerId = sanitizeIdentifier(params.peerId);
     log.info("federation pwf3 migration negotiated", {
@@ -564,6 +734,7 @@ export class Pwf3ObservabilityHub {
       severity: "INFO",
       body: "federation.pwf3.migration.negotiated",
       attributes: {
+        ...(this.otlp.peerAlias ? { peer: this.otlp.peerAlias(peerId) } : {}),
         protocol: "pwf3",
       },
     });
@@ -653,6 +824,7 @@ export class Pwf3ObservabilityHub {
   snapshotTelemetry(params: {
     health: FederationHealthStatus;
     localAppVersion?: string;
+    localBuild?: FederationBuildInfo;
     peerId?: string;
     topTalkersLimit?: number;
     includeCounters?: boolean;
@@ -684,6 +856,8 @@ export class Pwf3ObservabilityHub {
       const protocol: FederationTelemetryPeerSummary["protocol"] = peer.status !== "connected"
         ? "disconnected"
         : direct ?? (pwf3 ? "pwf3" : activeConn ? "legacy" : "relayed");
+      const peerAppVersion = sanitizeFederationAppVersion(peer.host?.appVersion);
+      const peerBuild = sanitizeFederationBuildInfo(peer.host?.build);
       allPeers.push({
         peerId: peer.id,
         label: peer.label,
@@ -693,7 +867,8 @@ export class Pwf3ObservabilityHub {
         ...(protocol !== "disconnected" && (pwf3?.direction || activeConn?.direction)
           ? { direction: pwf3?.direction ?? activeConn?.direction }
           : {}),
-        ...(peer.host?.appVersion ? { appVersion: peer.host.appVersion } : {}),
+        ...(peerAppVersion ? { appVersion: peerAppVersion } : {}),
+        ...(peerBuild ? { build: peerBuild } : {}),
         ...(pwf3
           ? {
               connectedAt: pwf3.connectedAt,
@@ -739,12 +914,15 @@ export class Pwf3ObservabilityHub {
       capturedAt,
     );
 
+    const localAppVersion = sanitizeFederationAppVersion(params.localAppVersion);
+    const localBuild = sanitizeFederationBuildInfo(params.localBuild);
     return {
       capturedAt,
       byteAccounting: FEDERATION_BYTE_ACCOUNTING,
       federationEnabled: params.health.enabled,
       ...(params.health.instanceId ? { localInstanceId: params.health.instanceId } : {}),
-      ...(params.localAppVersion ? { localAppVersion: params.localAppVersion } : {}),
+      ...(localAppVersion ? { localAppVersion } : {}),
+      ...(localBuild ? { localBuild } : {}),
       otlpExporter: this.otlp
         ? { ...this.otlp.status(), source: this.otlpSource }
         : { enabled: false, source: "disabled" },

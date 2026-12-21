@@ -238,6 +238,12 @@ export const directoryMetadata = row({
       retainUntil: opt(u53), threadStorage: lit("owner"), installKind: opt(one("docker", "npm", "unknown")),
       selfUpdateSupported: opt(bool),
     })),
+    build: opt(row({
+      kind: one("packaged", "development"),
+      commitSha: opt(text(64, 1)),
+      branch: opt(text(128, 1)),
+      detachedHead: opt(bool),
+    })),
   })),
   lastConnectedAt: opt(u53), lastActivityAt: opt(u53), revokedAt: opt(u53), unavailableReason: opt(text(4096)),
   routeRevision: opt(text(64, 1)),

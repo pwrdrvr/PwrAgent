@@ -68,4 +68,34 @@ describe("federation-observability skill", () => {
       expect(emittedMetrics.has(metricName), metricName).toBe(true);
     }
   });
+
+  it("documents build diagnostics resource attributes and lifecycle log fields accurately", () => {
+    const body = skill!.body;
+    expect(body).toContain("localBuild");
+    expect(body).toContain("pwragent.build.kind");
+    expect(body).toContain("pwragent.build.commit");
+    expect(body).toContain("pwragent.build.detached_head");
+    expect(body).toContain("peer.build.kind");
+    expect(body).toContain("peer.build.commit");
+    expect(body).toContain("federation.peer.identity");
+
+    const exporter = new Pwf3OtlpExporter({
+      endpoint: "http://127.0.0.1:4318",
+      appVersion: "1.6.33",
+      build: {
+        kind: "development",
+        commitSha: "b565dfdc1234567890abcdef",
+        branch: "private/feature-branch",
+        detachedHead: false,
+      },
+      now: () => 1_700_000_000_000,
+    });
+    const resourceAttrs = new Map(
+      exporter.buildMetricsPayload().resourceMetrics[0].resource.attributes.map((kv) => [kv.key, kv.value]),
+    );
+    expect(resourceAttrs.get("service.version")).toEqual({ stringValue: "1.6.33" });
+    expect(resourceAttrs.get("pwragent.build.kind")).toEqual({ stringValue: "development" });
+    expect(resourceAttrs.get("pwragent.build.commit")).toEqual({ stringValue: "b565dfdc1234567890abcdef" });
+    expect(JSON.stringify(exporter.buildMetricsPayload())).not.toContain("private/feature-branch");
+  });
 });

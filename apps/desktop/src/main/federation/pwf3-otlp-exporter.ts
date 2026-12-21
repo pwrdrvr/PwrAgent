@@ -2,7 +2,11 @@ import { rendererFields, type RendererBatch } from "@pwragent/shared/renderer-me
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes, randomUUID } from "node:crypto";
 import { installRecorder, type Operation, type Outcome, type QueueMode, type Refresh } from "@pwragent/shared/app-observability";
-import type { FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
+import {
+  sanitizeFederationBuildInfo,
+  type FederationBuildInfo,
+  type FederationRequestEnvelope,
+} from "@pwragent/shared/contracts/federation";
 import type { FederationNavigationPageRequest, FederationNavigationPageResult } from "@pwragent/shared/contracts/navigation";
 import type { FederationOtlpErrorKind } from "@pwragent/shared/contracts/federation-tools";
 import {
@@ -312,6 +316,7 @@ export interface Pwf3OtlpExporterOptions {
   timeoutMs?: number;
   instanceId?: string;
   appVersion?: string;
+  build?: FederationBuildInfo;
   now?: () => number;
   monotonicNow?: () => number;
   beforeFlush?: () => void;
@@ -375,6 +380,7 @@ export class Pwf3OtlpExporter {
   private readonly startTimeMs: number;
   private beforeFlush?: () => void;
   private appVersion?: string;
+  private build?: FederationBuildInfo;
 
   private readonly wireBytes = new Map<string, CounterEntry>();
   private readonly peerBytes = new Map<string, CounterEntry>();
@@ -416,6 +422,7 @@ export class Pwf3OtlpExporter {
     );
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.appVersion = options.appVersion;
+    this.build = sanitizeFederationBuildInfo(options.build);
     this.now = options.now ?? (() => Date.now());
     this.monotonicNow = options.monotonicNow ?? (() => performance.now());
     this.beforeFlush = options.beforeFlush;
@@ -427,8 +434,13 @@ export class Pwf3OtlpExporter {
     this.beforeFlush = hook;
   }
 
-  setResourceIdentity(identity: { instanceId?: string; appVersion?: string }): void {
+  setResourceIdentity(identity: {
+    instanceId?: string;
+    appVersion?: string;
+    build?: FederationBuildInfo;
+  }): void {
     if (identity.appVersion) this.appVersion = identity.appVersion;
+    if ("build" in identity) this.build = sanitizeFederationBuildInfo(identity.build);
   }
 
   private readonly windows = new Map<number, WindowGauges>();
@@ -473,6 +485,11 @@ export class Pwf3OtlpExporter {
 
   knownPeer(id: string): string | undefined {
     return peers.get(id) ?? (peers.size >= MAX_PEERS ? "other" : undefined);
+  }
+
+  /** Resolve or allocate the process-lifetime opaque peer alias for OTLP logs/metrics. */
+  peerAlias(id: string): string {
+    return peerLabel(id);
   }
 
   operatorQueue(ownerId: string | undefined, operation: "refresh" | "list" | "listPending", mode: QueueMode, scopes: number): void {
@@ -1172,6 +1189,13 @@ export class Pwf3OtlpExporter {
       kvString("service.name", process.versions.electron ? "pwragent.desktop" : "pwragent.headless"),
     ];
     if (this.appVersion) attrs.push(kvString("service.version", this.appVersion));
+    if (this.build) {
+      attrs.push(kvString("pwragent.build.kind", this.build.kind));
+      if (this.build.kind === "development") {
+        if (this.build.commitSha) attrs.push(kvString("pwragent.build.commit", this.build.commitSha));
+        if (this.build.detachedHead) attrs.push(kvBool("pwragent.build.detached_head", true));
+      }
+    }
     return attrs;
   }
 

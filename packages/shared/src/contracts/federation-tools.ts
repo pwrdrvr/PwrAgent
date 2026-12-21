@@ -4,6 +4,7 @@ import type { FederationAssignedRoleMismatch, FederationMemberContainment, Feder
 import type {
   FederatedSearchInstanceSummary,
   FederatedSearchPeerFailure,
+  FederationBuildInfo,
   FederationCapability,
   FederationConnectionState,
   FederationHostInfo,
@@ -440,6 +441,7 @@ export type FederationTelemetryPeerSummary = {
   protocolVersion?: number;
   direction?: "incoming" | "outgoing";
   appVersion?: string;
+  build?: FederationBuildInfo;
   connectedAt?: number;
   uptimeMs?: number;
   zstdEnabled?: boolean;
@@ -527,6 +529,7 @@ export type GetFederationTelemetryResult = {
   federationEnabled: boolean;
   localInstanceId?: FederationInstanceId;
   localAppVersion?: string;
+  localBuild?: FederationBuildInfo;
   otlpExporter: {
     enabled: boolean;
     source?: FederationOtlpConfigSource;

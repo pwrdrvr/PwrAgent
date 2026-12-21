@@ -1,6 +1,9 @@
 import {
   isRemoteFederationTarget,
+  sanitizeFederationAppVersion,
+  sanitizeFederationBuildInfo,
   type FederationHealthStatus,
+  type FederationHostInfo,
   type FederationTarget,
   type FederationRemoteTarget,
 } from "@pwragent/shared/contracts/federation";
@@ -83,6 +86,29 @@ function hasRemoteThreadContext(
   );
 }
 
+function buildRemoteAppIdentityLines(
+  host: FederationHostInfo | undefined,
+  prefix: string,
+): string[] {
+  if (!host) return [];
+  const version = sanitizeFederationAppVersion(host.appVersion);
+  const build = sanitizeFederationBuildInfo(host.build);
+  return [
+    ...(version ? [`${prefix}PwrAgent version: ${version}`] : []),
+    ...(build
+      ? [
+          `${prefix}PwrAgent build: ${build.kind === "development" ? "Development" : "Packaged"}`,
+          ...(build.kind === "development"
+            ? [
+                `${prefix}PwrAgent development branch (startup): ${build.detachedHead ? "Detached HEAD" : available(build.branch)}`,
+                `${prefix}PwrAgent development commit SHA (startup): ${available(build.commitSha)}`,
+              ]
+            : []),
+        ]
+      : []),
+  ];
+}
+
 function federationLines(
   context: LocalThreadDiagnosticsContext,
 ): string[] {
@@ -137,11 +163,15 @@ function federationLines(
       "Remote viewer target label",
       context.federationWindowLabel ?? remoteViewer?.label,
     ),
+    ...(remoteViewer && remoteViewer.id !== owner?.id
+      ? buildRemoteAppIdentityLines(remoteViewer.host, "Remote viewer target ")
+      : []),
     `Thread owner federation instance ID: ${available(ownerInstanceId)}`,
     ...optionalLine(
       "Thread owner label",
       federation?.instanceLabel ?? owner?.label,
     ),
+    ...buildRemoteAppIdentityLines(owner?.host, "Thread owner "),
     ...optionalLine("Thread owner hostname", owner?.host?.hostname),
     ...optionalLine("Thread owner profile", owner?.profileName),
     ...optionalLine(

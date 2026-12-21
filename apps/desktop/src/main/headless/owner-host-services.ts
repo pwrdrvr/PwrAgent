@@ -5,6 +5,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, rename } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import type { OwnerHostServices } from "../owner-host";
+import type { AppBuildMetadata } from "../../shared/app-metadata";
+import { readAppBuildIdentity } from "../app-build-identity";
+import { resolveApplicationVersion } from "../app-version";
 import type { NodeRuntimeMetadata } from "../runtime-resources";
 import { forkOwnerWorker } from "../node-worker-process";
 import { createFileKeyEncryption } from "./file-key-encryption";
@@ -69,11 +72,22 @@ export function createHeadlessOwnerHostServices(options: {
 }): OwnerHostServices {
   const unavailable = (): never => { throw new Error("This operation requires the desktop host."); };
   const runtimePolicy = options.runtimePolicy ?? readOutpostRuntimePolicy(options.profileDirectory);
+  let startupBuildMetadata: Promise<AppBuildMetadata> | undefined;
   return {
     runtimePolicy,
     application: {
       getVersion: () => options.runtime.version,
       isPackaged: options.runtime.isPackaged,
+      getBuildMetadata: () => {
+        if (!startupBuildMetadata) {
+          const applicationVersion = resolveApplicationVersion(options.runtime.version);
+          startupBuildMetadata = options.runtime.isPackaged
+            ? Promise.resolve({ applicationVersion, buildIdentity: { kind: "packaged" } })
+            : readAppBuildIdentity(false, options.runtime.appRoot)
+                .then((buildIdentity) => ({ applicationVersion, buildIdentity }));
+        }
+        return startupBuildMetadata;
+      },
       getPath: () => path.join(os.homedir(), "Downloads"),
       relaunch: options.onRelaunch ? () => options.onRelaunch!() : unavailable, quit: () => options.onQuit(),
     },
