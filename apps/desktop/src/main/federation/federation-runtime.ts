@@ -5666,7 +5666,8 @@ export class DesktopFederationRuntime {
         this.remoteNavigationSnapshot(target, {}, selection, rpcOptions),
       fetchPinnedSnapshot: async (target, threadKeys, rpcOptions, state) =>
         await this.stampRemotePinnedSummaryPage(target,
-          await readFederationPinnedSnapshot(this.remoteBackend(target), threadKeys, rpcOptions, state)),
+          await readFederationPinnedSnapshot(this.remoteBackend(target), threadKeys, rpcOptions, state,
+            this.remoteTargetSupportsCapability(target, "navigation_page_deltas_v1"))),
       onPinnedRefreshProblem: (problem) => {
         log.warn("remote thread pin navigation refresh could not supply mounted rows", problem);
       },

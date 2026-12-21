@@ -14,9 +14,11 @@ import { RemoteNavigationPageBaselines } from "../federation/remote-navigation-p
 import { NavigationWindowPageDeltas } from "../app-server/navigation-window-page-deltas";
 import { expandNavigationRemoteOwner } from "@pwragent/shared/navigation-remote-owner";
 import { NavigationWindowQueries } from "../../renderer/src/lib/navigation-window-queries";
+import { readFederationPinnedSnapshot, type PinnedNavigationReadState } from "../federation/federation-collection-client";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount, SimulatedEnvelopeQueue } from "./helpers/dst-kit";
 
 const target = { scope: "remote" as const, instanceId: "owner" };
-function fixture(inventory: number) {
+function fixture(inventory: number, beforeIndex?: () => Promise<void>) {
   const threads: NavigationQueryIndex["threads"] = Array.from({ length: inventory }, (_, i) => ({
     id: String(i), source: "codex", title: `Thread ${i}`, titleSource: "explicit", linkedDirectories: [],
     updatedAt: inventory - i, createdAt: 1, inbox: { inInbox: true },
@@ -27,7 +29,10 @@ function fixture(inventory: number) {
   let index = snapshot();
   let store = new NavigationQueryStore();
   const project = (request: NavigationQueryRequest, viewer: string) => store.readPage({
-    request, scopeKey: viewer, incremental: true, loadIndex: async () => index,
+    request, scopeKey: viewer, incremental: true, loadIndex: async () => {
+      if (beforeIndex) await beforeIndex();
+      return index;
+    },
   });
   const router = new FederationRouter({ localInstanceId: target.instanceId, methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
   registerNavigationBackendHandlers({ router, backend: {
@@ -63,7 +68,7 @@ function fixture(inventory: number) {
       ipc.push(JSON.parse(JSON.stringify(patch)));
       return expandNavigationRemoteOwner(patch);
     } };
-    return { read, raw, results, ipc, reconnect, windowApi, requests: () => requests };
+    return { backend, read, raw, results, ipc, reconnect, windowApi, requests: () => requests };
   }
   const fresh = (query: NavigationQueryRequest) => new NavigationQueryStore().readPage({ request: navigationRequestForOwner(query, target),
     scopeKey: "viewer", incremental: true, loadIndex: async () => snapshot() });
@@ -153,9 +158,9 @@ it("scopes tokens to the authenticated requester, page size, view and anchor and
   await legacy.read(query);
   await legacy.read(query);
   expect(legacy.results.at(-1)!.entries).toHaveLength(8);
-  // The owner advanced its token, but the viewer never accepted that response.
+  // An interrupted refresh must not force the viewer to download unchanged rows again.
   await viewer.raw({ ...query, ownerPageBase: base });
-  expect((await viewer.raw({ ...query, ownerPageBase: base })).entries).toHaveLength(8);
+  expect((await viewer.raw({ ...query, ownerPageBase: base })).entries).toHaveLength(0);
 });
 
 it("keeps project dependency proofs inline across older and delta-capable peer connections", async () => {
@@ -335,4 +340,124 @@ it.each(["entries", "directories", "modelGroups"] as const)("recovers malformed 
     return malformed(await viewer.raw(sent));
   }, true)).rejects.toThrow("fresh owner page");
   expect(reads).toBe(2);
+});
+
+function mountedGroup(size: number, negotiated = true, beforeIndex?: () => Promise<void>) {
+  const f = fixture(size, beforeIndex);
+  for (let i = 1; i < size; i++) f.threads[i] = { ...f.threads[i]!, parentThreadId: "0", parentThreadBackend: "codex" };
+  f.publish();
+  const viewer = f.connect("viewer", negotiated);
+  const state: PinnedNavigationReadState = new Map();
+  const edit = (title: string) => {
+    f.threads[1] = { ...f.threads[1]!, title };
+    f.publish();
+  };
+  const read = (backend: Pick<FederationRemoteBackendClient, "getNavigationQueryPage"> = viewer.backend) =>
+    readFederationPinnedSnapshot(backend, ["codex:0"], {}, state, negotiated);
+  return { ...viewer, read, edit };
+}
+
+it("refreshes a changed mounted child without resending its siblings and rebaselines on replacement", async () => {
+  const group = mountedGroup(32);
+  const first = await group.read();
+  expect(first.threads).toHaveLength(32);
+  expect((await group.read()).threads).toEqual(first.threads);
+  expect(group.results.at(-1)!.unchanged).toBe(true);
+  group.edit("updated");
+  const next = await group.read();
+  expect(next.threads).toEqual(first.threads.map(row => row.id === "1" ? expect.objectContaining({ id: "1", title: "updated" }) : row));
+  expect(group.results.at(-1)!.entries.map(entry => entry.row.id)).toEqual(["1"]);
+  group.reconnect();
+  group.edit("replaced");
+  expect((await group.read()).threads.find(row => row.id === "1")?.title).toBe("replaced");
+  expect(group.results.at(-1)!.entries).toHaveLength(32);
+  expect(group.requests()).toBe(4);
+  const legacy = mountedGroup(8, false);
+  await legacy.read();
+  legacy.edit("legacy");
+  expect((await legacy.read()).threads.find(row => row.id === "1")?.title).toBe("legacy");
+  expect(legacy.results[1]!.entries).toHaveLength(8);
+  await legacy.read();
+  expect(legacy.results[2]!.unchanged).toBe(true);
+});
+
+it("never offers a partial pin group as a baseline for a continuation", async () => {
+  const group = mountedGroup(104);
+  await group.read();
+  group.edit("changed");
+  const next = await group.read();
+  expect(new Set(next.threads.map(row => row.id)).size).toBe(104);
+  expect(next.threads.find(row => row.id === "1")?.title).toBe("changed");
+  expect(group.results.map(page => page.entries.length)).toEqual([100, 4, 100, 4]);
+  expect(group.results[3]!.ownerPagePatch).toBeUndefined();
+  expect((await group.read()).threads).toEqual(next.threads);
+  expect(group.results.at(-1)!.unchanged).toBe(true);
+});
+
+it("keeps the viewer's confirmed base through a lost pin reply", async () => {
+  const group = mountedGroup(8);
+  await group.read();
+  group.edit("missed");
+  await expect(group.read({ getNavigationQueryPage: async request => {
+    await group.backend.getNavigationQueryPage(request);
+    throw new Error("lost");
+  } })).rejects.toThrow("lost");
+  group.edit("latest");
+  const latest = await group.read();
+  expect(latest.threads.find(row => row.id === "1")?.title).toBe("latest");
+  expect(group.results[2]!.entries).toHaveLength(1);
+});
+
+it("converges after reordered, repeated and lost refreshes without replaying stable siblings", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(fc.nat(5), { minLength: 1, maxLength: 5 }), fc.boolean(),
+    async (scheduler, picks, replace) => {
+      const clock = createSimulatedClock();
+      try {
+        let scheduleRead: (() => Promise<void>) | undefined;
+        const group = mountedGroup(6, true, async () => { await scheduleRead?.(); });
+        const first = await group.read();
+        const notices = new SimulatedEnvelopeQueue<number>();
+        picks.forEach((_, index) => notices.enqueue(index));
+        for (const pick of picks) {
+          clock.jump(pick % 2 ? -50 : 100);
+          const edit = pick % 2 ? notices.peek(pick) : notices.take(pick);
+          group.edit("edit-" + edit);
+          let expected = "";
+          let title = "edit-" + edit;
+          scheduleRead = async () => {
+            await scheduler.schedule(Promise.resolve(), "owner snapshot");
+            expected = title;
+          };
+          const next = group.read({ getNavigationQueryPage: async request => {
+            await scheduler.schedule(Promise.resolve(), "request");
+            const page = await group.backend.getNavigationQueryPage(request);
+            await scheduler.schedule(Promise.resolve(), "reply");
+            if (pick === 0) throw new Error("lost");
+            return page;
+          } }).catch(error => {
+            if (error.message !== "lost") throw error;
+            return undefined;
+          });
+          const invalidate = scheduler.schedule(Promise.resolve(), "invalidation").then(() => {
+            title = "interleaved";
+            group.edit(title);
+          });
+          let done = false;
+          const settled = Promise.all([next, invalidate]).finally(() => { done = true; });
+          await drainSchedulerUntil(scheduler, () => done);
+          const [result] = await settled;
+          if (pick === 0) expect(result).toBeUndefined();
+          else expect(result!.threads.find(row => row.id === "1")?.title).toBe(expected);
+          expect(group.results.at(-1)!.entries.length).toBeLessThanOrEqual(1);
+        }
+        scheduleRead = undefined;
+        if (replace) group.reconnect();
+        group.edit("final");
+        const last = await group.read();
+        expect(last.threads).toEqual(first.threads.map(row => row.id === "1" ? expect.objectContaining({ id: "1", title: "final" }) : row));
+        expect(group.results.at(-1)!.entries).toHaveLength(replace ? 6 : 1);
+      } finally {
+        clock.restore();
+      }
+    }), { numRuns: dstRunCount(4) });
 });

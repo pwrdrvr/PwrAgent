@@ -96,9 +96,11 @@ export function registerNavigationBackendHandlers(params: {
       };
       if (connection && !params.localContext && request.consumer === "main-sidebar" && typeof ownerPageBase === "string"
         && ownerPageBase.length <= 128 && connection.capabilities.includes("navigation_page_deltas_v1")) {
-        // A viewer without a token may still hold a complete page that filled the byte budget.
+        // Pins offer both proofs. A matching complete revision skips fingerprinting;
+        // otherwise the token can still save the unchanged siblings.
+        const pins = request.readReason === "pins" && request.query.kind === "group-members";
         const page = await read({ ...request,
-          completeBaselineRevision: ownerPageBase === "" ? request.completeBaselineRevision : undefined,
+          completeBaselineRevision: pins || ownerPageBase === "" ? request.completeBaselineRevision : undefined,
           retainedRange: undefined, windowPageBase: undefined });
         if (page.unchanged) return page;
         return deltas.encode(envelope.sourceInstanceId, connection, { ...request, ownerPageBase }, page);

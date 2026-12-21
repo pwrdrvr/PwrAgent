@@ -57,7 +57,10 @@ type OwnerBaseline = PageFingerprints & {
 
 /** Fingerprints only. Every read still runs the authorized owner projection, including cursor validation. */
 export class FederationNavigationPageDeltas {
-  private readonly baselines = new NavigationBaselineCache<OwnerBaseline>(1024 * 1024, 128);
+  private readonly baselines = new NavigationBaselineCache<{
+    offered: OwnerBaseline;
+    confirmed?: OwnerBaseline;
+  }>(1024 * 1024, 128);
 
   encode(
     requester: string, connection: object, request: FederationNavigationPageRequest, page: NavigationQueryPage,
@@ -65,15 +68,20 @@ export class FederationNavigationPageDeltas {
     const key = ownerPageKey(requester, request);
     const kind = collection(page);
     const scope = JSON.stringify([page.ownerEpoch, page.queryKey, page.rangeStart ?? 0, kind]);
-    const prior = this.baselines.get(key);
+    // Sending a response doesn't prove the viewer installed it. Keep just
+    // the last base it echoed alongside the newest offer, charged together.
+    const held = this.baselines.get(key);
+    const prior = held?.offered.token === request.ownerPageBase ? held?.offered : held?.confirmed;
+    const confirmed = prior && prior.connection.deref() === connection && prior.scope === scope
+      && prior.token === request.ownerPageBase ? prior : undefined;
     const current = navigationPageFingerprints(page);
     const token = randomUUID();
     let result: FederationNavigationPageResult = { ...page, ownerPagePatch: { token } };
-    if (prior && prior.connection.deref() === connection && prior.scope === scope && prior.token === request.ownerPageBase) {
-      const { slots, orderKeys } = navigationPageSlots(prior, current);
+    if (confirmed) {
+      const { slots, orderKeys } = navigationPageSlots(confirmed, current);
       const changes = Object.fromEntries(slots.flatMap((slot, i) => slot === i ? [] : [[i, slot]]));
-      const patch: FederationNavigationPagePatch = { token, base: prior.token,
-        ...(slots.length !== prior.hashes.length ? { length: slots.length } : {}),
+      const patch: FederationNavigationPagePatch = { token, base: confirmed.token,
+        ...(slots.length !== confirmed.hashes.length ? { length: slots.length } : {}),
         ...(Object.keys(changes).length ? { slots: changes } : {}),
         ...(Object.keys(orderKeys).length ? { orderKeys } : {}),
       };
@@ -83,7 +91,7 @@ export class FederationNavigationPageDeltas {
       }
     }
     if (Buffer.byteLength(JSON.stringify(result)) > NAVIGATION_QUERY_MAX_RESULT_BYTES) return page;
-    const baseline = { ...current, token, scope, connection: new WeakRef(connection) };
+    const baseline = { offered: { ...current, token, scope, connection: new WeakRef(connection) }, confirmed };
     this.baselines.set(key, baseline, Buffer.byteLength(JSON.stringify(baseline)) + key.length);
     return result;
   }
