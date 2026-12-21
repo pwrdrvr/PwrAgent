@@ -40,8 +40,8 @@ main, #detail-main {
   flex: 1; overflow-y: auto; padding: 0 16px calc(24px + env(safe-area-inset-bottom, 0px));
   overflow-wrap: anywhere; touch-action: pan-y pinch-zoom;
 }
-#detail:has(> footer:not([hidden])) #detail-main { padding-bottom: 24px; }
-aside, #receipt { padding: 10px 16px; font-size: .85rem; color: var(--secondary); }
+#detail:has(> footer:not([hidden])) #detail-main { padding-bottom: 12px; }
+aside { padding: 10px 16px; font-size: .85rem; color: var(--secondary); }
 #status {
   display: block; width: 100%; text-align: left; min-height: 0; padding: 10px 16px;
   font-size: .85rem; font-weight: normal; color: var(--secondary); border-radius: 0;
@@ -234,10 +234,73 @@ p { line-height: 1.5; color: var(--secondary); }
 code { color: var(--bright); font-size: .95rem; }
 h1 + code { font-size: 1.55rem; letter-spacing: .12em; }
 footer, #dock { background: var(--panel); padding: 8px 12px; border-top: 1px solid var(--line); }
-footer { padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px)); }
-#receipt { max-height: 38dvh; overflow-y: auto; overflow-wrap: anywhere; }
-#receipt textarea { display: block; margin-top: 6px; }
-#receipt button { margin-left: 10px; }
+footer { padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px)); }
+
+/* One line above the composer: send progress, receipts and blockers. It
+   keeps its place while the footer is hidden, so a receipt stays visible. */
+#receipt {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 36px; padding: 6px 14px;
+  font-size: 13.5px; line-height: 18px; color: var(--secondary); background: var(--panel);
+  border-top: 1px solid var(--line); max-height: 38dvh; overflow-y: auto; overflow-wrap: anywhere;
+}
+#receipt:not(:empty) + footer { border-top: 0; padding-top: 0; }
+#receipt > svg { flex: none; width: 15px; height: 15px; }
+#receipt .text { flex: 1; min-width: 0; }
+#receipt button { position: relative; flex: none; min-height: 36px; margin: 0; padding: 0 6px; font-size: 13.5px; font-weight: 600; }
+#receipt button::after { content: ""; position: absolute; inset: -4px 0; }
+#receipt textarea { display: block; flex-basis: 100%; }
+#receipt.warn { color: var(--bright); }
+#receipt.fail { color: #ffb0a1; }
+#receipt.mute { color: var(--muted); }
+#receipt.pulse { animation: reason-pulse .6s ease-in-out; }
+@keyframes reason-pulse { 50% { background: #1c1814; } }
+#receipt svg, #read-only svg, #latest svg {
+  fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round;
+}
+
+#composer {
+  display: flex; align-items: flex-end; background: #16130f; border: 1px solid #2f2b26; border-radius: 22px;
+}
+#composer:focus-within { border-color: #93500f; }
+#composer textarea {
+  flex: 1; width: auto; min-height: 44px; height: 44px; max-height: var(--composer-cap, 154px);
+  padding: 11px 4px 11px 15px; font-size: 17px; line-height: 22px; background: transparent;
+  border-radius: 0; caret-color: var(--accent); overflow-y: hidden;
+}
+#composer textarea::placeholder { color: #6f675e; }
+#composer textarea:focus-visible { outline: none; }
+#send { flex: none; display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border-radius: 22px; }
+#send .dot { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--accent); }
+#send svg { width: 16px; height: 16px; fill: none; stroke: #120800; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+#send[aria-disabled=true] .dot { background: #2a2622; }
+#send[aria-disabled=true] svg { stroke: #6f675e; }
+#send[aria-busy=true] svg { animation: send-spin .8s linear infinite; }
+@keyframes send-spin { to { transform: rotate(360deg); } }
+#read-only { display: none; }
+footer.read-only #composer { display: none; }
+footer.read-only #read-only {
+  display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; margin: 0; color: var(--muted);
+}
+#read-only svg { width: 15px; height: 15px; }
+
+.stage { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+#latest {
+  position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); z-index: 1;
+  display: flex; align-items: center; gap: 6px; height: 36px; min-height: 36px; padding: 0 14px 0 11px;
+  border-radius: 18px; background: #1c1814; border: 1px solid #3a342d; color: var(--bright);
+  font-size: 15px; font-weight: 600; white-space: nowrap; box-shadow: 0 6px 18px rgb(0 0 0 / 55%);
+}
+#latest::after { content: ""; position: absolute; inset: -4px -2px; }
+#latest svg { width: 16px; height: 16px; }
+article.streaming > small::after { content: " · Writing…"; }
+article.streaming > .message-body::after {
+  content: ""; display: inline-block; width: 8px; height: 8px; margin-inline-start: 5px; border-radius: 50%;
+  background: var(--accent); animation: writing 1s ease-in-out infinite alternate;
+}
+@keyframes writing { to { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) {
+  #send[aria-busy=true] svg, article.streaming > .message-body::after, #receipt.pulse { animation: none; }
+}
 #dock {
   flex: none; gap: 0; padding: 0 0 env(safe-area-inset-bottom, 0px);
   min-height: calc(49px + env(safe-area-inset-bottom, 0px)); align-items: flex-start;

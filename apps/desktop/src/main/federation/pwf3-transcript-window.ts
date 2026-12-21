@@ -38,6 +38,20 @@ export class TranscriptWindow {
     }
   }
 
+  // A completed message that extends exactly the bytes already streamed
+  // needs no snapshot. Commit the remainder and keep the full text in the
+  // window, so a lagging provider page cannot shorten it for a new reader.
+  // Returns undefined, changing nothing, when continuity cannot be proven.
+  finish(itemId: string, text: string) {
+    const item = this.items.get(itemId);
+    if (!this.anchored || !item?.chunks || item.prefix) return;
+    const streamed = item.chunks.join("");
+    if (!text.startsWith(streamed)) return;
+    const rest = text.slice(streamed.length);
+    if (this.retained + Buffer.byteLength(rest) > this.budget) return;
+    return { offset: rest ? this.store(itemId, rest) : item.offset, text: rest };
+  }
+
   append(itemId: string, delta: string) {
     return this.store(itemId, delta, !this.anchored);
   }

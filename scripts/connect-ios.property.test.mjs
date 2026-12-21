@@ -141,7 +141,7 @@ async function mountPhone({ multiple = false, width = 6, page, waapi: enableWaap
     return {
       navigation: 4,
       offers: [],
-      followText() {},
+      followThread() {},
       openOwner: () => Object.assign(new dom.window.EventTarget(), { close() {} }),
       close: () => identity.socket.close(),
       scopes: 7,

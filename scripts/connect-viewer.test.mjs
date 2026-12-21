@@ -730,3 +730,53 @@ it("applies contiguous native message bytes once and invalidates a bad offset", 
     expect(peer.changed).toHaveBeenCalledOnce();
   } finally { peer.close(); }
 });
+
+it("pushes turns and items of every role in feed order and retires the binding once on an older turn", async () => {
+  const peer = await connect();
+  try {
+    const changes = [];
+    peer.viewer.followThread(peer.page, change => {
+      changes.push(change.kind === "turn" ? [change.turnId, change.fresh] : [change.id, change.role, change.text, change.fresh]);
+      return true;
+    });
+    const part = (id, role, text, offset) => tuple(id, role, text, "message", offset);
+    const batches = [
+      [tuple("t1", [])],
+      [tuple("t1", [part("u", "user", "Hi", 0), part("a", "assistant", "λ", 0)])],
+      [tuple("t1", [part("a", "assistant", "😀", 2)]), tuple("t1", [])],
+      [tuple("t2", [part("b", "tool", "ran", 0)])],
+      // A turn the binding already passed cannot be appended in place.
+      [tuple("t1", [part("c", "user", "late", 0)])],
+      [tuple("t2", [part("b", "tool", "!", 3)])],
+    ];
+    for (const [seq, events] of batches.entries()) peer.send(message(3, 1, 1, seq, seq + 1, events, undefined, 1));
+    peer.send(frame(1, 3, 1));
+    expect(peer.rx.receive(await peer.take())).toEqual(message(3, 4, 1));
+    expect(peer.rx.receive(await peer.take())[7]).toBe(4);
+    expect(changes).toEqual([
+      ["t1", true], ["u", "user", "Hi", true], ["a", "assistant", "λ", true],
+      ["a", "assistant", "😀", false], ["t1", false], ["t2", true], ["b", "tool", "ran", true],
+    ]);
+    expect(peer.changed).toHaveBeenCalledOnce();
+  } finally { peer.close(); }
+});
+
+it("retires a pushed binding on a byte offset gap and on a refused change", async () => {
+  for (const refuse of [false, true]) {
+    const peer = await connect();
+    try {
+      const apply = vi.fn(change => !(refuse && change.kind === "item" && change.text === "b"));
+      peer.viewer.followThread(peer.page, apply);
+      const part = (text, offset) => tuple("i", "assistant", text, "message", offset);
+      peer.send(message(3, 1, 1, 0, 1, [tuple("t", [part("a", 0)])], undefined, 1));
+      peer.send(message(3, 1, 1, 1, 2, [tuple("t", [part("b", refuse ? 1 : 5)])], undefined, 1));
+      peer.send(message(3, 1, 1, 2, 3, [tuple("t", [part("c", 2)])], undefined, 1));
+      peer.send(frame(1, 3, 1));
+      expect(peer.rx.receive(await peer.take())).toEqual(message(3, 4, 1));
+      expect(peer.rx.receive(await peer.take())[7]).toBe(4);
+      expect(apply.mock.calls.filter(([change]) => change.kind === "item").map(([change]) => change.text))
+        .toEqual(refuse ? ["a", "b"] : ["a"]);
+      expect(peer.changed).toHaveBeenCalledOnce();
+    } finally { peer.close(); }
+  }
+});

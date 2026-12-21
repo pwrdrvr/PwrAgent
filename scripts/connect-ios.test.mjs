@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import fc from "fast-check";
 import { JSDOM } from "jsdom";
 import { afterEach, expect, it, vi } from "vitest";
 import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
@@ -39,7 +40,7 @@ const computerId = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0")
 const ownerId = computerId(1), officeId = computerId(2);
 const phoneKey = "A".repeat(43);
 
-async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard, configureViewer } = {}) {
+async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, offers = [], page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard, configureViewer, beforeImport } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
@@ -76,7 +77,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
     }
     return "";
   }) } } };
-  let append;
+  let live, invalidated;
   openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline, grantReduced) => {
     opens++;
     const addListener = (map, fn) => {
@@ -87,13 +88,20 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
     };
     addListener(failures, offline);
     addListener(changes, invalidate);
+    invalidated = invalidate;
     downgrade = (scopes = 3) => {
       active.scopes = scopes;
       grantReduced(scopes, offline);
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
     active = {
-      followText(_page, apply) { append = apply; },
+      // Like the viewer, a refused change stops the binding and invalidates.
+      followThread(_page, apply) { live = apply; },
+      // The previous binding: one assistant append at a time, anything else
+      // invalidates. Kept so these tests also exercise an older client.
+      followText(_page, apply) {
+        live = change => change.kind === "item" && change.role === "assistant" && apply(change.id, change.text, change.fresh);
+      },
       navigation, offers, checkLiveness: probe, dashboard: !!followDashboard, followDashboard, closeDashboard() {},
       openOwner: () => Object.assign(new window.EventTarget(), { close() {} }), close: () => identity.socket.close(), scopes: _host.id === officeId ? 3 : 7, read: async (method, args) => {
       const exact = method === "collection.read" && args.get(2).get(1) === "exact";
@@ -133,6 +141,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
     return active;
   });
   const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+  beforeImport?.(window);
   await import("../apps/ios/client");
   await tick();
   const main = document.getElementById("main");
@@ -142,13 +151,38 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
   await tick();
   return {
     main, detail, detailStatus, detailTitle, tick, reads, calls, opened, probe,
-    append: (...args) => append(...args),
+    push(...changes) {
+      for (const change of changes) {
+        const apply = live;
+        if (apply?.(change)) continue;
+        live = undefined;
+        invalidated();
+        return false;
+      }
+      return true;
+    },
     downgrade: scopes => downgrade(scopes),
     disconnect: (id, error) => { for (const fn of [...(failures.get(id) ?? [])]) fn(error); },
     invalidate: (id = ownerId) => { for (const fn of [...(changes.get(id) ?? [])]) fn(); },
     opens: () => opens,
   };
 }
+
+// Type the way the operator does, so the composer re-evaluates Send.
+function type(text) {
+  const editor = document.querySelector("footer textarea");
+  editor.value = text;
+  editor.dispatchEvent(new window.Event("input"));
+  return sendBlocked();
+}
+
+// aria-disabled is the presentation of a blocked Send. The button itself
+// stays focusable so VoiceOver can read the reason line.
+const sendBlocked = () => document.getElementById("send").getAttribute("aria-disabled") === "true";
+const readOnly = () => document.querySelector("footer").classList.contains("read-only");
+
+const item = (id, role, text, fresh, origin = "message") => ({ kind: "item", turnId: "live", id, role, origin, text, fresh });
+const answer = (id, text, fresh) => item(id, "assistant", text, fresh);
 
 function pageMore(main) {
   Object.defineProperties(main, {
@@ -433,7 +467,7 @@ it.each(["header", "history"])("honors late %s denial after its sibling times ou
   gate.reject(new ReadError(WireErrorCode.ERR_SCOPE_DENIED));
   await tick();
   expect(detail.querySelector("article")).toBeNull();
-  expect(document.getElementById("send").disabled).toBe(true);
+  expect(sendBlocked()).toBe(true);
   expect(detailStatus.textContent).toContain("No access");
 });
 
@@ -462,14 +496,13 @@ it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_PEER_REVOKED])(
     click("Restore draft");
     await tick();
     expect(writes.at(-1)).toEqual(["write", ""]);
-    expect(document.getElementById("send").disabled).toBe(true);
+    expect(sendBlocked()).toBe(true);
     denied = false;
     document.getElementById("back").click();
     await tick();
     main.querySelectorAll(".thread")[0].click();
     await tick();
-    expect(document.getElementById("send").disabled).toBe(false);
-    expect(calls.some(([, method]) => method.startsWith("command."))).toBe(false);
+    expect(type("Next reply")).toBe(false);
   });
 
 it("clears a revoked transcript without a reconnect or a stale reply", async () => {
@@ -482,7 +515,7 @@ it("clears a revoked transcript without a reconnect or a stale reply", async () 
   detail.firstElementChild.click();
   await tick(30000);
   expect(detail.querySelector("article")).toBeNull();
-  expect(document.getElementById("send").disabled).toBe(true);
+  expect(sendBlocked()).toBe(true);
   expect(detailStatus.textContent).toContain("removed access");
   expect(opens()).toBe(2);
   expect(calls.some(([, method]) => method === "command.dispatch")).toBe(false);
@@ -787,7 +820,7 @@ it("refreshes an active transcript during a steady stream of invalidations", asy
   const historyReads = reads.filter(([method]) => method === "thread.history");
   expect(historyReads.length).toBeGreaterThan(2);
   expect(historyReads.length).toBeLessThanOrEqual(6);
-  expect(document.getElementById("send").disabled).toBe(false);
+  expect(type("Still sendable")).toBe(false);
 });
 
 it("schedules only one reconnect when reading the pending receipt fails and closes the socket", async () => {
@@ -928,7 +961,7 @@ it("keeps colliding routes distinct and scopes writes and failures to their owne
   rows()[1].click();
   await tick();
   expect(calls.at(-1)).toEqual([officeId, "thread.history", "0", "codex"]);
-  expect(document.querySelector("footer").hidden).toBe(true);
+  expect(readOnly()).toBe(true);
   document.getElementById("back").click();
   await tick();
   disconnect(officeId);
@@ -936,8 +969,7 @@ it("keeps colliding routes distinct and scopes writes and failures to their owne
   expect(document.getElementById("status").textContent).toContain("Office offline");
   rows()[0].click();
   await tick();
-  const editor = document.querySelector("footer textarea");
-  editor.value = "One reply";
+  type("One reply");
   document.getElementById("send").click();
   document.getElementById("send").click();
   await tick();
@@ -1524,9 +1556,11 @@ it("immediately disables reply on a directional grant downgrade even with an old
   editor.value = "Do not dispatch";
   downgrade();
   const send = document.getElementById("send");
-  expect(send.disabled).toBe(true);
+  expect(sendBlocked()).toBe(true);
+  expect(readOnly()).toBe(true);
   await tick(500);
-  expect(document.querySelector("footer").hidden).toBe(true);
+  expect(readOnly()).toBe(true);
+  expect(document.getElementById("read-only").textContent).toContain("Read only");
   send.click();
   expect(calls.every(([, method]) => method !== "command.dispatch")).toBe(true);
 });
@@ -1583,7 +1617,7 @@ it("never offers a previous device's receipt for recovery after re-pairing", asy
   main.querySelector(".thread").click();
   await tick();
   expect(document.getElementById("receipt").textContent).toBe("");
-  expect(document.getElementById("send").disabled).toBe(false);
+  expect(type("Fresh reply")).toBe(false);
   expect(calls.map(([, method]) => method)).toEqual(["collection.read", "collection.read", "thread.history"]);
 });
 
@@ -2149,13 +2183,12 @@ it("refreshes age in place without a network read and stops the clock on backgro
 });
 
 it("appends a live answer without reloading history or replacing its existing nodes", async () => {
-  const { main, detail, tick, reads, append } = await phone();
+  const { main, detail, tick, reads, push } = await phone();
   main.querySelector(".thread").click();
   await tick();
   const previous = detail.querySelector("article");
   const count = reads.length;
-  expect(append("new", "λ", true)).toBe(true);
-  expect(append("new", "😀", false)).toBe(true);
+  expect(push(answer("new", "λ", true), answer("new", "😀", false))).toBe(true);
   await tick(1000);
   expect(detail.querySelector("article")).toBe(previous);
   expect(detail.lastElementChild.textContent).toContain("λ😀");
@@ -3096,4 +3129,307 @@ it("rebinds Attention to-do cards to the new live Viewer after reconnect and pre
   submit.click();
   await tick();
   expect(viewerDispatches.some(d => d.tag === "thread.create" && d.project === "proj:abc" && d.backend === "claude")).toBe(true);
+});
+
+// Live transcript and composer. Send depends only on real blockers; pushed
+// items render in place; a gap costs one coalesced snapshot read.
+
+// jsdom has no layout. Give the transcript a height per article and a
+// clamped scrollTop, so "near the bottom" means what it does on a phone.
+function layout(detail, { rowHeight = 100, viewport = 500 } = {}) {
+  let top = 0, client = viewport;
+  Object.defineProperties(detail, {
+    clientHeight: { configurable: true, get: () => client },
+    scrollHeight: { configurable: true, get: () => Math.max(client, detail.querySelectorAll("article").length * rowHeight) },
+    scrollTop: { configurable: true, get: () => top, set: value => { top = Math.max(0, Math.min(value, detail.scrollHeight - client)); } },
+  });
+  return {
+    scroll(value) {
+      detail.scrollTop = value;
+      detail.dispatchEvent(new window.Event("scroll"));
+    },
+    // The keyboard shrinks the transcript without a scroll event.
+    resize(value) {
+      client = value;
+      detail.scrollTop = top;
+      window.dispatchEvent(new window.Event("resize"));
+    },
+  };
+}
+const historyReads = reads => reads.filter(([method]) => method === "thread.history").length;
+const dispatches = calls => calls.filter(([, method]) => method === "command.dispatch").length;
+const pill = () => document.getElementById("latest");
+
+it("keeps Send live while scrolled up through owner activity and dispatches once without moving the transcript", async () => {
+  const { main, detail, tick, calls, reads, invalidate } = await phone({ width: 8 });
+  main.querySelector(".thread").click();
+  await tick();
+  const view = layout(detail);
+  view.scroll(120);
+  expect(type("Reply from the phone")).toBe(false);
+  const before = historyReads(reads);
+  for (let i = 0; i < 5; i++) {
+    invalidate();
+    await tick(50);
+    expect(sendBlocked()).toBe(false);
+    expect(document.getElementById("send").disabled).toBe(false);
+  }
+  await tick(400);
+  expect(historyReads(reads)).toBe(before + 1);
+  expect(detail.scrollTop).toBe(120);
+  expect(document.getElementById("detail-status").textContent).not.toContain("Refresh");
+  const send = document.getElementById("send");
+  expect(send.disabled).toBe(false);
+  expect(send.getAttribute("aria-label")).toBe("Send");
+  send.click();
+  send.click();
+  await tick();
+  expect(dispatches(calls)).toBe(1);
+  expect(document.querySelector("footer textarea").value).toBe("");
+  expect(detail.scrollTop).toBe(120);
+  expect(document.getElementById("receipt").textContent).toBe("Sent");
+  await tick(4000);
+  expect(document.getElementById("receipt").textContent).toBe("");
+});
+
+it("renders pushed user and assistant items in place and settles Markdown at the turn boundary", async () => {
+  const { main, detail, tick, reads, push } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  const before = historyReads(reads);
+  const first = detail.querySelector("article");
+  expect(push(
+    { kind: "turn", turnId: "live", fresh: true },
+    item("u1", "user", "Sent from my Mac", true),
+    answer("a1", "Use **bold", true),
+    answer("a1", "** text", false),
+  )).toBe(true);
+  const streaming = detail.querySelector('[data-key="a1"]');
+  expect(streaming.classList.contains("streaming")).toBe(true);
+  expect(streaming.classList.contains("latest-answer")).toBe(true);
+  expect(detail.querySelector('[data-key="u1"]').textContent).toContain("Sent from my Mac");
+  expect(detail.querySelectorAll(".latest-answer")).toHaveLength(1);
+  expect(push({ kind: "turn", turnId: "live", fresh: false })).toBe(true);
+  const settled = detail.querySelector('[data-key="a1"]');
+  expect(settled.classList.contains("streaming")).toBe(false);
+  expect(settled.querySelector("strong")?.textContent).toBe("bold");
+  await tick(1000);
+  expect(historyReads(reads)).toBe(before);
+  expect(detail.querySelector("article")).toBe(first);
+});
+
+it("recovers a mismatched push with exactly one coalesced snapshot read", async () => {
+  const { main, detail, tick, reads, push, invalidate } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  const before = historyReads(reads);
+  // An item the page already shows cannot be fresh again.
+  expect(push(answer("0", "again", true))).toBe(false);
+  for (let i = 0; i < 4; i++) invalidate();
+  await tick(399);
+  expect(historyReads(reads)).toBe(before);
+  await tick(1);
+  await tick(1000);
+  expect(historyReads(reads)).toBe(before + 1);
+  expect(detail.querySelectorAll("article")).toHaveLength(3);
+});
+
+it("counts arrivals while scrolled away and only scrolls when the pill is tapped", async () => {
+  const { main, detail, tick, reads, push } = await phone({ width: 8 });
+  main.querySelector(".thread").click();
+  await tick();
+  const view = layout(detail);
+  view.scroll(0);
+  push(item("u", "user", "One", true));
+  expect(pill().hidden).toBe(false);
+  expect(pill().textContent).toBe("1 new message");
+  push(answer("a", "Two", true), answer("a", " more", false));
+  expect(pill().textContent).toBe("2 new messages");
+  const count = historyReads(reads);
+  pill().click();
+  expect(detail.scrollTop).toBe(detail.scrollHeight - detail.clientHeight);
+  expect(pill().hidden).toBe(true);
+  view.scroll(0);
+  push(answer("a", " growth", false));
+  expect(pill().textContent).toBe("Latest");
+  view.scroll(detail.scrollHeight);
+  expect(pill().hidden).toBe(true);
+  await tick(1000);
+  expect(historyReads(reads)).toBe(count);
+  // At the bottom a push follows instead of raising the pill.
+  push(answer("a", " tail", false));
+  expect(pill().hidden).toBe(true);
+  expect(detail.scrollTop).toBe(detail.scrollHeight - detail.clientHeight);
+});
+
+it("follows the newest message across a keyboard resize", async () => {
+  const { main, detail, tick, push } = await phone({ width: 8 });
+  main.querySelector(".thread").click();
+  await tick();
+  const view = layout(detail);
+  view.scroll(detail.scrollHeight);
+  view.resize(200);
+  expect(detail.scrollTop).toBe(detail.scrollHeight - 200);
+  push(item("u", "user", "Next", true));
+  expect(detail.scrollTop).toBe(detail.scrollHeight - 200);
+  expect(pill().hidden).toBe(true);
+});
+
+it("grows the composer with its text up to the cap and shrinks after sending", async () => {
+  let viewport = 800;
+  const { main, tick } = await phone({ beforeImport(win) {
+    const visual = Object.defineProperty(new win.EventTarget(), "height", { get: () => viewport });
+    Object.defineProperty(win, "visualViewport", { configurable: true, value: visual });
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  const editor = document.querySelector("footer textarea");
+  Object.defineProperty(editor, "scrollHeight", { configurable: true,
+    get: () => (editor.style.height === "auto" ? 22 * editor.value.split("\n").length + 22 : 0) });
+  const height = () => Number.parseFloat(editor.style.height);
+  expect(editor.getAttribute("rows")).toBe("1");
+  type("one");
+  expect(height()).toBe(44);
+  type("one\ntwo\nthree");
+  expect(height()).toBe(88);
+  expect(editor.style.overflowY).toBe("hidden");
+  type(Array.from({ length: 12 }, (_, i) => "line " + i).join("\n"));
+  expect(height()).toBe(154);
+  expect(editor.style.overflowY).toBe("auto");
+  viewport = 500;
+  window.visualViewport.dispatchEvent(new window.Event("resize"));
+  expect(document.documentElement.style.getPropertyValue("--composer-cap")).toBe("132px");
+  type(editor.value + "\nmore");
+  expect(height()).toBe(132);
+  document.getElementById("send").click();
+  await tick();
+  expect(editor.value).toBe("");
+  expect(height()).toBe(44);
+});
+
+it("shows why Send is blocked and keeps the button focusable", async () => {
+  const { main, tick, calls, disconnect } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  const send = document.getElementById("send");
+  const receipt = document.getElementById("receipt");
+  const editor = document.querySelector("footer textarea");
+  expect(type("")).toBe(true);
+  expect(receipt.textContent).toBe("");
+  send.click();
+  expect(document.activeElement).toBe(editor);
+  expect(type("x".repeat(16385))).toBe(true);
+  expect(receipt.textContent).toBe("Too long to send · 16 KiB max");
+  expect(receipt.className).toBe("fail");
+  send.click();
+  await tick();
+  expect(dispatches(calls)).toBe(0);
+  expect(send.disabled).toBe(false);
+  expect(type("Short again")).toBe(false);
+  expect(receipt.textContent).toBe("");
+  disconnect(ownerId);
+  await tick();
+  expect(document.querySelector("footer").hidden).toBe(false);
+  expect(editor.value).toBe("Short again");
+  expect(sendBlocked()).toBe(true);
+  expect(receipt.textContent).toContain("Offline · reconnecting");
+  send.click();
+  await tick();
+  expect(dispatches(calls)).toBe(0);
+});
+
+// Model: the owner's transcript, the draft and the reader's scroll position.
+// Pushes, rotations, gaps, scrolls, resizes and timers interleave freely.
+const liveCommand = fc.oneof(
+  fc.record({ op: fc.constant("user"), text: fc.constantFrom("Hi", "**Why?**", "λ😀") }),
+  fc.record({ op: fc.constant("answer"), text: fc.constantFrom("Ok", "`x`", "- a") }),
+  fc.record({ op: fc.constant("delta"), text: fc.constantFrom(" more", "**", "😀") }),
+  fc.constant({ op: "turn" }),
+  fc.constant({ op: "rotate" }),
+  fc.constant({ op: "mismatch" }),
+  fc.record({ op: fc.constant("scroll"), at: fc.constantFrom(0, 150, 10000) }),
+  fc.record({ op: fc.constant("resize"), height: fc.constantFrom(200, 500) }),
+  fc.record({ op: fc.constant("tick"), ms: fc.constantFrom(0, 150, 450) }),
+  fc.record({ op: fc.constant("type"), text: fc.constantFrom("", " ", "Reply", "x".repeat(16385)) }),
+  fc.constant({ op: "send" }),
+);
+
+// The shrunk counterexample on the previous client: a refused push left
+// Send disabled until a snapshot read, which a scrolled-up reader never got.
+it("keeps Send live after a refused push and the next streamed delta", async () => {
+  const { main, tick, push } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  expect(type("Reply")).toBe(false);
+  push(answer("0", "dup", true));
+  await tick();
+  push(answer("0", " more", false));
+  await tick();
+  expect(document.getElementById("send").disabled).toBe(false);
+  expect(sendBlocked()).toBe(false);
+});
+
+it("keeps Send equal to its blockers and converges to the owner's snapshot", async () => {
+  const { messageArticle } = await import("../apps/ios/transcript");
+  await fc.assert(fc.asyncProperty(fc.array(liveCommand, { minLength: 4, maxLength: 24 }), async commands => {
+    const owner = [{ id: "0", role: "assistant", text: "Start" }];
+    let next = 0, draft = "", sentCount = 0;
+    dom?.window.close();
+    vi.resetModules();
+    const { main, detail, tick, calls, push } = await phone({ width: 1, history(cursor, _limit, rows) {
+      if (cursor) return rows.splice(0);
+      rows.splice(0, rows.length, ...owner.map(row => tuple(row.id, row.role, row.text, "message", 0)));
+    } });
+    main.querySelector(".thread").click();
+    await tick();
+    const view = layout(detail);
+    const last = () => owner.findLast(row => row.role === "assistant");
+    for (const command of commands) {
+      if (command.op === "user" || command.op === "answer") {
+        if (owner.length >= 10) continue;
+        const row = { id: "n" + ++next, role: command.op === "user" ? "user" : "assistant", text: command.text };
+        owner.push(row);
+        push(item(row.id, row.role, row.text, true));
+      } else if (command.op === "delta") {
+        const row = last();
+        row.text += command.text;
+        push(item(row.id, "assistant", command.text, false));
+      } else if (command.op === "turn") push({ kind: "turn", turnId: "live", fresh: false });
+      else if (command.op === "rotate") {
+        // An owner rotation: an edit the feed cannot express.
+        owner[0].text += "!";
+        push({ kind: "turn", turnId: "live", fresh: false }, answer(owner[0].id, "?", true));
+      } else if (command.op === "mismatch") push(answer(owner[0].id, "dup", true));
+      else if (command.op === "scroll") view.scroll(command.at);
+      else if (command.op === "resize") view.resize(command.height);
+      else if (command.op === "tick") await tick(command.ms);
+      else if (command.op === "type") {
+        draft = command.text;
+        type(draft);
+      } else {
+        const sendable = !!draft.trim() && new TextEncoder().encode(draft).length <= 16384;
+        document.getElementById("send").click();
+        await tick();
+        if (sendable) {
+          sentCount++;
+          draft = "";
+        }
+        expect(dispatches(calls)).toBe(sentCount);
+      }
+      await tick();
+      const blocked = !draft.trim() || new TextEncoder().encode(draft).length > 16384;
+      expect(sendBlocked()).toBe(blocked);
+      expect(document.getElementById("send").disabled).toBe(false);
+    }
+    // Settle the turn and let any coalesced read finish.
+    push({ kind: "turn", turnId: "live", fresh: false });
+    await tick(1000);
+    const latestIndex = owner.findLastIndex(row => row.role === "assistant");
+    const expected = owner.map((row, index) => {
+      const node = messageArticle(row.role, "message", row.text, index === latestIndex, () => {});
+      node.dataset.key = row.id;
+      return node.outerHTML;
+    });
+    expect([...detail.querySelectorAll("article")].map(node => node.outerHTML)).toEqual(expected);
+  }), { numRuns: 5 });
 });

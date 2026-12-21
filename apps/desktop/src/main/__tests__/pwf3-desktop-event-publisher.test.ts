@@ -12,6 +12,7 @@ import { OperatorRequestService } from "../operator-requests/operator-request-se
 import type { OwnerQueueEvents } from "../owner-queue-services";
 import { createDesktopPlatformHandlers, type DesktopPlatformServices } from "../federation/pwf3-desktop-platform-handlers";
 import { createDesktopEventPublisher } from "../federation/pwf3-desktop-event-publisher";
+import { historySegments } from "../app-server/pwf3-history-projection";
 
 const { SUB_OPEN, SUB_RESET, EVENT_BATCH, SUB_ACK } = Pwf3FrameType.EventStream;
 const thread = { backend: "codex", threadId: "same" } as const;
@@ -924,4 +925,65 @@ it("publishes exactly twenty owner batches per second of tiny registry fragments
     publisher.dispose();
     vi.useRealTimers();
   }
+});
+
+// A streamed answer's completion must not cost every follower a snapshot.
+async function completeAnswer(final: string, output = final) {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const { backend, threadId } = thread;
+  const receiver = await watch("a", "thread", thread, feed.cursor());
+  publisher.agent("a", { backend, notification: { method: "turn/started", params: { threadId, turn: { id: "t" } } } });
+  for (const delta of ["λ", "ab"]) {
+    publisher.agent("a", { backend, notification: {
+      method: "item/agentMessage/delta", params: { threadId, turnId: "t", itemId: "i", delta },
+    } });
+  }
+  const completed = { backend, notification: { method: "item/completed", params: {
+    threadId, turnId: "t", item: { type: "agentMessage", id: "i", text: final },
+  } } } as unknown as AgentEvent;
+  publisher.agent("a", completed);
+  publisher.agent("a", completed);
+  // A provider page that still lags behind the completion.
+  const view = feed.capture({
+    length: 1, snapshotId: "page", snapshot: { epoch: 0n, seq: 0n }, indexOf: () => 0,
+    at: () => ({ turnId: "t", items: historySegments([{ itemId: "i", role: "assistant", origin: "message", offset: 0, content: "λ" }]) }),
+  });
+  publisher.agent("a", { backend, notification: { method: "turn/completed", params: {
+    threadId, turnId: "t", turn: { id: "t", status: "completed", output: [{ type: "text", text: output }] },
+  } } });
+  // Every committed record reaches the follower before dispose ends it.
+  const expected = Number(feed.cursor().seq);
+  await vi.waitFor(() => expect(receiver.batches().length + receiver.reasons().length).toBeGreaterThanOrEqual(
+    receiver.reasons().length ? 1 : expected));
+  const types = receiver.types();
+  type Batch = { events: { turnId: string; items: { itemId: string; offset: number; content: unknown }[] }[] };
+  const batches = receiver.batches() as Batch[];
+  const live = batches.flatMap(batch => batch.events).flatMap(event => event.items)
+    .map(item => item.content).join("");
+  const snapshot = view.at(0).items.filter(item => item.itemId === "i").map(item => item.content).join("");
+  publisher.dispose();
+  return { types, batches, live, snapshot };
+}
+
+it("keeps the feed live when a streamed answer completes with exactly its streamed text", async () => {
+  const { types, batches, live, snapshot } = await completeAnswer("λab");
+  expect(types.filter(type => type === SUB_RESET)).toEqual([]);
+  expect(live).toBe("λab");
+  expect(snapshot).toBe(live);
+  expect(batches.at(-1)).toMatchObject({ events: [{ turnId: "t", items: [] }] });
+});
+
+it("appends a completion's unstreamed remainder at its byte offset and keeps parity with a lagging snapshot", async () => {
+  const { types, batches, live, snapshot } = await completeAnswer("λab, done");
+  expect(types.filter(type => type === SUB_RESET)).toEqual([]);
+  expect(batches.flatMap(batch => batch.events).flatMap(event => event.items).at(-1))
+    .toMatchObject({ itemId: "i", offset: 4, content: ", done" });
+  expect(live).toBe("λab, done");
+  expect(snapshot).toBe(live);
+});
+
+it("still requires a snapshot when a completion rewrites streamed text", async () => {
+  const { types } = await completeAnswer("Different");
+  expect(types).toContain(SUB_RESET);
 });
