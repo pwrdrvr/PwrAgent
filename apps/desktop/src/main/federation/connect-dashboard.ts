@@ -298,7 +298,7 @@ export class ConnectDashboard {
         baseline_token: randomBytes(16), next_cursor: more ? token : undefined,
       };
       return page;
-    }, limit, metadata);
+    }, limit, undefined, metadata);
     if (!encoded.ok) return encoded;
     const key = history ?? phone;
     if (history && !prior) {

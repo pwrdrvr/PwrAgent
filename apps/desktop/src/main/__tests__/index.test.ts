@@ -52,6 +52,7 @@ const startDesktopAutomationServiceMock = vi.fn();
 const registerApplicationIpcHandlersMock = vi.fn();
 const disposeApplicationIpcHandlersMock = vi.fn();
 const registerAutomationIpcHandlersMock = vi.fn();
+const registerPersonaIpcMock = vi.fn();
 const disposeAutomationIpcHandlersMock = vi.fn();
 const registerAppMetadataIpcHandlersMock = vi.fn();
 const disposeAppMetadataIpcHandlersMock = vi.fn();
@@ -232,10 +233,15 @@ const closeMcpConnectionGatewayServiceMock = vi.fn<() => Promise<void>>();
 const registerMessagingRbacIpcHandlersMock = vi.fn();
 const setApplicationMenuMock = vi.fn();
 const activeProfileMenuItem = { checked: true };
+const allMachinesMenuItem = { checked: false };
 const buildFromTemplateMock = vi.fn((template: unknown) => ({
   kind: "menu",
   template,
-  getMenuItemById: () => activeProfileMenuItem,
+  getMenuItemById: (id: string) => {
+    if (id === "active-profile") return activeProfileMenuItem;
+    if (id === "all-machines") return allMachinesMenuItem;
+    return undefined;
+  },
 }));
 const shellOpenExternalMock = vi.fn(async () => undefined);
 const shellOpenPathMock = vi.fn(async () => "");
@@ -508,6 +514,10 @@ vi.mock("../shell/ipc/applications", () => ({
 vi.mock("../shell/ipc/automation-ipc", () => ({
   registerAutomationIpcHandlers: registerAutomationIpcHandlersMock,
   disposeAutomationIpcHandlers: disposeAutomationIpcHandlersMock,
+}));
+
+vi.mock("../shell/ipc/persona-ipc", () => ({
+  registerPersonaIpc: registerPersonaIpcMock,
 }));
 
 vi.mock("../shell/ipc/app-metadata", () => ({
@@ -798,6 +808,7 @@ vi.mock("../profile", () => ({
   resolveProfileDir: vi.fn((name: string) => resolve(process.env.PWRAGENT_HOME ?? "test-pwragent-root", "profiles", name)),
   setActiveProfileNameForBootstrapGraduation: vi.fn((name: string) => name),
   getProcessRuntimeIdentity: () => ({ instanceId: "runtime-v2-startup-fixture", startedAt: 1 }),
+  isProcessAlive: vi.fn((pid: number) => pid === process.pid),
   isProfileRuntimeIdentityLive: vi.fn(() => false),
   startProfileFocusRequestWatcher: startProfileFocusRequestWatcherMock,
   resolveProfileBootDecision: resolveProfileBootDecisionMock,
@@ -874,6 +885,7 @@ vi.mock("../app-server/backend-registry", () => { const mocked = {
     prepareAgentRestartVerification: vi.fn(async () => () => {}),
     setPwrAgentStarMapHandler: setPwrAgentStarMapHandlerMock,
     setPwrAgentFactoryHandler: setPwrAgentFactoryHandlerMock,
+    setSetupProposals: vi.fn(),
     setPwrAgentThreadTodoHandler: vi.fn(),
     listPendingServerRequests: vi.fn(() => []),
     setPwrAgentOpenAIDecisionsHandler: setPwrAgentOpenAIDecisionsHandlerMock,
@@ -982,6 +994,9 @@ describe("bootstrapApp", async () => {
   it.each(["desktop", "headless"] as const)("%s host preserves the recorded owner hooks and starts intake only after all bindings", async (hostName) => {
     const advisory = await import("../bundled-git-lfs-advisory");
     const pendingWakes = await import("../app-server/navigation-detail-service");
+    const capabilities = await import("../app-server/owner-capabilities");
+    const rendererSpy = vi.spyOn(capabilities, "subscribeLocalTranscript");
+    onTestFinished(() => rendererSpy.mockRestore());
     const advisorySpy = vi.spyOn(advisory, "setBundledGitLfsAdvisory");
     const projectorSpy = vi.spyOn(pendingWakes, "setNavigationDetailPendingWakesProjector");
     const progress = await import("../managed-runtime-progress");
@@ -1017,6 +1032,7 @@ describe("bootstrapApp", async () => {
       ...recordOwnerCalls(getDesktopBackendRegistry, "registry", /^(set|on)/),
       ...recordOwnerCalls(getDesktopFederationRuntime, "federation", /^(set|on)/),
       ...recordOwnerCalls(getDesktopConfigStore, "config", /^subscribe(CodexModelProviders)?$/),
+      ...recordCall("renderer.subscribe", rendererSpy),
       ...recordCall("setBundledGitLfsAdvisory", advisorySpy),
       ...recordCall("setNavigationDetailPendingWakesProjector", projectorSpy),
       ...recordCall("subscribeManagedRuntimeProgress", progressSpy),
@@ -1049,7 +1065,9 @@ describe("bootstrapApp", async () => {
     const coreHandlers = legacyHandlers.flatMap((name) => {
       if (name === "registry.setThreadPullRequestCanonicalizer") return [name, "registry.setStackThreadActivityReader"];
       if (name === "registry.setPwrAgentAppManagementHandler") return ["registry.setResourceCheckoutHandler", name];
-      if (name === "registry.setPwrAgentOpenAIDecisionsHandler") return [name, "registry.setPwrAgentFactoryHandler", "registry.setResearchHandler"];
+      if (name === "registry.setPwrAgentOpenAIDecisionsHandler") {
+        return [name, "registry.setSetupProposals", "registry.setPwrAgentFactoryHandler", "registry.setResearchHandler"];
+      }
       if (name === "registry.setFederatedThreadMutationHandler") return [name, "registry.setFederatedThreadReactionsHandler"];
       if (name === "setNavigationDetailPendingWakesProjector") return [name, "federation.setFactoryPeerHandler"];
       if (name === "registry.setMessagingAgentToolService") return [name, "registry.setMessagingWorkingUpdatesSettings"];
@@ -1068,6 +1086,8 @@ describe("bootstrapApp", async () => {
       "registry.setPwrAgentThreadTodoHandler",
     ];
     expect(events.filter(isHandler)).toEqual([...handlers, "registry.setFactoryPoolPathLookup"]);
+    // A single owner listener now carries the renderer subscription.
+    expect(events.filter(name => name === "transcripts.subscribe")).toHaveLength(1);
     // Core subscribers retain their recorded order.
     const coreSubscriber = /^(maintenance|working|renderer)\.subscribe$/;
     expect(events.filter((name) => coreSubscriber.test(name)))
@@ -1086,6 +1106,8 @@ describe("bootstrapApp", async () => {
     expect(events.filter((name) => name.startsWith("config."))).toEqual([
       ...(hostName === "desktop" && process.platform === "darwin" && process.arch === "arm64" ? ["config.subscribe"] : []),
       "config.subscribe",
+      "config.subscribe",
+      // [observability]: a saved Telemetry export change reaches the hub.
       "config.subscribe",
       "config.subscribe",
       "config.subscribeCodexModelProviders",
@@ -1230,6 +1252,7 @@ describe("bootstrapApp", async () => {
     checkForAppUpdatesNowMock.mockReset();
     showAppLogWindowMock.mockReset();
     registerAutomationIpcHandlersMock.mockReset();
+    registerPersonaIpcMock.mockReset();
     disposeAutomationIpcHandlersMock.mockReset();
     showChangelogWindowMock.mockReset();
     showLicenseWindowMock.mockReset();
@@ -1721,6 +1744,8 @@ describe("bootstrapApp", async () => {
     );
     expect(startAppServerOwnerNavigationMock).toHaveBeenCalledTimes(1);
     expect(registerAgentIpcHandlersMock).toHaveBeenCalledTimes(1);
+    expect(registerPersonaIpcMock).toHaveBeenCalledOnce();
+    expect(registerPersonaIpcMock).toHaveBeenCalledBefore(createMainWindowMock);
     expect(registerScheduledActionIpcHandlersMock).toHaveBeenCalledTimes(1);
     expect(registerApplicationIpcHandlersMock).toHaveBeenCalledTimes(1);
     expect(registerComposerDraftIpcHandlersMock).toHaveBeenCalledTimes(1);
@@ -3222,6 +3247,7 @@ describe("bootstrapApp", async () => {
     await vi.waitFor(() => expect(quitMock).toHaveBeenCalledOnce());
     expect(createMainWindowMock).not.toHaveBeenCalled();
     expect(registerAgentIpcHandlersMock).not.toHaveBeenCalled();
+    expect(registerPersonaIpcMock).not.toHaveBeenCalled();
   });
 
   it("flushes every capture before closing windows and permits the reentrant quit", async () => {

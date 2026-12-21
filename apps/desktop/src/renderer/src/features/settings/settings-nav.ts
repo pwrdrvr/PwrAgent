@@ -137,7 +137,7 @@ export const SETTINGS_SECTION_SEARCH_KEYWORDS: Partial<Record<SettingsSection, r
   models: ["models", "providers", "agents"],
   plugins: ["mcp", "connections", "servers", "tools"],
   pricing: ["cost", "spend", "credits"],
-  troubleshooting: ["logs", "diagnostics", "debug"],
+  troubleshooting: ["logs", "diagnostics", "debug", "telemetry", "opentelemetry", "otlp"],
 };
 
 /** Sections whose nav row expands into a sub-list (thread-list caret). */

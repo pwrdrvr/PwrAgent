@@ -22,7 +22,8 @@ import {
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { copyText } from "../../../lib/copy-text";
 import type { NavigationDirectoryView } from "../../../lib/navigation-loaded-rows";
-import { needsRepoPrefix } from "../../navigation/ThreadRow";
+import { createRepoPrefixMatcher } from "../../pr-status/thread-pr-repository";
+import { indexStackMemberships } from "../../stacks/stack-pr-data";
 import { ThreadRowPrChip } from "../../navigation/ThreadRowPrChips";
 import { BranchPicker, buildLocalBranchPickerOptions } from "../../composer/BranchPicker";
 import { REMOTE_NATIVE_PICKER_TOOLTIP } from "../../composer/native-picker-boundary";
@@ -425,6 +426,8 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
   const targetPrs = gitTarget === primaryDirectory
     ? primaryFolderPullRequests(props.thread)
     : (props.thread.prs ?? []).filter((pr) => pullRequestMatchesRepositoryKey(pr, gitTarget?.repositoryKey));
+  const matchesRepoPrefix = createRepoPrefixMatcher(props.thread, props.thread.prs ?? []);
+  const stackIndex = targetPrs.length > 0 ? indexStackMemberships(props.thread) : undefined;
   const workingState = gitTarget === primaryDirectory ? props.thread.gitWorkingState : undefined;
   const onPrimary = Boolean(gitTarget) && gitTarget === primaryDirectory;
   // Branch names come from the owner's repository: a worktree shares its
@@ -594,14 +597,18 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
               </button>
             </li>
           ) : null}
-          {targetPrs.map((pr, index) => (
+          {targetPrs.map((pr, index) => {
+            const stackMember = stackIndex?.forPr(pr);
+            return (
             <li key={`${pr.provider}/${pr.org}/${pr.repo}#${pr.number}`} className="details-row details-row--pr">
               {/* The sidebar row's chip and card, opening beside the chip: the
                   thread's PRs are its attachments, so the card can merge them. */}
               <ThreadRowPrChip
                 thread={props.thread}
                 pr={pr}
-                showRepoPrefix={needsRepoPrefix(props.thread, pr, props.thread.prs ?? [])}
+                stackMember={stackMember ?? null}
+                stackShowsTag={stackMember ? stackIndex?.showsTag(stackMember, pr) : false}
+                showRepoPrefix={matchesRepoPrefix(pr)}
                 cardPlacement="inline"
                 // The card sits partly outside an unpinned rail.
                 onCardOpenChange={props.onPrCardOpenChange}
@@ -620,7 +627,8 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
               </span>
               {index === 0 && gitTarget === primaryDirectory ? props.autoFix : null}
             </li>
-          ))}
+            );
+          })}
         </ul>
       ) : null}
       {note ? (

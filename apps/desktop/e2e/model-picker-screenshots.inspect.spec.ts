@@ -145,36 +145,39 @@ test("captures the model pickers this change touched", async () => {
       await page.keyboard.press("Escape");
     });
 
-    await surface(page, failures, "automation editor", async () => {
-      await page.getByRole("button", { name: "Open automations" }).first().click();
-      await page.getByRole("button", { name: /New Automation/ }).click();
-      await expect(page.getByText("New automation", { exact: true })).toBeVisible();
+    const [automations] = await Promise.all([
+      app.electronApp.waitForEvent("window"),
+      page.getByRole("button", { name: "Open automations" }).first().click(),
+    ]);
+    await automations.waitForURL(/#automations\?/);
+    await surface(automations, failures, "automation editor", async () => {
+      await automations.getByRole("button", { name: /New Automation/ }).click();
+      await expect(automations.getByText("New automation", { exact: true })).toBeVisible();
       await dismissNotices();
       // Model, access and tools sit under the collapsed Advanced settings row.
-      await page.getByText(/^Advanced settings/).click();
+      await automations.getByText(/^Advanced settings/).click();
       // Provider, model and reasoning chips before the model pill, one pill
       // after: the spec runs on both.
-      const provider = page.getByRole("button", { name: /^Automation model provider/ });
-      const chip = page.getByRole("button", { name: /^Automation model(?::|$)/ });
+      const provider = automations.getByRole("button", { name: /^Automation model provider/ });
+      const chip = automations.getByRole("button", { name: /^Automation model(?::|$)/ });
       await chip.scrollIntoViewIfNeeded();
       if (await provider.count()) {
         await provider.click();
-        await page.getByRole("option", { name: /OpenAI|Codex/ }).first().click();
+        await automations.getByRole("option", { name: /OpenAI|Codex/ }).first().click();
         await chip.click();
-        const list = page.getByRole("listbox", { name: /^Automation model(?! provider)/ }).first();
+        const list = automations.getByRole("listbox", { name: /^Automation model(?! provider)/ }).first();
         await expect(list).toBeVisible();
-        await captureRegion(page, "automation-model.png", [provider, chip, list]);
+        await captureRegion(automations, "automation-model.png", [provider, chip, list]);
       } else {
         await chip.click();
-        const panel = page.getByRole("dialog", { name: "Automation model" });
+        const panel = automations.getByRole("dialog", { name: "Automation model" });
         await panel.getByRole("listbox", { name: "Provider" })
           .getByRole("option", { name: /OpenAI|Codex/ }).first().click();
         await expect(panel).toBeVisible();
-        await captureRegion(page, "automation-model.png", [chip, panel]);
+        await captureRegion(automations, "automation-model.png", [chip, panel]);
       }
     }, async () => {
-      await page.keyboard.press("Escape");
-      await page.getByRole("button", { name: /Exit Automations/ }).click({ timeout: 5_000 });
+      await automations.close();
     });
 
     await surface(page, failures, "settings helper model", async () => {

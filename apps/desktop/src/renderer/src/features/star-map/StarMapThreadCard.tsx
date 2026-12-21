@@ -1,9 +1,12 @@
 import { memo, useMemo, type CSSProperties } from "react";
 import { useEventCallback } from "../../lib/useEventCallback";
-import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import {
+  buildPullRequestStatusKey,
+  buildThreadIdentityKey,
+  type NavigationThreadSummary,
+} from "@pwragent/shared/contracts/navigation";
 import { type CelestialIconId } from "@pwragent/shared/contracts/celestial";
 import { CelestialIcon } from "../../icons";
-import { stackHoldForPr } from "../stacks/stack-presentation";
 import { ThreadRowPrChip } from "../navigation/ThreadRowPrChips";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import {
@@ -11,7 +14,8 @@ import {
   type StarMapCardMenuAction,
 } from "./StarMapCardMenu";
 import { ThreadMetaChips } from "../navigation/ThreadMetaChips";
-import { needsRepoPrefix } from "../navigation/ThreadRow";
+import { createRepoPrefixMatcher } from "../pr-status/thread-pr-repository";
+import { indexStackMemberships } from "../stacks/stack-pr-data";
 import {
   getThreadRowStatus,
   isThreadRemoteWorkHere,
@@ -352,20 +356,31 @@ const StarMapThreadCardContent = memo(function StarMapThreadCardContent(
                 : 1,
             }}
           />
-          {visiblePullRequests(thread.prs, props.cardFields).filter((pr) => !stackHoldForPr(thread, pr)).map((pr) => (
-            // The sidebar row's chip: its watch, stack tag, and enterable
-            // card with Copy URL and merge. The card opens beside the chip,
-            // not beside a sidebar, and portals out of the map's DOM; it
-            // stops its own presses, and the map leaves its Escape alone.
-            <ThreadRowPrChip
-              key={`${pr.org}/${pr.repo}#${pr.number}`}
-              thread={thread}
-              pr={pr}
-              showRepoPrefix={needsRepoPrefix(thread, pr, thread.prs ?? [])}
-              cardPlacement="inline"
-              onOpen={openPullRequestInBrowser}
-            />
-          ))}
+          {(() => {
+            const visiblePrs = visiblePullRequests(thread.prs, props.cardFields);
+            if (visiblePrs.length === 0) return null;
+            const matchesRepoPrefix = createRepoPrefixMatcher(thread, thread.prs ?? []);
+            const stackIndex = indexStackMemberships(thread);
+            return visiblePrs.map((pr) => {
+              const stackMember = stackIndex.forPr(pr);
+              // The sidebar row's chip: its watch, stack tag, and enterable
+              // card with Copy URL and merge. The card opens beside the chip,
+              // not beside a sidebar, and portals out of the map's DOM; it
+              // stops its own presses, and the map leaves its Escape alone.
+              return (
+                <ThreadRowPrChip
+                  key={buildPullRequestStatusKey(pr)}
+                  thread={thread}
+                  pr={pr}
+                  stackMember={stackMember ?? null}
+                  stackShowsTag={stackMember ? stackIndex.showsTag(stackMember, pr) : false}
+                  showRepoPrefix={matchesRepoPrefix(pr)}
+                  cardPlacement="inline"
+                  onOpen={openPullRequestInBrowser}
+                />
+              );
+            });
+          })()}
         </span>
       </div>
     </div>

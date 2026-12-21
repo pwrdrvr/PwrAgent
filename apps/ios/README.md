@@ -85,9 +85,8 @@ forget the old entry and pair again.
 
 Threads opens with all loaded work by recent activity. Each current owner
 sorts its own inventory before paging. Older owners may return Attention
-rows first. A page contains up to 50 rows. Scrolling near the end of All
-loads the next available pages, with up to four automatic reads at once.
-More threads remains available for manual paging and assistive input.
+rows first. A page contains up to 50 rows. Scrolling near the end loads the next available pages, including while
+filtering or searching, with up to four automatic reads at once.
 
 Attention is a separate lens. The owner supplies membership, request kind,
 unread and pinned flags, and a bounded summary of up to eight attached
@@ -120,19 +119,30 @@ a refresh before sending when the owner reports changes. Updates arrive at
 turn and item boundaries, without token streaming or background push. Paged
 replay returns message text. It omits terminal access, tools, attachments,
 workspace transfers, new threads, steering, approvals and remote routing.
-A phone can save 32 computers. Private inventories start up to four initial
-connections at once. Each owner allows up to 16 devices. Opening a thread
-closes dashboard sessions and subscribes to just the selected computer.
-The list stays in memory during a brief interruption. Closing a session
-drops its authority immediately. Retained rows expire after 90 seconds
-unless revalidated by a fresh read or an authorized resume. A refusal, identity mismatch
-or loss of read permission removes affected rows immediately. A transport
-close alone can also mean revocation, so the phone treats retained rows
-as stale and requires a live authorized session to open or send.
-On private inventories, Try again retries a failed page. For an expired page or new activity, refresh
-the affected computer to reload the browsed range. The phone replaces those
-pages together only after they all load. The header refreshes all lists
-in place and retries lost connections.
+A phone can save 32 computers. Initial dashboard connections and reconnects
+share four dial slots. Each owner allows up to 16 devices. Opening a thread
+pushes over the mounted dashboard while dashboard subscriptions stay live
+underneath. Backgrounding a detail view closes its sessions.
+
+A live single-gateway dashboard keeps its connection for a background
+absence shorter than five seconds. On return or a network path change,
+the phone tests the encrypted session with one outstanding PING. A missing
+PONG closes the session after three seconds. The first reconnect after a
+path change can run immediately. Other transient failures use exponential
+backoff with jitter, capped at 30 seconds. Ten seconds of stable service
+reset the delay. The supervisor never submits a reply. Choose **Filters**
+then **Recheck dashboard** to bypass the local delay. Requests share a result
+until the refreshed range is applied, the attempt fails or the view closes.
+
+Closing a session drops its authority immediately. Retained rows expire
+after 90 seconds unless
+revalidated by a fresh read or an authorized resume. A refusal, identity
+mismatch or loss of read permission removes affected rows immediately. A
+transport close alone can also mean revocation, so the phone treats retained
+rows as stale and requires a live authorized session to open or send. Failed
+pages retry automatically with backoff. For an expired page or new activity,
+refresh the affected computer to reload the browsed range. The phone replaces
+those pages together only after they all load.
 
 An approved sender can submit one pending text reply per computer, up to
 16 KiB. The phone stores an ID and pending reply in the device Keychain before

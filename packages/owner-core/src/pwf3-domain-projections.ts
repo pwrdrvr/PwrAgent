@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { NavigationDirectoryGitStatus, NavigationGitBranchDetail } from "@pwragent/shared/contracts/navigation";
 import {
@@ -193,7 +194,7 @@ export function buildPeerDirDelta(
   if (newSeq <= baseSeq) throw new RangeError("Directory sequence must advance");
   const remaining = new Map(previous.map((peer) => [peer.peerId, peer]));
   const upserts: PeerDirectoryEntry[] = [];
-  for (const { peerId, displayName, coreFeatures, domainProfiles, statusFlags } of current) {
+  for (const { peerId, displayName, coreFeatures, domainProfiles, statusFlags, desktop } of current) {
     const old = remaining.get(peerId);
     remaining.delete(peerId);
     let profilesChanged = old?.domainProfiles.size !== domainProfiles.size;
@@ -203,10 +204,11 @@ export function buildPeerDirDelta(
       if (old?.domainProfiles.get(id) !== version) profilesChanged = true;
     }
     if (!old || old.displayName !== displayName || old.coreFeatures !== coreFeatures
-      || old.statusFlags !== statusFlags || profilesChanged) {
+      || old.statusFlags !== statusFlags || profilesChanged || !isDeepStrictEqual(old.desktop, desktop)) {
       upserts.push({
         peerId, displayName, coreFeatures: u64(coreFeatures),
         domainProfiles: new Map(domainProfiles), statusFlags: unsigned(statusFlags),
+        ...(desktop && { desktop: structuredClone(desktop) }),
       });
     }
   }

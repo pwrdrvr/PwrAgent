@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { FEDERATION_CAPABILITIES } from "@pwragent/shared/contracts/federation";
+import { FEDERATION_CAPABILITIES, type FederationHealthStatus } from "@pwragent/shared/contracts/federation";
 import { Pwf3CollectionId, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import type { DurableTurnReceipt, SubmitDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
@@ -585,7 +585,8 @@ topologyTest("keeps the paired four-node topology on PWF3 through migration, pro
     expect(reads).toBeLessThanOrEqual(2 * advertised.length);
   }
   const beforeRead = await counters();
-  await expect(directoryRead()).resolves.toMatchObject({ ok: true });
+  // B → A → C → D has no end-to-end version for desktop directory metadata.
+  await expect(directoryRead()).resolves.toMatchObject({ ok: true, firstKeys: [1, 2, 3, 4, 5] });
   await assertHops(beforeRead, ["2/collection.read/plain"]);
   await call("D", "holdRead", ids.B);
   const pending = call("B", "cancellableRead", { id: ids.D,
@@ -671,3 +672,62 @@ topologyTest("keeps the paired four-node topology on PWF3 through migration, pro
   expect((await state("C")).paths.slice(beforeRollback)).toEqual(["/", "/v3/fed/ws"]);
   expect((await state("C")).migrations).toEqual([]);
 }, 45_000);
+
+topologyTest("requires explicit Settings recovery after an independent gateway rollback", async () => {
+  const { call, replace, state, ports, ids, backend } = await pairTopology("auto");
+  const health = (name: Name) => call<FederationHealthStatus>(name, "health");
+  const configure = (protocolMode: "legacy" | "auto") => call("B", "configure", { protocolMode });
+  expect(await call("B", "shells")).toBe(true);
+  await replace("A", ports.A, "force_legacy");
+  await wait(async () => {
+    expect((await state("A")).paths).toContain("/v3/fed/ws");
+    expect((await health("B")).gatewayProtocol).toEqual({
+      state: "native_unavailable", refusal: "migration_pinned",
+    });
+  });
+  expect((await state("A")).paths).not.toContain("/");
+  await configure("legacy");
+  const recovered = { state: "explicit_legacy_override", negotiated: "legacy" };
+  await wait(async () => expect((await health("B")).gatewayProtocol).toEqual(recovered));
+  await replace("B");
+  await wait(async () => expect((await health("B")).gatewayProtocol).toEqual(recovered));
+  expect((await state("A")).paths.filter(path => path === "/")).toHaveLength(2);
+  await expect(backend("B", "A", "getProjectPage", {})).resolves.toHaveProperty("directories");
+  await configure("auto");
+  await wait(async () => expect((await health("B")).gatewayProtocol?.state).toBe("native_unavailable"));
+  await call("A", "configure", { allowRemoteShells: false });
+  await replace("A", ports.A, "auto");
+  await wait(async () => expect((await health("B")).gatewayProtocol).toEqual({
+    state: "native_required", negotiated: "pwf3",
+  }));
+  expect((await state("B")).pwf3).toBe(ids.A);
+  expect(await call("B", "shells")).toBe(false);
+  expect((await state("A")).paths).not.toContain("/");
+  await expect(backend("B", "A", "getProjectPage", {})).resolves.toHaveProperty("directories");
+}, 30_000);
+
+topologyTest("keeps authenticated links visible across telemetry loss and reconnect", async () => {
+  const { call, ids, state, replace, ports } = await pairTopology("auto");
+  const health = (name: Name) => call<FederationHealthStatus>(name, "health");
+  for (const name of ["A", "B"] as const) await call(name, "noObserver", name === "A");
+  const check = async () => {
+    for (const [name, id, direction] of [["A", ids.B, "incoming"], ["B", ids.A, "outgoing"]] as const) {
+      const snapshot = await health(name);
+      expect(snapshot.activeConnections?.filter(c => c.peerId === id)).toMatchObject([{ direction, protocol: "pwf3" }]);
+      expect(snapshot.peers.find(p => p.id === id)).toMatchObject({ protocolVersion: 3, transportProtocol: "pwf3" });
+      const telemetry = await call<{ peers: { peerId: string }[] }>(name, "telemetry");
+      expect(telemetry.peers.find(p => p.peerId === id)).toMatchObject({ protocol: "pwf3", direction });
+    }
+  };
+  await check();
+  await call("B", "disconnect");
+  await wait(async () => expect((await state("B")).pwf3).toBe(ids.A));
+  await wait(check);
+  expect((await health("B")).peers.find(p => p.id === ids.C)?.transportProtocol).toBeUndefined();
+  await replace("C", ports.C, "force_legacy");
+  await wait(async () => {
+    const links = (await health("A")).activeConnections;
+    expect(links?.find(c => c.peerId === ids.C)).toMatchObject({ protocol: "legacy" });
+    expect(links?.find(c => c.peerId === ids.B)).toMatchObject({ protocol: "pwf3" });
+  });
+}, 30_000);

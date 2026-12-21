@@ -439,3 +439,38 @@ it("accepts reviewFix on durable turn requests and rejects non-boolean reviewFix
     .digest("hex");
   await expect(service.submit(SCOPE, invalid)).rejects.toMatchObject({ code: "request_invalid" });
 });
+
+it("recovers a durable attachment after an ambiguous backend failure without reclaiming its effect", async () => {
+  let now = NOW;
+  const fixture = setup({ now: () => now, dispatch: async () => { throw new Error("lost acknowledgement"); } });
+  const request = submission();
+  request.request.input.push({ type: "file", name: "demo.bin", mimeType: "application/octet-stream", data: "AP8M6w==" });
+  request.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest(OWNER, request)).digest("hex");
+  const guard = { requireAttachments: true, check: vi.fn() };
+  const result = await fixture.service.submit(SCOPE, request, undefined, guard);
+  expect(result.state).toBe("uncertain");
+  const restarted = fixture.make();
+  expect(await restarted.get(SCOPE, lookup(request), guard.check)).toEqual(result);
+  expect(guard.check).toHaveBeenLastCalledWith(true);
+  expect(await restarted.submit(SCOPE, request, undefined, guard)).toEqual(result);
+  now = NOW + DURABLE_TURN_REQUEST_RETENTION_MS;
+  expect(await restarted.get(SCOPE, lookup(request))).toBeNull();
+  await expect(restarted.submit(SCOPE, request, undefined, guard)).rejects.toMatchObject({ code: "request_expired" });
+  expect(fixture.dispatch).toHaveBeenCalledOnce();
+});
+
+it("does not republish a confirmed start when the durable file queue acknowledgement arrives late", async () => {
+  const fixture = setup({ dispatch: async request => {
+    fixture.service.observeQueueEvent({ ...request, status: "started", turnId: "real" });
+    return { backend: request.backend, threadId: request.threadId, turnId: request.queueEntryId,
+      queueStatus: "queued", queueEntryId: request.queueEntryId };
+  } });
+  const request = submission();
+  request.request.input.push({ type: "file", name: "test.bin", mimeType: "application/octet-stream", data: "AP8M6w==" });
+  request.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest(OWNER, request)).digest("hex");
+  const states: string[] = [];
+  fixture.service.onReceiptChanged((scope, id) => states.push(fixture.service.projection(scope, id)!.state));
+  const receipt = await fixture.service.submit(SCOPE, request, undefined, { check: () => {}, requireAttachments: true });
+  expect(receipt.result?.turnId).toBe("real");
+  expect(states).toEqual(["dispatching", "dispatched"]);
+});

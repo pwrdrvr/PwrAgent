@@ -1,0 +1,822 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import fc from "fast-check";
+import { JSDOM } from "jsdom";
+import { afterEach, expect, it, vi } from "vitest";
+import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
+import { openViewer, ReadError, tuple } from "../packages/federation/relay/viewer";
+
+vi.mock("../packages/federation/relay/viewer", async importOriginal => ({
+  ...await importOriginal(), openViewer: vi.fn(),
+}));
+
+const source = file => readFileSync(new URL("../apps/ios/" + file, import.meta.url), "utf8");
+const computerId = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+const ownerId = computerId(1);
+const officeId = computerId(2);
+const phoneKey = "A".repeat(43);
+
+let dom;
+function teardown() {
+  dom?.window.close();
+  dom = undefined;
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.resetModules();
+  vi.clearAllMocks();
+  vi.restoreAllMocks();
+}
+
+afterEach(teardown);
+
+function installWaapiAndStrictDialog(win) {
+  const animations = [];
+  win.HTMLDialogElement.prototype.showModal = function () {
+    if (this.open) {
+      throw new win.DOMException(
+        "Failed to execute 'showModal' on 'HTMLDialogElement': The element already has an 'open' attribute, and therefore cannot be opened modally.",
+        "InvalidStateError",
+      );
+    }
+    this.open = true;
+    this.__modal = true;
+  };
+  win.HTMLDialogElement.prototype.close = function () {
+    if (!this.open) return;
+    this.open = false;
+    this.__modal = false;
+    this.dispatchEvent(new win.Event("close"));
+  };
+  win.HTMLElement.prototype.animate = function () {
+    let resolve, reject;
+    let settled = false;
+    const finished = new Promise((res, rej) => { resolve = res; reject = rej; });
+    finished.catch(() => {});
+    const anim = {
+      target: this,
+      finished,
+      cancel() {
+        if (settled) return;
+        settled = true;
+        reject(new Error("AbortError"));
+      },
+      finish() {
+        if (settled) return;
+        settled = true;
+        resolve(anim);
+      },
+    };
+    animations.push(anim);
+    return anim;
+  };
+  return {
+    animations,
+    finishNext() {
+      const a = animations.shift();
+      a?.finish();
+      return !!a;
+    },
+    finishAll() {
+      while (animations.length) animations.shift().finish();
+    },
+  };
+}
+
+async function mountPhone({ multiple = false, width = 6, page, waapi: enableWaapi = false, reviews = false, scheduleRead } = {}) {
+  vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
+    Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
+  dom = new JSDOM(source("Web/index.html"), { pretendToBeVisual: true });
+  Object.defineProperty(dom.window, "innerWidth", { configurable: true, value: 375 });
+  Object.defineProperty(dom.window, "innerHeight", { configurable: true, value: 812 });
+  vi.stubGlobal("window", dom.window);
+  vi.stubGlobal("document", dom.window.document);
+  const uncaught = [];
+  dom.window.addEventListener("error", e => { uncaught.push(e.error ?? e.message); e.preventDefault(); });
+  let waapi;
+  if (enableWaapi) {
+    waapi = installWaapiAndStrictDialog(dom.window);
+  } else {
+    dom.window.HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };
+    dom.window.HTMLDialogElement.prototype.close ??= function () {
+      this.open = false;
+      this.dispatchEvent(new dom.window.Event("close"));
+    };
+  }
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+
+  const host = {
+    id: ownerId, hostname: "test.example.com", label: "Studio", key: "A".repeat(43),
+    team: "team.cloudflareaccess.com", device: phoneKey, protocol: 3, provisioned: true,
+  };
+  const hosts = multiple ? [host, { ...host, label: "Office", key: "B".repeat(43), id: officeId }] : [host];
+  const reads = [];
+  const changes = new Map();
+  const offlines = new Map();
+  let opens = 0;
+
+  dom.window.webkit = {
+    messageHandlers: {
+      phone: {
+        postMessage: vi.fn(async ({ action, slot }) => {
+          if (action === "read" && slot === "hosts") return JSON.stringify(hosts);
+          if (action === "public") return phoneKey;
+          if (action === "open") return "ready";
+          return "";
+        }),
+      },
+    },
+  };
+
+  openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline) => {
+    opens++;
+    if (!changes.has(_host.id)) changes.set(_host.id, new Set());
+    if (!offlines.has(_host.id)) offlines.set(_host.id, new Set());
+    changes.get(_host.id).add(invalidate);
+    offlines.get(_host.id).add(offline);
+    signal.addEventListener("abort", () => {
+      changes.get(_host.id)?.delete(invalidate);
+      offlines.get(_host.id)?.delete(offline);
+    }, { once: true });
+    identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
+    return {
+      navigation: 4,
+      offers: [],
+      followText() {},
+      openOwner: () => Object.assign(new dom.window.EventTarget(), { close() {} }),
+      close: () => identity.socket.close(),
+      scopes: 7,
+      read: async (method, args) => {
+        if (scheduleRead) await scheduleRead(_host.id, method);
+        const exact = method === "collection.read" && args.get(2).get(1) === "exact";
+        const cursor = Number(args.get(3) ?? 0);
+        if (exact && (args.get(2).get(2) === "compact" || args.get(2).get(2) === "summary")) {
+          const key = args.get(2).get(3);
+          const prKey = args.get(2).get(4);
+          const row = tuple(key.get(1), undefined, undefined, "Thread " + key.get(1)).set(17, key.get(2));
+          if (prKey) {
+            const num = Number(prKey.get(4));
+            row.set(21, [tuple("github.com", "org", "repo", num, "PR " + num, "passing", "open")]);
+            const res = new Map([[6, [row]], [10, tuple(Date.now())]]);
+            return page ? await page(res, "review:" + num, _host.id) : res;
+          }
+          return new Map([[6, [row]]]);
+        }
+        reads.push([_host.id, method, cursor]);
+        if (method === "thread.history") {
+          const rows = [tuple("0", "assistant", "Hello from thread", "message", 0)];
+          return tuple([tuple("0", rows)], undefined, undefined, tuple(1, 0));
+        }
+        const rows = Array.from({ length: width }, (_, i) => {
+          const id = String(cursor * width + i);
+          const row = tuple(id, undefined, undefined, "Thread " + id);
+          row.set(8, Date.now() - (cursor * width + i) * 60000);
+          row.set(17, "codex");
+          row.set(18, "recent");
+          row.set(20, "Project-" + (i % 3));
+          if (reviews && i < 5) {
+            row.set(21, [tuple("github.com", "org", "repo", i + 1, "PR " + (i + 1), "passing", "open")]);
+          }
+          return row;
+        });
+        const result = new Map([[6, rows], [7, String(cursor + 1)]]);
+        return page ? await page(result, cursor, _host.id) : result;
+      },
+    };
+  });
+
+  const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+  await import("../apps/ios/client");
+  await tick();
+  await tick();
+  const main = document.getElementById("main");
+  return {
+    dom,
+    waapi,
+    uncaught,
+    main,
+    detail: document.getElementById("detail"),
+    drawer: document.getElementById("drawer"),
+    status: document.getElementById("status"),
+    computersSheet: document.getElementById("computers-sheet"),
+    tick,
+    reads,
+    invalidate: (id = ownerId) => { for (const fn of changes.get(id) ?? []) fn(); },
+    drop: (id = ownerId, reason) => { for (const fn of offlines.get(id) ?? []) fn(reason); },
+    opens: () => opens,
+  };
+}
+
+function sendPointer(target, type, x, y, time) {
+  const event = new dom.window.Event(type, { bubbles: true });
+  Object.defineProperty(event, "timeStamp", { value: time });
+  target.dispatchEvent(Object.assign(event, {
+    clientX: x, clientY: y, isPrimary: true, pointerId: 1, button: 0,
+  }));
+}
+
+function mockProjectHitTesting() {
+  const list = document.getElementById("project-list");
+  vi.spyOn(list, "getBoundingClientRect").mockImplementation(() => ({
+    top: 48, bottom: 600, left: 0, right: 293, width: 293, height: 552,
+  }));
+  document.elementFromPoint = (_x, y) => {
+    const rows = [...list.querySelectorAll("[data-project]")];
+    const index = Math.floor((y - 48) / 48);
+    return rows[index] ?? null;
+  };
+}
+
+// Fix 1 (P0): Going back from a thread must keep the dashboard mounted and live,
+// without reconnecting or purging after 90s.
+it("property (Fix 1): returning from a thread keeps the live dashboard mounted across arbitrary dwell times", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.integer({ min: 91_000, max: 180_000 }),
+    fc.integer({ min: 40, max: 500 }),
+    async (dwellMs, scrollTop) => {
+      teardown();
+      let officeVersion = 0;
+      const { main, tick, invalidate, opens } = await mountPhone({
+        multiple: true,
+        width: 3,
+        page: (result, _cursor, id) => {
+          result.delete(7);
+          if (id === officeId) {
+            for (const row of result.get(6)) row.set(4, "Office v" + officeVersion + " #" + row.get(1));
+          }
+          return result;
+        },
+      });
+      main.scrollTop = scrollTop;
+      const beforeRows = [...main.querySelectorAll(".thread")];
+      expect(beforeRows.length).toBe(6);
+      const studioRow = beforeRows.find(row => JSON.parse(row.dataset.key)[0] === ownerId);
+      const opensBeforeThread = opens();
+
+      studioRow.click();
+      await tick();
+      const opensInThread = opens();
+      const detail = document.getElementById("detail");
+      if (detail) {
+        expect(detail.hidden).toBe(false);
+        expect(document.getElementById("detail-main").querySelector("article")?.textContent).toContain("Hello from thread");
+      }
+
+      // Dwell past the 90s cache expiry window while a sibling computer updates.
+      officeVersion = 1;
+      invalidate(officeId);
+      await tick(dwellMs);
+
+      document.getElementById("back").click();
+      await tick();
+
+      // Returning must NOT reconnect dashboard owners or rebuild/blank the list.
+      expect(opens()).toBe(opensInThread);
+      expect(opensInThread).toBeLessThanOrEqual(opensBeforeThread + 1);
+      expect(main.contains(studioRow)).toBe(true);
+      expect(main.scrollTop).toBe(scrollTop);
+      expect(main.textContent).not.toContain("Connecting…");
+      expect(main.textContent).toContain("Office v1");
+    },
+  ), { numRuns: 5 });
+});
+
+// Fix 3 (P1): Live updates during an edge pull must not cancel the gesture and
+// must keep the highlighted project by name even when rows shift.
+it("property (Fix 3): live updates during an edge pull keep the gesture active and preserve the highlighted project by name", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.uniqueArray(fc.constantFrom("Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"), { minLength: 3, maxLength: 5 }),
+    fc.integer({ min: 0, max: 4 }),
+    fc.integer({ min: 1, max: 2 }),
+    async (baseProjects, pickSeed, insertCount) => {
+      teardown();
+      const sorted = [...baseProjects].sort((a, b) => a.localeCompare(b));
+      const targetIndex = pickSeed % sorted.length;
+      const targetName = sorted[targetIndex];
+      let projects = [...sorted];
+
+      const { main, tick, invalidate } = await mountPhone({
+        width: 1,
+        page: result => {
+          result.delete(7);
+          result.set(6, projects.map((project, i) => {
+            const row = tuple("t-" + i, undefined, undefined, "Thread " + project);
+            row.set(8, Date.now() - i * 1000).set(17, "codex").set(18, "recent").set(20, project);
+            return row;
+          }));
+          return result;
+        },
+      });
+      mockProjectHitTesting();
+
+      const drawer = document.getElementById("drawer");
+      const targetY = 48 + targetIndex * 48 + 20;
+      const startY = targetY - 24;
+
+      // Pull past 0.9W (293 * 0.9 = 263.7) and slide vertically >= 12pt onto targetName.
+      sendPointer(main, "pointerdown", 5, startY, 0);
+      sendPointer(main, "pointermove", 280, startY, 120);
+      sendPointer(main, "pointermove", 280, targetY, 200);
+      expect(drawer.open).toBe(true);
+      expect(document.querySelector("#project-list .highlight")?.dataset.project).toBe(targetName);
+
+      // Live update prepends alphabetically earlier projects, shifting targetName's row down.
+      const prepended = Array.from({ length: insertCount }, (_, i) => "AAA-" + i);
+      projects = [...prepended, ...sorted];
+      invalidate(ownerId);
+      await tick(700);
+
+      // Gesture must remain active and keep targetName highlighted (not the shifted project).
+      expect(drawer.open).toBe(true);
+      expect(document.querySelector("#project-list .highlight")?.dataset.project).toBe(targetName);
+
+      sendPointer(main, "pointerup", 280, targetY, 240);
+      expect(document.getElementById("clear-view").hidden).toBe(false);
+      expect(document.getElementById("clear-view").textContent).toContain(targetName);
+    },
+  ), { numRuns: 8 });
+});
+
+// Fix 4 (P1): A leftward fling >= 0.5pt/ms cancels and closes the drawer even when
+// net dx >= 0.4W and a project was highlighted.
+it("property (Fix 4): a leftward fling cancels the drawer pull regardless of net rightward displacement", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.integer({ min: 270, max: 310 }),
+    fc.integer({ min: 220, max: 550 }),
+    fc.integer({ min: 35, max: 80 }),
+    fc.integer({ min: 20, max: 50 }),
+    async (peakX, pullMs, flingDx, flingMs) => {
+      fc.pre(flingDx / flingMs >= 0.6);
+      fc.pre(peakX - flingDx - 5 >= 140); // Still well past 0.4W (~117pt) on release!
+      teardown();
+      const { main } = await mountPhone({ width: 4 });
+      mockProjectHitTesting();
+
+      const drawer = document.getElementById("drawer");
+      const endX = peakX - flingDx;
+      sendPointer(main, "pointerdown", 5, 100, 0);
+      sendPointer(main, "pointermove", peakX, 100, pullMs);
+      sendPointer(main, "pointermove", peakX, 125, pullMs + 40);
+      expect(drawer.open).toBe(true);
+      expect(document.querySelector("#project-list .highlight")).not.toBeNull();
+
+      // Flick left quickly while still past 0.4W.
+      sendPointer(main, "pointermove", endX, 125, pullMs + 40 + flingMs);
+      expect(document.getElementById("project-title").textContent).toBe("Release to cancel");
+      sendPointer(main, "pointerup", endX, 125, pullMs + 41 + flingMs);
+
+      expect(drawer.open).toBe(false);
+      expect(document.getElementById("clear-view").hidden).toBe(true);
+    },
+  ), { numRuns: 10 });
+});
+
+// Fix 5 (P1): Browsing a project, searching, and clearing filters must preserve
+// and restore the exact unfiltered Threads scroll position.
+it("property (Fix 5): browsing a project or searching and clearing restores the exact prior Threads scroll offset", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.integer({ min: 50, max: 700 }),
+    fc.integer({ min: 0, max: 300 }),
+    fc.boolean(),
+    fc.boolean(),
+    async (initialScroll, filteredScroll, doProject, doSearch) => {
+      fc.pre(doProject || doSearch);
+      teardown();
+      const { main } = await mountPhone({ width: 9 });
+      main.scrollTop = initialScroll;
+
+      if (doProject) {
+        document.getElementById("projects").click();
+        const choice = document.querySelector("#project-list button");
+        choice.click();
+        main.scrollTop = filteredScroll;
+      }
+      if (doSearch) {
+        document.getElementById("search").click();
+        const input = document.getElementById("query");
+        input.value = "Thread";
+        input.dispatchEvent(new dom.window.Event("input"));
+        main.scrollTop = filteredScroll;
+      }
+
+      document.getElementById("clear-view").click();
+      expect(main.scrollTop).toBe(initialScroll);
+    },
+  ), { numRuns: 10 });
+});
+
+// Fix 6 (P1): No manual paging/retry controls; automatic paging continues during
+// filters; transient load failures retry automatically with backoff.
+it("property (Fix 6): keeps recheck in Filters, pages automatically and retries transient failures with backoff", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.constantFrom("project", "search"),
+    fc.integer({ min: 1, max: 3 }),
+    async (mode, transientFailures) => {
+      teardown();
+      let page1Attempts = 0;
+      const { main, tick, reads } = await mountPhone({
+        width: 6,
+        page: (result, cursor) => {
+          if (cursor === 1) {
+            page1Attempts++;
+            if (page1Attempts <= transientFailures) {
+              throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+            }
+            result.delete(7);
+          }
+          return result;
+        },
+      });
+
+      // Recovery stays automatic. A deliberate recheck belongs in the sheet.
+      expect(document.querySelectorAll("#filter-sheet #recheck")).toHaveLength(1);
+      expect(main.querySelector("#recheck")).toBeNull();
+      expect([...document.querySelectorAll("button")].some(b =>
+        /More threads|Check for updates/.test(b.textContent ?? ""))).toBe(false);
+
+      if (mode === "project") {
+        document.getElementById("projects").click();
+        document.querySelector("#project-list button").click();
+      } else {
+        document.getElementById("search").click();
+        const input = document.getElementById("query");
+        input.value = "Thread";
+        input.dispatchEvent(new dom.window.Event("input"));
+      }
+
+      // Scroll near the end while filtered: automatic paging must still run.
+      Object.defineProperties(main, {
+        clientHeight: { configurable: true, value: 500 },
+        scrollHeight: { configurable: true, value: 1200 },
+      });
+      main.scrollTop = 700;
+      main.dispatchEvent(new dom.window.Event("scroll"));
+      await tick();
+      expect(reads.some(([, method, cursor]) => method === "collection.read" && cursor === 1)).toBe(true);
+
+      // Advance time through exponential backoff without any manual retry click.
+      await tick(60_000);
+      expect(page1Attempts).toBe(transientFailures + 1);
+      expect(main.querySelector(".recovery button")).toBeNull();
+    },
+  ), { numRuns: 6 });
+});
+
+async function replayDrawerSequence(steps) {
+  teardown();
+  const ui = await mountPhone({ width: 6, waapi: true });
+  let t = 1000;
+  let lastIntent = "closed";
+  for (const step of steps) {
+    if (step === "pull-cancel") {
+      sendPointer(ui.main, "pointerdown", 8, 160, t);
+      t += 200;
+      sendPointer(ui.dom.window, "pointermove", 60, 160, t);
+      t += 20;
+      sendPointer(ui.dom.window, "pointerup", 60, 160, t);
+      lastIntent = "closed";
+    } else if (step === "pull-open") {
+      sendPointer(ui.main, "pointerdown", 8, 160, t);
+      t += 20;
+      sendPointer(ui.dom.window, "pointermove", 220, 160, t);
+      t += 20;
+      sendPointer(ui.dom.window, "pointerup", 220, 160, t);
+      lastIntent = "open";
+    } else if (step === "tap-projects") {
+      document.getElementById("projects").click();
+      lastIntent = "open";
+    } else if (step === "tap-close-drawer") {
+      document.getElementById("close-drawer").click();
+      lastIntent = "closed";
+    } else if (step === "switch-tab") {
+      const tabs = document.querySelectorAll("#tabs button");
+      tabs[1].click();
+      tabs[0].click();
+      expect(ui.drawer.open).toBe(false);
+      expect(ui.drawer.classList.contains("preview")).toBe(false);
+      lastIntent = "closed";
+    } else if (step === "finish-anim") {
+      ui.waapi.finishNext();
+    } else if (step === "finish-all") {
+      ui.waapi.finishAll();
+    }
+    await ui.tick();
+    expect(ui.uncaught).toEqual([]);
+  }
+  ui.waapi.finishAll();
+  await ui.tick();
+  expect(ui.uncaught).toEqual([]);
+  expect(ui.drawer.classList.contains("preview")).toBe(false);
+  expect(ui.drawer.open).toBe(lastIntent === "open");
+}
+
+// Pinned MBT counterexamples caught under real WAAPI + HTMLDialogElement.showModal semantics.
+it("pinned MBT: tapping Projects during a cancelled drawer settle does not throw InvalidStateError", () =>
+  replayDrawerSequence(["pull-cancel", "tap-projects"]));
+
+it("pinned MBT: switching tabs during a cancelled drawer settle tears down preview state", () =>
+  replayDrawerSequence(["pull-cancel", "switch-tab"]));
+
+it("pinned MBT: reopening drawer mid-close animation is not closed by stale animation completion", () =>
+  replayDrawerSequence(["tap-projects", "tap-close-drawer", "tap-projects", "finish-all"]));
+
+it("MBT property: drawer gestures, modal toggles, tab switches, and WAAPI animations preserve invariants", async () => {
+  const ops = fc.array(fc.constantFrom(
+    "pull-cancel", "pull-open", "tap-projects", "tap-close-drawer", "switch-tab", "finish-anim", "finish-all",
+  ), { minLength: 2, maxLength: 10, size: "max" });
+  await fc.assert(fc.asyncProperty(ops, replayDrawerSequence), {
+    numRuns: Number(process.env.MBT_RUNS ?? 10),
+  });
+});
+
+// Pinned DST counterexamples for mid-pop WAAPI interleavings.
+it("pinned DST: tapping coverage button or another thread mid-pop settles cleanly and restores focus", async () => {
+  const ui = await mountPhone({ width: 6, waapi: true });
+  const rows = ui.main.querySelectorAll("button.thread");
+  rows[0].focus();
+  rows[0].click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  await ui.tick();
+
+  // Start pop animation without finishing it yet.
+  document.getElementById("back").click();
+  await ui.tick();
+
+  // Tapping status mid-pop must flush the pop and open the Computers sheet immediately.
+  ui.status.click();
+  await ui.tick();
+  expect(ui.computersSheet.open).toBe(true);
+  ui.computersSheet.close();
+
+  // Push again, start pop, then mid-pop tap row 1 and simulate browser blur on inert base.
+  rows[0].focus();
+  rows[0].click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  document.getElementById("back").click();
+  await ui.tick();
+  rows[1].focus();
+  rows[1].click();
+  rows[1].blur();
+  await ui.tick();
+  ui.waapi.finishAll();
+  await ui.tick();
+  expect(ui.detail.hidden).toBe(false);
+
+  document.getElementById("back").click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  await ui.tick();
+  expect(ui.detail.hidden).toBe(true);
+  expect(document.activeElement).toBe(rows[1]);
+});
+
+// DST scheduler interleaving across real client.ts async read boundaries.
+it("DST property: interleaved reads, transient errors, disconnects, search, and push/pop stay consistent", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.scheduler(),
+    fc.array(fc.constantFrom(
+      "fail-next-page", "scroll-more", "search", "clear", "drop-office", "advance-2s", "open-and-back", "wait-one",
+    ), { minLength: 4, maxLength: 14, size: "max" }),
+    async (scheduler, actions) => {
+      teardown();
+      let failNext = false;
+      const ui = await mountPhone({
+        multiple: true,
+        width: 4,
+        waapi: true,
+        scheduleRead: () => scheduler.schedule(Promise.resolve()),
+        page: (result, cursor) => {
+          if (failNext) {
+            failNext = false;
+            throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+          }
+          if (cursor >= 2) result.delete(7);
+          return result;
+        },
+      });
+      await scheduler.waitAll();
+      await ui.tick();
+      for (const action of actions) {
+        if (action === "fail-next-page") failNext = true;
+        else if (action === "scroll-more") {
+          Object.defineProperties(ui.main, {
+            clientHeight: { configurable: true, value: 400 },
+            scrollHeight: { configurable: true, value: 1200 },
+          });
+          ui.main.scrollTop = 0;
+          ui.main.dispatchEvent(new ui.dom.window.Event("scroll"));
+          ui.main.scrollTop = 800;
+          ui.main.dispatchEvent(new ui.dom.window.Event("scroll"));
+        } else if (action === "search") {
+          const q = document.getElementById("query");
+          q.value = "Thread 5";
+          q.dispatchEvent(new ui.dom.window.Event("input"));
+        } else if (action === "clear") {
+          const clear = document.getElementById("clear-view");
+          if (!clear.hidden) clear.click();
+        } else if (action === "drop-office") {
+          ui.drop(officeId);
+        } else if (action === "advance-2s") {
+          await ui.tick(2100);
+        } else if (action === "open-and-back") {
+          const btn = ui.main.querySelector("button.thread");
+          if (btn && ui.detail.hidden) {
+            btn.click();
+            await ui.tick();
+            document.getElementById("back").click();
+            ui.waapi.finishAll();
+          }
+        } else if (action === "wait-one") {
+          if (scheduler.count() > 0) await scheduler.waitOne();
+        }
+        await ui.tick();
+        expect(ui.uncaught).toEqual([]);
+      }
+      failNext = false;
+      for (let i = 0; i < 6; i++) {
+        await ui.tick(5000);
+        await scheduler.waitAll();
+        await ui.tick();
+      }
+      ui.waapi.finishAll();
+      await ui.tick();
+      expect(ui.uncaught).toEqual([]);
+      expect(ui.detail.hidden).toBe(true);
+      const texts = [...ui.main.querySelectorAll("button")].map(b => b.textContent ?? "");
+      expect(texts.some(t => /More threads|Check for updates/.test(t))).toBe(false);
+    },
+  ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
+// Deterministic scaling regression: bounds layout reads to O(log N) and avoids
+// redundant DOM scans/rebuilds during live update bursts and offline toggles.
+it("scaling: bounds preservePosition layout reads and avoids redundant DOM rebuilds on live updates", async () => {
+  let seq = 0;
+  const n = 120;
+  const ui = await mountPhone({
+    multiple: true,
+    width: n,
+    reviews: true,
+    waapi: true,
+    page: result => {
+      const rows = result.get(6);
+      rows[0].set(4, "Hot " + seq);
+      result.delete(7);
+      return result;
+    },
+  });
+
+  let timeScans = 0;
+  let rectCalls = 0;
+  let projectRebuilds = 0;
+  let computerSheetRebuilds = 0;
+
+  const origQsa = ui.main.querySelectorAll.bind(ui.main);
+  ui.main.querySelectorAll = sel => {
+    if (sel === "time[data-updated]") timeScans++;
+    return origQsa(sel);
+  };
+  const origRect = ui.dom.window.HTMLElement.prototype.getBoundingClientRect;
+  ui.dom.window.HTMLElement.prototype.getBoundingClientRect = function () {
+    if (this.dataset?.key) {
+      rectCalls++;
+      const idx = [...(this.parentElement?.children ?? [])].indexOf(this);
+      return {
+        top: idx * 50 - (ui.main.scrollTop || 0),
+        bottom: (idx + 1) * 50 - (ui.main.scrollTop || 0),
+        left: 0, right: 375, width: 375, height: 50,
+      };
+    }
+    return origRect.call(this);
+  };
+  const projectList = document.getElementById("project-list");
+  const origProjReplace = projectList.replaceChildren.bind(projectList);
+  projectList.replaceChildren = (...args) => { projectRebuilds++; return origProjReplace(...args); };
+
+  const computersList = document.getElementById("computers-list");
+  const origCompReplace = computersList.replaceChildren.bind(computersList);
+  computersList.replaceChildren = (...args) => { computerSheetRebuilds++; return origCompReplace(...args); };
+
+  ui.main.scrollTop = Math.floor(n * 0.75) * 50;
+  document.getElementById("projects").click();
+  ui.waapi.finishAll();
+  ui.computersSheet.open = true;
+
+  for (let u = 0; u < 10; u++) {
+    seq++;
+    ui.invalidate(ownerId);
+    await ui.tick(700);
+  }
+  const projectRebuildsDuringUpdates = projectRebuilds;
+
+  ui.drawer.close();
+  ui.computersSheet.open = false;
+  document.querySelector("#tabs button:nth-child(3)").click();
+  await ui.tick();
+  const reviewBefore = [...ui.main.querySelectorAll(".review")];
+  ui.drop(officeId);
+  await ui.tick();
+  const reviewAfter = [...ui.main.querySelectorAll(".review")];
+  const reviewsRecreated = reviewBefore.filter((node, i) => reviewAfter[i] !== node).length;
+
+  expect(timeScans).toBe(0);
+  expect(projectRebuildsDuringUpdates).toBe(1);
+  expect(computerSheetRebuilds).toBe(1);
+  expect(reviewsRecreated).toBe(0);
+  expect(rectCalls).toBeLessThan(120);
+});
+
+// Pinned review-fix regression (Finding #2): re-checking a review then visiting
+// its linked thread must still clear reviewView so returning and opening other reviews work.
+it("pinned review fix: re-checking a review then opening its thread keeps Reviews navigation alive", async () => {
+  const ui = await mountPhone({ width: 4, reviews: true, waapi: true });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  await ui.tick();
+
+  // Open PR 1, tap "Check now" (increments selectionId with fresh === false), then open its thread.
+  const reviewButtons = [...ui.main.querySelectorAll("button.review")];
+  reviewButtons[0].click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  const detailMain = document.getElementById("detail-main");
+  const checkNow = [...detailMain.querySelectorAll("button")].find(b => b.textContent === "Check now");
+  expect(checkNow).toBeTruthy();
+  checkNow.click();
+  await ui.tick();
+  const openThread = detailMain.querySelector("button.notice");
+  expect(openThread).toBeTruthy();
+  openThread.click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  expect(ui.detail.hidden).toBe(false);
+
+  // Returning from the thread must reopen PR 1 visibly, and leaving lets the user open PR 2.
+  document.getElementById("back").click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  await ui.tick();
+  expect(ui.detail.hidden).toBe(false);
+  expect(detailMain.textContent).toContain("PR 1");
+
+  document.getElementById("back").click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  await ui.tick();
+  expect(ui.detail.hidden).toBe(true);
+
+  reviewButtons[1].click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  expect(ui.detail.hidden).toBe(false);
+  expect(detailMain.textContent).toContain("PR 2");
+});
+
+// Pinned review-fix regression (Finding #4): tapping another review mid-pop from a
+// review-linked thread must NOT fire the superseded pop's afterPop (reopenReview).
+it("pinned review fix: pushing a new review mid-pop does not run superseded afterPop", async () => {
+  const ui = await mountPhone({ width: 4, reviews: true, waapi: true });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  await ui.tick();
+  const reviewButtons = [...ui.main.querySelectorAll("button.review")];
+
+  // Open PR 1 -> Open its linked thread -> Tap Back (starts pop animation with afterPop = reopenReview(PR 1)).
+  reviewButtons[0].click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  const detailMain = document.getElementById("detail-main");
+  detailMain.querySelector("button.notice").click();
+  await ui.tick();
+  ui.waapi.finishAll();
+
+  document.getElementById("back").click();
+  await ui.tick();
+  // Mid-pop (animation NOT finished): tap PR 2 instead.
+  reviewButtons[1].click();
+  await ui.tick();
+  ui.waapi.finishAll();
+  await ui.tick();
+  expect(ui.detail.hidden).toBe(false);
+  expect(detailMain.textContent).toContain("PR 2");
+  expect(detailMain.textContent).not.toContain("PR 1");
+});
+
+// Pinned review-fix regression (Finding #5): re-attaching a cached thread row after
+// switching tabs or clearing a filter immediately refreshes its relative timestamp.
+it("pinned review fix: re-attaching cached thread rows after tab switch refreshes relative ages", async () => {
+  const ui = await mountPhone({ width: 2 });
+  const row = ui.main.querySelector("button.thread");
+  expect(row.querySelector("time[data-updated]").textContent).toBe("Now");
+
+  // Switch away to Reviews so the cached thread row detaches from #main.
+  document.querySelector("#tabs button:nth-child(3)").click();
+  await ui.tick();
+  expect(row.isConnected).toBe(false);
+
+  // Advance clock by 5 minutes without hitting a 60s interval after return.
+  vi.setSystemTime(Date.now() + 5 * 60_000);
+  document.querySelector("#tabs button:nth-child(1)").click();
+  await ui.tick();
+  expect(row.isConnected).toBe(true);
+  expect(row.querySelector("time[data-updated]").textContent).toBe("5m");
+});

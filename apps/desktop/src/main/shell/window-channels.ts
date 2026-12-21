@@ -2,6 +2,7 @@ import {
   recordOperatorWindowFocus,
   setActiveOperatorWindowResolver,
 } from "./native-voice/operator-focus-registry";
+import { AGENT_EVENT_CHANNEL } from "../../shared/ipc";
 import { flushRendererAgentEvents, forgetRendererAgentEvents } from "./renderer-agent-event-delivery";
 import { BrowserWindow, type WebContents } from "electron";
 import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
@@ -57,6 +58,7 @@ export const WINDOW_KIND_AUTOMATION_RUN = "automation-run" as const;
 export const WINDOW_KIND_USAGE_ACTIVITY = "usage-activity" as const;
 export const WINDOW_KIND_RESEARCH = "research" as const;
 export const WINDOW_KIND_RESOURCES = "resources" as const;
+export const WINDOW_KIND_AUTOMATIONS = "automations" as const;
 export const WINDOW_KIND_FACTORY = "factory" as const;
 export type WindowKind =
   | typeof WINDOW_KIND_FEDERATION_ACTIVITY
@@ -71,6 +73,7 @@ export type WindowKind =
   | typeof WINDOW_KIND_USAGE_ACTIVITY
   | typeof WINDOW_KIND_RESEARCH
   | typeof WINDOW_KIND_RESOURCES
+  | typeof WINDOW_KIND_AUTOMATIONS
   | typeof WINDOW_KIND_FACTORY
   | typeof WINDOW_KIND_SUB_AGENT_TRANSCRIPT
   | typeof WINDOW_KIND_TOOL_OUTPUT_INCIDENT_EXPLORER;
@@ -89,6 +92,21 @@ export function getLocalMainWindowRegistrationEpoch(): number {
   return localMainRegistrationEpoch;
 }
 
+// Seal owner batches against the old recipient set before changing it.
+let flushLocalAgentEvents: (() => void) | undefined;
+
+export function onLocalAgentMembershipChange(flush: () => void) {
+  flushLocalAgentEvents = flush;
+  return () => {
+    if (flushLocalAgentEvents === flush) flushLocalAgentEvents = undefined;
+  };
+}
+
+function receivesLocalAgentEvents(contents: WebContents) {
+  const entry = entries.get(contents);
+  return !!entry && !entry.federationTarget && entry.channels.has(AGENT_EVENT_CHANNEL);
+}
+
 export function registerWindowChannels(
   window: BrowserWindow,
   kind: WindowKind,
@@ -99,6 +117,9 @@ export function registerWindowChannels(
   const effectiveChannels = federationTarget
     ? channels.filter((channel) => !isLocalOnlyMainWindowEventChannel(channel))
     : channels;
+  if (receivesLocalAgentEvents(webContents) !== (!federationTarget && effectiveChannels.includes(AGENT_EVENT_CHANNEL))) {
+    flushLocalAgentEvents?.();
+  }
   flushRendererAgentEvents(webContents);
   entries.set(webContents, {
     kind,
@@ -141,7 +162,10 @@ export function registerWindowChannels(
       recordFocus();
     }
   }
-  window.on("close", () => flushRendererAgentEvents(webContents));
+  window.on("close", () => {
+    if (receivesLocalAgentEvents(webContents)) flushLocalAgentEvents?.();
+    flushRendererAgentEvents(webContents);
+  });
   window.on("closed", () => {
     forgetRendererAgentEvents(webContents);
     entries.delete(webContents);
@@ -190,6 +214,13 @@ export function isLocalResourceCheckoutWebContents(webContents: WebContents): bo
   return entry?.federationTarget === undefined
     && !isFederationWindowWebContents(webContents)
     && (entry?.kind === WINDOW_KIND_MAIN || entry?.kind === WINDOW_KIND_RESOURCES);
+}
+
+export function isLocalAutomationsWindowWebContents(webContents: WebContents): boolean {
+  const entry = entries.get(webContents);
+  return entry?.kind === WINDOW_KIND_AUTOMATIONS
+    && entry.federationTarget === undefined
+    && !isFederationWindowWebContents(webContents);
 }
 
 export function isFactoryWindowWebContents(webContents: WebContents): boolean {

@@ -465,6 +465,32 @@ it("accepts a crossed close after reset on a terminal-only session", async () =>
   expect(hop.server.closeCode).toBeUndefined();
 });
 
+it.each([E.ERR_RESOURCE_NOT_FOUND, E.ERR_CURSOR_EXPIRED])("reinstalls a missing command feed only once before progress (%s)", async reason => {
+  const owner = router("A");
+  const hop = link("C", "A", owner);
+  const read = vi.fn(async () => ({ cursor: { epoch: 7n, seq: 1n }, state: null }));
+  const failed = vi.fn();
+  const view = new NativeSubscriptionClient({
+    caller: "C", owner: "A", topic: "command",
+    scope: { owner: "A", tag: "thread.rename", target: thread, requestId: "edit" },
+    read, failed, apply: () => null,
+  });
+  let attempts = 0;
+  vi.spyOn(owner, "handle").mockImplementation(async (frame, _, session) => {
+    // Bound the fault itself so a broken retry guard cannot hang the test.
+    if (frame.frameType === SUB_OPEN && ++attempts <= 3) {
+      session.send(subscriptionReset(eventFields(frame).get(1) as number, reason));
+    }
+    return true;
+  });
+  await tick();
+  await view.resume(hop.client);
+  await tick();
+  expect(attempts).toBe(2);
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(failed).toHaveBeenCalledExactlyOnceWith(reason);
+});
+
 it("stops a rejected open instead of retrying a permanently invalid request", async () => {
   const owner = router("A");
   const hop = link("C", "A", owner);

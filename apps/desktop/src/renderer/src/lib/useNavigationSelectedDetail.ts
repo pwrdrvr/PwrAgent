@@ -9,6 +9,7 @@ import type {
 } from "@pwragent/shared/contracts/navigation";
 import {
   buildPullRequestStatusKey,
+  isArchivedLinkDetail,
   NAVIGATION_DETAIL_COLLECTION_NAMES,
 } from "@pwragent/shared/contracts/navigation";
 import { isThreadPendingWakeInvalidation } from "@pwragent/shared/contracts/thread-pending-wakes";
@@ -144,7 +145,8 @@ export function useNavigationSelectedDetail(params: {
         });
         if (next.detail) canonicalRef.current = { identity: canonicalIdentity, detail: next.detail };
         const collectionIdentity = JSON.stringify([selectedRef, currentParams.federationTarget]);
-        if (collectionsRef.current.identity !== collectionIdentity) {
+        // An archived link keeps the identity but ends the prior history lifetime.
+        if (collectionsRef.current.identity !== collectionIdentity || (next.detail && isArchivedLinkDetail(next.detail))) {
           collectionsRef.current = { identity: collectionIdentity, values: {}, revisions: new Map() };
           collectionPagesRef.current.clear();
         }

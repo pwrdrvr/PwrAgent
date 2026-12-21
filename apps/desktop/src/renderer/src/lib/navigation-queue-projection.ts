@@ -56,10 +56,13 @@ export async function readCompleteNavigationQueue(params: {
         });
         if (params.isCancelled()) throw new Error("Queue read cancelled.");
         if (Date.now() >= deadlineAt) throw new Error("Queue read deadline expired.");
-        const pageBytes = new TextEncoder().encode(JSON.stringify(page)).byteLength;
         const ownerBytes = navigationQueueProjectionBudgetBytes(page);
-        if (ownerBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES
-          || pageBytes - ownerBytes > NAVIGATION_REMOTE_OWNER_MAX_BYTES
+        const stampBytes = page.ref.ownerInstanceId === undefined ? 0
+          : new TextEncoder().encode(JSON.stringify({ ownerInstanceId: page.ref.ownerInstanceId })).byteLength;
+        const pageBytes = ownerBytes + stampBytes;
+        if (!Number.isSafeInteger(ownerBytes) || ownerBytes <= 0
+          || ownerBytes > (page.codecBytes === undefined ? NAVIGATION_QUERY_MAX_RESULT_BYTES : 256 * 1024)
+          || stampBytes > NAVIGATION_REMOTE_OWNER_MAX_BYTES
           || page.entries.length > NAVIGATION_QUERY_MAX_PAGE_ROWS) {
           throw new Error("Queue page exceeds the bounded protocol budget.");
         }
@@ -80,7 +83,8 @@ export async function readCompleteNavigationQueue(params: {
           }
           return params.previous;
         }
-        if (baseline && baseline.revision !== page.revision) {
+        if (baseline && (baseline.revision !== page.revision
+          || baseline.queuedExecutionMode !== page.queuedExecutionMode || baseline.queuedNativeMode !== page.queuedNativeMode)) {
           throw Object.assign(new Error("Queue changed while paging."), { code: WireErrorCode.ERR_CURSOR_EXPIRED });
         }
         if (retainedBytes + pageBytes > NAVIGATION_QUEUE_MAX_BASELINE_BYTES) {
@@ -94,7 +98,9 @@ export async function readCompleteNavigationQueue(params: {
         }
         const entries = baseline?.entries ?? [];
         entries.push(...page.entries);
-        baseline = { ...page, entries };
+        // Admission describes one page, never the assembled multi-page object.
+        const { codecBytes: _admission, ...content } = page;
+        baseline = cursor ? { ...content, entries } : { ...page, entries };
         if (page.complete) return baseline;
         cursor = page.nextCursor;
         if (!cursor || cursors.has(cursor)) throw new Error("Queue cursor did not advance.");

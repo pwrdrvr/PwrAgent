@@ -117,7 +117,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
   active(): boolean;
   retained(): GatewayWindow | undefined;
   invalidate(): void;
-  publish(view: GatewayWindow): void;
+  publish(view: GatewayWindow, refreshing: boolean): void;
   fail(error: unknown): void;
 }) {
   let view: GatewayWindow | undefined;
@@ -185,7 +185,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
       if (!view.next || view.depth >= depth) {
         rebuilding = false;
         depth = view.depth;
-        port.publish(view);
+        port.publish(view, refreshRequested);
       } else if (!refreshRequested) {
         void load(view.next);
       }
@@ -235,6 +235,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
 
   return {
     load,
+    reading: () => reading,
     start() {
       view = port.retained();
       if (!view) return load();

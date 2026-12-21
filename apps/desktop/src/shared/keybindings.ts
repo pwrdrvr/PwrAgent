@@ -49,6 +49,8 @@ export type KeybindingActionId =
   | "navigation.lens_updated"
   | "navigation.lens_created"
   | "navigation.lens_directories"
+  | "navigation.directory_filter"
+  | "window.open_all_machines"
   | "layout.toggle_sidebar"
   | "layout.toggle_context_rail"
   | "layout.toggle_project_index"
@@ -354,6 +356,24 @@ export const KEYBINDING_ACTIONS: readonly KeybindingActionDefinition[] = [
     scope: "global",
     firesInTextFields: true,
     defaults: { mac: ["CmdOrCtrl+Alt+5"], other: ["CmdOrCtrl+Alt+5"] },
+  },
+  {
+    id: "navigation.directory_filter",
+    group: "navigation",
+    label: "Filter Directories",
+    scopeLabel: "Opens the Directories filter dialog",
+    scope: "global",
+    firesInTextFields: true,
+    defaults: { mac: ["CmdOrCtrl+Alt+F"], other: ["CmdOrCtrl+Alt+F"] },
+  },
+  {
+    id: "window.open_all_machines",
+    group: "navigation",
+    label: "All Machines",
+    scopeLabel: "Opens the All Machines window",
+    scope: "global",
+    firesInTextFields: true,
+    defaults: { mac: ["CmdOrCtrl+Shift+M"], other: ["CmdOrCtrl+Shift+M"] },
   },
   {
     id: "layout.toggle_sidebar",

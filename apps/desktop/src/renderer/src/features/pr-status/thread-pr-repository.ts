@@ -106,3 +106,66 @@ function normalizeRepositoryProvider(provider: string): string {
   // github.com, so compare both hostnames as the same provider.
   return normalized === "ssh.github.com" ? "github.com" : normalized;
 }
+
+/**
+ * Precomputes whether each PR chip in `prs` needs its `org/repo` prefix in
+ * O(n) time instead of rescanning `prs` per chip.
+ */
+export function createRepoPrefixMatcher(
+  thread: NavigationThreadSummary,
+  prs: readonly PrSummary[],
+): (pr: PrSummary) => boolean {
+  const primaryRepository = threadPrimaryRepository(thread);
+  if (primaryRepository) {
+    const primaryKey = repositoryIdentityKey(primaryRepository);
+    return (pr) => {
+      if (!pr.org.trim() || !pr.repo.trim()) {
+        return false;
+      }
+      return primaryKey !== repositoryIdentityKey(pr);
+    };
+  }
+
+  let hasMultipleRepos = false;
+  if (prs.length > 1) {
+    const firstKey = `${prs[0]!.org}/${prs[0]!.repo}`;
+    for (let index = 1; index < prs.length; index += 1) {
+      const candidate = prs[index]!;
+      if (`${candidate.org}/${candidate.repo}` !== firstKey) {
+        hasMultipleRepos = true;
+        break;
+      }
+    }
+  }
+  return (pr) => {
+    if (!pr.org.trim() || !pr.repo.trim()) {
+      return false;
+    }
+    return hasMultipleRepos;
+  };
+}
+
+/** Whether a PR's chip names its repository (`org/repo#12`), not just `#12`. */
+export function needsRepoPrefix(
+  thread: NavigationThreadSummary,
+  pr: PrSummary,
+  prs: readonly PrSummary[],
+): boolean {
+  // Deleted fork heads can leave retained PRs without repository metadata.
+  // Never opt those chips into a prefix: PrChip would otherwise render the
+  // malformed `/#123` instead of preserving the unqualified fallback.
+  if (!pr.org.trim() || !pr.repo.trim()) {
+    return false;
+  }
+
+  const primaryRepository = threadPrimaryRepository(thread);
+  if (primaryRepository) {
+    return repositoryIdentityKey(primaryRepository) !== repositoryIdentityKey(pr);
+  }
+
+  if (prs.length <= 1) {
+    return false;
+  }
+  const firstKey = `${prs[0]!.org}/${prs[0]!.repo}`;
+  return prs.some((candidate) => `${candidate.org}/${candidate.repo}` !== firstKey);
+}

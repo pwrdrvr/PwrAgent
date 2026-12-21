@@ -46,6 +46,7 @@ import {
   type NoiseKeyPair,
   type NoiseTransport,
 } from "./federation-noise";
+import type { Pwf3ThreadFilePolicy } from "./federation-router";
 import {
   FederationOutboundQueue,
   type FederationEnvelopeSendCallbacks,
@@ -297,6 +298,7 @@ type FederationSocketTransportHelloMessage = {
 type FederationSocketAuthMessage = {
   /** Wire-format negotiation, not an additional permission. */
   peerDirectoryPaging?: boolean;
+  peerDirectoryDelta?: boolean;
   navigationQueryProtocol?: 2;
   resourceCheckoutProtocol?: 2;
   kind: "auth";
@@ -330,6 +332,7 @@ type FederationSocketChallengeMessage = {
 
 type FederationSocketAcceptedMessage = {
   peerDirectoryPaging?: boolean;
+  peerDirectoryDelta?: boolean;
   navigationQueryProtocol?: 2;
   resourceCheckoutProtocol?: 2;
   kind: "auth.accepted";
@@ -362,12 +365,13 @@ type FederationSocketMessage =
 export type FederationGatewayConnection = {
   streamBarrier?: boolean;
   wireVersion?: 1 | 3;
-  pwf3ThreadFiles?: () => boolean;
+  pwf3ThreadFiles?: Pwf3ThreadFilePolicy;
   remoteAddress?: string;
   localAddress?: string;
   via?: FederationConnectionVia;
   reportedClientAddress?: string;
   peerDirectoryPaging?: boolean;
+  peerDirectoryDelta?: boolean;
   navigationQueryProtocol?: 2;
   resourceCheckoutProtocol?: 2;
   peerId: FederationInstanceId;
@@ -1245,6 +1249,7 @@ export class FederationGatewayWebSocketServer {
         reportedClientAddress: typeof reportedClient === "string" && net.isIP(reportedClient) ? reportedClient : undefined,
       } : tailscaleVia ? { via: tailscaleVia } : {}),
       peerDirectoryPaging: message.peerDirectoryPaging === true,
+      peerDirectoryDelta: message.peerDirectoryPaging === true && message.peerDirectoryDelta === true,
       navigationQueryProtocol:
         message.navigationQueryProtocol === 2 ? 2 : undefined,
       resourceCheckoutProtocol: message.resourceCheckoutProtocol === 2 ? 2 : undefined,
@@ -1340,6 +1345,7 @@ export class FederationGatewayWebSocketServer {
       {
         kind: "auth.accepted",
         peerDirectoryPaging: message.peerDirectoryPaging === true,
+        peerDirectoryDelta: message.peerDirectoryPaging === true && message.peerDirectoryDelta === true,
         navigationQueryProtocol:
           message.navigationQueryProtocol === 2 ? 2 : undefined,
         resourceCheckoutProtocol: message.resourceCheckoutProtocol === 2 ? 2 : undefined,
@@ -1508,10 +1514,11 @@ export class FederationGatewayWebSocketServer {
 export type FederationClientWebSocketClient = {
   streamBarrier?: boolean;
   wireVersion?: 1 | 3;
-  pwf3ThreadFiles?: () => boolean;
+  pwf3ThreadFiles?: Pwf3ThreadFilePolicy;
   /** Start delivery after the caller installs its authenticated connection. Idempotent. */
   startReceiving: () => void;
   peerDirectoryPaging?: boolean;
+  peerDirectoryDelta?: boolean;
   navigationQueryProtocol?: 2;
   resourceCheckoutProtocol?: 2;
   sessionId: FederationSessionId;
@@ -1756,6 +1763,7 @@ async function establishFederationClient(
   });
   const authMessage: FederationSocketAuthMessage = {
     peerDirectoryPaging: true,
+    peerDirectoryDelta: true,
     navigationQueryProtocol: 2,
     resourceCheckoutProtocol: 2,
     kind: "auth",
@@ -1921,6 +1929,7 @@ async function establishFederationClient(
     startReceiving,
     sessionId: accepted.sessionId,
     peerDirectoryPaging: accepted.peerDirectoryPaging === true,
+    peerDirectoryDelta: accepted.peerDirectoryPaging === true && accepted.peerDirectoryDelta === true,
     navigationQueryProtocol:
       accepted.navigationQueryProtocol === 2 ? 2 : undefined,
     resourceCheckoutProtocol: accepted.resourceCheckoutProtocol === 2 ? 2 : undefined,

@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type MouseEvent as ReactMouseEvent,
   type ReactElement,
   type RefObject,
 } from "react";
@@ -112,8 +113,19 @@ export type SidebarThreadCardActions = {
   archive?: () => void;
   /** Settle / Unsettle / Wake split button with inline Snooze choices. */
   settle?: SidebarThreadCardSettleAction;
-  /** The row's own context menu, beside the row's ⋮ as the card closes. */
-  openMenu: () => void;
+  /**
+   * The row's own context menu. From the card's ⋮ (`from`), it hangs from
+   * that button while the card stays up; otherwise from the row's ⋮ as the
+   * card closes. Returns a function that closes the menu it opened.
+   */
+  openMenu: (from?: SidebarThreadCardMenuAnchor) => () => void;
+};
+
+/** The card's ⋮ menu: where it hangs, and who hears it close. */
+export type SidebarThreadCardMenuAnchor = {
+  button: HTMLElement;
+  /** The menu closed: an action, Escape, a press elsewhere, or another menu. */
+  onClose: () => void;
 };
 
 /** Everything the card reads about a row when it opens. */
@@ -123,6 +135,8 @@ export type SidebarThreadCardOptions = {
   readThread: (threadKey: string) => NavigationThreadSummary | undefined;
   rowFacts: (thread: NavigationThreadSummary) => ThreadInfoRowFacts;
   actionsFor: (thread: NavigationThreadSummary, row: HTMLElement) => SidebarThreadCardActions;
+  /** The open thread menu's element: a press in it is a press in the card. */
+  getMenuSurface?: () => HTMLElement | null;
 };
 
 export type SidebarThreadCardHandle = {
@@ -167,6 +181,14 @@ export const SidebarThreadCardHost = forwardRef<
   const optionsRef = useRef(props.options);
   optionsRef.current = props.options;
   const bridgeCardRef = useRef<BridgedHoverCard>({ hide: () => undefined });
+  // Set while the card's ⋮ menu is open: the card holds its place, pinned,
+  // so the menu hanging from it never points at nothing. `close` closes it.
+  const menuRef = useRef<{ close: () => void } | undefined>(undefined);
+  bridgeCardRef.current.isPinned = () => menuRef.current !== undefined;
+  // The same, for the card's ⋮ to show its menu open (and drop its tooltip).
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuOpenRef = useRef(menuOpen);
+  menuOpenRef.current = menuOpen;
   const tooltip = useViewportTooltip({
     className: "pr-status-card thread-info-card sidebar-thread-card",
     placement: "beside",
@@ -174,7 +196,10 @@ export const SidebarThreadCardHost = forwardRef<
     interactive: {
       claimEscape: true,
       onPointerEnter: () => sidebarPrCardBridge.enterCard(bridgeCardRef.current),
-      onPointerLeave: () => sidebarPrCardBridge.leaveCard(bridgeCardRef.current),
+      onPointerLeave: () => {
+        if (!menuRef.current) sidebarPrCardBridge.leaveCard(bridgeCardRef.current);
+      },
+      getNestedSurface: () => menuRef.current ? optionsRef.current.getMenuSurface?.() ?? null : null,
       // The card opens past the sidebar, level with the row; the strip
       // fills the gap so the way there crosses no other card's trigger.
       bridge: true,
@@ -227,6 +252,12 @@ export const SidebarThreadCardHost = forwardRef<
   };
   useEffect(() => {
     if (visible) return;
+    // A card that closed (Escape, a scroll, the window losing focus) takes
+    // its menu with it.
+    const menu = menuRef.current;
+    menuRef.current = undefined;
+    setMenuOpen(false);
+    menu?.close();
     window.clearTimeout(swapTimerRef.current);
     swapTimerRef.current = undefined;
     waitListenersRef.current?.();
@@ -241,9 +272,26 @@ export const SidebarThreadCardHost = forwardRef<
   bridgeCardRef.current.holds = (trigger) =>
     Boolean(heldRowRef.current?.contains(trigger) || crossingRowRef.current?.contains(trigger));
 
+  const openMenu = (actions: SidebarThreadCardActions, button: HTMLElement): void => {
+    const held: { close: () => void } = { close: () => undefined };
+    menuRef.current = held;
+    setMenuOpen(true);
+    held.close = actions.openMenu({
+      button,
+      onClose: () => {
+        if (menuRef.current !== held) return;
+        menuRef.current = undefined;
+        setMenuOpen(false);
+        // The pointer back in the card keeps it; anywhere else, it goes with its menu.
+        if (!getElement()?.matches(":hover")) hide();
+      },
+    });
+  };
+
   const content = (threadKey: string, row: HTMLElement): ReactElement | null => {
     const thread = optionsRef.current.readThread(threadKey);
     if (!thread) return null;
+    const actions = optionsRef.current.actionsFor(thread, row);
     return (
       <SidebarThreadCardContent
         key={threadKey}
@@ -252,7 +300,9 @@ export const SidebarThreadCardHost = forwardRef<
         snoozeClockNow={optionsRef.current.snoozeClockNow}
         thread={thread}
         facts={optionsRef.current.rowFacts(thread)}
-        actions={optionsRef.current.actionsFor(thread, row)}
+        actions={actions}
+        onOpenMenu={(button) => openMenu(actions, button)}
+        menuOpen={menuOpenRef.current}
         pointedFact={pointedRef.current.row === row ? pointedRef.current.fact : undefined}
         pointedPulse={pointedRef.current.arrivals % 2 ? "odd" : "even"}
         onDone={hide}
@@ -270,7 +320,7 @@ export const SidebarThreadCardHost = forwardRef<
     if (next) update(next, keep ? { keep } : undefined);
     else hide();
   });
-  useEffect(() => { redraw(); }, [props.options, pointed, shown, visible, redraw]);
+  useEffect(() => { redraw(); }, [props.options, pointed, shown, visible, menuOpen, redraw]);
 
   // The row's card is its description while it is up.
   useEffect(() => {
@@ -293,7 +343,8 @@ export const SidebarThreadCardHost = forwardRef<
   useImperativeHandle(ref, () => {
     const open = (target: HTMLElement, threadKey: string, delayed: boolean): void => {
       // A dragged row passes over others; none of them is being asked about.
-      if (isNativeDragInteractionActive()) return;
+      // Nor does a row the pointer crosses while the card's menu is open.
+      if (isNativeDragInteractionActive() || menuRef.current) return;
       cancelSwap();
       const node = content(threadKey, target);
       if (!node) return;
@@ -415,6 +466,7 @@ export const SidebarThreadCardHost = forwardRef<
       rest: (target, threadKey) => open(target, threadKey, !visibleRef.current),
       leave: (target) => {
         cancelSwap();
+        if (menuRef.current) return;
         if (visibleRef.current && cardIsBesideSidebar(getElement(), target)) {
           sidebarPrCardBridge.leaveTrigger(bridgeCardRef.current);
           return;
@@ -427,6 +479,8 @@ export const SidebarThreadCardHost = forwardRef<
       },
       hide: () => {
         cancelSwap();
+        // Focus leaving the row for the card's menu keeps the card.
+        if (menuRef.current) return;
         hide();
       },
       getElement,
@@ -633,6 +687,8 @@ function SidebarThreadCardContent(props: {
   pointedFact?: ThreadInfoFact;
   pointedPulse?: "odd" | "even";
   onDone: () => void;
+  onOpenMenu: (button: HTMLElement) => void;
+  menuOpen: boolean;
 }): ReactElement {
   const { thread, threadKey, contextWindows, actions, onDone } = props;
   const effectiveRules = useEffectiveAutoCompactionRules();
@@ -765,6 +821,8 @@ function SidebarThreadCardContent(props: {
           snoozeClockNow={props.snoozeClockNow}
           onLayoutChange={props.onLayoutChange}
           onDone={onDone}
+          onOpenMenu={props.onOpenMenu}
+          menuOpen={props.menuOpen}
         />
       )}
     />
@@ -798,6 +856,8 @@ function ThreadCardActions(props: {
   snoozeClockNow?: number;
   onLayoutChange: (keep?: TooltipKeep) => void;
   onDone: () => void;
+  onOpenMenu: (button: HTMLElement) => void;
+  menuOpen: boolean;
 }): ReactElement {
   const { actions, onDone } = props;
   const { open, peerTerminal, settle } = actions;
@@ -888,9 +948,12 @@ function ThreadCardActions(props: {
         ) : null}
         <CardIconButton
           label="More thread actions"
-          onClick={() => {
-            actions.openMenu();
-            onDone();
+          menu={{ open: props.menuOpen }}
+          onClick={(event) => {
+            // As the row's ⋮ does: the click that opens the menu must not
+            // reach the window, where a click closes it.
+            event.stopPropagation();
+            props.onOpenMenu(event.currentTarget);
           }}
         >
           <MoreVerticalIcon size={14} aria-hidden="true" />
@@ -1026,15 +1089,18 @@ function ThreadCardSettleSplit(props: {
 function CardIconButton(props: {
   label: string;
   pressed?: boolean;
-  onClick: () => void;
+  /** Opens a menu: while it is open, the button says so and drops its tooltip. */
+  menu?: { open: boolean };
+  onClick: (event: ReactMouseEvent<HTMLButtonElement>) => void;
   children: ReactElement;
 }): ReactElement {
   return (
     <button
       aria-label={props.label}
       {...(props.pressed === undefined ? {} : { "aria-pressed": props.pressed })}
-      className={`sidebar-thread-card__icon tooltip-target${props.pressed ? " is-on" : ""}`}
-      data-tooltip={props.label}
+      {...(props.menu ? { "aria-haspopup": "menu" as const, "aria-expanded": props.menu.open } : {})}
+      className={`sidebar-thread-card__icon tooltip-target${props.pressed || props.menu?.open ? " is-on" : ""}`}
+      data-tooltip={props.menu?.open ? undefined : props.label}
       tabIndex={-1}
       type="button"
       onClick={props.onClick}

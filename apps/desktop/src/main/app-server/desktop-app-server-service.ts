@@ -1,3 +1,6 @@
+import { detailReadKey, queueReadKey } from "./detail-admission";
+import { localEngine, ownerCapabilities } from "./owner-capabilities";
+import { FederationCoordinator } from "../federation/federation-coordinator";
 import { recorder } from "@pwragent/shared/app-observability";
 import { describeTurnError, terminalTurnError } from "@pwragent/shared/turn-error";
 import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
@@ -363,6 +366,7 @@ import { summarizeThreadAgentChange } from "@pwragent/shared/navigation-state";
 import { type PrActivitySnapshot } from "@pwragent/shared/contracts/pr-activity";
 import { isDeepStrictEqual } from "node:util";
 import { RemoteNavigationPageBaselines } from "../federation/remote-navigation-page-baselines";
+import { sidebarAdmission } from "../federation/sidebar-admission";
 import { readRemoteNavigationPageWithinBudget } from "../federation/federation-navigation-query";
 import { OneTimeProfileNotice } from "../notices/one-time-profile-notice";
 import {
@@ -2149,7 +2153,7 @@ class DesktopAppServerService {
     }
     const backend = request.backend ?? "codex";
     const registry = getDesktopBackendRegistry();
-    const response = await registry.readThread({
+    const response = await localEngine("local", ownerCapabilities(registry)).history({
       ...pickRegistryReadThreadRequest(request),
       backend,
     });
@@ -2519,32 +2523,17 @@ class DesktopAppServerService {
   async renameThread(
     request: RenameThreadRequest,
   ): Promise<RenameThreadResponse> {
-    const backend = request.backend ?? "codex";
-    if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-      const { federationTarget: _federationTarget, ...remoteRequest } = request;
-      const response = await getDesktopFederationRuntime()
-        .remoteBackend(request.federationTarget)
-        .renameThread({
-          ...remoteRequest,
-          backend,
-        });
-      logDebug("renameThread", {
-        backend,
-        threadId: request.threadId,
-        federationTarget: request.federationTarget.instanceId,
-      });
-      return response;
-    }
-    const response = await getDesktopBackendRegistry().renameThread({
-      ...request,
-      backend,
+    const { federationTarget, backend = "codex", ...input } = request;
+    const engine = FederationCoordinator.select(federationTarget, {
+      local: () => localEngine(getExistingDesktopFederationRuntime()?.knownLocalInstanceId() ?? "local",
+        ownerCapabilities(getDesktopBackendRegistry())),
+      remote: target => getDesktopFederationRuntime().remoteBackend(target),
     });
-
+    const response = await engine.renameThread({ ...input, backend });
     logDebug("renameThread", {
-      backend,
-      threadId: request.threadId,
+      backend, threadId: request.threadId,
+      ...(federationTarget?.scope === "remote" && { federationTarget: federationTarget.instanceId }),
     });
-
     return response;
   }
 
@@ -2679,37 +2668,42 @@ class DesktopAppServerService {
       }
       return this.readNavigationQueryPageOnce(request, rpcOptions);
     }
-    // The viewer's additions ride in `remoteOwner` and do not count against
-    // the budget, so the owner's first page fits. See the helper for the rest.
+    if (request.query.kind === "exact" && request.query.resolveFromOwners) {
+      throw new Error("Owner-resolved navigation is available only to this machine's viewer inventory.");
+    }
+    const runtime = getDesktopFederationRuntime();
+    const read = runtime.remoteNavigationReader(request.federationTarget, request, rpcOptions);
+    const negotiated = request.consumer === "main-sidebar"
+      && runtime.remoteTargetSupportsCapability(request.federationTarget, "navigation_page_deltas_v1");
     return readRemoteNavigationPageWithinBudget({
       request,
-      read: (sized) => this.readNavigationQueryPageOnce(sized, rpcOptions),
+      read: async sized => this.readNavigationQueryPageOnce(sized, rpcOptions,
+        await this.remoteNavigationPageBaselines.read(sized, async ownerRequest => {
+          const result = recorder
+            ? await recorder.refresh("federation.navigation", "remote", () => read(ownerRequest))
+            : await read(ownerRequest);
+          rpcOptions?.signal.throwIfAborted();
+          return result;
+        }, negotiated)),
     });
   }
 
   private async readNavigationQueryPageOnce(
     request: NavigationQueryRequest,
     rpcOptions?: { deadlineAt: number; signal: AbortSignal },
+    ownerPage?: NavigationQueryPage,
   ): Promise<NavigationQueryPage> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-      // Owner resolution reads this machine's peers for its own viewer. It must
-      // never become a request this instance sends to an owner.
-      if (request.query.kind === "exact" && request.query.resolveFromOwners) {
-        throw new Error("Owner-resolved navigation is available only to this machine's viewer inventory.");
-      }
+      if (!ownerPage) throw new Error("Missing remote navigation page");
       const target = request.federationTarget;
       const runtime = getDesktopFederationRuntime();
-      const ownerPage = await this.remoteNavigationPageBaselines.read(request, async (ownerRequest) => {
-        const result = recorder
-          ? await recorder.refresh("federation.navigation", "remote", () => runtime.remoteNavigationOwnerQueryPage(target, ownerRequest, rpcOptions))
-          : await runtime.remoteNavigationOwnerQueryPage(target, ownerRequest, rpcOptions);
-        rpcOptions?.signal.throwIfAborted();
-        return result;
-      }, request.consumer === "main-sidebar" && runtime.remoteTargetSupportsCapability(target, "navigation_page_deltas_v1"));
       rpcOptions?.signal.throwIfAborted();
       // The owner's rows are returned untouched. Everything this viewer adds
       // goes in one block, so the page costs here what it cost its owner.
-      const page: NavigationQueryPage = { ...ownerPage, remoteOwner: runtime.remoteNavigationOwner(target) };
+      const codecBytes = sidebarAdmission(ownerPage)?.bytes;
+      const page: NavigationQueryPage = { ...ownerPage, remoteOwner: {
+        ...runtime.remoteNavigationOwner(target), ...(codecBytes !== undefined && { codecBytes }),
+      } };
       if (request.query.kind === "exact" && request.consumer === "main-sidebar" && !page.unchanged && !page.rangeUnchanged) {
         const instanceId = request.federationTarget.instanceId;
         const snapshots = expandNavigationRemoteOwner(page).entries.flatMap(({ row }) => {
@@ -2770,10 +2764,8 @@ class DesktopAppServerService {
         : page;
     }
     const sidebar = isSidebarDisplayQuery(request);
-    return await getDesktopNavigationQueryStore().readPage({
-      incremental: sidebar,
-      pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal: rpcOptions?.signal, backgroundValidation: sidebar, backend: request.backend,
-        explicitSettledDemand: isExplicitSettledPrRequest(request) }),
+    const source = {
+      scopeKey: request.inventory === "viewer" ? "renderer-viewer" : "renderer-local",
       loadIndex: async () => {
         rpcOptions?.signal.throwIfAborted();
         await awaitStartupProviderCoverage({ query: request.query, consumer: request.consumer, readReason: request.readReason,
@@ -2816,8 +2808,14 @@ class DesktopAppServerService {
         }
         return index;
       },
-      request,
-      scopeKey: request.inventory === "viewer" ? "renderer-viewer" : "renderer-local",
+    };
+    if (sidebar) {
+      return localEngine("local", ownerCapabilities(getDesktopBackendRegistry()), source).sidebar(request, rpcOptions);
+    }
+    return getDesktopNavigationQueryStore().readPage({
+      ...source, request,
+      pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal: rpcOptions?.signal, backgroundValidation: false,
+        backend: request.backend, explicitSettledDemand: isExplicitSettledPrRequest(request) }),
     });
   }
 
@@ -2881,17 +2879,12 @@ class DesktopAppServerService {
     const pool = getDesktopNavigationQueryPool();
     try {
       return await pool.readExact({ kind: "detail", consumerId: token,
-        detailResource: request.collection?.name === "stackLayers" ? "stackLayers" : undefined,
-        owner: request.federationTarget, ref: request.ref,
-        identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
-        operation: JSON.stringify([request.knownRevision ?? null, request.probeWorkingStates === true,
-          request.includeWorkspaceConfiguration === true, request.workspaceDirectoryScope ?? "all",
-          request.collection ?? null, request.lookup ?? null]),
+        owner: request.federationTarget, ...detailReadKey(request),
         load: async (options) => {
           if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
             return getDesktopFederationRuntime().remoteNavigationSelectedDetail(request.federationTarget, request, options);
           }
-          return getDesktopNavigationDetailService().readSelectedDetail(request, { signal: options.signal });
+          return localEngine("local", ownerCapabilities(getDesktopBackendRegistry())).selectedDetail(request, options);
         },
       });
     } finally { if (!consumerId) pool.release(token); }
@@ -2906,15 +2899,13 @@ class DesktopAppServerService {
     const pool = getDesktopNavigationQueryPool();
     try {
       return await pool.readExact({ kind: "queue", consumerId: token,
-        owner: request.federationTarget, ref: request.ref,
-        identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
-        operation: JSON.stringify([request.knownRevision ?? null, request.cursor ?? null]),
+        owner: request.federationTarget, ...queueReadKey(request),
         deadlineAt: request.deadlineAt,
         load: async (options) => {
           if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
             return getDesktopFederationRuntime().remoteNavigationQueueProjection(request.federationTarget, request, options);
           }
-          return getDesktopNavigationDetailService().readQueueProjection(request);
+          return localEngine("local", ownerCapabilities(getDesktopBackendRegistry())).queue(request, options);
         },
       });
     } finally { if (!consumerId) pool.release(token); }
@@ -5069,17 +5060,33 @@ class DesktopAppServerService {
       localThreadRefs: rows.filter((row) => row.adoptionAllowed && !parseThreadUrl(row.threadRef)?.instanceId)
         .map((row) => row.threadRef),
       config: store.read("factory"), localOnly: !origin, repositoryKey,
+      jevModel: bindings?.jev?.model,
       decisionRevision: (model) => decision(model)?.accountRevision,
       modelPlan: (choices) => factoryModelPlan(choices, summaries?.backends ?? [], decision(choices.decision)),
+    };
+  }
+
+  async readFactoryReconciliationEnvironment(projectKey: string, origin?: FactorySetupOrigin): Promise<FactorySetupEnvironment> {
+    const env = await this.readFactorySetupEnvironment(projectKey, origin);
+    const rules = getProjectForgeAutomationIndex().get(projectKey);
+    return {
+      ...env,
+      githubEnabled: getDesktopSettingsService().isForgeEnabled("github"),
+      recoveryEnabled: this.isPrAutoDispatchAvailable() && projectAllowsAutoFixKind(rules, "ci-failure")
+        && projectAllowsAutoFixKind(rules, "merge-conflict")
+        && !findHandsOffMatch(rules, { org: origin?.owner ?? "", repo: origin?.repo ?? "", labels: [] }),
     };
   }
 
   async saveFactorySetupAssignment(
     projectKey: string, assignment: FactoryProjectSetupSnapshot["assignment"], revision: string, operatorTracking?: boolean,
     decisionRevision?: string,
+    operatorGrants?: readonly import("@pwragent/shared/setup-proposal").FactorySetupGrant[],
   ) {
     if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) throw new Error("Factory owner changed.");
-    return getDesktopSettingsService().saveFactoryProjectSetup({ projectKey, assignment }, revision, operatorTracking, decisionRevision);
+    return getDesktopSettingsService().saveFactoryProjectSetup(
+      { projectKey, assignment }, revision, operatorTracking, decisionRevision, operatorGrants,
+    );
   }
 
   async factoryProjectSetup(request: FactoryProjectSetupRequest): Promise<FactoryProjectSetupSnapshot> {

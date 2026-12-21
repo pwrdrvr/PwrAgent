@@ -1,3 +1,4 @@
+import { NAVIGATION_QUERY_MAX_RESULT_BYTES } from "./contracts/navigation";
 import type {
   NavigationQueryPage,
   NavigationQueueProjection,
@@ -33,6 +34,12 @@ declare const TextEncoder: new () => { encode(text: string): { byteLength: numbe
 /** UTF-8 length of the JSON: one serialization and one encode per page. */
 function jsonBytes(value: unknown): number {
   return new TextEncoder().encode(JSON.stringify(value)).byteLength;
+}
+
+/** Native pages reserve metadata inside the frame, legacy pages outside the JSON ceiling. */
+export function navigationPageFits(page: NavigationQueryPage, bytes: number, legacyLimit = NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+  return page.remoteOwner?.codecBytes === undefined ? bytes <= legacyLimit
+    : Number.isSafeInteger(bytes) && bytes > 0 && bytes <= 256 * 1024 && bytes === page.remoteOwner.codecBytes;
 }
 
 /** Bytes of the viewer's block. Zero for a page this instance owns. */
@@ -127,6 +134,7 @@ export function navigationQueryPageBudgetBytes(page: NavigationQueryPage): numbe
     return jsonBytes(page);
   }
   if (page.remoteOwner.ownerContentBytes !== undefined) return page.remoteOwner.ownerContentBytes;
+  if (page.remoteOwner.codecBytes !== undefined) return page.remoteOwner.codecBytes;
   const { remoteOwner: _block, ...content } = page;
   return jsonBytes(content);
 }
@@ -141,6 +149,7 @@ export function navigationQueryPageBudgetBytes(page: NavigationQueryPage): numbe
  */
 export function navigationSelectedDetailBudgetBytes(detail: NavigationSelectedDetailResponse): number {
   if (!detail.ref.ownerInstanceId) return jsonBytes(detail);
+  if (detail.codecBytes !== undefined) return detail.codecBytes;
   const { ownerInstanceId: _ownerInstanceId, ...ownerRef } = detail.ref;
   if (detail.thread?.federation !== undefined) {
     const { federation: _federation, ...ownerThread } = detail.thread;
@@ -155,6 +164,7 @@ export function navigationSelectedDetailBudgetBytes(detail: NavigationSelectedDe
  * owner's reply.
  */
 export function navigationQueueProjectionBudgetBytes(queue: NavigationQueueProjection): number {
+  if (queue.codecBytes !== undefined) return queue.codecBytes;
   if (!queue.ref.ownerInstanceId) return jsonBytes(queue);
   const { ownerInstanceId: _ownerInstanceId, ...ownerRef } = queue.ref;
   return jsonBytes({ ...queue, ref: ownerRef });

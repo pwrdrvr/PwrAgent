@@ -260,6 +260,17 @@ export const FEDERATION_CAPABILITIES = [
    * (`backend.syncFactoryRefineryAssignment`).
    */
   "factory_federation_v2",
+  /**
+   * The owner accepts v2 tri-state `NavigationThreadFilter` (`states` and
+   * `git`) on `directory-index` and `directory` queries and reports
+   * `threadGitStates` counts on the directory index.
+   */
+  "navigation_thread_filter_v2",
+  /**
+   * The owner accepts `filters.threadFilter` on federated metadata search
+   * (`search.metadata`) and applies it before ranking and limiting.
+   */
+  "thread_search_filter_v1",
 ] as const;
 
 export const FEDERATION_SHUTDOWN_METHOD = "federation/shutdown";
@@ -401,6 +412,25 @@ export type FederationRemoteTarget = {
   scope: "remote";
 };
 
+/**
+ * Window-level target for the consolidated All Machines viewer. Never sent as
+ * a single-peer RPC `FederationTarget` — the viewer fans out to the local
+ * owner and each included connected peer using their own `FederationTarget`.
+ */
+export type FederationAllInstancesTarget = {
+  scope: "all";
+};
+
+export type FederationWindowTarget =
+  | FederationRemoteTarget
+  | FederationAllInstancesTarget;
+
+export function isFederationAllInstancesTarget(
+  target: FederationTarget | FederationWindowTarget | undefined,
+): target is FederationAllInstancesTarget {
+  return target?.scope === "all";
+}
+
 export type FederationTarget =
   | FederationLocalTarget
   | FederationRemoteTarget;
@@ -520,10 +550,9 @@ export type FederationLoadStatus = {
 };
 
 /**
- * Locally observed wire-transfer counters for one directly connected
- * peer socket. Not a protocol field — each side counts the envelope
- * frames it sends and receives on its own transport (after encryption,
- * so compression changes show up here as real wire savings), and the
+ * Observed frame bytes for one direct peer. Legacy counts encrypted
+ * envelopes. PWF3 counts encoded data frames and directory deltas
+ * before record encryption. Neither includes network overhead. The
  * counters live only in the observing process: they start at first
  * activity and reset on app restart, never persisted or gossiped.
  *
@@ -533,9 +562,9 @@ export type FederationLoadStatus = {
  * row. Handshake/auth frames and WebSocket keepalives are not counted.
  */
 export type FederationTransferStats = {
-  /** Wire bytes of envelope frames sent to the peer. */
+  /** Observed frame bytes sent to the peer. */
   bytesSent: number;
-  /** Wire bytes of envelope frames received from the peer. */
+  /** Observed frame bytes received from the peer. */
   bytesReceived: number;
   envelopesSent: number;
   envelopesReceived: number;
@@ -854,7 +883,13 @@ export type FederationActiveConnection = {
   pwf3Features?: string[];
 };
 
+/** Local dial policy and actual authenticated upstream transport. Never gossiped. */
+export type FederationGatewayProtocol =
+  | { state: "legacy_allowed" | "native_trial" | "native_required" | "explicit_legacy_override"; negotiated?: "legacy" | "pwf3" }
+  | { state: "native_unavailable"; refusal: "migration_pinned"; negotiated?: never };
+
 export type FederationHealthStatus = {
+  gatewayProtocol?: FederationGatewayProtocol;
   shutdownNotices?: FederationPeerShutdown[];
   /**
    * This client's Cloudflare OAuth grant needs an interactive sign-in.
@@ -1492,6 +1527,7 @@ export type FederatedSearchRequest = {
   projectKeys?: string[];
   updatedAfter?: number;
   updatedBefore?: number;
+  threadFilter?: import("./navigation").NavigationThreadFilter;
 };
 
 /** Owner-executed generic thread search used by Federation fan-out. */
@@ -1527,6 +1563,7 @@ export type FederatedSearchInstanceSummary = {
   instanceLabel: string;
   resultCount: number;
   truncated?: boolean;
+  filteredLocally?: boolean;
 };
 
 export type FederatedSearchResponse = {

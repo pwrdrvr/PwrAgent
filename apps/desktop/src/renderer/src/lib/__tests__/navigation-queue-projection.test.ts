@@ -240,3 +240,19 @@ describe("independent complete FIFO projection", () => {
     expect(read.mock.calls[2]![0].deadlineAt).toBe(read.mock.calls[0]![0].deadlineAt);
   });
 });
+
+it.each([0, -1, 0.5, NaN, 256 * 1024 + 1])("rejects invalid admitted queue size %s", async codecBytes => {
+  await expect(readCompleteNavigationQueue({ owner, isCancelled: () => false,
+    read: async () => projection({ codecBytes }),
+  })).rejects.toThrow("protocol budget");
+});
+
+it("restarts instead of assembling pages that disagree on queue mode under the same revision", async () => {
+  const read = vi.fn()
+    .mockResolvedValueOnce(projection({ complete: false, nextCursor: "next", queuedNativeMode: "plan" }))
+    .mockResolvedValueOnce(projection({ queuedNativeMode: "changed" }))
+    .mockResolvedValueOnce(projection({ revision: "fresh" }));
+  await expect(readCompleteNavigationQueue({ owner, read, isCancelled: () => false }))
+    .resolves.toMatchObject({ revision: "fresh" });
+  expect(read).toHaveBeenCalledTimes(3);
+});

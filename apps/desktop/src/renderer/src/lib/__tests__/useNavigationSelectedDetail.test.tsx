@@ -65,6 +65,45 @@ it("keeps composer configuration ready while independent history pages load", as
   unmount();
 });
 
+it("forgets completed history and partial pages when the same selection becomes an archived link", async () => {
+  const selected = { ...ref, ownerInstanceId: "peer" };
+  const active: NavigationSelectedDetailResponse = { ...detail("active"), ref: selected, collections: [
+    { name: "subAgents", revision: "agents", count: 1 },
+    { name: "subthreadOrder", revision: "order", count: 2 },
+  ] };
+  const link: NavigationSelectedDetailResponse = { ...detail("link"), ref: selected, identity: "archived" };
+  const agents: NavigationSelectedDetailResponse = { ...active, collectionPage: {
+    name: "subAgents", revision: "agents", complete: true,
+    values: { subAgents: [{ monitorId: "old", task: "History", status: "success", createdAt: 1, updatedAt: 1 }] },
+  } };
+  const first: NavigationSelectedDetailResponse = { ...active, collectionPage: {
+    name: "subthreadOrder", revision: "order", complete: false, nextCursor: "next", values: { subthreadOrder: ["first"] },
+  } };
+  const read = vi.fn<NonNullable<DesktopApi["getNavigationSelectedDetail"]>>()
+    .mockResolvedValueOnce(active).mockResolvedValueOnce(agents).mockResolvedValueOnce(first)
+    .mockRejectedValueOnce(new Error("Interrupted page")).mockResolvedValueOnce(link)
+    .mockResolvedValueOnce(active).mockResolvedValueOnce(agents).mockResolvedValueOnce(first)
+    .mockResolvedValueOnce({ ...active, collectionPage: {
+      name: "subthreadOrder", revision: "order", complete: true, values: { subthreadOrder: ["second"] },
+    } });
+  const api: DesktopApi = { getNavigationSelectedDetail: read };
+  const { result, unmount } = renderHook(() => useNavigationSelectedDetail({ desktopApi: api, ref: selected }));
+  await waitFor(() => expect(result.current.state?.collectionReadiness).toBe("failed"));
+  expect(result.current.state?.detail?.thread?.subAgents?.[0].monitorId).toBe("old");
+  await act(() => result.current.refresh());
+  expect(result.current.state?.detail?.identity).toBe("archived");
+  expect(result.current.state?.detail?.thread?.subAgents).toBeUndefined();
+  expect(result.current.state?.collectionError).toBeUndefined();
+  expect(read).toHaveBeenCalledTimes(5);
+  // The owner can reuse the same revisions after restoring the thread.
+  await act(() => result.current.refresh());
+  expect(read.mock.calls.slice(6).map(([query]) => query.collection)).toEqual([
+    { name: "subAgents" }, { name: "subthreadOrder" }, { name: "subthreadOrder", cursor: "next" },
+  ]);
+  expect(result.current.state?.detail?.thread?.subthreadOrder).toEqual(["first", "second"]);
+  unmount();
+});
+
 it("keeps current action controls while logs load and drops the previous history on refresh", async () => {
   const run = { runId: "dev-1", actionId: "dev", actionName: "Dev", command: "pnpm dev", status: "started" as const, startedAt: 1 };
   const configured = detail("running");

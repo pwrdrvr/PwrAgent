@@ -1,5 +1,6 @@
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
+import { isArchivedLinkDetail } from "@pwragent/shared/contracts/navigation";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { NavigationDetailService } from "../app-server/navigation-detail-service";
@@ -47,6 +48,7 @@ async function checkDetail(scenario: { archived: boolean; archiveTimestamp: bool
     }
     const service = new NavigationDetailService(registry);
     const detail = await service.readSelectedDetail({ protocol: 2, ref });
+    expect(isArchivedLinkDetail(detail)).toBe(false);
     expect(detail).toMatchObject({ identity: scenario.archived ? "archived" : "present", readiness: "ready", thread: {
       id: ref.threadId, title: thread.title,
     } });
@@ -147,6 +149,8 @@ it("bounds hover discovery to one read-only archive page and requires coverage f
       expect(detail).toMatchObject({ lookup: "thread-link", identity: result === "found" ? "archived" : "unresolved",
         readiness: result === "partial" || result === "failed" ? "failed" : "ready" });
       expect(detail.thread?.id).toBe(result === "found" ? threadId : undefined);
+      // Native archive fallback returns these same facts without the explicit lookup flag.
+      expect(isArchivedLinkDetail({ ...detail, lookup: undefined })).toBe(result === "found");
       expect(listArchiveCleanupThreadsPage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
         archived: true, limit: 100, sortKey: "updated_at", directoryFilter: expect.any(Function),
       }));

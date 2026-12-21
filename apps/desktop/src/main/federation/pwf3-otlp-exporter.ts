@@ -2,15 +2,26 @@ import { rendererFields, type RendererBatch } from "@pwragent/shared/renderer-me
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes, randomUUID } from "node:crypto";
 import { installRecorder, type Operation, type Outcome, type Refresh } from "@pwragent/shared/app-observability";
+import type { FederationOtlpErrorKind } from "@pwragent/shared/contracts/federation-tools";
+import {
+  clampOtlpExportIntervalMs,
+  normalizeOtlpEndpoint,
+  OTLP_EXPORT_ALLOW_REMOTE_ENV,
+  OTLP_EXPORT_ENDPOINT_ENV,
+  OTLP_EXPORT_INTERVAL_DEFAULT_MS,
+  OTLP_EXPORT_INTERVAL_MAX_MS,
+  OTLP_EXPORT_INTERVAL_MIN_MS,
+  OTLP_EXPORT_INTERVAL_MS_ENV,
+} from "@pwragent/shared/otlp-export";
 import { getMainLogger } from "../log";
 
-export const PWF3_OTLP_ENDPOINT_ENV = "PWRAGENT_FEDERATION_OTLP_ENDPOINT";
-export const PWF3_OTLP_INTERVAL_MS_ENV = "PWRAGENT_FEDERATION_OTLP_INTERVAL_MS";
-export const PWF3_OTLP_ALLOW_REMOTE_ENV = "PWRAGENT_FEDERATION_OTLP_ALLOW_REMOTE";
+export const PWF3_OTLP_ENDPOINT_ENV = OTLP_EXPORT_ENDPOINT_ENV;
+export const PWF3_OTLP_INTERVAL_MS_ENV = OTLP_EXPORT_INTERVAL_MS_ENV;
+export const PWF3_OTLP_ALLOW_REMOTE_ENV = OTLP_EXPORT_ALLOW_REMOTE_ENV;
 
-const DEFAULT_INTERVAL_MS = 15_000;
-const MIN_INTERVAL_MS = 1_000;
-const MAX_INTERVAL_MS = 300_000;
+const DEFAULT_INTERVAL_MS = OTLP_EXPORT_INTERVAL_DEFAULT_MS;
+const MIN_INTERVAL_MS = OTLP_EXPORT_INTERVAL_MIN_MS;
+const MAX_INTERVAL_MS = OTLP_EXPORT_INTERVAL_MAX_MS;
 const DEFAULT_TIMEOUT_MS = 2_000;
 const MAX_BACKOFF_MS = 120_000;
 const MAX_METRIC_SERIES = 512;
@@ -60,7 +71,25 @@ export type Pwf3OtlpStatus = {
   failedBatches?: number;
   lastExportAt?: number;
   lastErrorAt?: number;
+  lastErrorKind?: FederationOtlpErrorKind;
+  /** HTTP status of the last rejected export. */
+  lastErrorStatus?: number;
+  /** Failed attempts since the last delivered export; 0 when healthy. */
+  consecutiveFailures?: number;
 };
+
+class OtlpHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`OTLP export HTTP ${status}`);
+  }
+}
+
+/** A content-free failure category: never the error message or URL. */
+function classifyExportError(error: unknown): { kind: FederationOtlpErrorKind; status?: number } {
+  if (error instanceof OtlpHttpError) return { kind: "rejected", status: error.status };
+  const name = error instanceof Error || error instanceof DOMException ? error.name : undefined;
+  return { kind: name === "TimeoutError" ? "timeout" : "unreachable" };
+}
 
 type OtlpAttributeValue =
   | { stringValue: string }
@@ -98,6 +127,7 @@ type OtlpMetric =
   | {
       name: string;
       unit: string;
+      description?: string;
       sum: {
         aggregationTemporality: 2;
         isMonotonic: true;
@@ -159,15 +189,6 @@ export type OtlpFetch = (
   },
 ) => Promise<{ ok: boolean; status: number }>;
 
-function isLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  if (lower === "localhost" || lower === "::1" || lower === "[::1]") return true;
-  if (/^127\.(?:\d{1,3})\.(?:\d{1,3})\.(?:\d{1,3})$/.test(lower)) {
-    return lower.split(".").every((part) => Number(part) <= 255);
-  }
-  return false;
-}
-
 /**
  * Validate and normalize an opt-in OTLP/HTTP endpoint URL.
  * Rejects embedded credentials, query strings, fragments, and non-loopback
@@ -178,44 +199,15 @@ export function resolvePwf3OtlpConfig(
 ): Pwf3OtlpConfig {
   const raw = env[PWF3_OTLP_ENDPOINT_ENV]?.trim();
   if (!raw) return { enabled: false };
-  let parsed: URL;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    return { enabled: false, invalidReason: "invalid_url" };
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { enabled: false, invalidReason: "unsupported_scheme" };
-  }
-  if (parsed.username || parsed.password) {
-    return { enabled: false, invalidReason: "credentials_not_allowed" };
-  }
-  if (parsed.search || parsed.hash) {
-    return { enabled: false, invalidReason: "query_or_hash_not_allowed" };
-  }
-  const allowRemote = env[PWF3_OTLP_ALLOW_REMOTE_ENV]?.trim() === "1";
-  if (!isLoopbackHost(parsed.hostname)) {
-    if (!allowRemote) {
-      return { enabled: false, invalidReason: "loopback_required" };
-    }
-    if (parsed.protocol !== "https:") {
-      return { enabled: false, invalidReason: "remote_requires_https" };
-    }
-  }
-  const normalizedPath = parsed.pathname
-    .replace(/\/+$/, "")
-    .replace(/\/v1\/(?:metrics|logs|traces)$/i, "");
-  const endpoint = `${parsed.origin}${normalizedPath}`;
+  const normalized = normalizeOtlpEndpoint(raw, {
+    allowRemote: env[PWF3_OTLP_ALLOW_REMOTE_ENV]?.trim() === "1",
+  });
+  if (!normalized.ok) return { enabled: false, invalidReason: normalized.reason };
   const rawInterval = env[PWF3_OTLP_INTERVAL_MS_ENV]?.trim();
-  const parsedInterval = rawInterval ? Number(rawInterval) : DEFAULT_INTERVAL_MS;
-  const intervalMs =
-    Number.isFinite(parsedInterval)
-      ? Math.max(MIN_INTERVAL_MS, Math.min(Math.trunc(parsedInterval), MAX_INTERVAL_MS))
-      : DEFAULT_INTERVAL_MS;
   return {
     enabled: true,
-    endpoint,
-    intervalMs,
+    endpoint: normalized.endpoint,
+    intervalMs: clampOtlpExportIntervalMs(rawInterval ? Number(rawInterval) : undefined),
     timeoutMs: DEFAULT_TIMEOUT_MS,
   };
 }
@@ -271,6 +263,7 @@ export interface Pwf3OtlpExporterOptions {
   fetchImpl?: OtlpFetch;
 }
 
+export const FEDERATION_BYTE_ACCOUNTING = "Observed PWF3 data frames and directory deltas before record encryption. Legacy counts encrypted envelopes. Network overhead is excluded.";
 type Measurement = {
   name: Operation;
   elapsedMs: number;
@@ -349,6 +342,7 @@ export class Pwf3OtlpExporter {
   private failedBatches = 0;
   private lastExportAt?: number;
   private lastErrorAt?: number;
+  private lastError?: { kind: FederationOtlpErrorKind; status?: number };
   private revision = 0;
   private exportedRevision = 0;
 
@@ -589,8 +583,11 @@ export class Pwf3OtlpExporter {
       intervalMs: this.intervalMs,
       exportedBatches: this.exportedBatches,
       failedBatches: this.failedBatches,
+      consecutiveFailures: this.consecutiveFailures,
       ...(this.lastExportAt !== undefined ? { lastExportAt: this.lastExportAt } : {}),
       ...(this.lastErrorAt !== undefined ? { lastErrorAt: this.lastErrorAt } : {}),
+      ...(this.lastError ? { lastErrorKind: this.lastError.kind } : {}),
+      ...(this.lastError?.status !== undefined ? { lastErrorStatus: this.lastError.status } : {}),
     };
   }
 
@@ -801,11 +798,12 @@ export class Pwf3OtlpExporter {
     const nowNano = toNanoString(Math.max(this.startTimeMs, nowMs));
     const metrics: OtlpMetric[] = [];
 
-    const pushSum = (name: string, unit: string, map: Map<string, CounterEntry>) => {
+    const pushSum = (name: string, unit: string, map: Map<string, CounterEntry>, description?: string) => {
       if (map.size === 0) return;
       metrics.push({
         name,
         unit,
+        ...(description ? { description } : {}),
         sum: {
           aggregationTemporality: 2,
           isMonotonic: true,
@@ -821,7 +819,7 @@ export class Pwf3OtlpExporter {
 
     pushSum("pwragent.refresh.rows", "{row}", this.rows);
     pushSum("pwragent.refresh.bytes", "By", this.bytes);
-    pushSum("pwragent.federation.wire.bytes", "By", this.wireBytes);
+    pushSum("pwragent.federation.wire.bytes", "By", this.wireBytes, FEDERATION_BYTE_ACCOUNTING);
     pushSum("pwragent.federation.uncompressed.bytes", "By", this.uncompressedBytes);
     pushSum("pwragent.federation.frames", "{frame}", this.frames);
     pushSum("pwragent.federation.rpc.errors", "{error}", this.rpcErrors);
@@ -924,10 +922,14 @@ export class Pwf3OtlpExporter {
     };
   }
 
-  async flush(): Promise<boolean> {
+  /**
+   * `force` skips the backoff window for an operator's explicit request, such
+   * as Send now after starting the collector. Timer flushes keep backing off.
+   */
+  async flush(options?: { force?: boolean }): Promise<boolean> {
     if (this.flushing || this.stopped) return false;
     const monoNow = this.monotonicNow();
-    if (monoNow < this.nextAllowedExportAtMono) {
+    if (!options?.force && monoNow < this.nextAllowedExportAtMono) {
       return false;
     }
     this.beforeFlush?.();
@@ -949,6 +951,8 @@ export class Pwf3OtlpExporter {
         this.lag = 0;
         await this.postJson(`${this.endpoint}/v1/metrics`, metricsPayload, stopSignal);
         if (this.stopped || stopSignal.aborted) {
+          // A restart keeps this exporter: its logs wait for the next flush.
+          this.requeueLogs(logsToSend);
           return false;
         }
         pendingPeak = 0;
@@ -986,16 +990,19 @@ export class Pwf3OtlpExporter {
       this.exportedBatches += 1;
       this.lastExportAt = this.now();
       return true;
-    } catch {
-      if (this.stopped || stopSignal.aborted) {
-        return false;
+    } catch (error) {
+      // Logs a stop aborted were not delivered either, and the exporter
+      // survives a Federation restart, so they go back on the queue.
+      if (!logsDelivered && logsToSend.length > 0) {
+        this.requeueLogs(logsToSend);
       }
       // Heartbeats continue while the POST is in flight. Retain both peaks
       // until metrics succeed, independently of later log or trace failures.
       this.lag = Math.max(this.lag, pendingPeak);
-      if (!logsDelivered && logsToSend.length > 0) {
-        this.requeueLogs(logsToSend);
+      if (this.stopped || stopSignal.aborted) {
+        return false;
       }
+      this.lastError = classifyExportError(error);
       this.consecutiveFailures += 1;
       this.failedBatches += 1;
       this.lastErrorAt = this.now();
@@ -1032,7 +1039,7 @@ export class Pwf3OtlpExporter {
       signal,
     });
     if (!response.ok) {
-      throw new Error(`OTLP export HTTP ${response.status}`);
+      throw new OtlpHttpError(response.status);
     }
   }
 
@@ -1097,31 +1104,4 @@ export class Pwf3OtlpExporter {
     }
     entry.buckets[bucketIndex] += 1;
   }
-}
-
-export function createPwf3OtlpExporterFromEnv(options?: {
-  env?: Record<string, string | undefined>;
-  instanceId?: string;
-  appVersion?: string;
-  now?: () => number;
-  fetchImpl?: OtlpFetch;
-}): Pwf3OtlpExporter | undefined {
-  const config = resolvePwf3OtlpConfig(options?.env);
-  if (!config.enabled) {
-    if (config.invalidReason) {
-      log.warn("ignoring invalid PWRAGENT_FEDERATION_OTLP_ENDPOINT configuration", {
-        reason: config.invalidReason,
-      });
-    }
-    return undefined;
-  }
-  return new Pwf3OtlpExporter({
-    endpoint: config.endpoint,
-    intervalMs: config.intervalMs,
-    timeoutMs: config.timeoutMs,
-    instanceId: options?.instanceId,
-    appVersion: options?.appVersion,
-    now: options?.now,
-    fetchImpl: options?.fetchImpl,
-  });
 }

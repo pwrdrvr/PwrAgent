@@ -165,6 +165,7 @@ function parseConfigDomains(payload: string): ConfigDomainMap | undefined {
     || (parsed.research !== undefined && !isRecord(parsed.research))
     || (parsed.factory !== undefined && !isRecord(parsed.factory))
     || (parsed.network !== undefined && !isRecord(parsed.network))
+    || (parsed.observability !== undefined && !isRecord(parsed.observability))
     || !isRecord(parsed.general.appearance)
     || !isRecord(parsed.general.settings)
     || typeof parsed.onboarding.completed !== "boolean"
@@ -184,13 +185,15 @@ function parseConfigDomains(payload: string): ConfigDomainMap | undefined {
   }
   // Schema-v1 snapshots written before Harness settings have no research
   // domain, those written before Settings → Factory no factory domain, and
-  // those written before Settings → Network & Proxy no network domain.
+  // those written before Settings → Network & Proxy no network domain, and
+  // those written before Telemetry export no observability domain.
   return deepFreeze({
     ...parsed,
     providers,
     research: parsed.research ?? {},
     factory: parsed.factory ?? {},
     network: parsed.network ?? {},
+    observability: parsed.observability ?? {},
   } as ConfigDomainMap);
 }
 

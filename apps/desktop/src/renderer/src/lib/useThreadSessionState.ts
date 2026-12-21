@@ -1,3 +1,4 @@
+import { useSetupApprovalKeys } from "./useSetupProposals";
 import { collectTranscriptMetrics } from "./transcript-metrics";
 import { codexAudioFilePart } from "@pwragent/shared/codex-audio";
 import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
@@ -8238,8 +8239,9 @@ export function useThreadSessionState(params: {
   useEffect(() => collectTranscriptMetrics(sessionCache), [sessionCache]);
   const selectedSession = useSyncExternalStore(sessionCache.subscribe, () => sessionCache.get(threadKey));
   const {
-    thinkingThreadKeys, approvalRequestThreadKeys, inputRequestThreadKeys, staleThinkingRechecks,
+    thinkingThreadKeys, approvalRequestThreadKeys: sessionApprovalKeys, inputRequestThreadKeys, staleThinkingRechecks,
   } = useSyncExternalStore(sessionCache.subscribe, sessionCache.getSummary);
+  const approvalRequestThreadKeys = useSetupApprovalKeys(sessionApprovalKeys);
 
   selectedThreadKeyRef.current = threadKey;
   if (launchpadMessageCandidateRef.current?.threadKey !== threadKey) {

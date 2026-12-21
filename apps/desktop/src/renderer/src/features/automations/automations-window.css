@@ -1,0 +1,78 @@
+.automations-window {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: var(--bg-app);
+  color: var(--text-primary);
+}
+
+.automations-screen > [hidden],
+.automations-main > [hidden] {
+  display: none;
+}
+
+.automation-agents {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.automations-window .settings-nav__button > span,
+.automations-window .settings-nav__new span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (width < 1160px) {
+  .automations-window .automations-table__history .automation-run-history__line {
+    position: static;
+  }
+
+  .automations-window .automations-table {
+    min-width: 0;
+    --automations-header-h: 0px;
+  }
+
+  .automations-window .automations-table__header {
+    display: none;
+  }
+
+  .automations-window .automations-table__row {
+    position: static;
+    grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  }
+}
+
+@media (width < 860px) {
+  :root[data-platform] .automations-window .automations-screen {
+    grid-template-columns: 140px minmax(0, 1fr);
+  }
+}
+
+@media (width < 640px) {
+  :root[data-platform] .automations-window .automations-screen {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .automations-window .settings-nav {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    padding: 8px;
+  }
+
+  .automations-window .settings-nav__group-label {
+    display: none;
+  }
+
+  .automations-window .settings-nav button {
+    width: auto;
+    margin: 0;
+  }
+
+  .automations-window .automations-table__row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

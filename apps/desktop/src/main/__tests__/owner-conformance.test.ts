@@ -18,6 +18,7 @@ import type { OwnerFixtures } from "../../test-setup/owner-conformance-fixtures"
 import type { AgentEvent, InterruptTurnRequest } from "@pwragent/shared/contracts/agent";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { FEDERATION_INVITE_VERSION, type FederationCapability } from "@pwragent/shared/contracts/federation";
+import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { registryModules } from "../app-server/backend-registry-wiring";
 import {
@@ -225,8 +226,8 @@ async function openDesktopOwner(options: DesktopOwnerFixtureOptions, signal: Abo
   const registerHandler = router.registerHandler.bind(router);
   router.registerHandler = (method, handler) => {
     if (method.startsWith("backend.")) methods.add(method);
-    registerHandler(method, async envelope => {
-      try { return await handler(envelope); }
+    registerHandler(method, async (envelope, peer, ...rest) => {
+      try { return await handler(envelope, peer, ...rest); }
       catch (error) { throw new Error(`${method}: ${error instanceof Error ? error.stack : String(error)}`); }
     });
   };
@@ -250,7 +251,9 @@ async function openDesktopOwner(options: DesktopOwnerFixtureOptions, signal: Abo
     isQueued: async receipt => registry.hasQueuedTurn(receipt),
     steer: request => backend.controlActiveTurn!({ ...request, operation: "steer" }),
   });
-  registerFederationBackendHandlers({ router, backend, durableTurnRequests });
+  // Match startOwnerServices binding for this profile. The process-wide
+  // local backend would re-enter rename with a different owner identity.
+  registerFederationBackendHandlers({ router, backend, durableTurnRequests, ownerHost: () => ownerCapabilities(registry) });
   const routes = new Set<Promise<unknown>>();
   let closing: Promise<void> | undefined;
   const closed = new Error("Desktop conformance owner closed");
@@ -1868,10 +1871,19 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         return value;
       };
       const request = submission("Invented durable queued input");
+      request.request.input.push({ type: "file", name: "test.bin", mimeType: "application/octet-stream", data: "AP8M6w==" });
+      request.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest(host.ownerInstanceId, request)).digest("hex");
       const receipts = await Promise.all(Array.from({ length: 8 }, () => runtime.submitDurableTurnRequest("mobile:device", request, target)));
       const receipt = receipts[0]!;
       expect(receipts.every(result => result.queueEntryId === receipt.queueEntryId)).toBe(true);
       expect(receipt).toMatchObject({ state: "accepted", result: { queueStatus: "queued", queueEntryId: receipt.queueEntryId } });
+      const queued = await host.client.readQueuedTurn({ ...identity, queueEntryId: receipt.queueEntryId });
+      expect(queued.input, host.name).toEqual([request.request.input[0], expect.objectContaining({
+        type: "localFile", name: "test.bin", mimeType: "application/octet-stream", sizeBytes: 4,
+      })]);
+      const file = queued.input[1];
+      if (file?.type !== "localFile") throw new Error("Missing owner attachment");
+      expect(readFileSync(file.path)).toEqual(Buffer.from([0, 255, 12, 235]));
       const lookup = { ...identity, id: request.clientRequest.id };
       expect(await runtime.getDurableTurnRequest("other-device", lookup, target)).toBeNull();
       expect((await host.client.getNavigationQueueProjection({ protocol: 2, ref: identity })).entries.map(entry => entry.queueEntryId)).toEqual([receipt.queueEntryId]);

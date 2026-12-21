@@ -1,3 +1,4 @@
+import { SetupBootstrapStore } from "./setup-bootstrap-store";
 import { threadCyberProgram, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { NAVIGATION_UNREAD_BASELINE_KEY } from "./navigation-unread-schema";
 import { FACTORY_WORKTREE_SNAPSHOT_REF_PREFIX } from "@pwragent/shared/factory-delivery-loop";
@@ -1138,6 +1139,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
    * check treat it as the stored `prsFetchedAt`, as if it had been written.
    */
   private readonly unwrittenPrsFetchedAt = new Map<string, number>();
+  readonly setupBootstrap: SetupBootstrapStore;
+
   constructor(
     private readonly stateDb: StateDb,
     private readonly options: {
@@ -1149,6 +1152,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       get: (key: string) => stateDb.getMeta(key),
       set: (key: string, value: string) => stateDb.setMeta(key, value),
     };
+    this.setupBootstrap = new SetupBootstrapStore(stateDb);
     this.subAgentTable = new ThreadSubAgentTable(stateDb.raw, meta);
     this.usageActivityTable = new ThreadUsageActivityTable(stateDb.raw, meta);
   }

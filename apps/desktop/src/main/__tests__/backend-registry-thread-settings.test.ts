@@ -38,6 +38,7 @@ import type {
 import type { DesktopProviderThreadModelMigration } from "@pwragent/shared/contracts/settings";
 import { buildCodexFastModeMismatchNotificationParams, getCodexFastModeMismatchWarning } from "../app-server/thread-model-options";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { NavigationDetailService } from "../app-server/navigation-detail-service";
 import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
 import * as desktopSettings from "../settings/desktop-settings-singleton";
 import * as desktopOverlayStore from "../storage/desktop-overlay-store";
@@ -4496,6 +4497,51 @@ describe("DesktopBackendRegistry", () => {
       expect(log.map((entry) => entry.status)).toContain("applied");
 
       await registry.close();
+    });
+
+    it("expires queue cursors at both the mode claim and a retryable rollback", async () => {
+      const apply = createDeferred<void>();
+      const codexClient = new MockBackendClient({
+        initializeResult: { methods: ["turn/start", "thread/resume"] },
+        setThreadPermissionsDelay: apply.promise,
+        setThreadPermissionsError: new Error("Retry later"),
+      });
+      const registry = createDesktopBackendRegistry({
+        codexClient, overlayStore: createOverlayStoreMock({ executionMode: "default" }),
+      });
+      const ref = { backend: "codex", threadId: "thread-1" } as const;
+      try {
+        const turnId = await startActiveTurn(registry, ref.threadId);
+        await registry.setThreadExecutionMode({ ...ref, executionMode: "full-access" });
+        const scan = vi.spyOn(registry, "iterateQueuedTurnSummaries").mockImplementation(function* () {
+          for (let position = 0; position <= 100; position++) {
+            yield { position, queueEntryId: String(position), origin: "manual" as const, displayText: "queued", createdAt: 1 };
+          }
+        });
+        const detail = new NavigationDetailService(registry);
+        const read = (cursor?: string) => detail.readQueueProjection({ protocol: 2, ref, cursor });
+        const pending = read();
+        expect(pending.queuedExecutionMode).toBe("full-access");
+        expect(pending.nextCursor).toBeTruthy();
+        await codexClient.emit({
+          method: "turn/completed",
+          params: { threadId: ref.threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
+        });
+        await waitForCondition(() => codexClient.lastSetThreadPermissionsParams !== undefined);
+        expect.soft(() => read(pending.nextCursor)).toThrowError(expect.objectContaining({ code: "navigation_cursor_expired" }));
+        const claimed = read();
+        expect(claimed.queuedExecutionMode).toBeUndefined();
+        expect(claimed.nextCursor).toBeTruthy();
+        apply.resolve();
+        await registry.whenQueuedExecutionModeFlushesSettledForTests();
+        expect(registry.getQueuedExecutionModeForThread(ref)?.mode).toBe("full-access");
+        expect(() => read(claimed.nextCursor)).toThrowError(expect.objectContaining({ code: "navigation_cursor_expired" }));
+        expect(read().revision).toBe(pending.revision);
+        expect(scan).toHaveBeenCalledTimes(3);
+      } finally {
+        apply.resolve();
+        await registry.close();
+      }
     });
 
     it("startReview waits for an in-flight permission queue flush before review/start", async () => {

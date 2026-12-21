@@ -86,7 +86,10 @@ import {
   readBootstrapLayoutPreferences,
 } from "../layout-prefs-bootstrap";
 import { boundsForCursorDisplay } from "./window-placement";
-import { federationWindowTargetAdditionalArguments } from "../../shared/federation-window";
+import {
+  allMachinesWindowAdditionalArguments,
+  federationWindowTargetAdditionalArguments,
+} from "../../shared/federation-window";
 import {
   federationWindowTargetForWebContents,
   isFederationWindowWebContents,
@@ -423,6 +426,8 @@ export function createMainWindow(options?: {
   /** The peer's short display label for the window title, when it has one. */
   federationTitleLabel?: string;
   federationTarget?: FederationRemoteTarget;
+  /** True for the consolidated All Machines viewer window. */
+  allMachines?: boolean;
   initialLaunchpad?: boolean;
   initialThread?: WindowShowThreadRequest;
   /** Settings section (and sub-screen) to open once the renderer is ready. */
@@ -433,9 +438,11 @@ export function createMainWindow(options?: {
 }): BrowserWindow {
   installWindowsTitleBarAppearanceSync();
   const preloadPreferences = rendererPreloadWebPreferences();
-  const windowTitle = mainWindowTitle(
-    options?.federationTitleLabel ?? options?.federationLabel,
-  );
+  const windowTitle = options?.allMachines
+    ? "All Machines — PwrAgent"
+    : mainWindowTitle(
+      options?.federationTitleLabel ?? options?.federationLabel,
+    );
   const appearance = readBootstrapAppearance();
   const navigationPreferences = readBootstrapNavigationPreferences();
   // Replay E2E lays out against the full default size and resizes to exact
@@ -502,6 +509,7 @@ export function createMainWindow(options?: {
           options?.federationTarget,
           options?.federationLabel,
         ),
+        ...allMachinesWindowAdditionalArguments(options?.allMachines),
       ],
     }
   });

@@ -84,8 +84,10 @@ scope. The build command is the normal contributor entry point.
   maps are adjusted for that wrapper's prefix. Production uses the actual
   emitted ESM and `vm.SourceTextModule`, with no SSR or CJS wrapper added.
 - The shared disposable compiler uses `--no-lazy` to compile nested,
-  anonymous, arrow, object/class methods and field initializers. Application
-  modules are never executed or linked. Each compilation splits its modules
+  anonymous, arrow, object/class methods and field initializers, and
+  `--no-flush-bytecode` so GC across mixed script/ESM shards cannot flush
+  warmed-up `node:vm` wrappers and recompile them into a module's listing.
+  Application modules are never executed or linked. Each compilation splits its modules
   across one compiler process per core, and the Node and Electron
   compilations run together; the records keep the order of the modules.
   Disassembly is reduced as it streams, or on Linux after the compiler has
@@ -93,9 +95,11 @@ scope. The build command is the normal contributor entry point.
   report retains sizes and locations, not disassembly. The application
   and test workers keep their existing V8 tier flags; Sparkplug is not disabled.
 - Native ESM/script and Vitest evaluator frames are labeled
-  `synthetic-module-wrapper`. Callbacks to the generated Rolldown runtime's
-  module-initializer helpers are `synthetic-bundler-wrapper`; only inventory
-  entries without maps are eligible to be the synthetic runtime itself.
+  `synthetic-module-wrapper`. VM frames emitted before the native ESM entry
+  are retained as `synthetic-compiler-runtime` without bundle source locations.
+  Callbacks to the generated Rolldown runtime's module-initializer helpers
+  are `synthetic-bundler-wrapper`. Only inventory entries without maps are
+  eligible to be the synthetic runtime itself.
   Nested first-party functions retain their own records and full budget.
   A similarly named first-party helper with a map is not exempt.
 - Bundled third-party functions are measured and labeled `third-party` using

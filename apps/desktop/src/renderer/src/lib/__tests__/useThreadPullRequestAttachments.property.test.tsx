@@ -91,3 +91,43 @@ it.each([false, true])("restarts a cursor at most once and requires a complete l
   expect(getNavigationSelectedDetail.mock.calls.map(([request]) => request.collection?.cursor))
     .toEqual(expiresAgain ? [undefined, "stale", undefined, "again"] : [undefined, "stale", undefined]);
 });
+
+it("applies pullRequest/status/updated with a pre-normalized peer prKey across scheduled read interleavings", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.scheduler({ act }),
+    fc.boolean(),
+    async (scheduler, arriveBeforePage) => {
+      const mixedCasePr: PrSummary = {
+        ...pr, org: "Fixture", repo: "Repo",
+        url: "https://github.com/Fixture/Repo/pull/21",
+      };
+      const mergedStatus: PrSummary = {
+        ...mixedCasePr, state: "merged", lifecycleState: "merged", explicitlyAttached: undefined,
+      };
+      const legacyKey = "github:Fixture/Repo#21";
+      const scheduledRead = scheduler.scheduleFunction(
+        async (request: NavigationSelectedDetailRequest) => page(request, [mixedCasePr]),
+      );
+      const onAgentEvent = vi.fn<NonNullable<DesktopApi["onAgentEvent"]>>();
+      vi.stubGlobal("pwragent", { getNavigationSelectedDetail: scheduledRead, onAgentEvent });
+      vi.stubGlobal("__pwragentFederationTarget", undefined);
+      const { result, unmount } = renderHook(() => useThreadPullRequestAttachments(peerThread));
+      try {
+        const emitStatus = () => act(() => onAgentEvent.mock.lastCall?.[0]({
+          backend: "codex",
+          federationTarget: remote,
+          notification: {
+            method: "pullRequest/status/updated",
+            params: { prKey: legacyKey, pr: mergedStatus },
+          },
+        }));
+        if (arriveBeforePage) emitStatus();
+        await scheduler.waitAll();
+        if (!arriveBeforePage) emitStatus();
+        expect(result.current.prs).toEqual([{ ...mergedStatus, explicitlyAttached: true }]);
+      } finally {
+        unmount();
+      }
+    },
+  ), { numRuns: 5 });
+});

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { MenuItemConstructorOptions } from "electron";
 import type { DesktopPwrAgentProfileSummary } from "@pwragent/shared/contracts/settings";
 import {
+  ALL_MACHINES_MENU_ITEM_ID,
   buildApplicationMenuTemplate,
   type ApplicationMenuActions,
 } from "../shell/menu";
@@ -13,11 +14,13 @@ function buildTemplate(
     actions?: Partial<ApplicationMenuActions>;
     federationPeers?: Array<{ instanceId: string; label: string; shortLabel?: string }>;
     focusedRemoteWindow?: boolean;
+    focusedAllMachinesWindow?: boolean;
     keybindings?: Record<string, string[]>;
     openFederationWindow?: (peer: {
       instanceId: string;
       label: string;
     }) => void;
+    openAllMachinesWindow?: () => void;
     profiles?: DesktopPwrAgentProfileSummary[];
     windows?: Array<{
       focused: boolean;
@@ -32,6 +35,7 @@ function buildTemplate(
     isMac: options?.isMac ?? true,
     federationPeers: options?.federationPeers ?? [],
     focusedRemoteWindow: options?.focusedRemoteWindow,
+    focusedAllMachinesWindow: options?.focusedAllMachinesWindow,
     keybindings: options?.keybindings,
     profiles: options?.profiles ?? [
       profile("default", { active: true, default: true }),
@@ -49,6 +53,7 @@ function buildTemplate(
       openAutomations: vi.fn(),
       openDocumentation: vi.fn(),
       openFederationWindow: options?.openFederationWindow ?? vi.fn(),
+      openAllMachinesWindow: options?.openAllMachinesWindow,
       openIssueReporter: vi.fn(),
       openNewProfile: vi.fn(),
       openNewThread: vi.fn(),
@@ -699,6 +704,44 @@ describe("buildApplicationMenuTemplate", () => {
         | undefined)?.();
 
       expect(openFederationWindow).toHaveBeenCalledWith(peer(2));
+    });
+
+    it("lists All Machines first under Remote Instances with shortcut and focus checkmark", () => {
+      const openAllMachinesWindow = vi.fn();
+      const items = submenuItems(
+        buildTemplate(false, {
+          federationPeers: peers(2),
+          openFederationWindow: vi.fn(),
+          openAllMachinesWindow,
+          focusedAllMachinesWindow: true,
+        }),
+        "Profiles",
+      );
+
+      expect(flatten(items)).toEqual([
+        "default",
+        "personal",
+        "work",
+        "---",
+        "Remote Instances",
+        "All Machines",
+        "Studio-Mac-1 / default",
+        "Studio-Mac-2 / default",
+        "Move Work to Another Machine…",
+        "---",
+        "New Profile…",
+        "Manage Profiles…",
+      ]);
+
+      const allMachines = items.find((item) => item.label === "All Machines");
+      expect(allMachines?.type).toBe("checkbox");
+      // macOS keeps the built menu across focus changes and re-checks the row by id.
+      expect(allMachines?.id).toBe(ALL_MACHINES_MENU_ITEM_ID);
+      expect(allMachines?.checked).toBe(true);
+      expect(items.find((item) => item.label === "default")?.checked).toBe(false);
+      expect(allMachines?.accelerator).toBe("CmdOrCtrl+Shift+M");
+      (allMachines?.click as (() => void) | undefined)?.();
+      expect(openAllMachinesWindow).toHaveBeenCalledTimes(1);
     });
 
     it("sorts peers by label so a rebuild cannot swap rows under the pointer", () => {

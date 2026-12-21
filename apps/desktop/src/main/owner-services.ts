@@ -1,3 +1,4 @@
+import { ownerCapabilities, subscribeLocalTranscript } from "./app-server/owner-capabilities";
 import { embeddingAgentTool } from "./agent-tools/pwragent-embeddings-tool";
 import { createOwnerEmbeddingRuntime } from "./embeddings/embedding-runtime";
 import { installManagedEmbeddingArtifacts, readManagedEmbeddingArtifacts } from "./embeddings/managed-embedding-artifacts";
@@ -73,6 +74,7 @@ import {
   resolveTier1DecisionPort,
   runTwoTierReviewTriage,
 } from "./factory/factory-review-triage-runtime";
+import { wireSetupProposals } from "./factory/setup-proposal-owner";
 import { wireOwnerFactoryTools } from "./factory/factory-owner-tools-wiring";
 import { createFactoryLaunchOwner } from "./factory-launch-owner";
 import { factoryLaunchAuthority } from "./factory/factory-launch-authority";
@@ -295,6 +297,12 @@ function invalidateNavigationEvent(event: AgentEvent): void {
   store.observeAttentionEvent(event);
   store.observePrEligibilityEvent(event);
   if (event.notification.method === "federation/eventStream/changed" && event.notification.params.navigationContinuous) return;
+  if (event.notification.method === "thread/turnQueue/reordered") {
+    navigationQueryPool.invalidateExactOwner(event.federationTarget, {
+      backend: event.backend, threadId: event.notification.params.threadId,
+    }, "queue");
+    return;
+  }
   // A PR watch notice can leave collections current and still fence exact detail.
   if (!navigationQueryEventRequiresRefresh(event.notification.method)) return;
   const params = event.notification.params as { threadId?: string; parentThreadId?: string; thread?: { id?: string } } | undefined;
@@ -1834,6 +1842,9 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       }
     },
   });
+  if (bootMode === "active-profile") {
+    ownerSubscriptions.add(wireSetupProposals(registry, service, () => localFactoryOwner(federationRuntime, factoryLeaseHeld), factoryProfileOwner));
+  }
   factoryConditionalMergeRef = wireOwnerFactoryTools({
     factoryLeaseHeld,
     readPublicationAuthority: launchAuthority.readPublicationAuthority,
@@ -1913,6 +1924,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         activeBatches: snapshot.batches.filter((batch) => batch.state === "queued" || batch.state === "running").length,
       };
     },
+  }));
+  // Telemetry export applies on save, and on a hand edit of [observability].
+  ownerSubscriptions.add(getDesktopConfigStore().subscribe(["observability"], () => {
+    getDesktopFederationRuntime().refreshObservabilitySettings();
   }));
   let researchWasEnabled = researchEnabled();
   ownerSubscriptions.add(getDesktopConfigStore().subscribe(["experimental"], () => {
@@ -3445,10 +3460,16 @@ export function wireOwnerRendererEvents(): void {
   getDesktopFederationRuntime().setEnvironmentSetupProgressPublisher(
     (event) => host.renderer.environmentSetupProgress(event),
   );
-  unsubscribeRegistryEvents = registry.onEvent((event) => {
-    host.renderer.agentEvent(event);
-  });
-
+  const unsubscribe = subscribeLocalTranscript(registry,
+    (event, flushed) => host.renderer.agentEvent(event, flushed), host.renderer.onLocalAgentMembershipChange);
+  unsubscribeRegistryEvents = () => {
+    // Drain the last renderer batch before detaching the delivery sink.
+    try {
+      ownerCapabilities(registry).transcripts.stream.flush();
+    } finally {
+      unsubscribe();
+    }
+  };
 }
 
 export function disposeOwnerRendererEvents(): void {

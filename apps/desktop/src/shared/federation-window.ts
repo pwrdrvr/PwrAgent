@@ -4,6 +4,19 @@ export const FEDERATION_WINDOW_TARGET_ARG_PREFIX =
   "--pwragent-federation-target=";
 export const FEDERATION_WINDOW_LABEL_ARG_PREFIX =
   "--pwragent-federation-label=";
+export const ALL_MACHINES_WINDOW_ARG = "--pwragent-all-machines";
+
+export function allMachinesWindowAdditionalArguments(
+  allMachines: boolean | undefined,
+): string[] {
+  return allMachines ? [ALL_MACHINES_WINDOW_ARG] : [];
+}
+
+export function readAllMachinesWindowFromArgv(
+  argv: readonly string[],
+): boolean {
+  return argv.includes(ALL_MACHINES_WINDOW_ARG);
+}
 
 export function federationWindowTargetAdditionalArguments(
   target: FederationRemoteTarget | undefined,

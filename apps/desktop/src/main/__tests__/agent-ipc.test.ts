@@ -1969,8 +1969,21 @@ describe("agent ipc", () => {
       registerAgentIpcHandlers();
       await registryListener?.({ backend: "codex", notification } as AgentEvent);
       disposeAgentIpcHandlers();
-      const sent = send.mock.calls[0]?.[1] as AgentEvent;
-      expect(JSON.stringify(sent.notification) === JSON.stringify(notification)).toBe(true);
+      const frames = send.mock.calls.map(([, event]) => (event as AgentEvent).notification);
+      if (method === "item/completed") {
+        expect(frames).toEqual([notification]);
+      } else {
+        expect(frames).toHaveLength(2);
+        const text = frames.map(frame => {
+          if (frame.method !== "item/agentMessage/delta") throw new Error("Unexpected Markdown frame");
+          const delta = frame.params.delta;
+          expect(frame).toEqual({ ...notification, params: { ...notification.params, delta } });
+          if (typeof delta !== "string") throw new Error("Expected Markdown delta");
+          expect(Buffer.byteLength(delta)).toBeLessThanOrEqual(32 * 1024);
+          return delta;
+        });
+        expect(text.join("")).toBe(markdown);
+      }
     },
   );
 

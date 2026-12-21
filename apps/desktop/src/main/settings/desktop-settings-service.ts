@@ -458,7 +458,16 @@ import {
 import {
   NETWORK_PROXY_PASSWORD_SECRETS,
   type DesktopNetworkSettingsSnapshot,
+  type DesktopObservabilitySettingsSnapshot,
 } from "@pwragent/shared/contracts/settings";
+import {
+  clampOtlpExportIntervalMs,
+  describeOtlpEndpointRejection,
+  normalizeOtlpEndpoint,
+  OTLP_EXPORT_ALLOW_REMOTE_ENV,
+  OTLP_EXPORT_ENDPOINT_ENV,
+  OTLP_EXPORT_INTERVAL_MS_ENV,
+} from "@pwragent/shared/otlp-export";
 import {
   assertNetworkProxyPatch,
   resolveNetworkProxySettings,
@@ -1636,6 +1645,7 @@ export class DesktopSettingsService {
         ),
       },
       network: await this.readNetworkSettingsSnapshot(config, secretStorage.available),
+      observability: this.resolveObservabilitySettings(config.observability),
       factory: {
         requireExactHeadReview: this.resolveConfigBoolean(config.factory?.requireExactHeadReview, false),
       },
@@ -2282,10 +2292,25 @@ export class DesktopSettingsService {
     return resolveMessagingSettingsDomain(this.readMessagingConfig(), this.env);
   }
 
+  readDevelopmentWorkingUpdatesDefault(): DesktopSettingsValue<MessagingToolUpdateMode> {
+    // Another instance can save this profile before the local watcher runs.
+    const saved = this.configStore.readSavedDevelopmentWorkingUpdatesMode();
+    if (this.readMessagingConfig().toolUpdateMode !== saved) {
+      this.configStore.reloadFromDisk("watch");
+    }
+    return this.resolveToolUpdateMode(saved);
+  }
+
   async setDevelopmentWorkingUpdatesDefault(mode: MessagingToolUpdateMode) {
     // Another instance can save this profile before the local watcher runs.
-    const current = this.resolveToolUpdateMode(this.configStore.readSavedDevelopmentWorkingUpdatesMode());
-    if (current.value === mode) return { ...current, changed: false };
+    const saved = this.configStore.readSavedDevelopmentWorkingUpdatesMode();
+    const current = this.resolveToolUpdateMode(saved);
+    if (current.value === mode) {
+      if (this.readMessagingConfig().toolUpdateMode !== saved) {
+        this.configStore.reloadFromDisk("watch");
+      }
+      return { ...current, changed: false };
+    }
     const update = await this.writeConfigPatchTargeted({ messaging: { toolUpdateMode: mode } });
     return {
       ...resolveMessagingSettingsDomain(update.values.messaging, this.env).toolUpdateMode,
@@ -2442,6 +2467,11 @@ export class DesktopSettingsService {
 
   readFederationConfig(): ConfigDomainMap["federation"] {
     return this.configStore.read("federation");
+  }
+
+  /** The saved Telemetry export choice, without environment overrides. */
+  readObservabilityConfig(): ConfigDomainMap["observability"] {
+    return this.configStore.read("observability");
   }
 
   readModelsConfig(): ConfigDomainMap["models"] {
@@ -3238,9 +3268,10 @@ export class DesktopSettingsService {
     expectedFactoryRevision: string,
     operatorTracking?: boolean,
     expectedDecisionRevision?: string,
+    operatorGrants?: readonly import("@pwragent/shared/setup-proposal").FactorySetupGrant[],
   ) {
     const saved = await this.writeConfigPatchUnheld({ factory: { projectWorkflow } }, undefined, {
-      expectedFactoryRevision, operatorTracking, expectedDecisionRevision,
+      expectedFactoryRevision, operatorTracking, expectedDecisionRevision, operatorGrants,
     });
     return saved.values.factory.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
   }
@@ -6100,6 +6131,7 @@ export class DesktopSettingsService {
         ui: this.configStore.read("ui"),
         integratedTerminal: this.configStore.read("integratedTerminal"),
         network: this.configStore.read("network"),
+        observability: this.configStore.read("observability"),
         imageUploads: this.configStore.read("imageUploads"),
         research: this.configStore.read("research"),
         factory: this.configStore.read("factory"),
@@ -6134,6 +6166,62 @@ export class DesktopSettingsService {
     return {
       value: DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT,
       source: "default",
+    };
+  }
+
+  /**
+   * A launch-time endpoint replaces the whole saved choice, as it does for
+   * the exporter itself, so all three values report `env` together.
+   */
+  private resolveObservabilitySettings(
+    config: DesktopSettingsConfig["observability"],
+  ): DesktopObservabilitySettingsSnapshot {
+    const envEndpoint = this.env[OTLP_EXPORT_ENDPOINT_ENV]?.trim();
+    if (envEndpoint) {
+      const normalized = normalizeOtlpEndpoint(envEndpoint, {
+        allowRemote: this.env[OTLP_EXPORT_ALLOW_REMOTE_ENV]?.trim() === "1",
+      });
+      const rawInterval = this.env[OTLP_EXPORT_INTERVAL_MS_ENV]?.trim();
+      const overriddenByEnv = Object.values(config ?? {}).some((value) => value !== undefined);
+      return {
+        otlpEnabled: {
+          value: normalized.ok,
+          source: "env",
+          overriddenByEnv,
+          ...(normalized.ok ? {} : { error: describeOtlpEndpointRejection(normalized.reason) }),
+        },
+        otlpEndpoint: {
+          value: normalized.ok ? normalized.endpoint : envEndpoint,
+          source: "env",
+          overriddenByEnv,
+        },
+        otlpIntervalMs: {
+          value: clampOtlpExportIntervalMs(rawInterval ? Number(rawInterval) : undefined),
+          source: "env",
+          overriddenByEnv,
+        },
+      };
+    }
+    const savedEndpoint = config?.otlpEndpoint?.trim()
+      ? normalizeOtlpEndpoint(config.otlpEndpoint)
+      : undefined;
+    return {
+      otlpEnabled: {
+        value: config?.otlpEnabled ?? false,
+        source: config?.otlpEnabled === undefined ? "default" : "config",
+      },
+      otlpEndpoint: {
+        value: config?.otlpEndpoint ?? "",
+        source: config?.otlpEndpoint === undefined ? "default" : "config",
+        // Export ignores a saved collector it cannot use; say why.
+        ...(savedEndpoint && !savedEndpoint.ok
+          ? { error: describeOtlpEndpointRejection(savedEndpoint.reason) }
+          : {}),
+      },
+      otlpIntervalMs: {
+        value: clampOtlpExportIntervalMs(config?.otlpIntervalMs),
+        source: config?.otlpIntervalMs === undefined ? "default" : "config",
+      },
     };
   }
 

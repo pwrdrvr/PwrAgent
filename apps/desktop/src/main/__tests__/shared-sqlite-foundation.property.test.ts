@@ -72,6 +72,7 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
   // workflow tables (including review coverage and launch spend), script
   // service tables, the active merge-hold lookup, active notice protection,
   // Factory owner device name, turn routing,
+  // setup proposals, worker reservations, result history and reports,
   // workflow setup, bindings, event rules and action journal, cache-read
   // reporting, automation savings, Dreaming correction indexes,
   // the callback handle lookup index, and the PWF3 command log.
@@ -108,6 +109,10 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.tbl_name !== "factory_worktree_pool"
     && row.tbl_name !== "factory_work_item_dag_nodes"
     && row.tbl_name !== "factory_work_item_dag_edges"
+    && row.tbl_name !== "setup_proposals"
+    && row.tbl_name !== "setup_bootstrap"
+    && row.tbl_name !== "setup_reports"
+    && row.tbl_name !== "setup_result_history"
     && row.name !== "idx_thread_dependencies_merge_holds"
     && row.tbl_name !== "openai_decision_versions"
     && row.tbl_name !== "assigned_agents"

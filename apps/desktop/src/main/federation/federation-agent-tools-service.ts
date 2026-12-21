@@ -1208,6 +1208,7 @@ async function searchFederationThreads(
           instanceId: peer.target.instanceId,
           label: peer.label,
           status: "connected" as const,
+          supportsThreadFilter: peer.capabilities.includes("thread_search_filter_v1"),
           backend: runtime.remoteBackend(peer.target),
         })),
   });
@@ -1219,6 +1220,7 @@ async function searchFederationThreads(
     projectKeys: args.projectKeys,
     updatedAfter: args.updatedAfter,
     updatedBefore: args.updatedBefore,
+    ...(args.threadFilter ? { threadFilter: args.threadFilter } : {}),
   });
   const results = response.results.map(
     (entry): FederationThreadSearchResultSummary => {

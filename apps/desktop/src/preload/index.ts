@@ -1,3 +1,5 @@
+import type { PersonaDirectory, PersonaMutation } from "@pwragent/shared/persona-directory";
+import type { SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
 import { describePwf3Thread, desktopNavigationReads, readCollection } from "./pwf3-collection";
 import type {
   FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
@@ -1039,6 +1041,7 @@ import type { StarMapIntakeDispatchRequest } from "../shared/star-map-intake";
 import type { RendererErrorReport } from "../shared/renderer-error";
 import type { RendererDiagnosticLogRequest } from "../shared/renderer-diagnostic";
 import {
+  readAllMachinesWindowFromArgv,
   readFederationWindowLabelFromArgv,
   readFederationWindowTargetFromArgv,
 } from "../shared/federation-window";
@@ -1205,7 +1208,7 @@ import {
   AUTOMATIONS_DELETE_CHANNEL,
   AUTOMATIONS_DRAFT_PROMPT_CHANNEL,
   AUTOMATIONS_GET_RUN_ARTIFACT_CHANNEL,
-  AUTOMATIONS_LIST_CHANNEL,
+  AUTOMATIONS_LIST_CHANNEL, AUTOMATIONS_OPEN_CHANNEL, AUTOMATIONS_READY_CHANNEL, AUTOMATIONS_LINK_CHANNEL,
   AUTOMATIONS_LIST_RUNS_CHANNEL,
   AUTOMATIONS_LOAD_ISSUES_CHANNEL,
   AUTOMATIONS_SCHEDULING_STATUS_EVENT_CHANNEL,
@@ -1320,6 +1323,7 @@ import {
   DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL,
   DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL,
   DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL,
+  DIAGNOSTICS_TELEMETRY_EXPORT_STATUS_CHANNEL,
   INTEGRATED_TERMINAL_RENAME_CHANNEL,
   INTEGRATED_TERMINAL_CLOSE_CHANNEL,
   INTEGRATED_TERMINAL_CONTEXT_MENU_CHANNEL,
@@ -1353,6 +1357,7 @@ import {
   FEDERATION_GENERATE_INVITE_CHANNEL,
   FEDERATION_IMPORT_INVITE_CHANNEL,
   FEDERATION_OPEN_WINDOW_CHANNEL,
+  FEDERATION_OPEN_ALL_MACHINES_WINDOW_CHANNEL,
   FEDERATION_PIN_IMPACT_CHANNEL,
   FEDERATION_RESET_ENROLLMENT_CHANNEL,
   FEDERATION_SET_PEER_ROLE_CHANNEL,
@@ -2311,6 +2316,8 @@ const desktopApi = Object.freeze({
     request: OpenFederationWindowRequest,
   ): Promise<OpenFederationWindowResponse> =>
     await ipcRenderer.invoke(FEDERATION_OPEN_WINDOW_CHANNEL, request),
+  openAllMachinesWindow: async (): Promise<{ opened: boolean; windowId: number }> =>
+    await ipcRenderer.invoke(FEDERATION_OPEN_ALL_MACHINES_WINDOW_CHANNEL),
   readFederationActivity: async (request?: ReadFederationActivityRequest): Promise<ReadFederationActivityResponse> =>
     await ipcRenderer.invoke(FEDERATION_READ_ACTIVITY_CHANNEL, request),
   setFederationTrafficCapture: async (enabled: boolean): Promise<ReadFederationActivityResponse> =>
@@ -2832,6 +2839,26 @@ const desktopApi = Object.freeze({
     request: import("@pwragent/shared/turn-routing").FactoryRoutingRequest,
   ): Promise<import("@pwragent/shared/turn-routing").FactoryRoutingResult> =>
     await ipcRenderer.invoke(FACTORY_ROUTING_CHANNEL, request),
+  readWorkerGrants: async (ref: import("@pwragent/shared/assigned-agents").TaskThread): Promise<string[]> =>
+    await ipcRenderer.invoke("personas:grants", ref),
+  readPersonaDirectory: async (): Promise<PersonaDirectory> =>
+    await ipcRenderer.invoke("personas:read"),
+  mutatePersona: async (input: PersonaMutation): Promise<PersonaDirectory> =>
+    await ipcRenderer.invoke("personas:change", input),
+  listSetupProposals: async (): Promise<SetupProposal[]> =>
+    await ipcRenderer.invoke("setup-proposals:list"),
+  decideSetupProposal: async (input: SetupProposalDecision): Promise<SetupProposal> =>
+    await ipcRenderer.invoke("setup-proposals:decide", input),
+  onPersonaDirectoryChanged: (listener: () => void): (() => void) => {
+    const onChange = () => listener();
+    ipcRenderer.on("personas:changed", onChange);
+    return () => { ipcRenderer.removeListener("personas:changed", onChange); };
+  },
+  onSetupProposalsChanged: (listener: () => void): (() => void) => {
+    const onChange = () => listener();
+    ipcRenderer.on("setup-proposals:changed", onChange);
+    return () => { ipcRenderer.removeListener("setup-proposals:changed", onChange); };
+  },
   listSavedPrompts: async (
     request: SavedPromptsListRequest,
   ): Promise<SavedPromptsListResult> =>
@@ -3211,6 +3238,11 @@ const desktopApi = Object.freeze({
   stopCodexProtocolCapture: async (): Promise<
     CodexProtocolCaptureResult | undefined
   > => await ipcRenderer.invoke(DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL),
+  readTelemetryExportStatus: async (
+    request?: import("@pwragent/shared/otlp-export").TelemetryExportStatusRequest,
+  ): Promise<
+    import("@pwragent/shared/contracts/federation-tools").ConfigureFederationObservabilityResult | undefined
+  > => await ipcRenderer.invoke(DIAGNOSTICS_TELEMETRY_EXPORT_STATUS_CHANNEL, request),
   onHeapSnapshotCaptured: (
     callback: (result: CaptureHeapSnapshotResult) => void,
   ): (() => void) => {
@@ -3330,6 +3362,17 @@ const desktopApi = Object.freeze({
     request: import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostRequest,
   ): Promise<import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostResponse> =>
     ipcRenderer.invoke(FACTORY_SET_REFINERY_HOST_CHANNEL, request),
+  openAutomationsWindow: (destination?: import("../shared/automations-window").AutomationsDestination): Promise<void> =>
+    ipcRenderer.invoke(AUTOMATIONS_OPEN_CHANNEL, destination),
+  openAutomationsLink: (link: import("../shared/automations-window").AutomationsLink): Promise<void> =>
+    ipcRenderer.invoke(AUTOMATIONS_LINK_CHANNEL, link),
+  onAutomationsDestination: (callback: (destination: import("../shared/automations-window").AutomationsDestination) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, destination: import("../shared/automations-window").AutomationsDestination) =>
+      callback(destination);
+    ipcRenderer.on(AUTOMATIONS_OPEN_CHANNEL, listener);
+    void ipcRenderer.invoke(AUTOMATIONS_READY_CHANNEL);
+    return () => { ipcRenderer.removeListener(AUTOMATIONS_OPEN_CHANNEL, listener); };
+  },
   openFactoryWindow: (): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL),
   openFactorySettings: (
     request: import("@pwragent/shared/factory-settings-return").FactoryOpenSettingsRequest,
@@ -5128,6 +5171,9 @@ const bootstrapFederationTarget = readFederationWindowTargetFromArgv(
 const bootstrapFederationLabel = readFederationWindowLabelFromArgv(
   process.argv,
 );
+const bootstrapAllMachinesWindow = readAllMachinesWindowFromArgv(
+  process.argv,
+);
 
 // Decode the OS home directory passed from main via
 // `webPreferences.additionalArguments`. The sandboxed preload can't call
@@ -5214,6 +5260,10 @@ if (process.contextIsolated) {
   contextBridge.exposeInMainWorld(
     "__pwragentFederationLabel",
     bootstrapFederationLabel,
+  );
+  contextBridge.exposeInMainWorld(
+    "__pwragentAllMachinesWindow",
+    bootstrapAllMachinesWindow,
   );
   recordPreloadLog("debug", "exposed context bridge", {
     keyCount: Object.keys(desktopApi).length

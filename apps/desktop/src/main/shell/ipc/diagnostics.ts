@@ -6,6 +6,7 @@ import {
   DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL,
   DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL,
   DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL,
+  DIAGNOSTICS_TELEMETRY_EXPORT_STATUS_CHANNEL,
   HOT_CPU_PROFILE_REARM_CHANNEL,
   HOT_CPU_PROFILE_REARMABLE_CHANNEL,
 } from "../../../shared/ipc";
@@ -15,7 +16,9 @@ import type {
 } from "../../../shared/heap-snapshot";
 import type { HotCpuRearmableCapture } from "../../../shared/hot-cpu-profile";
 import { captureHeapSnapshot } from "../diagnostics/manual-heap-snapshot";
+import type { TelemetryExportStatusRequest } from "@pwragent/shared/otlp-export";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
+import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import { getMainLogger } from "../../log";
 import { resolveActiveProfilePath } from "../../profile";
 import { isFederationWindowWebContents } from "../federation-window-registry";
@@ -108,6 +111,18 @@ export function registerDiagnosticsIpcHandlers(
     }
     return stopRenderingDiagnostics();
   });
+  ipcMain.removeHandler(DIAGNOSTICS_TELEMETRY_EXPORT_STATUS_CHANNEL);
+  ipcMain.handle(
+    DIAGNOSTICS_TELEMETRY_EXPORT_STATUS_CHANNEL,
+    async (event, request?: TelemetryExportStatusRequest) => {
+      // Telemetry export belongs to this machine: a remote viewer sees none.
+      if (isFederationWindowWebContents(event?.sender)) return undefined;
+      return await getDesktopFederationRuntime().readTelemetryExportStatus({
+        flushNow: request?.flushNow === true,
+        endAgentSession: request?.endAgentSession === true,
+      });
+    },
+  );
   ipcMain.removeHandler(DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_CODEX_PROTOCOL_CAPTURE_STATUS_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL);
@@ -193,6 +208,7 @@ export function disposeDiagnosticsIpcHandlers(): void {
   ipcMain.removeHandler(DIAGNOSTICS_CODEX_PROTOCOL_CAPTURE_STATUS_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL);
+  ipcMain.removeHandler(DIAGNOSTICS_TELEMETRY_EXPORT_STATUS_CHANNEL);
   if (pendingCapture) {
     clearTimeout(pendingCapture);
     pendingCapture = undefined;

@@ -372,6 +372,38 @@ function inputSchemaForOperation(
             description:
               "Only include threads updated at or before this Unix epoch millisecond timestamp.",
           },
+          threadFilter: {
+            type: "object",
+            additionalProperties: false,
+            description:
+              "Optional v2 state / working-tree / emoji filter (tri-state include/exclude per facet).",
+            properties: {
+              states: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  include: { type: "array", items: { type: "string" } },
+                  exclude: { type: "array", items: { type: "string" } },
+                },
+              },
+              git: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  include: { type: "array", items: { type: "string", enum: ["uncommitted", "unpushed"] } },
+                  exclude: { type: "array", items: { type: "string", enum: ["uncommitted", "unpushed"] } },
+                },
+              },
+              reactions: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  include: { type: "array", items: { type: "string" } },
+                  exclude: { type: "array", items: { type: "string" } },
+                },
+              },
+            },
+          },
           scope: {
             type: "string",
             enum: FEDERATION_SEARCH_SCOPES,
@@ -790,8 +822,17 @@ function normalizeCreateInstanceThreadArgs(
 function normalizeSearchFederationThreadsArgs(
   args: Record<string, unknown>,
 ): SearchFederationThreadsToolArgs | undefined {
-  const query = readTrimmedString(args.query);
-  if (!query) {
+  const rawQuery = typeof args.query === "string" ? args.query.trim() : undefined;
+  const rawThreadFilter = args.threadFilter;
+  let threadFilter: SearchFederationThreadsToolArgs["threadFilter"];
+  if (rawThreadFilter !== undefined) {
+    if (typeof rawThreadFilter !== "object" || rawThreadFilter === null || Array.isArray(rawThreadFilter)) {
+      return undefined;
+    }
+    threadFilter = rawThreadFilter as SearchFederationThreadsToolArgs["threadFilter"];
+  }
+  const query = rawQuery ?? "";
+  if (!query && !threadFilter) {
     return undefined;
   }
   if (Object.hasOwn(args, "instanceId") && !readTrimmedString(args.instanceId)) {
@@ -856,6 +897,7 @@ function normalizeSearchFederationThreadsArgs(
     ...(typeof args.updatedBefore === "number"
       ? { updatedBefore: args.updatedBefore }
       : {}),
+    ...(threadFilter ? { threadFilter } : {}),
     ...(scope ? { scope: scope as FederationSearchScope } : {}),
     ...(instanceId ? { instanceId } : {}),
     ...(limit !== undefined ? { limit } : {}),

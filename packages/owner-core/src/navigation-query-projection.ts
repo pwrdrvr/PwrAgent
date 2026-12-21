@@ -11,6 +11,7 @@ import type {
 import type {
   NavigationAttentionScope,
   NavigationCounts,
+  NavigationGitStateCounts,
   NavigationReactionFacet,
   NavigationStarMapFacetCounts,
   NavigationDirectorySummary,
@@ -79,6 +80,7 @@ import {
   passesNavigationReactionFilter,
 } from "@pwragent/shared/navigation-reaction-filter";
 import {
+  addNavigationThreadGitCounts,
   addNavigationThreadStateCounts,
   normalizeNavigationThreadFilter,
   passesNavigationThreadFilter,
@@ -1428,6 +1430,9 @@ function countsForThreads(
   let blocked = 0;
   let waiting = 0;
   const threadStates: Partial<Record<NavigationAttentionScope, number>> | undefined = options.threadStates ? {} : undefined;
+  const threadGitStates: NavigationGitStateCounts | undefined = options.threadStates
+    ? { uncommitted: 0, unpushed: 0, unknown: 0 }
+    : undefined;
   for (const thread of distinct.values()) {
     const hasApproval = options.index ? threadHasApprovalRequest(thread, options.index) : false;
     const hasInputRequest = options.index ? threadHasUserInputRequest(thread, options.index) : false;
@@ -1455,6 +1460,9 @@ function countsForThreads(
     }
     if (threadStates && !options.inSettled?.(thread)) {
       addNavigationThreadStateCounts(threadStates, thread, { now, needsInput, hasApproval, hasInputRequest, hasOpenQuestion });
+      if (threadGitStates) {
+        addNavigationThreadGitCounts(threadGitStates, thread.gitWorkingState);
+      }
     }
   }
   // Provider chips need to know whether every thread shares one provider.
@@ -1471,6 +1479,7 @@ function countsForThreads(
   return {
     ...compactThreadCounts({ total: distinct.size, active, activeRemote, pinned, unread, review, approval, input, question, failed, held, delivery, blocked, waiting }),
     ...(threadStates ? { threadStates } : {}),
+    ...(threadGitStates ? { threadGitStates } : {}),
     ...(backends ? { backends } : {}),
     ...(providers ? { providers } : {}),
   };
@@ -1491,10 +1500,14 @@ function limitRecords<T>(items: readonly T[] | undefined): {
 
 function previewPullRequests(prs: PrSummary[] | undefined, stackLeadPrKey?: string): PrSummary[] | undefined {
   if (!prs || prs.length <= MAX_ROW_NESTED_RECORDS) return prs;
-  // The newest PR in stack order leads. Readiness ties use attachment order
-  // for Minimal and stack order for the overflow after removing the lead.
+  // The newest PR in stack order leads unless the owner named a stack lead.
+  // Readiness ties use attachment order for Minimal and stack order for the
+  // overflow after removing the effective lead.
   let lead = 0;
   let representative = 0;
+  const stackLead = stackLeadPrKey
+    ? prs.findIndex((pr) => buildPullRequestStatusKey(pr) === stackLeadPrKey)
+    : -1;
   for (let index = 1; index < prs.length; index += 1) {
     const pr = prs[index]!;
     if (comparePullRequestStack(pr, prs[lead]!) <= 0) lead = index;
@@ -1502,11 +1515,12 @@ function previewPullRequests(prs: PrSummary[] | undefined, stackLeadPrKey?: stri
       representative = index;
     }
   }
-  let overflowRepresentative = lead === prs.length - 1 ? prs.length - 2 : prs.length - 1;
+  const effectiveLead = stackLead >= 0 ? stackLead : lead;
+  let overflowRepresentative = effectiveLead === prs.length - 1 ? prs.length - 2 : prs.length - 1;
   const active: number[] = [];
   const finished: number[] = [];
   for (let index = prs.length - 1; index >= 0; index -= 1) {
-    if (index === lead) continue;
+    if (index === effectiveLead) continue;
     const pr = prs[index]!;
     const best = prs[overflowRepresentative]!;
     const priority = pullRequestRollupPriority(pr) - pullRequestRollupPriority(best);
@@ -1517,11 +1531,7 @@ function previewPullRequests(prs: PrSummary[] | undefined, stackLeadPrKey?: stri
     if (candidates.length < MAX_ROW_NESTED_RECORDS) candidates.push(index);
   }
   // Fill the remaining slots with recent active work, then completed history.
-  const retained = new Set([lead, representative, overflowRepresentative]);
-  if (stackLeadPrKey) {
-    const stackLead = prs.findIndex((pr) => buildPullRequestStatusKey(pr) === stackLeadPrKey);
-    if (stackLead >= 0) retained.add(stackLead);
-  }
+  const retained = new Set([lead, effectiveLead, representative, overflowRepresentative]);
   for (const index of [...active, ...finished]) {
     if (retained.size === MAX_ROW_NESTED_RECORDS) break;
     retained.add(index);

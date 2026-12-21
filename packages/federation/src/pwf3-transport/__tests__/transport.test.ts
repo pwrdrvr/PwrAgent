@@ -1,3 +1,4 @@
+import * as cbor from "../../pwf3/cbor";
 import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -26,10 +27,12 @@ function pair(handle: Options["handle"] = async () => {}, scopes = 8191n, featur
   const pause = vi.fn();
   const resume = vi.fn();
   let time = 0;
+  let recordBytes = 0;
   const flights: Buffer[] = [];
   const queue: (() => void)[] = [];
   function port(target: () => Session) {
     return { pause, resume, close, write(bytes: Buffer, done: () => void) {
+      recordBytes += bytes.length;
       if (flights.length < 2) flights.push(bytes);
       queue.push(() => target().receive(bytes));
       void Promise.resolve().then(done);
@@ -49,7 +52,7 @@ function pair(handle: Options["handle"] = async () => {}, scopes = 8191n, featur
       await Promise.resolve();
     }
   }
-  return { server, client, flights, queue, drain, close, pin, pause, resume, advance: (ms: number) => { time += ms; } };
+  return { server, client, flights, queue, recordBytes: () => recordBytes, drain, close, pin, pause, resume, advance: (ms: number) => { time += ms; } };
 }
 
 const bulk = (streamId: number) => ({
@@ -622,4 +625,49 @@ it("drains only surviving queued requests in order", async () => {
   await fc.assert(fc.asyncProperty(fc.array(fc.boolean(), { minLength: 1, maxLength: 20 }), cancelBurst), {
     numRuns: Number(process.env.MBT_RUNS ?? 5),
   });
+});
+
+it("observing RPC methods adds no request decodes or payloads", async () => {
+  const p = pair();
+  await p.drain();
+  const decode = vi.spyOn(cbor, "decodeCbor");
+  const received = vi.fn();
+  try {
+    const count = async (id: number) => {
+      decode.mockClear();
+      p.client.request(id, "navigation.read", 500, "private-request", p.client.signal);
+      await p.drain();
+      return decode.mock.calls.filter(([bytes]) => Buffer.from(bytes).includes("private-request")).length;
+    };
+    const without = await count(1);
+    p.server.observeFrames({ selected() {}, sent() {}, received });
+    const before = p.recordBytes();
+    expect(await count(2)).toBe(without);
+    expect(without).toBe(1);
+    expect(received.mock.calls[0]?.[2]).toBeGreaterThan(PWF3_HEADER_BYTES);
+    expect(received.mock.calls[0]?.[2]).toBeLessThan(p.recordBytes() - before);
+    expect(received.mock.calls[0]?.[4]).toMatchObject({ method: "navigation.read" });
+    expect(JSON.stringify(received.mock.calls)).not.toContain("private-request");
+  } finally {
+    decode.mockRestore();
+    p.client.close();
+    p.server.close();
+  }
+});
+
+it("keeps serving requests if the optional frame observer becomes unavailable", async () => {
+  const delivered: number[] = [];
+  const p = pair(async frame => { delivered.push(frame.streamId); });
+  await p.drain();
+  const fail = vi.fn(() => { throw new Error("fixture diagnostics unavailable"); });
+  p.server.observeFrames({ selected() {}, sent() {}, received: fail });
+  for (const id of [1, 2]) {
+    p.client.request(id, "navigation.read", 500, null, p.client.signal);
+    await p.drain();
+  }
+  expect(delivered).toEqual([1, 2]);
+  expect(fail).toHaveBeenCalledOnce();
+  expect(p.close).not.toHaveBeenCalled();
+  p.client.close();
+  p.server.close();
 });

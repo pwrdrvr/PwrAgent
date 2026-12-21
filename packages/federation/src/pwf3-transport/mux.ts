@@ -11,6 +11,11 @@ export function unwrap<T>(result: Pwf3IpcResult<T>): T {
 
 const streamLimit = 512 * 1024;
 const connectionLimit = 8 * streamLimit;
+export const receivePauseBytes = 2 * 1024 * 1024;
+// Lane 4 is uncompressed. Keep one 64 KiB margin below socket pause
+// and reserve a maximum-size interruption for each of the 64 bindings.
+const relayWindow = receivePauseBytes - 64 * 1024;
+const interruptReserve = 64 * (PWF3_HEADER_BYTES + 2);
 
 // RFC §11.3 reserves the upper ID range for relay bindings. Even IDs
 // belong to calls opened by the responder, including data in both directions.
@@ -20,6 +25,7 @@ export function reverseRelay(streamId: number) {
 
 export class Credit {
   private total = 0;
+  private relayBytes = 0;
   private lanes = new Map<number, number>();
   private streams = new Map<string, number>();
 
@@ -28,6 +34,10 @@ export class Credit {
   get available() {
     // Lane and connection limits are equal, so total usage is the tighter bound.
     return connectionLimit - this.total;
+  }
+
+  get relayAvailable() {
+    return relayWindow - this.relayBytes;
   }
 
   streamAllows(lane: number, stream: number, bytes: number) {
@@ -45,6 +55,7 @@ export class Credit {
     const next = (this.streams.get(key) ?? 0) + bytes;
     if (!Number.isSafeInteger(bytes) || !bytes || next < 0 || !this.allows(lane, stream, bytes)) throw flow;
     this.total += bytes;
+    if (lane === 4 && stream >= 0x40000000) this.relayBytes += bytes;
     this.lanes.set(lane, (this.lanes.get(lane) ?? 0) + bytes);
     if (next) this.streams.set(key, next);
     else this.streams.delete(key);
@@ -148,11 +159,12 @@ class Queue<T> {
 interface Stream {
   items: Queue<Item>;
   slot?: number;
+  ready?: ReadyStreams;
+  order?: number;
   request?: Link<Item>;
 }
 
-class Lane {
-  readonly streams = new Map<number, Stream>();
+class ReadyStreams {
   // FIFO leaves with the smallest frame size in each subtree. Find the
   // oldest fitting head without rescanning a blocked prefix on every update.
   private ready: (Stream | undefined)[] = [];
@@ -207,10 +219,46 @@ class Lane {
     }
     return this.ready[index - base];
   }
+}
 
+// Index by credit class so a blocked data prefix never hides a reset.
+// Heads still share a lane deficit and one queue per stream.
+class Lane {
+  readonly streams = new Map<number, Stream>();
+  private readonly ordinary = new ReadyStreams();
+  private relay?: ReadyStreams;
+  private interrupts?: ReadyStreams;
+  private sequence = 0;
   bytes = 0;
   count = 0;
   deficit = 0;
+
+  list(stream: Stream, bytes: number) {
+    if (stream.ready) return;
+    const { lane, streamId, frameType } = stream.items.first!.value.frame;
+    let ready = this.ordinary;
+    if (lane === 4 && streamId >= 0x40000000) {
+      if (frameType === 5 || frameType === 6) ready = this.interrupts ??= new ReadyStreams();
+      else ready = this.relay ??= new ReadyStreams();
+    }
+    stream.order = this.sequence++;
+    stream.ready = ready;
+    ready.list(stream, bytes);
+  }
+
+  unlist(stream: Stream) {
+    stream.ready?.unlist(stream);
+    stream.ready = undefined;
+  }
+
+  firstFitting(available: number, credit: Credit) {
+    const interrupt = this.interrupts?.firstFitting(credit.available);
+    if (interrupt) return interrupt;
+    const ordinary = this.ordinary.firstFitting(available);
+    const relay = this.relay?.firstFitting(Math.min(available, credit.relayAvailable));
+    if (!ordinary || !relay) return ordinary ?? relay;
+    return ordinary.order! < relay.order! ? ordinary : relay;
+  }
 }
 
 export class Mux {
@@ -218,7 +266,16 @@ export class Mux {
 
   private lanes = Array.from({ length: 6 }, () => new Lane());
   private cursor = 0;
+  private reserve = 0;
   readonly credit = new Credit((lane, id) => this.refresh(lane, id));
+
+  enableRelays() {
+    this.reserve = interruptReserve;
+  }
+
+  get dataAvailable() {
+    return this.credit.available - this.reserve;
+  }
 
   // Revisit just the changed stream on a debit, WINDOW_UPDATE or head change.
   private refresh(lane: number, id: number) {
@@ -226,7 +283,13 @@ export class Mux {
     const stream = queue.streams.get(id);
     if (!stream) return;
     const item = stream.items.first?.value;
-    if (lane !== 1 && item && this.credit.streamAllows(lane, id, item.bytes.length)) {
+    // A blocked reader cannot return the credit needed to interrupt it.
+    // Leave room for one PTY_RESET or TCP_CLOSE with its u16 reason. The
+    // reserve only affects eligibility, never the actual wire charge.
+    const type = item?.frame.frameType;
+    const reserve = lane === 4 && id >= 0x40000000 && type && type <= 4
+      ? PWF3_HEADER_BYTES + (type <= 2 ? 0 : 2) : 0;
+    if (lane !== 1 && item && this.credit.streamAllows(lane, id, item.bytes.length + reserve)) {
       queue.list(stream, item.bytes.length);
     } else {
       queue.unlist(stream);
@@ -244,6 +307,7 @@ export class Mux {
     if (publication?.aborted) return complete?.(false);
     const bytes = unwrap(Pwf3Codec.encode(frame, this.codec));
     const { lane, streamId } = frame;
+    if (lane === 4 && streamId >= 0x40000000) this.enableRelays();
     const queue = this.lanes[lane]!;
     const request = lane === 2 && frame.frameType === 1;
     // RPC_REQ may be re-encoded in Session.flush() after budget decrement; reserve
@@ -341,7 +405,10 @@ export class Mux {
   }
 
   discardRevoked(lost: bigint, local?: boolean, transfer = true) {
-    for (const lane of order) {
+    // Control bypasses the credit scheduler, but a queued directory
+    // frame still consumes the publisher's navigation grant.
+    for (const lane of [1, ...order]) {
+      if (lane === 1 && local === false) continue;
       for (const stream of this.lanes[lane]!.streams.values()) {
         for (let link = stream.items.first; link; link = link.next) {
           const { frameType, streamId } = link.value.frame;
@@ -360,13 +427,13 @@ export class Mux {
   take() {
     const control = this.lanes[1]!.streams.get(0);
     if (control) return this.remove(control, control.items.first!);
-    const available = this.credit.available;
+    const available = this.dataAvailable;
     // At most 17 rounds to pay for a maximum-size frame with the smallest quantum.
     let idle = 0;
     while (idle < order.length) {
       const lane = order[this.cursor]!;
       const queue = this.lanes[lane]!;
-      const stream = queue.firstFitting(available);
+      const stream = queue.firstFitting(available, this.credit);
       if (stream) {
         const link = stream.items.first!;
         if (queue.deficit >= link.value.bytes.length) {

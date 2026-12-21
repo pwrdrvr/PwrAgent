@@ -11,8 +11,19 @@ import type {
   ThreadSearchResult,
   ThreadSearchUnavailableScope,
 } from "@pwragent/shared/contracts/thread-search";
+import type {
+  NavigationThreadFilter,
+  NavigationThreadSummary,
+} from "@pwragent/shared/contracts/navigation";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
-import { parseThreadSearchQuery, matchesThreadSearchProjects } from "@pwragent/shared/thread-search-query";
+import {
+  normalizeNavigationThreadFilter,
+  passesNavigationThreadFilter,
+} from "@pwragent/shared/navigation-thread-filter";
+import {
+  parseThreadSearchFilterQuery,
+  matchesThreadSearchProjects,
+} from "@pwragent/shared/thread-search-query";
 import {
   normalizeThreadSearchContentMode,
   normalizeThreadSearchLimit,
@@ -61,7 +72,9 @@ export class ThreadSearchService {
     const semanticMode = normalizeThreadSearchSemanticMode(request.semanticMode);
     const limit = normalizeThreadSearchLimit(request.limit);
     const rawQuery = request.query?.trim() ?? "";
-    const { query, projects } = parseThreadSearchQuery(rawQuery);
+    const parsed = parseThreadSearchFilterQuery(rawQuery);
+    const { query, projects } = parsed;
+    const mergedThreadFilter = mergeSearchThreadFilters(filters.threadFilter, parsed.threadFilter);
 
     const listBackend = backend === "all" ? undefined : backend;
     const activeThreads = await awaitThreadSearchRead(() => this.listThreads({
@@ -90,8 +103,15 @@ export class ThreadSearchService {
       signal?.throwIfAborted();
       this.store.upsertThreads(threads.slice(offset, offset + 64));
     }
+    const threadsByIdentity = new Map<string, AppServerThreadSummary>();
+    for (const thread of threads) {
+      threadsByIdentity.set(buildThreadIdentityKey(thread.source, thread.id), thread);
+    }
     const identityKeys = threads
-      .filter((thread) => !projects.length || matchesThreadSearchProjects(thread, projects))
+      .filter((thread) =>
+        (!projects.length || matchesThreadSearchProjects(thread, projects))
+        && (!mergedThreadFilter || threadMatchesSearchFilter(thread, mergedThreadFilter)),
+      )
       .map((thread) => buildThreadIdentityKey(thread.source, thread.id));
     const metadataResults = this.store
       .search({
@@ -102,7 +122,8 @@ export class ThreadSearchService {
         limit,
         query,
       })
-      .filter((result) => matchesFilters(result, filters));
+      .filter((result) => matchesFilters(result, filters))
+      .map((result) => attachThreadSummaryFields(result, threadsByIdentity.get(result.identityKey)));
     const contentStartedAt = performance.now();
     const { session, unavailable } = semanticMode !== "disabled" && query
       ? prepareSemanticSearch(this.readEmbeddings)
@@ -151,7 +172,12 @@ export class ThreadSearchService {
       }
     }
     signal?.throwIfAborted();
-    let ranked = mergeSearchResults(metadataResults, [...contentResults.results, ...related]);
+    let ranked = mergeSearchResults(
+      metadataResults,
+      [...contentResults.results, ...related].map((result) =>
+        attachThreadSummaryFields(result, threadsByIdentity.get(result.identityKey)),
+      ),
+    );
     if (session && ranked.length) {
       const visible = visibleKeys(ranked.map((result) => result.identityKey));
       ranked = ranked.filter((result) => visible.has(result.identityKey));
@@ -198,6 +224,57 @@ export class ThreadSearchService {
       truncated: results.length >= limit,
     };
   }
+}
+
+function mergeSearchThreadFilters(
+  explicit: NavigationThreadFilter | undefined,
+  fromQuery: NavigationThreadFilter | undefined,
+): NavigationThreadFilter | undefined {
+  const a = normalizeNavigationThreadFilter(explicit);
+  const b = normalizeNavigationThreadFilter(fromQuery);
+  if (!a) return b;
+  if (!b) return a;
+  return normalizeNavigationThreadFilter({
+    states: {
+      include: [...(a.states?.include ?? []), ...(b.states?.include ?? [])],
+      exclude: [...(a.states?.exclude ?? []), ...(b.states?.exclude ?? [])],
+    },
+    git: {
+      include: [...(a.git?.include ?? []), ...(b.git?.include ?? [])],
+      exclude: [...(a.git?.exclude ?? []), ...(b.git?.exclude ?? [])],
+    },
+    reactions: {
+      include: [...(a.reactions?.include ?? []), ...(b.reactions?.include ?? [])],
+      exclude: [...(a.reactions?.exclude ?? []), ...(b.reactions?.exclude ?? [])],
+    },
+  });
+}
+
+function threadMatchesSearchFilter(
+  thread: AppServerThreadSummary,
+  filter: NavigationThreadFilter,
+): boolean {
+  const summary = thread as Partial<NavigationThreadSummary> & AppServerThreadSummary;
+  const candidate = {
+    ...summary,
+    inbox: summary.inbox ?? { inInbox: false },
+  };
+  return passesNavigationThreadFilter(candidate, filter);
+}
+
+function attachThreadSummaryFields(
+  result: ThreadSearchResult,
+  thread: AppServerThreadSummary | undefined,
+): ThreadSearchResult {
+  if (!thread) return result;
+  const summary = thread as Partial<NavigationThreadSummary> & AppServerThreadSummary;
+  return {
+    ...result,
+    ...(summary.gitWorkingState ? { gitWorkingState: summary.gitWorkingState } : {}),
+    ...(summary.threadStatus ? { threadStatus: summary.threadStatus } : {}),
+    ...(summary.inbox ? { inbox: summary.inbox } : {}),
+    ...(summary.reactions?.length ? { reactions: summary.reactions } : {}),
+  };
 }
 
 function dedupeThreads(threads: AppServerThreadSummary[]): AppServerThreadSummary[] {

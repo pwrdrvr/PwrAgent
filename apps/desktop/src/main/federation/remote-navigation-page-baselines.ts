@@ -1,9 +1,10 @@
+import { recordSidebarAdmission, sidebarAdmission } from "./sidebar-admission";
 import { deserialize, serialize } from "node:v8";
 import { NavigationBaselineLruCache, baselineByteLimit } from "@pwragent/owner-core/navigation-baseline-lru-cache";
 import type { NavigationQueryPage, NavigationQueryRequest, FederationNavigationPageRequest, FederationNavigationPageResult } from "@pwragent/shared/contracts/navigation";
 import { expandOwnerPage, hasNavigationPageRows, ownerPageKey } from "./federation-navigation-page-deltas";
 
-type Baseline = { page: NavigationQueryPage; token?: string };
+type Baseline = { page: NavigationQueryPage; token?: string; codecBytes?: number };
 type Load = (request: FederationNavigationPageRequest) => Promise<FederationNavigationPageResult>;
 
 function acknowledgesCompletePage(wire: FederationNavigationPageResult, previous: NavigationQueryPage): boolean {
@@ -47,10 +48,11 @@ export class RemoteNavigationPageBaselines {
     try {
       let wire = await load({ ...ownerRequest, completeBaselineRevision: revisionBase?.countsRevision,
         ...(negotiated ? { ownerPageBase: prior?.token ?? "" } : {}) });
+      const admission = sidebarAdmission(wire);
       let page: NavigationQueryPage | undefined;
       if (wire?.unchanged || wire?.rangeUnchanged) {
         if (revisionBase && acknowledgesCompletePage(wire, revisionBase)
-          && (!negotiated || wire.ownerEpoch === revisionBase.ownerEpoch)) {
+          && (!negotiated || admission || wire.ownerEpoch === revisionBase.ownerEpoch)) {
           page = { ...revisionBase, ownerEpoch: wire.ownerEpoch, generation: wire.generation, coverage: wire.coverage, unchanged: false };
         } else if (!negotiated) {
           throw new Error("Remote navigation returned an invalid owner baseline.");
@@ -59,10 +61,13 @@ export class RemoteNavigationPageBaselines {
         page = expandOwnerPage(wire, negotiated ? prior : undefined);
       }
       if (!page) {
+        if (admission) throw new Error("Invalid native sidebar baseline");
         wire = await load(negotiated ? { ...ownerRequest, ownerPageBase: "" } : ownerRequest);
         page = negotiated || !wire?.ownerPagePatch ? expandOwnerPage(wire) : undefined;
         if (!page) throw new Error("Remote navigation did not return a fresh owner page.");
       }
+      const codecBytes = admission && (wire.unchanged ? prior?.codecBytes : admission.bytes);
+      if (codecBytes !== undefined) recordSidebarAdmission(page, codecBytes);
       if (sequence > pending.accepted) {
         const superseded = pending.accepted !== acceptedAtStart;
         pending.accepted = sequence;
@@ -70,7 +75,7 @@ export class RemoteNavigationPageBaselines {
         if (token || (eligible && page.complete && (page.rangeStart ?? 0) === 0 && !page.nextCursor && page.coverage.state === "complete")) {
           // A compact revision acknowledgment can keep the already charged rows.
           if (!wire.unchanged || superseded || !this.entries.get(peer, key, 0)) {
-            const baseline = { page, token };
+            const baseline = { page, token, codecBytes };
             this.recency.delete(key);
             this.entries.delete(peer, key);
             if (this.maxEntries > 0 && this.entries.set(peer, key, serialize(baseline))) {

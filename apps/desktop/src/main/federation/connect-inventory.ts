@@ -1,6 +1,12 @@
 import { resolveCheckState, resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
 import { isNavigationThreadInAttention, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import { buildThreadIdentityKey, isNavigationThreadRunning, navigationThreadInAttentionScope, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import {
+  canonicalizeNavigationPath,
+  classifyDirectory,
+  formatDirectoryDisplayLabel,
+  SCRATCH_WORKSPACE_LABEL,
+} from "@pwragent/shared/directory-navigation";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
@@ -41,6 +47,84 @@ function wireTitle(value: string) {
   return title.slice(0, read);
 }
 
+type ProjectLookup = {
+  workspaceByThreadKey: Map<string, string>;
+  checkoutByThreadKey: Map<string, string>;
+  directoryByThreadKey: Map<string, string>;
+  caseProjects: Map<string, string>;
+  foldedProjects: Map<string, string>;
+};
+
+const projectLookups = new WeakMap<Inventory, ProjectLookup>();
+
+function projectLookup(index: Inventory): ProjectLookup {
+  const cached = projectLookups.get(index);
+  if (cached) return cached;
+  const workspaceByThreadKey = new Map<string, string>();
+  const checkoutByThreadKey = new Map<string, string>();
+  const directoryByThreadKey = new Map<string, string>();
+  const caseProjects = new Map<string, string>();
+  const foldedProjects = new Map<string, string>();
+  for (const directory of index.directories ?? []) {
+    if (directory.kind === "unlinked" || directory.localAvailability === "unconfigured") continue;
+    const isWorkspace = directory.kind === "workspace"
+      || Boolean(directory.path && classifyDirectory({
+        id: directory.key,
+        path: directory.path,
+        label: directory.label,
+        kind: "local",
+      }).kind === "workspace");
+    const label = isWorkspace ? SCRATCH_WORKSPACE_LABEL : formatDirectoryDisplayLabel(directory);
+    if (!label) continue;
+    const threadKeys = directory.threadKeys ?? [];
+    if (isWorkspace) {
+      for (const key of threadKeys) workspaceByThreadKey.set(key, label);
+    } else if (directory.checkoutPaths) {
+      for (const key of threadKeys) checkoutByThreadKey.set(key, label);
+    } else {
+      for (const key of threadKeys) directoryByThreadKey.set(key, label);
+    }
+    for (const alias of index.worktreeProjectAliases?.[directory.key] ?? []) {
+      foldedProjects.set(alias, label);
+    }
+    const caseAliases = index.directoryCaseAliases?.[directory.key];
+    if (caseAliases) {
+      caseProjects.set(directory.key, label);
+      for (const alias of caseAliases) caseProjects.set(alias, label);
+    }
+  }
+  const lookup = {
+    workspaceByThreadKey,
+    checkoutByThreadKey,
+    directoryByThreadKey,
+    caseProjects,
+    foldedProjects,
+  };
+  projectLookups.set(index, lookup);
+  return lookup;
+}
+
+function resolveProjectLabel(thread: NavigationThreadSummary, index: Inventory): string | undefined {
+  if (thread.checkoutProject?.label) return thread.checkoutProject.label;
+  const lookup = index.directories?.length ? projectLookup(index) : undefined;
+  if (lookup) {
+    const threadKey = buildThreadIdentityKey(thread.source, thread.id);
+    const ownerLabel = lookup.workspaceByThreadKey.get(threadKey)
+      ?? lookup.checkoutByThreadKey.get(threadKey)
+      ?? lookup.directoryByThreadKey.get(threadKey);
+    if (ownerLabel) return ownerLabel;
+  }
+  const primary = thread.linkedDirectories?.[0];
+  if (!primary) return undefined;
+  const classified = classifyDirectory(primary);
+  if (lookup && classified.kind !== "workspace") {
+    const aliased = lookup.caseProjects.get(classified.key)
+      ?? lookup.foldedProjects.get(`directory:${canonicalizeNavigationPath(primary.path)}`);
+    if (aliased) return aliased;
+  }
+  return classified.label;
+}
+
 export const inventoryScope = tuple("lens", "summary", tuple("inventory"));
 
 export function threadRow(thread: NavigationThreadSummary, index: Inventory, now: number, mode: "compact" | "exact" | "list") {
@@ -53,7 +137,7 @@ export function threadRow(thread: NavigationThreadSummary, index: Inventory, now
   const state = attention(thread, index, now);
   row.set(18, state);
   row.set(19, thread.inbox?.inInbox === true && !isThreadSnoozed(thread, now));
-  const projectLabel = thread.checkoutProject?.label ?? thread.linkedDirectories?.[0]?.label;
+  const projectLabel = resolveProjectLabel(thread, index);
   if (projectLabel) row.set(20, boundedText(projectLabel, 100));
   if (thread.prs?.length) {
     row.set(21, thread.prs.slice(0, 8).map(pr => tuple(

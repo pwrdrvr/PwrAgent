@@ -2,7 +2,13 @@
 
 Use configure_federation_observability with otlpEndpoint set to http://127.0.0.1:18889
 (Aspire) or http://127.0.0.1:4318 (LGTM) and otlpEnabled true. Set otlpEnabled false
-to stop collection. PWRAGENT_FEDERATION_OTLP_ENDPOINT supplies the startup default.
+to stop collection. Operators use Settings → Troubleshooting → Telemetry export,
+saved as `[observability]` in config.toml. Precedence is the agent's session choice,
+then PWRAGENT_FEDERATION_OTLP_ENDPOINT (which locks the card), then the saved
+setting, then off. A Settings change replaces an agent's choice. That choice survives
+Federation restarts but not app quit. The tool reports the winner as `otlpSource`
+(`runtime`, `env`, `settings` or `disabled`). This is local export to the operator's
+own collector, not usage analytics or diagnostic sharing.
 Keep the existing HTTP JSON transport and its loopback check, timeout and backoff.
 One collector routes /v1/metrics, /v1/traces and /v1/logs. No SDK or local trace file.
 The private refusal journal remains independent of export.

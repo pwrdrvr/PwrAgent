@@ -1,8 +1,29 @@
 import { useMemo, useRef, type ReactNode } from "react";
-import type { NavigationAttentionScope } from "@pwragent/shared/contracts/navigation";
+import {
+  NAVIGATION_GIT_FILTER_KINDS,
+  type NavigationAttentionScope,
+  type NavigationGitFilterKind,
+  type NavigationGitStateCounts,
+  type NavigationThreadFilter,
+} from "@pwragent/shared/contracts/navigation";
 import { isNavigationReactionFilterActive } from "@pwragent/shared/navigation-reaction-filter";
+import {
+  navigationThreadFilterGitMode,
+  navigationThreadFilterStateMode,
+  type NavigationDirectoryStateKind,
+} from "@pwragent/shared/navigation-thread-filter";
+import { isTriActive, type NavigationTriState } from "@pwragent/shared/navigation-tri-filter";
 import { SignalCount } from "../../components/SignalCount";
-import { BanIcon, ContinueAfterIcon, HelpCircleIcon, PauseIcon, PlanIcon, ShieldIcon } from "../../icons";
+import {
+  BanIcon,
+  ContinueAfterIcon,
+  HelpCircleIcon,
+  PauseIcon,
+  PlanIcon,
+  ShieldIcon,
+  UncommittedChangesIcon,
+  UnpushedCommitsIcon,
+} from "../../icons";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { ThinkingScanner } from "../thread-detail/ThinkingScanner";
 import {
@@ -266,6 +287,106 @@ export function AttentionIndicator(props: { kind: AttentionIndicatorKind; count:
   );
 }
 
+export const GIT_FILTER_LABELS: Record<NavigationGitFilterKind, string> = {
+  uncommitted: "Uncommitted changes",
+  unpushed: "Unpushed commits",
+};
+
+export const GIT_FILTER_SHORT_LABELS: Record<NavigationGitFilterKind, string> = {
+  uncommitted: "Uncommitted",
+  unpushed: "Unpushed",
+};
+
+export function GitFilterIndicator(props: { kind: NavigationGitFilterKind; count: number; unknown?: boolean }) {
+  const zero = props.unknown || props.count === 0;
+  return (
+    <span
+      aria-hidden="true"
+      className="signal-count signal-count--git"
+      data-zero={zero ? "true" : undefined}
+    >
+      {props.kind === "uncommitted" ? <UncommittedChangesIcon size={12} /> : <UnpushedCommitsIcon size={12} />}
+    </span>
+  );
+}
+
+/**
+ * Tri-state filter row for the Directories card and keyboard filter dialog.
+ * Cycles neutral -> include -> exclude -> neutral without closing the card.
+ */
+function TriStateFilterRow(props: {
+  label: string;
+  note?: string;
+  count: number;
+  countSuffix?: string;
+  unknown?: boolean;
+  state: NavigationTriState;
+  indicator: ReactNode;
+  interactive?: boolean;
+  onCycle?: () => void;
+}) {
+  const { state, count, unknown, label } = props;
+  const zero = (unknown || count === 0) && state === "neutral";
+  const countText = unknown ? "Unavailable" : `${count}${props.countSuffix ?? ""}`;
+  const nextHint = state === "neutral" ? "+" : state === "include" ? "−" : "×";
+  const content = (
+    <>
+      <span className="tri-filter-row__indicator">{props.indicator}</span>
+      <span className="attention-card__row-text">
+        <span className="attention-card__row-label">
+          {state === "exclude" ? (
+            <span className="tri-filter-row__exclude-mark" aria-hidden="true">− </span>
+          ) : null}
+          {label}
+        </span>
+        {props.note ? (
+          <span className="attention-card__row-note">{props.note}</span>
+        ) : null}
+      </span>
+      <span className="tri-filter-row__next" aria-hidden="true">{zero ? "" : nextHint}</span>
+      <span className="attention-card__row-value">{countText}</span>
+    </>
+  );
+  if (props.onCycle && !zero) {
+    const inert = !props.interactive;
+    const stateDesc = state === "include"
+      ? "showing only these"
+      : state === "exclude"
+        ? "hidden"
+        : "not filtered";
+    const nextDesc = state === "include"
+      ? "hide these instead"
+      : state === "exclude"
+        ? "stop filtering on this"
+        : "show only these";
+    return (
+      <button
+        type="button"
+        tabIndex={inert ? -1 : 0}
+        className={`attention-card__row attention-card__row--pick tri-filter-row tri-filter-row--${state}${state === "include" ? " is-selected" : ""}`}
+        data-tri-state={state}
+        // Tri-state, so `aria-pressed` cannot describe it ("mixed" reads as
+        // half pressed, not hidden). Append screen-reader-only state text so
+        // the visible text remains a verbatim prefix of the accessible name.
+        onMouseDown={inert ? keepFocusOnTrigger : undefined}
+        onClick={props.onCycle}
+      >
+        {content}
+        <span className="tri-filter-row__sr-only">{`, ${stateDesc}. Click to ${nextDesc}.`}</span>
+      </button>
+    );
+  }
+  return (
+    <div
+      className="attention-card__row attention-card__row--pick tri-filter-row"
+      data-zero="true"
+      data-tri-state="neutral"
+    >
+      {content}
+    </div>
+  );
+}
+
 /**
  * One line of the Attention hover card: the control's own indicator, what it
  * counts, and the count. Repeating the indicator is what ties a row to the
@@ -498,6 +619,167 @@ function AttentionCard(props: AttentionCardCounts & AttentionCardOptions) {
           ))}
         </div>
       ) : null}
+    </LensCardBody>
+  );
+}
+
+export type DirectoriesTriStateCardProps = {
+  counts: AttentionCardCounts;
+  gitCounts?: NavigationGitStateCounts;
+  /** True when at least one peer in All Machines omits counts (appends `+`). */
+  partialCounts?: boolean;
+  /** Optional note shown under Emoji (e.g. offline/v1 peers in All Machines). */
+  note?: string;
+  title: string;
+  caption: string;
+  footer?: string;
+  filter?: NavigationThreadFilter;
+  /** True in keyboard dialog mode so controls enter the Tab order. */
+  interactive?: boolean;
+  onCycleState?: (kind: NavigationDirectoryStateKind) => void;
+  onCycleGit?: (kind: NavigationGitFilterKind) => void;
+  onClearStates?: () => void;
+  onClearGit?: () => void;
+  onClearAll?: () => void;
+  reactions?: LensCardReactions;
+};
+
+/**
+ * Directories card body with additive tri-state State, Working tree, and Emoji
+ * facets. Shared identically by the hover card (`interactive: false`) and the
+ * keyboard dialog (`interactive: true`).
+ */
+export function DirectoriesTriStateCard(props: DirectoriesTriStateCardProps) {
+  const { counts, gitCounts, filter, interactive } = props;
+  const inert = !interactive;
+  const suffix = props.partialCounts ? "+" : undefined;
+  const statesActive = isTriActive(filter?.states);
+  const gitActive = isTriActive(filter?.git);
+  const pickable = Boolean(props.onCycleState);
+
+  const conditionalRows: Array<{ scope: AttentionConditionalScope; count: number; state: NavigationTriState }> = [];
+  for (const scope of ATTENTION_CONDITIONAL_SCOPES) {
+    const count = counts[scope] ?? 0;
+    const state = navigationThreadFilterStateMode(filter, scope);
+    if (count > 0 || state !== "neutral") {
+      conditionalRows.push({ scope, count, state });
+    }
+  }
+
+  return (
+    <LensCardBody
+      title={props.title}
+      caption={props.caption}
+      reactions={props.reactions}
+      reactionsAnyOfHint
+      note={props.note}
+      interactive={interactive}
+      footer={props.footer}
+      onFooter={props.onClearAll}
+    >
+      <div
+        className={`attention-card__section${pickable ? " attention-card__section--pick" : ""} tri-filter-section`}
+        role="group"
+        aria-label="State: any of"
+      >
+        <div className="tri-filter-section__header">
+          <span className="tri-filter-section__label">
+            State <span className="tri-filter-section__hint">any of</span>
+          </span>
+          {statesActive && props.onClearStates ? (
+            <button
+              type="button"
+              tabIndex={inert ? -1 : 0}
+              className="emoji-filter__clear"
+              onMouseDown={inert ? keepFocusOnTrigger : undefined}
+              onClick={props.onClearStates}
+            >
+              Clear
+            </button>
+          ) : null}
+        </div>
+        <TriStateFilterRow
+          label={ATTENTION_SCOPE_LABELS.active}
+          count={counts.activeLocal}
+          countSuffix={suffix}
+          unknown={counts.unknownLocal}
+          state={navigationThreadFilterStateMode(filter, "active")}
+          indicator={<AttentionIndicator kind="turn" count={counts.activeLocal} unknown={counts.unknownLocal} />}
+          interactive={interactive}
+          onCycle={props.onCycleState ? () => props.onCycleState?.("active") : undefined}
+        />
+        <TriStateFilterRow
+          label={ATTENTION_SCOPE_LABELS.review}
+          count={counts.review}
+          countSuffix={suffix}
+          unknown={counts.unknownReview}
+          state={navigationThreadFilterStateMode(filter, "review")}
+          indicator={<AttentionIndicator kind="review" count={counts.review} unknown={counts.unknownReview} />}
+          interactive={interactive}
+          onCycle={props.onCycleState ? () => props.onCycleState?.("review") : undefined}
+        />
+        {conditionalRows.length > 0 ? (
+          <div className="tri-filter-section__divider" aria-hidden="true" />
+        ) : null}
+        {conditionalRows.map(({ scope, count, state }) => (
+          <TriStateFilterRow
+            key={scope}
+            label={ATTENTION_SCOPE_LABELS[scope]}
+            note={ATTENTION_SCOPE_NOTES[scope]}
+            count={count}
+            countSuffix={suffix}
+            state={state}
+            indicator={<AttentionIndicator kind={attentionScopeIndicator(scope)} count={count} />}
+            interactive={interactive}
+            onCycle={props.onCycleState ? () => props.onCycleState?.(scope) : undefined}
+          />
+        ))}
+      </div>
+
+      <div
+        className={`attention-card__section${props.onCycleGit ? " attention-card__section--pick" : ""} tri-filter-section`}
+        role="group"
+        aria-label="Working tree: any of"
+      >
+        <div className="tri-filter-section__header">
+          <span className="tri-filter-section__label">
+            Working tree <span className="tri-filter-section__hint">any of</span>
+          </span>
+          {gitActive && props.onClearGit ? (
+            <button
+              type="button"
+              tabIndex={inert ? -1 : 0}
+              className="emoji-filter__clear"
+              onMouseDown={inert ? keepFocusOnTrigger : undefined}
+              onClick={props.onClearGit}
+            >
+              Clear
+            </button>
+          ) : null}
+        </div>
+        {NAVIGATION_GIT_FILTER_KINDS.map((kind) => {
+          const count = gitCounts?.[kind] ?? 0;
+          const unknown = Boolean(props.onCycleGit && !gitCounts);
+          return (
+            <TriStateFilterRow
+              key={kind}
+              label={GIT_FILTER_LABELS[kind]}
+              count={count}
+              countSuffix={suffix}
+              unknown={unknown}
+              state={navigationThreadFilterGitMode(filter, kind)}
+              indicator={<GitFilterIndicator kind={kind} count={count} unknown={unknown} />}
+              interactive={interactive}
+              onCycle={props.onCycleGit ? () => props.onCycleGit?.(kind) : undefined}
+            />
+          );
+        })}
+        {gitCounts && gitCounts.unknown > 0 ? (
+          <div className="attention-card__footnote">
+            {gitCounts.unknown} without Git status never match a Working tree row.
+          </div>
+        ) : null}
+      </div>
     </LensCardBody>
   );
 }

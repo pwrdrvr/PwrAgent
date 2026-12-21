@@ -8,16 +8,17 @@ import type {
 import {
   normalizeNavigationThreadFilter,
   passesNavigationThreadFilter,
+  wireNavigationThreadFilter,
 } from "@pwragent/shared/navigation-thread-filter";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import { DIRECTORY_FILTER_INDEX_RESOURCE_ID, directoryFilterMatchedKeys } from "../../lib/navigation-window-demand";
 import type { NavigationWindowQueriesState } from "../../lib/navigation-window-queries";
 
 export type DirectoryThreadFilterView<Directory> = {
-  /** The normalized filter, while Directories shows one. */
+  /** The normalized v2 filter, while Directories shows one. */
   filter?: NavigationThreadFilter;
-  /** The owner's matching projects and their match total, once its filtered index lands. */
-  matches?: { keys: ReadonlySet<string>; total: number };
+  /** The owner's matching projects, per-project counts, and total, once its filtered index lands. */
+  matches?: { keys: ReadonlySet<string>; total: number; countByKey: ReadonlyMap<string, number> };
   /** `DirectoriesList`'s `threadFilter`. */
   matcher?: {
     openKeys?: ReadonlySet<string>;
@@ -28,19 +29,27 @@ export type DirectoryThreadFilterView<Directory> = {
 };
 
 /**
- * The Directories lens's thread filter, read off the window's pages. The
+ * The Directories lens's thread filter (v2), read off the window's pages. The
  * filter's own directory index (`DIRECTORY_FILTER_INDEX_RESOURCE_ID`) lists
  * only projects with a match once it lands; the shared directory index, and
  * with it every app consumer of the project list, never narrows. An owner
- * that predates the filter lists every project with no match count: then each
- * keeps its fold and its rows are filtered here, with the same rule. Approval
- * and input come only from the owner's own pending requests, so its answer
- * stands for those.
+ * that predates v2 (or the filter altogether) returns no match counts for
+ * multi-state / exclude / git filters: then each project keeps its fold and
+ * the viewer filters each project's rows with the shared v2 rule. Approval
+ * and input come only from the owner's own pending requests, so when those
+ * are sole single-state includes on a v1/v2 owner, the owner's answer stands.
  */
 export function useDirectoryThreadFilter<Directory extends Pick<NavigationDirectorySummary, "key">>(params: {
   active: boolean;
   filter?: NavigationThreadFilter;
+  supportsThreadFilterV2?: boolean;
   resources?: NavigationWindowQueriesState["resources"];
+  /** Pre-merged filter matches supplied by the All Machines multi-owner engine. */
+  externalMatches?: {
+    keys: ReadonlySet<string>;
+    total: number;
+    countByKey: ReadonlyMap<string, number>;
+  };
   directories: Directory[];
   /** A matching project the window's own list does not hold yet, as the list draws it. */
   fromRow: (row: NavigationDirectoryRow) => Directory;
@@ -48,49 +57,106 @@ export function useDirectoryThreadFilter<Directory extends Pick<NavigationDirect
   approvalRequestThreadKeys?: Record<string, boolean>;
   inputRequestThreadKeys?: Record<string, boolean>;
 }): DirectoryThreadFilterView<Directory> {
-  const { active, resources, directories, fromRow, now, approvalRequestThreadKeys, inputRequestThreadKeys } = params;
+  const {
+    active,
+    resources,
+    externalMatches,
+    directories,
+    fromRow,
+    now,
+    approvalRequestThreadKeys,
+    inputRequestThreadKeys,
+    supportsThreadFilterV2 = true,
+  } = params;
   const filterKey = active ? JSON.stringify(normalizeNavigationThreadFilter(params.filter) ?? null) : "null";
   // Keyed on its content, so a caller's fresh but equal object reuses every memo below.
   const filter = useMemo(() => (JSON.parse(filterKey) as NavigationThreadFilter | null) ?? undefined, [filterKey]);
+  const wired = useMemo(() => wireNavigationThreadFilter(filter, supportsThreadFilterV2), [filter, supportsThreadFilterV2]);
+  const wireFilterKey = useMemo(() => JSON.stringify(normalizeNavigationThreadFilter(wired.threadFilter) ?? null), [wired.threadFilter]);
+
   const matches = useMemo(() => {
-    if (!filter) return undefined;
+    if (!filter || wired.viewerFilters) return undefined;
     const index = resources?.get(DIRECTORY_FILTER_INDEX_RESOURCE_ID);
     const query = index?.state.request.query;
     const page = index?.state.page;
     if (!page || query?.kind !== "directory-index"
-      || JSON.stringify(normalizeNavigationThreadFilter(query.threadFilter)) !== filterKey) return undefined;
+      || JSON.stringify(normalizeNavigationThreadFilter(query.threadFilter) ?? null) !== wireFilterKey) {
+      return undefined;
+    }
     const indexed = page.directories ?? [];
     const keys = indexed.length === 0 ? new Set<string>() : directoryFilterMatchedKeys(indexed);
-    return keys && {
+    if (!keys) return undefined;
+    const countByKey = new Map<string, number>();
+    let total = 0;
+    for (const directory of indexed) {
+      const count = directory.threadFilterMatchCount ?? 0;
+      if (keys.has(directory.key)) countByKey.set(directory.key, count);
+      total += count;
+    }
+    return {
       keys,
       rows: indexed.filter((directory) => keys.has(directory.key)),
-      total: indexed.reduce((total, directory) => total + (directory.threadFilterMatchCount ?? 0), 0),
+      total,
+      countByKey,
     };
-  }, [filter, filterKey, resources]);
-  const openKeys = matches?.keys;
+  }, [filter, wireFilterKey, wired.viewerFilters, resources]);
+
+  const openKeys = externalMatches?.keys ?? matches?.keys;
   const matcher = useMemo(() => filter ? {
     openKeys,
     matches: (thread: NavigationThreadSummary) => {
-      if (filter.state === "approval" || filter.state === "input") {
-        return passesNavigationThreadFilter(thread, { reactions: filter.reactions });
-      }
       const key = threadSummaryIdentityKey(thread);
-      // The owner's row carries its own pending-request signal, which this
-      // window's key maps lack for a peer's thread or in a remote window.
       const rowNeedsInput = (thread as { needsInput?: boolean }).needsInput === true;
-      return passesNavigationThreadFilter(thread, filter, {
+      const hasApproval = approvalRequestThreadKeys?.[key] === true;
+      const hasInputRequest = inputRequestThreadKeys?.[key] === true;
+      const options = {
         ...(now !== undefined ? { now } : {}),
-        needsInput: rowNeedsInput || approvalRequestThreadKeys?.[key] === true || inputRequestThreadKeys?.[key] === true,
-      });
+        needsInput: rowNeedsInput || hasApproval || hasInputRequest,
+        hasApproval,
+        hasInputRequest,
+      };
+      // When the owner authoritatively evaluated the v2 filter and the state
+      // includes approval or input (whether solo or combined with other states),
+      // trust the owner's state-include verdict because only the owner knows its
+      // full pending-request set; still apply state excludes, git, and reactions.
+      const ownerAuthoritativePendingState =
+        !wired.viewerFilters
+        && Boolean(
+          filter.states?.include?.some(
+            (kind) => kind === "approval" || kind === "input",
+          ),
+        );
+      if (ownerAuthoritativePendingState) {
+        return passesNavigationThreadFilter(
+          thread,
+          {
+            ...(filter.states?.exclude?.length
+              ? { states: { exclude: filter.states.exclude } }
+              : {}),
+            ...(filter.git ? { git: filter.git } : {}),
+            ...(filter.reactions ? { reactions: filter.reactions } : {}),
+          },
+          options,
+        );
+      }
+      return passesNavigationThreadFilter(thread, filter, options);
     },
-  } : undefined, [filter, openKeys, approvalRequestThreadKeys, inputRequestThreadKeys, now]);
+  } : undefined, [filter, openKeys, wired.viewerFilters, approvalRequestThreadKeys, inputRequestThreadKeys, now]);
+
   // The filter index's own rows, in its order: a matching project can lie past
   // the shared index's first page. The window's row wins where it has one.
   const shown = useMemo(() => {
+    if (externalMatches) {
+      return directories.filter((directory) => externalMatches.keys.has(directory.key));
+    }
     if (!matches) return directories;
     const known = new Map(directories.map((directory) => [directory.key, directory]));
     return matches.rows.map((row) => known.get(row.key) ?? fromRow(row));
-  }, [matches, directories, fromRow]);
-  const counted = useMemo(() => matches && { keys: matches.keys, total: matches.total }, [matches]);
+  }, [externalMatches, matches, directories, fromRow]);
+
+  const counted = useMemo(
+    () => externalMatches ?? (matches && { keys: matches.keys, total: matches.total, countByKey: matches.countByKey }),
+    [externalMatches, matches],
+  );
   return { filter, matches: counted, matcher, directories: shown };
 }

@@ -1,3 +1,4 @@
+import { ownerHistory } from "../app-server/owner-capabilities";
 import type {
   AppServerBackendKind,
   AppServerReadThreadResponse,
@@ -102,7 +103,7 @@ export async function readThreadForPeer(
 ): Promise<FederationThreadReadData> {
   const backend = request.backend ?? "codex";
   const includeAccounting = request.includeEvaluation === true ? true : request.includeAccounting;
-  const response = await registry.readThread({
+  const response = await ownerHistory(registry).readThread({
     ...pickRegistryReadThreadRequest(request),
     backend,
     ...(includeAccounting !== undefined ? { includeAccounting } : {}),

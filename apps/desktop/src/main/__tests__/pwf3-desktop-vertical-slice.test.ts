@@ -1,3 +1,5 @@
+import { expandNavigationRemoteOwner, navigationPageFits, navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
+import { NAVIGATION_QUERY_MAX_RESULT_BYTES } from "@pwragent/shared/contracts/navigation";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { PassThrough } from "node:stream";
@@ -34,6 +36,7 @@ import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-te
 
 const order = vi.hoisted(() => vi.fn(() => Promise.resolve({ members: new Map() })));
 const index = vi.hoisted(() => vi.fn());
+const stackLayers = vi.hoisted(() => vi.fn());
 const config = vi.hoisted(() => vi.fn());
 const linkLookup = vi.hoisted(() => vi.fn());
 const canonical = vi.hoisted(() => vi.fn());
@@ -41,7 +44,7 @@ const hydrate = vi.hoisted(() => vi.fn());
 const queuedMode = vi.hoisted(() => vi.fn());
 const queue = vi.hoisted(() => vi.fn());
 vi.mock(import("../app-server/navigation-query-source"), async original => ({
-  ...await original(), loadLocalNavigationQueryIndex: index,
+  ...await original(), loadLocalNavigationQueryIndex: index, readNavigationStackLayers: stackLayers,
 }));
 vi.mock("../app-server/pwf3-attention-order", () => ({ localAttentionOrder: order }));
 vi.mock("../app-server/backend-registry", () => ({
@@ -65,6 +68,7 @@ vi.mock("../storage/desktop-overlay-store", () => ({
       ...thread, ...config(),
     }),
     readNavigationPullRequests: (refs: unknown[]) => refs.map(() => [attachment]),
+    readEnvironmentActionRunsVersion: () => undefined,
     getThreadOverlayState: config, listActiveThreadSubAgents: async () => [], getThreadSubAgents: async () => [],
     readThreadSubAgentRevision: async () => ({ count: 0, revision: 1 }), listActiveThreadPrStatusWatches: async () => [],
   }),
@@ -94,13 +98,14 @@ async function endpoint(local: string, socket?: PassThrough) {
   }, local, originRoot, [], pin => pin)!;
   const grants = ["thread_navigation", "thread_detail"];
   const revoked = new Set<string>();
+  const hop = { grants };
   const connectBridge = new ConnectBridge();
   const app = bindApplication(policy, carrier, {
     connectBridge,
     permissions: () => ({ remoteShells: true, portForwarding: !!socket }),
     services: () => ({ openRaw: async () => ({ socket, check() {}, close: () => socket?.destroy() }) }),
     pty: () => ({ open: async () => ({ sessionId: "pty", cwd: "/", shell: "sh" }), detachRawOutput() {} }),
-    originRoot, full: () => true, capabilities: () => [...grants], directory: () => [],
+    originRoot, full: () => true, capabilities: () => [...hop.grants], directory: () => [],
     resourceCheckoutProtocol: () => undefined, connected() {}, disconnected() {},
     callbacks: () => ({ onEnvelope() {} }),
     routing: {
@@ -112,7 +117,7 @@ async function endpoint(local: string, socket?: PassThrough) {
     app.dispose();
     rmSync(originRoot, { recursive: true, force: true });
   });
-  return { app, policy, carrier, connectBridge, identity: await carrier.keys.loadOrCreate(), grants, revoked };
+  return { app, policy, carrier, connectBridge, identity: await carrier.keys.loadOrCreate(), grants, hop, revoked };
 }
 
 type Endpoint = Awaited<ReturnType<typeof endpoint>>;
@@ -216,10 +221,17 @@ it.each([false, true])("reads the owner through native IPC (gateway %s)", async 
   const selected = await client.selected(request);
   expect(selected.thread).toMatchObject({ title: "codex", model: "codex-model" });
   expect(await client.selected({ ...request, knownRevision: selected.revision })).toMatchObject({ unchanged: true });
+  const publish = vi.spyOn(LiveCollections.prototype, "publish");
+  const invalidate = vi.spyOn(getDesktopNavigationQueryPool(), "invalidateExactOwner");
+  const frames = vi.spyOn(Session.prototype, "send");
   const projected = await client.queue(request);
+  expect(await client.queue(request)).toEqual(projected);
   expect(projected.entries).toEqual(queue.mock.results.at(-1)?.value);
   expect(projected.revision).toBe(Buffer.from(actual.header.manifest.get(Id.THREAD_QUEUE)!.rev).toString("base64url"));
   expect(await client.queue({ ...request, knownRevision: projected.revision })).toMatchObject({ unchanged: true });
+  expect(frames.mock.calls.some(([frame]) => frame.lane === 3)).toBe(false);
+  expect(publish).not.toHaveBeenCalled();
+  expect(invalidate).not.toHaveBeenCalled();
   expect(snapshotPwf3Telemetry().emissions["federation.envelope"] ?? 0).toBe(0);
 });
 
@@ -232,7 +244,7 @@ it("publishes directory changes only on Control", async () => {
   expect(lane3).not.toHaveBeenCalled();
 });
 
-it.each([false, true])("dispatches window reads through the desktop runtime (gateway %s)", async routed => {
+async function desktopWindow(routed: boolean) {
   const { viewer } = await topology(routed);
   const { initializeDesktopFederationRuntime, disposeDesktopFederationRuntime } = await import("../federation/federation-runtime");
   const { initializeDesktopAppServerService, disposeDesktopAppServerService } = await import("../app-server/desktop-app-server-service");
@@ -252,6 +264,64 @@ it.each([false, true])("dispatches window reads through the desktop runtime (gat
     ok: true, value: await ownerNavigationTransport.request(request, consumer!) as T,
   }));
   const target = { scope: "remote", instanceId: "owner" } as const;
+  return { desktop, target, runtime, viewer };
+}
+
+it("keeps legacy baseline repair on its original engine until the next viewer read", async () => {
+  const { desktop, target, runtime, viewer } = await desktopWindow(false);
+  const request = { ...inboxRequest, federationTarget: target };
+  const frames = vi.spyOn(Session.prototype, "request");
+  const legacy = vi.fn(async ({ params }: { params: { ownerPageBase?: string } }) => {
+    expect(params.ownerPageBase).toBe("");
+    if (legacy.mock.calls.length === 1) {
+      // Native becomes available while the viewer is repairing an unprovable acknowledgment.
+      Object.assign(runtime, { application: viewer.app });
+      return { unchanged: true };
+    }
+    return getDesktopNavigationQueryStore().readPage({ request: inboxRequest, scopeKey: "legacy",
+      loadIndex: async () => ({ directories: [], threads: [] }) });
+  });
+  Object.assign(runtime, {
+    application: undefined, rpcFor: () => ({ request: legacy }),
+    assertRemoteNavigationQueryProtocol: () => {}, remoteTargetSupportsCapability: () => true,
+  });
+  const repaired = await desktop.getNavigationQueryPage(request, "repair");
+  expect(legacy).toHaveBeenCalledTimes(2);
+  expect(repaired.entries).toHaveLength(0);
+  expect(frames).not.toHaveBeenCalled();
+  const next = await desktop.getNavigationQueryPage(request, "repair");
+  expect(next.entries).toHaveLength(2);
+  expect(frames.mock.calls.map(call => call[1])).toEqual(["collection.read"]);
+  expect(legacy).toHaveBeenCalledTimes(2);
+});
+
+it("keeps a codec-admitted sidebar page across window IPC and viewer expansion without a smaller second read", async () => {
+  const { desktop, target } = await desktopWindow(true);
+  index.mockClear().mockResolvedValue({ directories: [], threads: Array.from({ length: 100 }, (_, i) => ({
+    id: String(i).padStart(390, "x"), source: "codex", title: '"'.repeat(1000), model: "m".repeat(400), serviceTier: "s".repeat(180),
+    linkedDirectories: [], inbox: { inInbox: true },
+  })) });
+  const frames = vi.spyOn(Session.prototype, "send");
+  const page = await desktop.getNavigationQueryPage({ ...inboxRequest, federationTarget: target, pageSize: 100 }, "large");
+  const replies = frames.mock.calls.map(([frame]) => frame).filter(frame => frame.lane === 2 && frame.frameType === 2);
+  expect(replies[0].payload.length).toBeGreaterThan(240 * 1024);
+  expect(index).toHaveBeenCalledTimes(1);
+  expect(replies).toHaveLength(2);
+  const { remoteOwner, ...rows } = page;
+  expect(Buffer.byteLength(JSON.stringify(rows))).toBeGreaterThan(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+  const expanded = expandNavigationRemoteOwner(structuredClone(page));
+  expect(expanded.entries.at(-1)?.row.ref.ownerInstanceId).toBe(remoteOwner?.instanceId);
+  expect(navigationQueryPageBudgetBytes(expanded)).toBe(replies[0].payload.length - 2);
+  expect(navigationPageFits(expanded, navigationQueryPageBudgetBytes(expanded))).toBe(true);
+  expect(page.entries).toHaveLength(100);
+  const refreshed = await desktop.getNavigationQueryPage({ ...inboxRequest, federationTarget: target, pageSize: 100 }, "large");
+  expect(index).toHaveBeenCalledTimes(2);
+  expect(navigationQueryPageBudgetBytes(refreshed)).toBe(navigationQueryPageBudgetBytes(page));
+  expect(refreshed.entries).toHaveLength(100);
+});
+
+it.each([false, true])("dispatches window reads through the desktop runtime (gateway %s)", async routed => {
+  const { desktop, target } = await desktopWindow(routed);
   const request = { protocol: 2, federationTarget: target, ref: { ...ref, backend: "codex", ownerInstanceId: "owner" } } as const;
   resetPwf3Telemetry();
   const calls = vi.spyOn(Session.prototype, "request");
@@ -415,6 +485,11 @@ it.each([
     const result = await reader.describe({ thread: ref, viewOnly: true }, 1000, client.signal);
     expect(result).toMatchObject({ ok: true, value: { header: { inline: visible ? [expect.anything()] : [] } } });
   }
+  index.mockResolvedValue({ directories: [], threads: [{
+    source: "codex", id: "same", title: "A", linkedDirectories: [link], inbox: { inInbox: true },
+  }] });
+  const page = await new Pwf3DesktopNavigation(reader, "owner").page(inboxRequest);
+  expect(page.entries[0].row.linkedDirectories).toEqual(visible ? [link] : []);
 });
 
 it.each([false, true])("binds unchanged proofs to the composite queue key and lens (gateway %s)", async routed => {
@@ -462,6 +537,15 @@ it.each([false, true])("honors a reverse-only owner grant on native reads (gatew
   expect(snapshotPwf3Telemetry().emissions["federation.envelope"] ?? 0).toBe(0);
 });
 
+it("checks a withdrawn gateway grant before opening the routed sidebar inventory", async () => {
+  const { owner, read } = await topology(true);
+  owner.hop.grants = ["thread_detail"];
+  index.mockClear();
+  const page = await read({ ...list, scope_params: tuple("lens", "full", tuple("inbox")) });
+  expect.soft(page).toMatchObject({ ok: false, error: { code: E.ERR_SCOPE_DENIED } });
+  expect(index).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("withholds a sidebar page when navigation is withdrawn during ranking (gateway %s)", async routed => {
   const { owner, read } = await topology(routed);
   const started = Promise.withResolvers<void>();
@@ -485,7 +569,7 @@ it.each([false, true])("hashes the actual viewer row after projection and Git re
     id: "same", source: "codex", title: "Visible", inbox: { inInbox: false }, linkedDirectories: [],
     primaryGitRepository: "private/repository",
   }] });
-  for (const scope_params of [tuple("lens", "full", tuple("inbox")), tuple("exact", "full", tuple("same", "codex"))]) {
+  for (const scope_params of [null, tuple("lens", "full", tuple("inbox")), tuple("exact", "full", tuple("same", "codex"))]) {
     const page = await read({ ...list, scope_params });
     if (!page.ok || page.value.kind !== "Page") throw new Error("Expected a list page");
     const row = page.value.items[0];
@@ -613,11 +697,13 @@ it.each([false, true])("resolves live PR statuses despite a stable owner index (
   const client = new Pwf3DesktopNavigation(reader, "owner");
   const observation = await index() as NavigationQueryIndex;
   Object.assign(observation.threads[1], { prs: [attachment] });
+  order.mockClear();
   const page = await client.page(inboxRequest);
   canonical.mockResolvedValue([{ ...attachment, state: "passing" }]);
   const current = await client.page({ ...inboxRequest, completeBaselineRevision: page.countsRevision });
   expect(current.entries.find(entry => entry.row.source === "codex")?.row.prs?.[0].state).toBe("passing");
   expect(current.countsRevision).not.toBe(page.countsRevision);
+  expect(order).toHaveBeenCalledOnce();
 });
 
 it("asks for backend-specific inventory before projecting membership and counts", async () => {
@@ -639,6 +725,7 @@ it.each([false, true])("uses the authenticated caller's independent Attention vi
     threadStatus: "idle", linkedDirectories: [], inbox: { inInbox: true }, updatedAt: 1 }));
   index.mockResolvedValue({ threads, directories: [] });
   const views = [false, true].map(promoteOnTurnEnd => ({ id: `window-${routed}-${promoteOnTurnEnd}`, promoteOnTurnEnd }));
+  order.mockClear();
   const read = (attentionView: typeof views[number]) =>
     client.page({ ...inboxRequest, query: { kind: "lens", lens: "attention" }, attentionView });
   for (const attentionView of views) {
@@ -647,6 +734,7 @@ it.each([false, true])("uses the authenticated caller's independent Attention vi
       scopeKey: "federation:client", request: expect.objectContaining({ attentionView }),
     }));
   }
+  expect(order).not.toHaveBeenCalled();
   const event = (threadId: string, method: string) => getDesktopNavigationQueryStore().observeAttentionEvent({
     backend: "codex", notification: { method, params: { threadId, turnId: "turn-" + threadId } },
   } as AgentEvent);
@@ -751,6 +839,385 @@ it.each([3, 4, 5])("drops late TCP bytes and close but rejects a fresh open (fra
   expect(socket.destroyed).toBe(true);
   await new Promise(resolve => setImmediate(resolve));
   expect(client.closeCode).toBe(frameType === 3 ? E.ERR_SCOPE_DENIED : undefined);
+});
+
+it("relays and returns an admitted Page over IPC without encoding the response again", async () => {
+  const { reader, client } = await topology(true);
+  const wire = await import("@pwragent/federation/pwf3-navigation/wire");
+  const cbor = await import("@pwragent/federation/pwf3/cbor");
+  const map = vi.spyOn(wire, "responseMap");
+  const encode = vi.spyOn(cbor, "encodeCbor");
+  const pages = () => encode.mock.calls.filter(([value]) => {
+    if (!(value instanceof Map)) return false;
+    const page = value.get(1) instanceof Map ? value.get(1) : value;
+    return page.get(1) === 3 && Array.isArray(page.get(6));
+  });
+  const bytes = encodeCbor(requestMap(list));
+  const result = await reader.read(list, 2000, client.signal);
+  if (!result.ok || result.value.kind !== "Page") throw new Error("Expected a routed Page");
+  expect(map).not.toHaveBeenCalled();
+  expect(pages()).toHaveLength(0);
+  const admitted = await readRemoteCollectionIpc(bytes, async () => result);
+  expect(admitted.ok).toBe(true);
+  expect(map).not.toHaveBeenCalled();
+  expect(pages()).toHaveLength(0);
+  // A detached response has no association with the admitted byte buffer.
+  const fallback = await readRemoteCollectionIpc(bytes, async () => ({ ok: true, value: { ...result.value } }));
+  expect(fallback).toEqual(admitted);
+  expect(map).toHaveBeenCalledOnce();
+  expect(pages()).toHaveLength(1);
+});
+
+it("charges scoped sidebar backing and reuses encoded rows for a warm page", async () => {
+  const { read } = await topology(true);
+  const { retainedPwf3ProjectionBytes } = await import("../app-server/pwf3-collection-service");
+  const cbor = await import("@pwragent/federation/pwf3/cbor");
+  const encode = vi.spyOn(cbor, "encodePageRow");
+  const before = retainedPwf3ProjectionBytes();
+  const request = { ...list, scope_params: tuple("lens", "full", tuple("inbox")) };
+  const first = await read(request);
+  expect(first.ok).toBe(true);
+  expect.soft(retainedPwf3ProjectionBytes()).toBeGreaterThan(before);
+  encode.mockClear();
+  expect(await read(request)).toEqual(first);
+  expect(encode).not.toHaveBeenCalled();
+});
+
+it("shares one ranked inventory across exact sidebar lookups", async () => {
+  const { read } = await topology(true);
+  order.mockClear();
+  for (const backend of ["codex", "claude"]) {
+    const scope_params = tuple("exact", "full", tuple("same", backend));
+    const page = await read({ ...list, scope_params });
+    if (!page.ok || page.value.kind !== "Page") throw new Error("Expected an exact match");
+    expect(page.value.items).toMatchObject([expect.any(Map)]);
+    const item = page.value.items[0];
+    expect(item instanceof Map && item.get(17)).toBe(backend);
+  }
+  expect(order).toHaveBeenCalledOnce();
+});
+
+it("delivers one admitted selected description through both IPC surfaces and the viewer", async () => {
+  const { desktop, target, viewer } = await desktopWindow(true);
+  const schema = await import("@pwragent/shared/contracts/pwf3-schema");
+  const encode = vi.spyOn(schema, "encodeValue");
+  const title = '"'.repeat(248 * 1024);
+  config.mockReturnValue({ title });
+  const frames = vi.spyOn(Session.prototype, "send");
+  const reads = vi.spyOn(NavigationDetailService.prototype, "readSelectedDetail");
+  function expectOneOwnerEncode() {
+    const descriptions = encode.mock.invocationCallOrder.filter((_, i) => encode.mock.calls[i][0] === detail);
+    const hops = frames.mock.invocationCallOrder.filter((_, i) => {
+      const [frame] = frames.mock.calls[i];
+      return frame.lane === 2 && frame.frameType === 2;
+    });
+    // One encode before the owner sends. The relay and IPC reuse its bytes.
+    expect(hops).toHaveLength(2);
+    expect(descriptions).toHaveLength(1);
+    expect(descriptions[0]).toBeLessThan(hops[0]);
+  }
+  const request = { ...selectedRequest, federationTarget: target };
+  const results = await Promise.all(["a", "b"].map(token => desktop.getNavigationSelectedDetail(request, token)));
+  const replies = frames.mock.calls.map(([frame]) => frame).filter(frame => frame.lane === 2 && frame.frameType === 2);
+  expect(reads).toHaveBeenCalledOnce();
+  expect(replies).toHaveLength(2);
+  expectOneOwnerEncode();
+  expect(frames.mock.calls.some(([frame]) => frame.lane === 3)).toBe(false);
+  const bytes = replies[0].payload.subarray(2);
+  expect(bytes.length).toBeGreaterThan(247 * 1024);
+  expect(bytes.length).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+  expect(Buffer.from(replies[1].payload.subarray(2)).equals(bytes)).toBe(true);
+  const { navigationSelectedDetailBudgetBytes } = await import("@pwragent/shared/navigation-remote-owner");
+  const result = structuredClone(results[0]);
+  expect(Buffer.byteLength(JSON.stringify(result))).toBeGreaterThan(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+  expect(navigationSelectedDetailBudgetBytes(result)).toBe(bytes.length);
+  expect(result.thread?.title).toBe(title);
+  expect(result.ref.ownerInstanceId).toBe("owner");
+  const { applyNavigationSelectedDetail, selectNavigationIdentity } = await import("../../renderer/src/lib/navigation-query-state");
+  const state = selectNavigationIdentity(undefined, { ...selectedRequest.ref, ownerInstanceId: "owner" });
+  const applied = applyNavigationSelectedDetail({ state, sequence: state.pendingSequence, detail: result });
+  expect(applied.detail?.thread?.federation?.ref.target).toEqual(target);
+  expect(navigationSelectedDetailBudgetBytes(applied.detail!)).toBe(bytes.length);
+  const reader = viewer.app.reader("owner")!;
+  encode.mockClear();
+  frames.mockClear();
+  const ipc = await describeThreadIpc(encodeCbor(encodeValue(describe, {
+    thread: ref, viewOnly: false, selection: {},
+  })), request => reader.describe(request, 2000, AbortSignal.timeout(2000)));
+  if (!ipc.ok) throw new Error("Expected admitted detail");
+  expect(reads).toHaveBeenCalledTimes(2);
+  expectOneOwnerEncode();
+  const last = frames.mock.calls.map(([frame]) => frame).filter(frame => frame.lane === 2 && frame.frameType === 2).at(-1)!;
+  expect(Buffer.from(ipc.value).equals(last.payload.subarray(2))).toBe(true);
+  expect(decodeValue(detail, body(ipc.value)).header.selection?.configuration?.title).toBe(title);
+});
+
+it.each([false, true])("resolves a missing active identity once, returning only archived link facts (gateway %s)", async routed => {
+  const { reader } = await topology(routed);
+  const client = new Pwf3DesktopNavigation(reader, "owner");
+  const request = { ...selectedRequest, ref: { ...selectedRequest.ref, threadId: "outside" } };
+  const thread = { id: "outside", source: "codex", title: "Archived" };
+  linkLookup.mockResolvedValueOnce({ archived: true, thread }).mockResolvedValueOnce({ archived: false, thread });
+  const calls = vi.spyOn(Session.prototype, "request");
+  expect(await client.selected(request)).toMatchObject({ identity: "archived", thread: { title: "Archived" } });
+  await expect(client.selected(request)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(linkLookup).toHaveBeenCalledTimes(2);
+  expect(calls).toHaveBeenCalledTimes(routed ? 4 : 2);
+  expect(hydrate).not.toHaveBeenCalled();
+});
+
+it("denies a routed selection before work if the receiving hop lacks detail", async () => {
+  const { reader, owner } = await topology(true);
+  owner.hop.grants = ["thread_navigation"];
+  const reads = vi.spyOn(NavigationDetailService.prototype, "readSelectedDetail");
+  await expect(new Pwf3DesktopNavigation(reader, "owner").selected(selectedRequest)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(reads).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("shares native detail work until the last reader leaves (gateway %s)", async routed => {
+  const { reader, owner } = await topology(routed);
+  const release = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const reads = vi.spyOn(NavigationDetailService.prototype, "readSelectedDetail").mockImplementation(async (request, options) => {
+    started.resolve();
+    await release.promise;
+    options?.signal?.throwIfAborted();
+    return { protocol: 2, ref: request.ref, identity: "unresolved", revision: "r", readiness: "ready" };
+  });
+  const request = { thread: ref, viewOnly: true, selection: {} };
+  const first = new AbortController();
+  const second = new AbortController();
+  const pending = reader.describe(request, 2000, first.signal);
+  const survivor = reader.describe(request, 2000, second.signal);
+  await started.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  first.abort();
+  expect(await pending).toMatchObject({ ok: false, error: { code: E.ERR_CANCELLED } });
+  await new Promise(resolve => setImmediate(resolve));
+  release.resolve();
+  expect(await survivor).toMatchObject({ ok: true });
+  expect(reads).toHaveBeenCalledOnce();
+  expect(getDesktopNavigationQueryPool().getBudgetUsage().activeReads).toBe(0);
+  expect(snapshotPwf3Telemetry().emissions["federation.envelope"] ?? 0).toBe(0);
+  owner.hop.grants = ["thread_navigation"];
+  expect(await reader.describe(request, 2000, second.signal)).toMatchObject({ ok: false, error: { code: E.ERR_SCOPE_DENIED } });
+  expect(reads).toHaveBeenCalledOnce();
+});
+
+it("fences pooled native detail across an exact thread invalidation", async () => {
+  const { reader } = await topology(false);
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const reads = vi.spyOn(NavigationDetailService.prototype, "readSelectedDetail").mockImplementation(async request => {
+    const revision = reads.mock.calls.length === 1 ? "before" : "after";
+    started.resolve();
+    await resume.promise;
+    return { protocol: 2, ref: request.ref, revision, identity: "unresolved", readiness: "ready" };
+  });
+  const client = new Pwf3DesktopNavigation(reader, "owner");
+  const link = { ...selectedRequest, lookup: "thread-link" } as const;
+  const first = client.selected(link);
+  await started.promise;
+  getDesktopNavigationQueryPool().invalidateExactOwner(undefined, link.ref, "detail");
+  const next = client.selected(link);
+  await new Promise(resolve => setImmediate(resolve));
+  resume.resolve();
+  expect((await first).revision).toMatch(/before$/);
+  expect((await next).revision).toMatch(/after$/);
+  expect(reads).toHaveBeenCalledTimes(2);
+});
+
+it("pages escaped environment output without inline duplication or rejecting a codec-sized record", async () => {
+  const { reader } = await topology(true, 19n);
+  const client = new Pwf3DesktopNavigation(reader, "owner");
+  const run = { runId: "run", actionId: "dev", actionName: "Dev", command: "dev", startedAt: 1,
+    status: "exited", output: '"'.repeat(140 * 1024) };
+  config.mockReturnValue({ codexEnvironmentRuntime: { executionTarget: "local", actionRuns: [run] } });
+  const initial = await client.selected(selectedRequest);
+  expect(initial.thread?.codexEnvironmentRuntime?.actionRuns?.[0].output).toBeUndefined();
+  expect(initial.collections).toContainEqual(expect.objectContaining({ name: "environmentActionRuns", count: 1 }));
+  const page = await client.selected({ ...selectedRequest, collection: { name: "environmentActionRuns" } });
+  expect(page.collectionPage?.values.environmentActionRuns).toEqual([run]);
+});
+
+it("reads stack layers once with the admitted owner signal", async () => {
+  const { reader } = await topology(true, 19n);
+  const layer = { stackKey: "stack", position: 1,
+    layer: { branch: "feature", parent: "main", health: "in_sync", role: "layer" } };
+  stackLayers.mockResolvedValueOnce({ revision: "stack-rev", count: 1, page: () => [layer] });
+  const result = await new Pwf3DesktopNavigation(reader, "owner").selected({
+    ...selectedRequest, collection: { name: "stackLayers" },
+  });
+  expect(stackLayers).toHaveBeenCalledExactlyOnceWith(ref, expect.any(AbortSignal));
+  expect(result.collectionPage?.values.stackLayers).toEqual([layer]);
+});
+
+function queueRows(count: number, displayText = "later") {
+  return Array.from({ length: count }, (_, position) => ({
+    queueEntryId: String(position), createdAt: 42, origin: "manual" as const, position, displayText,
+  }));
+}
+
+it("delivers an admitted queue page through routed IPC and the complete FIFO viewer", async () => {
+  const { desktop, target } = await desktopWindow(true);
+  const { readCompleteNavigationQueue } = await import("../../renderer/src/lib/navigation-queue-projection");
+  const entries = queueRows(100, '"'.repeat(2000) + "界".repeat(40)).map(row => ({ ...row, holdReason: "x".repeat(370) }));
+  queue.mockClear().mockReturnValue(entries);
+  const frames = vi.spyOn(Session.prototype, "send");
+  const stringify = vi.spyOn(JSON, "stringify");
+  const result = await readCompleteNavigationQueue({
+    owner: { ...selectedRequest.ref, target }, isCancelled: () => false,
+    read: async request => structuredClone(await desktop.getNavigationQueueProjection(request, "fifo")),
+  });
+  const passes = stringify.mock.calls.filter(([value]) => value?.entries?.[0]?.queueEntryId === "0");
+  stringify.mockRestore();
+  expect(passes).toHaveLength(0);
+  const replies = frames.mock.calls.map(([frame]) => frame).filter(frame => frame.lane === 2 && frame.frameType === 2);
+  expect(replies).toHaveLength(2);
+  const bytes = replies[0].payload.subarray(2);
+  expect(bytes.length).toBeGreaterThan(240 * 1024);
+  expect(Buffer.from(replies[1].payload.subarray(2)).equals(bytes)).toBe(true);
+  expect(Buffer.byteLength(JSON.stringify(result))).toBeGreaterThan(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+  expect(result).toMatchObject({ codecBytes: bytes.length, entries });
+  expect(queue).toHaveBeenCalledOnce();
+});
+
+it("requires queue detail at the receiving hop before accessing owner rows", async () => {
+  const { read, owner } = await topology(true);
+  queue.mockClear();
+  owner.hop.grants = ["thread_navigation"];
+  await expect(read(summary)).resolves.toMatchObject({ ok: false, error: { code: E.ERR_SCOPE_DENIED } });
+  expect(queue).not.toHaveBeenCalled();
+});
+
+it("shares matching native queue reads across independent requests without pooling revisions", async () => {
+  const { read } = await topology(false);
+  queue.mockClear().mockReturnValue(queueRows(201));
+  const publish = vi.spyOn(LiveCollections.prototype, "publish");
+  const query = { ...summary, page_limit: 100 };
+  const pages = await Promise.all([read(query), read(query), read({ ...query, known_rev: Buffer.alloc(32) })]);
+  expect(pages.every(p => p.ok && p.value.kind === "Page")).toBe(true);
+  expect(queue).toHaveBeenCalledTimes(2);
+  expect(publish).not.toHaveBeenCalled();
+});
+
+it("visits each row once for eight independent routed queue sweeps", async () => {
+  const { reader } = await topology(true);
+  const clients = Array.from({ length: 8 }, () => new Pwf3DesktopNavigation(reader, "owner"));
+  const entries = queueRows(205);
+  let visits = 0;
+  queue.mockClear().mockImplementation(function* () {
+    for (const entry of entries) {
+      visits++;
+      yield entry;
+    }
+  });
+  index.mockClear();
+  const codec = await import("@pwragent/federation/pwf3/cbor");
+  const encode = vi.spyOn(codec, "encodePageRow");
+  const publish = vi.spyOn(LiveCollections.prototype, "publish");
+  await Promise.all(clients.map(async client => {
+    const first = await client.queue(selectedRequest);
+    const next = await client.queue({ ...selectedRequest, cursor: first.nextCursor });
+    const last = await client.queue({ ...selectedRequest, cursor: next.nextCursor });
+    expect([...first.entries, ...next.entries, ...last.entries]).toEqual(entries);
+  }));
+  expect(queue).toHaveBeenCalledOnce();
+  expect(encode).toHaveBeenCalledTimes(entries.length);
+  expect(visits).toBe(entries.length);
+  expect(index).toHaveBeenCalledTimes(3);
+  expect(publish).not.toHaveBeenCalled();
+});
+
+it("pages a queue exceeding the frame limit without losing an entry or restarting", async () => {
+  const { desktop, target } = await desktopWindow(false);
+  const { readCompleteNavigationQueue } = await import("../../renderer/src/lib/navigation-queue-projection");
+  const entries = queueRows(100, "界".repeat(1024));
+  queue.mockClear().mockReturnValue(entries);
+  const frames = vi.spyOn(Session.prototype, "send");
+  const sizes: number[] = [];
+  const result = await readCompleteNavigationQueue({
+    owner: { ...selectedRequest.ref, target }, isCancelled: () => false,
+    read: async request => {
+      const page = structuredClone(await desktop.getNavigationQueueProjection(request, "paged"));
+      sizes.push(page.codecBytes!);
+      return page;
+    },
+  });
+  const replies = frames.mock.calls.map(([frame]) => frame).filter(frame => frame.lane === 2 && frame.frameType === 2);
+  expect(sizes).toHaveLength(2);
+  expect(sizes).toEqual(replies.map(frame => frame.payload.length - 2));
+  expect(sizes[0]).toBeGreaterThan(248 * 1024);
+  expect(sizes[0]).toBeLessThan(256 * 1024);
+  expect(result.entries).toEqual(entries);
+  expect(queue).toHaveBeenCalledOnce();
+});
+
+it("fences native FIFO reads on grant withdrawal during the inventory await", async () => {
+  const { reader, owner } = await topology(true);
+  const current = await index();
+  const started = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<typeof current>();
+  index.mockImplementationOnce(() => { started.resolve(); return pending.promise; });
+  queue.mockClear();
+  const read = new Pwf3DesktopNavigation(reader, "owner").queue(selectedRequest);
+  await started.promise;
+  owner.hop.grants = ["thread_navigation"];
+  pending.resolve(current);
+  await expect(read).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(queue).not.toHaveBeenCalled();
+});
+
+it("does not renew a stale FIFO when an earlier description finishes after a queue change", async () => {
+  const snapshot = { directories: [], threads: [
+    { id: "same", source: "codex", title: "same", titleSource: "explicit", linkedDirectories: [], inbox: { inInbox: true } },
+  ] } as NavigationQueryIndex;
+  const delayed = Promise.withResolvers<NavigationQueryIndex>();
+  const load = vi.fn(async () => snapshot).mockReturnValueOnce(delayed.promise);
+  let generation = Symbol();
+  const rows = vi.fn(() => queueRows(3));
+  const owner = new LiveCollections({
+    index: load, peers: () => [], todos: async () => [], dependencies: async () => [],
+    queue: rows, queueGeneration: () => generation,
+  });
+  const read = async (cursor?: Uint8Array) => {
+    const bytes = encodeCbor(requestMap({ ...summary, page_limit: 1, cursor }));
+    const result = await readCollectionIpc(owner, getDesktopNavigationQueryPool(), bytes);
+    return result.ok ? decodeCollectionResponse(result.value) : result;
+  };
+  const description = owner.describe({ thread: ref, viewOnly: true }, new AbortController().signal);
+  expect(load).toHaveBeenCalledOnce();
+  const page = await read();
+  if (!page.ok || page.value.kind !== "Page" || !page.value.next_cursor) throw new Error("Missing cursor");
+  generation = Symbol();
+  rows.mockReturnValue([]);
+  delayed.resolve(snapshot);
+  expect((await description).header.manifest.get(Id.THREAD_QUEUE)?.count).toBe(0);
+  expect(await read(page.value.next_cursor)).toMatchObject({ ok: false, error: { code: E.ERR_CURSOR_EXPIRED } });
+  expect(rows).toHaveBeenCalledTimes(2);
+});
+
+it("pools local queue byte IPC and expires an earlier session's cursor on the same FIFO", async () => {
+  const snapshot = { directories: [], threads: [
+    { id: "same", source: "codex", title: "same", titleSource: "explicit", linkedDirectories: [], inbox: { inInbox: true } },
+  ] } as NavigationQueryIndex;
+  const load = vi.fn(() => queueRows(3));
+  const session = () => new LiveCollections({
+    index: async () => snapshot, peers: () => [], todos: async () => [], dependencies: async () => [], queue: load,
+  });
+  const read = async (owner: LiveCollections, cursor?: Uint8Array) => {
+    const bytes = encodeCbor(requestMap({ ...summary, page_limit: 1, cursor }));
+    const result = await readCollectionIpc(owner, getDesktopNavigationQueryPool(), bytes);
+    return result.ok ? decodeCollectionResponse(result.value) : result;
+  };
+  const first = session();
+  const next = session();
+  const [page, same] = await Promise.all([read(first), read(first), read(next)]);
+  expect(page).toEqual(same);
+  if (!page.ok || page.value.kind !== "Page" || !page.value.next_cursor) throw new Error("Missing cursor");
+  expect(await read(first, page.value.next_cursor)).toMatchObject({ ok: true });
+  expect(await read(next, page.value.next_cursor)).toMatchObject({ ok: false, error: { code: E.ERR_CURSOR_EXPIRED } });
+  expect(load).toHaveBeenCalledTimes(2);
 });
 
 async function phoneIngress(gateway: Endpoint, verifiedConnectIngress: boolean, existing?: Endpoint) {

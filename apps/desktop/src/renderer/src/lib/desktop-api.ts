@@ -1,3 +1,5 @@
+import type { PersonaDirectory, PersonaMutation } from "@pwragent/shared/persona-directory";
+import type { SetupProposal, SetupProposalDecision } from "@pwragent/shared/setup-proposal";
 import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
 import type { SavePlanToWorkspaceRequest, SavePlanToWorkspaceResponse } from "../../../shared/plan-workspace-save";
 import type {
@@ -1308,6 +1310,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openFederationWindow?: (
     request: OpenFederationWindowRequest,
   ) => Promise<OpenFederationWindowResponse>;
+  openAllMachinesWindow?: () => Promise<{ opened: boolean; windowId: number }>;
   readFederationActivity?: (request?: ReadFederationActivityRequest) => Promise<ReadFederationActivityResponse>;
   setFederationTrafficCapture?: (enabled: boolean) => Promise<ReadFederationActivityResponse>;
   resetFederationActivity?: () => Promise<ReadFederationActivityResponse>;
@@ -1799,6 +1802,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   /** Opens or raises Resources; `focus` selects one resource there. */
   openResourceCheckoutsWindow?: (focus?: ResourceCheckoutsWindowFocus) => Promise<void>;
   openResourceCheckoutThread?: (thread: ResourceThreadRef) => Promise<void>;
+  openAutomationsWindow?: (destination?: import("../../../shared/automations-window").AutomationsDestination) => Promise<void>;
+  openAutomationsLink?: (link: import("../../../shared/automations-window").AutomationsLink) => Promise<void>;
+  onAutomationsDestination?: (callback: (destination: import("../../../shared/automations-window").AutomationsDestination) => void) => () => void;
   openFactoryWindow?: () => Promise<void>;
   /**
    * Factory window: open a Settings section in the main window. `{ tracker,
@@ -2286,6 +2292,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   startCodexProtocolCapture?: () => Promise<CodexProtocolCaptureStatus>;
   stopCodexProtocolCapture?: () => Promise<
     CodexProtocolCaptureResult | undefined
+  >;
+  /** Live Telemetry export state; `flushNow` is Send now. */
+  readTelemetryExportStatus?: (
+    request?: import("@pwragent/shared/otlp-export").TelemetryExportStatusRequest,
+  ) => Promise<
+    import("@pwragent/shared/contracts/federation-tools").ConfigureFederationObservabilityResult | undefined
   >;
   onHeapSnapshotCaptured?: (
     callback: (result: CaptureHeapSnapshotResult) => void,
@@ -2863,6 +2875,13 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
    * Saved prompts for the composer's `/` picker: the operator's own, from
    * `~/.pwragent/prompts/`, and the project's `.agents/prompts/`.
    */
+  readWorkerGrants?: (ref: import("@pwragent/shared/assigned-agents").TaskThread) => Promise<string[]>;
+  readPersonaDirectory?: () => Promise<PersonaDirectory>;
+  mutatePersona?: (input: PersonaMutation) => Promise<PersonaDirectory>;
+  listSetupProposals?: () => Promise<SetupProposal[]>;
+  decideSetupProposal?: (input: SetupProposalDecision) => Promise<SetupProposal>;
+  onPersonaDirectoryChanged?: (listener: () => void) => () => void;
+  onSetupProposalsChanged?: (listener: () => void) => () => void;
   listSavedPrompts?: (
     request: SavedPromptsListRequest,
   ) => Promise<SavedPromptsListResult>;

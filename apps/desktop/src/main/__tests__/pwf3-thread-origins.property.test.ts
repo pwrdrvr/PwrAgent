@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import fc from "fast-check";
 import { expect, it, onTestFinished } from "vitest";
-import { guardMutation, stampOrigin } from "@pwragent/federation/pwf3-navigation/origin";
+import { guardMutation, stampOrigin, threadAuthority } from "../federation/pwf3-thread-authority";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import {
   FEDERATION_CAPABILITIES,
@@ -18,8 +18,19 @@ import { ProductionPolicy, trustedPeerPin } from "../federation/pwf3-production-
 import { ThreadOrigins } from "../federation/pwf3-thread-origins";
 import { Pwf3NavigationBridge } from "../federation/pwf3-navigation-bridge";
 import { LiveCollections } from "../app-server/pwf3-live-collections";
+import { LaunchpadCreationOperations } from "../app-server/launchpad-creation-operations";
 import { NavigationQueryPool } from "../app-server/navigation-query-pool";
 import { createCollectionService } from "../app-server/pwf3-collection-service";
+
+function completion(admission: ReturnType<ThreadOrigins["authorize"]>) {
+  if (typeof admission !== "function") throw new Error("Expected a creation completion");
+  return admission;
+}
+
+function launchpadHooks(admission: ReturnType<ThreadOrigins["authorize"]>) {
+  if (typeof admission !== "object") throw new Error("Expected launchpad hooks");
+  return admission;
+}
 
 function keypair(id: string) {
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
@@ -49,6 +60,46 @@ function fakeSession(peer: string | undefined, receiveScopes: bigint, peerReceiv
     scopes: isClient ? peerReceiveScopes : receiveScopes,
   } as unknown as Session;
 }
+
+it("keeps an enrolled device fenced to its existing key-bound origin across routes", () => {
+  const actor = "device-C";
+  for (const hop of [actor, "gateway"]) {
+    const authority = threadAuthority(hop, Pwf3GrantScope.SCOPE_THREAD_OPERATE, {
+      actor, fullThreadAccess: true, delegatedCaller: "phone:" + actor,
+      inheritedOrigin: hop === actor ? undefined : actor,
+    });
+    expect(authority.creationOrigin).toBe(actor);
+    expect(authority.allows(() => [actor])).toBe(true);
+    expect(authority.allows(() => [undefined])).toBe(false);
+    expect(authority.allows(() => ["gateway"])).toBe(false);
+  }
+});
+
+it("separates delegated principals, inherited origins and direct administration across grant combinations", () => {
+  for (const hop of ["actor", "relay"]) {
+    for (const fullThreadAccess of [false, true]) {
+      for (const operate of [false, true]) {
+        for (const admin of [false, true]) {
+          const grants = (operate ? Pwf3GrantScope.SCOPE_THREAD_OPERATE : 0n)
+            | (admin ? Pwf3GrantScope.SCOPE_PEER_ADMIN : 0n);
+          const unfenced = (admin && hop === "actor") || (operate && fullThreadAccess);
+          const base = { actor: "actor", fullThreadAccess };
+          const direct = threadAuthority(hop, grants, base);
+          expect(direct.creationOrigin).toBe(unfenced ? undefined : "actor");
+          const inherited = threadAuthority(hop, grants, { ...base, inheritedOrigin: "prior" });
+          expect(inherited.creationOrigin).toBe("prior");
+          expect(inherited.allows(() => ["prior"])).toBe(unfenced);
+          const delegated = threadAuthority(hop, grants, { ...base, delegatedCaller: "one", inheritedOrigin: "actor" });
+          const other = threadAuthority(hop, grants, { ...base, delegatedCaller: "two" });
+          expect(delegated.allows(() => [delegated.creationOrigin])).toBe(true);
+          for (const origin of [undefined, "actor", "relay", other.creationOrigin]) {
+            expect(delegated.allows(() => [origin])).toBe(false);
+          }
+        }
+      }
+    }
+  }
+});
 
 it("matches the origin-fencing oracle across scopes, authority, direction, and spoofed params", () => {
   const scopeBits = [
@@ -265,7 +316,7 @@ it("allows role: full PWF3 peers on local and cross-full-peer threads without gr
     envelope(peerA.id, "backend.startThread", { backend: "codex" }),
     "turn_control",
   )!;
-  complete({ backend: "codex", threadId: "created_by_a" });
+  completion(complete)({ backend: "codex", threadId: "created_by_a" });
   expect(host.app.origins.get("codex", "created_by_a")).toBeUndefined();
   expect(() => host.app.origins.authorize(
     peerB.bridge,
@@ -288,6 +339,16 @@ it("allows role: full PWF3 peers on local and cross-full-peer threads without gr
   }
 });
 
+it("pins launchpad origin at admission across a role change before completion", async () => {
+  const host = await createAppHost();
+  const peer = await host.connectPeer("desktop", { role: "full", capabilities: [...FEDERATION_CAPABILITIES] });
+  const request = envelope(peer.id, "backend.materializeDirectoryLaunchpad", { backend: "codex" });
+  const complete = host.app.origins.authorize(peer.bridge, request, "turn_control")!;
+  host.roles.set(peer.id, "contained");
+  launchpadHooks(complete).onThreadMaterialized({ backend: "codex", threadId: "child" });
+  expect(host.app.origins.get("codex", "child")).toBeUndefined();
+});
+
 it("keeps contained, SAS-only guest, downgraded, and relayed restricted peers strictly origin-fenced", async () => {
   const host = await createAppHost();
   const fullPeer = await host.connectPeer("desktop_full", { role: "full", capabilities: [...FEDERATION_CAPABILITIES] });
@@ -304,7 +365,7 @@ it("keeps contained, SAS-only guest, downgraded, and relayed restricted peers st
     envelope(guest.id, "backend.startThread", { backend: "codex" }),
     "turn_control",
   )!;
-  complete({ backend: "codex", threadId: "guest_thread" });
+  completion(complete)({ backend: "codex", threadId: "guest_thread" });
   expect(host.app.origins.get("codex", "guest_thread")).toBe("sas_guest");
   expect(new ThreadOrigins(join(host.root, "origins")).get("codex", "guest_thread")).toBe("sas_guest");
 
@@ -398,7 +459,7 @@ it("regression: fences nested durable requests, forkThread, grouping, opaque que
     envelope(guest.id, "backend.startThread", { backend: "codex" }),
     "turn_control",
   )!;
-  complete({ backend: "codex", threadId: "guest_owned" });
+  completion(complete)({ backend: "codex", threadId: "guest_owned" });
 
   // A pre-fix thread on disk owned by the relay hop ("desktop_full").
   const relayOwnedComplete = host.app.origins.authorize(
@@ -414,7 +475,7 @@ it("regression: fences nested durable requests, forkThread, grouping, opaque que
     envelope(fullPeer.id, "backend.startThread", { backend: "codex" }),
     "turn_control",
   )!;
-  relayOwnedComplete({ backend: "codex", threadId: "relay_owned" });
+  completion(relayOwnedComplete)({ backend: "codex", threadId: "relay_owned" });
   expect(host.app.origins.get("codex", "relay_owned")).toBe("desktop_full");
 
   // 1. Nested durable turn/steer requests MUST be origin-fenced for guest/contained and allowed for full peers.
@@ -547,7 +608,6 @@ it("regression: fences nested durable requests, forkThread, grouping, opaque que
   // 10. parentThreadId on startThread, forkThread, and materializeDirectoryLaunchpad MUST be origin-fenced.
   for (const [method, params] of [
     ["backend.startThread", { backend: "codex", parentThreadId: "local_thread" }],
-    ["backend.materializeDirectoryLaunchpad", { backend: "codex", directoryKey: "d", parentThreadId: "local_thread" }],
     ["backend.forkThread", { backend: "codex", sourceThreadId: "guest_owned", parentThreadId: "local_thread" }],
     ["backend.forkThread", { backend: "codex", sourceThreadId: "", parentThreadId: "guest_owned" }],
   ] as const) {
@@ -562,11 +622,14 @@ it("regression: fences nested durable requests, forkThread, grouping, opaque que
     envelope(guest.id, "backend.startThread", { backend: "codex", parentThreadId: "guest_owned" }),
     "turn_control",
   )).not.toThrow();
-  expect(() => host.app.origins.authorize(
+  const hooks = launchpadHooks(host.app.origins.authorize(
     guest.bridge,
-    envelope(guest.id, "backend.materializeDirectoryLaunchpad", { backend: "codex", directoryKey: "d", parentThreadId: "guest_owned" }),
+    envelope(guest.id, "backend.materializeDirectoryLaunchpad", { directoryKey: "d" }),
     "turn_control",
-  )).not.toThrow();
+  ));
+  expect(() => hooks.authorizeParent("codex", "guest_owned")).not.toThrow();
+  expect(() => hooks.authorizeParent("codex", "local_thread"))
+    .toThrowError(expect.objectContaining({ code: E.ERR_LINK_ORIGIN_FENCED }));
   expect(() => host.app.origins.authorize(
     guest.bridge,
     envelope(guest.id, "backend.forkThread", { backend: "codex", sourceThreadId: "guest_owned", parentThreadId: "guest_owned" }),
@@ -649,7 +712,7 @@ it("MBT: stateful model of ThreadOrigins across creates, forks, mutations, role 
           if (op.kind === "create") {
             if (modelOrigins.has(op.threadId)) continue;
             const complete = origins.authorize(bridge, envelope(op.actor, "backend.startThread", { backend: "codex" }), "turn_control")!;
-            complete({ backend: "codex", threadId: op.threadId });
+            completion(complete)({ backend: "codex", threadId: op.threadId });
             const expectedOwner = isUnfenced(op.actor) ? undefined : op.actor;
             modelOrigins.set(op.threadId, expectedOwner);
             expect(origins.get("codex", op.threadId)).toBe(expectedOwner);
@@ -662,7 +725,7 @@ it("MBT: stateful model of ThreadOrigins across creates, forks, mutations, role 
             } else {
               const complete = origins.authorize(bridge, envelope(op.actor, "backend.forkThread", { backend: "codex", sourceThreadId: op.sourceId }), "turn_control")!;
               if (!modelOrigins.has(op.newId)) {
-                complete({ backend: "codex", threadId: op.newId });
+                completion(complete)({ backend: "codex", threadId: op.newId });
                 const expectedOwner = isUnfenced(op.actor) ? undefined : op.actor;
                 modelOrigins.set(op.newId, expectedOwner);
                 expect(origins.get("codex", op.newId)).toBe(expectedOwner);
@@ -723,21 +786,31 @@ it("DST: preserves origin invariants under fc.scheduler interleavings of launchp
           dynamicSession, pool, new LiveCollections(), () => 1, undefined, () => peerFull,
         );
 
-        // Two overlapping retried launchpad materializations plus an interleaved role downgrade / grant narrowing.
-        const req = envelope("peer_dst", "backend.materializeDirectoryLaunchpad", { backend: "codex" });
-        const finish1 = origins.authorize(bridge, req, "turn_control")!;
-        const finish2 = origins.authorize(bridge, req, "turn_control")!;
-
-        const tasks = [
-          s.schedule(Promise.resolve("finish1")).then(() => finish1({ backend: "codex", threadId: "shared_child" })),
-          s.schedule(Promise.resolve("finish2")).then(() => finish2({ backend: "codex", threadId: "shared_child" })),
-          s.schedule(Promise.resolve("downgrade")).then(() => {
-            peerFull = false;
-            scopes = Pwf3GrantScope.SCOPE_NAV_READ;
-          }),
-        ];
+        // The first delivery registers before the reply. Schedule the provider
+        // result, retry admission and grant change independently.
+        const operations = new LaunchpadCreationOperations();
+        const request = { operationId: "repeat", directoryKey: "repo" };
+        const child = { backend: "codex", threadId: "shared_child", executionMode: "default", workMode: "local" } as const;
+        let creations = 0;
+        const deliver = () => {
+          const req = envelope("peer_dst", "backend.materializeDirectoryLaunchpad", request);
+          const hooks = launchpadHooks(origins.authorize(bridge, req, "turn_control"));
+          return operations.run(request, req.sourceInstanceId, async () => {
+            creations++;
+            await s.schedule(Promise.resolve(), "materialize");
+            hooks.onThreadMaterialized(child);
+            return child;
+          });
+        };
+        const first = deliver();
+        const retry = s.schedule(Promise.resolve(), "retry").then(deliver);
+        const downgrade = s.schedule(Promise.resolve(), "downgrade").then(() => {
+          peerFull = false;
+          scopes = Pwf3GrantScope.SCOPE_NAV_READ;
+        });
         await s.waitAll();
-        await Promise.all(tasks);
+        expect(await Promise.all([first, retry, downgrade])).toEqual([child, child, undefined]);
+        expect(creations).toBe(1);
 
         // After drain, peer is downgraded: it must NEVER mutate an unowned local thread.
         expect(() => origins.authorize(bridge, envelope("peer_dst", "backend.startTurn", { backend: "codex", threadId: "local_only" }), "turn_control"))
@@ -746,7 +819,7 @@ it("DST: preserves origin invariants under fc.scheduler interleavings of launchp
         // Persisted state on disk must recover cleanly without partial/corrupt files and agree with in-memory state.
         const recovered = new ThreadOrigins(dir);
         expect(recovered.get("codex", "shared_child")).toBe(origins.get("codex", "shared_child"));
-        expect([undefined, "peer_dst"]).toContain(recovered.get("codex", "shared_child"));
+        expect(recovered.get("codex", "shared_child")).toBeUndefined();
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -791,7 +864,7 @@ it("Scaling audit: evaluates peer authority O(1) times per batch mutation across
 
   // Create 400 guest-owned threads so the fenced batch also exercises all N targets.
   for (let i = 0; i < 400; i++) {
-    origins.authorize(fencedBridge, envelope("guest", "backend.startThread", { backend: "codex" }), "turn_control")!({
+    completion(origins.authorize(fencedBridge, envelope("guest", "backend.startThread", { backend: "codex" }), "turn_control"))({
       backend: "codex", threadId: `g-${i}`,
     });
   }
