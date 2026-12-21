@@ -74,6 +74,8 @@ export type Pwf3OtlpStatus = {
   lastErrorKind?: FederationOtlpErrorKind;
   /** HTTP status of the last rejected export. */
   lastErrorStatus?: number;
+  /** Failed attempts since the last delivered export; 0 when healthy. */
+  consecutiveFailures?: number;
 };
 
 class OtlpHttpError extends Error {
@@ -579,6 +581,7 @@ export class Pwf3OtlpExporter {
       intervalMs: this.intervalMs,
       exportedBatches: this.exportedBatches,
       failedBatches: this.failedBatches,
+      consecutiveFailures: this.consecutiveFailures,
       ...(this.lastExportAt !== undefined ? { lastExportAt: this.lastExportAt } : {}),
       ...(this.lastErrorAt !== undefined ? { lastErrorAt: this.lastErrorAt } : {}),
       ...(this.lastError ? { lastErrorKind: this.lastError.kind } : {}),
@@ -945,6 +948,8 @@ export class Pwf3OtlpExporter {
         this.lag = 0;
         await this.postJson(`${this.endpoint}/v1/metrics`, metricsPayload, stopSignal);
         if (this.stopped || stopSignal.aborted) {
+          // A restart keeps this exporter: its logs wait for the next flush.
+          this.requeueLogs(logsToSend);
           return false;
         }
         pendingPeak = 0;
@@ -983,16 +988,18 @@ export class Pwf3OtlpExporter {
       this.lastExportAt = this.now();
       return true;
     } catch (error) {
+      // Logs a stop aborted were not delivered either, and the exporter
+      // survives a Federation restart, so they go back on the queue.
+      if (!logsDelivered && logsToSend.length > 0) {
+        this.requeueLogs(logsToSend);
+      }
+      // Heartbeats continue while the POST is in flight. Retain both peaks
+      // until metrics succeed, independently of later log or trace failures.
+      this.lag = Math.max(this.lag, pendingPeak);
       if (this.stopped || stopSignal.aborted) {
         return false;
       }
       this.lastError = classifyExportError(error);
-      // Heartbeats continue while the POST is in flight. Retain both peaks
-      // until metrics succeed, independently of later log or trace failures.
-      this.lag = Math.max(this.lag, pendingPeak);
-      if (!logsDelivered && logsToSend.length > 0) {
-        this.requeueLogs(logsToSend);
-      }
       this.consecutiveFailures += 1;
       this.failedBatches += 1;
       this.lastErrorAt = this.now();

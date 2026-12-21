@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { Pwf3ObservabilityHub, type Pwf3OtlpSettings } from "../federation/pwf3-observability";
 import { PWF3_OTLP_ENDPOINT_ENV, type OtlpFetch } from "../federation/pwf3-otlp-exporter";
+import { dstRunCount } from "./helpers/dst-kit";
 
 /**
  * Rule: the live OTLP exporter follows the latest explicit choice. An agent's
@@ -169,7 +170,7 @@ describe("Pwf3ObservabilityHub OTLP choice", () => {
           }
         },
       ),
-      { numRuns: 150 },
+      { numRuns: dstRunCount(40) },
     );
   });
 

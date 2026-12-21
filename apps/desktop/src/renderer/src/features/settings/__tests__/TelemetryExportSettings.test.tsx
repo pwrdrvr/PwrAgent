@@ -75,9 +75,9 @@ describe("describeTelemetryExportStatus", () => {
     ["off", off, "Not exporting.", "Off"],
     ["sent", exporting("settings"), "Sent 4 s ago · 3 batches", "On"],
     ["waiting", exporting("settings", { lastExportAt: undefined, exportedBatches: 0 }), "Waiting for the first export.", "On"],
-    ["unreachable", exporting("settings", { lastExportAt: undefined, lastErrorAt: NOW, lastErrorKind: "unreachable", failedBatches: 6 }),
+    ["unreachable", exporting("settings", { lastExportAt: undefined, lastErrorAt: NOW, lastErrorKind: "unreachable", failedBatches: 6, consecutiveFailures: 6 }),
       "No collector answered at http://127.0.0.1:4318. 6 batches failed. Retrying.", "Not reachable"],
-    ["rejected", exporting("settings", { lastErrorAt: NOW, lastErrorKind: "rejected", lastErrorStatus: 404, failedBatches: 1 }),
+    ["rejected", exporting("settings", { lastErrorAt: NOW, lastErrorKind: "rejected", lastErrorStatus: 404, failedBatches: 1, consecutiveFailures: 1 }),
       "The collector at http://127.0.0.1:4318 rejected the export (HTTP 404). 1 batch failed. Retrying.", "Not reachable"],
     ["agent", exporting("runtime"), "Sent 4 s ago · 3 batches", "Agent"],
     ["env", exporting("env"), "Sent 4 s ago · 3 batches", "env"],
@@ -87,6 +87,20 @@ describe("describeTelemetryExportStatus", () => {
 
   it("treats a recovered collector as delivering again", () => {
     const recovered = exporting("settings", { lastErrorAt: NOW - 60_000, lastExportAt: NOW - 1_000, failedBatches: 2 });
+    expect(describeTelemetryExportStatus(recovered, NOW)).toMatchObject({ failing: false, chip: "On" });
+  });
+
+  // Counterexample: the wall clock ran back a minute after an outage, so the
+  // export that recovered is stamped before the last error. Comparing
+  // timestamps kept the card on "Not reachable" while batches were landing.
+  it("trusts the exporter's failure count over timestamps after the clock ran back", () => {
+    const recovered = exporting("settings", {
+      lastErrorAt: NOW - 1_000,
+      lastExportAt: NOW - 61_000,
+      lastErrorKind: "unreachable",
+      failedBatches: 2,
+      consecutiveFailures: 0,
+    });
     expect(describeTelemetryExportStatus(recovered, NOW)).toMatchObject({ failing: false, chip: "On" });
   });
 });

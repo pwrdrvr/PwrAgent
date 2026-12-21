@@ -69,8 +69,9 @@ export function describeTelemetryExportStatus(
   const agent = status?.otlpSource === "runtime";
   const sent = exporter.exportedBatches ?? 0;
   const failed = exporter.failedBatches ?? 0;
-  const failing = exporter.lastErrorAt !== undefined
-    && exporter.lastErrorAt >= (exporter.lastExportAt ?? 0);
+  // The exporter's own count, not wall-clock timestamps: a clock that ran
+  // backwards would otherwise leave a recovered collector showing as failing.
+  const failing = (exporter.consecutiveFailures ?? 0) > 0;
   if (failing) {
     const where = exporter.endpoint ?? "the collector";
     const reason = exporter.lastErrorKind === "rejected"

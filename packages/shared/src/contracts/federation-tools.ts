@@ -534,6 +534,8 @@ export type GetFederationTelemetryResult = {
     lastErrorKind?: FederationOtlpErrorKind;
     /** HTTP status when `lastErrorKind` is `rejected`. */
     lastErrorStatus?: number;
+    /** Failed attempts since the last delivered export; 0 when healthy. */
+    consecutiveFailures?: number;
   };
   peers: FederationTelemetryPeerSummary[];
   peersTruncated: boolean;

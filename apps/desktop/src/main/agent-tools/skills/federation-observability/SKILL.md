@@ -26,8 +26,9 @@ Call `get_federation_telemetry` first to diagnose traffic right away:
 - `otlpExporter`: whether OTLP export is currently active (`source`: `"runtime"`
   for an agent's session choice, `"env"`, `"settings"` for the operator's saved
   Settings choice, or `"disabled"`), its `endpoint`, `intervalMs`, batch counts,
-  and after a failed export `lastErrorKind` (`"rejected"` with
-  `lastErrorStatus`, `"timeout"`, or `"unreachable"`).
+  `consecutiveFailures` (0 while the collector accepts exports), and after a
+  failed export `lastErrorKind` (`"rejected"` with `lastErrorStatus`,
+  `"timeout"`, or `"unreachable"`).
 
 Pass `peerId` to focus on one peer, `topTalkersLimit` (1-50) to bound rows, or
 `includeCounters: false` for compact polling snapshots. If the operator wants a
