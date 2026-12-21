@@ -52,6 +52,14 @@ export async function buildOwnerFixture(
           autoCandidates: [],
         });`, loader: "js", resolveDir: settings };
     });
+    builder.onResolve({ filter: /^\.\.\/app-build-identity$/ }, args => {
+      if (args.namespace !== "file" || args.importer !== path.join(main, "headless/owner-host-services.ts")) return;
+      return { path: "app-build-identity", namespace: "owned-build-identity" };
+    });
+    builder.onLoad({ filter: /^app-build-identity$/, namespace: "owned-build-identity" }, () => ({
+      contents: 'export const readAppBuildIdentity = async () => ({ kind: "packaged" });',
+      loader: "js",
+    }));
     if (transport === "in-process") builder.onResolve({ filter: /(?:^|\/)stdio-transport$/ }, () => ({ path: "codex", namespace: "owned-provider" }));
     builder.onLoad({ filter: /.*/, namespace: "owned-provider" }, () => ({ contents: `
       import { appendFileSync, readFileSync } from "node:fs"; import path from "node:path";
