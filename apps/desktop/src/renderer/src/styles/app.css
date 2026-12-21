@@ -80079,18 +80079,6 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   line-height: 1.4;
 }
 
-.all-machines-offline-footer {
-  margin: 10px 8px 12px;
-  padding: 8px 10px;
-  border: 1px dashed var(--border-subtle);
-  border-radius: 6px;
-  font-size: 11px;
-  color: var(--text-muted);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
 .all-machines-stale-banner {
   padding: 8px 12px;
   margin: 8px 12px 0;

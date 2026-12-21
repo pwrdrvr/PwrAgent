@@ -226,34 +226,6 @@ export function AllMachinesSelector(props: {
 }
 
 /**
- * Dashed subtle footer at the bottom of the All Machines sidebar list when one
- * or more paired peers are offline.
- */
-export function AllMachinesOfflineFooter(props: {
-  offlineMachines: readonly AllMachinesPeerDescriptor[];
-}) {
-  if (!props.offlineMachines.length) return null;
-  return (
-    <div className="all-machines-offline-footer" data-testid="all-machines-offline-footer">
-      {props.offlineMachines.map((machine) => {
-        const name = machine.shortLabel ?? machine.label;
-        const countPart = machine.lastKnownThreadCount !== undefined
-          ? ` · ${machine.lastKnownThreadCount} ${machine.lastKnownThreadCount === 1 ? "thread" : "threads"} not shown`
-          : "";
-        const seenPart = machine.lastSeenAt
-          ? ` · last seen ${formatCompactDuration(Date.now() - machine.lastSeenAt)} ago`
-          : "";
-        return (
-          <div key={machine.instanceId} className="all-machines-offline-footer__line">
-            {name} is offline{countPart}{seenPart}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-/**
  * `role="status"` banner shown in the thread view when the open thread's owning
  * peer is connected but has not answered within the navigation timeout.
  */

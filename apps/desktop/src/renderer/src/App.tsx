@@ -215,7 +215,6 @@ import {
   readRendererFederationTarget,
 } from "./lib/federation-window";
 import {
-  AllMachinesOfflineFooter,
   AllMachinesSelector,
   AllMachinesViewContext,
   type AllMachinesViewContextValue,
@@ -667,7 +666,6 @@ function buildAllMachinesSidebarExtras(
     return {
       allMachines: false,
       allMachinesHeader: undefined,
-      allMachinesOfflineFooter: undefined,
       allMachinesOwnerCounts: undefined,
       allMachinesAttentionReactionFacets: undefined,
       allMachinesLensReactionFacets: undefined,
@@ -696,9 +694,6 @@ function buildAllMachinesSidebarExtras(
         onChange={allMachinesNav.setMachineFilter}
       />
     ),
-    allMachinesOfflineFooter: allMachinesNav.offlineMachines.length > 0 ? (
-      <AllMachinesOfflineFooter offlineMachines={allMachinesNav.offlineMachines} />
-    ) : undefined,
     allMachinesOwnerCounts: allMachinesNav.ownerCounts,
     allMachinesAttentionReactionFacets: allMachinesNav.attentionReactionFacets,
     allMachinesLensReactionFacets: allMachinesNav.lensReactionFacets,

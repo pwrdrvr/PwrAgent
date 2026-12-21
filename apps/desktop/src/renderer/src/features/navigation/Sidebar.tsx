@@ -632,7 +632,6 @@ type SidebarProps = {
   /** Consolidated All Machines window mode & data slots. */
   allMachines?: boolean;
   allMachinesHeader?: ReactNode;
-  allMachinesOfflineFooter?: ReactNode;
   allMachinesOwnerCounts?: NavigationCounts;
   allMachinesAttentionReactionFacets?: readonly NavigationReactionFacet[];
   allMachinesLensReactionFacets?: readonly NavigationReactionFacet[];
@@ -5554,7 +5553,6 @@ function SidebarContent(props: SidebarProps) {
                 onRevealHiddenThread={revealDockedThread}
               />
             )}
-            {props.allMachinesOfflineFooter}
           </div>
         </section>
         {federationLabel ? null : props.footerStatus}
