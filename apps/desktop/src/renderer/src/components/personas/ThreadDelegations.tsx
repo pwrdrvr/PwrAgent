@@ -10,6 +10,7 @@ import { PersonaWarning, projectIndex } from "./PersonaLabels";
 import {
   createDispatchRequestId,
   firstLine,
+  formatDeliveryFailureReason,
   isTaskActive,
   taskStatusLabel,
   useTaskStatusAnnouncement,
@@ -501,10 +502,28 @@ export function ThreadDelegations({
             )}
             {task.deliveryState === "failed" && <PersonaWarning>
               <div>Couldn’t post the result here.</div>
-              {task.deliveryError && <div className="persona-muted">{task.deliveryError}</div>}
+              {formatDeliveryFailureReason(task.deliveryError) && (
+                <div className="persona-muted">{formatDeliveryFailureReason(task.deliveryError)}</div>
+              )}
+              {task.child && onOpenWorker && <div className="persona-row">
+                <button
+                  type="button"
+                  className="button button--secondary"
+                  aria-label={`Open ${task.roleName ?? "role"} worker`}
+                  onClick={() => onOpenWorker(task.child!)}
+                >Open worker</button>
+              </div>}
             </PersonaWarning>}
             {task.deliveryState === "uncertain" && <PersonaWarning>
-              Couldn’t confirm the result posted here. Check above, or open the worker.
+              <div>Couldn’t confirm the result posted here. Check above, or open the worker.</div>
+              {task.child && onOpenWorker && <div className="persona-row">
+                <button
+                  type="button"
+                  className="button button--secondary"
+                  aria-label={`Open ${task.roleName ?? "role"} worker`}
+                  onClick={() => onOpenWorker(task.child!)}
+                >Open worker</button>
+              </div>}
             </PersonaWarning>}
           </>}
           {isOpen && <div className="persona-task-details">

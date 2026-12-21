@@ -559,34 +559,44 @@ it("preserves Done status and displays honest pending, failed, and uncertain del
     dispatchPersona: vi.fn(),
   });
 
+  const onOpenWorker = vi.fn();
   render(
     <div>
       <ThreadDelegations
         origin={{ backend: "codex", threadId: "origin-alpha" }}
-        onOpenWorker={vi.fn()}
+        onOpenWorker={onOpenWorker}
         onJumpToResult={vi.fn()}
       />
       <AgentsPanel onOpenThread={vi.fn()} />
     </div>,
   );
 
-  // ThreadDelegations: all 3 keep "Done", NONE show "Result in conversation", exact per-state copy!
+  // ThreadDelegations: all 3 keep "Done", NONE show "Result in conversation", exact per-state copy,
+  // and failed + uncertain rows surface an inline "Open worker" button without requiring expansion.
   const delegations = await screen.findByRole("region", { name: "Delegations" });
   expect(within(delegations).queryByRole("button", { name: "Result in conversation" })).toBeNull();
   expect(within(delegations).getAllByText("Done")).toHaveLength(3);
   expect(within(delegations).getByText("Result will post here after the current turn.")).toBeInTheDocument();
   expect(within(delegations).getByText("Couldn’t post the result here.")).toBeInTheDocument();
-  expect(within(delegations).getByText("This project discards wake-ups while paused.")).toBeInTheDocument();
+  expect(within(delegations).getByText("The project was paused, so the result wasn’t posted.")).toBeInTheDocument();
   expect(within(delegations).getByText("Couldn’t confirm the result posted here. Check above, or open the worker.")).toBeInTheDocument();
+  const inlineOpenWorkerButtons = within(delegations).getAllByRole("button", { name: "Open Chief of Staff worker" });
+  expect(inlineOpenWorkerButtons).toHaveLength(2);
+  fireEvent.click(inlineOpenWorkerButtons[0]!);
+  expect(onOpenWorker).toHaveBeenCalledWith({ backend: "codex", threadId: "worker-chief-1", turnId: "turn-f" });
 
-  // Agents -> Chief of Staff -> Tasks: exact Agents copy + Return to conversation kept in every state!
+  // Agents -> Chief of Staff -> Tasks: collapsed meta shows delivery status, expanded shows full Agents copy!
   const agents = screen.getByRole("region", { name: "Agents" });
   fireEvent.click(within(agents).getByText("Chief of Staff"));
+  expect(within(agents).getByText("Posting…")).toBeInTheDocument();
+  expect(within(agents).getByText("Not posted")).toBeInTheDocument();
+  expect(within(agents).getByText("Unconfirmed")).toBeInTheDocument();
   fireEvent.click(within(agents).getByRole("button", { name: /Pending delivery task/ }));
   fireEvent.click(within(agents).getByRole("button", { name: /Failed delivery task/ }));
   fireEvent.click(within(agents).getByRole("button", { name: /Uncertain delivery task/ }));
   expect(within(agents).getByText("Waiting to post the result to Release planning.")).toBeInTheDocument();
   expect(within(agents).getByText("Couldn’t post the result to Release planning.")).toBeInTheDocument();
+  expect(within(agents).getByText("The project was paused, so the result wasn’t posted.")).toBeInTheDocument();
   expect(within(agents).getByText("Couldn’t confirm the result reached Release planning. Check that conversation or the worker thread.")).toBeInTheDocument();
   expect(within(agents).getAllByRole("button", { name: "Return to conversation" })).toHaveLength(3);
 });

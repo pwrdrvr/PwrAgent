@@ -242,6 +242,10 @@
   line-height: 1.4;
 }
 
+.persona-warning-row .persona-row {
+  margin-top: 6px;
+}
+
 .persona-actions input {
   background: var(--bg-panel-elevated);
   border: 1px solid var(--border-subtle);
@@ -525,6 +529,10 @@
   gap: 4px 10px;
   color: var(--text-secondary);
   font-size: 12px;
+}
+
+.persona-meta-warning {
+  color: var(--status-warning);
 }
 
 .persona-task-details {

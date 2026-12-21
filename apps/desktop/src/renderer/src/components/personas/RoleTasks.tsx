@@ -54,6 +54,18 @@ export function firstLine(text: string): string {
   return line || text.trim();
 }
 
+export function formatDeliveryFailureReason(error?: string): string | undefined {
+  const trimmed = error?.trim();
+  if (!trimmed) return undefined;
+  if (/discards wake-ups while paused/i.test(trimmed)) {
+    return "The project was paused, so the result wasn’t posted.";
+  }
+  if (/no matching pending delivery/i.test(trimmed)) {
+    return "The pending delivery was already closed or cancelled.";
+  }
+  return trimmed;
+}
+
 export function createDispatchRequestId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
@@ -339,6 +351,8 @@ export function RoleTasksList({
             : "From Agents";
           const timeLabel = formatTaskTime(task.finishedAt ?? task.startedAt);
           const subtasks = task.children ?? [];
+          const isTerminalOrigin = Boolean(task.parent && (task.status === "completed" || task.status === "failed"));
+          const failedReason = formatDeliveryFailureReason(task.deliveryError);
           return <div key={task.id} className="persona-task-row" data-status={task.status}>
             <div className="persona-task-row__head">
               <button
@@ -359,12 +373,21 @@ export function RoleTasksList({
               {task.projectKey && <ProjectLabel projects={projects} projectKey={task.projectKey} />}
               <span>{originLabel}</span>
               {subtasks.length > 0 && <span>{subtasks.length} {subtasks.length === 1 ? "sub-task" : "sub-tasks"}</span>}
+              {isTerminalOrigin && (task.deliveryState === "pending" || task.deliveryState === "submitting") && (
+                <span>Posting…</span>
+              )}
+              {isTerminalOrigin && task.deliveryState === "uncertain" && (
+                <span className="persona-meta-warning">Unconfirmed</span>
+              )}
+              {isTerminalOrigin && task.deliveryState === "failed" && (
+                <span className="persona-meta-warning">Not posted</span>
+              )}
               {timeLabel && <span>{timeLabel}</span>}
             </div>
             {isOpen && <div className="persona-task-details">
               {task.resultExcerpt && <div className="persona-task-excerpt">{task.resultExcerpt}</div>}
               {task.error && <PersonaWarning>{task.error}</PersonaWarning>}
-              {task.parent && (task.status === "completed" || task.status === "failed") && <>
+              {isTerminalOrigin && <>
                 {(task.deliveryState === "pending" || task.deliveryState === "submitting") && (
                   <div className="persona-muted">
                     Waiting to post the result to {task.startedByLabel?.trim() || "the conversation"}.
@@ -372,7 +395,7 @@ export function RoleTasksList({
                 )}
                 {task.deliveryState === "failed" && <PersonaWarning>
                   <div>Couldn’t post the result to {task.startedByLabel?.trim() || "the conversation"}.</div>
-                  {task.deliveryError && <div className="persona-muted">{task.deliveryError}</div>}
+                  {failedReason && <div className="persona-muted">{failedReason}</div>}
                 </PersonaWarning>}
                 {task.deliveryState === "uncertain" && <PersonaWarning>
                   Couldn’t confirm the result reached {task.startedByLabel?.trim() || "the conversation"}. Check that conversation or the worker thread.

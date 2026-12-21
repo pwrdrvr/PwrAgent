@@ -882,7 +882,9 @@ for (const theme of themes) {
       await app.advance({ stepId: "turn-completed-worker" });
       await expect(delegations.getByText("Result will post here after the current turn.")).toBeVisible();
       await expect(delegations.getByText("Couldn’t post the result here.")).toBeVisible();
+      await expect(delegations.getByText("The project was paused, so the result wasn’t posted.")).toBeVisible();
       await expect(delegations.getByText("Couldn’t confirm the result posted here. Check above, or open the worker.")).toBeVisible();
+      await expect(delegations.getByRole("button", { name: "Open Chief of Staff worker" })).toHaveCount(2);
       await expect(delegations.getByRole("button", { name: "Result in conversation" })).toHaveCount(0);
       await snap(app.window, "delegations-delivery-states");
 
@@ -898,14 +900,27 @@ for (const theme of themes) {
         .click();
       const panel = automations.getByRole("region", { name: "Agents", exact: true });
 
-      // 1. Project role with rendered view selected ("As sent" / "Template" toggle).
+      // 1. Project role with rendered view selected ("As sent" / "Template" toggle) + collapsed Tasks meta indicators.
       await panel.getByRole("button", { name: /Chief of Staff/ }).click();
+      await expect(panel.getByText("Posting…")).toBeVisible();
+      await expect(panel.getByText("Unconfirmed")).toBeVisible();
+      await expect(panel.getByText("Not posted")).toBeVisible();
       const chiefInst = panel.getByRole("button", { name: /Instructions chief-rendered-instructions/ });
       await chiefInst.click();
       await expect(panel.getByRole("button", { name: "As sent" })).toHaveAttribute("aria-pressed", "true");
       await expect(panel.getByText("Sent to the worker before each task.")).toBeVisible();
       await expect(panel.getByText(/Triage unfinished work for project-alpha/)).toBeVisible();
       await snap(automations, "instructions-rendered-project");
+
+      // Expand all 3 Tasks rows to verify and capture the expanded delivery lines in Agents -> Tasks.
+      await panel.getByRole("button", { name: /Summarize PR checklist/ }).click();
+      await panel.getByRole("button", { name: /Verify release blockers after crash/ }).click();
+      await panel.getByRole("button", { name: /Post weekly summary while paused/ }).click();
+      await expect(panel.getByText("Waiting to post the result to Release planning.")).toBeVisible();
+      await expect(panel.getByText("Couldn’t post the result to Release planning.")).toBeVisible();
+      await expect(panel.getByText("The project was paused, so the result wasn’t posted.")).toBeVisible();
+      await expect(panel.getByText(/Couldn’t confirm the result reached Release planning\./)).toBeVisible();
+      await snap(automations, "role-tasks-delivery-states");
 
       // Toggle to Template and confirm focus stays on toggle button and raw token shows.
       const templateBtn = panel.getByRole("button", { name: "Template", exact: true });
