@@ -2,7 +2,7 @@ import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { pack, unpackPacket } from "../packages/federation/src/pwf3-transport/connect-channel";
 import { expect, it, vi } from "vitest";
 import { PWF3_MAGIC, WireErrorCode } from "../packages/shared/src/contracts/pwf3";
-import { inventory, openViewer, transcriptItems, tuple } from "../packages/federation/relay/viewer";
+import { createThreadDispatch, inventory, openViewer, transcriptItems, tuple } from "../packages/federation/relay/viewer";
 import { ConnectBridge } from "../packages/federation/src/pwf3-transport/connect-bridge";
 import { ConnectReads } from "../apps/desktop/src/main/federation/connect-reads";
 import { phoneOptions } from "../packages/federation/src/pwf3-transport/connect-host";
@@ -302,6 +302,29 @@ it("allows the owner deadline response to arrive before the phone disconnects", 
     error.writeUInt32BE(1, 8);
     send(error);
     expect(await result).toMatchObject({ code: WireErrorCode.ERR_DEADLINE_EXCEEDED });
+    expect(closed).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+    viewer.close();
+  }
+});
+
+it("gives command.dispatch a 30s deadline and cancels the RPC without closing the session on timeout", async () => {
+  const { send, opening, take, closed } = await handshake(undefined, 5);
+  send(message(1, 11, 2, 15));
+  const viewer = await opening;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const req = await createThreadDispatch(randomUUID(), randomUUID(), Date.now(), "codex", "scratch");
+    const result = viewer.read("command.dispatch", req).catch(error => error);
+    await take();
+    // Must stay open well past the 10s read deadline while a slow mutation runs.
+    vi.advanceTimersByTime(25000);
+    expect(closed).not.toHaveBeenCalled();
+    // At 35s (30s deadline + 5s wire grace), rejects with retryable ERR_DEADLINE_EXCEEDED without closing socket.
+    vi.advanceTimersByTime(10050);
+    const err = await result;
+    expect(err).toMatchObject({ code: WireErrorCode.ERR_DEADLINE_EXCEEDED, retryable: true });
     expect(closed).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();

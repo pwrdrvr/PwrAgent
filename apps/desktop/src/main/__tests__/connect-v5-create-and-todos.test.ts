@@ -4,15 +4,20 @@ import { describe, expect, it, vi } from "vitest";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import type { AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
-import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import {
+  threadTodoStartAccessChanged,
+  type ThreadTodo,
+} from "@pwragent/shared/contracts/thread-todos";
 import {
   createThreadDispatch, openViewer, projectTargets, ReadError, threadTodos,
   todoActionDispatch, todoCheckDispatch, todoDeployDispatch, todoResolveDispatch, tuple,
 } from "../../../../../packages/federation/relay/viewer";
 import { phoneOptions } from "@pwragent/federation/pwf3-transport/connect-host";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
-import { ConnectReads, type ConnectBackendChoice, type ConnectTodoPort } from "../federation/connect-reads";
-import { ThreadTodoError } from "../thread-todos/thread-todo-service";
+import { ConnectReads, opaqueConnectProjectKey, type ConnectBackendChoice, type ConnectTodoPort } from "../federation/connect-reads";
+import { ThreadTodoError, ThreadTodoService } from "../thread-todos/thread-todo-service";
+import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
+import { Pwf3ProfileId } from "@pwragent/shared/contracts/pwf3";
 
 function makeIdentity(id: string) {
   const pair = generateKeyPairSync("ed25519");
@@ -243,9 +248,17 @@ describe("Connect v5 thread creation and to-do cards", () => {
       expect(rows[0]!.get(1)).toBe("scratch");
       expect(rows[0]!.get(2)).toBe("Scratch");
       expect(rows[0]!.get(3)).toBe("scratch");
-      expect(rows[1]!.get(1)).toBe("directory:/Users/dev/PwrAgnt");
+      const expectedOpaque = opaqueConnectProjectKey("directory:/Users/dev/PwrAgnt");
+      expect(rows[1]!.get(1)).toBe(expectedOpaque);
       expect(rows[1]!.get(2)).toBe("PwrAgnt");
       expect(rows[1]!.get(3)).toBe("project");
+      // No field in any row may leak raw filesystem paths.
+      for (const row of rows) {
+        for (const val of row.values()) {
+          expect(String(val)).not.toContain("/Users/");
+          expect(String(val)).not.toContain("directory:");
+        }
+      }
       // Unconfigured and raw workspace scratch directories are excluded.
       expect(rows.some(r => String(r.get(2)).includes("Hidden"))).toBe(false);
       expect(rows.some(r => String(r.get(2)).includes("2026-12-20"))).toBe(false);
@@ -263,7 +276,13 @@ describe("Connect v5 thread creation and to-do cards", () => {
     const pair = await connectPair({ reads });
     try {
       const reqId = randomUUID();
-      const first = await createThreadDispatch(pair.hostId, reqId, Date.now(), "codex", "directory:/Users/dev/PwrAgnt", "gpt-5.4", "Audit");
+      const opaqueKey = opaqueConnectProjectKey("directory:/Users/dev/PwrAgnt");
+      // Raw filesystem dir.key is rejected; only the opaque Connect key is accepted.
+      const rawKeyReq = await createThreadDispatch(pair.hostId, randomUUID(), Date.now(), "codex", "directory:/Users/dev/PwrAgnt");
+      await expect(pair.viewer.read("command.dispatch", rawKeyReq))
+        .rejects.toMatchObject({ code: WireErrorCode.ERR_SCOPE_DENIED });
+
+      const first = await createThreadDispatch(pair.hostId, reqId, Date.now(), "codex", opaqueKey, "gpt-5.4", "Audit");
       const receipt1 = await pair.viewer.read("command.dispatch", first);
       const receipt2 = await pair.viewer.read("command.dispatch", first);
       expect(createdCalls).toHaveBeenCalledTimes(1);
@@ -373,6 +392,8 @@ describe("Connect v5 thread creation and to-do cards", () => {
           repository: "pwrdrvr/PwrAgent",
           runId: 999,
           ref: "main",
+          attempt: 1,
+          headSha: "a".repeat(40),
           environments: ["production"],
           environmentIds: [1],
         }],
@@ -605,5 +626,164 @@ describe("Connect v5 thread creation and to-do cards", () => {
     } finally {
       conn.close();
     }
+  });
+
+  it("preserves canonical inherit/nativeAccessMode, omits hash on truncated start prompts, and filters non-approvable CI gates", async () => {
+    const inheritedAction: Extract<NonNullable<ThreadTodo["action"]>, { type: "start_thread" }> = {
+      type: "start_thread",
+      prompt: "Run inherited task",
+      nativeAccessMode: { backend: "codex", id: "plan" },
+    };
+    const longPrompt = "A".repeat(1200);
+    const todos: ThreadTodo[] = [
+      {
+        id: "todo-inherit",
+        backend: "codex",
+        threadId: "thread-1",
+        status: "open",
+        kind: "handoff",
+        title: "Inherited start card",
+        createdAt: 1000,
+        updatedAt: 3000,
+        action: inheritedAction,
+      },
+      {
+        id: "todo-truncated",
+        backend: "codex",
+        threadId: "thread-1",
+        status: "open",
+        kind: "handoff",
+        title: "Long prompt card",
+        createdAt: 1000,
+        updatedAt: 2900,
+        action: { type: "start_thread", prompt: longPrompt, executionMode: "full-access" },
+      },
+      {
+        id: "todo-ci-edge",
+        backend: "codex",
+        threadId: "thread-1",
+        status: "open",
+        kind: "reminder",
+        title: "GitHub-only / malformed CI gates",
+        createdAt: 1000,
+        updatedAt: 2800,
+        ciApprovals: [
+          // Empty environments would previously fail connectTodoCiApproval schema validation.
+          { url: "https://github.com/org/repo/actions/runs/1", repository: "org/repo", runId: 1, environments: [] },
+          // Missing attempt/headSha is GitHub-only (not in-app approvable).
+          { url: "https://github.com/org/repo/actions/runs/2", repository: "org/repo", runId: 2, environments: ["prod"], environmentIds: [1] },
+          // URL > 512 bytes would exceed todo.deploy's id field limit.
+          { url: "https://github.com/org/repo/actions/runs/" + "9".repeat(520), repository: "org/repo", runId: 3, attempt: 1, headSha: "a".repeat(40), environments: ["prod"], environmentIds: [2] },
+        ],
+      },
+    ];
+    const runAction = vi.fn(async ({ start }: { start?: { executionMode: "inherit" | "default" | "auto" | "full-access"; nativeAccessMode?: string } }) => {
+      // Simulate real ThreadTodoService threadTodoStartAccessChanged check.
+      if (threadTodoStartAccessChanged(inheritedAction, start?.executionMode, start?.nativeAccessMode)) {
+        throw new ThreadTodoError("conflict", "The proposal changed.");
+      }
+      return { updatedAt: 4000, result: "Started" };
+    });
+    const { reads } = makeFixture({ todos, runAction });
+    const pair = await connectPair({ reads });
+    try {
+      const page = await threadTodos(pair.viewer);
+      const rows = page.get(6) as Map<number, unknown>[];
+      const byId = new Map(rows.map(r => [String(r.get(1)), r]));
+
+      // Finding #1: canonical executionMode ("inherit") and nativeAccessMode ("codex plan") round-trip cleanly.
+      const inheritAction = byId.get("todo-inherit")!.get(12) as Map<number, unknown>;
+      expect(inheritAction.get(9)).toBe("inherit");
+      expect(inheritAction.get(10)).toBe("codex plan");
+      const startReq = await todoActionDispatch(
+        pair.hostId,
+        { id: "thread-1", backend: "codex" },
+        randomUUID(),
+        Date.now(),
+        "todo-inherit",
+        3000,
+        "start_thread",
+        tuple("default", "daybreakBlue", new Uint8Array(inheritAction.get(6) as Uint8Array), "inherit", "codex plan"),
+      );
+      await pair.viewer.read("command.dispatch", startReq);
+      expect(runAction).toHaveBeenCalledTimes(1);
+
+      // Finding #2: truncated prompt omits promptHash on the wire.
+      const truncAction = byId.get("todo-truncated")!.get(12) as Map<number, unknown>;
+      expect(truncAction.get(6)).toBeUndefined();
+
+      // Finding #5: empty-env / GitHub-only / >512 URL gates do not crash read or project approve_ci action.
+      const ciRow = byId.get("todo-ci-edge")!;
+      expect(ciRow.get(12)).toBeUndefined();
+      expect(String(ciRow.get(7))).toContain("Review on GitHub:");
+    } finally {
+      pair.close();
+    }
+  });
+
+  it("notifies secondary ThreadTodoService listeners without clobbering primary onChanged", () => {
+    const primary = vi.fn();
+    const secondary = vi.fn();
+    const store = {
+      dismissOpenForThread: vi.fn(() => 1),
+    };
+    const svc = new ThreadTodoService({ store: store as never, now: () => 1234 });
+    svc.setOnChanged(primary);
+    const stop = svc.addOnChangedListener(secondary);
+    svc.dismissOpenForThread({ backend: "codex", threadId: "t1" });
+    expect(primary).toHaveBeenCalledTimes(1);
+    expect(secondary).toHaveBeenCalledTimes(1);
+    stop();
+    svc.dismissOpenForThread({ backend: "codex", threadId: "t1" });
+    expect(primary).toHaveBeenCalledTimes(2);
+    expect(secondary).toHaveBeenCalledTimes(1);
+  });
+
+  it("ConnectBridge grants scope 15 on CONNECT v4 peers/phones and caps CONNECT v3 peers at scope 7", async () => {
+    const { unpackPacket } = await import("@pwragent/federation/pwf3-transport/connect-channel");
+    const bridge = new ConnectBridge();
+    const sent = new Map<string, ReturnType<typeof unpackPacket>[]>();
+    const handlers = new Map<string, (frame: { payload: Uint8Array }) => void>();
+    const fakeSession = (label: string, connectVersion: number, scopes: bigint) => {
+      const packets: ReturnType<typeof unpackPacket>[] = [];
+      sent.set(label, packets);
+      const ac = new AbortController();
+      return {
+        peer: label,
+        signal: ac.signal,
+        receiveScopes: scopes,
+        peerReceiveScopes: scopes,
+        profiles: new Map([[Pwf3ProfileId.CONNECT, connectVersion], [Pwf3ProfileId.NAVIGATION, 5]]),
+        bindConnect: vi.fn((onFrame: (frame: { payload: Uint8Array }) => void) => { handlers.set(label, onFrame); }),
+        send: vi.fn((frame: { payload: Uint8Array }) => { packets.push(unpackPacket(frame.payload)); }),
+        sendStream: vi.fn(async (frame: { payload: Uint8Array }) => { packets.push(unpackPacket(frame.payload)); }),
+        close: vi.fn(),
+      } as unknown as Session;
+    };
+    const hostId = randomUUID();
+    const key = "A".repeat(43);
+    bridge.activate({
+      owner: {} as never,
+      forward: () => true,
+      offer: () => ({ id: hostId, key, label: "Studio", grant: 15 }),
+    }, new AbortController().signal);
+    const v4Peer = fakeSession("peer-v4", 4, 15n);
+    const v3Peer = fakeSession("peer-v3", 3, 15n);
+    bridge.peer(v4Peer, () => 15);
+    bridge.peer(v3Peer, () => 15);
+    const v4Offer = sent.get("peer-v4")!.at(-1);
+    const v3Offer = sent.get("peer-v3")!.at(-1);
+    expect(v4Offer).toMatchObject({ kind: 1, offers: [expect.objectContaining({ id: hostId, grant: 15 })] });
+    expect(v3Offer).toMatchObject({ kind: 1, offers: [expect.objectContaining({ id: hostId, grant: 7 })] });
+
+    // Also verify gateway forwarding from a CONNECT v4 peer offer to a CONNECT v4 phone preserves grant 15.
+    const { pack } = await import("@pwragent/federation/pwf3-transport/connect-channel");
+    const remoteHostId = randomUUID();
+    const remoteKey = "B".repeat(43);
+    const v4Phone = fakeSession("phone-v4", 4, 15n);
+    bridge.phone(v4Phone);
+    handlers.get("peer-v4")!({ payload: pack({ kind: 1, offers: [{ id: remoteHostId, key: remoteKey, label: "Remote", grant: 15 }] }) });
+    const phoneOffer = sent.get("phone-v4")!.at(-1);
+    expect(phoneOffer).toMatchObject({ kind: 1, offers: [expect.objectContaining({ id: remoteHostId, grant: 15 })] });
   });
 });

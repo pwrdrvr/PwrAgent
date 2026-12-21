@@ -483,7 +483,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       if (disposed || byPeer.get(peer) !== session || !host.full(peer) || host.routing?.revoked(peer)) return 0;
       const grants = host.capabilities(peer, upstream);
       if (!grants?.includes("gateway_relay") || !grants.includes("thread_navigation") || !grants.includes("thread_detail")) return 0;
-      return grants.includes("turn_control") ? 7 : 3;
+      return grants.includes("turn_control") ? 15 : 3;
     };
     const current = () => !session.signal.aborted && byPeer.get(peer) === session && !host.routing?.revoked(peer)
       && !!host.capabilities(peer, upstream)?.includes("thread_navigation");

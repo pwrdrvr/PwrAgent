@@ -77,7 +77,7 @@ export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"],
   const profiles = new Map([[1, options.local ? 5 : 3], [2, 1]]);
   if (options.local) profiles.set(3, 1);
   const verifiedConnectIngress = verifiedAccess && !!options.local;
-  if (options.connected) profiles.set(13, verifiedConnectIngress && options.dashboard ? 3 : 1);
+  if (options.connected) profiles.set(13, verifiedConnectIngress && options.dashboard ? 4 : 1);
   return {
     identity: options.identity, role: Pwf3PeerRole.owner, features: 0x120n, profiles, scopes: options.local ? 15n : 3n,
     supportsNative: method => method === "collection.read" || method === "thread.history"

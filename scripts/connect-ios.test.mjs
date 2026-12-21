@@ -129,7 +129,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       if (exact) return new Map(response).set(6, response.get(6).filter(row => row.get(1) === args.get(2).get(3).get(1)));
       return response;
     } };
-    configureViewer?.(active);
+    configureViewer?.(active, { disconnected: offline });
     return active;
   });
   const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
@@ -3004,4 +3004,96 @@ it("coalesces a trailing to-do refresh when a dismiss completes while an older r
   await tick();
   expect(todoReads).toBeGreaterThanOrEqual(3);
   expect(main.querySelectorAll(".todo-card")).toHaveLength(0);
+});
+
+it("rebinds Attention to-do cards to the new live Viewer after reconnect and preserves New thread selections across target refresh", async () => {
+  const viewerDispatches = [];
+  let connectionCount = 0;
+  let disconnectFirst;
+  let gateSecondTargets;
+  const targetsReply = () => tuple(3, new Uint8Array(32), tuple(1n, 1n), new Uint8Array(32), new Uint8Array(16), [
+    tuple("scratch", "Scratch", "scratch"),
+    tuple("proj:abc", "PwrAgnt", "project"),
+  ], undefined, undefined, undefined, tuple([
+    tuple("codex", "Codex", "gpt-5.4"),
+    tuple("claude", "Claude Code"),
+  ], "codex"));
+  let targetsCalls = 0;
+  const { main, tick } = await phone({
+    page: page => {
+      page.delete(7);
+      return page;
+    },
+    configureViewer: (viewer, { disconnected }) => {
+      const connIdx = ++connectionCount;
+      if (connIdx === 1) disconnectFirst = disconnected;
+      Object.defineProperty(viewer, "navigation", { value: 5 });
+      Object.defineProperty(viewer, "todos", { value: 1 });
+      Object.defineProperty(viewer, "scopes", { value: 15 });
+      const origRead = viewer.read;
+      viewer.read = vi.fn(async (method, params) => {
+        if (method === "collection.read" && params.get(1) === 2) {
+          targetsCalls++;
+          if (targetsCalls === 2) {
+            await new Promise(resolve => { gateSecondTargets = resolve; });
+          }
+          return targetsReply();
+        }
+        if (method === "collection.read" && params.get(1) === 11) {
+          return tuple(3, new Uint8Array(32), tuple(1n, 1n), new Uint8Array(32), new Uint8Array(16), [
+            tuple("todo-same", "codex", "t1", "Thread 1", "PwrAgnt", "Same rev card", undefined, "reminder",
+              5000n, undefined, undefined, undefined, undefined),
+          ]);
+        }
+        if (method === "command.dispatch") {
+          viewerDispatches.push({ connIdx, tag: params.get(1), project: params.get(7)?.get?.(2), backend: params.get(7)?.get?.(1) });
+          return tuple(params.get(3), "host", new Uint8Array(32), params.get(1), params.get(6), 1, 1000, 1001,
+            params.get(1) === "thread.create" ? tuple("t-new", params.get(7).get(1), "default") : tuple(new Uint8Array(16)));
+        }
+        return origRead(method, params);
+      });
+    },
+  });
+  await tick();
+  selectTab("Attention");
+  await tick();
+  expect(main.querySelectorAll(".todo-card")).toHaveLength(1);
+
+  // Finding #3: disconnect and reconnect with a fresh Viewer; same updatedAt (5000) must rebind card to connIdx 2.
+  disconnectFirst?.();
+  await tick(2500);
+  expect(connectionCount).toBeGreaterThanOrEqual(2);
+  await tick();
+  expect(main.querySelectorAll(".todo-card")).toHaveLength(1);
+  main.querySelector(".todo-dismiss").click();
+  await tick();
+  expect(viewerDispatches.some(d => d.tag === "todo.resolve" && d.connIdx === connectionCount)).toBe(true);
+
+  // Finding #7: prime owner.targets once, close, reopen (triggers slow background refresh), change selects,
+  // verify selections survive refresh AND submit works even while refresh is in-flight.
+  document.getElementById("new-thread").click();
+  await tick();
+  const sheet = document.getElementById("new-thread-sheet");
+  expect(sheet.open).toBe(true);
+  sheet.close();
+
+  document.getElementById("new-thread").click();
+  await tick();
+  await vi.waitFor(() => expect(gateSecondTargets).toBeTypeOf("function"));
+  const projSelect = sheet.querySelector('select[aria-label="Project"]');
+  const backendSelect = sheet.querySelector('select[aria-label="Provider"]');
+  const submit = sheet.querySelector("button.primary");
+  projSelect.value = "proj:abc";
+  projSelect.dispatchEvent(new window.Event("change"));
+  backendSelect.value = "claude";
+  backendSelect.dispatchEvent(new window.Event("change"));
+  gateSecondTargets();
+  await tick();
+  // User selections must survive the refresh resolution.
+  expect(projSelect.value).toBe("proj:abc");
+  expect(backendSelect.value).toBe("claude");
+  expect(submit.disabled).toBe(false);
+  submit.click();
+  await tick();
+  expect(viewerDispatches.some(d => d.tag === "thread.create" && d.project === "proj:abc" && d.backend === "claude")).toBe(true);
 });

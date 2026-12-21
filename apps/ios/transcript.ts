@@ -291,6 +291,17 @@ const DETAILS_OPEN_RE = /^ {0,3}<details(?:\s+(open)(?:=(?:"[^"]*"|'[^']*'|open)
 const DETAILS_CLOSE_RE = /^ {0,3}<\/details>\s*$/i;
 const HANDOFF_OPEN_RE = /^ {0,3}<handoff-summary\b([^>]*)>\s*$/i;
 const HANDOFF_CLOSE_RE = /^ {0,3}<\/handoff-summary>\s*$/i;
+const BACKTICK_FENCE_OPEN_RE = /^ {0,3}(`{3,})[ \t]*([A-Za-z0-9_+#.-]{0,32})[^`\r\n]*$/;
+const TILDE_FENCE_OPEN_RE = /^ {0,3}(~{3,})[ \t]*([A-Za-z0-9_+#.-]{0,32})[^\r\n]*$/;
+
+// Per CommonMark, a backtick fence info string cannot contain backticks, so
+// inline triple-backtick spans at line start (e.g. ```foo```) stay paragraphs.
+function matchFenceOpen(line: string): { char: string; length: number; lang: string } | undefined {
+  const match = BACKTICK_FENCE_OPEN_RE.exec(line) ?? TILDE_FENCE_OPEN_RE.exec(line);
+  if (!match) return undefined;
+  const marker = match[1]!;
+  return { char: marker[0]!, length: marker.length, lang: (match[2] ?? "").trim() };
+}
 
 // Single O(n) pass matching balanced `<details>` and `<handoff-summary>` lines
 // outside fenced code blocks so unmatched openers never degrade to O(n²).
@@ -314,10 +325,9 @@ function indexFoldBlocks(sourceLines: readonly string[]): {
       }
       continue;
     }
-    const fenceOpen = /^ {0,3}(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+#.-]{0,32})/.exec(line);
+    const fenceOpen = matchFenceOpen(line);
     if (fenceOpen) {
-      const marker = fenceOpen[1]!;
-      fence = { char: marker[0]!, length: marker.length };
+      fence = { char: fenceOpen.char, length: fenceOpen.length };
       continue;
     }
     if (handoffOpenAt >= 0) {
@@ -473,12 +483,11 @@ function markdown(text: string, openReview: OpenReview, budget: { remaining: num
         continue;
       }
 
-      const block = /^ {0,3}(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+#.-]{0,32})/.exec(line);
+      const block = matchFenceOpen(line);
       if (block) {
         clearLists();
         paragraph = undefined;
-        const marker = block[1]!;
-        fence = { char: marker[0]!, length: marker.length, lang: (block[2] ?? "").trim() };
+        fence = block;
         continue;
       }
 

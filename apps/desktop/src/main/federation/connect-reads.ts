@@ -9,6 +9,9 @@ import type { AppServerBackendKind, AppServerReadThreadRequest, AppServerThreadR
 import {
   forgeMergeMethods,
   settleMergeMethod,
+  threadTodoCiDeploymentReviewRequest,
+  threadTodoSeenExecutionMode,
+  threadTodoSeenNativeAccessMode,
   type ThreadTodo,
   type ThreadTodoMergeMethod,
 } from "@pwragent/shared/contracts/thread-todos";
@@ -146,9 +149,22 @@ function attachment(thread: NavigationThreadSummary, key: ReturnType<typeof reco
     && pr.repo === key.get(3) && pr.number === key.get(4));
 }
 
+export function opaqueConnectProjectKey(dirKey: string): string {
+  return "proj:" + createHash("sha256").update(dirKey, "utf8").digest("base64url").slice(0, 22);
+}
+
+function approvableCiEntries(todo: ThreadTodo) {
+  return (todo.ciApprovals ?? [])
+    .filter(entry =>
+      entry.environments.length > 0
+      && Buffer.byteLength(entry.url, "utf8") <= 512
+      && Boolean(threadTodoCiDeploymentReviewRequest(todo, entry)))
+    .slice(0, 8);
+}
+
 function connectTodoActionType(todo: ThreadTodo): string | undefined {
   if (todo.action) return todo.action.type;
-  if (todo.ciApprovals?.length) return "approve_ci";
+  if (approvableCiEntries(todo).length) return "approve_ci";
   return undefined;
 }
 
@@ -159,8 +175,8 @@ function mergeLabel(method: ThreadTodoMergeMethod) {
 function formatTodoAction(todo: ThreadTodo, todos: ConnectTodoPort) {
   const action = todo.action;
   if (!action) {
-    const approvals = todo.ciApprovals?.slice(0, 8);
-    if (!approvals?.length) return undefined;
+    const approvals = approvableCiEntries(todo);
+    if (!approvals.length) return undefined;
     const rows = approvals.map(entry => tuple(
       entry.url,
       boundedText(entry.repository, 160),
@@ -184,11 +200,16 @@ function formatTodoAction(todo: ThreadTodo, todos: ConnectTodoPort) {
     return tuple("merge_pull_request", mergeLabel(method), boundedText(action.pullRequest, 240), method);
   }
   if (action.type === "start_thread") {
-    const promptHash = createHash("sha256").update(action.prompt, "utf8").digest();
-    const executionMode = action.executionMode ?? todo.dispatchDefaults?.threadExecutionMode ?? "default";
-    const nativeMode = action.nativeAccessMode?.id;
+    const preview = boundedText(action.prompt, 1000);
+    // Only emit promptHash when the phone receives the entire prompt verbatim;
+    // truncated prompts must be reviewed and started on desktop.
+    const promptHash = preview === action.prompt
+      ? createHash("sha256").update(action.prompt, "utf8").digest()
+      : undefined;
+    const executionMode = threadTodoSeenExecutionMode(action);
+    const nativeMode = threadTodoSeenNativeAccessMode(action);
     return tuple("start_thread", "Start thread", undefined, undefined,
-      boundedText(action.prompt, 1000), promptHash,
+      preview, promptHash,
       action.backend ?? todo.dispatchDefaults?.thread.backend,
       action.title ? boundedText(action.title, 160) : undefined,
       executionMode, nativeMode);
@@ -211,6 +232,10 @@ function formatTodoAction(todo: ThreadTodo, todos: ConnectTodoPort) {
 function todoRow(todo: ThreadTodo, thread: NavigationThreadSummary, todos: ConnectTodoPort) {
   const projectLabel = todo.targetProject?.label ?? todo.sourceProject?.label;
   const action = formatTodoAction(todo, todos);
+  const githubOnlyNote = !action && todo.ciApprovals?.length
+    ? ["Review on GitHub:", ...todo.ciApprovals.slice(0, 2).map(e => e.url)].join(" ")
+    : undefined;
+  const detailText = [todo.detail, githubOnlyNote].filter(Boolean).join("\n") || undefined;
   const steps = todo.items?.length
     ? todo.items.slice(0, 32).map(step => tuple(step.id, boundedText(step.text, 300), step.checked, step.prerequisite || undefined))
     : undefined;
@@ -221,7 +246,7 @@ function todoRow(todo: ThreadTodo, thread: NavigationThreadSummary, todos: Conne
     thread.title ? boundedText(thread.title, 160) : undefined,
     projectLabel ? boundedText(projectLabel, 100) : undefined,
     boundedText(todo.title, 200),
-    todo.detail ? boundedText(todo.detail, 1000) : undefined,
+    detailText ? boundedText(detailText, 1000) : undefined,
     todo.kind,
     BigInt(todo.updatedAt),
     todo.error ? boundedText(todo.error, 400) : undefined,
@@ -492,7 +517,7 @@ export class ConnectReads {
         if (projectKeyRaw && projectKeyRaw !== "scratch") {
           const index = await this.inventory(opSignal);
           const dir = (index.directories ?? []).find(candidate =>
-            candidate.key === projectKeyRaw && candidate.kind !== "unlinked" && candidate.kind !== "workspace"
+            opaqueConnectProjectKey(candidate.key) === projectKeyRaw && candidate.kind !== "unlinked" && candidate.kind !== "workspace"
             && candidate.localAvailability !== "unconfigured" && Boolean(candidate.path));
           if (!dir?.path) {
             throw Object.assign(new Error("Selected project is unavailable on this computer."), { wireCode: E.ERR_SCOPE_DENIED });
@@ -578,7 +603,7 @@ export class ConnectReads {
             model: string(startRec.get(1)),
             promptHash,
             executionMode,
-            ...(startRec.has(5) ? { nativeAccessMode: string(startRec.get(5)) } : {}),
+            nativeAccessMode: startRec.has(5) ? string(startRec.get(5)) : "none",
           };
         }
         const res = await todos.runAction({ id: itemId, backend: backendRaw, threadId, revision, actionId, start });
@@ -658,8 +683,8 @@ export class ConnectReads {
             .filter(dir => dir.kind !== "unlinked" && dir.kind !== "workspace"
               && dir.localAvailability !== "unconfigured" && Boolean(dir.path))
             .map(dir => ({
-              key: dir.key,
-              label: formatDirectoryDisplayLabel(dir) || dir.label || dir.key,
+              key: opaqueConnectProjectKey(dir.key),
+              label: formatDirectoryDisplayLabel(dir) || dir.label || "Project",
               defaultBackend: undefined as string | undefined,
             }))
             .filter(dir => {

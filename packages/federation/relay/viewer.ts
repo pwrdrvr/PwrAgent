@@ -232,7 +232,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const nonce = crypto.getRandomValues(new Uint8Array(32));
   const offered = "sign" in identity ? 5 : 2;
   const offeredTodos = "sign" in identity ? 1 : 0;
-  const gateway = "sign" in identity && identity.onOffers ? identity.dashboard && !identity.pairingNonce ? 3 : 1 : 0;
+  const gateway = "sign" in identity && identity.onOffers ? identity.dashboard && !identity.pairingNonce ? 4 : 1 : 0;
   const profiles = (navigation: number, todosVer: number, routes: number) => {
     const entries: [number, number][] = [[1, navigation], [2, 1]];
     if (todosVer) entries.push([3, todosVer]);
@@ -665,7 +665,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     get todos() { return keys?.todos ?? 0; },
     get offers() { return offers; },
     get forwarding() { return !!keys?.routes; },
-    get dashboard() { return keys?.routes === 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
+    get dashboard() { return !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
     closeDashboard() {
       if (!dashboard) return;
       clearTimeout(dashboard.timeout);
@@ -674,7 +674,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       if (!stopped) send(3, 4, 0, tuple(subscription));
     },
     followDashboard(cursor: Fields, listener: DashboardListener) {
-      check(!stopped && keys?.routes === 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3 && !feed);
+      check(!stopped && !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3 && !feed);
       const request = tuple(++subscription, "dashboard", tuple("gateway", "summary"), cursor);
       validatePwf3Request("events.subscribe", request);
       feed = request;
@@ -764,12 +764,13 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           currentPage = appendText = undefined;
         }
         const id = ++stream;
-        const deadline = 10000;
-        const phoneRead = "sign" in pair && (method === "collection.read" || method === "thread.history");
-        // Session can abort a read silently at its deadline. Allow an error
+        const dispatch = method === "command.dispatch";
+        const deadline = dispatch && "sign" in pair ? 30000 : 10000;
+        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch);
+        // Session can abort a read or command silently at its deadline. Allow an error
         // to cross the wire, then cancel just this RPC and probe liveness
         // separately. Concurrent timeouts share one outstanding PING.
-        const timeout = phoneRead ? setTimeout(() => {
+        const timeout = phoneRpc ? setTimeout(() => {
           pending.get(id)?.(undefined, new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED, undefined, true));
           if (expired.size >= 32) expired.delete(expired.values().next().value!);
           expired.add(id);

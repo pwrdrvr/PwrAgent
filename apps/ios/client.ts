@@ -453,6 +453,7 @@ type Owner = {
   lastSeen?: number;
   pending?: Pending;
   viewer?: Viewer;
+  viewerGen?: number;
   load?: (cursor?: Cursor) => Promise<void>;
   reading?: () => boolean;
   busy?: boolean;
@@ -686,25 +687,30 @@ function openDashboard(returnTo?: ReviewReturn) {
       submitBtn,
     );
 
-    let loadingTargets = false;
     let targetLoadGen = 0;
     let creating = false;
     let cachedTargets: ConnectLaunchTargets | undefined;
     let createRequestId: string | undefined;
+    let userPickedProject = false;
+    let userPickedBackend = false;
 
     const resetRequestId = () => { createRequestId = undefined; };
-    projectSelect.onchange = resetRequestId;
-    backendSelect.onchange = resetRequestId;
+    projectSelect.onchange = () => { userPickedProject = true; resetRequestId(); };
+    backendSelect.onchange = () => { userPickedBackend = true; resetRequestId(); };
     promptInput.oninput = resetRequestId;
 
     const populateOptions = (targets: ConnectLaunchTargets) => {
+      const prevProject = projectSelect.value;
+      const prevBackend = backendSelect.value;
       cachedTargets = targets;
       projectSelect.replaceChildren();
       for (const target of targets.projects) {
         projectSelect.append(new window.Option(target.label, target.key));
       }
       if (!projectSelect.options.length) projectSelect.append(new window.Option("Scratch", "scratch"));
-      if (preferredProject) {
+      if (userPickedProject && prevProject && targets.projects.some(p => p.key === prevProject)) {
+        projectSelect.value = prevProject;
+      } else if (preferredProject) {
         const match = targets.projects.find(p => p.label === preferredProject);
         if (match) projectSelect.value = match.key;
       }
@@ -712,10 +718,12 @@ function openDashboard(returnTo?: ReviewReturn) {
       for (const b of targets.backends) {
         backendSelect.append(new window.Option(b.label, b.id));
       }
-      if (targets.defaultBackend && targets.backends.some(b => b.id === targets.defaultBackend)) {
+      if (userPickedBackend && prevBackend && targets.backends.some(b => b.id === prevBackend)) {
+        backendSelect.value = prevBackend;
+      } else if (targets.defaultBackend && targets.backends.some(b => b.id === targets.defaultBackend)) {
         backendSelect.value = targets.defaultBackend;
       }
-      submitBtn.disabled = creating || !backendSelect.options.length;
+      submitBtn.disabled = creating || !backendSelect.options.length || !backendSelect.value;
       if (!backendSelect.options.length) {
         errorNode.hidden = false;
         errorNode.textContent = "No agent providers are ready on " + displayName(selectedOwner.host) + ".";
@@ -726,12 +734,12 @@ function openDashboard(returnTo?: ReviewReturn) {
       const viewer = owner.viewer;
       if (!viewer) return;
       const gen = ++targetLoadGen;
-      loadingTargets = true;
-      submitBtn.disabled = true;
       errorNode.hidden = true;
       if (owner.targets) {
         populateOptions(owner.targets);
       } else {
+        cachedTargets = undefined;
+        submitBtn.disabled = true;
         projectSelect.replaceChildren(new window.Option("Loading projects…", ""));
         backendSelect.replaceChildren(new window.Option("Loading providers…", ""));
       }
@@ -748,8 +756,7 @@ function openDashboard(returnTo?: ReviewReturn) {
           ? error.detail : "Couldn’t load projects from " + displayName(owner.host) + ".";
       } finally {
         if (gen === targetLoadGen) {
-          loadingTargets = false;
-          submitBtn.disabled = creating || !backendSelect.options.length || !backendSelect.value;
+          submitBtn.disabled = creating || !cachedTargets || !backendSelect.options.length || !backendSelect.value;
         }
       }
     };
@@ -758,13 +765,15 @@ function openDashboard(returnTo?: ReviewReturn) {
       const match = eligible.find(o => o.host.id === ownerSelect.value);
       if (!match) return;
       selectedOwner = match;
+      userPickedProject = false;
+      userPickedBackend = false;
       resetRequestId();
       void loadOwnerTargets(selectedOwner);
     };
 
     submitBtn.onclick = async () => {
       const viewer = selectedOwner.viewer;
-      if (creating || loadingTargets || !viewer || (viewer.scopes & 15) !== 15) return;
+      if (creating || !cachedTargets || !viewer || (viewer.scopes & 15) !== 15) return;
       const backend = backendSelect.value;
       const projectKey = projectSelect.value || "scratch";
       if (!backend) return;
@@ -809,7 +818,7 @@ function openDashboard(returnTo?: ReviewReturn) {
           ? error.detail : error instanceof Error ? error.message : "Couldn’t start thread.";
       } finally {
         creating = false;
-        submitBtn.disabled = loadingTargets || !backendSelect.options.length || !backendSelect.value;
+        submitBtn.disabled = !cachedTargets || !backendSelect.options.length || !backendSelect.value;
         submitBtn.textContent = "Start thread";
       }
     };
@@ -1270,7 +1279,7 @@ function openDashboard(returnTo?: ReviewReturn) {
           const owner = byHost.get(todo.host);
           return [
             todo.host.id, displayName(todo.host), todo.id, todo.updatedAt, todo.error, todo.running,
-            owner?.viewer?.scopes ?? 0, todo.items.map(s => [s.id, s.checked]),
+            owner?.viewerGen ?? 0, owner?.viewer?.scopes ?? 0, todo.items.map(s => [s.id, s.checked]),
           ];
         }));
         if (nextTodoKey !== todoSectionKey || !todoSection) {
@@ -1292,6 +1301,9 @@ function openDashboard(returnTo?: ReviewReturn) {
           todoSection = wrap;
         }
         nodes.push(element("h2", "To-dos · " + openTodos.length), todoSection);
+      } else {
+        todoSection = undefined;
+        todoSectionKey = "";
       }
       for (const group of groups) {
         const rows = visible.filter(item => item.group === group && (scope === "Watched" ? watched.has(route(item.host, item)) : scope === "Pinned"
@@ -1301,6 +1313,8 @@ function openDashboard(returnTo?: ReviewReturn) {
         rows.forEach(append);
       }
     } else if (tab === "Threads") {
+      todoSection = undefined;
+      todoSectionKey = "";
       choices(["All", "Projects", "Drafts", "Unread"]);
       let last: string | undefined;
       for (const item of visible.sort((a, b) => (scope === "Projects" ? a.project.localeCompare(b.project) : 0)
@@ -1314,6 +1328,8 @@ function openDashboard(returnTo?: ReviewReturn) {
         append(item);
       }
     } else {
+      todoSection = undefined;
+      todoSectionKey = "";
       choices(["All", "Needs action"]);
       const seen = new Set<string>();
       for (const item of visible) {
@@ -1680,6 +1696,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: O
       update = undefined;
       clearLoadRetry();
       owner.viewer = owner.next = owner.pending = undefined;
+      owner.viewerGen = (owner.viewerGen ?? 0) + 1;
       owner.todos = owner.loadTodos = owner.targets = undefined;
       owner.busy = false;
       owner.issue = owner.load = owner.reading = owner.deny = undefined;
@@ -1862,6 +1879,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, gateway: O
       if (signal.aborted || stopped) return;
       if ((viewer.scopes & 7) === 7) owner.pending = pending;
       owner.viewer = viewer;
+      owner.viewerGen = (owner.viewerGen ?? 0) + 1;
       if (via) activeRoutes.set(host, gateway!.host);
       else activeRoutes.delete(host);
       changedRoutes();

@@ -973,6 +973,13 @@ it("scaling: unmatched fold tags and multi-piece Linear pastes stay linear and w
     const linearArticle = messageArticle("user", "message", linear, false, () => {});
     expect(linearArticle.querySelectorAll("*").length).toBeLessThanOrEqual(1350);
     expect(linearArticle.querySelector(".md-issue-id")?.textContent).toBe("PWR-999");
+
+    // Finding #8: inline triple-backtick spans at line start must not open a fenced code block.
+    const inlineTicks = "```foo``` on line one\n```a`b``` on line two\n\nFollowing paragraph stays visible.";
+    const ticksArticle = messageArticle("assistant", "message", inlineTicks, false, () => {});
+    expect(ticksArticle.querySelector("pre")).toBeNull();
+    expect(ticksArticle.textContent).toContain("Following paragraph stays visible.");
+    expect(ticksArticle.querySelectorAll("p").length).toBe(2);
   } finally {
     globalThis.document = prevDoc;
   }
@@ -1055,6 +1062,22 @@ it("MBT: to-do cards enforce scope 15, preserve blocked prerequisites after fail
     await new Promise(r => setTimeout(r, 10));
     expect(seenReqIds).toHaveLength(2);
     expect(seenReqIds[0]).toBe(seenReqIds[1]);
+
+    // Finding #2: truncated start_thread card (promptHash omitted) hides Start button and directs to desktop.
+    const truncatedStartCard = renderTodoCard({
+      ...baseTodo,
+      items: [],
+      action: { type: "start_thread", label: "Start thread", prompt: "Long prompt…", executionMode: "full-access" },
+    }, {
+      hostLabel: "Studio",
+      viewer: { scopes: 15, read: vi.fn() },
+      showThreadLink: false,
+      onOpenThread: () => {},
+      onRefresh: () => {},
+    });
+    expect(truncatedStartCard.querySelector("button.primary")).toBeNull();
+    expect(truncatedStartCard.textContent).toContain("Open on desktop to review full prompt");
+    expect(truncatedStartCard.querySelector("button.todo-dismiss")).not.toBeNull();
   } finally {
     globalThis.document = prevDoc;
   }

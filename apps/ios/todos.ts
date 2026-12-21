@@ -33,7 +33,7 @@ export type ConnectTodoAction = {
   promptHash?: Uint8Array;
   targetBackend?: string;
   targetThreadTitle?: string;
-  executionMode?: "default" | "auto" | "full-access";
+  executionMode?: "inherit" | "default" | "auto" | "full-access";
   nativeAccessMode?: string;
   ciApprovals?: ConnectTodoCiApproval[];
 };
@@ -157,7 +157,7 @@ export function decodeTodos(host: Computer, page: Fields): ConnectTodo[] {
           promptHash: hash instanceof Uint8Array && hash.length === 32 ? new Uint8Array(hash) : undefined,
           targetBackend: str(rawAction.get(7)),
           targetThreadTitle: str(rawAction.get(8)),
-          executionMode: mode === "default" || mode === "auto" || mode === "full-access" ? mode : undefined,
+          executionMode: mode === "inherit" || mode === "default" || mode === "auto" || mode === "full-access" ? mode : undefined,
           nativeAccessMode: str(rawAction.get(10)),
           ciApprovals: ciApprovals?.length ? ciApprovals : undefined,
         };
@@ -375,8 +375,8 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
           "default",
           "daybreakBlue",
           todo.action.promptHash,
-          todo.action.executionMode ?? "default",
-          todo.action.nativeAccessMode,
+          todo.action.executionMode ?? "inherit",
+          todo.action.nativeAccessMode ?? "none",
         );
         const req = await todoActionDispatch(todo.host.id, thread, reqId, Date.now(), todo.id, todo.updatedAt, "start_thread", start);
         receipt = await viewer.read("command.dispatch", req);
@@ -418,38 +418,44 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
   };
 
   const hasBlockingPrereq = todo.items.some(step => step.prerequisite && !step.checked);
+  const truncatedStartPrompt = todo.action?.type === "start_thread" && !todo.action.promptHash;
   const confirmPrompt = needsConfirmation(todo);
 
   if (canAct) {
-    const primary = el("button", todo.running ? "Running…" : primaryLabel(todo), "primary todo-act");
-    primary.type = "button";
-    if (hasBlockingPrereq) {
-      primary.dataset.blocked = "1";
-      primary.title = "Check required items first";
-    }
-    primary.disabled = busy || hasBlockingPrereq;
-    primary.onclick = () => {
-      if (busy || hasBlockingPrereq) return;
-      if (confirmPrompt && !confirming) {
-        confirming = true;
-        confirmBox.replaceChildren(el("p", confirmPrompt, "todo-confirm-text"));
-        const row = el("div", "", "todo-confirm-row");
-        const go = el("button", "Confirm", "primary todo-act");
-        go.type = "button";
-        go.onclick = () => void runPrimary();
-        const cancel = el("button", "Cancel", "todo-act");
-        cancel.type = "button";
-        cancel.onclick = () => {
-          confirming = false;
-          confirmBox.hidden = true;
-        };
-        row.append(cancel, go);
-        confirmBox.append(row);
-        confirmBox.hidden = false;
-        return;
+    if (truncatedStartPrompt) {
+      actions.append(el("small", "Open on desktop to review full prompt", "todo-sub"));
+    } else {
+      const primary = el("button", todo.running ? "Running…" : primaryLabel(todo), "primary todo-act");
+      primary.type = "button";
+      if (hasBlockingPrereq) {
+        primary.dataset.blocked = "1";
+        primary.title = "Check required items first";
       }
-      void runPrimary();
-    };
+      primary.disabled = busy || hasBlockingPrereq;
+      primary.onclick = () => {
+        if (busy || hasBlockingPrereq) return;
+        if (confirmPrompt && !confirming) {
+          confirming = true;
+          confirmBox.replaceChildren(el("p", confirmPrompt, "todo-confirm-text"));
+          const row = el("div", "", "todo-confirm-row");
+          const go = el("button", "Confirm", "primary todo-act");
+          go.type = "button";
+          go.onclick = () => void runPrimary();
+          const cancel = el("button", "Cancel", "todo-act");
+          cancel.type = "button";
+          cancel.onclick = () => {
+            confirming = false;
+            confirmBox.hidden = true;
+          };
+          row.append(cancel, go);
+          confirmBox.append(row);
+          confirmBox.hidden = false;
+          return;
+        }
+        void runPrimary();
+      };
+      actions.append(primary);
+    }
 
     const dismiss = el("button", "Dismiss", "todo-dismiss todo-act");
     dismiss.type = "button";
@@ -475,7 +481,7 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
         setBusy(false);
       }
     };
-    actions.append(primary, dismiss);
+    actions.append(dismiss);
   } else if (todo.running) {
     actions.append(el("small", "Running on computer…", "todo-sub"));
   } else {

@@ -358,7 +358,7 @@ const connectTodoStep = row({
   id, text: units(300), checked: bool, prerequisite: opt(bool),
 });
 const connectTodoCiApproval = row({
-  url: text(2048, 1), repository: units(160), runId: u64, workflowName: opt(units(160)),
+  url: text(512, 1), repository: units(160), runId: u64, workflowName: opt(units(160)),
   environments: array(units(100), 16, 1),
 });
 const connectTodoAction = row({
@@ -366,7 +366,7 @@ const connectTodoAction = row({
     "mark_dependency_done", "add_forge_hands_off_rule", "approve_ci"),
   label: opt(units(80)), pullRequest: opt(units(240)), mergeMethod: opt(one("merge", "squash", "rebase")),
   prompt: opt(units(1000)), promptHash: opt(digest), targetBackend: opt(id), targetThreadTitle: opt(units(160)),
-  executionMode: opt(one("default", "auto", "full-access")), nativeAccessMode: opt(id),
+  executionMode: opt(one("inherit", "default", "auto", "full-access")), nativeAccessMode: opt(id),
   ciApprovals: opt(array(connectTodoCiApproval, 8, 1)),
 });
 const connectTodoRow = row({

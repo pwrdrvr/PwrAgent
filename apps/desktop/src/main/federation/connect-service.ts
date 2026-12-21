@@ -25,6 +25,7 @@ import {
   getCloudflareSetupStorageVersion, loadCloudflareSetup, loadConnectRegistration, requireSecureStorage,
   saveConnectRegistration, type ConnectRegistration,
 } from "./cloudflare-setup-storage";
+import { boundedText } from "./connect-inventory";
 import { PhonePairing } from "./connect-pairing";
 import { connectCompatibilityDetail, connectGatewayReadiness, connectReadinessDetail } from "./connect-readiness";
 import type { ForgeObservation } from "../pr-status/forge-read-service";
@@ -521,6 +522,9 @@ class ManagedConnect {
             if (!start) {
               throw new ThreadTodoError("invalid_arguments", "Review this start card before starting.");
             }
+            if (boundedText(current.action.prompt, 1000) !== current.action.prompt) {
+              throw new ThreadTodoError("invalid_arguments", "Prompt is too long to review on mobile. Open on desktop to review and start.");
+            }
             const expectedHash = createHash("sha256").update(current.action.prompt, "utf8").digest();
             if (!expectedHash.equals(start.promptHash)) {
               throw new ThreadTodoError("conflict", "The proposal changed. Refresh and review it before starting.");
@@ -528,7 +532,7 @@ class ManagedConnect {
             const updated = await todos.runAction(current.id, {
               seenPrompt: current.action.prompt,
               seenExecutionMode: start.executionMode,
-              ...(start.nativeAccessMode ? { seenNativeAccessMode: start.nativeAccessMode } : {}),
+              seenNativeAccessMode: start.nativeAccessMode ?? "none",
             });
             if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
             return {
@@ -619,7 +623,7 @@ class ManagedConnect {
         offer: () => {
           if (!active() || !this.registration?.share || !this.publicKey) return;
           const pending = this.routedInvite ? this.pairing.current : undefined;
-          return { id: record.host, key: this.publicKey, label: name, grant: 7,
+          return { id: record.host, key: this.publicKey, label: name, grant: 15,
             ...pending ? { nonce: pending.nonce, expires: pending.expires } : {} };
         },
       }, signal);
@@ -627,22 +631,41 @@ class ManagedConnect {
     let pending: NodeJS.Timeout | undefined;
     const changed = new Set<string>();
     let all = false;
-    const unsubscribe = registry.onEvent(event => {
-      if (event.federationLocalOnly || event.federationTarget?.scope === "remote") return;
-      const { method, params } = event.notification;
-      if (method !== "item/completed" && !navigationQueryEventRequiresRefresh(method, params)) return;
-      if (method !== "navigation/invalidated") {
-        const id = (params as { threadId?: unknown } | undefined)?.threadId;
-        if (typeof id !== "string" || changed.size >= 64) all = true;
-        else changed.add(JSON.stringify([event.backend, id]));
-      }
+    const scheduleInvalidation = (backend?: string, threadId?: string) => {
+      if (backend && threadId && changed.size < 64) changed.add(JSON.stringify([backend, threadId]));
+      else all = true;
       pending ??= setTimeout(() => {
         pending = undefined;
         reads.invalidate(all ? undefined : changed);
         changed.clear();
         all = false;
       }, 300);
+    };
+    const unsubscribe = registry.onEvent(event => {
+      if (event.federationLocalOnly || event.federationTarget?.scope === "remote") return;
+      const { method, params } = event.notification;
+      if (method !== "item/completed" && !navigationQueryEventRequiresRefresh(method, params)) return;
+      if (method !== "navigation/invalidated") {
+        const id = (params as { threadId?: unknown } | undefined)?.threadId;
+        scheduleInvalidation(typeof id === "string" ? event.backend : undefined, typeof id === "string" ? id : undefined);
+      } else {
+        pending ??= setTimeout(() => {
+          pending = undefined;
+          reads.invalidate(all ? undefined : changed);
+          changed.clear();
+          all = false;
+        }, 300);
+      }
     });
+    let unsubscribeTodos: (() => void) | undefined;
+    try {
+      unsubscribeTodos = getThreadTodoService().addOnChangedListener(event => {
+        if (event.viewerOnly) return;
+        scheduleInvalidation(event.backend, event.threadId);
+      });
+    } catch {
+      // Isolated unit tests without an initialized profile database.
+    }
     const stopLabels = runtime.onPeerLabelsChanged(() => {
       const next = ownerName();
       if (next === name) return;
@@ -670,6 +693,7 @@ class ManagedConnect {
     }, 2000);
     signal.addEventListener("abort", () => {
       unsubscribe();
+      unsubscribeTodos?.();
       stopRemote();
       stopPolicy?.();
       reads.dispose();

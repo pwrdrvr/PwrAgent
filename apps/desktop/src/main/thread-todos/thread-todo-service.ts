@@ -317,6 +317,7 @@ export class ThreadTodoService {
   private runners: ThreadTodoActionRunners | undefined;
   private readonly defaultMergeMethod: () => ThreadTodoMergeMethod;
   private onChanged: ((event: ThreadTodosChangedEvent) => void) | undefined;
+  private readonly changeListeners = new Set<(event: ThreadTodosChangedEvent) => void>();
 
   constructor(options: ThreadTodoServiceOptions) {
     this.store = options.store;
@@ -371,6 +372,15 @@ export class ThreadTodoService {
     listener: ((event: ThreadTodosChangedEvent) => void) | undefined,
   ): void {
     this.onChanged = listener;
+  }
+
+  addOnChangedListener(
+    listener: (event: ThreadTodosChangedEvent) => void,
+  ): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
   }
 
   /**
@@ -1629,7 +1639,7 @@ export class ThreadTodoService {
       now: this.now(),
     });
     if (changed > 0) {
-      this.onChanged?.({ at: this.now(), ...params });
+      this.notifyChanged({ at: this.now(), ...params });
     }
   }
 
@@ -1655,9 +1665,16 @@ export class ThreadTodoService {
     return todo;
   }
 
+  private notifyChanged(event: ThreadTodosChangedEvent): void {
+    this.onChanged?.(event);
+    for (const listener of this.changeListeners) {
+      listener(event);
+    }
+  }
+
   private emit(todo: ThreadTodo, viewerOnly = false): void {
     if (!this.running.has(todo.id)) this.viewerStarts.delete(todo.id);
-    this.onChanged?.({
+    this.notifyChanged({
       ...(viewerOnly ? { viewerOnly: true } : {}),
       at: this.now(),
       backend: todo.backend,
