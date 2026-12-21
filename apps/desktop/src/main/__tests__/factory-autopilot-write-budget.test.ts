@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
-import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
+import { createManualPrRun, FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import type { FactoryProjectProjection } from "@pwragent/shared/factory-projection";
@@ -12,6 +12,8 @@ import { startFactoryInventoryScheduler } from "../factory/factory-inventory-sch
 import { createClientAutoMergeCoordinator, type ClientAutoMergeCoordinator } from "../factory/factory-autopilot-live-pr";
 import { createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
 import { StateDb } from "../state/state-db";
+import { computePrStatusTransition } from "../pr-status/pr-transitions";
+import { mergeEvidence } from "./helpers/factory-merge-evidence";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -836,4 +838,59 @@ it.each(["unchanged", "merged", "blocked"] as const)("budgets a headless invento
     else process.env[SQLITE_WRITE_METRICS_ENV] = prev;
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+it("invalidates a saved Factory assessment once on a base-only advance without running automation", async () => {
+  const prev = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "factory-base-tip-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prev === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prev;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const store = new SqliteFactoryAutopilotStore(db);
+  const projectKey = "directory:/fixture/aster";
+  const repository = "northwind/Aster";
+  const headOid = "a".repeat(40);
+  const baseOid = "b".repeat(40);
+  const url = "https://github.com/northwind/Aster/pull/42";
+  const policy = defaultFactoryPolicy({ ref: "main", commitOid: baseOid, found: true });
+  const run = createManualPrRun({
+    projectKey, repository, repositoryId: repository, url, prNumber: 42, title: "Fixture", headOid, baseOid, policy, now: 1,
+  });
+  run.conditionalMergeGate = {
+    projectKey, repository, prNumber: 42, prUrl: url, id: run.id, threadBackend: "codex", threadId: run.id,
+    threadRef: "fixture", method: "squash", requestedSkills: [], instructions: "", armedAt: 1, updatedAt: 1,
+    status: "waiting_review_and_ci", assessment: mergeEvidence(headOid, baseOid).assessment, riskBand: "low",
+  };
+  store.saveRunAndObserveEntries(undefined, run, []);
+  const calls: string[] = [];
+  const runtime = createOwnerFactoryAutopilot({
+    store, leaseHeld: () => true, resolveProjectDir: async () => dir,
+    policyReader: { readDefaultBranchPolicy: async () => { calls.push("policy"); return { policy, warnings: [] }; } },
+    onTransition: () => { calls.push("automation"); },
+    onError: (message) => calls.push(message),
+  });
+  const pr = { provider: "github.com" as const, org: "northwind", repo: "Aster", number: 42, url,
+    headSha: headOid, baseSha: baseOid, state: "passing" as const };
+  const advanced = { ...pr, baseSha: "c".repeat(40) };
+  const event = computePrStatusTransition(pr, advanced);
+  expect(event).toBeDefined();
+  const { writes } = await measureSqliteWrites(() => {
+    runtime.observePrStatusTransition(event!);
+    runtime.observePrStatusTransition(event!);
+  });
+  const saved = store.readRun(projectKey, run.id)!;
+  expect(saved.baseOid).toBe(advanced.baseSha);
+  expect(saved.conditionalMergeGate?.assessment).toBeUndefined();
+  expect(saved.conditionalMergeGate?.recommendation).toBe("hold");
+  expect(calls).toEqual([]);
+  expect(writes.commits).toBe(1);
+  expectSqliteWriteBudget({
+    scenario: "factory-base-only-invalidation", writes,
+    note: "One commit to invalidate the saved assessment. Duplicate base notifications make zero writes.",
+  });
 });

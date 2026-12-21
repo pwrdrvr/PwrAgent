@@ -1698,7 +1698,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           });
         });
       }
-    });
+    }, { includeBaseOnly: true });
     ownerSubscriptions.add(registry.onEvent((event) => {
       const method = event.notification.method;
       const params = (event.notification.params ?? {}) as Record<string, unknown>;

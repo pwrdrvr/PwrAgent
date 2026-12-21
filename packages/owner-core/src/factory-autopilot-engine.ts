@@ -732,6 +732,13 @@ function invalidateConditionalAssessment(run: FactoryRun, headOid?: string, base
   gate.reason = "The PR head or base changed. Waiting for a current assessment.";
 }
 
+function invalidateBaseEvidence(run: FactoryRun, baseOid: string): void {
+  run.baseOid = baseOid;
+  delete run.prFilesHeadOid;
+  run.prFilesIncomplete = true;
+  run.verification = undefined;
+}
+
 function observePrFiles(run: FactoryRun, event: Extract<FactoryRunEvent, { kind: "pr_observed" }>, headChanged: boolean): void {
   const { changedFiles, headOid } = event;
   if (event.filesIncomplete || (headOid && headOid !== run.prFilesHeadOid && changedFiles === undefined)) {
@@ -1216,12 +1223,8 @@ export function reduceFactoryRun(
       if (event.lifecycle !== undefined) next.prLifecycle = event.lifecycle;
       else if (next.prLifecycle === undefined) next.prLifecycle = "open";
       if (event.mergeableState !== undefined) next.mergeableState = event.mergeableState;
-      const baseChanged = event.baseOid !== undefined && event.baseOid !== next.baseOid;
-      if (baseChanged) {
-        next.baseOid = event.baseOid;
-        delete next.prFilesHeadOid;
-        next.prFilesIncomplete = true;
-        next.verification = undefined;
+      if (event.baseOid !== undefined && event.baseOid !== next.baseOid) {
+        invalidateBaseEvidence(next, event.baseOid);
       }
       invalidateConditionalAssessment(next, event.headOid, event.baseOid);
       observePrFiles(next, event, headChanged);
@@ -3056,6 +3059,26 @@ export class FactoryAutopilotEngine {
     const created = createIssueRun({ ...input, now: this.now() });
     this.store.saveRunAndObserveEntries(undefined, created, []);
     return { run: created, created: true };
+  }
+
+  /** A base-only notification can revoke evidence but cannot advance work or dispatch a merge. */
+  invalidatePrBase(run: FactoryRun, headOid: string, baseOid: string): void {
+    const gate = run.conditionalMergeGate;
+    const active = gate?.status === "waiting_turn" || gate?.status === "waiting_review_and_ci" || gate?.status === "merging";
+    if (run.prLifecycle !== "open" || (run.headOid && run.headOid !== headOid && gate?.assessment?.headOid !== headOid)) return;
+    if (run.baseOid === baseOid && (!active || !gate.assessment || gate.assessment.baseOid === baseOid)) return;
+    if (!active && !run.prFilesHeadOid && !run.verification && (!run.seats || run.seats.jevMissing)) return;
+    const next = structuredClone(run);
+    invalidateBaseEvidence(next, baseOid);
+    invalidateConditionalAssessment(next, headOid, baseOid);
+    if (next.seats && !next.seats.jevMissing) {
+      next.seats = evaluateSeats({
+        policy: next.policy, commitOid: next.seats.commitOid, changedFiles: next.changedFiles,
+        approvals: next.seats.approvals, jevMissing: true,
+      });
+    }
+    const result = finalize(run, next, [], [], this.now());
+    this.store.saveRunAndObserveEntries(run.revision, result.run, []);
   }
 
   applyEvent(

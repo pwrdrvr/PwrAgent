@@ -52,7 +52,7 @@ import {
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { runGitCommand } from "../app-server/git-executable";
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
-import type { PrStatusTransition } from "../pr-status/pr-transitions";
+import { isBaseOnlyTransition, type PrStatusTransition } from "../pr-status/pr-transitions";
 import { createFactoryAutopilotStorage } from "../storage/factory-admission-storage";
 import { readFactoryOrigin } from "./factory-branch-evidence";
 import { localDeliveryGit, readFactoryLocalBaseRef } from "./factory-local-delivery";
@@ -2099,7 +2099,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
 
   // Registry delivery order owns the latest snapshot, regardless of guard or policy latency.
   // One token covers every run for a PR, including those still queued behind another project.
-  const pendingPrObservations = new Map<string, symbol>();
+  const pendingPrObservations = new Map<string, { baseOid?: string }>();
 
   function observePrStatusTransition(event: PrStatusTransition): void {
     if (!options.leaseHeld()) return;
@@ -2123,7 +2123,20 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
 
     if (candidateRuns.length === 0) return;
     const key = event.prKey || event.url.toLowerCase();
-    const token = Symbol();
+    if (isBaseOnlyTransition(event)) {
+      if (!repository || !pr.baseSha || !pr.headSha || lifecycle !== "open") return;
+      // A guard/policy lookup may still own a preceding head or check transition.
+      // Keep that transition and refresh its base without starting a second lookup.
+      const pending = pendingPrObservations.get(key);
+      if (pending) pending.baseOid = pr.baseSha;
+      for (const run of candidateRuns) {
+        if (run.repository.toLowerCase() !== repository.toLowerCase() || run.prNumber !== prNumber) continue;
+        if (run.prUrl && run.prUrl.toLowerCase() !== event.url.toLowerCase()) continue;
+        engine.invalidatePrBase(run, pr.headSha, pr.baseSha);
+      }
+      return;
+    }
+    const token = { baseOid: pr.baseSha };
     pendingPrObservations.set(key, token);
     // A confirmed merge is irreversible. Preserve that edge even across a later stale open poll.
     const superseded = () => lifecycle !== "merged" && pendingPrObservations.get(key) !== token;
@@ -2152,7 +2165,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
             prUrl: event.url || run.prUrl || "",
             title: event.title || pr.title || run.title,
             headOid: observedHead,
-            baseOid: pr.baseSha || run.baseOid,
+            baseOid: token.baseOid || run.baseOid,
             draft: pr.reviewState === "draft" ? true : pr.reviewState ? false : run.prDraft,
             lifecycle,
             mergeableState,

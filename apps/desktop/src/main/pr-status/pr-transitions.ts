@@ -31,6 +31,7 @@ export type PrStatusFieldChange<T> = {
  */
 export type PrStatusTransitionChanges = {
   baseRefName?: PrStatusFieldChange<string>;
+  baseSha?: PrStatusFieldChange<string>;
   checkState?: PrStatusFieldChange<PrChipState | undefined>;
   headSha?: PrStatusFieldChange<string | undefined>;
   lifecycleState?: PrStatusFieldChange<PrLifecycleState | undefined>;
@@ -69,6 +70,7 @@ export type PrStatusTransition = {
  */
 const TRACKED_FIELDS = [
   "baseRefName",
+  "baseSha",
   "checkState",
   "headSha",
   "lifecycleState",
@@ -131,7 +133,7 @@ export function computePrStatusTransition(
     // Older durable cache rows predate `headSha`. Treat the first populated
     // head as hydration, not a new event, so an upgrade cannot auto-dispatch
     // every already-failing PR on its first poll.
-    if ((field === "headSha" || field === "baseRefName") && (!from || !to)) {
+    if ((field === "headSha" || field === "baseRefName" || field === "baseSha") && (!from || !to)) {
       continue;
     }
     // `undefined` and `true` both treat a PR as merge-permitted; only crossing
@@ -161,6 +163,11 @@ export function computePrStatusTransition(
     changed,
     threadKeys,
   };
+}
+
+/** A moving target branch invalidates diff evidence without changing visible PR status. */
+export function isBaseOnlyTransition(transition: PrStatusTransition): boolean {
+  return Boolean(transition.changed.baseSha) && Object.keys(transition.changed).length === 1;
 }
 
 /** Compact one-line description of a transition for structured logs. */
