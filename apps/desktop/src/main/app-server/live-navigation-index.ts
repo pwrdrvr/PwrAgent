@@ -119,14 +119,14 @@ function reconcileDirectories(before: readonly NavigationDirectorySummary[], aft
     const previous = before[i]!;
     const next = after[i]!;
     if (previous === next || JSON.stringify(previous) === JSON.stringify(next)) continue;
-    if (changes.length === NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS) return { reason: "directory-delta", proof: "overflow", proofKeys: changes.length + 1 };
     const { gitStatus: previousStatus, ...previousDirectory } = previous;
     const { gitStatus, ...directory } = next;
     if (isDeepStrictEqual(previousStatus, gitStatus) || !isDeepStrictEqual(previousDirectory, directory)) {
-      return { reason: "directory-delta", proof: "none", proofKeys: 0 };
+      return { reason: "directory-delta", proof: "none", proofKeys: changes.length };
     }
     const revisions = navigationDirectoryGitRevisions(gitStatus);
     if (!revisions) return { reason: "git-delta", proof: "unusable", proofKeys: changes.length + 1 };
+    if (changes.length === NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS) return { reason: "git-delta", proof: "overflow", proofKeys: changes.length + 1 };
     changes.push({ key: directory.key, revisions });
   }
   if (!changes.length) return undefined;
@@ -615,7 +615,8 @@ export class LiveNavigationIndex {
     if (!state || state.epoch !== epoch || state.version !== version) {
       const externalChange = state && state.version.split(":", 1)[0] !== version.split(":", 1)[0];
       const previous = state;
-      const serveStale = allowStale && Boolean(state?.apply && ((state.epoch !== epoch && epoch === this.viewerGapEpoch) || externalChange));
+      const gap = state !== undefined && state.epoch !== epoch && epoch === this.viewerGapEpoch;
+      const serveStale = allowStale && Boolean(state?.apply && (gap || externalChange));
       state = { epoch, version, serveStale, apply: state?.apply, observation: state?.observation, page: state?.page };
       this.viewers.clear();
       this.viewers.set(viewer.source, state);
@@ -649,8 +650,7 @@ export class LiveNavigationIndex {
             && isDeepStrictEqual({ ...former.index, observedAt: index.observedAt, evaluatedAt: index.evaluatedAt }, index);
           // Viewer-mounted remote pins only affect this host's local sidebar projection.
           if (!equivalent) this.source.notify(undefined, { localOnly: true,
-            reconciliation: { producer: "viewer-pins", reason: "pin-recovery", gap: epoch === this.viewerGapEpoch && previous?.epoch !== epoch,
-              proof: "none", proofKeys: 0 } });
+            reconciliation: { producer: "viewer-pins", reason: "pin-recovery", gap, proof: "none", proofKeys: 0 } });
         }
         if (former && former.index !== this.snapshot) setNavigationQuerySnapshotTrayBudget(former.index, 0);
       }).catch((error: unknown) => {
