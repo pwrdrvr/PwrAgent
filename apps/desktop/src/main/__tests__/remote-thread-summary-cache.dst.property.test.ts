@@ -435,6 +435,35 @@ describe("RemoteThreadSummaryCache DST", () => {
     } finally { cache.dispose(); }
   });
 
+  it("publishes identical replacement rows on remount after a retained archive check is fenced", async () => {
+    const scheduler = fc.schedulerFor([1, 2, 3]);
+    const publications: string[] = [];
+    const row = stampedThread({ instanceId: PEER_ID, threadId: "root", title: "Owner" });
+    const pins = [makePin(PEER_ID, "root", "new")];
+    const cache = new RemoteThreadSummaryCache({
+      peers: () => [makePeer(PEER_ID)],
+      peerStatus: () => ({ status: "connected" }), hasNavigationSubscription: () => true,
+      fetchSnapshot: async () => snapshotOf([]),
+      fetchPinnedSnapshot: () => scheduler.schedule(Promise.resolve(snapshotOf([row])), "mounted rows"),
+      fetchArchivedThreads: () => scheduler.schedule(Promise.resolve([]), "archive"),
+      onPinnedSummariesRefreshed: owner => publications.push(owner),
+    });
+    try {
+      cache.readPinnedThreads([makePin(PEER_ID, "root", "old"), makePin(PEER_ID, "missing")]);
+      await scheduler.waitOne();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(scheduler.count()).toBe(1);
+      // A separate exact lookup keeps the committed snapshot alive through unmount.
+      expect(await cache.threadFromPeer({ target: remoteTarget(PEER_ID), backend: "codex", threadId: "root" })).toEqual(row);
+      cache.readPinnedThreads([]);
+      expect(cache.readPinnedThreads(pins).refreshed).toHaveLength(0);
+      expect(publications).toEqual([]);
+      await drainSchedulerUntil(scheduler, () => scheduler.count() === 0);
+      expect(publications).toEqual([PEER_ID]);
+      expect(cache.readPinnedThreads(pins).refreshed).toHaveLength(1);
+    } finally { cache.dispose(); }
+  });
+
   it("fences a pending archive proof when the last pin is removed and another mounted", async () => {
     const scheduler = fc.schedulerFor([1, 2, 3]);
     const reads: string[][] = [];

@@ -1493,7 +1493,11 @@ export class RemoteThreadSummaryCache {
           accepted.allMountedRowsObserved = refs.every((ref) => returned.has(buildThreadIdentityKey(ref.backend, ref.threadId)));
         }
         const displayed = accepted?.retainedMissingMounts ? [...threads, ...accepted.retainedMissingMounts] : threads;
-        const changed = unpublished || previous === undefined || JSON.stringify(previous) !== JSON.stringify(displayed);
+        // An exact lookup can retain the snapshot across a full unmount.
+        // The new mount still needs its first verified publication, even if
+        // it returns the same rows as the previous, fenced archive check.
+        const changed = unpublished || (accepted?.descendants && !this.publishedPinnedRows.has(instanceId))
+          || previous === undefined || JSON.stringify(previous) !== JSON.stringify(displayed);
         const missing = pins.map((pin) => buildThreadIdentityKey(pin.ref.backend, pin.ref.threadId))
           .filter((key) => !returned.has(key) && !this.provenArchived.get(instanceId)?.has(key)).sort();
         const missingSignature = JSON.stringify(missing);
