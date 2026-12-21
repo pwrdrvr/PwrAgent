@@ -78,6 +78,7 @@ import { createScopedSshResolver, readForgeRepositoryRemotes, type GitHubRepoRef
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import {
   hasFactoryAutomaticWorkflowGrant,
+  hasFactoryLaunchGrant,
   isFactoryProjectTracked,
   trackedFactoryPath,
 } from "../factory/factory-local-authority";
@@ -6179,11 +6180,8 @@ class DesktopAppServerService {
       discover: async () => {
         if (!this.factoryLaunchLeaseHeld()) return [];
         const config = getExistingDesktopConfigStore()?.read("factory");
-        const keys = Object.entries(config?.workflowLibrary?.assignments ?? {})
-          .filter(([key, assignment]) => key.startsWith("directory:")
-            && assignment.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && assignment.automation?.mode === "live"
-            && !assignment.automation.paused && hasFactoryAutomaticWorkflowGrant(key, config))
-          .map(([key]) => key);
+        const keys = Object.keys(config?.workflowLibrary?.assignments ?? {})
+          .filter((key) => hasFactoryLaunchGrant(key, config));
         return this.readLocalOnlyFactoryItems(keys, { launch: true });
       },
       ready: (item, setup, reservation) => this.factoryLaunchReady(item, setup, reservation),
@@ -6212,11 +6210,7 @@ class DesktopAppServerService {
     if (!this.factoryLaunchLeaseHeld()) return false;
     const config = getExistingDesktopConfigStore()?.read("factory");
     const library = config?.workflowLibrary;
-    const assignment = library?.assignments[item.projectKey];
-    const automation = assignment?.automation;
-    if (!library || !item.worktreePath || assignment?.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID
-      || !hasFactoryAutomaticWorkflowGrant(item.projectKey, config)
-      || automation?.mode !== "live" || automation.paused || automation.excludedThreadRefs.includes(item.threadRef)) return false;
+    if (!library || !item.worktreePath || !hasFactoryLaunchGrant(item.projectKey, config, item.threadRef)) return false;
     if (setup) {
       // The repository can narrow publication to Ask even when the profile allows Ready.
       const plan = resolveFactoryLaunchPlan(item.projectKey, item.worktreePath, item.branch, item.baseBranch, library, setup.workflow);
@@ -6285,9 +6279,13 @@ class DesktopAppServerService {
 
   private scheduleAutomaticFactorySteps(items: readonly FactoryLocalItem[]) {
     if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) return;
-    if (items.some((item) => item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && item.prMode === "late"
-      && (item.disposition.auto || item.run?.running?.claim))) this.factoryLaunchScheduler?.request();
     const config = getExistingDesktopConfigStore()?.read("factory");
+    const now = Date.now();
+    if (items.some((item) => item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && item.prMode === "late"
+      && !item.peer && !item.agentRunning && (!item.ownerProjectKey || item.ownerProjectKey === item.projectKey)
+      && (item.run?.heldUntil ?? 0) <= now && (item.snoozedUntil ?? 0) <= now
+      && (item.disposition.auto || item.run?.running?.claim)
+      && hasFactoryLaunchGrant(item.projectKey, config, item.threadRef))) this.factoryLaunchScheduler?.request();
     const item = items.find((candidate) => {
       const step = candidate.disposition.nextStep?.step;
       if (candidate.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && candidate.prMode === "late") return false;

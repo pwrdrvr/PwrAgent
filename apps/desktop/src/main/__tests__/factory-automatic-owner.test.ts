@@ -29,8 +29,10 @@ it("the real owner wakes for an automatic investigation before Open PR", () => {
   vi.spyOn(leases, "getExistingRuntimeLeaseManager").mockReturnValue({
     snapshot: () => ({ leaseHeld: true }),
   } as unknown as ReturnType<typeof leases.getExistingRuntimeLeaseManager>);
+  const { item, library, setup } = automaticFixture();
+  const config = { tracking: { [projectKey]: true }, projectPolicies: { [projectKey]: setup.localPolicy }, workflowLibrary: library };
   vi.spyOn(settings, "getExistingDesktopConfigStore").mockReturnValue({
-    read: () => ({ tracking: { [projectKey]: true }, projectPolicies: { [projectKey]: { autopilotMode: "semi_auto" } } }),
+    read: () => config,
   } as unknown as ReturnType<typeof settings.getExistingDesktopConfigStore>);
   const owner = appServerService as unknown as {
     factoryLaunchScheduler: { request(): void };
@@ -38,10 +40,24 @@ it("the real owner wakes for an automatic investigation before Open PR", () => {
   };
   const request = vi.fn();
   owner.factoryLaunchScheduler = { request };
-  owner.scheduleAutomaticFactorySteps([{
-    projectKey, backend: "codex", threadId: "ordinary", headOid, workflowId: "pr-late", prMode: "late",
-    git: { baseTipCommit: baseOid }, disposition: { auto: true, nextStep: { step } },
-  } as FactoryLocalItem]);
+  const ready = item();
+  const peer = { ...ready, peer: { instanceId: "remote", instanceLabel: "Peer" } };
+  const held = { ...ready, run: {
+    backend: ready.backend, threadId: ready.threadId, workflowId: ready.workflowId,
+    heldUntil: Number.MAX_SAFE_INTEGER, updatedAt: 1, done: [], resumedGates: [],
+  } };
+  owner.scheduleAutomaticFactorySteps([peer, held, { ...ready, ownerProjectKey: "directory:/other" }]);
+  config.tracking[projectKey] = false;
+  owner.scheduleAutomaticFactorySteps([ready]);
+  config.tracking[projectKey] = true;
+  setup.automation.paused = true;
+  owner.scheduleAutomaticFactorySteps([ready]);
+  setup.automation.paused = false;
+  setup.automation.excludedThreadRefs.push(ready.threadRef);
+  owner.scheduleAutomaticFactorySteps([ready]);
+  setup.automation.excludedThreadRefs.length = 0;
+  expect(request).not.toHaveBeenCalled();
+  owner.scheduleAutomaticFactorySteps([peer, held, ready]);
   expect(request).toHaveBeenCalledOnce();
 });
 

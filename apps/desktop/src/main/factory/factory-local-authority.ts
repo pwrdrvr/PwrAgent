@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { FactoryAdmissionRow, FactoryOwner } from "@pwragent/owner-core/factory-admission";
 import type { FactoryLocalProjectPolicy } from "@pwragent/shared/factory-autopilot";
+import { BUILTIN_PR_LATE_WORKFLOW_ID, type FactoryWorkflowLibrarySnapshot } from "@pwragent/shared/factory-workflow";
 import { parseFactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import type { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { getExistingDesktopConfigStore } from "../settings/desktop-settings-singleton";
@@ -59,6 +60,19 @@ export function isFactoryProjectTracked(
 
 export function hasFactoryAutomaticWorkflowGrant(projectKey: string, config?: FactoryTrackingConfigSlice): boolean {
   return isFactoryProjectTracked(projectKey, config) && config?.projectPolicies?.[projectKey]?.autopilotMode === "semi_auto";
+}
+
+/** The same saved opt-in governs desktop wakes, startup discovery and final dispatch. */
+export function hasFactoryLaunchGrant(
+  projectKey: string,
+  config?: FactoryTrackingConfigSlice & { workflowLibrary?: FactoryWorkflowLibrarySnapshot },
+  threadRef?: string,
+): boolean {
+  const assignment = config?.workflowLibrary?.assignments[projectKey];
+  const automation = assignment?.automation;
+  return projectKey.startsWith("directory:") && assignment?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+    && hasFactoryAutomaticWorkflowGrant(projectKey, config) && automation?.mode === "live" && !automation.paused
+    && (threadRef === undefined || !automation.excludedThreadRefs.includes(threadRef));
 }
 
 /**
