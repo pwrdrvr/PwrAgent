@@ -2322,6 +2322,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // New message rows and streamed growth that arrived while scrolled away.
   let arrived = 0, grew = false;
   let sentClear: ReturnType<typeof setTimeout> | undefined;
+  // The informational line a blocker's reason covers, restored when it clears.
+  let covered: { tone: string; nodes: Node[] } | undefined;
   let pairing = invite;
   const backup = computers.find(item => item.id === host.via && item.hostname);
   let ingressVia = activeRoutes.get(host) ?? (!host.hostname ? backup : undefined);
@@ -2414,13 +2416,28 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function line(tone: Tone, name: Icon, text: string, ...actions: HTMLElement[]) {
     clearTimeout(sentClear);
     derived = false;
+    covered = undefined;
     receiptLine(receipt, tone, name, text, ...actions);
   }
   function clearLine() {
     clearTimeout(sentClear);
     derived = false;
+    covered = undefined;
     receipt.replaceChildren();
     receipt.className = "";
+  }
+  function deriveLine(tone: Tone, name: Icon, text: string) {
+    if (!derived && receipt.firstChild) covered = { tone: receipt.className, nodes: [...receipt.childNodes] };
+    receiptLine(receipt, tone, name, text);
+    derived = true;
+  }
+  function uncover() {
+    const previous = covered;
+    if (!previous) return clearLine();
+    covered = undefined;
+    derived = false;
+    receipt.className = previous.tone;
+    receipt.replaceChildren(...previous.nodes);
   }
   // Send availability depends only on real blockers, never on transcript
   // freshness. aria-disabled is presentation; send.onclick re-checks.
@@ -2436,13 +2453,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (submitting) send.setAttribute("aria-busy", "true");
     else send.removeAttribute("aria-busy");
     send.querySelector("path")!.setAttribute("d", submitting ? SEND_ARC : SEND_ARROW);
-    if (reason === "offline") {
-      receiptLine(receipt, "mute", "offline", "Offline · reconnecting. Your draft stays on this iPhone.");
-      derived = true;
-    } else if (reason === "too-long") {
-      receiptLine(receipt, "fail", "alert", "Too long to send · 16 KiB max");
-      derived = true;
-    } else if (derived) clearLine();
+    if (reason === "offline") deriveLine("mute", "offline", "Offline · reconnecting. Your draft stays on this iPhone.");
+    else if (reason === "too-long") deriveLine("fail", "alert", "Too long to send · 16 KiB max");
+    else if (derived) uncover();
   }
   function pulse() {
     receipt.classList.remove("pulse");
@@ -2565,7 +2578,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function sent() {
     line(undefined, "check", "Sent");
     const shown = receipt.firstChild;
-    sentClear = setTimeout(() => { if (receipt.firstChild === shown) clearLine(); }, 4000);
+    sentClear = setTimeout(() => {
+      if (receipt.firstChild === shown) clearLine();
+      // A reason covering it must not bring a stale "Sent" back.
+      else if (covered?.nodes[0] === shown) covered = undefined;
+    }, 4000);
   }
 
   async function checkDelivery(submit = false) {

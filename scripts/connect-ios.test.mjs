@@ -3779,3 +3779,37 @@ it("binds pushed changes before a slow title read finishes", async () => {
   expect(historyReads(reads)).toBe(before + 1);
   expect(detail.querySelector('[data-key="u"]')?.textContent).toContain("While the title loads");
 });
+
+// A blocker's reason covers an informational line only while it applies.
+it("restores a failed turn's notice after a too-long draft is trimmed", async () => {
+  const { main, tick } = await phone({ reply: id =>
+    tuple(id, ownerId, undefined, "completed", undefined, undefined, undefined, undefined, undefined, "failed") });
+  main.querySelector(".thread").click();
+  await tick();
+  const receipt = document.getElementById("receipt");
+  type("Reply");
+  document.getElementById("send").click();
+  await tick();
+  const notice = "Turn failed. Draft restored. Check the thread before resending.";
+  expect(receipt.textContent).toContain(notice);
+  type("Reply" + "x".repeat(16385));
+  expect(receipt.textContent).toBe("Too long to send · 16 KiB max");
+  type("Reply");
+  expect(receipt.textContent).toContain(notice);
+  expect(receipt.className).toBe("fail");
+});
+
+it("lets Sent expire while a too-long reason covers it", async () => {
+  const { main, tick } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  const receipt = document.getElementById("receipt");
+  type("Reply");
+  document.getElementById("send").click();
+  await tick();
+  expect(receipt.textContent).toBe("Sent");
+  type("x".repeat(16385));
+  await tick(4000);
+  type("Short");
+  expect(receipt.textContent).toBe("");
+});
