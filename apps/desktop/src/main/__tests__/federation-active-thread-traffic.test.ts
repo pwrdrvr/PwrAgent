@@ -1,5 +1,5 @@
 import { navigationRequestByteBudget } from "../../shared/__tests__/navigation-traffic-budget";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 import type { NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
@@ -18,6 +18,7 @@ import type { FederationBackendOperations } from "../federation/federation-backe
 // gateway relay copies or blob operations are included in these measurements.
 // Diagnostic counters are charged at maximum wire width; diagnosticBytes exposes that overhead.
 it.each(["separate", "shared"])("budgets pin and renderer reads with four viewers and two active owner threads (%s mounts)", async (layout) => {
+  vi.useFakeTimers();
   const capabilities = ["thread_navigation", "event_subscriptions", "navigation_group_invalidations"] as const;
   const owner = new DesktopFederationRuntime() as unknown as {
     localInstanceId: string; router: FederationRouter;
@@ -43,8 +44,10 @@ it.each(["separate", "shared"])("budgets pin and renderer reads with four viewer
     owner.forwardLocalBackendEvent({ backend: "codex", notification: { method: "navigation/invalidated",
       params: { sourceMethod, threadId, worktreePath } } });
     await settle();
-    await Promise.all(windows.map((window) => window.refresh(undefined, [target], true)));
-    await settle();
+    // Separate delivery tasks without serializing every event behind the
+    // preceding remote observation. Capture only after the trailing reads.
+    for (const window of windows) void window.refresh(undefined, [target], true);
+    await vi.advanceTimersByTimeAsync(10);
   };
   try {
     for (let i = 0; i < 4; i++) {
@@ -65,7 +68,7 @@ it.each(["separate", "shared"])("budgets pin and renderer reads with four viewer
         const page = await baselines.read(request, (next) => read("renderer", next));
         // Budget the owner's wire page above, then expand it as the renderer's API does.
         return expandNavigationRemoteOwner({ ...page, remoteOwner: { instanceId: target.instanceId, instanceLabel: "Owner" } });
-      } });
+      } }, undefined, {}, 250);
       windows.push(window);
       const runtime = new DesktopFederationRuntime();
       const state = runtime as unknown as { localInstanceId: string; router: FederationRouter };
@@ -110,18 +113,25 @@ it.each(["separate", "shared"])("budgets pin and renderer reads with four viewer
     for (let i = 0; i < 27; i++) await emit("thread/subAgents/updated", "unmounted");
     capture("unrelatedSubagents");
     for (let i = 0; i < 27; i++) for (const id of ["0-0", "1-0"]) await emit("thread/subAgents/updated", id);
+    await vi.advanceTimersByTimeAsync(2_000);
     capture("twoActiveParents");
     await emit("navigation/threadGitWorkingState/updated", undefined, "/fixture/0");
+    await vi.advanceTimersByTimeAsync(2_000);
     capture("oneWorktree");
     rows.push({ ...rows[0]!, id: "new-child", parentThreadId: "0-0", parentThreadBackend: "codex" });
     await emit("thread/parent/set", "new-child");
+    await vi.advanceTimersByTimeAsync(2_000);
     capture("childDiscovery");
-    expect(measurements).toMatchSnapshot();
     expect(measurements.unrelatedSubagents!.pins.requests).toBe(0);
     expect(measurements.unrelatedSubagents!.renderer.requests).toBe(0);
-    expect(measurements.twoActiveParents!.pins.requests).toBe(layout === "shared" ? 216 : 54);
-    expect(measurements.twoActiveParents!.renderer.requests).toBe(layout === "shared" ? 216 : 54);
+    expect(measurements.twoActiveParents!.pins.requests).toBe(layout === "shared" ? 8 : 4);
+    expect(measurements.twoActiveParents!.renderer.requests).toBe(layout === "shared" ? 24 : 6);
     expect(measurements.oneWorktree!.pins.requests).toBe(layout === "shared" ? 4 : 1);
     expect(measurements.oneWorktree!.renderer.requests).toBe(layout === "shared" ? 4 : 2);
-  } finally { for (const cache of caches) cache.dispose(); for (const window of windows) window.dispose(); }
+    expect(measurements).toMatchSnapshot();
+  } finally {
+    for (const cache of caches) cache.dispose();
+    for (const window of windows) window.dispose();
+    vi.useRealTimers();
+  }
 });
