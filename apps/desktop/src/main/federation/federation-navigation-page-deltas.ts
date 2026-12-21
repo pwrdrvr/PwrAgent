@@ -50,6 +50,7 @@ function collection(page: NavigationQueryPage) {
 }
 
 type OwnerBaseline = PageFingerprints & {
+  metadataHash?: string;
   token: string;
   scope: string;
   connection: WeakRef<object>;
@@ -75,6 +76,8 @@ export class FederationNavigationPageDeltas {
     const confirmed = prior && prior.connection.deref() === connection && prior.scope === scope
       && prior.token === request.ownerPageBase ? prior : undefined;
     const current = navigationPageFingerprints(page);
+    const metadataHash = page.metadataDependencies
+      ? createHash("sha256").update(JSON.stringify(page.metadataDependencies)).digest("base64url") : undefined;
     const token = randomUUID();
     let result: FederationNavigationPageResult = { ...page, ownerPagePatch: { token } };
     if (confirmed) {
@@ -85,13 +88,18 @@ export class FederationNavigationPageDeltas {
         ...(Object.keys(changes).length ? { slots: changes } : {}),
         ...(Object.keys(orderKeys).length ? { orderKeys } : {}),
       };
-      // A full replacement already records every new position.
-      if (!slots.length || slots.some(slot => slot >= 0)) {
+      // Even if every visible row changed, the off-page dependencies may be identical.
+      const reuseMetadata = request.reuseOwnerMetadata === true && metadataHash && metadataHash === confirmed.metadataHash;
+      if (reuseMetadata || !slots.length || slots.some(slot => slot >= 0)) {
         result = { ...page, [kind]: page[kind]!.filter((_, i) => slots[i] === -1), ownerPagePatch: patch };
+        if (reuseMetadata) {
+          patch.metadataUnchanged = true;
+          delete result.metadataDependencies;
+        }
       }
     }
     if (Buffer.byteLength(JSON.stringify(result)) > NAVIGATION_QUERY_MAX_RESULT_BYTES) return page;
-    const baseline = { offered: { ...current, token, scope, connection: new WeakRef(connection) }, confirmed };
+    const baseline = { offered: { ...current, metadataHash, token, scope, connection: new WeakRef(connection) }, confirmed };
     this.baselines.set(key, baseline, Buffer.byteLength(JSON.stringify(baseline)) + key.length);
     return result;
   }
@@ -117,9 +125,14 @@ export function expandOwnerPage(
   if (page.protocol !== 2 || page.windowPagePatch || page.windowProjectProof || page.remoteOwner || page.unchanged || page.rangeUnchanged) return undefined;
   if (!patch) return page;
   if (typeof patch.token !== "string" || !patch.token.length || patch.token.length > 128) return undefined;
-  if (patch.base === undefined) return patch.slots || patch.orderKeys || patch.length !== undefined ? undefined : page;
+  if (patch.base === undefined) return patch.slots || patch.orderKeys || patch.length !== undefined
+    || patch.metadataUnchanged !== undefined ? undefined : page;
   if (!baseline || patch.base !== baseline.token || page.ownerEpoch !== baseline.page.ownerEpoch
     || page.queryKey !== baseline.page.queryKey || (page.rangeStart ?? 0) !== (baseline.page.rangeStart ?? 0)) return undefined;
+  if (patch.metadataUnchanged !== undefined) {
+    if (patch.metadataUnchanged !== true || page.metadataDependencies !== undefined || !baseline.page.metadataDependencies) return undefined;
+    page.metadataDependencies = baseline.page.metadataDependencies;
+  }
   // Patched entries can be empty. The original page determines their collection type.
   const kind = collection(baseline.page);
   if (kind !== collection(page)) return undefined;

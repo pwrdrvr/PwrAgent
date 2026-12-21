@@ -1387,6 +1387,21 @@ export class NavigationWindowQueries {
     }
     const directoryScopedKey = request.query.kind === "directory" ? request.query.directoryKey
       : request.query.kind === "children" && !completeChildSet ? request.query.directoryKey : undefined;
+    // A compact owner notice may lack a directory scope. The owner's page
+    // proof includes off-page members and count dependencies, even when the
+    // viewer has loaded only the first few roots. A pending membership change
+    // withdraws that proof until its replacement has been accepted.
+    if (!directoryScope && request.query.kind === "directory" && request.federationTarget?.scope === "remote"
+      && request.federationTarget.instanceId === sourceOwner && !resource.membershipUncertain
+      && page?.coverage.state === "complete" && typeof params?.threadId === "string" && params.threadId
+      && !workingState && method !== "navigation/directoryGitStatus/updated"
+      && !navigationInvalidationMayChangeMembership(method)) {
+      const dependencies = this.ownerPageProofs.get(page)?.dependencies ?? this.metadataDependencies(page);
+      if (dependencies) {
+        const key = navigationIdentityKey({ backend: event.backend, threadId: params.threadId });
+        return this.hasThreadDependency(dependencies, key) && (seen ? "thread-dependency" : true);
+      }
+    }
     if (directoryScopedKey && directoryScope && !resource.membershipUncertain
       && (!request.backend || request.backend === "all")
       && !navigationInvalidationMayChangeMembership(method)

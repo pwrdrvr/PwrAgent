@@ -514,3 +514,133 @@ it("converges after reordered, repeated and lost refreshes without replaying sta
       }
     }), { numRuns: dstRunCount(4) });
 });
+
+function directoryFixture(groups: number, size: number, beforeIndex?: () => Promise<void>) {
+  const f = fixture(groups * size, beforeIndex);
+  const demand = new Map<string, NavigationQueryRequest>();
+  for (let i = 0; i < groups; i++) {
+    const key = "directory:/project-" + i;
+    const threadKeys = Array.from({ length: size }, (_, j) => "codex:" + (i * size + j));
+    f.directories.push({ key, path: "/project-" + i, label: key, kind: "directory", threadKeys, needsAttentionCount: 0 });
+    demand.set(key, { ...request(2), inventory: "owner", query: { kind: "directory", directoryKey: key } });
+  }
+  f.publish();
+  return { ...f, demand };
+}
+
+async function directoryBurst(groups: number, size: number, edits: number) {
+  const f = directoryFixture(groups, size);
+  const viewer = f.connect("viewer");
+  const window = new NavigationWindowQueries(viewer.windowApi);
+  try {
+    const ready = Promise.withResolvers<void>();
+    window.subscribe(() => {
+      const resources = [...window.getSnapshot().resources.values()];
+      if (resources.length === groups && resources.every(r => r.state.page && !r.loading)) ready.resolve();
+    });
+    window.setDemand(f.demand);
+    await ready.promise;
+    const cold = viewer.requests();
+    for (let i = 0; i < edits; i++) {
+      const group = i % groups;
+      const current = window.getSnapshot().resources.get("directory:/project-" + group)!.state.page!;
+      const index = Number(current.entries[0]!.row.id);
+      f.threads[index] = { ...f.threads[index]!, title: "Edit " + i };
+      f.publish();
+      window.invalidate(undefined, [target], { backend: "codex", federationTarget: target,
+        notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/name/updated", threadId: String(index) } } });
+      await window.refresh(undefined, [target], true);
+      const page = window.getSnapshot().resources.get("directory:/project-" + group)!.state.page!;
+      expect(page.entries.find(entry => entry.row.id === String(index))?.row.title).toBe("Edit " + i);
+    }
+    const replies = viewer.results.slice(cold);
+    return { calls: replies.length, bytes: replies.reduce((total, page) => total + Buffer.byteLength(JSON.stringify(page)), 0),
+      repeatedKeys: replies.reduce((total, page) => total + (page.metadataDependencies?.threadKeys.length ?? 0), 0) };
+  } finally { window.dispose(); }
+}
+
+it("one unscoped remote row edit reads only the owning directory and reuses unchanged dependencies", async () => {
+  const result = await directoryBurst(8, 16, 2);
+  expect(result.calls).toBe(2);
+  expect(result.repeatedKeys).toBe(0);
+});
+
+it("resends directory metadata when membership changes, even outside the visible page", async () => {
+  const f = directoryFixture(1, 16);
+  const viewer = f.connect("viewer");
+  const query = f.demand.get("directory:/project-0")!;
+  const first = await viewer.read(query);
+  const second = await viewer.read(query);
+  expect(first.metadataDependencies?.threadKeys).toHaveLength(16);
+  expect(second.metadataDependencies).toEqual(first.metadataDependencies);
+  expect(viewer.results[1]!.metadataDependencies).toBeUndefined();
+  f.directories[0] = { ...f.directories[0]!, threadKeys: f.directories[0]!.threadKeys.slice(0, -1) };
+  f.publish();
+  const changed = await viewer.read(query);
+  expect(changed.metadataDependencies?.threadKeys).toHaveLength(15);
+  expect(viewer.results[2]!.metadataDependencies).toEqual(changed.metadataDependencies);
+});
+
+it("keeps proofs inline for an old viewer, restores missing bases once and clears withdrawn proofs", async () => {
+  const f = directoryFixture(1, 8);
+  const query = f.demand.get("directory:/project-0")!;
+  const viewer = f.connect("viewer");
+  const first = await viewer.raw({ ...query, ownerPageBase: "" });
+  const old = await viewer.raw({ ...query, ownerPageBase: first.ownerPagePatch!.token });
+  expect(old.metadataDependencies).toEqual(first.metadataDependencies);
+  expect(old.ownerPagePatch?.metadataUnchanged).toBeUndefined();
+  const cache = new RemoteNavigationPageBaselines();
+  await cache.read(query, viewer.raw, true);
+  let calls = 0;
+  const repaired = await cache.read(query, async sent => {
+    const wire = await viewer.raw(sent);
+    if (++calls === 1) {
+      expect(wire.ownerPagePatch?.metadataUnchanged).toBe(true);
+      return { ...wire, ownerPagePatch: { ...wire.ownerPagePatch!, base: "stale" } };
+    }
+    expect(sent.ownerPageBase).toBe("");
+    expect(sent.reuseOwnerMetadata).toBeUndefined();
+    return wire;
+  }, true);
+  expect(calls).toBe(2);
+  expect(repaired.metadataDependencies).toEqual(first.metadataDependencies);
+  f.publish("degraded");
+  expect((await cache.read(query, viewer.raw, true)).metadataDependencies).toBeUndefined();
+});
+
+it("keeps off-page membership authoritative across overlapping replies and reconnects", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.boolean(), async (scheduler, reconnect) => {
+    let scheduled = false;
+    const f = directoryFixture(1, 8, async () => {
+      if (scheduled) await scheduler.schedule(Promise.resolve(), "index");
+    });
+    const query = f.demand.get("directory:/project-0")!;
+    const viewer = f.connect("viewer");
+    const cache = new RemoteNavigationPageBaselines();
+    const held = await cache.read(query, viewer.raw, true);
+    const members = f.directories[0]!.threadKeys;
+    const load = async (request: FederationNavigationPageRequest) => {
+      await scheduler.schedule(Promise.resolve(), "send");
+      const reply = await viewer.raw(request);
+      await scheduler.schedule(Promise.resolve(), "deliver");
+      return reply;
+    };
+    scheduled = true;
+    const pending = cache.read(query, load, true);
+    const next = scheduler.schedule(Promise.resolve(), "membership").then(() => {
+      f.directories[0] = { ...f.directories[0]!, threadKeys: members.slice(0, -1) };
+      f.publish();
+      if (reconnect) viewer.reconnect();
+      return cache.read(query, load, true);
+    });
+    let done = false;
+    const settled = Promise.all([pending, next]).finally(() => { done = true; });
+    await drainSchedulerUntil(scheduler, () => done);
+    const [older, newer] = await settled;
+    scheduled = false;
+    const expected = (await f.fresh(query)).metadataDependencies;
+    expect([held.metadataDependencies, expected]).toContainEqual(older.metadataDependencies);
+    expect(newer.metadataDependencies).toEqual(expected);
+    expect((await cache.read(query, viewer.raw, true)).metadataDependencies).toEqual(expected);
+  }), { numRuns: dstRunCount(4) });
+});

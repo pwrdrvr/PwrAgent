@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes, randomUUID } from "node:crypto";
 import { installRecorder, type Operation, type Outcome, type QueueMode, type Refresh } from "@pwragent/shared/app-observability";
 import type { FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
+import type { FederationNavigationPageRequest, FederationNavigationPageResult } from "@pwragent/shared/contracts/navigation";
 import type { FederationOtlpErrorKind } from "@pwragent/shared/contracts/federation-tools";
 import {
   clampOtlpExportIntervalMs,
@@ -16,6 +17,7 @@ import {
 } from "@pwragent/shared/otlp-export";
 import type { FederationRouteResult } from "./federation-router";
 import { getMainLogger } from "../log";
+import { safeNavigationDiagnosticTrigger } from "../../shared/navigation-diagnostic-cause";
 
 export const PWF3_OTLP_ENDPOINT_ENV = OTLP_EXPORT_ENDPOINT_ENV;
 export const PWF3_OTLP_INTERVAL_MS_ENV = OTLP_EXPORT_INTERVAL_MS_ENV;
@@ -46,6 +48,27 @@ function peerLabel(id: string): string {
 
 const requestMethods = new Set(["operatorRequests.list", "operatorRequests.listPending", "operatorRequests.markSeen",
   "operatorRequests.reply", "resourceCheckouts.authority.v2", "backend.getNavigationQueryPage", "backend.readThread"]);
+
+const navigationKinds = new Set(["directory-index", "directory", "lens", "children", "group-members", "exact",
+  "search", "messaging-threads", "messaging-projects", "model-inventory", "star-map", "star-map-geometry"]);
+const navigationReasons = new Set(["demand", "refresh", "continuation", "rebaseline", "pins"]);
+
+function navigationSpanAttributes(request: FederationRequestEnvelope, result: FederationRouteResult) {
+  const input = request.params as FederationNavigationPageRequest | undefined;
+  const kind = input?.query?.kind;
+  const reason = input?.readReason;
+  const trigger = safeNavigationDiagnosticTrigger(input?.diagnostic?.trigger)
+    ?? (reason && navigationReasons.has(reason) ? reason : "other");
+  const attrs = [kvString("navigation.query", kind && navigationKinds.has(kind) ? kind : "other"),
+    kvString("navigation.trigger", trigger)];
+  const page = result.status === "handled" ? result.response?.result as FederationNavigationPageResult | undefined : undefined;
+  if (page) {
+    attrs.push(kvString("navigation.reply", page.unchanged || page.rangeUnchanged ? "unchanged"
+      : page.ownerPagePatch?.base !== undefined ? "delta" : "full"),
+    kvString("navigation.metadata", page.ownerPagePatch?.metadataUnchanged ? "reused" : page.metadataDependencies ? "inline" : "none"));
+  }
+  return attrs;
+}
 
 function requestMode(method: string, request: FederationRequestEnvelope, result: FederationRouteResult): string {
   const input = request.params as Record<string, unknown> | undefined;
@@ -485,6 +508,10 @@ export class Pwf3OtlpExporter {
         kvString("peer", peer), kvString("origin", origin), kvString("owner", owner),
         kvString("method", method), kvString("mode", mode), kvString("route", result.status),
       ], () => [kvString("route", "other")], "other");
+      if (accepted && method === "backend.getNavigationQueryPage") {
+        // The counter owns its attribute array. Keep query attribution on spans only.
+        context.attributes = [...context.attributes, ...navigationSpanAttributes(request, result)];
+      }
       if (accepted) outcome = "ok";
       return result;
     } finally {

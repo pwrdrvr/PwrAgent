@@ -338,6 +338,9 @@ describe("DesktopFederationRuntime", () => {
       exporter.recordOperation("owner.navigation", 1, "ok");
       return { batch: "split" };
     });
+    router.registerHandler("backend.getNavigationQueryPage", () => ({
+      ownerPagePatch: { token: "private-token", base: "private-base", metadataUnchanged: true },
+    }));
     const request = { kind: "request", protocolVersion: 1, id: "private-id", createdAt: Date.now(),
       method: "operatorRequests.list", sourceInstanceId: "private-origin", hopCount: 1,
       params: { batchThreads: [{ threadId: "private-thread" }] } } as const;
@@ -348,6 +351,10 @@ describe("DesktopFederationRuntime", () => {
       await runtime.receiveEnvelope({ ...request, method: "private-method" }, "private-hop");
       // An unauthenticated claimed origin is dropped before reaching the router.
       await runtime.receiveEnvelope({ ...request, hopCount: 0 }, "private-hop");
+      for (const [kind, trigger] of [["directory", "thread/name/updated"], ["private-kind", "private-trigger"]]) {
+        await runtime.receiveEnvelope({ ...request, method: "backend.getNavigationQueryPage",
+          params: { query: { kind, directoryKey: "private-directory" }, diagnostic: { trigger } } }, "private-hop");
+      }
       expect(await exporter.flush()).toBe(true);
     } finally {
       sample.mockRestore();
@@ -358,8 +365,9 @@ describe("DesktopFederationRuntime", () => {
       .find((metric: { name: string }) => metric.name === "pwragent.federation.requests")?.sum.dataPoints;
     const fields = (item: { attributes: { key: string; value: { stringValue: string } }[] }) =>
       Object.fromEntries(item.attributes.map(({ key, value }) => [key, value.stringValue]));
-    expect(points).toHaveLength(3);
-    expect(points.map((point: { asInt: string }) => point.asInt)).toEqual(["1", "1", "1"]);
+    expect(points).toHaveLength(4);
+    expect(points.map((point: { asInt: string }) => point.asInt)).toEqual(["1", "1", "1", "2"]);
+    expect(JSON.stringify(metrics)).not.toMatch(/navigation\.(query|trigger|reply|metadata)/);
     const [local, relay, rejected] = points.map(fields);
     expect(local).toMatchObject({ peer: expect.stringMatching(/^peer-/), origin: expect.stringMatching(/^peer-/),
       owner: "local", method: "operatorRequests.list", route: "handled", mode: "split" });
@@ -369,6 +377,9 @@ describe("DesktopFederationRuntime", () => {
     const spans = traces.resourceSpans[0].scopeSpans[0].spans;
     expect(fields(spans[0])).toMatchObject(local);
     expect(spans[1]).toMatchObject({ name: "owner.navigation", parentSpanId: spans[0].spanId });
+    expect(fields(spans.at(-2))).toMatchObject({ "navigation.query": "directory", "navigation.trigger": "thread/name/updated",
+      "navigation.reply": "delta", "navigation.metadata": "reused" });
+    expect(fields(spans.at(-1))).toMatchObject({ "navigation.query": "other", "navigation.trigger": "other" });
   });
 
   it("admits streaming work only while a subscriber selects the emitting thread", () => {

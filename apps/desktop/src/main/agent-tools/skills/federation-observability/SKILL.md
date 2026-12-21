@@ -184,6 +184,10 @@ opaque aliases for that process lifetime. Additional peers share `other`.
   viewer), `owner` (destination), `method`, `mode` and `route`. A relay records
   forwarding, while the owner records handling. Refused requests have unknown
   origin and owner. Native frames outside this router have link counters only.
+  For navigation bursts, group sampled request spans by `navigation.query`
+  and `navigation.trigger` (event or read reason). Owner responses also show
+  `navigation.reply` (full, delta or unchanged) and `navigation.metadata`
+  (inline, reused or none). These labels do not split the request counters.
 - On the viewer, group `pwragent.operator.queue.operations` and
   `pwragent.operator.queue.scopes` by `owner`, `operation` and `mode`.
   Each shared `refresh` counts once per affected owner. Scopes count distinct
