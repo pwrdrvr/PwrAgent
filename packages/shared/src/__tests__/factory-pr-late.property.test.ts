@@ -24,7 +24,7 @@ const steps: FactoryWorkflowStep[] = ordered.map((kind) => ({
   id: kind === "prompt" ? "investigate" : kind, kind, label: kind, gate: "auto",
 }));
 const receipts: FactoryWorkflowCompletedStep[] = steps.slice(1, -1).map(({ id }, at) => ({
-  stepId: id, headOid, baseOid, policyKey, reviewedHeadOid: headOid, reviewId: "review-1", at,
+  stepId: id, headOid, baseOid, policyKey, reviewedHeadOid: headOid, reviewId: "review-1", turnId: id + "-turn", at,
   verification: { claimId: "claim", commands: [{ command: "pnpm lint", exitCode: 0, outputDigest: "d".repeat(64) }], signature: "c".repeat(64) },
 }));
 

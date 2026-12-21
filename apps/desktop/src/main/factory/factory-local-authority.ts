@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { FactoryAdmissionRow, FactoryOwner } from "@pwragent/owner-core/factory-admission";
 import type { FactoryLocalProjectPolicy } from "@pwragent/shared/factory-autopilot";
+import { BUILTIN_PR_LATE_WORKFLOW_ID, type FactoryWorkflowLibrarySnapshot } from "@pwragent/shared/factory-workflow";
 import { parseFactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import type { FactoryOwnerPort } from "../federation/owner-access";
 import { getExistingDesktopConfigStore } from "../settings/desktop-settings-singleton";
@@ -59,6 +60,29 @@ export function isFactoryProjectTracked(
 
 export function hasFactoryAutomaticWorkflowGrant(projectKey: string, config?: FactoryTrackingConfigSlice): boolean {
   return isFactoryProjectTracked(projectKey, config) && config?.projectPolicies?.[projectKey]?.autopilotMode === "semi_auto";
+}
+
+/** The same saved opt-in governs desktop wakes, startup discovery and final dispatch. */
+export function hasFactoryLaunchGrant(
+  projectKey: string,
+  config?: FactoryTrackingConfigSlice & { workflowLibrary?: FactoryWorkflowLibrarySnapshot },
+  threadRef?: string,
+  exclusions?: Map<string, ReadonlySet<string>>,
+): boolean {
+  const assignment = config?.workflowLibrary?.assignments[projectKey];
+  const automation = assignment?.automation;
+  if (!projectKey.startsWith("directory:") || assignment?.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID
+    || !hasFactoryAutomaticWorkflowGrant(projectKey, config) || automation?.mode !== "live" || automation.paused) return false;
+  if (threadRef === undefined || !automation.excludedThreadRefs.length) return true;
+  // Batch callers index a single configuration snapshot. A final dispatch
+  // always reads the latest exclusions directly.
+  if (!exclusions) return !automation.excludedThreadRefs.includes(threadRef);
+  let refs = exclusions.get(projectKey);
+  if (!refs) {
+    refs = new Set(automation.excludedThreadRefs);
+    exclusions.set(projectKey, refs);
+  }
+  return !refs.has(threadRef);
 }
 
 /**

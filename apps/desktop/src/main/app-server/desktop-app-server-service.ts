@@ -77,6 +77,7 @@ import { createScopedSshResolver, readForgeRepositoryRemotes, type GitHubRepoRef
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import {
   hasFactoryAutomaticWorkflowGrant,
+  hasFactoryLaunchGrant,
   isFactoryProjectTracked,
   trackedFactoryPath,
 } from "../factory/factory-local-authority";
@@ -147,7 +148,7 @@ import {
   createFactoryAutomaticScheduler, type FactoryLaunchOwner, type FactoryLaunchReservation,
 } from "../factory-automatic-scheduler";
 import { reserveFactoryLaunchControl } from "../factory/factory-launch-controls";
-import { confirmFactoryLaunchCheckout, discoverFactoryLaunchThreads } from "../factory/factory-launch-checkout";
+import { confirmFactoryLaunchCheckout, discoverFactoryLaunchThreads, type LaunchBase } from "../factory/factory-launch-checkout";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   advanceFactoryLocalStep,
@@ -5322,11 +5323,13 @@ class DesktopAppServerService {
             : [];
           const withGit = await this.hydrateFactoryLocalThreadSummaries(localThreads, registry, options?.launch);
           if (options?.launch) {
-            const bases = new Map<string, { branch: string; oid: string }>();
+            const bases = new Map<string, LaunchBase>();
             for (const key of projectKeys) {
               const branch = deliveryBase(key);
               const oid = effectivePolicies.get(key)?.source.commitOid;
-              if (branch && oid) bases.set(key, { branch, oid });
+              if (branch && oid) bases.set(key, {
+                branch, oid, excludedThreadRefs: new Set(library.assignments[key]?.automation?.excludedThreadRefs),
+              });
             }
             observation = await discoverFactoryLaunchThreads(withGit.filter((thread) => {
               if (!threadHasOpenPr(thread)) return true;
@@ -6176,11 +6179,8 @@ class DesktopAppServerService {
       discover: async () => {
         if (!this.factoryLaunchLeaseHeld()) return [];
         const config = getExistingDesktopConfigStore()?.read("factory");
-        const keys = Object.entries(config?.workflowLibrary?.assignments ?? {})
-          .filter(([key, assignment]) => key.startsWith("directory:")
-            && assignment.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && assignment.automation?.mode === "live"
-            && !assignment.automation.paused && hasFactoryAutomaticWorkflowGrant(key, config))
-          .map(([key]) => key);
+        const keys = Object.keys(config?.workflowLibrary?.assignments ?? {})
+          .filter((key) => hasFactoryLaunchGrant(key, config));
         return this.readLocalOnlyFactoryItems(keys, { launch: true });
       },
       ready: (item, setup, reservation) => this.factoryLaunchReady(item, setup, reservation),
@@ -6209,11 +6209,7 @@ class DesktopAppServerService {
     if (!this.factoryLaunchLeaseHeld()) return false;
     const config = getExistingDesktopConfigStore()?.read("factory");
     const library = config?.workflowLibrary;
-    const assignment = library?.assignments[item.projectKey];
-    const automation = assignment?.automation;
-    if (!library || !item.worktreePath || assignment?.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID
-      || !hasFactoryAutomaticWorkflowGrant(item.projectKey, config)
-      || automation?.mode !== "live" || automation.paused || automation.excludedThreadRefs.includes(item.threadRef)) return false;
+    if (!library || !item.worktreePath || !hasFactoryLaunchGrant(item.projectKey, config, item.threadRef)) return false;
     if (setup) {
       // The repository can narrow publication to Ask even when the profile allows Ready.
       const plan = resolveFactoryLaunchPlan(item.projectKey, item.worktreePath, item.branch, item.baseBranch, library, setup.workflow);
@@ -6243,6 +6239,14 @@ class DesktopAppServerService {
     const own = threads.filter((thread) => thread.threadRef === item.threadRef);
     const owner = own[0];
     const replay = selected.resume && selected.step.kind === "open_pr";
+    // A failed implementing turn can close its own claim, never a different
+    // turn's claim or a verification/publication attempt on the same branch.
+    const failedTurn = selected.resume && !selected.reconcileOnly
+      && (selected.step.kind === "prompt" || selected.step.kind === "review")
+      && activity?.latestTurnId && activity.latestTurnId === item.run?.running?.turnId
+      && (activity.latestStatus === "failed" || activity.latestStatus === "cancelled" || activity.latestStatus === "interrupted")
+      ? { status: "blocked" as const, reason: `Factory turn ${activity.latestTurnId} ${activity.latestStatus}.` }
+      : undefined;
     const otherPublisher = threads.some((thread) => thread.threadRef !== item.threadRef
       && (thread.pullRequests.some((pr) => pr.headBranch === item.branch)
         || thread.branches.includes(item.branch!) && (thread.status === "active" || thread.adoptionAllowed)));
@@ -6253,13 +6257,14 @@ class DesktopAppServerService {
       || normalizeWorktreePathForComparison(owner.worktreePath) !== normalizeWorktreePathForComparison(cwd)
       || !owner.branches.includes(item.branch) || otherPublisher || (!replay && owner.pullRequests.length)
       || locked || (reservation ? !reservation.ownsReservation()
-        : !activity || activity.working || (!selected.resume && activity.latestStatus !== "completed"))) {
+        : !activity || activity.working || (!selected.reconcileOnly && !failedTurn && activity.latestStatus !== "completed"))) {
       throw new Error("Factory could not confirm a single idle owner on the intended branch.");
     }
     const { host, owner: org, repo, remoteName } = project.origin;
     await confirmFactoryLaunchCheckout(item, project.path, `${host}/${org}/${repo}`, remoteName ?? "origin");
     const overlay = await this.getOverlayStore().getThreadOverlayState({ backend, threadId });
     if ((overlay?.snoozedUntil ?? 0) > Date.now()) throw new Error("The Factory thread is snoozed.");
+    if (failedTurn) return failedTurn;
     if (!selected.reconcileOnly && (selected.step.kind === "verify" || selected.step.kind === "open_pr")) {
       const live = registry.reviewsInProgress();
       for (const review of live) {
@@ -6282,9 +6287,14 @@ class DesktopAppServerService {
 
   private scheduleAutomaticFactorySteps(items: readonly FactoryLocalItem[]) {
     if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) return;
-    if (items.some((item) => item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && item.prMode === "late"
-      && (item.disposition.auto || item.run?.running?.claim))) this.factoryLaunchScheduler?.request();
     const config = getExistingDesktopConfigStore()?.read("factory");
+    const now = Date.now();
+    const exclusions = new Map<string, ReadonlySet<string>>();
+    if (items.some((item) => item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && item.prMode === "late"
+      && !item.peer && !item.agentRunning && (!item.ownerProjectKey || item.ownerProjectKey === item.projectKey)
+      && (item.run?.heldUntil ?? 0) <= now && (item.snoozedUntil ?? 0) <= now
+      && (item.disposition.auto || item.run?.running?.claim)
+      && hasFactoryLaunchGrant(item.projectKey, config, item.threadRef, exclusions))) this.factoryLaunchScheduler?.request();
     const item = items.find((candidate) => {
       const step = candidate.disposition.nextStep?.step;
       if (candidate.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && candidate.prMode === "late") return false;
@@ -17191,7 +17201,7 @@ class DesktopAppServerService {
    * registry and the provider's own latest page of the thread.
    */
   private async readDependencyPrerequisiteActivity(target: { backend: AppServerBackendKind; threadId: string }):
-    Promise<(ThreadDependencyPrerequisiteActivity & { latestStatus?: AppServerThreadTurnMetadata["status"] }) | undefined> {
+    Promise<(ThreadDependencyPrerequisiteActivity & { latestTurnId?: string; latestStatus?: AppServerThreadTurnMetadata["status"] }) | undefined> {
     const registry = getDesktopBackendRegistry();
     const response = await registry.readThread({
       ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, allowProviderWake: false, preserveAutomaticArchive: true,
@@ -17207,7 +17217,7 @@ class DesktopAppServerService {
     return {
       working,
       ...ended?.completedAt !== undefined ? { lastTurnEndedAt: ended.completedAt } : {},
-      ...latest?.status ? { latestStatus: latest.status } : {},
+      ...latest?.status ? { latestTurnId: latest.id, latestStatus: latest.status } : {},
     };
   }
 

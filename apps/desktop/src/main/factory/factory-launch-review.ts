@@ -1,6 +1,6 @@
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { FactoryWorkflowCompletedStep } from "@pwragent/shared/factory-workflow";
-import type { FactoryLaunchInput, FactoryLaunchResult } from "../factory-automatic-scheduler";
+import { FactoryLaunchHeld, type FactoryLaunchInput, type FactoryLaunchResult } from "../factory-automatic-scheduler";
 import { FactoryDispatchRefused, factoryReasoningEffort } from "../app-server/factory-turn-pin";
 import { investigationPrompt, investigationProof } from "./factory-launch-investigation";
 import { launchJournal } from "./factory-launch-review-journal";
@@ -54,7 +54,12 @@ async function dispatch(
   const prompt = role === "review" ? undefined : investigationPrompt(
     input, await ports.listSkills(input), repair ? "" : ports.savedPrompt(input), repair,
   );
-  await input.authorize();
+  try {
+    await input.authorize();
+  } catch (error) {
+    if (error instanceof FactoryLaunchHeld) return { status: "deferred", reason: error.message };
+    throw error;
+  }
   const id = journal.reserve(input, round);
   // A provider turn has no reliable final marginal charge on every backend.
   // Keep the full reservation unless a charge can be proven.
@@ -88,7 +93,11 @@ async function dispatch(
     journal.accept(input, attempt);
     return running(attempt);
   } catch (error) {
-    if (!submitting || error instanceof FactoryDispatchRefused) await settle(0);
+    if (!submitting || error instanceof FactoryDispatchRefused) {
+      await settle(0);
+      const cause = error instanceof FactoryDispatchRefused ? error.cause : error;
+      if (!input.resume && cause instanceof FactoryLaunchHeld) return { status: "deferred", reason: cause.message };
+    }
     throw error;
   }
 }
