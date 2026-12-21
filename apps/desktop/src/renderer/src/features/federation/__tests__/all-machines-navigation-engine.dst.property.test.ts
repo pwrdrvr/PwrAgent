@@ -697,4 +697,67 @@ describe("AllMachinesNavigationEngine DST & scaling audit", () => {
     expect(engine.getSnapshot().threads.map((t) => t.id)).toEqual(["newer-turn", "older-turn"]);
     engine.dispose();
   });
+
+  it("keeps active >= activeRemote across merged owner and project counts (regression for -8 local active)", async () => {
+    const clock = new VirtualClock();
+    const peerA = makePeer("peer-a", "M2 Max");
+    const peerB = makePeer("peer-b", "M4 Mini");
+
+    const engine = new AllMachinesNavigationEngine({
+      clock,
+      queryPage: async (req) => {
+        const ownerId = req.federationTarget?.scope === "remote" ? req.federationTarget.instanceId : "local-mac";
+        if (req.query.kind === "directory-index") {
+          if (ownerId === "local-mac") {
+            return {
+              ...makePage(req.query, {
+                total: 2,
+                directories: [
+                  makeDirRow("dir:local", "PwrAgnt", "github.com/pwrdrvr/pwragent", {
+                    pinnedRank: "1",
+                    counts: { total: 2, active: 0, unread: 1, review: 1 },
+                  }),
+                ],
+              }),
+              counts: { total: 2, active: 0, unread: 1, review: 1 },
+            };
+          }
+          const remoteActive = ownerId === "peer-a" ? 5 : 3;
+          return {
+            ...makePage(req.query, {
+              total: remoteActive,
+              directories: [
+                makeDirRow(`dir:${ownerId}`, "PwrAgnt", "github.com/pwrdrvr/pwragent", {
+                  counts: { total: remoteActive, active: remoteActive, unread: 0, review: 0 },
+                }),
+              ],
+            }),
+            counts: { total: remoteActive, active: remoteActive, unread: 0, review: 0 },
+          };
+        }
+        return makePage(req.query, { entries: [] });
+      },
+    });
+
+    engine.setTopology(localInfo, [peerA, peerB]);
+    engine.setQueryParams({ browseMode: "directories" });
+    await flushMicrotasks();
+
+    const snap = engine.getSnapshot();
+    // 0 local active + 5 + 3 remote active => active = 8, activeRemote = 8, local = active - activeRemote = 0.
+    expect(snap.ownerCounts?.active).toBe(8);
+    expect(snap.ownerCounts?.activeRemote).toBe(8);
+    expect((snap.ownerCounts?.active ?? 0) - (snap.ownerCounts?.activeRemote ?? 0)).toBe(0);
+
+    // Consolidated directory summary carries counts + local pinnedRank for project rail & headers.
+    expect(snap.directories).toHaveLength(1);
+    expect(snap.directories[0]?.pinnedRank).toBe("1");
+    expect(snap.directories[0]?.counts).toMatchObject({
+      total: 10,
+      active: 8,
+      activeRemote: 8,
+      review: 1,
+    });
+    engine.dispose();
+  });
 });

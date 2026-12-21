@@ -38,9 +38,9 @@ function formatCompactDuration(ms: number): string {
  */
 export function AllMachinesTag() {
   return (
-    <span className="all-machines-tag" data-testid="all-machines-tag">
+    <span className="all-machines-tag" data-testid="all-machines-tag" title="All Machines">
       <AllMachinesIcon size={11} />
-      <span>All Machines</span>
+      <span className="all-machines-tag__label">All Machines</span>
     </span>
   );
 }

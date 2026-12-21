@@ -155,15 +155,19 @@ describe("consolidateFederationProjects", () => {
         label: fc.constantFrom(...labelPool),
         repo: fc.constantFrom(...repoPool),
         total: fc.integer({ min: 0, max: 10 }),
-      }).map(({ label, repo, total }) =>
-        makeDir({
+        active: fc.integer({ min: 0, max: 5 }),
+        review: fc.integer({ min: 0, max: 5 }),
+      }).map(({ label, repo, total, active, review }) => {
+        const clampedActive = Math.min(total, active);
+        const clampedReview = Math.min(total - clampedActive, review);
+        return makeDir({
           key: `directory:/owner${ownerIdx}/r${rowIdx}/${label}`,
           label,
           path: `/owner${ownerIdx}/r${rowIdx}/${label}`,
           ...(repo ? { repositoryKey: repo } : {}),
-          counts: { total, active: 0, unread: 0, review: 0 },
-        }),
-      );
+          counts: { total, active: clampedActive, unread: clampedReview, review: clampedReview },
+        });
+      });
 
     const ownersArb = fc.integer({ min: 1, max: 4 }).chain((ownerCount) =>
       fc.tuple(
@@ -187,13 +191,33 @@ describe("consolidateFederationProjects", () => {
         const keys = new Set(groups.map((g) => g.groupKey));
         expect(keys.size).toBe(groups.length);
 
-        // Total thread counts conserved across consolidation
+        // Total and active/activeRemote thread counts conserved across consolidation,
+        // and activeRemote never exceeds active (so activeLocal = active - activeRemote >= 0).
         const inputTotal = owners.reduce(
           (sum, owner) => sum + owner.directories.reduce((s, d) => s + d.counts.total, 0),
           0,
         );
+        const inputActive = owners.reduce(
+          (sum, owner) => sum + owner.directories.reduce((s, d) => s + d.counts.active, 0),
+          0,
+        );
+        const inputActiveRemote = owners.reduce(
+          (sum, owner) =>
+            sum + owner.directories.reduce(
+              (s, d) => s + (owner.isLocal ? (d.counts.activeRemote ?? 0) : d.counts.active),
+              0,
+            ),
+          0,
+        );
         const outputTotal = groups.reduce((sum, g) => sum + g.counts.total, 0);
+        const outputActive = groups.reduce((sum, g) => sum + g.counts.active, 0);
+        const outputActiveRemote = groups.reduce((sum, g) => sum + (g.counts.activeRemote ?? 0), 0);
         expect(outputTotal).toBe(inputTotal);
+        expect(outputActive).toBe(inputActive);
+        expect(outputActiveRemote).toBe(inputActiveRemote);
+        for (const group of groups) {
+          expect(group.counts.activeRemote ?? 0).toBeLessThanOrEqual(group.counts.active);
+        }
 
         // No group ever contains two distinct single-remote origins without a shared remote
         for (const group of groups) {

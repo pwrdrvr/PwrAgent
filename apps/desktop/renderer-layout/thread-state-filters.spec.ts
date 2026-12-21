@@ -71,3 +71,38 @@ for (const theme of ["dark", "light"] as const) {
     expect((await runAxeAudit(page, "aside.sidebar")).violations).toEqual([]);
   });
 }
+
+for (const mode of ["windowed", "fullscreen"] as const) {
+  for (const width of [280, 320, 360, 390, 440] as const) {
+    test(`All Machines masthead has zero overlap on darwin ${mode} at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width: 900, height: 900 });
+      const fs = mode === "fullscreen" ? "&fullscreen=1" : "";
+      await page.goto(`/thread-state-filters.html?theme=light&lens=directories&allMachines=1&platform=darwin${fs}&width=${width}`);
+      await settle(page);
+      // Viewer window hides host-only Voice / Automations / Settings controls.
+      await expect(page.getByRole("button", { name: "Voice" })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Open settings" })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Search threads" })).toBeVisible();
+      const geometry = await page.evaluate(() => {
+        const header = document.querySelector(".sidebar__masthead")!.getBoundingClientRect();
+        const brandGroup = document.querySelector(".sidebar__brand-group")!.getBoundingClientRect();
+        const actions = document.querySelector(".sidebar__masthead-actions")!.getBoundingClientRect();
+        const selectorBar = document.querySelector(".sidebar__all-machines-bar")!.getBoundingClientRect();
+        const lensSwitch = document.querySelector(".lens-switch")!.getBoundingClientRect();
+        return {
+          brandClearOfActions: brandGroup.right <= actions.left + 0.5,
+          actionsInsideSidebar: actions.right <= header.right + 9,
+          selectorAlignedLeft: Math.abs(selectorBar.left - lensSwitch.left) <= 1,
+          selectorAlignedRight: Math.abs(selectorBar.right - lensSwitch.right) <= 1,
+        };
+      });
+      expect(geometry).toEqual({
+        brandClearOfActions: true,
+        actionsInsideSidebar: true,
+        selectorAlignedLeft: true,
+        selectorAlignedRight: true,
+      });
+      expect((await runAxeAudit(page, "aside.sidebar")).violations).toEqual([]);
+    });
+  }
+}

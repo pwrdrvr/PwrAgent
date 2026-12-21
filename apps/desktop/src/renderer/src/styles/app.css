@@ -79802,6 +79802,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   align-items: center;
   gap: 6px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .all-machines-tag {
@@ -79823,8 +79824,74 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-secondary);
 }
 
+/* Shedding for the All Machines viewer masthead (BrandLockup + AllMachinesTag
+   + Search & New Thread = 2 controls = 60px). macOS non-fullscreen reserves
+   80px for stoplights, so shed the brand mark first, then collapse the tag
+   label to icon-only, then hide the tag near the 280px rail floor. */
+@container sidebar (max-width: 376px) {
+  :root[data-platform="darwin"]:not([data-fullscreen="true"])
+    .sidebar__masthead:has(.all-machines-tag)
+    .brand-lockup__mark {
+    display: none;
+  }
+}
+
+@container sidebar (max-width: 348px) {
+  :root[data-platform="darwin"]:not([data-fullscreen="true"])
+    .sidebar__masthead:has(.all-machines-tag)
+    .all-machines-tag {
+    padding: 0 5px;
+    gap: 0;
+  }
+
+  :root[data-platform="darwin"]:not([data-fullscreen="true"])
+    .sidebar__masthead:has(.all-machines-tag)
+    .all-machines-tag__label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
+@container sidebar (max-width: 274px) {
+  :root[data-platform="darwin"]:not([data-fullscreen="true"])
+    .sidebar__masthead:has(.all-machines-tag)
+    .all-machines-tag {
+    display: none;
+  }
+}
+
+@container sidebar (max-width: 296px) {
+  :root:is(:not([data-platform="darwin"]), [data-fullscreen="true"])
+    .sidebar__masthead:has(.all-machines-tag)
+    .all-machines-tag {
+    padding: 0 5px;
+    gap: 0;
+  }
+
+  :root:is(:not([data-platform="darwin"]), [data-fullscreen="true"])
+    .sidebar__masthead:has(.all-machines-tag)
+    .all-machines-tag__label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
 .sidebar__all-machines-bar {
-  padding: 0 10px 8px;
+  padding: 6px 0;
+  margin-inline: var(--sidebar-masthead-pull);
+  -webkit-app-region: no-drag;
+}
+
+.sidebar__masthead + .sidebar__all-machines-bar {
+  padding-top: 0;
 }
 
 .all-machines-selector {

@@ -168,11 +168,12 @@ function repositoryNameSegment(repoKey: string | undefined): string | undefined 
   return segments[segments.length - 1] || undefined;
 }
 
-function addCounts(target: NavigationCounts, incoming: NavigationCounts): void {
+function addCounts(target: NavigationCounts, incoming: NavigationCounts, isLocal: boolean): void {
   target.total += incoming.total;
   target.active += incoming.active;
-  if (incoming.activeRemote !== undefined) {
-    target.activeRemote = (target.activeRemote ?? 0) + incoming.activeRemote;
+  const incomingRemoteActive = isLocal ? (incoming.activeRemote ?? 0) : incoming.active;
+  if (incomingRemoteActive > 0) {
+    target.activeRemote = (target.activeRemote ?? 0) + incomingRemoteActive;
   }
   if (incoming.pinned !== undefined) {
     target.pinned = (target.pinned ?? 0) + incoming.pinned;
@@ -522,7 +523,7 @@ export function consolidateFederationProjects(
     let hasFilterCount = false;
     let totalFilterMatches = 0;
     for (const member of members) {
-      addCounts(counts, member.row.counts);
+      addCounts(counts, member.row.counts, member.isLocal);
       if (member.row.threadFilterMatchCount !== undefined) {
         hasFilterCount = true;
         totalFilterMatches += member.row.threadFilterMatchCount;

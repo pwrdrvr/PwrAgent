@@ -1694,6 +1694,7 @@ function SidebarMasthead(props: {
   keybindings: ReturnType<typeof useKeybindings>;
 }) {
   const sp = props.sidebarProps;
+  const isViewerWindow = Boolean(props.federationLabel || sp.allMachines);
   return (
     <header className="sidebar__masthead">
       <div className="sidebar__brand-group">
@@ -1702,7 +1703,7 @@ function SidebarMasthead(props: {
       </div>
 
       <div className="sidebar__masthead-actions">
-        {props.federationLabel ? null : sp.mastheadVoiceControl}
+        {isViewerWindow ? null : sp.mastheadVoiceControl}
         <MastheadActionButton
           ariaLabel="Search threads"
           tooltipText={[
@@ -1716,8 +1717,8 @@ function SidebarMasthead(props: {
         >
           <SearchIcon size={16} aria-hidden />
         </MastheadActionButton>
-        {props.federationLabel ? null : sp.mastheadNotificationsControl}
-        {props.federationLabel ? null : (
+        {isViewerWindow ? null : sp.mastheadNotificationsControl}
+        {isViewerWindow ? null : (
           <AutomationsButton
             active={sp.automationsActive}
             className="sidebar__masthead-automations"
@@ -1725,7 +1726,7 @@ function SidebarMasthead(props: {
             onClick={sp.onOpenAutomations}
           />
         )}
-        {props.federationLabel ? null : (
+        {isViewerWindow ? null : (
           <MastheadActionButton
             ariaLabel="Open settings"
             ariaPressed={sp.settingsActive}
@@ -7095,9 +7096,10 @@ function directoryRowAsSummary(row: NavigationDirectoryRow): NavigationDirectory
  * window's turns are all on its one owner, so none count as elsewhere.
  */
 function readAttentionCounts(ownerCounts: NavigationCounts | undefined, remoteWindow: boolean) {
-  const activeRemote = remoteWindow ? 0 : ownerCounts?.activeRemote ?? 0;
+  const activeTotal = ownerCounts?.active ?? 0;
+  const activeRemote = remoteWindow ? 0 : Math.min(activeTotal, ownerCounts?.activeRemote ?? 0);
   return {
-    activeLocal: (ownerCounts?.active ?? 0) - activeRemote,
+    activeLocal: activeTotal - activeRemote,
     activeRemote,
     review: ownerCounts?.review ?? 0,
     approval: ownerCounts?.approval ?? 0,

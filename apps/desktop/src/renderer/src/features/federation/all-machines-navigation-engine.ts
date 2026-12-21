@@ -66,6 +66,7 @@ export type AllMachinesClock = {
 };
 
 export type ConsolidatedDirectorySummary = NavigationDirectorySummary & {
+  counts: NavigationCounts;
   consolidatedGroup: ConsolidatedProjectGroup;
   disambiguator?: string;
 };
@@ -156,10 +157,13 @@ function mergeOwnerCounts(owners: readonly OwnerNavigationState[]): {
       continue;
     }
     total += c.total;
-    if (owner.isLocal) {
-      active += c.active;
-    } else {
+    // NavigationCounts.active includes activeRemote per contract; local active
+    // is derived by subtracting activeRemote.
+    active += c.active;
+    if (!owner.isLocal) {
       activeRemote += c.active;
+    } else if (c.activeRemote && c.activeRemote > 0) {
+      activeRemote += c.activeRemote;
     }
     pinned += c.pinned ?? 0;
     unread += c.unread;
@@ -992,6 +996,8 @@ export class AllMachinesNavigationEngine {
         path: localMember?.path ?? group.members[0]?.path,
         repositoryKey: group.repositoryKey,
         repositoryKeys: group.repositoryKeys,
+        ...(localMember?.row.pinnedRank ? { pinnedRank: localMember.row.pinnedRank } : {}),
+        counts: group.counts,
         threadKeys: groupThreads.map((t) => threadSummaryIdentityKey(t)),
         needsAttentionCount: group.counts.active + group.counts.review,
         latestUpdatedAt: group.latestActivityAt || undefined,
