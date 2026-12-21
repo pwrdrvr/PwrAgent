@@ -78,7 +78,7 @@ import { getMainLogger } from "../log";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import type { RemoteThreadTargetStore } from "../storage/remote-thread-target-store";
 import { FederatedSearchService } from "./federated-search-service";
-import type { FederationBackendOperations } from "./federation-backend-bridge";
+import type { ThreadToolBackend } from "./owner-access";
 import {
   collectFederationHostInfo,
   collectFederationLoadStatus,
@@ -600,7 +600,7 @@ function discoveryModelOption(summary: BackendSummary, model: BackendModelOption
  * goes looking for a tool that does not exist. A failure only drops the list.
  */
 async function listInstanceBackends(
-  backend: FederationBackendOperations,
+  backend: ThreadToolBackend,
 ): Promise<Pick<ListInstanceProjectsResult, "backends" | "backendsError">> {
   try {
     const response = await backend.listBackends({});
@@ -1407,7 +1407,7 @@ async function readInstanceNavigation(runtime: ThreadToolsOwner, instance: Resol
 function backendFor(
   runtime: ThreadToolsOwner,
   instance: ResolvedInstance,
-): FederationBackendOperations {
+): ThreadToolBackend {
   return instance.isLocal || !instance.target
     ? runtime.localBackend()
     : runtime.remoteBackend(instance.target);

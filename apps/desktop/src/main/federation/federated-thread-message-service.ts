@@ -19,7 +19,7 @@ import type {
 } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
 import { getMainLogger } from "../log";
 import type { RemoteThreadTargetStore } from "../storage/remote-thread-target-store";
-import type { FederationBackendOperations } from "./federation-backend-bridge";
+import type { ThreadToolBackend } from "./owner-access";
 import { isFederationPeerUnavailableError } from "./federation-peer-unavailable-error";
 import { hasFederationErrorCode } from "./federation-rpc";
 import { lookupFederationArchivedThreads } from "./federation-collection-client";
@@ -29,7 +29,7 @@ import {
 } from "./owner-access";
 
 type ResolvedRemoteThread = {
-  backend: FederationBackendOperations;
+  backend: ThreadToolBackend;
   peer: {
     target: FederationRemoteTarget;
     label: string;
@@ -275,7 +275,7 @@ async function sendToRemoteThread(
     throw new Error("Queued message replacement is unavailable on this instance.");
   }
   await request.beforeDelivery?.();
-  let turn: Awaited<ReturnType<FederationBackendOperations["startTurn"]>>;
+  let turn: Awaited<ReturnType<ThreadToolBackend["startTurn"]>>;
   try {
     turn = request.replaceQueueEntryId
       ? await match.backend.replaceQueuedMessage!({

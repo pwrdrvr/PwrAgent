@@ -1,5 +1,5 @@
 import type { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
-import type { TurnEngine } from "./federation-coordinator";
+import type { EngineResolver, TurnEngine } from "./federation-coordinator";
 import { durableFileGrants, durableFileLayout, receiveDurableFiles } from "./pwf3-durable-turn";
 import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contracts/remote-projects";
@@ -2101,9 +2101,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   private readonly searches = new Map<string, AbortController | null>();
 
   constructor(private readonly native: () => Client | undefined,
-    private readonly roots: () => readonly string[], ...args: Args) {
-    super(args[0], args[1], args[2], args[3], native);
-    this.localId = args[3];
+    private readonly roots: () => readonly string[], rpc: Args[0],
+    transform?: Args[1], prepare?: Args[2], localId?: Args[3], preferred?: EngineResolver) {
+    super(rpc, transform, prepare, localId, native, preferred);
+    this.localId = localId;
   }
 
   private readonly localId: Args[3];
@@ -2326,8 +2327,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   }
 
   override async readThread(request: Input<"readThread">): ReturnType<Backend["readThread"]> {
-    const native = this.engines().native();
-    if (native) return native.history(request);
+    const selected = this.engines().available();
+    if (selected) return selected.history(request);
     if (request.before?.startsWith(historyPrefix)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
     return super.readThread(request);
   }

@@ -153,6 +153,18 @@ import { getScheduledThreadActionService } from "../scheduled-actions/scheduled-
 import { bundledSkillRootAliases } from "../agent-tools/bundled-skill-root";
 import { selectStaleDirectoryGitStatusKeys } from "../app-server/directory-git-status-refresh-policy";
 
+type MessagingBackend = Pick<FederationBackendOperations,
+  "readMessagingPlatformStatuses" | "resolveThread" | "lookupArchivedThreads" |
+  "approveGuardianDeniedAction" | "cancelQueuedTurn" | "cancelScheduledThreadAction"
+  | "cancelThreadExecutionModeQueue" | "compactThread" | "createScheduledThreadAction"
+  | "ensureDirectoryLaunchpad" | "handoffThreadWorkspace" | "interruptTurn" | "listBackends"
+  | "listScheduledThreadActions" | "listSkills" | "materializeDirectoryLaunchpad" | "readQueuedTurn"
+  | "readThread" | "readTranscriptImage" | "readTurnAssistantReply" | "resolveThreadAdmissionState"
+  | "sendScheduledThreadActionNow" | "setAcpSessionRuntimeOption" | "setThreadExecutionMode"
+  | "setThreadLock" | "setThreadModelSettings" | "startReview" | "startThread" | "startTurn"
+  | "steerTurn" | "submitServerRequest" | "supportsMessagingPdfTools" | "updateScheduledThreadAction"
+>;
+
 export type DesktopMessagingFederationBridge = {
   connectedPeerTargets(): Array<{
     target: FederationRemoteTarget;
@@ -169,7 +181,7 @@ export type DesktopMessagingFederationBridge = {
     consumerId: string,
     subscriptions: readonly FederationEventSubscription[],
   ): FederationEventSubscription[];
-  remoteBackend(target: FederationRemoteTarget): FederationBackendOperations;
+  remoteBackend(target: FederationRemoteTarget): MessagingBackend;
   remoteNavigationQueryPage?(target: FederationRemoteTarget, request: NavigationQueryRequest,
     rpcOptions?: { deadlineAt: number; signal: AbortSignal }): Promise<NavigationQueryPage>;
   remoteNavigationSelectedDetail?(target: FederationRemoteTarget, request: NavigationSelectedDetailRequest): Promise<NavigationSelectedDetailResponse>;
@@ -1028,7 +1040,7 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
   private async resolveRemoteAssistantMessageImages(
     request: AssistantImageRequest,
     target: FederationRemoteTarget,
-    remote: FederationBackendOperations,
+    remote: MessagingBackend,
   ): Promise<MessagingImagePart[]> {
     const message = await this.readRemoteAssistantMessage(request, target, remote);
     if (!message) {
@@ -1053,7 +1065,7 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
   private async readRemoteAssistantMessage(
     request: AssistantImageRequest,
     target: FederationRemoteTarget,
-    remote: FederationBackendOperations,
+    remote: MessagingBackend,
   ): Promise<AppServerThreadMessage | undefined> {
     if (
       request.turnId
@@ -1582,7 +1594,7 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
 
   private remoteBackend(
     target: FederationTarget | undefined,
-  ): FederationBackendOperations | undefined {
+  ): MessagingBackend | undefined {
     if (!target || !isRemoteFederationTarget(target) || !this.federation) {
       return undefined;
     }

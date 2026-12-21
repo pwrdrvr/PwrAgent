@@ -4,7 +4,7 @@ import { directorySummary } from "./pwf3-directory";
 import { LegacyDirectoryReceivers, type LegacyPeer, directoryDelta, directoryPage as FEDERATION_PEER_DIRECTORY_PAGE_METHOD } from "./legacy-directory";
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
 import { TranscriptDelivery } from "./transcript-delivery";
-import { FederationCoordinator } from "./federation-coordinator";
+import { FederationCoordinator, type OwnerEngineProvider } from "./federation-coordinator";
 import { LegacyV2Engine } from "./legacy-thread-engine";
 import { Pwf3Engine } from "./pwf3-thread-engine";
 import { admittedDetails, admittedQueues, detailReadKey, queueReadKey } from "../app-server/detail-admission";
@@ -1482,6 +1482,8 @@ function eventClassAllowedByCapabilities(
 }
 
 export class DesktopFederationRuntime {
+  constructor(private readonly preferredEngine?: OwnerEngineProvider) {}
+
   private readonly messagingAttachmentExports = new FederationMessagingAttachmentExports({
     directory: path.join(resolveActiveProfileDir(), "state", "messaging-attachment-exports"),
     native: peer => this.application?.client(peer),
@@ -4405,6 +4407,7 @@ export class DesktopFederationRuntime {
         });
       },
       () => this.ensureLocalInstanceId(),
+      this.preferredEngine && (() => this.preferredEngine?.(target)),
     );
   }
 
@@ -5066,16 +5069,7 @@ export class DesktopFederationRuntime {
     if (request.query.kind === "exact" && request.query.resolveFromOwners) {
       throw new Error("Owner-resolved navigation is available only to this machine's viewer inventory.");
     }
-    const engine = FederationCoordinator.sidebar(request, {
-      native: () => {
-        const navigation = this.nativeReader(target);
-        return navigation ? new Pwf3Engine({ navigation, peer: target.instanceId }) : undefined;
-      },
-      legacy: () => {
-        this.assertRemoteNavigationQueryProtocol(target);
-        return new LegacyV2Engine(this.rpcFor(target));
-      },
-    });
+    const engine = FederationCoordinator.sidebar(request, this.navigationEngines(target));
     return async page => {
       try {
         const result = await engine.sidebar(navigationRequestForOwner(page, target), rpcOptions);
@@ -5196,15 +5190,16 @@ export class DesktopFederationRuntime {
     }
   }
 
-  private navigationEngine(target: FederationRemoteTarget) {
-    return FederationCoordinator.remote({
-      native: () => {
+  private navigationEngines(target: FederationRemoteTarget) {
+    return FederationCoordinator.bind({
+      preferred: this.preferredEngine && (() => this.preferredEngine?.(target)),
+      client: () => {
         const navigation = this.nativeReader(target);
-        return navigation && new Pwf3Engine({ navigation, peer: target.instanceId });
+        return navigation && { navigation, peer: target.instanceId };
       },
-      legacy: () => {
+      rpc: () => {
         this.assertRemoteNavigationQueryProtocol(target);
-        return new LegacyV2Engine(this.rpcFor(target));
+        return this.rpcFor(target);
       },
     });
   }
@@ -5214,7 +5209,7 @@ export class DesktopFederationRuntime {
     request: NavigationSelectedDetailRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationSelectedDetailResponse> {
-    const engine = this.navigationEngine(target);
+    const engine = FederationCoordinator.remote(this.navigationEngines(target));
     let response: NavigationSelectedDetailResponse;
     try {
       response = await engine.selectedDetail(request, rpcOptions);
@@ -5255,7 +5250,7 @@ export class DesktopFederationRuntime {
     request: NavigationQueueProjectionRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationQueueProjection> {
-    const engine = this.navigationEngine(target);
+    const engine = FederationCoordinator.remote(this.navigationEngines(target));
     try {
       const page = await engine.queue(request, rpcOptions);
       rpcOptions?.signal?.throwIfAborted();
@@ -12349,8 +12344,8 @@ function localBackendOperations(
 
 let runtime: DesktopFederationRuntime | undefined;
 
-export function initializeDesktopFederationRuntime(): DesktopFederationRuntime {
-  runtime ??= new DesktopFederationRuntime();
+export function initializeDesktopFederationRuntime(preferredEngine?: OwnerEngineProvider): DesktopFederationRuntime {
+  runtime ??= new DesktopFederationRuntime(preferredEngine);
   return runtime;
 }
 

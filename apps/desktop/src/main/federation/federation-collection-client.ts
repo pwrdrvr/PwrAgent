@@ -227,7 +227,7 @@ export async function readFederationProjectSnapshot(
 }
 
 export async function lookupFederationArchivedThreads(
-  backend: FederationBackendOperations,
+  backend: Pick<FederationBackendOperations, "lookupArchivedThreads">,
   scope: AppServerBackendKind,
   threadIds: readonly string[],
   rpcOptions: FederationRpcRequestOptions = { deadlineAt: Date.now() + 10_000 },

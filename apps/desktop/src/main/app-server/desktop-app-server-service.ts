@@ -715,7 +715,7 @@ import {
 } from "../../shared/ipc";
 import { githubPrAccessTargetKey } from "../../shared/github-pr-access";
 import {
-  type RemoteOwner,
+  type ThreadBackend,
   threadCommands,
   getThreadOwner,
   existingThreadOwner,
@@ -944,7 +944,7 @@ const appServerLog = getMainLogger("pwragent:app-server");
  */
 function remoteProjectForgeOwner(request: {
   federationTarget?: FederationTarget;
-}): RemoteOwner | undefined {
+}): ThreadBackend | undefined {
   const target = request?.federationTarget;
   if (!target || !isRemoteFederationTarget(target)) return undefined;
   const runtime = getThreadOwner();
@@ -962,7 +962,7 @@ function remoteProjectForgeOwner(request: {
  * not advertise Settle, or grants this machine no `thread_navigation`, is
  * refused here rather than asked.
  */
-function remoteSettleOwner(target: FederationRemoteTarget): RemoteOwner {
+function remoteSettleOwner(target: FederationRemoteTarget): ThreadBackend {
   const runtime = getThreadOwner();
   if (!runtime.remoteTargetSupportsCapability(target, THREAD_SETTLE_FEDERATION_CAPABILITY)) {
     throw new Error("The owning instance does not support Settle. Update PwrAgent there to settle its threads.");

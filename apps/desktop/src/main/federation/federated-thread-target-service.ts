@@ -12,20 +12,22 @@ import type {
 import { formatFederationPeerDisplayLabel } from "@pwragent/shared/contracts/federation";
 import { getMainLogger } from "../log";
 import type { RemoteThreadTargetStore } from "../storage/remote-thread-target-store";
-import type { FederationBackendOperations } from "./federation-backend-bridge";
+import type { ThreadToolBackend } from "./owner-access";
 import { hasFederationErrorCode } from "./federation-rpc";
 import { lookupFederationArchivedThreads } from "./federation-collection-client";
 import { IterableMapper } from "@shutterstock/p-map-iterable";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
 
-export type FederatedThreadTargetRuntime = {
+type Lookup = Pick<ThreadToolBackend, "resolveThread" | "lookupArchivedThreads">;
+
+export type FederatedThreadTargetRuntime<B extends Lookup = ThreadToolBackend> = {
   connectedPeerTargets(): Array<{
     target: FederationRemoteTarget;
     label: string;
     capabilities: FederationCapability[];
   }>;
   health(): Promise<FederationHealthStatus>;
-  remoteBackend(target: FederationRemoteTarget): FederationBackendOperations;
+  remoteBackend(target: FederationRemoteTarget): B;
 };
 
 export type FederatedThreadTargetRequest = {
@@ -35,8 +37,8 @@ export type FederatedThreadTargetRequest = {
   resolutionMode?: "remembered_only" | "discover_only";
 };
 
-export type ResolvedFederatedThreadTarget = {
-  backend: FederationBackendOperations;
+export type ResolvedFederatedThreadTarget<B extends Lookup = ThreadToolBackend> = {
+  backend: B;
   peer: {
     target: FederationRemoteTarget;
     label: string;
@@ -58,12 +60,12 @@ export class FederatedThreadTargetError extends Error {
 
 const log = getMainLogger("pwragent:federated-thread-target");
 
-export async function resolveFederatedThreadTarget(params: {
-  runtime: FederatedThreadTargetRuntime;
+export async function resolveFederatedThreadTarget<B extends Lookup>(params: {
+  runtime: FederatedThreadTargetRuntime<B>;
   targetStore?: RemoteThreadTargetStore;
   request: FederatedThreadTargetRequest;
   remember?: boolean;
-}): Promise<ResolvedFederatedThreadTarget | undefined> {
+}): Promise<ResolvedFederatedThreadTarget<B> | undefined> {
   const { request, runtime, targetStore } = params;
   const rpcOptions = { deadlineAt: Date.now() + 10_000 };
   const connectedPeers = runtime.connectedPeerTargets();
@@ -129,7 +131,7 @@ export async function resolveFederatedThreadTarget(params: {
   // Discovery must finish to detect duplicate owners. Bound its concurrency
   // and one shared deadline; never turn the first reply into permission to
   // operate on an arbitrary owner. Remembered/explicit owners skip fan-out.
-  const matches: ResolvedFederatedThreadTarget[] = [];
+  const matches: ResolvedFederatedThreadTarget<B>[] = [];
   const results = new IterableMapper(peers, async (peer) => {
     try {
       return { match: await resolveThreadOnPeer(runtime, peer, request, rpcOptions) };
@@ -167,12 +169,12 @@ export async function resolveFederatedThreadTarget(params: {
   return match;
 }
 
-async function resolveThreadOnPeer(
-  runtime: FederatedThreadTargetRuntime,
+async function resolveThreadOnPeer<B extends Lookup>(
+  runtime: FederatedThreadTargetRuntime<B>,
   peer: ResolvedFederatedThreadTarget["peer"],
   request: FederatedThreadTargetRequest,
   rpcOptions: FederationRpcRequestOptions,
-): Promise<ResolvedFederatedThreadTarget | undefined> {
+): Promise<ResolvedFederatedThreadTarget<B> | undefined> {
   const checkDeadline = (): void => {
     if (rpcOptions.deadlineAt !== undefined && Date.now() >= rpcOptions.deadlineAt) {
       throw new Error("Federation owner resolution deadline expired.");
@@ -232,7 +234,7 @@ async function readRememberedTargets(
 
 async function rememberTarget(
   targetStore: RemoteThreadTargetStore | undefined,
-  match: ResolvedFederatedThreadTarget,
+  match: ResolvedFederatedThreadTarget<Lookup>,
   request: FederatedThreadTargetRequest,
 ): Promise<void> {
   if (!targetStore) {

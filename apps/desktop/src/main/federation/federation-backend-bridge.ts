@@ -1,8 +1,7 @@
-import { Pwf3Engine } from "./pwf3-thread-engine";
 import { assertPortableTurnInput, createOwnerThreadCommands } from "@pwragent/owner-core/owner-capabilities";
-import type { TurnEngine } from "./federation-coordinator";
+import type { EngineResolver, TurnEngine } from "./federation-coordinator";
 import { FederationCoordinator, type FederationProtocolEngine } from "./federation-coordinator";
-import { singleFlightRpcKey, LegacyV2Engine, legacyTurnContext, registerLegacyThreads, type EnvelopeAuthority } from "./legacy-thread-engine";
+import { singleFlightRpcKey, legacyTurnContext, registerLegacyThreads, type EnvelopeAuthority } from "./legacy-thread-engine";
 import type { CommandTag, Dispatch, DomainRead, Lookup, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
@@ -2783,6 +2782,7 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
     private readonly prepareTurnInput?: PrepareOutgoingFederationTurnInput,
     private readonly senderInstanceId?: () => FederationInstanceId,
     private readonly desktop?: () => DesktopDomainClient | undefined,
+    private readonly preferred?: EngineResolver,
   ) {
     super(rpc);
   }
@@ -2796,17 +2796,18 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
   }
 
   protected engines() {
-    const legacy = () => new LegacyV2Engine(this.rpc, async input => {
-      const items = this.qualifyThreadLinks(input);
-      return this.prepareTurnInput ? this.prepareTurnInput(items) : items;
-    });
-    return {
-      native: () => {
-        const client = this.desktop?.();
-        return client && new Pwf3Engine(client, 100, this.nativeTurns(client, legacy().turns), this.nativeHistory(client));
+    return FederationCoordinator.bind({
+      preferred: this.preferred,
+      client: () => this.desktop?.(),
+      rpc: () => this.rpc,
+      pageSize: 100,
+      prepare: async input => {
+        const items = this.qualifyThreadLinks(input);
+        return this.prepareTurnInput ? this.prepareTurnInput(items) : items;
       },
-      legacy,
-    };
+      turns: (client, legacy) => this.nativeTurns(client, legacy),
+      history: client => this.nativeHistory(client),
+    });
   }
 
   protocolEngine(): FederationProtocolEngine {
