@@ -107,13 +107,15 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
   } else if (!run?.running && (paused || disposition.pillKind === "paused")) return;
   const pending = run?.running?.claim;
   if (run?.running && (!pending || run.workflowId !== item.workflowId)) return;
-  // An interrupted verifier is read-only. An entirely new range needs its
-  // own investigation, and the old verifier's CAS can no longer complete it.
+  // A claim records admission, not continued coverage. At the same range,
+  // a missing prerequisite moves the current step back even after a crash.
+  const lostPrerequisite = pending && pending.headOid === item.headOid && pending.baseOid === git.baseTipCommit
+    && pending.policyKey === item.policyKey && disposition.nextStep?.step.id !== run?.running?.stepId;
+  // Verification is read-only. A new admission invalidates its completion CAS.
   const superseded = pending && run?.running?.stepId === "verify"
-    && (pending.baseOid !== git.baseTipCommit || pending.headOid !== item.headOid || pending.policyKey !== item.policyKey)
     && pending.projectKey === item.projectKey && pending.worktreePath === item.worktreePath
     && pending.branch === item.branch
-    && disposition.nextStep?.step.id === "investigate";
+    && (lostPrerequisite || disposition.nextStep?.step.id === "investigate");
   // A new pause blocks fresh work, but Continue needs the prior claim
   // settled first. Retire an obsolete verifier without starting a new one.
   const claim = superseded && !paused ? undefined : pending;
@@ -122,6 +124,7 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
   const current = claim ? item.plan.find((entry) => entry.step.id === run?.running?.stepId)
     : gate ? paused : disposition.nextStep;
   const reconcileOnly = Boolean(claim && (superseded || claim.policyKey !== item.policyKey || claim.baseBranch !== item.baseBranch
+    || lostPrerequisite
     || (current?.step.kind !== "rebase" && claim.baseOid !== git.baseTipCommit)
     || (current?.step.kind === "open_pr" && claim.headOid !== item.headOid)));
   // A removed custom prompt still needs a receipt lookup. Never dispatch its old text.
