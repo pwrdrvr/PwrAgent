@@ -270,7 +270,7 @@ describe("StarMapThreadCard stacked pull request visibility", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     try {
       const base = cardProps();
-      const { container } = render(
+      const { container, rerender } = render(
         <StarMapThreadCard
           {...base}
           thread={{ ...base.thread, prs: [reopenedGithub, sameNumberGitlab] }}
@@ -279,11 +279,20 @@ describe("StarMapThreadCard stacked pull request visibility", () => {
       const chipUrls = [...container.querySelectorAll("[data-pr-url]")]
         .map((node) => node.getAttribute("data-pr-url"));
       expect(chipUrls).toEqual([reopenedGithub.url, sameNumberGitlab.url]);
-      expect(errorSpy).not.toHaveBeenCalledWith(
-        expect.stringContaining("Encountered two children with the same key"),
-        expect.anything(),
-        expect.anything(),
+      const duplicateKeyLogged = errorSpy.mock.calls.some(
+        ([first]) => typeof first === "string" && first.includes("Encountered two children with the same key"),
       );
+      expect(duplicateKeyLogged).toBe(false);
+
+      // Removing the first PR keeps the second PR's chip cleanly rendered.
+      rerender(
+        <StarMapThreadCard
+          {...base}
+          thread={{ ...base.thread, prs: [sameNumberGitlab] }}
+        />,
+      );
+      expect([...container.querySelectorAll("[data-pr-url]")].map((node) => node.getAttribute("data-pr-url")))
+        .toEqual([sameNumberGitlab.url]);
     } finally {
       errorSpy.mockRestore();
     }
