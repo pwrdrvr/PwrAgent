@@ -8,7 +8,11 @@ import {
   type SubthreadWorktreeBase,
   type ThreadWorktreeAvailability,
 } from "../../lib/subthread-launchpads";
-import { readNavigationPresentationOrder, type NavigationPresentationOrder } from "./navigation-presentation-order";
+import {
+  readNavigationPresentationOrder,
+  type NavigationPresentationEntry,
+  type NavigationPresentationOrder,
+} from "./navigation-presentation-order";
 import type { CompactStackMembership } from "@pwragent/shared/stacks/stack-status";
 import { stackMembershipForPr } from "../stacks/stack-pr-data";
 import type { useBoundedNavigationWindow } from "../../lib/useBoundedNavigationWindow";
@@ -1371,6 +1375,7 @@ type SidebarPageStateCache = {
   pagesById: Map<string, unknown>;
   allMachines: boolean;
   allMachinesThreads: NavigationThreadSummary[] | undefined;
+  allMachinesDirectories: SidebarProps["directories"] | undefined;
   browseMode: SidebarProps["browseMode"];
   pinnedGroupShown: boolean;
   rowsByKey: Map<string, NavigationThreadSummary>;
@@ -1383,10 +1388,52 @@ type SidebarPageStateCache = {
   result: SidebarPageStateResult;
 };
 
+/**
+ * Synthesize `NavigationPresentationOrder` entries for the All Machines window,
+ * which aggregates consolidated directories outside single-owner `pagedNavigation`
+ * resources. Without this, `DirectoriesList` receives an empty presentation map
+ * and renders zero rows under every expanded project.
+ */
+function buildAllMachinesDirectoryOrder(
+  directories: readonly NavigationDirectorySummary[],
+  rowsByKey: ReadonlyMap<string, NavigationThreadSummary>,
+  now: number,
+): NavigationPresentationOrder {
+  const order = new Map<string, NavigationPresentationEntry[]>();
+  for (const directory of directories) {
+    const threadKeys = (directory as { threadKeys?: readonly string[] }).threadKeys;
+    if (!threadKeys || threadKeys.length === 0) continue;
+    const pinnedEntries: NavigationPresentationEntry[] = [];
+    const rootEntries: NavigationPresentationEntry[] = [];
+    const snoozedEntries: NavigationPresentationEntry[] = [];
+    const settledEntries: NavigationPresentationEntry[] = [];
+    for (const key of threadKeys) {
+      const row = rowsByKey.get(key);
+      if (!row) continue;
+      const entry: NavigationPresentationEntry = { key, placement: { kind: "root" } };
+      if (isSettledThread(row)) {
+        settledEntries.push(entry);
+      } else if (isThreadSnoozed(row, now)) {
+        snoozedEntries.push(entry);
+      } else if (isPinnedThread(row)) {
+        pinnedEntries.push(entry);
+      } else {
+        rootEntries.push(entry);
+      }
+    }
+    if (pinnedEntries.length > 0) order.set(`directory-pins:${directory.key}`, pinnedEntries);
+    if (rootEntries.length > 0) order.set(`directory:${directory.key}`, rootEntries);
+    if (snoozedEntries.length > 0) order.set(`directory-snoozed:${directory.key}`, snoozedEntries);
+    if (settledEntries.length > 0) order.set(`directory-settled:${directory.key}`, settledEntries);
+  }
+  return order;
+}
+
 function computeSidebarPageState(params: {
   prev: SidebarPageStateCache | undefined;
   resources: SidebarProps["pagedNavigation"] extends { resources: infer R } | undefined ? R | undefined : undefined;
   isAllMachines: boolean;
+  directories: SidebarProps["directories"];
   threads: NavigationThreadSummary[];
   browseMode: SidebarProps["browseMode"];
   pinnedGroupShown: boolean;
@@ -1402,6 +1449,7 @@ function computeSidebarPageState(params: {
     prev,
     resources,
     isAllMachines,
+    directories,
     threads,
     browseMode,
     pinnedGroupShown,
@@ -1416,7 +1464,7 @@ function computeSidebarPageState(params: {
   let pagesSame = Boolean(
     prev
     && prev.allMachines === isAllMachines
-    && (!isAllMachines || prev.allMachinesThreads === threads)
+    && (!isAllMachines || (prev.allMachinesThreads === threads && prev.allMachinesDirectories === directories))
     && prev.browseMode === browseMode
     && prev.pinnedGroupShown === pinnedGroupShown
     && prev.rowsByKey === rowsByKey
@@ -1494,7 +1542,9 @@ function computeSidebarPageState(params: {
       && (truncatedReactionKeys.has(key)
         || passesNavigationReactionFilter(rowsByKey.get(key)?.reactions, reactionFilter)))
     : scopedKeys;
-  const order = readNavigationPresentationOrder(resources ?? new Map());
+  const order = isAllMachines && !resources
+    ? buildAllMachinesDirectoryOrder(directories, rowsByKey, snoozeClockNow ?? Date.now())
+    : readNavigationPresentationOrder(resources ?? new Map());
   const kept = visibleKeys === scopedKeys ? undefined : new Set(visibleKeys);
   const result: SidebarPageStateResult = {
     visibleKeys,
@@ -1509,6 +1559,7 @@ function computeSidebarPageState(params: {
     pagesById,
     allMachines: isAllMachines,
     allMachinesThreads: isAllMachines ? threads : undefined,
+    allMachinesDirectories: isAllMachines ? directories : undefined,
     browseMode,
     pinnedGroupShown,
     rowsByKey,
@@ -2117,6 +2168,7 @@ function SidebarContent(props: SidebarProps) {
       prev: resourcePagesRef.current,
       resources: props.pagedNavigation?.resources,
       isAllMachines: props.allMachines === true,
+      directories: props.directories,
       threads: props.threads,
       browseMode: props.browseMode,
       pinnedGroupShown,
@@ -2132,6 +2184,7 @@ function SidebarContent(props: SidebarProps) {
     return next.result;
   }, [
     props.allMachines,
+    props.directories,
     props.threads,
     props.pagedNavigation?.resources,
     props.browseMode,

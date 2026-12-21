@@ -815,7 +815,7 @@ export class AllMachinesNavigationEngine {
           ...(owner.federationTarget ? { federationTarget: owner.federationTarget } : {}),
           attentionView: { id: this.attentionViewId, promoteOnTurnEnd },
           pageSize: ALL_MACHINES_DIRECTORY_PAGE_SIZE,
-          query: { kind: "directory", directoryKey: dir.key },
+          query: { kind: "directory", directoryKey: dir.key, settled: "exclude" },
         });
         if (!this.isRunCurrent(owner.instanceId, qEpoch, oGen)) return;
         const currentState = this.ownersById.get(owner.instanceId);
@@ -893,6 +893,7 @@ export class AllMachinesNavigationEngine {
               {
                 kind: "directory",
                 directoryKey: dir.key,
+                settled: "exclude",
                 ...(wired.threadFilter ? { threadFilter: wired.threadFilter } : {}),
               },
               ALL_MACHINES_DIRECTORY_PAGE_SIZE,
