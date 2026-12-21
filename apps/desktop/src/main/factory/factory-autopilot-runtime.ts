@@ -2121,19 +2121,23 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
       : [...knownProjects.keys()].flatMap((projectKey) =>
         store.listRuns(projectKey, 100).filter((run) => run.prNumber === prNumber));
 
-    if (candidateRuns.length === 0) return;
+    const matches = candidateRuns.filter(run => run.prNumber === prNumber
+      && (!repository || run.repository.toLowerCase() === repository.toLowerCase())
+      && (!run.prUrl || !event.url || run.prUrl.toLowerCase() === event.url.toLowerCase()));
+    if (matches.length === 0) return;
     const key = event.prKey || event.url.toLowerCase();
+    const headOid = event.headSha || pr.headSha;
+    // Apply irreversible edges for every project before the first asynchronous guard.
+    // Only the remaining snapshot work can be coalesced.
+    for (const run of matches) {
+      engine.revokePrAuthority(run, { headOid, baseOid: pr.baseSha, lifecycle });
+    }
     if (isBaseOnlyTransition(event)) {
-      if (!repository || !pr.baseSha || !pr.headSha || lifecycle !== "open") return;
+      if (!pr.baseSha || lifecycle !== "open") return;
       // A guard/policy lookup may still own a preceding head or check transition.
       // Keep that transition and refresh its base without starting a second lookup.
       const pending = pendingPrObservations.get(key);
       if (pending) pending.baseOid = pr.baseSha;
-      for (const run of candidateRuns) {
-        if (run.repository.toLowerCase() !== repository.toLowerCase() || run.prNumber !== prNumber) continue;
-        if (run.prUrl && run.prUrl.toLowerCase() !== event.url.toLowerCase()) continue;
-        engine.invalidatePrBase(run, pr.headSha, pr.baseSha);
-      }
       return;
     }
     const token = { baseOid: pr.baseSha };
@@ -2142,10 +2146,8 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     const superseded = () => lifecycle !== "merged" && pendingPrObservations.get(key) !== token;
 
     void (async () => {
-      for (const run of candidateRuns) {
+      for (const run of matches) {
         if (superseded()) return;
-        if (run.prNumber !== prNumber) continue;
-        if (run.prUrl && event.url && run.prUrl.toLowerCase() !== event.url.toLowerCase()) continue;
         rememberProject(run.projectKey, run.repository);
         try {
           const runGuards = await readGuardsForContext({
@@ -2157,7 +2159,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
           if (superseded()) return;
           const effectiveMode = (await readPolicy(run.projectKey)).policy.autopilot.mode;
           if (!options.leaseHeld() || superseded()) return;
-          const observedHead = event.headSha || pr.headSha || run.headOid;
+          const observedHead = headOid || run.headOid;
           const transition = engine.applyEvent(run.projectKey, run.id, {
             kind: "pr_observed",
             effectiveMode,

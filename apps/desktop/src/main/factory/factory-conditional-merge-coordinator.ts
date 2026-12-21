@@ -7,6 +7,7 @@ import type {
 import {
   conditionalHumanSeats,
   evaluateConditionalMergeGate,
+  failedTurnDecision,
   type ConditionalMergeObservation,
   type ConditionalMergeViolationKind,
 } from "@pwragent/owner-core/factory-conditional-merge";
@@ -491,7 +492,8 @@ export function createFactoryConditionalMergeCoordinator(
           ...saved, assessment: undefined, riskBand: undefined, filledHumanSeats: undefined,
           requiredHumanSeats: undefined, recommendation: "hold", ...inspected?.evidence,
         };
-        let evaluation = inspected?.evaluation ?? {
+        // Terminal turn outcomes belong to this binding, independently of PR evidence.
+        let evaluation = inspected?.evaluation ?? failedTurnDecision(saved, activeOverride, observed.headOid) ?? {
           outcome: "wait" as const,
           nextStatus: activeOverride === "completed" ? "waiting_review_and_ci" as const : saved.status as "waiting_turn" | "waiting_review_and_ci",
           reason: "Unable to verify current policy, authority or PR evidence. Check project settings and retry.",

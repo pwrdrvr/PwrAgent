@@ -319,6 +319,21 @@ export type ConditionalMergeEvaluation =
       reason: string;
     };
 
+export function failedTurnDecision(
+  gate: FactoryConditionalMergeGate,
+  outcome: ConditionalMergeObservation["turnOutcome"],
+  headOid?: string,
+): Extract<ConditionalMergeEvaluation, { outcome: "abort" }> | undefined {
+  if (gate.status !== "waiting_turn" || (outcome !== "failed" && outcome !== "interrupted"
+    && outcome !== "cancelled" && outcome !== "archived")) return undefined;
+  return {
+    outcome: "abort",
+    violationKind: "turn_failed",
+    targetHeadOid: headOid ?? gate.targetHeadOid,
+    reason: `Follow-up turn ended with status "${outcome}" before merge readiness.`,
+  };
+}
+
 export function conditionalHumanSeats(observation: ConditionalMergeObservation, policy: FactoryPolicy) {
   const band = observation.riskBand;
   const configured = band && policy.seats.byBand[band];
@@ -397,19 +412,8 @@ export function evaluateConditionalMergeGate(input: {
   }
 
   if (gate.status === "waiting_turn") {
-    if (
-      observation.turnOutcome === "failed"
-      || observation.turnOutcome === "interrupted"
-      || observation.turnOutcome === "cancelled"
-      || observation.turnOutcome === "archived"
-    ) {
-      return {
-        outcome: "abort",
-        violationKind: "turn_failed",
-        targetHeadOid: observation.headOid ?? gate.targetHeadOid,
-        reason: `Follow-up turn ended with status "${observation.turnOutcome}" before merge readiness.`,
-      };
-    }
+    const failure = failedTurnDecision(gate, observation.turnOutcome, observation.headOid);
+    if (failure) return failure;
     if (observation.turnOutcome !== "completed") {
       return {
         outcome: "wait",

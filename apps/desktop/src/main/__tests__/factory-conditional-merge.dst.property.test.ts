@@ -1777,3 +1777,42 @@ it("does not deliver a buffered archive to a gate rearmed on another thread", as
   await archive;
   expect(engine.readRun(PROJECT_KEY, run.id)?.conditionalMergeGate?.status).toBe("waiting_turn");
 });
+
+it.each(["archived", "cancelled", "interrupted", "failed"] as const)(
+  "retains the %s outcome while discarding a stale PR inspection", async (status) => {
+    const engine = new FactoryAutopilotEngine(createMemoryAutopilotStore());
+    const policy = defaultFactoryPolicy({ ref: "main", commitOid: BASE_SHA, found: true });
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const decisions: string[] = [];
+    const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+      readPolicy: async () => policy,
+      readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      readLiveObservation: async () => {
+        started.resolve();
+        await resume.promise;
+        return { ...mergeEvidence(HEAD_A, BASE_SHA), headOid: HEAD_A };
+      },
+      raiseDecisionTodo: async ({ violationKind }) => { decisions.push(violationKind); return { todoId: "decision" }; },
+      mergePullRequest: async () => { throw new Error("Unexpected merge"); },
+    });
+    const prUrl = `https://github.com/${REPO}/pull/42`;
+    const { run } = await coordinator.armGate({
+      projectKey: PROJECT_KEY, repository: REPO, prNumber: 42, prUrl, initialHeadOid: HEAD_A, baseOid: BASE_SHA,
+      threadBackend: "codex", threadId: "owner", threadRef: "owner", turnId: "turn",
+      policy, method: "squash", instructions: "", requestedSkills: [],
+    });
+    const terminal = coordinator.observeTurnEvent({ backend: "codex", threadId: "owner", turnId: "turn", status });
+    await started.promise;
+    engine.applyEvent(PROJECT_KEY, run.id, {
+      kind: "pr_observed", prNumber: 42, prUrl, at: 5,
+      headOid: status === "failed" ? HEAD_B : HEAD_A, baseOid: status === "failed" ? BASE_SHA : HEAD_B,
+    });
+    resume.resolve();
+    await terminal;
+    expect(decisions).toEqual(["turn_failed"]);
+    const gate = engine.readRun(PROJECT_KEY, run.id)?.conditionalMergeGate;
+    expect(gate).toMatchObject({ status: "aborted", decisionTodoId: "decision" });
+    expect(gate?.assessment).toBeUndefined();
+  },
+);

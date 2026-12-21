@@ -840,7 +840,7 @@ it.each(["unchanged", "merged", "blocked"] as const)("budgets a headless invento
   }
 });
 
-it("invalidates a saved Factory assessment once on a base-only advance without running automation", async () => {
+it.each(["base-only", "mixed"] as const)("budgets revocation on a %s advance", async (kind) => {
   const prev = process.env[SQLITE_WRITE_METRICS_ENV];
   process.env[SQLITE_WRITE_METRICS_ENV] = "1";
   const dir = await mkdtemp(path.join(tmpdir(), "factory-base-tip-"));
@@ -866,27 +866,43 @@ it("invalidates a saved Factory assessment once on a base-only advance without r
     threadRef: "fixture", method: "squash", requestedSkills: [], instructions: "", armedAt: 1, updatedAt: 1,
     status: "waiting_review_and_ci", assessment: mergeEvidence(headOid, baseOid).assessment, riskBand: "low",
   };
+  if (kind === "mixed") {
+    run.clientMergeQueue = {
+      status: "waiting", prNumber: 42, prUrl: url, headOid, method: "squash", armedBy: "operator", armedAt: 1, updatedAt: 1,
+    };
+  }
   store.saveRunAndObserveEntries(undefined, run, []);
+  const notified = Promise.withResolvers<void>();
   const calls: string[] = [];
   const runtime = createOwnerFactoryAutopilot({
     store, leaseHeld: () => true, resolveProjectDir: async () => dir,
     policyReader: { readDefaultBranchPolicy: async () => { calls.push("policy"); return { policy, warnings: [] }; } },
-    onTransition: () => { calls.push("automation"); },
+    onTransition: () => { calls.push("automation"); notified.resolve(); },
     onError: (message) => calls.push(message),
   });
   const pr = { provider: "github.com" as const, org: "northwind", repo: "Aster", number: 42, url,
     headSha: headOid, baseSha: baseOid, state: "passing" as const };
-  const advanced = { ...pr, baseSha: "c".repeat(40) };
+  const advanced = { ...pr, baseSha: "c".repeat(40), headSha: kind === "mixed" ? "d".repeat(40) : headOid };
   const event = computePrStatusTransition(pr, advanced);
   expect(event).toBeDefined();
-  const { writes } = await measureSqliteWrites(() => {
+  const { writes } = await measureSqliteWrites(async () => {
     runtime.observePrStatusTransition(event!);
     runtime.observePrStatusTransition(event!);
+    if (kind === "mixed") await notified.promise;
   });
   const saved = store.readRun(projectKey, run.id)!;
   expect(saved.baseOid).toBe(advanced.baseSha);
   expect(saved.conditionalMergeGate?.assessment).toBeUndefined();
   expect(saved.conditionalMergeGate?.recommendation).toBe("hold");
+  if (kind === "mixed") {
+    expect(saved.clientMergeQueue?.status).toBe("cancelled");
+    expect(writes.commits).toBe(2);
+    expectSqliteWriteBudget({
+      scenario: "factory-mixed-pr-revocation", writes,
+      note: "One synchronous commit revokes the claim and queue together. One guarded commit applies the latest PR snapshot.",
+    });
+    return;
+  }
   expect(calls).toEqual([]);
   expect(writes.commits).toBe(1);
   expectSqliteWriteBudget({
