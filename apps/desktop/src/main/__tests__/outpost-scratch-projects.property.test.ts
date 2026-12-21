@@ -2,6 +2,7 @@ import path from "node:path";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
+  classifyDirectory,
   classifyDirectoryInProfile,
   findConfiguredScratchProjectsRoot,
 } from "@pwragent/shared/directory-navigation";
@@ -77,6 +78,29 @@ describe("Outpost scratch projects model-based invariants", () => {
     );
     expect(findConfiguredScratchProjectsRoot(siblingScratch, workspaceRoots)).toBe(
       normalizeComparablePath(path.join(pwragentRoot, "projects", "beta")),
+    );
+
+    const legacyDescendant = path.join(legacyScratch, "subdir");
+    const siblingDescendant = path.join(siblingScratch, "subdir");
+    expect(
+      findConfiguredScratchProjectsRoot(legacyDescendant, workspaceRoots, { includeDescendants: true }),
+    ).toBe(normalizeComparablePath(path.join(pwragentRoot, "projects")));
+    expect(
+      findConfiguredScratchProjectsRoot(siblingDescendant, workspaceRoots, { includeDescendants: true }),
+    ).toBe(normalizeComparablePath(path.join(pwragentRoot, "projects", "beta")));
+  });
+
+  it("classifies unstamped Outpost scratch paths under ~/.pwragent/projects/<profile>/<scratch> as workspace", () => {
+    const outpostScratch = path.join("/Users/tester", ".pwragent", "projects", "t", "2026-12-20-a1b2c3");
+    const descriptor = classifyDirectory({
+      id: outpostScratch,
+      kind: "local",
+      path: outpostScratch,
+      label: "2026-12-20-a1b2c3",
+    });
+    expect(descriptor.kind).toBe("workspace");
+    expect(descriptor.key).toBe(
+      `workspace:${normalizeComparablePath(path.join("/Users/tester", ".pwragent", "projects", "t"))}`,
     );
   });
 
