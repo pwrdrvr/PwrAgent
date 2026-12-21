@@ -7,6 +7,7 @@ import { FederatedOperatorRequestService } from "../federation/federation-operat
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { FederationRouter } from "../federation/federation-router";
 import { FederationRpcEndpoint } from "../federation/federation-rpc";
+import { Pwf3OtlpExporter } from "../federation/pwf3-otlp-exporter";
 import { disposeOperatorRequestService, installOperatorRequestService, localOperatorQuestionOperations } from "../operator-requests/operator-request-runtime";
 import { OperatorRequestService } from "../operator-requests/operator-request-service";
 import { OperatorRequestStore } from "../storage/operator-request-store";
@@ -120,6 +121,39 @@ it.each([false, true])("uses live owner acknowledgements across rollback and upg
   sent.length = 0;
   checkCoverage(await queue.list(), threads);
   expect(sent).toHaveLength(2);
+});
+
+it("accounts once per shared capture and distinguishes routed fallback from acknowledged batches", async () => {
+  const { queue, owner, sent } = fixture(threads, true);
+  const exporter = new Pwf3OtlpExporter({ endpoint: "http://127.0.0.1:4318", intervalMs: 300_000 });
+  exporter.start();
+  onTestFinished(() => exporter.stop());
+  await queue.list({ refreshOwners: [] });
+  expect(sent).toHaveLength(0);
+  const refresh = () => queue.list({ refreshOwners: [target.instanceId] });
+  const results = await Promise.all([refresh(), refresh()]);
+  checkCoverage(results[0]!, threads);
+  expect(sent).toHaveLength(2);
+  owner.registerHandler("operatorRequests.list", envelope => {
+    const { backend, threadId } = envelope.params as OperatorRequestThread;
+    return localOperatorQuestionOperations.list({ backend, threadId });
+  });
+  checkCoverage(await refresh(), threads);
+  expect(sent).toHaveLength(5);
+  const metrics = exporter.buildMetricsPayload().resourceMetrics[0].scopeMetrics[0].metrics;
+  function summary(suffix: string) {
+    const metric = metrics.find(item => item.name === "pwragent.operator.queue." + suffix);
+    if (!metric || !("sum" in metric)) throw new Error("Missing queue counters");
+    return Object.fromEntries(metric.sum.dataPoints.map(point => {
+      const fields = Object.fromEntries(point.attributes.map(({ key, value }) =>
+        [key, "stringValue" in value ? value.stringValue : ""]));
+      return [fields.operation + "/" + fields.mode, Number(point.asInt)];
+    }));
+  }
+  expect(summary("operations")).toEqual({ "refresh/local": 1, "refresh/scoped": 2,
+    "list/complete": 1, "listPending/complete": 2, "list/fallback": 1, "list/thread": 1 });
+  expect(summary("scopes")).toEqual({ "refresh/local": 0, "refresh/scoped": 4,
+    "list/complete": 2, "listPending/complete": 4, "list/fallback": 2, "list/thread": 1 });
 });
 
 it("preserves both scopes for preview viewers that still send additionalThreads", async () => {

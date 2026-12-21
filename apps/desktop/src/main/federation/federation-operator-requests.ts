@@ -1,4 +1,5 @@
 import { setImmediate } from "node:timers/promises";
+import { recorder } from "@pwragent/shared/app-observability";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
 import type {
@@ -66,7 +67,10 @@ export class FederatedOperatorRequestService {
   private async readList(request: ListOperatorRequestsRequest, windowTarget?: FederationRemoteTarget): Promise<ListOperatorRequestsResponse> {
     const { federationTarget, refreshOwners, ...filter } = request;
     const target = federationTarget ?? windowTarget;
-    if (target) return this.readOwner(target, filter);
+    if (target) {
+      recorder?.operatorQueue?.(target.instanceId, "refresh", "window", filter.threadId ? 1 : 0);
+      return this.readOwner(target, filter);
+    }
     const local = this.options.localList();
     const changed = refreshOwners && new Set(refreshOwners);
     const response: ListOperatorRequestsResponse = {
@@ -90,7 +94,9 @@ export class FederatedOperatorRequestService {
       owner.threads.set(JSON.stringify([backend, threadId]), { backend, threadId });
     }
     const reads: Array<{ target: FederationRemoteTarget; query: QueueRead }> = [];
+    if (!owners.size) recorder?.operatorQueue?.(undefined, "refresh", "local", 0);
     for (const { target, threads } of owners.values()) {
+      recorder?.operatorQueue?.(target.instanceId, "refresh", changed ? "scoped" : "mounted", threads.size);
       const size = OPERATOR_REQUEST_BATCH_SIZE;
       const rows = [...threads.values()];
       for (let i = 0; i < rows.length; i += size) {

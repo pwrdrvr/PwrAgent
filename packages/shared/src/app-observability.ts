@@ -3,11 +3,13 @@ import type { RendererBatch } from "./renderer-metrics";
 export type Refresh = "threads.list" | "projects.list" | "navigation.page" | "owner.navigation"
   | "federation.navigation" | "git.status" | "forge.status" | "pull_requests.refresh"
   | "renderer.navigation" | "ipc.navigation";
-export type Operation = Refresh | "sqlite.begin" | "sqlite.commit" | "sqlite.rollback" | "sqlite.checkpoint"
+export type Operation = Refresh | "federation.request" | "sqlite.begin" | "sqlite.commit" | "sqlite.rollback" | "sqlite.checkpoint"
   | "sqlite.callback" | "sqlite.write" | "sqlite.write.implicit" | "event_loop.stall";
 export type Outcome = "ok" | "busy" | "error";
+export type QueueMode = "window" | "local" | "scoped" | "mounted" | "full" | "thread" | "complete" | "fallback" | "split" | "error";
 
 export interface AppRecorder {
+  operatorQueue?(owner: string | undefined, operation: "refresh" | "list" | "listPending", mode: QueueMode, scopes: number): void;
   /** Exact JSON size of a navigation snapshot, shared across its delivery layers. */
   readonly navigationBytes: WeakMap<object, number>;
   renderer(window: number, batch?: RendererBatch): void;

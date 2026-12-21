@@ -66,6 +66,7 @@ import type {
   FactoryPeerLocalItemsResponse,
 } from "@pwragent/shared/factory-workflow";
 import { CHECKOUT_FEDERATION_METHOD } from "../resource-checkouts/resource-checkout-service";
+import { recorder as appRecorder, type QueueMode } from "@pwragent/shared/app-observability";
 import { FACTORY_CPU_FEDERATION_METHOD, registerFactoryCpuFederationHandler } from "../resource-checkouts/factory-cpu-federation";
 import { readDirectoryGitRevisions } from "@pwragent/shared/navigation-metadata-dependencies";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
@@ -4309,9 +4310,23 @@ export class DesktopFederationRuntime {
     if (operation === "listPending" && !this.remotePeerAdvertisesCapability(target.instanceId, "pending_request_control")) {
       return emptyRead([]);
     }
-    return await this.rpcFor(target).request({
-      method: FEDERATION_OPERATOR_QUESTION_METHODS[operation], params: request,
-    });
+    const rpc = this.rpcFor(target);
+    const input = { method: FEDERATION_OPERATOR_QUESTION_METHODS[operation], params: request };
+    const observer = appRecorder;
+    if (!observer?.operatorQueue || (operation !== "list" && operation !== "listPending")) {
+      return await rpc.request(input);
+    }
+    const extra = "batchThreads" in request ? request.batchThreads?.length ?? 0 : 0;
+    const scopes = "threadId" in request && request.threadId ? 1 + extra : 0;
+    let mode: QueueMode = "error";
+    try {
+      const reply = await rpc.request<OperatorQuestionOperationResponse<K>>(input);
+      const batch = (reply as { batch?: unknown } | null)?.batch;
+      mode = batch === "complete" || batch === "split" ? batch : extra ? "fallback" : scopes ? "thread" : "full";
+      return reply;
+    } finally {
+      if (observer === appRecorder) observer.operatorQueue(target.instanceId, operation, mode, scopes);
+    }
   }
 
   /**
@@ -8214,7 +8229,13 @@ export class DesktopFederationRuntime {
       ));
       if (handled) return;
     }
-    await this.router?.routeEnvelope({ envelope, sourcePeerId });
+    const router = this.router;
+    const recorder = this.pwf3Observability.requestRecorder;
+    if (router && recorder && envelope.kind === "request") {
+      await recorder.traceRequest(sourcePeerId, envelope, () => router.routeEnvelope({ envelope, sourcePeerId }));
+    } else {
+      await router?.routeEnvelope({ envelope, sourcePeerId });
+    }
   }
 
   /** Owner → viewer PTY stream frame, routed directly when possible and

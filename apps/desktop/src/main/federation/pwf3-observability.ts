@@ -569,6 +569,10 @@ export class Pwf3ObservabilityHub {
     });
   }
 
+  get requestRecorder() {
+    return this.otlp;
+  }
+
   recordLegacyTransfer(params: {
     peerId: string;
     direction: "sent" | "received";
@@ -726,6 +730,10 @@ export class Pwf3ObservabilityHub {
     }
 
     const peersTruncated = allPeers.length > MAX_TELEMETRY_PEERS_RESULT;
+    const peers = allPeers.slice(0, MAX_TELEMETRY_PEERS_RESULT);
+    if (this.otlp) {
+      for (const peer of peers) peer.otlpPeer = this.otlp.knownPeer(peer.peerId);
+    }
     const recentTraffic60s = summarizeFederationTrafficHistory(
       { peerId: filterPeer, limit: params.topTalkersLimit },
       capturedAt,
@@ -740,7 +748,7 @@ export class Pwf3ObservabilityHub {
       otlpExporter: this.otlp
         ? { ...this.otlp.status(), source: this.otlpSource }
         : { enabled: false, source: "disabled" },
-      peers: allPeers.slice(0, MAX_TELEMETRY_PEERS_RESULT),
+      peers,
       peersTruncated,
       ...(params.includeCounters !== false ? { pwf3Counters: snapshotPwf3Telemetry() } : {}),
       resetsAndRefusals: {

@@ -1,7 +1,8 @@
 import { rendererFields, type RendererBatch } from "@pwragent/shared/renderer-metrics";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes, randomUUID } from "node:crypto";
-import { installRecorder, type Operation, type Outcome, type Refresh } from "@pwragent/shared/app-observability";
+import { installRecorder, type Operation, type Outcome, type QueueMode, type Refresh } from "@pwragent/shared/app-observability";
+import type { FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
 import type { FederationOtlpErrorKind } from "@pwragent/shared/contracts/federation-tools";
 import {
   clampOtlpExportIntervalMs,
@@ -13,6 +14,7 @@ import {
   OTLP_EXPORT_INTERVAL_MIN_MS,
   OTLP_EXPORT_INTERVAL_MS_ENV,
 } from "@pwragent/shared/otlp-export";
+import type { FederationRouteResult } from "./federation-router";
 import { getMainLogger } from "../log";
 
 export const PWF3_OTLP_ENDPOINT_ENV = OTLP_EXPORT_ENDPOINT_ENV;
@@ -29,6 +31,36 @@ const MAX_PENDING_LOGS = 64;
 const MAX_REFRESH_SPANS = 65;
 const SLOW_OPERATION_MS = 10;
 let processInstanceId: string | undefined;
+// Match the lifetime of service.instance.id, even across exporter toggles.
+// Never recycle a label for a different machine in the same time series.
+const peers = new Map<string, string>();
+const MAX_PEERS = 64;
+function peerLabel(id: string): string {
+  const known = peers.get(id);
+  if (known) return known;
+  if (peers.size >= MAX_PEERS || id.length > 128) return "other";
+  const label = "peer-" + (peers.size + 1);
+  peers.set(id, label);
+  return label;
+}
+
+const requestMethods = new Set(["operatorRequests.list", "operatorRequests.listPending", "operatorRequests.markSeen",
+  "operatorRequests.reply", "resourceCheckouts.authority.v2", "backend.getNavigationQueryPage", "backend.readThread"]);
+
+function requestMode(method: string, request: FederationRequestEnvelope, result: FederationRouteResult): string {
+  const input = request.params as Record<string, unknown> | undefined;
+  const reply = result.status === "handled" ? result.response?.result as Record<string, unknown> | undefined : undefined;
+  if (method === "operatorRequests.list" || method === "operatorRequests.listPending") {
+    if (reply?.batch === "split") return "split";
+    if (Array.isArray(input?.batchThreads)) return "batch";
+    return input?.threadId ? "thread" : "full";
+  }
+  if (method === "resourceCheckouts.authority.v2" && input?.operation === "catalog") {
+    if (reply?.unchanged === true) return "unchanged";
+    return input.ifRevision ? "conditional" : "catalog";
+  }
+  return "other";
+}
 const MAX_ATTRIBUTE_LENGTH = 128;
 
 const RPC_DURATION_BOUNDS_MS = [
@@ -265,6 +297,7 @@ export interface Pwf3OtlpExporterOptions {
 
 export const FEDERATION_BYTE_ACCOUNTING = "Observed PWF3 data frames and directory deltas before record encryption. Legacy counts encrypted envelopes. Network overhead is excluded.";
 type Measurement = {
+  attributes?: OtlpKeyValue[];
   name: Operation;
   elapsedMs: number;
   result: Outcome;
@@ -278,6 +311,7 @@ type RefreshTrace = {
 };
 
 type RefreshContext = {
+  attributes?: OtlpKeyValue[];
   slot: number;
   trace: RefreshTrace;
   closed: boolean;
@@ -320,6 +354,11 @@ export class Pwf3OtlpExporter {
   private appVersion?: string;
 
   private readonly wireBytes = new Map<string, CounterEntry>();
+  private readonly peerBytes = new Map<string, CounterEntry>();
+  private readonly peerFrames = new Map<string, CounterEntry>();
+  private readonly requests = new Map<string, CounterEntry>();
+  private readonly queueOperations = new Map<string, CounterEntry>();
+  private readonly queueScopes = new Map<string, CounterEntry>();
   private readonly uncompressedBytes = new Map<string, CounterEntry>();
   private readonly frames = new Map<string, CounterEntry>();
   private readonly rpcDuration = new Map<string, HistogramEntry>();
@@ -409,6 +448,52 @@ export class Pwf3OtlpExporter {
   private readonly rows = new Map<string, CounterEntry>();
   private readonly bytes = new Map<string, CounterEntry>();
 
+  knownPeer(id: string): string | undefined {
+    return peers.get(id) ?? (peers.size >= MAX_PEERS ? "other" : undefined);
+  }
+
+  operatorQueue(ownerId: string | undefined, operation: "refresh" | "list" | "listPending", mode: QueueMode, scopes: number): void {
+    if (this.stopped) return;
+    const owner = ownerId ? peerLabel(ownerId) : "local";
+    const key = [owner, operation, mode].join("\0");
+    const attrs = () => [kvString("owner", owner), kvString("operation", operation), kvString("mode", mode)];
+    this.addCounter(this.queueOperations, key, 1, attrs, () => [], "other");
+    this.addCounter(this.queueScopes, key, scopes, attrs, () => [], "other");
+    this.revision++;
+  }
+
+  async traceRequest(peerId: string, request: FederationRequestEnvelope, route: () => Promise<FederationRouteResult>) {
+    if (this.stopped) return route();
+    const signal = this.stopController.signal;
+    const trace: RefreshTrace = { pending: [], writes: [] };
+    const context: RefreshContext = { slot: reserveSpan(trace, -1), trace, closed: false };
+    const start = performance.now();
+    let outcome: Outcome = "error";
+    try {
+      const result = await this.context.run(context, route);
+      if (signal.aborted) return result;
+      const peer = peerLabel(peerId);
+      // The router authenticates the claimed origin before handling or forwarding.
+      // A refusal gives us only the transport peer.
+      const accepted = result.status !== "rejected";
+      const origin = accepted && request.sourceInstanceId ? peerLabel(request.sourceInstanceId) : "unknown";
+      const owner = result.status === "relayed" ? peerLabel(result.targetInstanceId) : accepted ? "local" : "unknown";
+      const method = requestMethods.has(request.method) ? request.method : "other";
+      const mode = requestMode(method, request, result);
+      const key = [peer, origin, owner, method, mode, result.status].join("\0");
+      context.attributes = this.addCounter(this.requests, key, 1, () => [
+        kvString("peer", peer), kvString("origin", origin), kvString("owner", owner),
+        kvString("method", method), kvString("mode", mode), kvString("route", result.status),
+      ], () => [kvString("route", "other")], "other");
+      if (accepted) outcome = "ok";
+      return result;
+    } finally {
+      context.closed = true;
+      if (!signal.aborted) this.recordOperation("federation.request", performance.now() - start, outcome, undefined, context);
+      trace.pending.length = trace.writes.length = 0;
+    }
+  }
+
   async refresh<T>(name: Refresh, trigger: string | undefined, load: () => Promise<T>, sentAt?: number): Promise<T> {
     if (this.stopped) return load();
     const signal = this.stopController.signal;
@@ -486,7 +571,7 @@ export class Pwf3OtlpExporter {
     if (current) {
       const reserved = current.trace.pending[current.slot];
       if (!reserved) return;
-      reserved.measurement = { name, elapsedMs, result, reason, endMs };
+      reserved.measurement = { name, elapsedMs, result, reason, endMs, attributes: current.attributes };
       if (current.slot !== 0) return;
     }
     // Defer random IDs, timestamps and OTLP objects until the root sampling decision.
@@ -518,6 +603,7 @@ export class Pwf3OtlpExporter {
     const end = BigInt(toNanoString(endMs));
     const duration = BigInt(Math.round(elapsedMs * 1_000_000));
     const attributes = operationAttributes(name, result, reason);
+    if (measurement.attributes) attributes.push(...measurement.attributes);
     if (name.startsWith("sqlite.")) attributes.push(kvString("db.system.name", "sqlite"), kvString("db.connection", "writer"));
     this.spans.push({
       traceId, spanId, parentSpanId, name, kind: 1,
@@ -615,6 +701,11 @@ export class Pwf3OtlpExporter {
     const lane = sanitizeAttrValue(params.lane, 32);
     const frameType = sanitizeAttrValue(params.frameType, 48);
     const wire = safeNonNegInt(params.wireBytes);
+    const peer = peerLabel(params.peerId);
+    const key = `${peer}\0${params.protocol}\0${params.direction}`;
+    const link = () => [kvString("peer", peer), kvString("protocol", params.protocol), kvString("direction", params.direction)];
+    this.addCounter(this.peerBytes, key, wire, link, () => [], "other");
+    this.addCounter(this.peerFrames, key, 1, link, () => [], "other");
     const uncompressed = params.uncompressedBytes !== undefined
       ? safeNonNegInt(params.uncompressedBytes)
       : wire;
@@ -820,6 +911,11 @@ export class Pwf3OtlpExporter {
     pushSum("pwragent.refresh.rows", "{row}", this.rows);
     pushSum("pwragent.refresh.bytes", "By", this.bytes);
     pushSum("pwragent.federation.wire.bytes", "By", this.wireBytes, FEDERATION_BYTE_ACCOUNTING);
+    pushSum("pwragent.federation.peer.wire.bytes", "By", this.peerBytes, FEDERATION_BYTE_ACCOUNTING);
+    pushSum("pwragent.federation.peer.frames", "{frame}", this.peerFrames);
+    pushSum("pwragent.federation.requests", "{request}", this.requests);
+    pushSum("pwragent.operator.queue.operations", "{operation}", this.queueOperations);
+    pushSum("pwragent.operator.queue.scopes", "{scope}", this.queueScopes);
     pushSum("pwragent.federation.uncompressed.bytes", "By", this.uncompressedBytes);
     pushSum("pwragent.federation.frames", "{frame}", this.frames);
     pushSum("pwragent.federation.rpc.errors", "{error}", this.rpcErrors);
@@ -1059,7 +1155,7 @@ export class Pwf3OtlpExporter {
     buildAttrs: () => OtlpKeyValue[],
     buildOverflowAttrs: () => OtlpKeyValue[],
     overflowKey: string,
-  ): void {
+  ): OtlpKeyValue[] {
     const targetKey = map.has(key) || map.size < MAX_METRIC_SERIES ? key : overflowKey;
     let entry = map.get(targetKey);
     if (!entry) {
@@ -1070,6 +1166,7 @@ export class Pwf3OtlpExporter {
       map.set(targetKey, entry);
     }
     entry.value += delta;
+    return entry.attributes;
   }
 
   private addHistogram(
