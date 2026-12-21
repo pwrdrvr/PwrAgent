@@ -6242,6 +6242,14 @@ class DesktopAppServerService {
     const own = threads.filter((thread) => thread.threadRef === item.threadRef);
     const owner = own[0];
     const replay = selected.resume && selected.step.kind === "open_pr";
+    // A failed implementing turn can close its own claim, never a different
+    // turn's claim or a verification/publication attempt on the same branch.
+    const failedTurn = selected.resume && !selected.reconcileOnly
+      && (selected.step.kind === "prompt" || selected.step.kind === "review")
+      && activity?.latestTurnId && activity.latestTurnId === item.run?.running?.turnId
+      && (activity.latestStatus === "failed" || activity.latestStatus === "cancelled" || activity.latestStatus === "interrupted")
+      ? { status: "blocked" as const, reason: `Factory turn ${activity.latestTurnId} ${activity.latestStatus}.` }
+      : undefined;
     const otherPublisher = threads.some((thread) => thread.threadRef !== item.threadRef
       && (thread.pullRequests.some((pr) => pr.headBranch === item.branch)
         || thread.branches.includes(item.branch!) && (thread.status === "active" || thread.adoptionAllowed)));
@@ -6252,13 +6260,14 @@ class DesktopAppServerService {
       || normalizeWorktreePathForComparison(owner.worktreePath) !== normalizeWorktreePathForComparison(cwd)
       || !owner.branches.includes(item.branch) || otherPublisher || (!replay && owner.pullRequests.length)
       || locked || (reservation ? !reservation.ownsReservation()
-        : !activity || activity.working || (!selected.reconcileOnly && activity.latestStatus !== "completed"))) {
+        : !activity || activity.working || (!selected.reconcileOnly && !failedTurn && activity.latestStatus !== "completed"))) {
       throw new Error("Factory could not confirm a single idle owner on the intended branch.");
     }
     const { host, owner: org, repo, remoteName } = project.origin;
     await confirmFactoryLaunchCheckout(item, project.path, `${host}/${org}/${repo}`, remoteName ?? "origin");
     const overlay = await this.getOverlayStore().getThreadOverlayState({ backend, threadId });
     if ((overlay?.snoozedUntil ?? 0) > Date.now()) throw new Error("The Factory thread is snoozed.");
+    if (failedTurn) return failedTurn;
     if (!selected.reconcileOnly && (selected.step.kind === "verify" || selected.step.kind === "open_pr")) {
       const live = registry.reviewsInProgress();
       for (const review of live) {
@@ -17195,7 +17204,7 @@ class DesktopAppServerService {
    * registry and the provider's own latest page of the thread.
    */
   private async readDependencyPrerequisiteActivity(target: { backend: AppServerBackendKind; threadId: string }):
-    Promise<(ThreadDependencyPrerequisiteActivity & { latestStatus?: AppServerThreadTurnMetadata["status"] }) | undefined> {
+    Promise<(ThreadDependencyPrerequisiteActivity & { latestTurnId?: string; latestStatus?: AppServerThreadTurnMetadata["status"] }) | undefined> {
     const registry = getDesktopBackendRegistry();
     const response = await registry.readThread({
       ...target, includeTurns: true, limit: 20, viewOnly: true, countsAsActivity: false, allowProviderWake: false, preserveAutomaticArchive: true,
@@ -17211,7 +17220,7 @@ class DesktopAppServerService {
     return {
       working,
       ...ended?.completedAt !== undefined ? { lastTurnEndedAt: ended.completedAt } : {},
-      ...latest?.status ? { latestStatus: latest.status } : {},
+      ...latest?.status ? { latestTurnId: latest.id, latestStatus: latest.status } : {},
     };
   }
 

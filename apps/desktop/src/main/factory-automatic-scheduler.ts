@@ -75,9 +75,9 @@ export interface FactoryAutomaticSchedulerPorts {
   ready(item: FactoryLocalItem, setup?: FactoryProjectSetupSnapshot, reservation?: FactoryLaunchReservation): boolean;
   /** A dispatched turn may already occupy the thread when its ID comes back. */
   ownsClaim?(): boolean;
-  /** Fresh owner activity, intended checkout, branch, head, base and cleanliness. */
+  /** Confirm the checkout and activity. A matching failed turn is settlement-only. */
   confirm(item: FactoryLocalItem, selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean },
-    reservation?: FactoryLaunchReservation): Promise<void>;
+    reservation?: FactoryLaunchReservation): Promise<void | Extract<FactoryLaunchResult, { status: "blocked" }>>;
   store: {
     get(backend: AppServerBackendKind, threadId: string): FactoryWorkflowRun | undefined;
     compareAndSet(expected: FactoryWorkflowRun | undefined, next: FactoryWorkflowRun): boolean;
@@ -261,7 +261,8 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       if (selection.reconcileOnly && (!setup.tracked || !setup.ownership.complete || setup.automation.mode !== "live"
         || setup.automation.paused || !setup.eligibleThreadRefs.includes(item.threadRef)
         || setup.automation.excludedThreadRefs.includes(item.threadRef))) return;
-      await ports.confirm(item, selection);
+      const failure = await ports.confirm(item, selection);
+      if (failure && !previous) return;
       if (disposed || held(item, now()) || !ports.ready(item, setup) || !isDeepStrictEqual(read(item), item.run)) return;
       const claim = previous ?? {
         claimId: randomUUID(), projectKey, worktreePath, branch, baseBranch, headOid, baseOid, policyKey, planDigest, approved,
@@ -312,7 +313,8 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
           || live.plan.digest !== planDigest || live.owner.instanceId !== setup.owner.instanceId) {
           throw new Error("Factory ownership, plan or grant changed. Refresh the project.");
         }
-        await ports.confirm(item, selection, reservation);
+        const blocked = await ports.confirm(item, selection, reservation);
+        if (blocked) throw new Error(blocked.reason);
         checkReservation();
         if (disposed || held(item, now()) || !ports.ready(item, live, reservation) || !isDeepStrictEqual(read(item), claimed)) {
           throw new Error("The thread or its Factory claim changed. Refresh the workflow.");
@@ -325,9 +327,9 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         claimId: claim.claimId, resume: Boolean(previous),
         authorize: () => authorize(), authorizeReserved: (reservation) => authorize(reservation),
       };
-      const result = selection.reconcileOnly && step.kind === "verify"
+      const result = failure || (selection.reconcileOnly && step.kind === "verify"
         ? { status: "blocked" as const, reason: "The verified range changed." }
-        : await owner.advance(input);
+        : await owner.advance(input));
       // A lost acknowledgement is uncertain. Leave the claim intact for the adapter to reconcile.
       if (disposed || !(ports.ownsClaim?.() ?? ports.ready(item))) return;
       if (selection.reconcileOnly) {

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import * as runtime from "../storage/desktop-runtime-storage";
 import * as registry from "../app-server/backend-registry";
+import * as launchCheckout from "../factory/factory-launch-checkout";
 import * as admission from "../storage/factory-admission-storage";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import { resolveEffectiveProjectWorkflow } from "@pwragent/shared/factory-workflow";
@@ -106,12 +107,13 @@ it("starts without a Factory window and rechecks a real linked checkout and the 
     let active = true;
     let granted = true;
     let status = "in_progress";
+    let latestTurnId = "implement";
     const backend = {
       listThreads: async () => [thread], isRestartGateClosed: () => false, getStartupProviderRefreshStatus: () => ({ state: "ready" }),
       getActiveTurnForThread: () => active ? "implement" : undefined, reviewsInProgress: () => [],
       stackThreadActive: () => active, threadSettleBusy: () => undefined, resolvePausedThreadProject: () => undefined,
       resolveThreadWorkspaceCwd: async () => linked, isThreadLocked: async () => false,
-      readThread: async () => ({ replay: { entries: [{ turn: { id: "implement", status } }] } }),
+      readThread: async () => ({ replay: { entries: [{ turn: { id: latestTurnId, status } }] } }),
     };
     vi.spyOn(registry, "getDesktopBackendRegistry").mockReturnValue(backend as never);
     vi.spyOn(leases, "getExistingRuntimeLeaseManager").mockReturnValue({ snapshot: () => ({ leaseHeld: granted }) } as never);
@@ -197,7 +199,33 @@ it("starts without a Factory window and rechecks a real linked checkout and the 
     const published = ports.store.get(identity.backend, identity.threadId)!;
     expect(published.done.at(-1)).toMatchObject({ prNumber: 88, prUrl: "https://example.com/pull/88" });
     const interrupted = events.find((input) => input.step.kind === "verify")!.item.run!;
-    expect(ports.store.compareAndSet(published, interrupted)).toBe(true);
+    // A failed implementing turn can settle only its own claimed prompt or
+    // repair. Failed unrelated turns cannot settle or authorize anything.
+    // Reuse the checkout already verified above while varying terminal metadata.
+    const checkout = vi.spyOn(launchCheckout, "confirmFactoryLaunchCheckout").mockResolvedValue(undefined);
+    const read = () => ports.store.get(identity.backend, identity.threadId);
+    const claims = events.slice(0, 2).map((input) => input.item.run!);
+    events.length = 0;
+    for (const claim of claims) {
+      for (status of ["failed", "interrupted", "cancelled"]) {
+        const turnId = claim.running!.stepId === "review" ? "repair" : "investigation";
+        const running = { ...claim, running: { ...claim.running!, turnId } };
+        expect(ports.store.compareAndSet(read(), running)).toBe(true);
+        latestTurnId = "unrelated";
+        await appServerService.requestFactoryLaunch();
+        expect(read()).toEqual(running);
+        latestTurnId = turnId;
+        await appServerService.requestFactoryLaunch();
+        const stopped = read()!;
+        expect(stopped.running).toBeUndefined();
+        expect(stopped.failed).toMatchObject({ stepId: claim.running!.stepId, reason: expect.stringContaining(status) });
+        await appServerService.requestFactoryLaunch();
+        expect(read()).toEqual(stopped);
+        expect(events).toEqual([]);
+      }
+    }
+    checkout.mockRestore();
+    expect(ports.store.compareAndSet(read(), interrupted)).toBe(true);
     // Restart may recover a claim, but it cannot use an idle thread as
     // permission for effects after a newer unsuccessful or unknown turn.
     events.length = 0;
