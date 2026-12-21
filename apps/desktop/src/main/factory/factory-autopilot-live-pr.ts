@@ -104,6 +104,13 @@ export interface GithubPrLiveSnapshot {
   reviewComments: FactoryReviewComment[];
 }
 
+/** Policy applies to both sides of a rename. Counts still refer to the single patch entry. */
+export function factoryChangePaths(live: GithubPrLiveSnapshot): string[] {
+  return live.patchFiles?.length
+    ? live.patchFiles.flatMap(({ path, previousPath }) => previousPath ? [previousPath, path] : [path])
+    : live.changedFiles;
+}
+
 export function parseGithubRepositorySlug(repository: string, host = "github.com"): ForgeRepository | undefined {
   const parts = repository.trim().split("/").filter(Boolean);
   if (parts.length !== 2) return undefined;

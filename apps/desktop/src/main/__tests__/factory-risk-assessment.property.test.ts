@@ -410,3 +410,43 @@ it("reads all GitHub file pages and rejects mismatched patches or counts", async
   fixture.pop();
   expect((await read())?.changedFilesTruncated).toBe(true);
 });
+
+it.each(["head", "base", "provider"] as const)("holds if %s changes during the final authority check", async (change) => {
+  let current = live();
+  const delivered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let reads = 0;
+  const assess = createFactoryRiskAssessor({
+    ...ports(),
+    readLivePrSnapshot: async () => current,
+    resolveDecisionAuthority: async (...args) => {
+      if (++reads === 2) {
+        delivered.resolve();
+        await resume.promise;
+        if (change === "provider") return undefined;
+      }
+      return ports().resolveDecisionAuthority(...args);
+    },
+  });
+  const pending = assess(input());
+  await delivered.promise;
+  if (change === "head") current = live("c".repeat(40));
+  if (change === "base") current = live(head, "d".repeat(40));
+  resume.resolve();
+  const result = await pending;
+  expect(result.assessment.status).toBe("hold");
+  expect(result.decision).toBeUndefined();
+});
+
+it.each([
+  { additions: 81 }, { deletions: 2 }, { changedFiles: ["docs/guide.md", "policy.md"] },
+  { patchFiles: [{ ...live().patchFiles![0]!, status: "renamed" }] },
+])("refuses inconsistent live totals or paths before dispatch ($additions, $deletions, $changedFiles, $patchFiles)", async (delta) => {
+  const current = { ...live(), ...delta };
+  const invoke = vi.fn(async () => answer);
+  const result = await createFactoryRiskAssessor({
+    ...ports(), readLivePrSnapshot: async () => current, invokeFactoryAssessment: invoke,
+  })(input(current));
+  expect(result.assessment.status).toBe("hold");
+  expect(invoke).not.toHaveBeenCalled();
+});

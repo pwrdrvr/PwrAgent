@@ -179,6 +179,8 @@ export type FactoryRunEvent =
   | {
     kind: "risk_assessed";
     commitOid: string;
+    /** Owner assessments bind both commits. Legacy manual observations can be head-only. */
+    baseOid?: string;
     filesIncomplete?: boolean;
     changedFiles?: string[];
     band?: FactoryRiskBand;
@@ -1201,8 +1203,20 @@ export function reduceFactoryRun(
       if (event.lifecycle !== undefined) next.prLifecycle = event.lifecycle;
       else if (next.prLifecycle === undefined) next.prLifecycle = "open";
       if (event.mergeableState !== undefined) next.mergeableState = event.mergeableState;
-      if (event.baseOid !== undefined) next.baseOid = event.baseOid;
+      const baseChanged = event.baseOid !== undefined && event.baseOid !== next.baseOid;
+      if (baseChanged) {
+        next.baseOid = event.baseOid;
+        delete next.prFilesHeadOid;
+        next.prFilesIncomplete = true;
+        next.verification = undefined;
+      }
       observePrFiles(next, event, headChanged);
+      if (!headChanged && next.seats && next.prFilesIncomplete && !next.seats.jevMissing) {
+        next.seats = evaluateSeats({
+          policy: next.policy, commitOid: next.seats.commitOid, changedFiles: next.changedFiles,
+          approvals: next.seats.approvals, jevMissing: true,
+        });
+      }
       if (event.queuedInMergeQueue !== undefined) next.queuedInMergeQueue = event.queuedInMergeQueue;
 
       if (event.headOid) {
@@ -1778,7 +1792,8 @@ export function reduceFactoryRun(
     }
 
     case "risk_assessed": {
-      if (next.prLifecycle !== "open" || !next.headOid || event.commitOid !== next.headOid) {
+      if (next.prLifecycle !== "open" || !next.headOid || event.commitOid !== next.headOid
+        || (event.baseOid !== undefined && event.baseOid !== next.baseOid)) {
         return { run: current, changed: false, effects: [], observeEntries: [] };
       }
       if (event.filesIncomplete) {

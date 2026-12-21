@@ -890,6 +890,28 @@ describe("FactoryAutopilotEngine wide model-based bug hunt", () => {
     expect(revComment.run.blockerKind).toBe("spend_cap");
   });
 
+  it.each(["before", "after"] as const)("invalidates risk delivered %s a base-only advance with identical paths", (order) => {
+    const engine = new FactoryAutopilotEngine(new InMemoryFactoryAutopilotStore());
+    const url = "https://github.com/org/repo/pull/909";
+    const { run } = engine.attachOrUpdateManualPr({
+      projectKey: PROJECT_KEY, repository: REPOSITORY, repositoryId: REPO_ID,
+      prNumber: 909, title: "Same head, new base", url, policy: makePolicy("observe", false),
+      headOid: HEADS[0], baseOid: BASE_OID, changedFiles: ["guide.md"],
+    });
+    const assess = (baseOid: string) => engine.applyEvent(PROJECT_KEY, run.id, {
+      kind: "risk_assessed", commitOid: HEADS[0], baseOid, band: "low", jevMissing: false,
+      changedFiles: ["guide.md"], at: 1,
+    });
+    if (order === "before") expect(assess(BASE_OID).run.seats?.band).toBe("low");
+    engine.applyEvent(PROJECT_KEY, run.id, {
+      kind: "pr_observed", prNumber: 909, prUrl: url, headOid: HEADS[0], baseOid: HEADS[1],
+      changedFiles: ["guide.md"], at: 2,
+    });
+    if (order === "after") expect(assess(BASE_OID).changed).toBe(false);
+    expect(engine.readRun(PROJECT_KEY, run.id)?.seats?.band).toBeUndefined();
+    expect(assess(HEADS[1]).run.seats?.band).toBe("low");
+  });
+
   it("Finding 2: new head commits reset prior low-risk assessment and require fresh seat evaluation", () => {
     const store = new InMemoryFactoryAutopilotStore();
     let clock = Date.UTC(2026, 10, 28, 12, 0, 0);
