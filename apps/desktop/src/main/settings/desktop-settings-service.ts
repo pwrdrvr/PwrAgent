@@ -2292,10 +2292,25 @@ export class DesktopSettingsService {
     return resolveMessagingSettingsDomain(this.readMessagingConfig(), this.env);
   }
 
+  readDevelopmentWorkingUpdatesDefault(): DesktopSettingsValue<MessagingToolUpdateMode> {
+    // Another instance can save this profile before the local watcher runs.
+    const saved = this.configStore.readSavedDevelopmentWorkingUpdatesMode();
+    if (this.readMessagingConfig().toolUpdateMode !== saved) {
+      this.configStore.reloadFromDisk("watch");
+    }
+    return this.resolveToolUpdateMode(saved);
+  }
+
   async setDevelopmentWorkingUpdatesDefault(mode: MessagingToolUpdateMode) {
     // Another instance can save this profile before the local watcher runs.
-    const current = this.resolveToolUpdateMode(this.configStore.readSavedDevelopmentWorkingUpdatesMode());
-    if (current.value === mode) return { ...current, changed: false };
+    const saved = this.configStore.readSavedDevelopmentWorkingUpdatesMode();
+    const current = this.resolveToolUpdateMode(saved);
+    if (current.value === mode) {
+      if (this.readMessagingConfig().toolUpdateMode !== saved) {
+        this.configStore.reloadFromDisk("watch");
+      }
+      return { ...current, changed: false };
+    }
     const update = await this.writeConfigPatchTargeted({ messaging: { toolUpdateMode: mode } });
     return {
       ...resolveMessagingSettingsDomain(update.values.messaging, this.env).toolUpdateMode,

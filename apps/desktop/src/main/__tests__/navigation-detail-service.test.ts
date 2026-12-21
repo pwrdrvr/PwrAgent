@@ -1189,3 +1189,24 @@ describe("NavigationDetailService", () => {
     }
   });
 });
+
+it("scans the owner FIFO once across all pages and binds continuations to the thread", () => {
+  const ref = { backend: "codex", threadId: "selected" } as const;
+  const request = { protocol: 2, ref } as const;
+  const rows = Array.from({ length: 205 }, (_, position) => ({
+    queueEntryId: String(position), createdAt: 1, origin: "manual", position, displayText: "queued",
+  }));
+  const scan = vi.fn(() => rows);
+  const service = new NavigationDetailService({
+    iterateQueuedTurnSummaries: scan, getQueuedExecutionModeForThread: () => undefined,
+    queueGeneration: () => 1,
+  } as unknown as DesktopBackendRegistry);
+  const first = service.readQueueProjection(request);
+  const second = service.readQueueProjection({ ...request, cursor: first.nextCursor });
+  const last = service.readQueueProjection({ ...request, cursor: second.nextCursor });
+  expect([...first.entries, ...second.entries, ...last.entries]).toEqual(rows);
+  expect(scan).toHaveBeenCalledOnce();
+  expect(() => service.readQueueProjection({
+    ...request, ref: { ...ref, threadId: "different" }, cursor: first.nextCursor,
+  })).toThrow(/paging|expired/);
+});

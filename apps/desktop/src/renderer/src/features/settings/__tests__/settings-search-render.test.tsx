@@ -95,6 +95,12 @@ it("finds every indexed setting on the page the index sends it to, or in the bas
       // The Access switch and sign-in list appear after the gateway status
       // read. Keep the initial setup fields and exercise the published card too.
       await collectWith({
+        readFederationHealth: async () => ({
+          health: {
+            enabled: true, role: "client", status: "disconnected", peers: [],
+            gatewayProtocol: { state: "native_unavailable", refusal: "migration_pinned" },
+          },
+        }),
         configureFederationCloudflare: async () => ({
           phase: "Published",
           gate: "oauth",

@@ -67,4 +67,46 @@ describe("resolveScratchProjectsRoot", () => {
       path.join("/Users/tester", ".pwragent", "profiles", "dev", "projects"),
     ]);
   });
+
+  it("places Outpost scratch projects outside profiles/ under <root>/projects/<profile>", () => {
+    expect(
+      resolveScratchProjectsRoot({
+        env: {
+          [PWRAGENT_HOME_ENV]: "/tmp/outpost-home",
+          [PWRAGENT_PROFILE_ENV]: "t",
+        } as NodeJS.ProcessEnv,
+        homeDir: "/Users/tester",
+        outpost: true,
+      }),
+    ).toBe(
+      path.join(path.resolve("/tmp/outpost-home"), "projects", "t"),
+    );
+
+    expect(
+      resolveScratchProjectsRoots({
+        env: {
+          [PWRAGENT_HOME_ENV]: "/tmp/outpost-home",
+          [PWRAGENT_PROFILE_ENV]: "t",
+        } as NodeJS.ProcessEnv,
+        homeDir: "/Users/tester",
+        outpost: true,
+      }),
+    ).toEqual([
+      path.join(path.resolve("/tmp/outpost-home"), "projects", "t"),
+      path.join(path.resolve("/tmp/outpost-home"), "profiles", "t", "projects"),
+    ]);
+
+    expect(
+      resolveScratchProjectsRoots({
+        env: {} as NodeJS.ProcessEnv,
+        homeDir: "/Users/tester",
+        outpost: true,
+      }),
+    ).toEqual([
+      path.join("/Users/tester", ".pwragent", "projects", "default"),
+      path.join("/Users/tester", ".pwragent", "profiles", "default", "projects"),
+      path.join("/Users/tester", ".pwragent", "projects"),
+      path.join("/Users/tester", ".pwragnt", "projects"),
+    ]);
+  });
 });

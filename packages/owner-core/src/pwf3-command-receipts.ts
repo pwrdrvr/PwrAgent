@@ -12,6 +12,8 @@ export interface CommandCaller {
   authenticatedOrigin: string;
   callerNamespace?: string;
   grants: bigint;
+  readonly deadlineAt?: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface CommandWork {
@@ -145,6 +147,8 @@ export class CommandReceipts {
     for (const old of request.tag === "turn.steer" ? [steer, scope] : [scope, steer]) {
       const row = this.store.readLegacy(old, request.requestId);
       if (!row || BigInt(row.expiresAt) <= now) continue;
+      // Marked rows require the authenticated durable attachment lookup.
+      if (row.requiresBlobGrant) throw new CommandError(E.ERR_SCOPE_DENIED);
       // V1 hashed a different submission format. A copied digest cannot
       // prove the submitted native body. Only a Lookup may read this row.
       if (hash) throw new CommandError(E.ERR_CONFLICT);
@@ -204,6 +208,12 @@ export class CommandReceipts {
       const queued = request.tag === "turn.queue" || request.tag === "turn.start" || request.tag === "turn.steer";
       const work: CommandWork = { key, workId, ...(queued ? { queueEntryId: workId } : {}) };
       const { tag, target, owner, requestId } = request;
+      // Hashing yields to the caller. Check its lifetime at the last point
+      // before a fresh admission. Previously accepted work belongs to the owner.
+      if (caller.signal?.aborted) throw new CommandError(E.ERR_CANCELLED);
+      if (caller.deadlineAt !== undefined && caller.deadlineAt <= this.now()) {
+        throw new CommandError(E.ERR_DEADLINE_EXCEEDED);
+      }
       this.save(work, requiredGrantScopes, {
         tag, target, owner, requestId, payloadHash: hash, state: "accepted",
         acceptedAtMs: now, updatedAtMs: now, expiresAtMs,

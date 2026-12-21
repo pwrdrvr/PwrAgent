@@ -1,6 +1,8 @@
 import { expect, it } from "vitest";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { Pwf3CollectionId as Id } from "@pwragent/shared/contracts/pwf3";
+import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { MAX_PWF3_PROJECTION_BYTES } from "../app-server/pwf3-collection-service";
 import { LiveCollections } from "../app-server/pwf3-live-collections";
 
 function inventory(size: number) {
@@ -55,6 +57,37 @@ async function burst(size: number, cancelled: boolean[]) {
 
 it("projects one immutable thread list once for simultaneous readers", async () => {
   expect(await burst(3, [false, false])).toEqual({ visits: 3, orders: 1 });
+});
+
+it("projects only requested identities when a full encoded inventory would exceed the backing limit", async () => {
+  const title = "x".repeat(48 * 1024);
+  // The full projection charges the row and its encoded copy.
+  const size = Math.ceil(MAX_PWF3_PROJECTION_BYTES / (2 * title.length)) + 1;
+  let ranks = 0;
+  const visits: number[] = [];
+  const index: NavigationQueryIndex = {
+    directories: [], threads: Array.from({ length: size }, (_, i) => ({
+      id: String(i), source: "codex", inbox: { inInbox: false }, linkedDirectories: [],
+      parentThreadId: i ? String(i - 1) : undefined, titleSource: "explicit",
+      get title() { visits.push(i); return title; },
+    })),
+  };
+  const owner = new LiveCollections({
+    index: async () => index, peers: () => [], todos: async () => [], dependencies: async () => [],
+    attentionOrder() {
+      ranks++;
+      return { members: new Map([[JSON.stringify([null, "codex", "1"]), { rank: 42 }]]) };
+    },
+  });
+  const ids = [size - 1, 1, 0];
+  for (const id of ids) {
+    const scope = tuple("exact", "full", tuple(String(id), "codex"));
+    const sources = await owner.forRead({ collection_id: Id.THREAD_LIST, scope_params: scope }, new AbortController().signal);
+    const row = sources[Id.THREAD_LIST](scope).row(0).item;
+    expect(row instanceof Map && [row.get(1), row.get(3), row.get(7)]).toEqual([String(id), "0", id === 1 ? 42 : 0]);
+  }
+  expect({ ranks, visits: visits.length }).toEqual({ ranks: 1, visits: ids.length });
+  expect(visits).toEqual(ids);
 });
 
 it("keeps one rank read alive when the initiating reader cancels", async () => {

@@ -11,7 +11,7 @@ import { openExternal, openPath } from "./open-external";
 import type { OwnerHostServices } from "../owner-host";
 import { broadcastAppearanceChange } from "./appearance-broadcast";
 import { syncThemedDockIcon } from "./themed-dock-icon";
-import { subscribersForChannel } from "./window-channels";
+import { onLocalAgentMembershipChange, subscribersForChannel } from "./window-channels";
 import { requestShowThread } from "./window-show-thread";
 import { requestOpenThreadMaintenance } from "./window-open-thread-maintenance";
 import { getDesktopNotificationService } from "./notifications/desktop-notification-service";
@@ -72,7 +72,14 @@ export function createDesktopOwnerHostServices(): OwnerHostServices {
           }
         : {}),
     },
-    renderer: { subscribers: subscribersForChannel, agentEvent: (...args) => broadcastAgentEvent(...args), environmentSetupProgress: (event) => broadcastCodexEnvironmentSetupProgress(event), inboundPreview: (message) => broadcastInboundPreview(message), managedRuntimeProgress: (event) => broadcastManagedRuntimeProgress(event) },
+    renderer: {
+      subscribers: subscribersForChannel,
+      onLocalAgentMembershipChange,
+      agentEvent: (...args) => broadcastAgentEvent(...args),
+      environmentSetupProgress: (event) => broadcastCodexEnvironmentSetupProgress(event),
+      inboundPreview: (message) => broadcastInboundPreview(message),
+      managedRuntimeProgress: (event) => broadcastManagedRuntimeProgress(event),
+    },
     appearance: { broadcast: broadcastAppearanceChange, syncDock: syncThemedDockIcon },
     threads: { showThread: requestShowThread, openMaintenance: requestOpenThreadMaintenance, openThread: createOpenThreadInUi({ localInstanceId: async () => (await getDesktopFederationRuntime().health()).instanceId }) },
     notifications: {

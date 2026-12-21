@@ -82,7 +82,8 @@ it("finishes admitted settings requests without starting work or delivering even
     const expected = { snapshot: { runtime: { messaging: { disabled: true, overrideActive: true } } } };
     await expect(read()).resolves.toMatchObject(expected);
     await owner.registry.publishLocalEvent(invalidated);
-    expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({ notification: invalidated.notification }));
+    // Navigation invalidation is an immediate event, outside a flushed text batch.
+    expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({ notification: invalidated.notification }), false);
 
     // Hold each real projection at its asynchronous return to the IPC handler.
     const fullProjection = owner.settings.readSettingsProjection.bind(owner.settings);

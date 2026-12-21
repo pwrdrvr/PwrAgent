@@ -3499,6 +3499,8 @@ export type NavigationRemoteOwner = {
    * filled in. Its presence marks a page whose rows are already filled in.
    */
   ownerContentBytes?: number;
+  /** Set by the viewer from a decoded collection frame, never from a legacy response. */
+  codecBytes?: number;
 };
 
 export type NavigationMetadataDependencies = {
@@ -3634,6 +3636,8 @@ export type NavigationDetailCollections = Pick<NavigationThreadSummary, ThreadCo
 };
 
 export type NavigationSelectedDetailResponse = {
+  /** Viewer-attached size of the validated native description, excluding the RPC envelope. */
+  codecBytes?: number;
   protocol: typeof NAVIGATION_QUERY_PROTOCOL_VERSION;
   /** Acknowledges a bounded lookup on owners that support it. */
   lookup?: "thread-link";
@@ -3660,6 +3664,12 @@ export type NavigationSelectedDetailResponse = {
   unchanged?: boolean;
 };
 
+/** An ordinary selection can resolve to archived display facts. Full archived
+ * configurations include a collection manifest, even when it is empty. */
+export function isArchivedLinkDetail(detail: NavigationSelectedDetailResponse): boolean {
+  return detail.identity === "archived" && detail.collections === undefined && !detail.collectionPage && !detail.unchanged;
+}
+
 export type NavigationQueueProjectionRequest = {
   protocol: typeof NAVIGATION_QUERY_PROTOCOL_VERSION;
   ref: NavigationIdentity;
@@ -3671,6 +3681,8 @@ export type NavigationQueueProjectionRequest = {
 };
 
 export type NavigationQueueProjection = {
+  /** Owner bytes admitted by main, attached only at the window IPC boundary. */
+  codecBytes?: number;
   protocol: typeof NAVIGATION_QUERY_PROTOCOL_VERSION;
   ref: NavigationIdentity;
   revision: string;

@@ -1295,6 +1295,17 @@ type SteerFileDelivery = {
   remoteFiles?: AppServerTurnInputItem[];
 };
 
+type QueuedExecutionMode = {
+  backend: AppServerBackendKind;
+  mode: ThreadExecutionMode;
+  acpMode?: ProviderAccessAcpOption;
+  fromLabel?: string;
+  toLabel?: string;
+  queuedAt: number;
+  queueId: string;
+  flushAttempts: number;
+};
+
 export class DesktopBackendRegistry {
   private readonly factoryTurnPins = new Map<string, FactoryTurnPin>();
   /** Immediate admissions only. This authority is never restored from a receipt. */
@@ -1717,7 +1728,10 @@ export class DesktopBackendRegistry {
   private readonly routingTools?: RegistryDependencies["routingTools"];
   get turnRouting() { return this.routingTools?.service; }
   private appManagementHandler?: PwrAgentAppManagementHandler;
-  private messagingWorkingUpdatesSettings?: Pick<DesktopSettingsService, "readMessagingSettings" | "setDevelopmentWorkingUpdatesDefault">;
+  private messagingWorkingUpdatesSettings?: Pick<
+    DesktopSettingsService,
+    "readDevelopmentWorkingUpdatesDefault" | "setDevelopmentWorkingUpdatesDefault"
+  >;
   private starMapHandler?: PwrAgentStarMapHandler;
   private threadTodoHandler?: PwrAgentThreadTodoHandler;
   private terminalOutputHandler?: TerminalOutputToolHandler;
@@ -2382,19 +2396,7 @@ export class DesktopBackendRegistry {
    * the corresponding audit-log entries on overlay state carry the
    * historical record.
    */
-  private readonly queuedExecutionModes = new Map<
-    string,
-    {
-      backend: AppServerBackendKind;
-      mode: ThreadExecutionMode;
-      acpMode?: ProviderAccessAcpOption;
-      fromLabel?: string;
-      toLabel?: string;
-      queuedAt: number;
-      queueId: string;
-      flushAttempts: number;
-    }
-  >();
+  private readonly queuedExecutionModes = new Map<string, QueuedExecutionMode>();
   private readonly queuedExecutionModeFlushes = new Map<string, Promise<void>>();
   private readonly executionModeSelectionLocks = new PerKeyAsyncLock();
   private readonly acpSessionPromptLocks = new PerKeyAsyncLock();
@@ -3567,7 +3569,7 @@ export class DesktopBackendRegistry {
     if (!settings) return agentToolFailure({ code: "unsupported_operation", message: "Profile settings are unavailable on this owner." });
     try {
       const result = mode === undefined
-        ? settings.readMessagingSettings().toolUpdateMode
+        ? settings.readDevelopmentWorkingUpdatesDefault()
         : await settings.setDevelopmentWorkingUpdatesDefault(mode);
       return agentToolSuccess({ scope: "local_profile", bindingTargetKind: "thread", ...result });
     } catch {
@@ -19075,7 +19077,7 @@ export class DesktopBackendRegistry {
         // Delete before emitting `queueCleared` so synchronous listeners never
         // observe a stale queue entry; restore on failure so a failed downgrade
         // remains held.
-        this.queuedExecutionModes.delete(queueKey);
+        this.deleteQueuedExecutionMode(queueKey);
         try {
           return await this.applyThreadExecutionMode(params, {
             fromQueue: true,
@@ -19083,14 +19085,14 @@ export class DesktopBackendRegistry {
           });
         } catch (error) {
           if (!this.queuedExecutionModes.has(queueKey)) {
-            this.queuedExecutionModes.set(queueKey, existingQueue);
+            this.setQueuedExecutionMode(queueKey, existingQueue);
           }
           throw error;
         }
       }
       const result = await this.applyThreadExecutionMode(params);
       if (existingQueue) {
-        this.queuedExecutionModes.delete(queueKey);
+        this.deleteQueuedExecutionMode(queueKey);
         await this.appendPermissionTransition({
           backend: params.backend,
           threadId: params.threadId,
@@ -19199,7 +19201,7 @@ export class DesktopBackendRegistry {
     if (action.type === "queue") {
       const queuedAt = Date.now();
       const queueId = randomUUID();
-      this.queuedExecutionModes.set(queueKey, {
+      this.setQueuedExecutionMode(queueKey, {
         backend: params.backend,
         mode: action.target.executionMode,
         acpMode,
@@ -19253,7 +19255,7 @@ export class DesktopBackendRegistry {
       toLabel,
     });
     if (existingQueue) {
-      this.queuedExecutionModes.delete(queueKey);
+      this.deleteQueuedExecutionMode(queueKey);
       await this.emit({
         backend: params.backend,
         notification: {
@@ -19368,6 +19370,32 @@ export class DesktopBackendRegistry {
    */
   getQueuedTurnsForThread(ref: { backend: AppServerBackendKind; threadId: string }): ThreadQueuedTurnSummary[] {
     return [...this.iterateQueuedTurnSummaries(ref)];
+  }
+
+  // A bounded continuation fence. Eviction can only expire a cursor. Index
+  // refreshes and reads of unrelated threads do not advance a queue revision.
+  private readonly queueGenerations = new Map<string, symbol>();
+
+  // Claims and retryable rollbacks change the visible mode without publishing
+  // a notification. Expire cursors at the mutation, before the next await.
+  private setQueuedExecutionMode(key: string, entry: QueuedExecutionMode): void {
+    this.queuedExecutionModes.set(key, entry);
+    this.queueGenerations.delete(key);
+  }
+
+  private deleteQueuedExecutionMode(key: string): boolean {
+    if (!this.queuedExecutionModes.delete(key)) return false;
+    this.queueGenerations.delete(key);
+    return true;
+  }
+
+  queueGeneration(ref: { backend: AppServerBackendKind; threadId: string }): symbol {
+    const key = buildThreadIdentityKey(ref.backend, ref.threadId);
+    const token = this.queueGenerations.get(key) ?? Symbol();
+    this.queueGenerations.delete(key);
+    this.queueGenerations.set(key, token);
+    if (this.queueGenerations.size > 256) this.queueGenerations.delete(this.queueGenerations.keys().next().value!);
+    return token;
   }
 
   *iterateQueuedTurnSummaries(ref: { backend: AppServerBackendKind; threadId: string }): IterableIterator<ThreadQueuedTurnSummary> {
@@ -19569,7 +19597,7 @@ export class DesktopBackendRegistry {
 
     const queueKey = executionModeQueueKey(params.backend, params.threadId);
 
-    this.queuedExecutionModes.set(queueKey, {
+    this.setQueuedExecutionMode(queueKey, {
       backend: params.backend,
       mode: params.executionMode,
       queuedAt,
@@ -19641,9 +19669,7 @@ export class DesktopBackendRegistry {
       };
     }
 
-    this.queuedExecutionModes.delete(
-      executionModeQueueKey(params.backend, params.threadId),
-    );
+    this.deleteQueuedExecutionMode(executionModeQueueKey(params.backend, params.threadId));
 
     await this.appendPermissionTransition({
       backend: params.backend,
@@ -20354,7 +20380,7 @@ export class DesktopBackendRegistry {
     // queue but only one's delete returns true — the other no-ops.
     // Without this, both callers race on applyThreadExecutionMode and
     // each appends a duplicate "applied" transition entry.
-    if (!this.queuedExecutionModes.delete(queueKey)) {
+    if (!this.deleteQueuedExecutionMode(queueKey)) {
       return;
     }
 
@@ -20372,16 +20398,7 @@ export class DesktopBackendRegistry {
   private async applyClaimedQueuedExecutionMode(
     threadId: string,
     queueKey: string,
-    queue: {
-      backend: AppServerBackendKind;
-      mode: ThreadExecutionMode;
-      acpMode?: ProviderAccessAcpOption;
-      fromLabel?: string;
-      toLabel?: string;
-      queuedAt: number;
-      queueId: string;
-      flushAttempts: number;
-    },
+    queue: QueuedExecutionMode,
   ): Promise<void> {
     try {
       await this.applyThreadExecutionMode(
@@ -20429,7 +20446,7 @@ export class DesktopBackendRegistry {
           queue.backend === "codex"
             ? overlay?.executionMode ?? "default"
             : await this.readAppliedExecutionMode(queue.backend, threadId);
-        this.queuedExecutionModes.delete(queueKey);
+        this.deleteQueuedExecutionMode(queueKey);
         await this.appendPermissionTransition({
           backend: queue.backend,
           threadId,
@@ -20457,7 +20474,7 @@ export class DesktopBackendRegistry {
         });
         return;
       }
-      this.queuedExecutionModes.set(queueKey, {
+      this.setQueuedExecutionMode(queueKey, {
         ...queue,
         flushAttempts: attempts,
       });
@@ -30013,6 +30030,11 @@ export class DesktopBackendRegistry {
 
   private async emit(event: AgentEvent, codexStatusSequence?: number, codexStartDelivery?: CodexStartDeliveryReceipt): Promise<void> {
     const notification = event.notification;
+    if (event.federationTarget?.scope !== "remote" && (
+      notification.method === "thread/turnQueue/updated" || notification.method === "thread/turnQueue/reordered"
+    )) {
+      this.queueGenerations.delete(buildThreadIdentityKey(event.backend, notification.params.threadId));
+    }
     if (notification.method === "turn/failed" && event.federationTarget?.scope !== "remote") {
       this.rememberTurnError(event.backend, notification.params.threadId, notification);
     }

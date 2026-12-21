@@ -10,7 +10,7 @@ import * as crypto from "../pwf3-crypto/index";
 import { decodeCbor, encodeCbor } from "../pwf3/cbor";
 import { Pwf3Codec, decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
 import { collectionRule } from "../pwf3-navigation/policy";
-import { ConsumedCredit, Credit, flow, Mux, protocol, reverseRelay, unwrap } from "./mux";
+import { ConsumedCredit, Credit, flow, Mux, protocol, receivePauseBytes, reverseRelay, unwrap } from "./mux";
 
 type Keys = ReturnType<ReturnType<typeof crypto.initiate>["accept"]>["session"];
 export interface Port {
@@ -29,6 +29,7 @@ export interface FrameMeta {
 }
 
 // Only transport metadata crosses this boundary. No payload or endpoint identifiers.
+// Bytes count the encoded frame before record sealing, excluding network overhead.
 export interface FrameObserver {
   selected(method: string, routed?: boolean): void;
   sent(lane: number, frameType: number, bytes: number, method?: string, meta?: FrameMeta): void;
@@ -104,12 +105,6 @@ function extractSubResetError(payload: Uint8Array): E | undefined {
   return typeof code === "number" && Number.isInteger(code) ? (code as E) : undefined;
 }
 
-function extractInboundRpcMethod(payload: Uint8Array): string | undefined {
-  const decoded = decodeCbor(payload);
-  if (!decoded.ok || !(decoded.value instanceof Map)) return undefined;
-  return boundMethodLabel(decoded.value.get(1));
-}
-
 const blobScope = 512n;
 // The mux recognizes reverse relay IDs. Keep reverse direct bindings in a
 // separate internal mask so dropping the forward grant leaves them intact.
@@ -179,7 +174,19 @@ export class Session {
   private readonly realtimeCredit = new Map<number, Set<{ remaining: number; done?: () => void }>>();
 
   observeFrames(observer: FrameObserver) {
-    this.observer = observer;
+    // A diagnostic sink can disappear mid-session. Detach it on the first
+    // failure without disrupting dispatch, delivery credit or writer progress.
+    this.observer = {
+      selected: (method, routed) => {
+        try { observer.selected(method, routed); } catch { this.observer = undefined; }
+      },
+      sent: (lane, type, size, method, meta) => {
+        try { observer.sent(lane, type, size, method, meta); } catch { this.observer = undefined; }
+      },
+      received: (lane, type, size, error, meta) => {
+        try { observer.received(lane, type, size, error, meta); } catch { this.observer = undefined; }
+      },
+    };
   }
 
   allocateRpcId() {
@@ -195,6 +202,7 @@ export class Session {
   private writing = false;
   private flushScheduled = false;
   private pending = 0;
+  private pendingRelay = 0;
   private paused = false;
   private closed?: E;
   get closeCode() { return this.closed; }
@@ -304,8 +312,43 @@ export class Session {
     this.retiredDirect.set(streamId, (this.retiredDirect.get(streamId) ?? 0n) | scope);
   }
 
+  // The carrier write releases the decoded frame and admits the next
+  // ordered write. The downstream WINDOW_UPDATE releases the inbound
+  // wire charge. Either completion can arrive first.
+  private readonly forwarded = new WeakMap<Pwf3Frame, { consumed: boolean; bytes: number }>();
+  private readonly heldCredit = new Map<number, number>();
+
+  deferRelayCredit(frame: Pwf3Frame) {
+    const { streamId } = frame;
+    const receipt = { consumed: false, bytes: 0 };
+    this.forwarded.set(frame, receipt);
+    return () => {
+      if (receipt.consumed) return;
+      receipt.consumed = true;
+      if (receipt.bytes) this.releaseRelayCredit(streamId, receipt.bytes);
+    };
+  }
+
+  private releaseRelayCredit(streamId: number, bytes: number) {
+    const held = this.heldCredit.get(streamId);
+    if (!held) return; // Retirement already flushed the remainder.
+    if (held === bytes) this.heldCredit.delete(streamId);
+    else this.heldCredit.set(streamId, held - bytes);
+    if (this.closed) return;
+    try {
+      this.consumed.consume(4, streamId, bytes, true);
+      this.flushCredit();
+    } catch (error) {
+      this.close(error === flow ? flow : protocol);
+    }
+  }
+
   retireRelayStream(streamId: number) {
     this.retiredRelays.add(streamId);
+    // Keep the mux charge until the peer returns it, but never run a
+    // retired producer's callbacks or hold the surviving leg's credit.
+    this.realtimeCredit.delete(streamId);
+    this.releaseRelayCredit(streamId, this.heldCredit.get(streamId) ?? 0);
     this.relayLifetimes.get(streamId)?.abort();
     this.relayLifetimes.delete(streamId);
     this.relaySignals.delete(streamId);
@@ -395,6 +438,7 @@ export class Session {
     this.keys?.zeroize();
     this.lifetime.abort();
     this.realtimeCredit.clear();
+    this.heldCredit.clear();
     this.subscriptions.close();
     for (const { task } of this.running.values()) task.abort();
     for (const task of this.dataTasks.values()) task.abort();
@@ -443,6 +487,7 @@ export class Session {
       this.port.write(crypto.encodeServerAccept(this.server.reply), () => {});
       return;
     }
+    if (this.selected & Pwf3CoreFeature.CORE_STREAM_RELAY) this.mux.enableRelays();
     this.codec.zstd = (this.selected & Pwf3CoreFeature.CORE_ZSTD) !== 0n;
     const { c2s, s2c } = this.keys;
     this.frameTime = this.options.now();
@@ -505,6 +550,13 @@ export class Session {
     this.send({ lane: 2, frameType: 1, streamId, flags: 0, payload });
   }
 
+  // The receiving viewer depends on the remote grant whichever side
+  // dialed the socket. Inbound sessions reverse the usual data direction.
+  get directorySignal() {
+    if (this.closed || !(this.remoteGrant & 1n)) return AbortSignal.abort();
+    return this.dataSignal(1n, !this.client);
+  }
+
   sendPeerDirDelta(payload: Uint8Array) {
     if (this.features & Pwf3CoreFeature.CORE_PEER_DIR_DELTA) {
       this.send({ lane: 1, frameType: 8, streamId: 0, flags: 0, payload });
@@ -530,14 +582,16 @@ export class Session {
     return new Promise((resolve, reject) => {
       if (this.closed || !this.remoteRole || !(frame.lane === 4 || frame.lane === 5 || isPublication(frame)
         || (frame.lane === 2 && frame.frameType === 5))) throw new Error("Invalid stream send");
+      if (consumed && frame.lane !== 4) throw new Error("Consumption callback requires a realtime stream");
+      const lifetime = frame.lane === 4 && frame.streamId >= 0x40000000
+        ? this.streamSignal(dataScope(frame), frame.streamId) : this.signal;
       const closed = () => complete(false);
       const complete = (sent: boolean) => {
-        this.lifetime.signal.removeEventListener("abort", closed);
+        lifetime.removeEventListener("abort", closed);
         if (sent) resolve();
         else reject(new Error("PWF3 stream interrupted"));
       };
-      this.lifetime.signal.addEventListener("abort", closed, { once: true });
-      if (consumed && frame.lane !== 4) throw new Error("Consumption callback requires a realtime stream");
+      lifetime.addEventListener("abort", closed, { once: true });
       this.enqueue(frame, undefined, complete, consumed);
     });
   }
@@ -686,17 +740,21 @@ export class Session {
     let bytes = item.bytes;
     let method: string | undefined;
     if (frame.lane === 2 && frame.frameType === 1) {
-      const updated = budget(frame, now - item.queued);
-      if (updated.left <= 0) {
+      // request() already validated the positive deadline and bounded the
+      // method. An immediate flush needs neither a CBOR read nor a rewrite.
+      const pending = now === item.queued && this.pendingRpc.get(frame.streamId);
+      const updated = pending ? undefined : budget(frame, now - item.queued);
+      if (updated && updated.left <= 0) {
         this.pendingRpc.get(frame.streamId)?.remove();
         this.dispatchError(frame.streamId, E.ERR_DEADLINE_EXCEEDED);
         this.scheduleFlush();
         return;
       }
-      if (updated.changed) {
+      if (updated?.changed) {
         encodedFrame = updated.frame;
         bytes = unwrap(Pwf3Codec.encode(updated.frame, this.codec));
-        if (bytes.length > item.bytes.length && !this.mux.credit.allows(frame.lane, frame.streamId, bytes.length)) {
+        if (bytes.length > item.bytes.length && (bytes.length > this.mux.dataAvailable
+          || !this.mux.credit.allows(frame.lane, frame.streamId, bytes.length))) {
           this.mux.requeueFront({
             ...item,
             frame: updated.frame,
@@ -708,7 +766,7 @@ export class Session {
           return;
         }
       }
-      method = boundMethodLabel(updated.method);
+      method = pending ? pending.method : boundMethodLabel(updated?.method);
     }
     let sentMeta: FrameMeta | undefined;
     if (this.observer) {
@@ -727,7 +785,7 @@ export class Session {
       };
     }
     if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, bytes.length);
-    if (frame.lane === 4) {
+    if (frame.lane === 4 && !this.retiredRelays.has(frame.streamId)) {
       const queue = this.realtimeCredit.get(frame.streamId) ?? new Set();
       queue.add({ remaining: bytes.length, done: item.consumed });
       this.realtimeCredit.set(frame.streamId, queue);
@@ -803,7 +861,9 @@ export class Session {
         }
         this.onControl(frame);
       } else {
-        if (this.observer) {
+        // Observe requests at dispatch, where the validated method is
+        // available without decoding or retaining another copy of params.
+        if (this.observer && !(frame.lane === 2 && frame.frameType === 1)) {
           const wireErr = frame.lane === 2 && frame.frameType === 3 ? decodeWireError(frame.payload) : undefined;
           const error = wireErr
             ? (wireErr.ok ? wireErr.value.code : E.ERR_PROTOCOL_VIOLATION)
@@ -813,9 +873,7 @@ export class Session {
           const pending = frame.lane === 2 && (frame.frameType === 2 || frame.frameType === 3)
             ? this.pendingRpc.get(frame.streamId)
             : undefined;
-          const method = frame.lane === 2 && frame.frameType === 1
-            ? extractInboundRpcMethod(frame.payload)
-            : pending?.method;
+          const method = pending?.method;
           const latencyMs = pending ? Math.max(0, this.options.now() - pending.startedAt) : undefined;
           this.observer.received(frame.lane, frame.frameType, data.length, error, {
             uncompressedBytes: uncompressedFrameSize(frame),
@@ -917,8 +975,10 @@ export class Session {
     const { lane, streamId } = frame;
     this.inbound.change(lane, streamId, size);
     const retained = Math.max(size, frame.payload.length);
+    const relay = lane === 4 && streamId >= 0x40000000;
+    if (relay) this.pendingRelay += retained;
     this.pending += retained;
-    if (!this.paused && this.pending >= 2097152) {
+    if (!this.paused && this.pending >= receivePauseBytes) {
       this.paused = true;
       this.port.pause();
     }
@@ -926,19 +986,33 @@ export class Session {
     // on our same-numbered call. Keep its handler off the reply queue,
     // where stream items and the terminal response must stay ordered.
     const key = lane === 2 && frame.frameType === 1 ? "request/" + streamId : lane + "/" + streamId;
-    // RPC_CANCEL must be able to interrupt a handler waiting on its abort signal.
-    const cancel = lane === 2 && frame.frameType === 4;
+    // Resets and explicit cancellation must reach handlers blocked on
+    // their own abort signal. An ordinary TCP EOF stays behind all bytes.
+    const cancel = (lane === 2 && frame.frameType === 4)
+      || (lane === 4 && streamId >= 0x40000000 && (frame.frameType === 6
+        || (frame.frameType === 5 && frame.payload.length === 2
+          && Buffer.from(frame.payload).readUInt16BE() === E.ERR_CANCELLED)));
     const previous = cancel ? undefined : this.deliveries.get(key);
-    const run = () => this.closed ? undefined : this.dispatch(frame);
-    const work = previous ? previous.then(run) : this.dispatch(frame);
+    const run = () => this.closed ? undefined : this.dispatch(frame, size);
+    const work = previous ? previous.then(run) : this.dispatch(frame, size);
     const done = work.then(() => {
       if (this.closed) return;
       const stream = (lane === 2 && frame.frameType === 5) || (lane === 3 && frame.frameType === 1);
       const flush = !stream || !!(frame.flags & Pwf3Flag.END_STREAM) || this.deliveries.get(key) === done;
-      this.consumed.consume(lane, streamId, size, flush);
+      const receipt = lane === 4 && this.forwarded.get(frame);
+      if (receipt && !receipt.consumed && !this.retiredRelays.has(streamId)) {
+        receipt.bytes = size;
+        this.heldCredit.set(streamId, (this.heldCredit.get(streamId) ?? 0) + size);
+      } else {
+        this.consumed.consume(lane, streamId, size, flush);
+      }
       this.pending -= retained;
+      if (relay) this.pendingRelay -= retained;
       this.flushCredit();
-      if (this.paused && this.pending < 512 * 1024) {
+      // A stalled relay can only drain after reading its cancellation.
+      // Keep the aggregate high watermark, but apply hysteresis to the
+      // remaining traffic independently of the credit-bounded relay window.
+      if (this.paused && this.pending < receivePauseBytes && this.pending - this.pendingRelay < 512 * 1024) {
         this.paused = false;
         this.port.resume();
       }
@@ -980,7 +1054,22 @@ export class Session {
     queueMicrotask(() => this.dispatchError(streamId, code, true));
   }
 
-  private async dispatch(frame: Pwf3Frame) {
+  // A socket connect, write or viewer callback can outlive the binding.
+  // Retirement frees its delivery slot even if the callback never returns.
+  private async deliverRelay(frame: Pwf3Frame, signal: AbortSignal) {
+    let cancel!: () => void;
+    const retired = new Promise<void>(resolve => { cancel = () => resolve(); });
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      await Promise.race([this.options.handle(frame, signal, this), retired]);
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
+  }
+
+  private async dispatch(frame: Pwf3Frame, observedBytes?: number) {
     const { lane, streamId, frameType } = frame;
     if (lane !== 2) {
       if (lane === 4 && frameType === Pwf3FrameType.RealtimeIo.CONNECT) {
@@ -1013,28 +1102,24 @@ export class Session {
       } else if (scope === 1n) {
         if (frameType !== 5 && !this.navigationAllowed(frame, false)) return this.close(E.ERR_SCOPE_DENIED);
       } else if (lane === 4) {
-        const signal = this.streamSignal(scope, streamId);
         if (!this.realtimeAllowed(scope)) return this.close(E.ERR_PROFILE_UNSUPPORTED);
+        // A late reset can follow a refused setup. Only setup creates a
+        // desktop relay lifetime, never an unbound data or close frame.
+        if (this.options.directionalStreams && streamId >= 0x40000000 && !this.relayLifetimes.has(streamId)) return;
+        const signal = this.streamSignal(scope, streamId);
         if (signal.aborted) {
           // Delayed data and close frames can cross a grant renewal. TCP_OPEN
           // always requests a new binding, even if it reuses a retired ID.
           if (streamId >= 0x40000000 || (frameType !== 3 && ((this.retiredDirect.get(streamId) ?? 0n) & scope))) return;
           return this.close(E.ERR_SCOPE_DENIED);
         }
-        const relay = scope === 128n && this.tcpRelays.get(streamId);
-        if (relay && (frameType === 3 || frameType === 4)) {
-          try {
-            await this.options.handle(frame, relay, this);
-          } catch (error) {
-            // Retirement can destroy a socket during connect or write.
-            // Errors on a still-live binding retain normal failure handling.
-            if (!relay.aborted) throw error;
-          }
-          return;
+        if (streamId >= 0x40000000 && frameType <= 4) {
+          const relay = scope === 128n && this.tcpRelays.get(streamId);
+          return this.deliverRelay(frame, relay || signal);
         }
         return this.options.handle(frame, signal, this);
       } else if (!(this.scopes & scope)) return this.close(E.ERR_SCOPE_DENIED);
-      return this.options.handle(frame, this.dataSignal(scope), this);
+      return this.options.handle(frame, lane === 1 ? this.directorySignal : this.dataSignal(scope), this);
     }
     if (frameType === 4) return this.cancelReply(streamId);
     if (frameType !== 1) {
@@ -1047,8 +1132,15 @@ export class Session {
       if (frameType !== 5) rpc.remove();
       return this.options.handle(frame, this.lifetime.signal, this);
     }
-    if (this.role === PeerRole.client) return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
-    const decoded = decodeCbor(frame.payload);
+    const decoded = this.role === PeerRole.client ? undefined : decodeCbor(frame.payload);
+    if (this.observer && observedBytes !== undefined) {
+      this.observer.received(lane, frameType, observedBytes, undefined, {
+        uncompressedBytes: uncompressedFrameSize(frame),
+        compressed: (frame.flags & Pwf3Flag.COMPRESSED_ZSTD) !== 0,
+        method: decoded?.ok && decoded.value instanceof Map ? boundMethodLabel(decoded.value.get(1)) : "other",
+      });
+    }
+    if (!decoded) return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
     if (!decoded.ok || !(decoded.value instanceof Map)) return this.dispatchError(streamId, E.ERR_INVALID_REQUEST, true);
     const envelope = decoded.value;
     const method = envelope.get(1);

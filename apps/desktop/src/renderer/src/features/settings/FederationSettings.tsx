@@ -286,7 +286,10 @@ export function FederationSettings(props: FederationSettingsProps) {
     setError(undefined);
     try {
       const response = diagnosticsReader
-        ? await diagnosticsReader({ limit: DIAGNOSTIC_EVENT_LIMIT })
+        ? await diagnosticsReader({ limit: DIAGNOSTIC_EVENT_LIMIT }).catch(async error => {
+            if (!healthReader || read.sequence !== sequence) throw error;
+            return { health: (await healthReader({})).health, events: [] };
+          })
         : { health: (await healthReader?.({}))?.health, events: [] };
       if (read.sequence !== sequence) return;
       setHealth(response.health);
@@ -537,6 +540,9 @@ export function FederationSettings(props: FederationSettingsProps) {
         listenPort: Number.parseInt(listenPort, 10) || 0,
         publicUrl,
         gatewayEndpoints,
+        ...(gatewayEndpoints.length === 0 && federation.gatewayUrl.value.trim().length > 0
+          ? { gatewayUrl: "" }
+          : {}),
         advertisedEndpoints,
         cloudflareMtlsEnabled,
         cloudflareAccessServiceAuthEnabled,
@@ -622,6 +628,9 @@ export function FederationSettings(props: FederationSettingsProps) {
       : undefined,
   );
 
+  const gatewayProtocol = effectiveHealth.gatewayProtocol;
+  const blocked = gatewayProtocol?.state === "native_unavailable";
+  const override = gatewayProtocol?.state === "explicit_legacy_override";
   const connectionRemediation = effectiveHealth.unavailableReason
     ? remediationForConnectionFailure(effectiveHealth.unavailableReason)
     : undefined;
@@ -1693,8 +1702,8 @@ export function FederationSettings(props: FederationSettingsProps) {
         <div className="settings-fields">
           <SettingsField
             layout="value"
-            label="Protocol"
-            sub="Every federation frame is encrypted before it enters the WebSocket transport."
+            label="Legacy protocol"
+            sub="Legacy connections encrypt each frame before WebSocket transport."
             control={<code>Noise IK · X25519 · AES-256-GCM · SHA-256</code>}
           />
           <SettingsField
@@ -1869,6 +1878,35 @@ export function FederationSettings(props: FederationSettingsProps) {
       >
         <FederationConnections health={effectiveHealth} />
         <div className="settings-fields">
+          {gatewayProtocol ? (
+            <SettingsField
+              layout="value"
+              label="Gateway protocol"
+              sub={blocked
+                ? "PWF3 unavailable. This gateway previously negotiated v3, so automatic fallback is blocked. Verify the gateway and restore v3. For a confirmed rollback, you can restart all connections on legacy."
+                : override
+                  ? "Legacy override for all peers. Restore automatic selection when the gateway supports v3 again."
+                  : gatewayProtocol.state === "native_required"
+                    ? "Migration saved. This gateway requires PWF3."
+                    : gatewayProtocol.state === "native_trial"
+                      ? "First PWF3 trial. Legacy is allowed if the carrier is unavailable."
+                      : "Legacy is allowed."}
+              control={<div className="settings-button-row">
+                <code>{gatewayProtocol.negotiated === "pwf3" ? "PWF3"
+                  : gatewayProtocol.negotiated === "legacy" ? "Legacy" : "No active protocol"}</code>
+                {override || blocked ? (
+                  <button type="button" className="button button--secondary" disabled={props.saving}
+                    onClick={async () => {
+                      if (await props.onWriteConfig({ federation: { protocolMode: blocked ? "legacy" : "auto" } })) {
+                        await loadHealth();
+                      }
+                    }}>
+                    {blocked ? "Use legacy for all peers" : "Restore automatic protocol selection"}
+                  </button>
+                ) : null}
+              </div>}
+            />
+          ) : null}
           <SettingsField
             layout="value"
             label="Mode"
@@ -2092,7 +2130,7 @@ export function FederationSettings(props: FederationSettingsProps) {
                       }
                       onMouseLeave={transferTooltip.hide}
                     >
-                      Transferred ↑ {formatByteCount(peer.transfer.bytesSent)} ·
+                      Observed frames ↑ {formatByteCount(peer.transfer.bytesSent)} ·
                       ↓ {formatByteCount(peer.transfer.bytesReceived)}
                     </span>
                   ) : null}
@@ -2366,7 +2404,7 @@ function formatTransferDetail(transfer: FederationTransferStats): string {
   ).toLocaleString();
   return `Sent ${formatByteCount(transfer.bytesSent)}, received ${formatByteCount(
     transfer.bytesReceived,
-  )} across ${envelopes} envelopes since ${formatTimestamp(transfer.since)}`;
+  )} across ${envelopes} frames since ${formatTimestamp(transfer.since)}. PWF3 counts encoded data frames and directory deltas before record encryption. Legacy counts encrypted envelopes. Network overhead is excluded.`;
 }
 
 /**

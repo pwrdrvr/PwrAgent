@@ -80,6 +80,7 @@ export type BranchEntry = {
 };
 
 export type PeerDirectoryEntry = {
+  desktop?: import("./pwf3-registry").DirectoryMetadata;
   peerId: string;
   displayName: string;
   coreFeatures: bigint;

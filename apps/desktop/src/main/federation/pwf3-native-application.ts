@@ -10,6 +10,7 @@ import { Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragen
 import { PeerRole, type Dispatch, type DomainRead, type Lookup } from "@pwragent/shared/contracts/pwf3-registry";
 import { HistoryProjection, type CaptureHistory, type HistoryRequest } from "../app-server/pwf3-history-projection";
 import { searchProjection, type ConsumeHit, type SearchIndex, type SearchRequest } from "../app-server/pwf3-search-projection";
+import { deviceCallerNamespace, threadAuthority } from "./pwf3-thread-authority";
 import { DomainCommandRpc, type DomainServer } from "./pwf3-domain-command-rpc";
 import { HistorySearchRpc, supportsHistorySearch, type HistorySearchOwner } from "./pwf3-history-search-rpc";
 import { StreamRelay, validPath, type Routing } from "./pwf3-stream-relay";
@@ -17,6 +18,7 @@ import { StreamRelay, validPath, type Routing } from "./pwf3-stream-relay";
 export interface NativeHost {
   routing?: Routing;
   full(peer: string): boolean;
+  inheritedOrigin?(actor: string, via: string): string | undefined;
   capabilities(peer: string, upstream: boolean): FederationCapability[] | undefined;
   // Capture the cursor, immutable turn view and anchor index together. The
   // index must constrain project searches at the producer for this viewer.
@@ -93,14 +95,30 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
       mask |= manage;
     }
     const grants = session.receiveScopes & mask;
-    return { source, grants, caps, onward, role: transit ? PeerRole.client : session.peerRole };
+    return { source, grants, caps, direct, onward, role: transit ? PeerRole.client : session.peerRole };
+  }
+
+  // Wire masks alone cannot express the desktop capabilities required
+  // by these commands. Check both the original viewer and ingress peer
+  // on every hop, including receipt lookup and subscription delivery.
+  function permitsCommand(current: NonNullable<ReturnType<typeof access>>, command: Lookup) {
+    if (command.tag === "thread.rename") {
+      return [current.direct, current.caps].every(caps => caps.includes("turn_control") && caps.includes("thread_navigation"));
+    }
+    if (command.tag === "turn.start" && command.target.durableFiles) {
+      return [current.direct, current.caps].every(caps => caps.includes("turn_control")
+        && caps.includes("turn_input_blobs") && caps.includes("durable_turn_requests_v1"));
+    }
+    return true;
   }
 
   const server = new NativeSubscriptionServer({
     localId: local,
     authorize(session, path, target) {
       const current = access(session, path, target.owner);
-      if (current) return { caller: current.source, grants: current.grants };
+      // events.subscribe validates command scopes with the receipt lookup schema.
+      if (!current || (target.topic === "command" && !permitsCommand(current, target.scope as Lookup))) return;
+      return { caller: current.source, grants: current.grants };
     },
     routes(target) {
       const session = next(target);
@@ -194,20 +212,53 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
             const reviewed = call.method !== "domain.read" && call.request.tag === "todo.action";
             const current = access(link, path, target, reviewed);
             if (!current || (authorized && !authorized())) return;
+            function permitted(live: NonNullable<typeof current>) {
+              return call.method === "domain.read" || permitsCommand(live, call.request);
+            }
+            if (!permitted(current)) return;
+            const rechecking = authorized !== undefined;
             const { source, grants, role, onward } = current;
             const required = call.method === "command.receipt" ? grants & (route?.effectiveScopeMask ?? grants)
               : call.operation.requiredGrantScopes;
             authorized = () => {
               const live = access(link, path, target, reviewed);
-              return !!live && live.onward === onward && !(required & ~live.grants);
+              return !!live && permitted(live) && live.onward === onward && !(required & ~live.grants);
             };
             // Device IDs are key-bound by enrollment. Only a verified transit
             // path may attest a namespace on behalf of another origin.
-            const callerNamespace = source.startsWith("device-") ? "phone:" + source
-              : path.length > 1 ? route?.delegatedCaller
+            const callerNamespace = deviceCallerNamespace(source)
+              ?? (path.length > 1 ? route?.delegatedCaller
                 : call.method !== "domain.read" && call.request.tag === "turn.start" && call.request.target.factoryAdmission
-                  && (grants & Pwf3GrantScope.SCOPE_FACTORY_OPERATE) ? FACTORY_ADMISSION_CALLER_SCOPE : undefined;
-            return { authenticatedOrigin: source, callerNamespace, grants, role };
+                  && (grants & Pwf3GrantScope.SCOPE_FACTORY_OPERATE) ? FACTORY_ADMISSION_CALLER_SCOPE : undefined);
+            const caller = { authenticatedOrigin: source, callerNamespace, grants, role };
+            if (rechecking || onward || call.method === "domain.read") return caller;
+            // The last hop can narrow a route grant, never restore an upstream bit.
+            const effective = grants & (route?.effectiveScopeMask ?? grants);
+            const dispatchGrants = call.method === "command.dispatch" ? required : 0n;
+            const full = current.direct.includes("turn_control") && current.caps.includes("turn_control");
+            const factory = callerNamespace === FACTORY_ADMISSION_CALLER_SCOPE
+              && call.request.tag === "turn.start" && call.request.target.factoryAdmission;
+            const authority = threadAuthority(link.peer, effective, {
+              actor: source, fullThreadAccess: full,
+              inheritedOrigin: host.inheritedOrigin?.(source, link.peer!),
+              // Factory admission is a bounded operation by the peer itself.
+              delegatedCaller: factory ? undefined : callerNamespace,
+            });
+            return {
+              ...caller, threadAuthority: authority,
+              currentAccess() {
+                // Keep the exact ingress and never widen the admitted route.
+                // The in-flight lookup pins all grants above. Later receipt reads
+                // check the saved command's requirements against this live mask.
+                const live = access(link, path, target, reviewed);
+                if (!live || !permitted(live) || live.onward !== onward) return;
+                const remaining = effective & live.grants;
+                if (dispatchGrants & ~remaining) return;
+                const lostThreadAccess = full && (effective & Pwf3GrantScope.SCOPE_THREAD_OPERATE)
+                  && (!(remaining & Pwf3GrantScope.SCOPE_THREAD_OPERATE) || !live.direct.includes("turn_control"));
+                return { caps: live.caps, grants: remaining, threadAuthority: lostThreadAccess ? undefined : authority };
+              },
+            };
           },
           next(target) {
             const link = next(target);
@@ -275,20 +326,31 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     const { history, domain } = sessions.get(session)!;
     const route = session.peer === peer ? undefined : { target: peer, path: [local] };
     const allowed = () => next(peer) === session;
-    const guard = async <T>(signal: AbortSignal, read: (active: AbortSignal) => Promise<Pwf3IpcResult<T>>) => {
+    const guard = async <T>(signal: AbortSignal, read: (active: AbortSignal) => Promise<Pwf3IpcResult<T>>,
+      dispatch = false) => {
       if (session.signal.aborted) return failure(session.closeCode ?? E.ERR_PEER_DISCONNECTED);
       if (!allowed()) return failure(E.ERR_SCOPE_DENIED);
       const task = new AbortController();
       // The RPC owns transport closure, including the retryable outcome
       // when a command was accepted but its receipt never arrived.
-      const check = () => { if (!session.signal.aborted && !allowed()) task.abort(); };
+      let retired: E | undefined;
+      const check = () => {
+        if (session.signal.aborted || task.signal.aborted) return;
+        const current = next(peer);
+        if (current === session) return;
+        // Discard the old reply. Only a live replacement permits dispatch
+        // recovery, which performs a separately authorized receipt lookup.
+        retired = dispatch && current ? E.ERR_PEER_DISCONNECTED : E.ERR_SCOPE_DENIED;
+        task.abort();
+      };
       checks.add(check);
       try {
         const result = await read(AbortSignal.any([signal, task.signal]));
         if (!task.signal.aborted && session.signal.aborted) {
           return result.ok ? failure(session.closeCode ?? E.ERR_PEER_DISCONNECTED) : result;
         }
-        return !task.signal.aborted && allowed() ? result : failure(E.ERR_SCOPE_DENIED);
+        check();
+        return retired === undefined ? result : failure(retired);
       } finally {
         checks.delete(check);
       }
@@ -309,7 +371,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
         read: <Q extends DomainRead>(request: Q, budget: number, signal: AbortSignal) =>
           guard(signal, active => domain.read(request, budget, active, route)),
         dispatch: (request: Dispatch, budget: number, signal: AbortSignal) =>
-          guard(signal, active => domain.dispatch(request, budget, active, route)),
+          guard(signal, active => domain.dispatch(request, budget, active, route), true),
         receipt: (request: Lookup, budget: number, signal: AbortSignal) =>
           guard(signal, active => domain.receipt(request, budget, active, route)),
       },

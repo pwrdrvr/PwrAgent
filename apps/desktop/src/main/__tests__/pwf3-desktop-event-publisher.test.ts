@@ -896,3 +896,32 @@ it("uses the already registered change log and isolates the returned snapshot fr
   expect(captured.snapshot.seq).toBe(1n);
   publisher.dispose();
 });
+
+it("publishes exactly twenty owner batches per second of tiny registry fragments", async () => {
+  vi.useFakeTimers();
+  let emit!: (event: AgentEvent) => void;
+  const { publisher, watch, signal, authorized } = fixture(undefined, {
+    registry: { onEvent(listener) { emit = listener; return () => {}; } },
+  });
+  try {
+    const feed = publisher.thread("a", thread, signal);
+    emit({ backend: "codex", notification: { method: "turn/started", params: { threadId: "same", turn: { id: "t" } } } });
+    const receiver = await watch("a", "thread", thread, feed.cursor());
+    authorized.mockClear();
+    for (let ms = 0; ms < 1000; ms++) {
+      emit({ backend: "codex", notification: {
+        method: "item/agentMessage/delta", params: { threadId: "same", turnId: "t", itemId: "i", delta: "λ" },
+      } });
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(receiver.types().length - 1).toBe(20);
+    expect(receiver.batches()).toEqual(Array.from({ length: 20 }, (_, i) => expect.objectContaining({
+      events: [{ turnId: "t", items: [{ itemId: "i", role: "assistant", origin: "message", offset: 100 * i, content: "λ".repeat(50) }] }],
+    })));
+    expect(authorized.mock.calls.length).toBeLessThanOrEqual(60);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    publisher.dispose();
+    vi.useRealTimers();
+  }
+});

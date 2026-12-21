@@ -56,7 +56,7 @@ vi.mock("../git-info/worktree-store", () => ({
 vi.mock("../messaging/messaging-bindings-snapshot", () => ({ buildNavigationIndexMessagingBindings: async () => new Map() }));
 vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({
   remoteThreadSummaries: () => current.cache, health: async () => ({ instanceId: "viewer" }),
-  remoteNavigationOwnerQueryPage: (_target: FederationTarget, request: NavigationQueryRequest) => current.readRemotePage(request),
+  remoteNavigationReader: (_target: FederationTarget) => (request: NavigationQueryRequest) => current.readRemotePage(request),
   remoteTargetSupportsCapability: () => false,
   remoteNavigationOwner: () => ({ instanceId: "peer", instanceLabel: "Peer" }),
 }) }));

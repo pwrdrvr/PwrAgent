@@ -37,6 +37,10 @@ export type GetDurableTurnRequest = {
 export type DurableTurnReceipt = {
   /** Owner-verified PWF3 digest, retained alongside the local deduplication hash. */
   nativePayloadHash?: string;
+  /** An attachment admission retains its additional read grant across transports. */
+  requiresBlobGrant?: true;
+  /** Monotonic within one durable file admission, advanced in the same transaction. */
+  receiptRevision?: number;
   version: 1;
   id: string;
   payloadHash: string;

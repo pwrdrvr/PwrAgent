@@ -29,6 +29,18 @@ it("tracks an authoritative unordered directory across churn and requires snapsh
   }
 });
 
+it("preserves a routing-only change through the owner delta builder and replica", () => {
+  const peer: PeerDirectoryEntry = {
+    peerId: "owner", displayName: "Owner", statusFlags: 1, coreFeatures: 8n, domainProfiles: new Map([[1, 2]]),
+    desktop: { role: "client", status: "connected", capabilities: [], routeRevision: "first" },
+  };
+  const next = { ...peer, desktop: { ...peer.desktop!, routeRevision: "second" } };
+  const delta = buildPeerDirDelta([peer], [next], { epoch: 1n, baseSeq: 0n, newSeq: 1n });
+  expect(delta.upserts).toEqual([next]);
+  const replica = applyPeerDirDelta({ epoch: 1n, seq: 0n, peers: new Map([[peer.peerId, peer]]) }, delta);
+  expect(replica).toEqual({ kind: "applied", snapshot: { epoch: 1n, seq: 1n, peers: new Map([[peer.peerId, next]]) } });
+});
+
 it("evicts the coldest baseline within a peer before displacing another peer", () => {
   const cache = new NavigationBaselineLruCache(12, 6);
   for (const key of ["a", "b"]) cache.set("one", key, new Uint8Array(3));

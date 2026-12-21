@@ -456,7 +456,7 @@ function pseudoRandom(seed: string, length: number): Buffer {
   return Buffer.concat(chunks).subarray(0, length);
 }
 
-it("requeues a compressed RPC_REQ in Session.flush() when budget decrement grows wire size past remaining credit", async () => {
+it.each([true, false])("requeues a compressed RPC_REQ when wire size grows past remaining data credit (relay %s)", async relay => {
   const host = identity("host");
   const viewer = identity("viewer");
   const close = vi.fn();
@@ -519,7 +519,7 @@ it("requeues a compressed RPC_REQ in Session.flush() when budget decrement grows
   const serverReceivedRpc: number[] = [];
   const clientReceivedReplies: number[] = [];
   const shared = {
-    features: 0x1a9n,
+    features: relay ? 0x1a9n : 0x1a9n & ~Pwf3CoreFeature.CORE_STREAM_RELAY,
     receiveScopes: 8191n,
     scopes: 8191n,
     profiles: new Map([[1, 2], [2, 2]]),
@@ -561,7 +561,7 @@ it("requeues a compressed RPC_REQ in Session.flush() when budget decrement grows
     // Hold outbound deliveries so server WINDOW_UPDATEs do not return credit yet.
     holdClientDeliveries = true;
 
-    // Consume connection credit (4 MiB = 4,194,304 B) down to exactly `initialWireLen` bytes remaining
+    // Leave exactly initialWireLen data bytes in addition to any reserved close frames
     // using incompressible BulkBlob frames across 8 streams (512 KiB per stream).
     const fullChunkPayload = pseudoRandom("bulk-full", 262144 - PWF3_HEADER_BYTES);
     for (let s = 0; s < 7; s++) {
@@ -576,10 +576,12 @@ it("requeues a compressed RPC_REQ in Session.flush() when budget decrement grows
 
     // Hold the final filler frame's write completion so the RPC_REQ queues behind it in Mux.
     holdClientWriteDone = true;
-    const tailPayload = pseudoRandom("bulk-tail", 262144 - PWF3_HEADER_BYTES - initialWireLen);
+    const reserve = relay ? 64 * (PWF3_HEADER_BYTES + 2) : 0;
+    const tailPayload = pseudoRandom("bulk-tail", 262144 - PWF3_HEADER_BYTES - reserve - initialWireLen);
     client.send({ lane: Pwf3Lane.BulkBlob, frameType: 2, streamId: 15, flags: 0, payload: tailPayload });
 
-    // Queue RPC_REQ while remaining connection credit is exactly `initialWireLen`.
+    expect(client["mux"].credit.available).toBe(initialWireLen + reserve);
+    // Queue RPC_REQ while remaining ordinary credit is exactly initialWireLen.
     client.request(1, "navigation.read", 5000, raw, client.signal);
 
     // Advance clock by 679 ms so budget decrements to 4321 and re-encoded wire size grows past remaining credit.

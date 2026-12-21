@@ -9,9 +9,8 @@ import { BoundaryTripwireError } from "@pwragent/shared/boundary-tripwire";
 import { observeNavigationPageAcceptance } from "./navigation-stale-read-tripwire";
 import {
   NAVIGATION_QUERY_MAX_PAGE_ROWS,
-  NAVIGATION_QUERY_MAX_RESULT_BYTES,
 } from "@pwragent/shared/contracts/navigation";
-import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
+import { navigationPageFits, navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
 import {
   navigationInvalidationMayChangeMembership,
   NAVIGATION_LIVE_INDEX_RECONCILED_METHOD,
@@ -1909,7 +1908,7 @@ export class NavigationWindowQueries {
               resource.value = { ...resource.value, state: { ...resource.value.state, stale: true } };
               throw READ_OVERTAKEN;
             }
-            if (this.pageBytes(page) <= NAVIGATION_QUERY_MAX_RESULT_BYTES) return page;
+            if (navigationPageFits(page, this.pageBytes(page))) return page;
             discardReply();
             // One row over the budget is the owner's own error to raise.
             if (rows <= 1) {

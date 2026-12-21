@@ -1,3 +1,5 @@
+import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
+import type { DirectoryRow } from "@pwragent/owner-core/owner-directory";
 import { createHash, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,7 +38,7 @@ function identity(id: string) {
   return { id, key, scopes: 8191n, sign: (data: Uint8Array) => sign(null, data, privateKey) };
 }
 
-async function network(routed: boolean, index: SearchIndex = async function* () { yield hit; }, viewerId = "viewer") {
+async function network(routed: boolean, index: SearchIndex = async function* () { yield hit; }, viewerId = "viewer", directories = false) {
   const root = mkdtempSync(join(tmpdir(), "pwf3-native-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const records = new Map<string, StoredCommand>();
@@ -72,7 +74,25 @@ async function network(routed: boolean, index: SearchIndex = async function* () 
     const grants = new Map<string, FederationCapability[]>();
     const manage = new Set<string>();
     const allowThreadManage = vi.fn((peer: string) => manage.has(peer));
+    const installed: string[][] = [];
+    const runtime = Object.assign(new DesktopFederationRuntime(), {
+      localInstanceId: local, gatewayInstanceId: routed ? "gateway" : "owner", remotePeerRoutes: routes,
+      router: {
+        getConnection: (id: string) => routes.get(id) === id ? { peerId: id, wireVersion: 3, capabilities } : undefined,
+        listConnections: () => [],
+      },
+      store: () => ({ getPeer: () => undefined, listPeers: () => [] }),
+      scheduleOutpostModelProxyReconcileIfConfigured() {}, publishPeerStatus() {},
+      celestialIconFor: () => undefined,
+    }) as unknown as {
+      installNativeDirectory(peer: string, rows: readonly PeerDirectoryEntry[], removes?: readonly string[]): void;
+      visiblePeers(): DirectoryRow["peer"][];
+    };
     const app = bindApplication(policy, carrier, {
+      ...(directories && { installDirectory(peer: string, rows: readonly PeerDirectoryEntry[], removes?: readonly string[]) {
+        installed.push(rows.map(row => row.peerId));
+        runtime.installNativeDirectory(peer, rows, removes);
+      } }),
       originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
       allowThreadManage, full: () => true, capabilities: id => grants.get(id) ?? capabilities,
       routing: {
@@ -86,7 +106,8 @@ async function network(routed: boolean, index: SearchIndex = async function* () 
       ...(local === "owner" && { historySearch, domain }),
     });
     onTestFinished(() => app.dispose());
-    return { app, carrier, policy, routes, revoked, grants, manage, allowThreadManage, identity: identity(local) };
+    if (directories) Object.assign(runtime, { application: app });
+    return { app, carrier, policy, routes, revoked, grants, manage, allowThreadManage, identity: identity(local), installed, runtime };
   }
   type Node = ReturnType<typeof node>;
   async function link(left: Node, right: Node) {
@@ -132,7 +153,7 @@ async function network(routed: boolean, index: SearchIndex = async function* () 
   const last = await link(gateway ?? viewer, owner);
   const first = gateway ? await link(viewer, gateway) : last;
   if (gateway) {
-    viewer.routes.set("owner", "gateway");
+    if (!directories) viewer.routes.set("owner", "gateway");
     owner.routes.set(viewerId, "gateway");
   }
   async function unrelated(id = "other") {
@@ -541,4 +562,43 @@ it("does not recheck unrelated subscriptions when other sessions close", async (
   await tick();
   for (const view of views) expect(view.current).toEqual(source.snapshot());
   expect(failed).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("installs the requested native snapshot and only subsequent Control edits through the runtime (relay %s)", async routed => {
+  const { viewer, owner, gateway, methods } = await network(routed, undefined, "viewer", true);
+  const source = gateway ?? owner;
+  const hop = source.identity.id;
+  const publish = source.app.directoryPort("viewer")!;
+  const row: DirectoryRow = {
+    peer: { id: "owner", label: "Owner", status: "connected", capabilities: ["thread_navigation"], role: "client",
+      permissionRole: "full", navigationQueryProtocol: 2, host: { appVersion: "3.0" } },
+    features: 264n, profiles: new Map([[1, 2]]),
+  };
+  // Exercise both possible orderings around the initial 100 ms flush.
+  if (routed) viewer.app.directoryPort(hop)!.start();
+  await tick();
+  expect(viewer.installed).toEqual([]);
+  publish.publish({ initial: true, upserts: [row], removes: [] }, new Map());
+  if (!routed) viewer.app.directoryPort(hop)!.start();
+  await tick();
+  expect(methods).toEqual(["collection.read"]);
+  expect(viewer.installed).toEqual([["owner"]]);
+  const bridge = viewer.app.navigation(hop)!;
+  expect(bridge.directory?.peers.get("owner")).toMatchObject({ coreFeatures: 264n, domainProfiles: row.profiles });
+  if (gateway) {
+    expect(viewer.routes.get("owner")).toBe("gateway");
+    expect(viewer.runtime.visiblePeers()).toMatchObject([{ id: "owner", host: { appVersion: "3.0" }, navigationQueryProtocol: 2 }]);
+  }
+  publish.publish({ initial: false, upserts: [{ ...row, features: 265n }], removes: [] }, new Map());
+  await tick();
+  expect(bridge.directory?.peers.get("owner")?.coreFeatures).toBe(265n);
+  publish.publish({ initial: false, upserts: [], removes: ["owner"] }, new Map());
+  await tick();
+  expect(viewer.installed).toEqual([["owner"], ["owner"], []]);
+  if (gateway) expect(viewer.routes.has("owner")).toBe(false);
+  source.grants.set("viewer", []);
+  publish.publish({ initial: false, upserts: [row], removes: [] }, new Map());
+  await tick();
+  expect(viewer.installed).toHaveLength(3);
+  expect(methods).toEqual(["collection.read"]);
 });
