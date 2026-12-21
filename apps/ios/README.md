@@ -105,13 +105,21 @@ Phones with multiple saved pairings, private circuits or older gateways
 continue to read each paired owner's inventory directly. Neither path
 uses the desktop's cached copies of federated rows.
 
-Opening a review on a NAVIGATION v4 owner checks just that attached PR or
+Opening a review on a NAVIGATION v4 or newer owner checks just that attached PR or
 MR using the owner's forge read policy and shared request budget. The list
 and detail show the owner's observation time in the phone's local time zone.
 The phone keeps up to 100 observations per owner while browsing the dashboard.
 Use Check now to verify again. A failed check can show the prior observation.
 Older owners and unchecked list entries show Last check unknown. Browsing
-the list never polls individual reviews. There is no merge action.
+the list never polls individual reviews.
+
+On NAVIGATION v5 owners with send access, the phone can start new threads
+(in Scratch or any owner-listed local project) from the dock or Projects
+drawer, and view and act on open PwrAgent To-do cards (Start review, Merge
+PR with confirmation, Approve GitHub Actions deployment gates, Start thread
+with Full Access confirmation, Send message, checklist steps, and Dismiss)
+in Attention and inside each thread. Read-only phones can inspect open to-dos
+without executing actions.
 
 The active screen refreshes on owner
 invalidations, including renames and rewinds. A scrolled transcript requires

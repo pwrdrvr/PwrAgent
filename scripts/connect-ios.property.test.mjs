@@ -820,3 +820,290 @@ it("pinned review fix: re-attaching cached thread rows after tab switch refreshe
   expect(row.isConnected).toBe(true);
   expect(row.querySelector("time[data-updated]").textContent).toBe("5m");
 });
+
+// Card 1 property: rightward drawer swipe starts from ANY horizontal x on #main,
+// locks touchmove scroll once horizontal drag engages, and snaps open to scrub on
+// vertical movement after a short partial pull.
+it("property (Card 1): drawer opens from anywhere on #main, prevents underlying touch scroll, and snaps open on partial-pull scrub", async () => {
+  const ui = await mountPhone({ width: 3 });
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+  const list = document.getElementById("project-list");
+  vi.spyOn(list, "getBoundingClientRect").mockReturnValue({ top: 48, bottom: 600, left: 0, right: 304, width: 304, height: 552 });
+  document.elementFromPoint = (_x, y) => y >= 48 && y < 120 ? list.querySelector("[data-project]") : null;
+
+  await fc.assert(fc.asyncProperty(
+    fc.integer({ min: 40, max: 240 }),
+    fc.integer({ min: 60, max: 110 }),
+    fc.integer({ min: 16, max: 60 }),
+    async (startX, pullDx, verticalDy) => {
+      // Simulate touchstart + pointerdown in the middle of the screen (well past 20px edge).
+      const touchStart = new ui.dom.window.Event("touchstart", { bubbles: true, cancelable: true });
+      Object.defineProperty(touchStart, "touches", { value: [{ clientX: startX, clientY: 160 }] });
+      ui.main.dispatchEvent(touchStart);
+
+      sendPointer(ui.main, "pointerdown", startX, 160, 0);
+      sendPointer(ui.dom.window, "pointermove", startX + pullDx, 160, 120);
+      expect(ui.drawer.open).toBe(true);
+      expect(ui.drawer.classList.contains("preview")).toBe(true);
+
+      // Non-passive touchmove must cancel native scroll once horizontal drag locks.
+      const touchMove = new ui.dom.window.Event("touchmove", { bubbles: true, cancelable: true });
+      Object.defineProperty(touchMove, "touches", { value: [{ clientX: startX + pullDx, clientY: 160 + verticalDy }] });
+      ui.main.dispatchEvent(touchMove);
+      expect(touchMove.defaultPrevented).toBe(true);
+
+      // Moving vertically while partially pulled out snaps the drawer fully open (translateX(0px)) and arms scrubbing.
+      sendPointer(ui.dom.window, "pointermove", startX + pullDx, 160 + verticalDy, 180);
+      expect(ui.drawer.style.transform).toBe("translateX(0px)");
+      expect(document.getElementById("project-title").textContent).toMatch(/Release to browse|Slide up or down/);
+
+      // Leftward fling cancels cleanly.
+      sendPointer(ui.dom.window, "pointermove", startX + pullDx - 90, 160 + verticalDy, 210);
+      sendPointer(ui.dom.window, "pointerup", startX + pullDx - 90, 160 + verticalDy, 212);
+      await ui.tick();
+      expect(ui.drawer.open).toBe(false);
+    },
+  ), { numRuns: 20 });
+});
+
+// Card 2 property: arbitrary and adversarial Markdown always renders safely
+// without raw HTML injection, unsafe protocols, or unbounded DOM growth.
+it("property (Card 2): GFM Markdown renderer is strictly XSS-safe, protocol-safe, and node-bounded", async () => {
+  const { messageArticle } = await import("../apps/ios/transcript");
+  const { JSDOM } = await import("jsdom");
+  const dom = new JSDOM("<!doctype html><html><body></body></html>");
+  const prevDoc = globalThis.document;
+  globalThis.document = dom.window.document;
+  try {
+    const lineArb = fc.oneof(
+      fc.constant("| Col A | Col B | Col C |"),
+      fc.constant("|---|:---:|---:|"),
+      fc.constant("| `a | b` | ~~old~~ | **123** |"),
+      fc.constant("> quoted **line** with [x](javascript:alert(1))"),
+      fc.constant("- [x] done item with <script>alert(1)</script>"),
+      fc.constant("  - nested item [safe](https://example.com/ok)"),
+      fc.constant("---"),
+      fc.constant("```ts"),
+      fc.constant("const x = '<img src=x onerror=alert(1)>';"),
+      fc.constant("```"),
+      fc.string({ maxLength: 60 }),
+    );
+    fc.assert(fc.property(fc.array(lineArb, { minLength: 1, maxLength: 40 }), lines => {
+      const text = lines.join("\n");
+      const article = messageArticle("assistant", "message", text, false, () => {});
+      expect(article.querySelector("script, iframe, img, style, object, embed")).toBeNull();
+      const allNodes = article.querySelectorAll("*");
+      expect(allNodes.length).toBeLessThanOrEqual(1250);
+      for (const node of allNodes) {
+        for (const attr of node.attributes) {
+          expect(attr.name.toLowerCase().startsWith("on")).toBe(false);
+        }
+        if (node.tagName === "A") {
+          expect(node.getAttribute("href")?.startsWith("https://")).toBe(true);
+        }
+      }
+    }), { numRuns: 60 });
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+// Property: Codex async question replies never leak raw XML/JSON wrapper syntax
+// and always preserve every question and answer safely without unsafe DOM/hrefs.
+it("property: structured Codex async question replies render cleanly without leaking envelope markup", async () => {
+  const { messageArticle } = await import("../apps/ios/transcript");
+  const { formatCodexAsyncQuestionReply, codexAsyncQuestionItemId } = await import("../packages/shared/src/codex-async-questions");
+  const { JSDOM } = await import("jsdom");
+  const dom = new JSDOM("<!doctype html><html><body></body></html>");
+  const prevDoc = globalThis.document;
+  globalThis.document = dom.window.document;
+  try {
+    const nonBlank = fc.string({ minLength: 1, maxLength: 80 }).filter(s => s.trim().length > 0 && !s.includes("\r") && !s.includes("\n"));
+    const qaArb = fc.array(
+      fc.record({
+        question: nonBlank,
+        answer: nonBlank,
+      }),
+      { minLength: 1, maxLength: 6 },
+    );
+    fc.assert(fc.property(qaArb, fc.boolean(), (items, withIdePrefix) => {
+      const formatted = formatCodexAsyncQuestionReply(items.map((item, idx) => ({
+        questionItemId: codexAsyncQuestionItemId("call_test", idx),
+        question: item.question,
+        answer: item.answer,
+      })));
+      expect(formatted).toBeTruthy();
+      const raw = withIdePrefix
+        ? `# Context from my IDE setup:\nfoo\n## My request for Codex:\n${formatted}`
+        : formatted;
+      const article = messageArticle("user", "message", raw, false, () => {});
+      expect(article.querySelector("script, iframe, img, style, object, embed")).toBeNull();
+      expect(article.textContent).not.toContain("<send_user_message_question_reply>");
+      expect(article.textContent).not.toContain("questionItemId");
+      const renderedQuestions = [...article.querySelectorAll(".md-qa-q")].map(n => n.textContent);
+      expect(renderedQuestions).toEqual(items.map(i => i.question));
+      const renderedAnswers = [...article.querySelectorAll(".md-qa-a")].map(n => n.textContent?.trim());
+      expect(renderedAnswers).toEqual(items.map(i => i.answer.trim()));
+      for (const a of article.querySelectorAll("a")) {
+        expect(a.getAttribute("href")?.startsWith("https://")).toBe(true);
+      }
+    }), { numRuns: 50 });
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+// Scaling & node-budget regression: unmatched <details>/<handoff-summary> lines
+// stay linear and multi-piece Linear pastes share the 1,200-node DOM budget.
+it("scaling: unmatched fold tags and multi-piece Linear pastes stay linear and within the shared DOM budget", async () => {
+  const { messageArticle } = await import("../apps/ios/transcript");
+  const { JSDOM } = await import("jsdom");
+  const dom = new JSDOM("<!doctype html><html><body></body></html>");
+  const prevDoc = globalThis.document;
+  globalThis.document = dom.window.document;
+  try {
+    const unclosedDetails = "<details>\n".repeat(400) + "<handoff-summary from=\"Codex\">\n".repeat(400);
+    const foldArticle = messageArticle("assistant", "message", unclosedDetails, false, () => {});
+    expect(foldArticle.querySelectorAll("*").length).toBeLessThanOrEqual(1250);
+
+    const linearPieces = Array.from({ length: 40 }, (_, i) =>
+      `- **item ${i}** with \`code\` and [ok](https://example.com/${i})\n<linear-image>{"attrs":{"src":"https://uploads.linear.app/a/${i}.png","alt":"img${i}"}}</linear-image>`,
+    ).join("\n");
+    const linear = `<issue identifier="PWR-999"><title>Dense</title><description>${linearPieces}</description></issue>`;
+    const linearArticle = messageArticle("user", "message", linear, false, () => {});
+    expect(linearArticle.querySelectorAll("*").length).toBeLessThanOrEqual(1350);
+    expect(linearArticle.querySelector(".md-issue-id")?.textContent).toBe("PWR-999");
+
+    // Finding #8: inline triple-backtick spans at line start must not open a fenced code block.
+    const inlineTicks = "```foo``` on line one\n```a`b``` on line two\n\nFollowing paragraph stays visible.";
+    const ticksArticle = messageArticle("assistant", "message", inlineTicks, false, () => {});
+    expect(ticksArticle.querySelector("pre")).toBeNull();
+    expect(ticksArticle.textContent).toContain("Following paragraph stays visible.");
+    expect(ticksArticle.querySelectorAll("p").length).toBe(2);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+// MBT & DST regressions for To-do scope gating, blocked prereqs, idempotent retries,
+// sheet scroll-vs-drag guard, and snapped drawer pull-back cancel.
+it("MBT: to-do cards enforce scope 15, preserve blocked prerequisites after failures, and keep requestId on retryable errors", async () => {
+  const { renderTodoCard } = await import("../apps/ios/todos");
+  const { ReadError } = await import("../packages/federation/relay/viewer");
+  const { JSDOM } = await import("jsdom");
+  const dom = new JSDOM("<!doctype html><html><body></body></html>");
+  const prevDoc = globalThis.document;
+  globalThis.document = dom.window.document;
+  try {
+    const baseTodo = {
+      host: { id: "00000000-0000-4000-8000-000000000001", name: "Studio", key: "k", hostname: "h", device: "d" },
+      id: "todo-1",
+      backend: "codex",
+      threadId: "t1",
+      title: "Merge PR #42",
+      kind: "pull_request",
+      updatedAt: 5000,
+      running: false,
+      action: { type: "merge_pull_request", label: "Merge PR", mergeMethod: "squash" },
+      items: [{ id: "req", text: "CI green", checked: false, prerequisite: true }],
+    };
+
+    // Scope 7 (without SCOPE_THREAD_MANAGE bit 8) must render read-only.
+    const scope7Card = renderTodoCard(baseTodo, {
+      hostLabel: "Studio",
+      viewer: { scopes: 7, read: vi.fn() },
+      showThreadLink: false,
+      onOpenThread: () => {},
+      onRefresh: () => {},
+    });
+    expect(scope7Card.querySelector("button.primary")).toBeNull();
+    expect(scope7Card.textContent).toContain("Read-only");
+
+    // Scope 15: primary stays disabled after a failed Dismiss when required prereq is unchecked.
+    const failingViewer = {
+      scopes: 15,
+      read: vi.fn(async () => { throw new ReadError(500, "temporary failure", true); }),
+    };
+    const prereqCard = renderTodoCard(baseTodo, {
+      hostLabel: "Studio",
+      viewer: failingViewer,
+      showThreadLink: false,
+      onOpenThread: () => {},
+      onRefresh: () => {},
+    });
+    const primary = prereqCard.querySelector("button.primary");
+    expect(primary.disabled).toBe(true);
+    prereqCard.querySelector("button.todo-dismiss").click();
+    await new Promise(r => setTimeout(r, 10));
+    expect(primary.disabled).toBe(true);
+
+    // Retryable failure preserves the same requestId across retries on confirmed primary action.
+    const seenReqIds = [];
+    const retryViewer = {
+      scopes: 15,
+      read: vi.fn(async (_method, req) => {
+        seenReqIds.push(req.get(3));
+        if (seenReqIds.length === 1) throw new ReadError(503, "network drop", true);
+        return new Map([[9, new Map()]]);
+      }),
+    };
+    const retryCard = renderTodoCard({ ...baseTodo, items: [] }, {
+      hostLabel: "Studio",
+      viewer: retryViewer,
+      showThreadLink: false,
+      onOpenThread: () => {},
+      onRefresh: () => {},
+    });
+    retryCard.querySelector("button.primary").click();
+    retryCard.querySelector(".todo-confirm button.primary").click();
+    await new Promise(r => setTimeout(r, 10));
+    retryCard.querySelector("button.primary").click();
+    retryCard.querySelector(".todo-confirm button.primary").click();
+    await new Promise(r => setTimeout(r, 10));
+    expect(seenReqIds).toHaveLength(2);
+    expect(seenReqIds[0]).toBe(seenReqIds[1]);
+
+    // Finding #2: truncated start_thread card (promptHash omitted) hides Start button and directs to desktop.
+    const truncatedStartCard = renderTodoCard({
+      ...baseTodo,
+      items: [],
+      action: { type: "start_thread", label: "Start thread", prompt: "Long prompt…", executionMode: "full-access" },
+    }, {
+      hostLabel: "Studio",
+      viewer: { scopes: 15, read: vi.fn() },
+      showThreadLink: false,
+      onOpenThread: () => {},
+      onRefresh: () => {},
+    });
+    expect(truncatedStartCard.querySelector("button.primary")).toBeNull();
+    expect(truncatedStartCard.textContent).toContain("Open on desktop to review full prompt");
+    expect(truncatedStartCard.querySelector("button.todo-dismiss")).not.toBeNull();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+it("MBT: sheet swipe-down ignores gestures that start by scrolling upward and snapped drawer un-snaps on slow pull-back", async () => {
+  const ui = await mountPhone({ width: 3 });
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+  const sheet = document.getElementById("filter-sheet");
+  vi.spyOn(sheet, "getBoundingClientRect").mockReturnValue({ top: 200, bottom: 844, left: 0, right: 390, width: 390, height: 644 });
+  sheet.showModal();
+  sendPointer(sheet, "pointerdown", 180, 300, 10);
+  sendPointer(ui.dom.window, "pointermove", 180, 280, 20);
+  sendPointer(ui.dom.window, "pointermove", 180, 420, 40);
+  sendPointer(ui.dom.window, "pointerup", 180, 420, 50);
+  expect(sheet.open).toBe(true);
+  sheet.close();
+
+  // Verify snapped drawer cleanly un-snaps when slowly pulled back left near start.
+  sendPointer(ui.main, "pointerdown", 100, 160, 100);
+  sendPointer(ui.dom.window, "pointermove", 160, 160, 120);
+  sendPointer(ui.dom.window, "pointermove", 160, 180, 140);
+  expect(ui.drawer.style.transform).toBe("translateX(0px)");
+  // Slowly pull back to dx = 10 (< 24) without fast velocity; should un-snap and cancel on release.
+  sendPointer(ui.dom.window, "pointermove", 110, 180, 340);
+  sendPointer(ui.dom.window, "pointerup", 110, 180, 350);
+  await ui.tick();
+  expect(ui.drawer.open).toBe(false);
+});

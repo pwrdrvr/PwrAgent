@@ -347,6 +347,35 @@ const queueScope = tagged("kind", 2, [
   ["entry", row({ thread: threadKey, kind: lit("entry"), queueEntryId: id })],
 ]);
 
+const connectProjectRow = row({
+  key: text(4106, 1), label: units(100), kind: one("project", "scratch"), defaultBackend: opt(id),
+});
+const connectProjectsMetadata = row({
+  backends: array(row({ id, label: units(64), defaultModel: opt(id) }), 32),
+  defaultBackend: opt(id),
+});
+const connectTodoStep = row({
+  id, text: units(300), checked: bool, prerequisite: opt(bool),
+});
+const connectTodoCiApproval = row({
+  url: text(512, 1), repository: units(160), runId: u64, workflowName: opt(units(160)),
+  environments: array(units(100), 16, 1),
+});
+const connectTodoAction = row({
+  type: one("start_review", "merge_pull_request", "start_thread", "send_message",
+    "mark_dependency_done", "add_forge_hands_off_rule", "approve_ci"),
+  label: opt(units(80)), pullRequest: opt(units(240)), mergeMethod: opt(one("merge", "squash", "rebase")),
+  prompt: opt(units(1000)), promptHash: opt(digest), targetBackend: opt(id), targetThreadTitle: opt(units(160)),
+  executionMode: opt(one("inherit", "default", "auto", "full-access")), nativeAccessMode: opt(id),
+  ciApprovals: opt(array(connectTodoCiApproval, 8, 1)),
+});
+const connectTodoRow = row({
+  id, backend: id, threadId: id, threadTitle: opt(units(160)), project: opt(units(100)),
+  title: units(200), detail: opt(units(1000)), kind: id, updatedAtMs: u64,
+  error: opt(units(400)), running: opt(bool), action: opt(connectTodoAction),
+  items: opt(array(connectTodoStep, 32, 1)),
+});
+
 function collection<S, T>(profileId: ProfileId, mask: bigint, scope: Schema<S>, item: Schema<T>) {
   return { profileId, mask, scope, item };
 }
@@ -1321,6 +1350,14 @@ function buildRegistry() {
             metadata = reviewObservation;
           }
         }
+      } else if (key === Id.PROJECT_DIRS && (navigationVersion ?? 0) >= 5) {
+        requiredGrantScopes = 3n;
+        profileVersion = 5;
+        projection = connectProjectRow;
+        metadata = connectProjectsMetadata;
+      } else if (key === Id.THREAD_TODOS && (navigationVersion ?? 0) >= 5) {
+        requiredGrantScopes = 3n;
+        projection = connectTodoRow;
       } else if (key === Id.PEER_DIRECTORY && (navigationVersion ?? 0) < 2) {
         projection = portablePeer;
       } else if (key === Id.THREAD_QUEUE) {

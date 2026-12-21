@@ -79,16 +79,19 @@ export class ConnectBridge {
   }
 
   phone = (session: Session) => {
-    this.bind(session, this.phones, () => this.local?.forward(session.peer!) ? Number(session.receiveScopes & 7n) : 0);
+    const mask = (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) >= 4 ? 15n : 7n;
+    this.bind(session, this.phones, () => this.local?.forward(session.peer!) ? Number(session.receiveScopes & mask) : 0);
   };
 
   peer(session: Session, policy: () => number, summaries?: SummaryReader) {
     // Bind once per link. The same callback can serve peers with different
     // profiles, and discovery must preserve reader identity across refreshes.
+    const connectVersion = session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0;
     const reader = summaries && Object.assign((...args: Parameters<SummaryReader>) => summaries(...args), {
-      supportsKnownRev: (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) >= 3,
+      supportsKnownRev: connectVersion >= 3,
     });
-    this.bind(session, this.peers, () => policy() & Number(session.receiveScopes & session.peerReceiveScopes & 7n), reader);
+    const mask = connectVersion >= 4 ? 15n : 7n;
+    this.bind(session, this.peers, () => policy() & Number(session.receiveScopes & session.peerReceiveScopes & mask), reader);
   }
 
   // Federation summaries use the authenticated peer link. Private offers
@@ -149,7 +152,7 @@ export class ConnectBridge {
 
   private available(phone: Link, owner: Link) {
     const mask = phone.grant() & owner.grant() & (owner.offered?.grant ?? 0);
-    return mask === 7 || mask === 3 ? mask : 0;
+    return mask === 15 || mask === 7 || mask === 3 ? mask : 0;
   }
 
   private publish(phones: Iterable<Link> = this.phones) {
@@ -173,8 +176,8 @@ export class ConnectBridge {
   }
 
   private advertise(peer: Link, offer: Offer | undefined) {
-    const grant = offer ? peer.grant() : 0;
-    const offers: Offer[] = offer && (grant === 7 || grant === 3) ? [{ ...offer, grant }] : [];
+    const grant = offer ? peer.grant() & offer.grant : 0;
+    const offers: Offer[] = offer && (grant === 15 || grant === 7 || grant === 3) ? [{ ...offer, grant }] : [];
     for (const { session } of peer.incoming.values()) {
       if (!offers.length || (Number(session.receiveScopes) & ~grant)) session.close();
       else session.refresh();
@@ -202,7 +205,7 @@ export class ConnectBridge {
       const matches = [...this.peers].filter(peer => peer.offered?.id === packet.id && peer.offered.key === packet.key);
       const owner = matches[0];
       const grant = owner && (packet.grant & this.available(phone, owner));
-      if ((grant !== 3 && grant !== 7) || matches.length !== 1 || phone.outgoing.size >= 32 || owner.outgoing.size >= 64) {
+      if ((grant !== 3 && grant !== 7 && grant !== 15) || matches.length !== 1 || phone.outgoing.size >= 32 || owner.outgoing.size >= 64) {
         return send(phone, { kind: 6, channel });
       }
       const downstream = ++owner.next;

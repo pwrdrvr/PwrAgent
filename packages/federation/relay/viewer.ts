@@ -82,7 +82,7 @@ export async function selectedRow(viewer: Awaited<ReturnType<typeof openViewer>>
 
 export async function selectedReview(viewer: Awaited<ReturnType<typeof openViewer>>,
   thread: { id: string; backend: string }, review: { provider: string; org: string; repo: string; number: number }) {
-  const verify = viewer.navigation === 4 ? tuple(review.provider, review.org, review.repo, review.number) : undefined;
+  const verify = (viewer.navigation ?? 0) >= 4 ? tuple(review.provider, review.org, review.repo, review.number) : undefined;
   const scope = tuple("exact", "summary", tuple(thread.id, thread.backend), verify);
   let page: Fields;
   try {
@@ -136,6 +136,57 @@ export async function turnDispatch(owner: string, target: Fields, id: string, cr
   return tuple("turn.start", owner, id, created, hash, target, input);
 }
 
+export async function projectTargets(viewer: Awaited<ReturnType<typeof openViewer>>) {
+  return viewer.read("collection.read", tuple(2, tuple("roots"), undefined, 200));
+}
+
+export async function threadTodos(viewer: Awaited<ReturnType<typeof openViewer>>,
+  thread?: { id: string; backend: string }) {
+  const scope = thread ? tuple("thread", tuple(thread.id, thread.backend)) : tuple("feed", "connect");
+  return viewer.read("collection.read", tuple(11, scope, undefined, 200));
+}
+
+async function commandDispatch(tag: string, owner: string, target: Fields, id: string, created: number, input: Fields) {
+  const hash = await digest(encodeBytes(tuple(tag, owner, undefined, undefined, undefined, target, input)));
+  return tuple(tag, owner, id, created, hash, target, input);
+}
+
+export function createThreadDispatch(owner: string, id: string, created: number,
+  backend: string, projectKey?: string, model?: string, title?: string) {
+  return commandDispatch("thread.create", owner, tuple(owner), id, created,
+    tuple(backend, projectKey || undefined, model || undefined, title || undefined));
+}
+
+export function todoRevision(updatedAtMs: number | bigint): Uint8Array {
+  const bytes = new Uint8Array(16);
+  dataView(bytes).setBigUint64(0, BigInt(updatedAtMs));
+  return bytes;
+}
+
+export function todoActionDispatch(owner: string, thread: { id: string; backend: string }, id: string,
+  created: number, itemId: string, updatedAtMs: number | bigint, actionId: string, start?: Fields) {
+  return commandDispatch("todo.action", owner, tuple("thread", tuple(thread.id, thread.backend)), id, created,
+    tuple(itemId, todoRevision(updatedAtMs), actionId, start));
+}
+
+export function todoResolveDispatch(owner: string, thread: { id: string; backend: string }, id: string,
+  created: number, itemId: string, updatedAtMs: number | bigint) {
+  return commandDispatch("todo.resolve", owner, tuple("thread", tuple(thread.id, thread.backend)), id, created,
+    tuple(itemId, todoRevision(updatedAtMs)));
+}
+
+export function todoCheckDispatch(owner: string, thread: { id: string; backend: string }, id: string,
+  created: number, itemId: string, updatedAtMs: number | bigint, checked: boolean) {
+  return commandDispatch("todo.check", owner, tuple("thread", tuple(thread.id, thread.backend)), id, created,
+    tuple(itemId, todoRevision(updatedAtMs), checked));
+}
+
+export function todoDeployDispatch(owner: string, thread: { id: string; backend: string }, id: string,
+  created: number, itemId: string, updatedAtMs: number | bigint, environment: string) {
+  return commandDispatch("todo.deploy", owner, tuple("thread", tuple(thread.id, thread.backend)), id, created,
+    tuple(itemId, todoRevision(updatedAtMs), environment));
+}
+
 async function raw(key: CryptoKey) {
   return new Uint8Array(await crypto.subtle.exportKey("raw", key));
 }
@@ -175,15 +226,29 @@ export type DashboardListener = {
 async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) {
   const subtle = crypto.subtle;
   const features = Number(Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_RPC_CANCEL);
-  const scopes = "sign" in identity ? 7 : 3;
+  const scopes = "sign" in identity ? 15 : 3;
   const ephemeral = await subtle.generateKey("X25519", false, ["deriveBits"]) as CryptoKeyPair;
   const pub = await raw(ephemeral.publicKey);
   const nonce = crypto.getRandomValues(new Uint8Array(32));
-  const offered = "sign" in identity ? 4 : 2;
-  const gateway = "sign" in identity && identity.onOffers ? identity.dashboard && !identity.pairingNonce ? 3 : 1 : 0;
-  const profiles = (navigation: number, routes: number) => Uint8Array.of(
-    0, routes ? 3 : 2, 0, 1, 0, navigation, 0, 2, 0, 1, ...routes ? [0, 13, 0, routes] : []);
+  const offered = "sign" in identity ? 5 : 2;
+  const offeredTodos = "sign" in identity ? 1 : 0;
+  const gateway = "sign" in identity && identity.onOffers ? identity.dashboard && !identity.pairingNonce ? 4 : 1 : 0;
+  const profiles = (navigation: number, todosVer: number, routes: number) => {
+    const entries: [number, number][] = [[1, navigation], [2, 1]];
+    if (todosVer) entries.push([3, todosVer]);
+    if (routes) entries.push([13, routes]);
+    const bytes = new Uint8Array(2 + entries.length * 4);
+    bytes[1] = entries.length;
+    let offset = 2;
+    for (const [id, version] of entries) {
+      bytes[offset + 1] = id;
+      bytes[offset + 3] = version;
+      offset += 4;
+    }
+    return bytes;
+  };
   const request = tuple(offered, 1);
+  if (offeredTodos) request.set(3, offeredTodos);
   if (gateway) request.set(13, gateway);
   return {
     init: encodeBytes(tuple(3, pub, nonce, features, request, scopes)),
@@ -195,7 +260,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const serverNonce = binary(msg.get(3), 32);
       const sealed = binary(msg.get(5));
       const th = await digest(join("PWF3-transcript-v3\0", Uint8Array.of(3), pub, nonce, u64(features),
-        profiles(offered, gateway), u64(scopes), remote, serverNonce, u64(features)));
+        profiles(offered, offeredTodos, gateway), u64(scopes), remote, serverNonce, u64(features)));
       const server = await subtle.importKey("raw", remote, "X25519", false, []);
       const secret = await subtle.deriveBits({ name: "X25519", public: server }, ephemeral.privateKey, 256);
       const ikm = await subtle.importKey("raw", secret, "HKDF", false, ["deriveKey", "deriveBits"]);
@@ -211,14 +276,20 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const key = binary(auth.get(2), 32);
       const selected = fields(auth.get(3));
       const navigation = selected.get(1);
-      check(navigation === 2 || (offered === 4 && (navigation === 3 || navigation === 4)));
+      check(typeof navigation === "number" && Number.isInteger(navigation)
+        && (navigation === 2 || (offered === 5 && navigation >= 3 && navigation <= 5)));
+      const todos = selected.get(3) ?? 0;
+      check(typeof todos === "number" && Number.isInteger(todos) && todos >= 0 && todos <= offeredTodos);
       const routes = selected.get(13) ?? 0;
       check(typeof routes === "number" && Number.isInteger(routes) && routes >= 0 && routes <= gateway);
-      check(auth.size === 5 && auth.get(1) === host.id && base64url(key) === host.key && auth.get(4) === scopes
-        && selected.size === (routes ? 3 : 2) && selected.get(2) === 1);
+      const granted = auth.get(4);
+      check(typeof granted === "number" && Number.isInteger(granted) && granted > 0
+        && (granted & ~scopes) === 0 && (granted & 3) === 3);
+      check(auth.size === 5 && auth.get(1) === host.id && base64url(key) === host.key
+        && selected.size === 2 + (todos ? 1 : 0) + (routes ? 1 : 0) && selected.get(2) === 1);
       const pin = await subtle.importKey("raw", key, "Ed25519", false, ["verify"]);
       check(await subtle.verify("Ed25519", pin, binary(auth.get(5), 64),
-        join("PWF3-handshake-server-v3\0", th, lp(host.id), key, profiles(navigation, routes), u64(scopes))));
+        join("PWF3-handshake-server-v3\0", th, lp(host.id), key, profiles(navigation, todos, routes), u64(granted))));
       const full = await digest(join(th, sealed));
       const device = "sign" in identity ? identity.key : await raw(identity.publicKey);
       const id = "sign" in identity && identity.pairingNonce
@@ -230,7 +301,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
         encodeBytes(tuple(id, device, new Uint8Array(signature))));
       return {
         finish: encodeBytes(tuple(new Uint8Array(finish))),
-        scopes, navigation, routes,
+        scopes: granted, navigation, todos, routes,
         tx: await application("app-c2s", "encrypt"), rx: await application("app-s2c", "decrypt"),
       };
     },
@@ -265,7 +336,9 @@ function cipher(counter: Uint8Array, epoch: number) {
 }
 
 export class ReadError extends Error {
-  constructor(readonly code: number) { super("PWF3 read refused"); }
+  constructor(readonly code: number, readonly detail?: string, readonly retryable = false) {
+    super(detail || "PWF3 read refused");
+  }
 }
 
 export async function readHistory(viewer: Awaited<ReturnType<typeof openViewer>>,
@@ -555,7 +628,10 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
             || code === WireErrorCode.ERR_PEER_REVOKED) return stop(new ReadError(code));
         }
       } else if (type === 2) finish(fields(body.get(1)));
-      else finish(undefined, new ReadError(Number(body.get(1))));
+      else {
+        const detail = body.get(5);
+        finish(undefined, new ReadError(Number(body.get(1)), typeof detail === "string" ? detail : undefined, body.get(2) === true));
+      }
     }
     // Only lane 3 stream 0 persists. Even a maximum frame fits the
     // 512 KiB stream window with <32 KiB outstanding. RPC IDs are one-shot.
@@ -586,9 +662,10 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     close,
     checkLiveness: () => checkLiveness(),
     get navigation() { return keys?.navigation; },
+    get todos() { return keys?.todos ?? 0; },
     get offers() { return offers; },
     get forwarding() { return !!keys?.routes; },
-    get dashboard() { return keys?.routes === 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
+    get dashboard() { return !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
     closeDashboard() {
       if (!dashboard) return;
       clearTimeout(dashboard.timeout);
@@ -597,7 +674,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       if (!stopped) send(3, 4, 0, tuple(subscription));
     },
     followDashboard(cursor: Fields, listener: DashboardListener) {
-      check(!stopped && keys?.routes === 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3 && !feed);
+      check(!stopped && !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3 && !feed);
       const request = tuple(++subscription, "dashboard", tuple("gateway", "summary"), cursor);
       validatePwf3Request("events.subscribe", request);
       feed = request;
@@ -687,13 +764,14 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           currentPage = appendText = undefined;
         }
         const id = ++stream;
-        const deadline = 10000;
-        const phoneRead = "sign" in pair && (method === "collection.read" || method === "thread.history");
-        // Session can abort a read silently at its deadline. Allow an error
+        const dispatch = method === "command.dispatch";
+        const deadline = dispatch && "sign" in pair ? 30000 : 10000;
+        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch);
+        // Session can abort a read or command silently at its deadline. Allow an error
         // to cross the wire, then cancel just this RPC and probe liveness
         // separately. Concurrent timeouts share one outstanding PING.
-        const timeout = phoneRead ? setTimeout(() => {
-          pending.get(id)?.(undefined, new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED));
+        const timeout = phoneRpc ? setTimeout(() => {
+          pending.get(id)?.(undefined, new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED, undefined, true));
           if (expired.size >= 32) expired.delete(expired.values().next().value!);
           expired.add(id);
           try {
