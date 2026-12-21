@@ -461,6 +461,7 @@ export interface FactoryDeliveryLoopRuntimeOptions {
 }
 
 export interface FactoryDeliveryLoopRuntime {
+  inspectWorktreePool(projectKey: string): Promise<FactoryWorktreePoolSnapshot>;
   enrollDryRun(args: { projectKey: string; linearTeamKey?: string; linearProjectId?: string }): Promise<FactoryDeliveryLoopConfig>;
   command(rawRequest: unknown): Promise<FactoryDeliveryLoopSnapshot>;
   readLinearScopeOptions(rawTeamKey?: unknown): Promise<FactoryLinearScopeOptions>;
@@ -4473,6 +4474,10 @@ export function createFactoryDeliveryLoopRuntime(
 
   return {
     command,
+    async inspectWorktreePool(projectKey) {
+      if (!options.worktreePool) throw new Error("Factory worktree pool is unavailable.");
+      return options.worktreePool.inspect(projectKey);
+    },
     readLinearScopeOptions: async (rawTeamKey) => {
       const teamKey = rawTeamKey === undefined ? undefined : requireText(rawTeamKey, "Linear team", 64);
       return await options.readLinearScopeOptions?.(teamKey, abortController.signal) ?? {};

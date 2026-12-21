@@ -9,6 +9,8 @@ import {
   type FactoryDeliveryLoopIssueInput,
 } from "@pwragent/shared/factory-delivery-loop";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
+import { checkedPeerInventory } from "../factory/factory-setup-inventory";
+import type { FactoryPeerLocalItemsResponse } from "@pwragent/shared/factory-workflow";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
 
 function createMemoryStore(): FactoryDeliveryLoopStore {
@@ -1731,7 +1733,9 @@ it("keeps external ownership visible across settings changes, including switchin
 
 it("requires complete inventory and reports only accepted turns in manual dispatch receipts", async () => {
   const projectKey = "directory:/example/aster";
-  let incomplete = true;
+  const repo = "github.com/fixture/aster";
+  const label = "Harold-MBP-M5-Max / dev";
+  let reply: FactoryPeerLocalItemsResponse = { items: [], deliveryOwnership: {} };
   const issue: FactoryDeliveryLoopIssueInput = {
     id: "25", key: "AST-25", title: "Ship archive", state: "todo", labels: [],
     updatedAt: 1, blockedBy: [], preflightStatus: "posted", attempts: createEmptyDeliveryLoopAttempts(),
@@ -1740,20 +1744,36 @@ it("requires complete inventory and reports only accepted turns in manual dispat
   const runtime = createFactoryDeliveryLoopRuntime({
     store: createMemoryStore(), leaseHeld: () => true, ports: { dispatchTask },
     syncProjectIssues: async () => ({ issues: [issue] }),
-    readRepoThreads: async () => {
-      if (incomplete) throw new Error("Provider listing incomplete");
-      return [];
-    },
+    readRepoThreads: async () => checkedPeerInventory(reply, repo, label),
+    worktreePool: { inspect: async () => ({ slots: [] }), summary: () => ({ slots: [] }), trim: async () => {} },
   });
   await runtime.command({ action: "enroll", projectKey });
   await runtime.command({ action: "set_mode", projectKey, mode: "live" });
   const run = () => runtime.command({ action: "evaluate_tick", projectKey, issueIds: [issue.id] });
-  const blocked = await run();
-  expect(blocked.lastTick?.controls).toMatchObject({ ok: false });
-  expect(blocked.lastTick?.dispatchedIssueIds ?? []).toEqual([]);
+  const threadRef = "pwragent://thread/coordinator?backend=codex";
+  for (const incomplete of [reply, { items: [], deliveryOwnership: { [repo]: [] }, truncated: true }]) {
+    reply = incomplete;
+    await expect(runtime.inspectWorktreePool(projectKey)).resolves.toEqual({ slots: [] });
+    await expect(runtime.command({ action: "snapshot", projectKey, inspectWorktreePool: true }))
+      .rejects.toThrow(/Harold-MBP-M5-Max \/ dev is incomplete/);
+    await expect(runtime.adoptCoordinatorThread({ projectKey, threadRef, issueKeys: [issue.key] }))
+      .rejects.toThrow(/incomplete/);
+    const blocked = await run();
+    expect(blocked.lastTick?.controls).toMatchObject({ ok: false });
+    expect(blocked.lastTick?.dispatchedIssueIds ?? []).toEqual([]);
+  }
+  // A recovered inventory can reveal an owner that was invisible during the outage.
+  const owned = { items: [], deliveryOwnership: { [repo]: [{
+    threadRef, title: "Coordinate AST-25", hostLabel: label, status: "active",
+    branches: [], issueReferences: [], pullRequests: [],
+  }] } } satisfies FactoryPeerLocalItemsResponse;
+  reply = owned;
+  expect((await run()).dispatchHoldsByIssueId?.[issue.id]).toMatchObject({ kind: "external_thread" });
   expect(dispatchTask).not.toHaveBeenCalled();
-  incomplete = false;
+  reply = { items: [], deliveryOwnership: { [repo]: [] } };
   const accepted = await run();
   expect(accepted.lastTick?.dispatchedIssueIds).toEqual([issue.id]);
+  reply = owned;
+  expect((await run()).lastTick?.dispatchedIssueIds ?? []).toEqual([]);
   expect(dispatchTask).toHaveBeenCalledOnce();
 });
