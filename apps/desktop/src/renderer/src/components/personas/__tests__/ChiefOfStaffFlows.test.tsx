@@ -249,18 +249,21 @@ it("preserves Send task when worker is Not loaded, blocks when paused, reveals i
   const sendButton = screen.getByRole("button", { name: "Send task" });
   expect(sendButton).not.toBeDisabled();
 
-  // Instructions are collapsed by default and expand to show read-only exact text.
-  const instructionsToggle = screen.getByRole("button", { name: /Instructions · chief-instructions/ });
+  // Instructions are collapsed by default and expand to show read-only exact text with normal-case template id.
+  const instructionsToggle = screen.getByRole("button", { name: /Instructions chief-instructions/ });
   expect(instructionsToggle).toHaveAttribute("aria-expanded", "false");
+  expect(within(instructionsToggle).getByText("chief-instructions").tagName).toBe("CODE");
   fireEvent.click(instructionsToggle);
   expect(instructionsToggle).toHaveAttribute("aria-expanded", "true");
   expect(screen.getByText(/Triage unfinished work, delegate an independent review/)).toBeInTheDocument();
 
-  // Expand completed task row to inspect Reviewer sub-task and click Return to conversation.
+  // Expand completed task row to inspect Reviewer sub-task, distinct Open thread labels, and Return to conversation.
   const taskToggle = screen.getByRole("button", { name: /Triage unfinished work/ });
   expect(taskToggle).toHaveAttribute("aria-expanded", "false");
   fireEvent.click(taskToggle);
   expect(screen.getByText(/Independent Reviewer · Per task · Done/)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Open Independent Reviewer thread" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Open Chief of Staff thread" })).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Return to conversation" }));
   expect(onOpenThread).toHaveBeenCalledWith("codex", "origin-alpha", undefined, true);
 
@@ -350,18 +353,20 @@ it("excludes roles from other projects in Thread Info Delegate form and renders 
     </div>,
   );
 
-  // ThreadDelegations card appears with compact status, sub-task count, Result in conversation, and Open worker.
+  // ThreadDelegations card appears with task title, status subtitle, sub-task count, Result in conversation, and distinct Open worker labels.
   const delegations = await screen.findByRole("region", { name: "Delegations" });
+  expect(within(delegations).getByText("Triage unfinished work")).toBeInTheDocument();
   expect(within(delegations).getByText(/Chief of Staff · Done · Chief worker/)).toBeInTheDocument();
   expect(within(delegations).getByText("1 sub-task")).toBeInTheDocument();
   fireEvent.click(within(delegations).getByRole("button", { name: "Result in conversation" }));
   expect(onJumpToResult).toHaveBeenCalledWith(expect.objectContaining({ id: "req-1" }));
 
-  fireEvent.click(within(delegations).getByRole("button", { name: /Chief of Staff · Done/ }));
-  fireEvent.click(within(delegations).getAllByRole("button", { name: "Open worker" })[1]!);
+  fireEvent.click(within(delegations).getByRole("button", { name: /Triage unfinished work/ }));
+  fireEvent.click(within(delegations).getByRole("button", { name: "Open Chief of Staff worker" }));
   expect(onOpenWorker).toHaveBeenCalledWith({ backend: "codex", threadId: "worker-chief-1", turnId: "turn-1" });
 
-  // Delegate task form excludes Beta Lead completely.
+  // Delegate task form excludes Beta Lead completely and focuses Role combobox first when multiple roles are eligible.
   fireEvent.click(screen.getByRole("button", { name: "Delegate task…" }));
   expect(screen.queryByText("Beta Lead")).toBeNull();
+  expect(screen.getByRole("combobox", { name: "Role" })).toHaveFocus();
 });

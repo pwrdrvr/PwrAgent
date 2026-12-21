@@ -7,6 +7,11 @@ import type {
 } from "@pwragent/shared/persona-directory";
 import { useDesktopApi } from "../../lib/desktop-api";
 
+function cleanIpcError(failure: unknown): string {
+  const raw = failure instanceof Error ? failure.message : String(failure);
+  return raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, "");
+}
+
 export function usePersonaDirectory() {
   const api = useDesktopApi();
   const [directory, setDirectory] = useState<PersonaDirectory>();
@@ -57,9 +62,13 @@ export function usePersonaDirectory() {
   }
   async function dispatch(input: PersonaDispatchRequest): Promise<PersonaDispatchResult> {
     if (!api?.dispatchPersona) throw new Error("Task delegation is unavailable.");
-    const result = await api.dispatchPersona(input);
-    void refresh();
-    return result;
+    try {
+      const result = await api.dispatchPersona(input);
+      void refresh();
+      return result;
+    } catch (failure) {
+      throw new Error(cleanIpcError(failure), { cause: failure });
+    }
   }
   return {
     directory,

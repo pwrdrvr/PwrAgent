@@ -16,7 +16,7 @@ import { EffectiveGrants } from "./EffectiveGrants";
 import { PersonaWarning, ProjectLabel, projectIndex, runsAs, type ProjectIndex } from "./PersonaLabels";
 import { AllowlistChip, RoleAllowlist } from "./RoleAllowlist";
 import { RoleForm, type RoleDraft } from "./RoleForm";
-import { RoleTasksList, SendTaskForm } from "./RoleTasks";
+import { isTaskActive, RoleTasksList, SendTaskForm } from "./RoleTasks";
 import type { PanelProps } from "./SetupProposalCard";
 import { usePersonaDirectory } from "./usePersonaDirectory";
 import "./personas.css";
@@ -129,9 +129,14 @@ function RoleInstructionsSection({ role, directory }: {
       aria-expanded={open}
       onClick={() => setOpen((prev) => !prev)}
     >
-      <strong className="settings-nav__group-label">
-        Instructions · {templateId} · {versionSuffix}
-      </strong>
+      <span className="persona-disclosure__head">
+        <strong className="settings-nav__group-label">Instructions</strong>
+        {" "}
+        <span className="persona-instructions-meta">
+          <code className="persona-grant-chip">{templateId}</code> · {versionSuffix}
+        </span>
+      </span>
+      {" "}
       <span className="persona-muted">{open ? "Hide" : "Show"}</span>
     </button>
     {open && (summary?.missing
@@ -150,6 +155,8 @@ function RoleDetails({
   mutate,
   dispatch,
   edit,
+  focusRequestId,
+  onFocusRequestIdChange,
   onOpenThread,
   onBack,
 }: PanelProps & {
@@ -163,10 +170,11 @@ function RoleDetails({
   mutate: (input: PersonaMutation) => void;
   dispatch: (input: PersonaDispatchRequest) => Promise<PersonaDispatchResult>;
   edit: (draft: RoleDraft) => void;
+  focusRequestId?: string;
+  onFocusRequestIdChange: (requestId: string | undefined) => void;
 }) {
   const [confirm, setConfirm] = useState<string>();
   const [sendingTask, setSendingTask] = useState(false);
-  const [focusRequestId, setFocusRequestId] = useState<string>();
   const sendButtonRef = useRef<HTMLButtonElement>(null);
   const deleteMenuRef = useRef<HTMLButtonElement>(null);
   const confirmHeadingRef = useRef<HTMLElement>(null);
@@ -274,10 +282,11 @@ function RoleDetails({
       directory={directory}
       projects={projects}
       queueDepth={directory.queueDepth[role.id]}
+      hasActiveTask={roleTasks.some((task) => isTaskActive(task.status))}
       dispatch={dispatch}
       onAccepted={(result) => {
         setSendingTask(false);
-        setFocusRequestId(result.requestId);
+        onFocusRequestIdChange(result.requestId);
       }}
       onCancel={() => {
         setSendingTask(false);
@@ -290,7 +299,7 @@ function RoleDetails({
       tasks={roleTasks}
       projects={projects}
       focusRequestId={focusRequestId}
-      onFocusedRequest={() => setFocusRequestId(undefined)}
+      onFocusedRequest={() => onFocusRequestIdChange(undefined)}
       onOpenThread={onOpenThread}
     />
 
@@ -320,6 +329,7 @@ export function AgentsPanel({ onOpenThread }: PanelProps) {
   const { directory, busy, error, refresh, mutate, dispatch, editable, dispatchable } = usePersonaDirectory();
   const [selected, setSelected] = useState<{ roleId: string } | { agentKey: string }>();
   const [draft, setDraft] = useState<RoleDraft>();
+  const [focusRequestId, setFocusRequestId] = useState<string>();
   const index = useMemo(() => directory && indexDirectory(directory), [directory]);
   const projects = useMemo(() => directory && projectIndex(directory), [directory]);
   const roles = useMemo(() => directory?.roles.slice().sort((a, b) => a.name.localeCompare(b.name)) ?? [], [directory]);
@@ -366,9 +376,11 @@ export function AgentsPanel({ onOpenThread }: PanelProps) {
       <div className="persona-detail">
         {draft ? <RoleForm projects={projects} directory={directory} draft={draft} busy={busy} cancel={() => setDraft(undefined)} save={save} />
           : (role || agent) && <>
-            {role && <RoleDetails key={JSON.stringify([role.id, role.updatedAt])} role={role} directory={directory} projects={projects} index={index}
+            {role && <RoleDetails key={role.id} role={role} directory={directory} projects={projects} index={index}
               onBack={() => setSelected(undefined)} disabled={busy || !editable} dispatchable={dispatchable}
-              mutate={save} dispatch={dispatch} edit={setDraft} onOpenThread={onOpenThread} />}
+              mutate={save} dispatch={dispatch} edit={setDraft}
+              focusRequestId={focusRequestId} onFocusRequestIdChange={setFocusRequestId}
+              onOpenThread={onOpenThread} />}
             {agent && <article className="persona-card">
               <Worker projects={projects} worker={agent} onBack={() => setSelected(undefined)} onOpenThread={onOpenThread} />
               <Relationships agent links={index.links.get(workerKey(agent)) ?? []} onOpenThread={onOpenThread} />

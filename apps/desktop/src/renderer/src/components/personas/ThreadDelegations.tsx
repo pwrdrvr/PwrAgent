@@ -121,10 +121,16 @@ export function ThreadDelegateSection({
   }, [eligibleRoles, selectedRoleId]);
 
   useEffect(() => {
-    if (open) {
-      taskInputRef.current?.focus();
+    if (!open) return;
+    if (eligibleRoles.length > 1 && !selectedRoleId) {
+      const combobox = formRef.current?.querySelector<HTMLElement>("[role='combobox']");
+      if (combobox) {
+        combobox.focus();
+        return;
+      }
     }
-  }, [open]);
+    taskInputRef.current?.focus();
+  }, [open, eligibleRoles.length, selectedRoleId]);
 
   const selectedRole = eligibleRoles.find((role) => role.id === selectedRoleId)
     ?? (eligibleRoles.length === 1 ? eligibleRoles[0] : undefined);
@@ -280,11 +286,13 @@ export function ThreadDelegateSection({
                 onChange={(event) => setTaskText(event.target.value)}
               />
             </label>
-            {selectedRole?.mode === "singleton" && (directory?.queueDepth[selectedRole.id] ?? 0) > 0 && (
-              <div className="persona-muted">
+            {selectedRole?.mode === "singleton" && ((directory?.queueDepth[selectedRole.id] ?? 0) > 0
+              ? <div className="persona-muted">
                 Runs after {directory?.queueDepth[selectedRole.id]} queued
               </div>
-            )}
+              : (directory?.tasks ?? []).some((task) => task.roleId === selectedRole.id && isTaskActive(task.status))
+                ? <div className="persona-muted">Runs after the current task</div>
+                : null)}
             {error && <div role="alert" className="persona-warning-row">{error}</div>}
             {discardOpen && <div className="persona-subcard" role="alertdialog" aria-label="Discard delegation draft">
               <strong>Discard changes?</strong>
@@ -437,7 +445,7 @@ export function ThreadDelegations({
 
   return <section ref={cardRef} className="persona-card persona-delegations" aria-label="Delegations">
     <h3 ref={headingRef} tabIndex={-1} className="settings-nav__group-label">Delegations</h3>
-    <div className="sr-only" role="status" aria-live="polite">{announcement}</div>
+    <div className="persona-sr-only" role="status" aria-live="polite">{announcement}</div>
     <div className="persona-task-list">
       {tasks.map((task) => {
         const isOpen = Boolean(expanded[task.id]);
@@ -457,15 +465,15 @@ export function ThreadDelegations({
               aria-expanded={isOpen}
               onClick={() => setExpanded((prev) => ({ ...prev, [task.id]: !prev[task.id] }))}
             >
-              <span className="persona-task-title">
-                {task.roleName ?? "Role"} · {status} · {workerLabel}
-              </span>
-              {subtasks.length > 0 && (
-                <span className="chip">
-                  {subtasks.length} {subtasks.length === 1 ? "sub-task" : "sub-tasks"}
-                </span>
-              )}
+              <span className="persona-task-title">{firstLine(task.title)}</span>
+              <span className="chip">{status}</span>
             </button>
+          </div>
+          <div className="persona-task-meta">
+            <span>{task.roleName ?? "Role"} · {status} · {workerLabel}</span>
+            {subtasks.length > 0 && (
+              <span>{subtasks.length} {subtasks.length === 1 ? "sub-task" : "sub-tasks"}</span>
+            )}
           </div>
           {hasResult && <div className="persona-row persona-delegation-result">
             {shortExcerpt && <span className="persona-muted">{shortExcerpt}</span>}
@@ -476,7 +484,6 @@ export function ThreadDelegations({
             >Result in conversation</button>}
           </div>}
           {isOpen && <div className="persona-task-details">
-            <div className="persona-muted">{firstLine(task.title)}</div>
             {task.error && <PersonaWarning>{task.error}</PersonaWarning>}
             {subtasks.length > 0 && <div className="persona-subtasks">
               {subtasks.map((sub) => {
@@ -487,6 +494,7 @@ export function ThreadDelegations({
                     {sub.child && onOpenWorker && <button
                       type="button"
                       className="button button--secondary"
+                      aria-label={`Open ${sub.roleName ?? sub.title} worker`}
                       onClick={() => onOpenWorker(sub.child!)}
                     >Open worker</button>}
                   </div>
@@ -497,6 +505,7 @@ export function ThreadDelegations({
               <button
                 type="button"
                 className="button button--secondary"
+                aria-label={`Open ${task.roleName ?? "role"} worker`}
                 onClick={() => onOpenWorker(task.child!)}
               >Open worker</button>
             </div>}

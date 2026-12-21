@@ -562,20 +562,30 @@ export class DesktopAssignedAgents {
     }
 
     const origin = request.origin;
-    const originSummary = origin ? this.host.getCachedThreadSummary(origin) : undefined;
+    const originNavSummary = origin ? this.host.getCachedNavigationThread?.(origin) : undefined;
+    const originRawSummary = origin ? this.host.getCachedThreadSummary(origin) : undefined;
+    const originSummary = originNavSummary ?? originRawSummary;
     if (origin && !originSummary) {
       throw new Error("Originating conversation is unavailable.");
     }
     const originProjectKeys = new Set<string>();
-    if (originSummary?.projectKey) {
-      originProjectKeys.add(
-        originSummary.projectKey.startsWith("directory:")
-          ? originSummary.projectKey
-          : "directory:" + originSummary.projectKey,
-      );
+    const addOriginProject = (raw?: string) => {
+      if (!raw) return;
+      const normalized = raw.trim().replace(/[\\/]+$/, "");
+      if (!normalized) return;
+      originProjectKeys.add(normalized.startsWith("directory:") ? normalized : "directory:" + normalized);
+    };
+    addOriginProject(originNavSummary?.projectKey);
+    addOriginProject(originRawSummary?.projectKey);
+    for (const dir of originNavSummary?.linkedDirectories ?? []) {
+      addOriginProject(dir.path);
     }
-    for (const dir of originSummary?.linkedDirectories ?? []) {
-      if (dir.path) originProjectKeys.add("directory:" + dir.path);
+    for (const dir of originRawSummary?.linkedDirectories ?? []) {
+      addOriginProject(dir.path);
+    }
+    if (origin) {
+      const originCwd = await this.host.resolveThreadWorkspaceCwd(origin.backend, origin.threadId).catch(() => undefined);
+      addOriginProject(originCwd);
     }
 
     let effectiveProjectKey: string | undefined;
@@ -753,7 +763,9 @@ export class DesktopAssignedAgents {
                   },
                 }, "agent");
                 if (turn === "busy") {
-                  this.store.updateDispatch(requestId, { status: "queued", worker: ref });
+                  const queued = this.store.updateDispatch(requestId, { status: "queued", worker: ref });
+                  options.onChanged?.();
+                  if (queued) resolveAdmittedOnce(this.toDispatchResult(queued));
                   return turn;
                 }
                 return {
@@ -767,7 +779,7 @@ export class DesktopAssignedAgents {
                   startedAt,
                   status: "running",
                   title,
-                  startedByLabel: originSummary?.title ?? "Agents",
+                  startedByLabel: origin ? (originSummary?.title?.trim() || "conversation") : "Agents",
                 };
               }, (acceptedWorker) => {
                 const updated = this.store.updateDispatch(requestId, {

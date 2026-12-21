@@ -225,6 +225,7 @@ async function directory(event: IpcMainInvokeEvent, input?: PersonaMutation): Pr
     recent: snapshot.recent,
     excerptForRequest: (requestId) => assignedAgents.getLiveResultExcerpt(requestId),
     excerptForTurn: (child) => assignedAgents.getLiveResultExcerptForTurn(child),
+    originTitleFor: (ref) => registry.getCachedNavigationThread(ref)?.title,
   });
   return {
     instanceId: getExistingDesktopFederationRuntime()?.factoryLocalIdentity()?.instanceId ?? "",

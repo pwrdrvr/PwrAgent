@@ -104,6 +104,7 @@ export function SendTaskForm({
   directory,
   projects,
   queueDepth,
+  hasActiveTask,
   dispatch,
   onAccepted,
   onCancel,
@@ -112,6 +113,7 @@ export function SendTaskForm({
   directory: PersonaDirectory;
   projects: ProjectIndex;
   queueDepth?: number;
+  hasActiveTask?: boolean;
   dispatch: (request: PersonaDispatchRequest) => Promise<PersonaDispatchResult>;
   onAccepted: (result: PersonaDispatchResult) => void;
   onCancel: () => void;
@@ -219,9 +221,11 @@ export function SendTaskForm({
         />
       </label>
     )}
-    {role.mode === "singleton" && (queueDepth ?? 0) > 0 && (
-      <div className="persona-muted">Runs after {queueDepth} queued</div>
-    )}
+    {role.mode === "singleton" && ((queueDepth ?? 0) > 0
+      ? <div className="persona-muted">Runs after {queueDepth} queued</div>
+      : hasActiveTask
+        ? <div className="persona-muted">Runs after the current task</div>
+        : null)}
     {error && <div role="alert" className="persona-warning-row">{error}</div>}
     {discardOpen && <div className="persona-subcard" role="alertdialog" aria-label="Discard task draft">
       <strong>Discard changes?</strong>
@@ -257,6 +261,7 @@ function SubtaskList({ childrenTasks, onOpenThread }: {
           {sub.child && <button
             type="button"
             className="button button--secondary"
+            aria-label={`Open ${sub.roleName ?? sub.title} thread`}
             onClick={() => onOpenThread(sub.child!.backend, sub.child!.threadId, sub.child!.turnId)}
           >Open thread</button>}
         </div>
@@ -314,7 +319,7 @@ export function RoleTasksList({
 
   return <section className="persona-section" aria-label="Tasks">
     <strong className="settings-nav__group-label">Tasks</strong>
-    <div className="sr-only" role="status" aria-live="polite">{announcement}</div>
+    <div className="persona-sr-only" role="status" aria-live="polite">{announcement}</div>
     {visible.length === 0 ? (
       <div className="persona-muted">No tasks yet.</div>
     ) : (
@@ -357,6 +362,7 @@ export function RoleTasksList({
                 {task.child && <button
                   type="button"
                   className="button button--secondary"
+                  aria-label={`Open ${task.roleName ?? "worker"} thread`}
                   onClick={() => onOpenThread(task.child!.backend, task.child!.threadId, task.child!.turnId)}
                 >Open thread</button>}
                 {task.parent && <button
