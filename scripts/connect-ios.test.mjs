@@ -3552,3 +3552,38 @@ it("models receipts, owner outcomes and reconnects against Send's blockers", asy
   await fc.assert(fc.asyncProperty(fc.array(receiptCommand, { minLength: 4, maxLength: 20 }), replayReceipts), { numRuns: 5 });
 });
 
+
+// Per-arrival cost: a streamed delta touches only its own message, whatever
+// the history length. Count article insertions and removals in the
+// transcript, not timings.
+it.each([[3, 50], [30, 50], [3, 200], [30, 200]])("streams %i-row history with %i deltas without re-rendering other rows", async (width, deltas) => {
+  const { main, detail, tick, reads, push } = await phone({ width });
+  main.querySelector(".thread").click();
+  await tick();
+  const before = historyReads(reads);
+  let added = 0, removed = 0;
+  const tally = records => {
+    for (const record of records) {
+      added += [...record.addedNodes].filter(node => node.nodeName === "ARTICLE").length;
+      removed += [...record.removedNodes].filter(node => node.nodeName === "ARTICLE").length;
+    }
+  };
+  const observer = new window.MutationObserver(tally);
+  observer.observe(detail, { childList: true });
+  const count = async () => {
+    await tick();
+    tally(observer.takeRecords());
+    return { added, removed };
+  };
+  push({ kind: "turn", turnId: "live", fresh: true }, answer("a", "Start", true));
+  // The new answer demotes the previous latest answer: one re-render.
+  expect(await count()).toEqual({ added: 2, removed: 1 });
+  for (let i = 0; i < deltas; i++) expect(push(answer("a", " **w" + i + "**", false))).toBe(true);
+  expect(await count()).toEqual({ added: 2, removed: 1 });
+  // Markdown renders once, at the turn boundary.
+  push({ kind: "turn", turnId: "live", fresh: false });
+  expect(await count()).toEqual({ added: 3, removed: 2 });
+  expect(detail.querySelector('[data-key="a"] strong')?.textContent).toBe("w0");
+  expect(historyReads(reads)).toBe(before);
+  observer.disconnect();
+});

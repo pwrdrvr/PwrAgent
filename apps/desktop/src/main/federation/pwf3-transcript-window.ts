@@ -64,7 +64,7 @@ export class TranscriptWindow {
     if (missingPrefix) item.prefix = "missing";
     const offset = item.offset;
     const bytes = Buffer.byteLength(delta);
-    if (item.chunks && this.retained + bytes > this.budget) this.release(itemId, bytes);
+    if (item.chunks && this.retained + bytes > this.budget) this.release(itemId);
     if (item.chunks && this.retained + bytes <= this.budget) {
       item.chunks.push(delta);
       this.retained += bytes;
@@ -77,12 +77,12 @@ export class TranscriptWindow {
     return offset;
   }
 
-  // A finished message gives up its retained text before a streaming one
-  // does. It keeps its committed offset, so a reader still needs a provider
-  // page through that offset and never sees it shortened.
-  private release(itemId: string, bytes: number) {
+  // Finished messages give up their retained text before a streaming one
+  // does, all in one pass so a full window costs one scan, not one per
+  // delta. Each keeps its committed offset, so a reader still needs a
+  // provider page through that offset and never sees it shortened.
+  private release(itemId: string) {
     for (const [id, item] of this.items) {
-      if (this.retained + bytes <= this.budget) return;
       if (id === itemId || !item.finished || !item.chunks) continue;
       this.retained -= item.offset;
       item.chunks = undefined;
