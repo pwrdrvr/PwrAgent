@@ -2846,6 +2846,12 @@ export function createFactoryDeliveryLoopRuntime(
     };
 
     const preTickLeaseMutations = new Map<string, FactoryDeliveryLoopIssueInput>();
+    const saveReconciledLeases = () => {
+      if (!preTickLeaseMutations.size) return;
+      assertCurrentScope();
+      store.saveIssuesBatch(input.projectKey, [...preTickLeaseMutations.values()]);
+      lastSyncedIssuesByProject.delete(input.projectKey);
+    };
     if (
       currentRefineryEpoch > 0
       && lastReconciledRefineryEpochByProject.get(input.projectKey) !== currentRefineryEpoch
@@ -2870,10 +2876,7 @@ export function createFactoryDeliveryLoopRuntime(
           preTickLeaseMutations.set(mutated.id, mutated);
         }
         if (!handoff.readyForAdmission) {
-          if (preTickLeaseMutations.size > 0) {
-            store.saveIssuesBatch(input.projectKey, [...preTickLeaseMutations.values()]);
-            lastSyncedIssuesByProject.delete(input.projectKey);
-          }
+          saveReconciledLeases();
           const detail = `Refinery handoff (epoch ${currentRefineryEpoch}) is holding admission fail-closed until ${handoff.heldUncertainCount} active remote lease(s) are reconciled.`;
           const reconcilingTick: FactoryDeliveryLoopTickResult = {
             ...tick,
@@ -2949,7 +2952,20 @@ export function createFactoryDeliveryLoopRuntime(
     if (preTickLeaseMutations.size > 0 || (mayDispatch && options.readRepoThreads)) {
       // Authority and lease reconciliation can await other owners. Refresh
       // the thread inventory once after those waits, before any dispatch port.
-      if (options.readRepoThreads) dispatchInventory = await observeRepoThreads(input.projectKey);
+      if (options.readRepoThreads) {
+        try {
+          dispatchInventory = await observeRepoThreads(input.projectKey);
+        } catch (error) {
+          // Reconciliation may already have released CPU checkouts. Persist
+          // only those changes before leaving the normal live write path.
+          saveReconciledLeases();
+          runSignal.throwIfAborted();
+          eligibleIssues = scopedCandidates();
+          const detail = `Factory thread ownership could not be verified: ${error instanceof Error ? error.message : String(error)}`;
+          syncWarnings.push(detail);
+          return finishBlocked({ check: "sync", detail, fix: "retry_sync" });
+        }
+      }
       const latestThreads = dispatchInventory?.threads ?? threads;
       runSignal.throwIfAborted();
       requireLease();
