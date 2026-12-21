@@ -133,13 +133,14 @@ let resolutionOptions;
 const resolvedImports = new Map();
 
 /** Type-only imports must obey the same boundary as emitted JavaScript imports. */
-export function findOwnerImports(source, filename) {
-  const main = resolve(import.meta.dirname, "../apps/desktop/src/main");
-  const shell = resolve(main, "shell");
-  const relativeName = relative(main, filename).replaceAll("\\", "/");
+export function findOwnerImports(source, filename, src = resolve(import.meta.dirname, "../apps/desktop/src")) {
+  const shell = resolve(src, "main/shell");
+  const relativeName = relative(src, filename).replaceAll("\\", "/");
   if (relativeName.startsWith("../") || isAbsolute(relativeName)
     || relativeName.includes("/__tests__/") || relativeName.startsWith("__tests__/")
     || /\.test\.[cm]?tsx?$/.test(relativeName)) return [];
+  const owner = relativeName.startsWith("main/") && !relativeName.startsWith("main/shell/");
+  const from = "apps/desktop/src/" + relativeName;
   const file = ts.createSourceFile(filename, source, ts.ScriptTarget.Latest, true);
   const findings = [];
   function inspect(node) {
@@ -152,13 +153,12 @@ export function findOwnerImports(source, filename) {
     if (argument && ts.isStringLiteralLike(argument)) {
       const specifier = argument.text;
       let rule;
-      const inShell = relativeName.startsWith("shell/");
       if (specifier === "electron" || specifier.startsWith("electron/")) {
-        if (!inShell) rule = "desktop-electron-is-shell-only";
+        if (owner) rule = "desktop-electron-is-shell-only";
       } else {
         const key = `${dirname(filename)}\0${specifier}`;
         if (!resolvedImports.has(key)) {
-          resolutionOptions ??= ts.getParsedCommandLineOfConfigFile(resolve(main, "../../tsconfig.json"), {}, {
+          resolutionOptions ??= ts.getParsedCommandLineOfConfigFile(resolve(import.meta.dirname, "../apps/desktop/tsconfig.json"), {}, {
             ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => {},
           })?.options ?? {};
           const target = ts.resolveModuleName(specifier, filename, resolutionOptions, ts.sys).resolvedModule?.resolvedFileName;
@@ -166,11 +166,10 @@ export function findOwnerImports(source, filename) {
         }
         const target = resolvedImports.get(key);
         const path = target ? relative(shell, target).replaceAll("\\", "/") : "../";
-        if (!inShell && relativeName !== "index.ts" && (path === "" || (!path.startsWith("../") && !isAbsolute(path)))) {
+        if (owner && relativeName !== "main/index.ts" && (path === "" || (!path.startsWith("../") && !isAbsolute(path)))) {
           rule = "desktop-owner-does-not-import-shell";
         } else if (target) {
-          const from = "apps/desktop/src/main/" + relativeName;
-          const to = "apps/desktop/src/main/" + relative(main, target).replaceAll("\\", "/");
+          const to = "apps/desktop/src/" + relative(src, target).replaceAll("\\", "/");
           rule = federationRules.find(edge => edge.from.test(from) && edge.to.test(to))?.name;
         }
       }
@@ -189,17 +188,17 @@ function filesUnder(directory) {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const path = resolve(directory, entry.name);
     if (entry.isDirectory()) return entry.name === "__tests__" ? [] : filesUnder(path);
-    return /\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name) ? [path] : [];
+    return /\.[cm]?tsx?$/.test(entry.name) && !/\.test\.[cm]?tsx?$/.test(entry.name) ? [path] : [];
   });
 }
 
 export function checkOwnerWiring(repoRoot) {
-  const shell = resolve(repoRoot, "apps/desktop/src/main/shell");
-  const files = [...filesUnder(shell), resolve(repoRoot, "apps/desktop/src/main/index.ts")];
+  const src = resolve(repoRoot, "apps/desktop/src");
+  const files = [...filesUnder(resolve(src, "main/shell")), resolve(src, "main/index.ts")];
   const calls = files.flatMap((path) => findOwnerWiring(readFileSync(path, "utf8"), path)
     .map((finding) => ({ ...finding, path: relative(repoRoot, path) })));
-  const imports = filesUnder(resolve(repoRoot, "apps/desktop/src/main")).flatMap((path) =>
-    findOwnerImports(readFileSync(path, "utf8"), path).map((finding) => ({ ...finding, path: relative(repoRoot, path) })));
+  const imports = filesUnder(src).flatMap((path) =>
+    findOwnerImports(readFileSync(path, "utf8"), path, src).map((finding) => ({ ...finding, path: relative(repoRoot, path) })));
   return [...calls, ...imports];
 }
 

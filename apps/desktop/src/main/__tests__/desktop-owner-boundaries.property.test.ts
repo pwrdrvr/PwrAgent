@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
 import type { IForbiddenRuleType } from "dependency-cruiser";
 import ts from "typescript";
-import { findOwnerBindingNames, findOwnerWiring, findOwnerImports } from "../../../../../scripts/check-desktop-owner-wiring.mjs";
+import { checkOwnerWiring, findOwnerBindingNames, findOwnerWiring, findOwnerImports } from "../../../../../scripts/check-desktop-owner-wiring.mjs";
 
 // Measure the real parser at its boundary: repository discovery and generated
 // snippets have very different costs. CPU here belongs to this Node worker,
@@ -136,6 +136,31 @@ process.stdout.write(JSON.stringify(graph.summary));
       ["desktop-electron-is-shell-only", "apps/desktop/src/main/owner-electron.ts"],
       ["desktop-owner-does-not-import-shell", "apps/desktop/src/main/owner.ts"],
     ]);
+});
+
+it("checks erased federation edges across desktop source while keeping shell ownership rules in main", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-federation-boundary-"));
+  fixtures.push(root);
+  const src = path.join(root, "apps/desktop/src");
+  for (const name of ["main/shell", "main/federation", "renderer", "preload"]) {
+    await mkdir(path.join(src, name), { recursive: true });
+  }
+  await writeFile(path.join(src, "main/index.ts"), 'import "./shell/host";');
+  await writeFile(path.join(src, "main/shell/host.ts"), "export type Host = string;");
+  await writeFile(path.join(src, "main/federation/federation-runtime.ts"), "export class DesktopFederationRuntime {}");
+  await writeFile(path.join(src, "renderer/view.tsx"),
+    'import type { DesktopFederationRuntime } from "../main/federation/federation-runtime";');
+  await writeFile(path.join(src, "preload/bridge.ts"), [
+    'import type { IpcRenderer } from "electron";',
+    'export type { Host } from "../main/shell/host";',
+    'type Runtime = import("../main/federation/federation-runtime").DesktopFederationRuntime;',
+  ].join("\n"));
+  expect(checkOwnerWiring(root).map(finding => [
+    path.basename(finding.path), "rule" in finding ? finding.rule : finding.method,
+  ]).sort()).toEqual([
+    ["bridge.ts", "desktop-federation-construction"],
+    ["view.tsx", "desktop-federation-construction"],
+  ]);
 });
 
 it("keeps protocol construction out of desktop and headless callers even through type-only edges", () => {
